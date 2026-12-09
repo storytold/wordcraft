@@ -135,10 +135,10 @@ impl Component for HeaderFooterBoundaries<'_> {
         }
     }
 
-    fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
+    fn access(&self, _: &mut Access, _: &Cx<'_, Self>) {
+        // The role is `ROLE` (GRAPHICS_OBJECT): `Access::role` is only for picking one of `ALT_ROLES`.
         // Named by its label: "Header" and "Footer", the tabs' own words. The status bar and the
         // page's description also name the story being edited.
-        access.role(Role::GRAPHICS_OBJECT);
     }
 
     fn finish(self, cx: Cx<'_, Self>) -> Response {
