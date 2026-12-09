@@ -1496,6 +1496,60 @@ fn windowless_root_draws_every_document_in_a_child_and_closes_exactly_the_reques
     assert_eq!(a.window_count(), 1);
 }
 
+/// #10142: releases from separate ribbon passes can share a single app command drain.
+#[test]
+fn queued_format_painter_clicks_keep_their_originating_windows() {
+    use craft::ui::runtime::commands::{CommandRef, FirePhase, FireSource, Fired};
+    use craft::ui::runtime::frame::FrameOutput;
+
+    for windowless in [false, true] {
+        let mut rig = if windowless { Rig::windowless() } else { Rig::new() };
+        let mut a = app("Bold source");
+        rig.frames(&mut a, 2);
+        let first = a.windows.shown();
+        a.run("select.text", json!({"text": "Bold"})).unwrap();
+        a.run("format.bold", json!({})).unwrap();
+        a.run("file.new", json!({})).unwrap();
+        a.run("text.insert", json!({"text": "Italic source"})).unwrap();
+        a.run("select.text", json!({"text": "Italic"})).unwrap();
+        a.run("format.italic", json!({})).unwrap();
+        rig.frames(&mut a, 2);
+        let second = a.windows.shown();
+        assert_ne!(second, first);
+        let ctx = rig.ctx();
+        let viewports = a.windows.viewports(&ctx);
+        assert_eq!(viewports.len(), 2);
+        assert_eq!(viewports.contains(&ViewportId::ROOT), !windowless);
+
+        let click = || Fired::new(CommandRef::with_params("edit.formatPainter", json!({})), FireSource::Pointer, FirePhase::Press, 0.0);
+
+        assert!(a.enter_window(first));
+        a.note_format_painter_release(&ctx, false);
+        a.focus_window(second);
+        let mut output = FrameOutput::default();
+        output.fired.push(click());
+        a.run_fired(&ctx, &output);
+        let (format, _, sticky) = a.session.painter.as_ref().expect("the first window armed the brush");
+        assert!(format.bold == Some(true) && format.italic != Some(true) && !sticky);
+        assert_eq!(a.windows.shown(), second, "the active window resumes after the queued click");
+
+        // Two releases from separate ribbon passes share one drain: the first window's ordinary click
+        // turns the armed brush off, the second window's double-click arms it sticky from its own source.
+        assert!(a.enter_window(first));
+        a.note_format_painter_release(&ctx, false);
+        assert!(a.enter_window(second));
+        a.note_format_painter_release(&ctx, true);
+        a.focus_window(first);
+        let mut output = FrameOutput::default();
+        output.fired.push(click());
+        output.fired.push(click());
+        a.run_fired(&ctx, &output);
+        let (format, _, sticky) = a.session.painter.as_ref().expect("the second release survives the shared drain");
+        assert!(format.italic == Some(true) && format.bold != Some(true) && *sticky);
+        assert_eq!(a.windows.shown(), first, "arming the detached brush does not switch the active window");
+    }
+}
+
 /// `ui.closeWindow` says so when nothing was asked: a Save prompt is already up (spec rule 4).
 #[test]
 fn ui_closewindow_reports_not_requested_while_a_prompt_is_up() {
