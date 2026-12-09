@@ -311,13 +311,22 @@ pub fn autofit_widths(cols: &[(f32, f32)], avail: f32) -> Vec<f32> {
     cols.iter().map(|c| c.0 + (c.1 - c.0) * k).collect()
 }
 
-/// How far an older-mode document (compatibility mode below 15) moves a table out past its
-/// indent: the table's default left cell margin (`w:tblCellMar`, else its style's, else Word's),
-/// so text in cells using it lines up with the text around the table. A first cell with its own
-/// margin (`w:tcMar`) doesn't change it: Word keeps the table where it is and insets that cell's
-/// text by its own margin (#3407).
+/// The first cell's left margin: how far its text sits inside the table's edge.
 pub(crate) fn first_cell_left_margin(ctx: &Ctx, t: &Table) -> f32 {
-    default_margins(t, table_style(ctx, t).as_ref())[1]
+    first_cell_left_margin_in(t, default_margins(t, table_style(ctx, t).as_ref()))
+}
+
+fn first_cell_left_margin_in(t: &Table, def: [f32; 4]) -> f32 {
+    t.rows.first().and_then(|r| r.cells.first()).map_or(def, |cell| cell.props.resolved_margins(def))[1]
+}
+
+/// How far an older-mode document (compatibility mode below 15) moves a table in the text out
+/// past its indent. With an explicit indent (`w:tblInd`, even 0) Word lines the first cell's text
+/// up with the text around the table, so the distance is the first cell's own left margin
+/// (`w:tcMar`, else the table's default). Without one Word doesn't move the table out at all: its
+/// edge stays on the margin and the text is in by the cell's margin (#3407).
+fn legacy_outdent(t: &Table, def: [f32; 4]) -> f32 {
+    if t.props.indent.is_some() { first_cell_left_margin_in(t, def) } else { 0.0 }
 }
 
 /// What a table style gives the cells in one set of parts: shading, vertical alignment and each
@@ -471,7 +480,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, style: Option
         let border = first_cell.and_then(|c| c.props.borders.and_then(|b| b.left)).or(tborders.left);
         indent + border.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0) / 2.0)
     } else {
-        indent - margins_def[1]
+        indent - legacy_outdent(t, margins_def)
     };
     let x = match (t.props.align, rtl) {
         (Some(Align::Center), _) => (avail - total) / 2.0,

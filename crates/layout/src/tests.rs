@@ -277,11 +277,9 @@ fn legacy_table_gap(mode: u32, allow: bool, location: SpacingLocation) -> f32 {
     baselines[1] - baselines[0] - 24.0
 }
 
-/// #3407: in an older-mode document the table moves out by its default left cell margin
-/// (`w:tblCellMar`), not the first cell's own (`w:tcMar`): with a table margin of 1pt and cells of
-/// 7.2pt, the table sits 1pt out and the text starts 6.2pt in (7.2 for a margin of 0, as in the
-/// report). Word 2013 mode doesn't move the table out at all. The table's 1pt keeps the two modes
-/// apart: with 0 a wrongly applied outdent would give the same 7.2.
+/// #3407: an older-mode table without `w:tblInd`, as in the report, isn't moved out, neither by
+/// the first cell's own left margin (`w:tcMar`) nor by the table's default (`w:tblCellMar`): with
+/// a table margin of 1pt and cells of 7.2pt, the text starts 7.2pt in, as in Word 2013 mode.
 #[test]
 fn legacy_table_outdent_ignores_the_first_cells_own_margin() {
     let text_x = |mode: u32| {
@@ -302,9 +300,58 @@ fn legacy_table_outdent_ignores_the_first_cells_own_margin() {
         });
         x.unwrap() - d.last_section.margin_left
     };
-    assert!((text_x(14) - 6.2).abs() < 0.01, "older mode: {}", text_x(14));
+    assert!((text_x(14) - 7.2).abs() < 0.01, "older mode: {}", text_x(14));
     // Word 2013 mode doesn't move the table out: the text is in by the cell's margin alone.
     assert!((text_x(15) - 7.2).abs() < 0.01, "Word 2013 mode: {}", text_x(15));
+}
+
+/// #3407, as measured in Word (compatibility mode 12, a .docx without `settings.xml`): with an
+/// explicit `w:tblInd` an older-mode table moves out by the first cell's own left margin
+/// (`w:tcMar`), so its text lines up with the body text whatever the table's default margin
+/// (`w:tblCellMar`); without `w:tblInd` it doesn't move out at all, and the text is in by the
+/// cell's margin. Word 2013 mode never moves the table out.
+#[test]
+fn legacy_table_outdent_depends_on_an_explicit_indent() {
+    let text_x = |mode: u32, indent: Option<f32>, table_margin: f32, first_cell_margin: f32| {
+        let mut d = Document::new();
+        d.settings.compat_mode = mode;
+        let mut table = Table::new(1, 2, 400.0);
+        table.props.style = None;
+        table.props.indent = indent;
+        table.props.cell_margins = Some([0.0, table_margin, 0.0, table_margin]);
+        for (i, c) in table.rows[0].cells.iter_mut().enumerate() {
+            let m = if i == 0 { first_cell_margin } else { 7.2 };
+            c.props.margins = Some([3.6, m, 3.6, m]);
+            c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Alpha", Default::default()))];
+        }
+        d.body = vec![Arc::new(Block::Table(table))];
+        let l = lay(&d);
+        let x = l.pages[0].items.iter().find_map(|i| match i {
+            Placed::Lines { para, x, .. } => Some(x + para.lines[0].cl_left(para.lines[0].c0).unwrap_or(0.0)),
+            _ => None,
+        });
+        x.unwrap() - d.last_section.margin_left
+    };
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    // `w:tblInd` 0, table margins 0, cells 7.2pt (Word: text on the body text).
+    let x = text_x(12, Some(0.0), 0.0, 7.2);
+    assert!(near(x, 0.0), "older mode, explicit indent: {x}");
+    // `w:tblInd` 0, table margins 10pt, first cell 2pt (Word: text on the body text).
+    let x = text_x(12, Some(0.0), 10.0, 2.0);
+    assert!(near(x, 0.0), "older mode, explicit indent, own margin narrower: {x}");
+    // A non-zero indent still moves the text to the indent.
+    let x = text_x(12, Some(20.0), 10.0, 2.0);
+    assert!(near(x, 20.0), "older mode, indent 20pt: {x}");
+    // No `w:tblInd`: the table stays on the margin and the text is in by the cell's own margin.
+    let x = text_x(12, None, 0.0, 7.2);
+    assert!(near(x, 7.2), "older mode, no indent: {x}");
+    let x = text_x(12, None, 10.0, 2.0);
+    assert!(near(x, 2.0), "older mode, no indent, own margin narrower: {x}");
+    // Word 2013 mode doesn't move the table out: the text is in by the cell's margin alone.
+    for indent in [Some(0.0), None] {
+        let x = text_x(15, indent, 1.0, 7.2);
+        assert!(near(x, 7.2), "Word 2013 mode, indent {indent:?}: {x}");
+    }
 }
 
 #[test]
@@ -7668,6 +7715,7 @@ fn compatibility_mode_decides_where_a_table_s_edge_sits() {
         d.settings.compat_mode = mode;
         let line = Some(Border { style: BorderStyle::Single, width: 0.5, color: None, space: 0.0 });
         let mut t = Table::new(1, 1, 200.0);
+        t.props.indent = Some(0.0);
         t.props.borders = Some(Borders { top: line, left: line, bottom: line, right: line, between: line, inside_v: line });
         t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("cell", Default::default()))];
         d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t))];
@@ -7675,7 +7723,8 @@ fn compatibility_mode_decides_where_a_table_s_edge_sits() {
         l.pages[0].items.iter().find_map(|i| if let Placed::Lines { x, .. } = i { Some(*x) } else { None }).unwrap()
     };
     // Word 2013+: the border at the margin (moved in by half its width), the text a cell margin
-    // inside it. Earlier modes: the text at the margin, the border a cell margin outside it.
+    // inside it. Earlier modes (with an explicit `w:tblInd`): the text at the margin, the border a
+    // cell margin outside it.
     assert!((cell_text_x(15) - (72.0 + 0.25 + 5.4)).abs() < 0.01, "{}", cell_text_x(15));
     assert!((cell_text_x(12) - 72.0).abs() < 0.01, "{}", cell_text_x(12));
 }
