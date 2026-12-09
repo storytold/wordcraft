@@ -17,13 +17,16 @@ mod find_apostrophes;
 mod fit_one_page;
 mod font_sizes;
 mod fonts;
+mod format_painter;
 mod home_borders_cells;
 mod ime_noop;
 mod normal_template;
 mod page_number_formats_in_lists;
 mod para_tools;
+mod paragraph_sort;
 mod paste_table_in_cell;
 mod revision_checks;
+mod table_sort;
 mod typing;
 mod wordart;
 
@@ -6825,6 +6828,152 @@ fn toc_entries_carry_heading_numbers() {
     assert!(t.contains("1.\tAlpha\t2") && t.contains("2.\tBravo\t3"), "{t}");
 }
 
+/// A TOC of numbered headings (`1.`…`10.`, `1.1`) builds and updates.
+fn numbered_toc(styles: impl FnOnce(&mut wordcraft_doc::StyleSheet)) -> Session {
+    let mut s = s();
+    styles(Arc::make_mut(&mut s.doc.styles));
+    run(&mut s, "references.toc", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    for (k, name) in ["One", "Section", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten"].iter().enumerate() {
+        run(&mut s, "text.insert", json!({"text": name}));
+        run(&mut s, if k == 1 { "para.heading2" } else { "para.heading1" }, json!({}));
+        run(&mut s, "text.newParagraph", json!({}));
+    }
+    let num = Arc::make_mut(&mut s.doc.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    for b in s.doc.body.iter_mut() {
+        if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b) {
+            let level = match p.props.style.as_deref() {
+                Some("Heading1") => 0,
+                Some("Heading2") => 1,
+                _ => continue,
+            };
+            p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level });
+        }
+    }
+    run(&mut s, "references.updateToc", json!({}));
+    s
+}
+
+/// The TOC entries (body index, paragraph) of a session.
+fn toc_entries(s: &Session) -> Vec<(usize, wordcraft_doc::Paragraph)> {
+    s.doc
+        .body
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| Some((i, b.as_para()?)))
+        .filter(|(_, p)| p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC") && st != "TOCHeading"))
+        .map(|(i, p)| (i, p.clone()))
+        .collect()
+}
+
+/// #4185: a numbered entry whose style has no stop for the tab after its number gets a left stop
+/// 11 pt past the number, so the title follows the number and the page number stays on the
+/// entry's line at the right margin, on every level and after the cached stops are reused by an
+/// update. A style with a stop of its own, or a hanging indent, gets none.
+/// A first level without page numbers (`\n "1-1"`) ends its entries with the number's left stop:
+/// the next update still takes the page numbers' leader from an entry that has one. The entries
+/// start without direct stops, as in a file whose TOC styles carry them.
+#[test]
+fn toc_leader_survives_a_first_level_without_page_numbers() {
+    use wordcraft_doc::props::{TabAlign, TabLeader};
+    let mut s = numbered_toc(|_| {});
+    for b in s.doc.body.iter_mut() {
+        if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b) {
+            if p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC") && st != "TOCHeading") {
+                p.props.tabs = None;
+            }
+            for o in &mut p.objects {
+                if let wordcraft_doc::para::InlineObject::Field { instr, .. } = o
+                    && instr.starts_with("TOC")
+                {
+                    instr.push_str(" \\n \"1-1\"");
+                }
+            }
+        }
+    }
+    run(&mut s, "references.updateToc", json!({}));
+    run(&mut s, "references.updateToc", json!({}));
+    let leaders: Vec<Option<TabLeader>> = toc_entries(&s)
+        .iter()
+        .filter(|(_, p)| p.props.style.as_deref() == Some("TOC2"))
+        .map(|(_, p)| p.props.tabs.as_ref().and_then(|t| t.iter().find(|t| matches!(t.align, TabAlign::Right))).map(|t| t.leader))
+        .collect();
+    assert_eq!(leaders, [Some(TabLeader::Dot)], "{}", text(&s));
+}
+
+#[test]
+fn toc_number_tab_follows_the_number() {
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    // Each entry's title starts 11 pt past its number (`exact`) or at least past it, and its page
+    // number is on the title's line at the right margin.
+    fn check(s: &mut Session, when: &str, exact: impl Fn(&str) -> bool) {
+        let margin = s.doc.sections()[0].1.margin_left;
+        let width = s.doc.sections()[0].1.text_width();
+        let entries = toc_entries(s);
+        assert_eq!(entries.len(), 11, "{}", text(s));
+        assert!(entries.iter().any(|(_, p)| p.text.starts_with("10.\t")) && entries.iter().any(|(_, p)| p.props.style.as_deref() == Some("TOC2")));
+        let l = s.layout();
+        for (i, p) in entries {
+            let tab = p.text.find('\t').unwrap();
+            let number = l.caret(&Pos::body(i, tab)).unwrap();
+            let title = l.caret(&Pos::body(i, tab + 1)).unwrap();
+            let page = l.caret(&Pos::body(i, p.text.rfind('\t').unwrap() + 1)).unwrap();
+            let gap = title.x - number.x;
+            assert!(gap > 1.0 && gap < 11.5 && (!exact(&p.text) || gap > 10.5), "{when}, {:?}: title {gap} pt past the number", p.plain_text());
+            assert!(page.top == title.top && page.x > margin + width - 30.0, "{when}, {:?}: page number at {page:?}", p.plain_text());
+        }
+    }
+    let mut s = numbered_toc(|_| {});
+    check(&mut s, "built", |_| true);
+    // An update reuses the level's first stop, which a wider number ("2." in a font with
+    // proportional digits, "10.") still fits: only that first entry, and the level-2 entries with
+    // stops of their own, get the full 11 pt.
+    let own_stop = |t: &str| t.starts_with("1.\t") || t.starts_with("a.\t");
+    run(&mut s, "references.updateToc", json!({}));
+    check(&mut s, "updated", own_stop);
+    // A hanging indent the number ends past, and a style stop before the number's end, don't
+    // serve the number's tab.
+    let mut s = numbered_toc(|st| {
+        let toc1 = st.get_mut("TOC1").unwrap();
+        toc1.para.indent_left = Some(4.0);
+        toc1.para.indent_first = Some(-4.0);
+        st.get_mut("TOC2").unwrap().para.tabs = Some(vec![TabStop { pos: 5.0, align: TabAlign::Left, leader: TabLeader::None }]);
+    });
+    check(&mut s, "short hanging indent, early style stop", |_| true);
+    // The number measured at its character scale and spacing, as layout draws it.
+    let mut s = numbered_toc(|st| {
+        let toc1 = st.get_mut("TOC1").unwrap();
+        toc1.chr.scale = Some(200.0);
+        toc1.chr.spacing = Some(3.0);
+    });
+    check(&mut s, "scaled and spaced number", |_| true);
+    // A style stop a cached Clear removes doesn't serve the tab either.
+    let mut s = numbered_toc(|_| {});
+    let left = |pos| TabStop { pos, align: TabAlign::Left, leader: TabLeader::None };
+    Arc::make_mut(&mut s.doc.styles).get_mut("TOC2").unwrap().para.tabs = Some(vec![left(60.0)]);
+    for b in s.doc.body.iter_mut() {
+        if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b)
+            && p.props.style.as_deref() == Some("TOC2")
+        {
+            p.props.tabs = Some(vec![left(13.0), TabStop { pos: 60.0, align: TabAlign::Clear, leader: TabLeader::None }]);
+        }
+    }
+    run(&mut s, "references.updateToc", json!({}));
+    check(&mut s, "style stop cleared", own_stop);
+    // A hanging indent past the number, and a style stop of its own, do: no stop is added.
+    let own = TabStop { pos: 60.0, align: TabAlign::Left, leader: TabLeader::None };
+    let s = numbered_toc(|st| {
+        let toc1 = st.get_mut("TOC1").unwrap();
+        toc1.para.indent_left = Some(30.0);
+        toc1.para.indent_first = Some(-30.0);
+        st.get_mut("TOC2").unwrap().para.tabs = Some(vec![own]);
+    });
+    for (_, p) in toc_entries(&s) {
+        let lefts: Vec<f32> = p.props.tabs.iter().flatten().filter(|t| t.align == TabAlign::Left).map(|t| t.pos).collect();
+        assert!(lefts.is_empty() || lefts == [own.pos], "{:?}: inferred left stops {lefts:?}", p.plain_text());
+    }
+}
+
 /// A heading above the TOC keeps its index when the entries go in below it, so its page is read
 /// where it is, not `entries` blocks further down.
 #[test]
@@ -8965,6 +9114,102 @@ fn styles_apply_multi_paragraph_selection() {
     for i in 0..3 {
         assert_eq!(para_style(&s, i), None, "paragraph {i}");
     }
+}
+
+/// #8350: character and paragraph params must not silently ignore a misspelled field.
+#[test]
+fn command_props_refuse_unknown_fields() {
+    use wordcraft_doc::props::Align;
+
+    let mut s = s();
+    let mark_bold = |s: &Session| s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props_of_char(0).bold;
+
+    // format.set: preset a value, then a bad key must fail before applying its new value.
+    run(&mut s, "format.set", json!({"props": {"bold": false}}));
+    assert_eq!(mark_bold(&s), Some(false));
+    let r = s.run("format.set", &json!({"props": {"bold": true, "bogus": 1}}));
+    assert!(matches!(&r, Err(crate::CmdError::Params(e)) if e.contains("bogus")), "{r:?}");
+    assert_eq!(mark_bold(&s), Some(false), "the bad command applied nothing");
+
+    // para.set: the same, on a paragraph property.
+    run(&mut s, "para.set", json!({"props": {"align": "left"}}));
+    let align = |s: &Session| s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.align;
+    assert_eq!(align(&s), Some(Align::Left));
+    let r = s.run("para.set", &json!({"props": {"align": "center", "levle": 1}}));
+    assert!(matches!(&r, Err(crate::CmdError::Params(e)) if e.contains("levle")), "{r:?}");
+    assert_eq!(align(&s), Some(Align::Left), "the bad command applied nothing");
+
+    // Valid fields still work. A known null is accepted and leaves the current value alone.
+    run(&mut s, "format.set", json!({"props": {"bold": true}}));
+    assert_eq!(mark_bold(&s), Some(true));
+    run(&mut s, "format.set", json!({"props": {"bold": null}}));
+    assert_eq!(mark_bold(&s), Some(true), "null does not clear the direct bold");
+    run(&mut s, "para.set", json!({"props": {"align": null}}));
+    assert_eq!(align(&s), Some(Align::Left), "null does not clear the alignment");
+
+    // `props` is still required where it was required.
+    let r = s.run("format.set", &json!({}));
+    assert!(matches!(&r, Err(crate::CmdError::Params(e)) if e.contains("props")), "{r:?}");
+}
+
+/// #8350: style and table-style params must not silently ignore a misspelled field.
+#[test]
+fn style_props_refuse_unknown_fields() {
+    use wordcraft_doc::props::Align;
+
+    let mut s = s();
+
+    // styles.modify: both maps are checked, and a bad para after a valid chr leaves the style alone.
+    let normal = s.doc.styles.get("Normal").cloned().expect("Normal");
+    for params in [
+        json!({"style": "Normal", "chr": {"bold": true, "bogus": 1}}),
+        json!({"style": "Normal", "para": {"align": "center", "bogus": 1}}),
+        json!({"style": "Normal", "chr": {"bold": true}, "para": {"align": "center", "bogus": 1}}),
+    ] {
+        let r = s.run("styles.modify", &params);
+        assert!(matches!(&r, Err(crate::CmdError::Params(e)) if e.contains("bogus")), "{params}: {r:?}");
+    }
+    let after = s.doc.styles.get("Normal").expect("Normal");
+    assert_eq!((after.chr.bold, after.para.align), (normal.chr.bold, normal.para.align), "the failed calls changed nothing");
+
+    // Table styles: table.newStyle and table.modifyStyle both parse `para` through the same edit.
+    let r = s.run("table.newStyle", &json!({"name": "Bogus", "apply": false, "para": {"align": "center", "bogus": 1}}));
+    assert!(matches!(&r, Err(crate::CmdError::Params(e)) if e.contains("bogus")), "{r:?}");
+    assert!(s.doc.styles.find("Bogus").is_none(), "the bad newStyle added nothing");
+    let table = s.doc.styles.get("TableGrid").cloned().expect("the default Table Grid style");
+    let r = s.run("table.modifyStyle", &json!({"style": "Table Grid", "para": {"align": "center", "bogus": 1}}));
+    assert!(matches!(&r, Err(crate::CmdError::Params(e)) if e.contains("bogus")), "{r:?}");
+    let after = s.doc.styles.get("TableGrid").expect("TableGrid");
+    assert_eq!((after.chr.bold, after.para.align), (table.chr.bold, table.para.align), "the failed modifyStyle changed nothing");
+
+    // A valid call still works.
+    run(&mut s, "styles.modify", json!({"style": "Normal", "chr": {"bold": true}, "para": {"align": "center"}}));
+    let normal = s.doc.styles.get("Normal").expect("Normal");
+    assert_eq!((normal.chr.bold, normal.para.align), (Some(true), Some(Align::Center)));
+}
+
+/// #8350: the props reader refuses an unknown non-null key, accepts known nulls and renamed
+/// fields, and ignores an unknown null (the documented limitation).
+#[test]
+fn props_reader_refuses_unknown_keys() {
+    use crate::p;
+    use wordcraft_doc::props::{CharProps, ParaProps};
+
+    let read: CharProps = p::props(&json!({"props": {"bold": true}}), "props").unwrap().unwrap();
+    assert_eq!(read.bold, Some(true));
+
+    let r = p::props::<CharProps>(&json!({"props": {"bold": true, "bogus": 1}}), "props");
+    assert!(matches!(&r, Err(crate::CmdError::Params(e)) if e.contains("bogus")), "{r:?}");
+
+    let read: CharProps = p::props(&json!({"props": {"bold": null}}), "props").unwrap().unwrap();
+    assert_eq!(read.bold, None, "a known null deserializes to None");
+
+    let read: CharProps = p::props(&json!({"props": {"bold": true, "bogus": null}}), "props").unwrap().unwrap();
+    assert_eq!(read.bold, Some(true), "an unknown null is ignored");
+
+    // The renamed paragraph fields round-trip under their wire names.
+    let read: ParaProps = p::props(&json!({"props": {"autoSpaceDE": true, "autoSpaceDN": false}}), "props").unwrap().unwrap();
+    assert_eq!((read.auto_space_de, read.auto_space_dn), (Some(true), Some(false)));
 }
 
 /// #9203: `styles.modify` rejects unknown keys in `para` and `chr` (such as snake_case names)
@@ -17333,7 +17578,7 @@ fn copied_paragraph_formatting_carries_no_tracked_changes() {
     let f = s.sel.focus.clone();
     assert!(s.doc.para_at(&f).unwrap().props.fmt_change.is_some(), "the source paragraph has a tracked formatting change");
     run(&mut s, "edit.copyFormat", json!({}));
-    let (_, para) = s.copied_format.clone().unwrap();
+    let (_, Some(para)) = s.copied_format.clone().unwrap() else { panic!("a whole source paragraph captures its properties") };
     assert!(para.fmt_change.is_none() && para.num_change.is_none());
     run(&mut s, "select.text", json!({"text": "two"}));
     run(&mut s, "edit.pasteFormat", json!({}));
