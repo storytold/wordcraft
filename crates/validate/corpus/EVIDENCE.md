@@ -597,8 +597,10 @@ and unit-qualified coordinate measures are preserved.
 - **Oracle and verdict axis:** Windows Word, probe v2, binary open verdicts (a measured
   REFUSE means Word fails to open the file cleanly with `0x800A16A0`; every refusal in the
   law trial was re-probed in Tranche A with zero flips, and every refusal in the boundary,
-  top-up, `RESULTS2`, `RESULTS3`, `RESULTS4`, `RESULTS5`, and `RESULTS6` campaigns was confirmed in a second
-  independent fresh Word session with zero flips). No Mac or Word-for-the-web baseline is cited here.
+  top-up, `RESULTS2`, `RESULTS3`, `RESULTS4`, `RESULTS5`, and `RESULTS6` (boundary-probes
+  campaign record `RESULTS6.md`, two fresh Windows-oracle sessions) campaigns was confirmed in a
+  second independent fresh Word session with zero flips). No Mac or Word-for-the-web baseline is
+  cited here.
 - **Measurement campaigns:**
   - `[T]` Law trial: 61 fixtures on `dcterms:modified` (16 OPEN, 45 REFUSE).
   - `[A]` Tranche A finish sweep (43 fixtures, including `[A §6]` 14-form `dcterms:created` suite).
@@ -638,15 +640,21 @@ and unit-qualified coordinate measures are preserved.
     `+13:01` (`+781`), `+13:60` (`+840`), `+13:61` (`+841`), `+14:00` (`+840`), `+14:01` (`+841`),
     `+15:00` (`+900`), and `-12:61` (`-781`), `-13:00` (`-780`), `-13:61` (`-841`), `-14:00`
     (`-840`), `-14:01` (`-841`), `-15:00` (`-900`).
-  - `RESULTS6` window-edge dot-fraction × colon-offset campaign (2026-12-08 EST / 2026-12-09 UTC,
-    two independent fresh Word sessions, 11 rows per session = 9 cells `H01–H09` + canonical and
-    sentinel controls, zero flips — 3 OPEN, 6 REFUSE including `.1+25:00` refusal control):
-    directly bracketed both edges of the `[-720, +780]` total-minutes window on the 1-digit
-    dot-fraction branch on `dcterms:modified` — `.1-12:00` (`-720`), `.1+13:00` (`+780`), and
-    `.1+12:60` (`+780`) OPEN; `.1-12:01` (`-721`), `.1-11:61` (`-721`), `.1-12:59` (`-779`),
-    `.1-12:60` (`-780`), and `.1+12:61` (`+781`) REFUSE (`0x800A16A0`), with minute-overflow
-    spellings matching canonical spellings at equal totals in all four tested edge pairs
-    (`-11:61` ≡ `-12:01`, `-12:60` ≡ `-13:00`, `+12:60` ≡ `+13:00`, `+12:61` ≡ `+13:01`).
+  - `RESULTS6` window-edge dot-fraction × colon-offset campaign (boundary-probes campaign record
+    `RESULTS6.md`, two fresh Windows-oracle sessions `verdicts2-run1-20261209-edge.jsonl` /
+    `verdicts2-run2-20261209-edge.jsonl`, manifest `manifest-edge.json`, 2026-12-08 EST /
+    2026-12-09 UTC, 11 rows per session = 9 cells `H01–H09` + canonical and sentinel controls,
+    zero flips — 3 OPEN, 6 REFUSE including `.1+25:00` refusal control `H09`): directly bracketed
+    both edges of the `[-720, +780]` total-minutes window on the 1-digit dot-fraction branch on
+    `dcterms:modified` — `.1-12:00` (`-720`, `H01`), `.1+13:00` (`+780`, `H06`), and `.1+12:60`
+    (`+780`, `H07`) OPEN; `.1-12:01` (`-721`, `H02`), `.1-11:61` (`-721`, `H03`), `.1-12:59`
+    (`-779`, `H04`), `.1-12:60` (`-780`, `H05`), and `.1+12:61` (`+781`, `H08`) REFUSE
+    (`0x800A16A0`), with minute-overflow spellings matching canonical spellings at equal totals
+    across all four tested edge pairs: `-11:61` ≡ `-12:01` at `-721` (`RESULTS6`), `+12:60` ≡
+    `+13:00` at `+780` (`RESULTS6`), `-12:60` ≡ `-13:00` at `-780` (`RESULTS5`+`RESULTS6`:
+    `.1-12:60` in `RESULTS6` `H05`, canonical `.1-13:00` in `RESULTS5` `G09`), and `+12:61` ≡
+    `+13:01` at `+781` (`RESULTS5`+`RESULTS6`: `.1+12:61` in `RESULTS6` `H08` and `RESULTS5`
+    `G01`, canonical `.1+13:01` in `RESULTS5` `G02`).
 - **Part selection, scoping, and siblings (measured `[B37–39]`):** Word selects the
   core-properties part through the package-level `core-properties` relationship in `_rels/.rels`
   (`http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties`), not
@@ -709,20 +717,20 @@ and unit-qualified coordinate measures are preserved.
   and unevaluated external or internal DOCTYPE subsets, which retain prefix refusals while
   marking coverage incomplete).
 
-### `dcterms:modified` — measured OPENS (43 campaign rows: 16 `[T]` + 24 post-trial + 2 `[G]` + 1 `[H]`, plus `[CTRL]`)
+### `dcterms:modified` — measured OPENS (48 campaign rows: 16 `[T]` + 24 post-trial + 2 `[G]`/`RESULTS2` + 1 `[H]`/`RESULTS3` + 1 `RESULTS4` + 1 `RESULTS5` + 3 `RESULTS6` [boundary-probes campaign record `RESULTS6.md`, two fresh Windows-oracle sessions]; 47 distinct literal inputs — `RESULTS5` `G14` repeats `RESULTS4` `F16` `2024-01-15T10:30:00.1+05:00`; plus canonical/sentinel controls)
 
 | Category | Measured cells and probed support | Sources |
 |---|---|---|
 | Canonical & reduced precision | `2026-12-02T15:04:05Z`, `2026-12-02T15:04:05` (no timezone), `2026-12-02` (date-only), `2024-02-29` (date-only leap day), `2024-02-29T15:04:05Z`, `9999-12-31T23:59:59Z`, `2026` (year-only), `2026-12` (year-month), `15:04:05Z` (time-only) | `[T]`, `[B10-control]`, `[CTRL]` |
 | Fractions with `Z` | 1, 2, 3, 4, 5, 6, 7, 8 digits (`<=8` open, separate cliff from no-timezone) | `[T]` (3, 6), `[B]` (1, 2, 4, 5, 7, 8) |
 | Fractions with no timezone | 6, 7, 8, 9 digits measured open (6–9 open; cliff is one digit later than `Z`; 1–5 digits unprobed and emit no finding) | `[A]` (6), `[Top-up 2026-12-04]` (7, 8), `[H12]` (9) |
-| Fractions with positive colon offset | 1, 2, 3 digits at `+02:00` (`<=3` open), plus 1 digit at `+05:00` (clean-carrier control) and at the `+780`-minute positive window edge `+13:00` and `+12:60` (minute-overflow spelling) | `[T]` (3), `[B/T+]` (1, 2), `RESULTS4`, `RESULTS5`, `RESULTS6` (`H06–H07`) |
-| Fractions with negative colon offset | 1, 2, 3 digits at `-05:00` (`<=3` open), plus 1 digit at the `-720`-minute negative window edge `-12:00` | `[F: R1–R3]`, `[A]` (3), `RESULTS6` (`H01`) |
+| Fractions with positive colon offset | 1, 2, 3 digits at `+02:00` (`<=3` open), plus 1 digit at `+05:00` (clean-carrier control) and at the `+780`-minute positive window edge `+13:00` and `+12:60` (minute-overflow spelling) | `[T]` (3), `[B/T+]` (1, 2), `RESULTS4` (`F16`), `RESULTS5` (`G14`), `RESULTS6` (`H06–H07`, boundary-probes campaign record `RESULTS6.md`, two fresh Windows-oracle sessions) |
+| Fractions with negative colon offset | 1, 2, 3 digits at `-05:00` (`<=3` open), plus 1 digit at the `-720`-minute negative window edge `-12:00` | `[F: R1–R3]`, `[A]` (3), `RESULTS6` (`H01`, boundary-probes campaign record `RESULTS6.md`, two fresh Windows-oracle sessions) |
 | Colon offsets in `[-12:00, +13:00]` | Total offset minutes in `-720..=+780` inclusive; probed support: `+00:00`, `+02:00`, `+03:00`, `+07:00`, `+10:00`, `+13:00`, `-00:00`, `-01:00`, `-05:00`, `-12:00`. Interior hours do not range-check 2-digit minutes: `+02:60`, `+02:99` open | `[T]`, `[A]`, `[T+]`, `[N]` |
 | Compact offset | `+0200` only (other compact spellings are unprobed beyond `+2500` refuse) | `[T]` |
 | Time-only numeric offset & dot fractions | `15:04:05+02:00` (in-range colon offset `[G87]`), `15:04:05.123Z` (`[G89]`), `15:04:05.123456789Z` (`[B30]`) open; time-only does not share the datetime fraction cliff and is tabulated separately | `[B30]`, `[G87]`, `[G89]` |
 
-### `dcterms:modified` — measured REFUSES (196 campaign rows: 45 `[T]` + 57 post-trial + 74 `[G]` + 20 `[H]`; 193 distinct inputs — three cross-campaign duplicates: `G34` repeats `[A]` 2-space newline wrapper, `H01` repeats `[B]` 10-digit `Z`, `H02` repeats `G47` 11-digit `Z`)
+### `dcterms:modified` — measured REFUSES (231 campaign rows: 45 `[T]` + 57 post-trial + 74 `[G]`/`RESULTS2` + 20 `[H]`/`RESULTS3` + 15 `RESULTS4` + 14 `RESULTS5` + 6 `RESULTS6` [boundary-probes campaign record `RESULTS6.md`, two fresh Windows-oracle sessions]; 227 distinct literal inputs — four cross-campaign exact-string duplicates: `RESULTS2` `G34` repeats `[A]` 2-space newline wrapper, `RESULTS3` `H01` repeats `[B]` 10-digit `Z`, `RESULTS3` `H02` repeats `RESULTS2` `G47` 11-digit `Z`, `RESULTS5` `G15` repeats `RESULTS4` `F05` `2024-01-15T10:30:00.1+25:00`)
 
 | Reason leaf | Measured cells, probed support, and explicit extrapolations | Sources |
 |---|---|---|
@@ -732,7 +740,7 @@ and unit-qualified coordinate measures are preserved.
 | `calendar` | Year `0000` (`[G10–11]`), month `00`/`13` (`[G07–09]`), day `00`/`32` (`[G04–06]`) on datetime; Feb 29 in any non-leap year under the Gregorian leap-year rule on datetime (`1900`, `2023`, `2025`, `2026`, `2100` `[B, G12–14]`) and date-only (`1900`, `2025`, `2026` `[B3, G15–16]`); Feb 30 on datetime (`[T, G02–03]`) and date-only (`[G17]`); Apr 31 on datetime (`[B, G01]`) and date-only (`[G18]`); year-month `0000-MM`, `YYYY-00`, `YYYY-13` (`[B, G50–52]`) | `[T]`, `[B]`, `[B3]`, `[G01–18]`, `[G50–52]` |
 | `time-range` | Hour `24:00:00`, hour `25` (`[G20–21]`), hour `26` (`[G22]`), minute `60` (`[G23]`), second `60` (incl. leap second `23:59:60`, `[G24]`), second `61` (`[G25]`) on canonical UTC datetime; time-only `25:04:05+02:00` (`[B28]`) | `[T]`, `[B]`, `[B28]`, `[G20–25]` |
 | `fraction` | **Dot + `Z`:** `>=9` digits refuse — **measured at 9, 10, 11, 12, 13, 16 digits with no falloff at sampled lengths through 16** (`[T]`, `[B]`, `[G47]`, `[H01–05]`; 14–15 and `>16` up to the 256-byte cap are explicit length-persistence extrapolations). **Dot + no timezone:** `>=10` digits refuse (separate cliff, one digit later than `Z`) — **measured at 10 and 16 digits with no falloff at sampled lengths through 16** (`[H13–14]`; 11–15 and `>16` up to the 256-byte cap are explicit length-persistence extrapolations). **Dot + in-range colon offset (`-12:00..=+13:00`):** `>=4` digits refuse — **measured at 4–11 and 16 digits for both `+02:00` and `-05:00` with no falloff at sampled lengths through 16** (`[F: R4–R5]`, `[A]`, `[Top-up 2026-12-04]`, `[G37–40]`, `[H06–11]`), plus 6 digits at `+02:60`/`+02:99` and 4 digits at `+13:00`/`-12:00` (`[G48–49]`; 12–15, `>16` up to the 256-byte cap, and in-range colon offsets `-12:00..=+13:00` across `>=4` digits are explicitly disclosed below). **Comma + `Z`:** refuses at every measured digit count on both carriers — datetime **measured at 1, 2, 3, 4, 9 digits** (`[T]`, `[G26–29]`) and time-only **measured at 1, 2, 3, 9 digits** (`[G88]`, `[H19–21]`; intermediate counts and `>9` up to the 256-byte cap are explicit length-persistence extrapolations). **Trailing dot:** `.Z` (`[T]`). | `[T]`, `[A]`, `[B]`, `[F: R4–R5]`, `[Top-up 2026-12-04]`, `[G26–29]`, `[G37–40]`, `[G47–49]`, `[G88]`, `[H01–11]`, `[H13–14]`, `[H19–21]` |
-| `timezone` | Lowercase `z`, `UTC`, `GMT`, `ZZ`, `+02`, `+2:00`, `+2500`, `+02:100`, `+99:99`; separated bare-datetime out-of-range colon offsets (`+13:01..=+26:39` i.e. `(hh == 13 && mm >= 1) \|\| hh >= 14` with total `<= +1599` min, and `-25:00..=-12:01` i.e. `(hh == 12 && mm >= 1) \|\| hh >= 13` with total `>= -1500` min; probed at `+13:01`, `+13:30`, `+13:45`, `+13:59`, `+14:00`, `+14:59`, `+15:00`, `+24:00`, `+25:00`, `+25:99`, `+26:00`, `+26:30` `[G45]`, `+26:39` `[G46]`, `-12:01`, `-12:30`, `-12:59`, `-13:00`, `-13:59`, `-14:00`, `-20:00`, `-25:00`; on bare datetimes, unseparated carry-over spellings `+12:61..=+12:99` and `-11:61..=-11:99` abstain); **dot fraction + lowercase `z`:** refuses at every positive digit count — **measured at 1, 2, 3, 7, 8, 9, 16 digits with no falloff at sampled lengths through 16** (`[A/B]`, `[G41–42]`, `[H15–18]`; intermediate counts and `>16` up to the 256-byte cap are explicit length-persistence extrapolations); **dot fraction + out-of-range colon offset:** total-minutes window `[-720, +780]` (computed as `sign × (60·hh + mm)`, maximum magnitude `±6039` at `±99:99`); any colon offset outside `[-720, +780]` refuses across all positive digit counts up to the 256-byte cap. **Edges directly measured and bracketed on the 1-digit branch (`RESULTS6`):** `-720` opens (`.1-12:00`) / `-721` refuses (`.1-12:01`, `.1-11:61`); `+780` opens (`.1+13:00`, `.1+12:60`) / `+781` refuses (`.1+12:61`, `.1+13:01`). **Discrete measured refusal totals** (two fresh Word sessions, zero flips): **positive (11 totals):** `+781` (`+12:61`, `+13:01`), `+840` (`+13:60`, `+14:00`), `+841` (`+13:61`, `+14:01`), `+900` (`+15:00`), `+1499` (`+24:59`), `+1500` (`+25:00` at fraction lengths 1, 2, 3, 4, 5, 7, 8), `+1501` (`+25:01`), `+1561` (`+25:61`), `+1599` (`+26:39`), `+1600` (`+26:40`), `+6039` (`+99:99`); **negative (11 totals):** `-721` (`-12:01`, `-11:61`), `-779` (`-12:59`), `-780` (`-12:60`, `-13:00`), `-781` (`-12:61`), `-840` (`-14:00`), `-841` (`-13:61`, `-14:01`), `-900` (`-15:00`), `-1500` (`-25:00`), `-1501` (`-25:01`), `-1599` (`-26:39`), `-6039` (`-99:99`) (`[A/B]`, `[G43–44]`, `RESULTS4`, `RESULTS5`, `RESULTS6`). **Interpolation gaps** (every unmeasured span of totals between bounding measured refusals, with no opening found at any sampled out-of-window total): positive `+782..=+839`, `+842..=+899`, `+901..=+1498`, `+1502..=+1560`, `+1562..=+1598`, `+1601..=+6038`; negative `-722..=-778`, `-782..=-839`, `-842..=-899`, `-901..=-1499` (with `-1500` `.1-25:00` as measured endpoint), `-1502..=-1598`, `-1600..=-6038` (see item `(6)` below for full details); reduced precision with timezone (`2026Z`, `2026-12Z`, `2026-12+02:00`, `2026-12-05:00` `[B27]`, `2026-12-02Z`, `2026-12-02z`, `2026-12-02+02:00`, `2026-12-02+0200` `[B25]`); time-only lowercase `z` for any valid time (`[B29, G30–32]`) | `[T]`, `[A]`, `[B]`, `[B25]`, `[B27]`, `[B29]`, `[T+]`, `[N]`, `[F]`, `[M]`, `[G30–32]`, `[G41–46]`, `[H15–18]`, `RESULTS4`, `RESULTS5`, `RESULTS6` |
+| `timezone` | Lowercase `z`, `UTC`, `GMT`, `ZZ`, `+02`, `+2:00`, `+2500`, `+02:100`, `+99:99`; separated bare-datetime out-of-range colon offsets (`+13:01..=+26:39` i.e. `(hh == 13 && mm >= 1) \|\| hh >= 14` with total `<= +1599` min, and `-25:00..=-12:01` i.e. `(hh == 12 && mm >= 1) \|\| hh >= 13` with total `>= -1500` min; probed at `+13:01`, `+13:30`, `+13:45`, `+13:59`, `+14:00`, `+14:59`, `+15:00`, `+24:00`, `+25:00`, `+25:99`, `+26:00`, `+26:30` `[G45]`, `+26:39` `[G46]`, `-12:01`, `-12:30`, `-12:59`, `-13:00`, `-13:59`, `-14:00`, `-20:00`, `-25:00`; on bare datetimes, unseparated carry-over spellings `+12:61..=+12:99` and `-11:61..=-11:99` abstain); **dot fraction + lowercase `z`:** refuses at every positive digit count — **measured at 1, 2, 3, 7, 8, 9, 16 digits with no falloff at sampled lengths through 16** (`[A/B]`, `[G41–42]`, `[H15–18]`; intermediate counts and `>16` up to the 256-byte cap are explicit length-persistence extrapolations); **dot fraction + out-of-range colon offset:** total-minutes window `[-720, +780]` (computed as `sign × (60·hh + mm)`, maximum magnitude `±6039` at `±99:99`); any colon offset outside `[-720, +780]` refuses across all positive digit counts up to the 256-byte cap. **Edges directly measured and bracketed on the 1-digit branch (`RESULTS6` — boundary-probes campaign record `RESULTS6.md`, two fresh Windows-oracle sessions — and `RESULTS5`+`RESULTS6` for cross-campaign canonical pairs):** `-720` opens (`.1-12:00`, `RESULTS6`) / `-721` refuses (`.1-12:01`, `.1-11:61`, `RESULTS6`); `-780` refuses across both spellings (`.1-12:60` `RESULTS6` ≡ `.1-13:00` `RESULTS5`, `RESULTS5`+`RESULTS6`); `+780` opens (`.1+13:00`, `.1+12:60`, `RESULTS6`) / `+781` refuses across both spellings (`.1+12:61` `RESULTS6`/`RESULTS5` ≡ `.1+13:01` `RESULTS5`, `RESULTS5`+`RESULTS6`). **Discrete measured refusal totals** (two fresh Word sessions, zero flips): **positive (11 totals):** `+781` (`+12:61` `RESULTS5`+`RESULTS6`, `+13:01` `RESULTS5`), `+840` (`+13:60`, `+14:00`), `+841` (`+13:61`, `+14:01`), `+900` (`+15:00`), `+1499` (`+24:59`), `+1500` (`+25:00` at fraction lengths 1, 2, 3, 4, 5, 7, 8), `+1501` (`+25:01`), `+1561` (`+25:61`), `+1599` (`+26:39`), `+1600` (`+26:40`), `+6039` (`+99:99`); **negative (11 totals):** `-721` (`-12:01`, `-11:61`), `-779` (`-12:59`), `-780` (`-12:60` `RESULTS6`, `-13:00` `RESULTS5`; `RESULTS5`+`RESULTS6`), `-781` (`-12:61`), `-840` (`-14:00`), `-841` (`-13:61`, `-14:01`), `-900` (`-15:00`), `-1500` (`-25:00`), `-1501` (`-25:01`), `-1599` (`-26:39`), `-6039` (`-99:99`) (`[A/B]`, `[G43–44]`, `RESULTS4`, `RESULTS5`, `RESULTS6` [boundary-probes campaign record `RESULTS6.md`, two fresh Windows-oracle sessions]). **Interpolation gaps** (every unmeasured span of totals between bounding measured refusals, with no opening found at any sampled out-of-window total): positive `+782..=+839`, `+842..=+899`, `+901..=+1498`, `+1502..=+1560`, `+1562..=+1598`, `+1601..=+6038`; negative `-722..=-778`, `-782..=-839`, `-842..=-899`, `-901..=-1499` (with `-1500` `.1-25:00` as measured endpoint), `-1502..=-1598`, `-1600..=-6038` (see item `(6)` below for full details); reduced precision with timezone (`2026Z`, `2026-12Z`, `2026-12+02:00`, `2026-12-05:00` `[B27]`, `2026-12-02Z`, `2026-12-02z`, `2026-12-02+02:00`, `2026-12-02+0200` `[B25]`); time-only lowercase `z` for any valid time (`[B29, G30–32]`) | `[T]`, `[A]`, `[B]`, `[B25]`, `[B27]`, `[B29]`, `[T+]`, `[N]`, `[F]`, `[M]`, `[G30–32]`, `[G41–46]`, `[H15–18]`, `RESULTS4`, `RESULTS5`, `RESULTS6` (boundary-probes campaign record `RESULTS6.md`, two fresh Windows-oracle sessions) |
 | `nested-child` | Nested child element inside `dcterms:modified` at any text length: 300 digits + `<probe:child/>` (`[G83]`), canonical text + `<probe:child/>` (`[G84]`), `<probe:child/>` only (`[G85]`) | `[G83–85]` |
 | `overlong` | Text value truncated past the scanner's 256-byte capture budget inside `dcterms:modified`: measured refusing in Word at 300 ASCII bytes (`[G82]`) and 280 ASCII bytes (`[G86]`, canonical prefix + 260 trailing digits), with no 256-byte Open / 257-byte Refuse Word bracket; the exact `>256`-byte cutoff (running before lexical grading regardless of ASCII/non-ASCII content) is verified in Rust | `[G82]`, `[G86]` |
 
@@ -812,23 +820,30 @@ and unit-qualified coordinate measures are preserved.
     `sign × (60·hh + mm)` (so `±99:99` totals `±6039`), and any colon offset whose total minutes
     fall outside the `[-720, +780]` window refuses as `timezone` across all positive digit counts
     up to the 256-byte cap. Both window edges are directly measured and bracketed on the same
-    1-digit dot-fraction branch (`RESULTS6`, two independent fresh Word sessions, zero flips):
-    `-720` opens (`.1-12:00`) and `-721` refuses (`.1-12:01`, `.1-11:61`); `+780` opens in both
-    canonical and minute-overflow spellings (`.1+13:00`, `.1+12:60`) and `+781` refuses in both
-    spellings (`.1+12:61`, `.1+13:01`), with minute-overflow spellings matching canonical spellings
-    at equal totals across all four tested edge pairs (`-11:61` ≡ `-12:01`, `-12:60` ≡ `-13:00`,
-    `+12:60` ≡ `+13:00`, `+12:61` ≡ `+13:01`). Measured refusals across `[A/B]`, `[G43–44]`,
-    `RESULTS4`, `RESULTS5`, and `RESULTS6` (every cell confirmed in two independent fresh Word
-    sessions, zero flips) are discrete samples at 11 positive totals — `+781` (`+12:61`, `+13:01`),
-    `+840` (`+13:60`, `+14:00`), `+841` (`+13:61`, `+14:01`), `+900` (`+15:00`), `+1499`
-    (`+24:59`), `+1500` (`+25:00` at fraction lengths 1, 2, 3, 4, 5, 7, 8), `+1501` (`+25:01`),
-    `+1561` (`+25:61`), `+1599` (`+26:39`), `+1600` (`+26:40`), and `+6039` (`+99:99`) — and 11
-    negative totals — `-721` (`-12:01`, `-11:61`), `-779` (`-12:59`), `-780` (`-12:60`, `-13:00`),
-    `-781` (`-12:61`), `-840` (`-14:00`), `-841` (`-13:61`, `-14:01`), `-900` (`-15:00`), `-1500`
-    (`-25:00`), `-1501` (`-25:01`), `-1599` (`-26:39`), and `-6039` (`-99:99`). No span of totals
-    is claimed to be measured wholesale; every span with no measured sample is an explicit
-    interpolation between its bounding measured refusal samples (with no opening found at any
-    sampled out-of-window total):
+    1-digit dot-fraction branch (`RESULTS6`, boundary-probes campaign record `RESULTS6.md`, two
+    fresh Windows-oracle sessions, zero flips, joined with `RESULTS5` for the canonical matches at
+    `-780` and `+781`): `-720` opens (`.1-12:00`, `RESULTS6`) and `-721` refuses (`.1-12:01`,
+    `.1-11:61`, `RESULTS6`); `+780` opens in both canonical and minute-overflow spellings
+    (`.1+13:00`, `.1+12:60`, `RESULTS6`) and `+781` refuses in both spellings (`.1+12:61` in
+    `RESULTS6` and `RESULTS5`; canonical `.1+13:01` in `RESULTS5`, i.e. `RESULTS5`+`RESULTS6`),
+    with minute-overflow spellings matching canonical spellings at equal totals across all four
+    tested edge pairs: `-11:61` ≡ `-12:01` at `-721` (`RESULTS6`), `+12:60` ≡ `+13:00` at `+780`
+    (`RESULTS6`), `-12:60` ≡ `-13:00` at `-780` (`RESULTS5`+`RESULTS6`: `.1-12:60` in `RESULTS6`,
+    canonical `.1-13:00` in `RESULTS5`), and `+12:61` ≡ `+13:01` at `+781` (`RESULTS5`+`RESULTS6`:
+    `.1+12:61` in `RESULTS6` and `RESULTS5`, canonical `.1+13:01` in `RESULTS5`). Measured refusals
+    across `[A/B]`, `[G43–44]`, `RESULTS4`, `RESULTS5`, and `RESULTS6` (boundary-probes campaign
+    record `RESULTS6.md`, two fresh Windows-oracle sessions; every cell confirmed in two
+    independent fresh Word sessions, zero flips) are discrete samples at 11 positive totals —
+    `+781` (`+12:61` `RESULTS5`+`RESULTS6`, `+13:01` `RESULTS5`), `+840` (`+13:60`, `+14:00`),
+    `+841` (`+13:61`, `+14:01`), `+900` (`+15:00`), `+1499` (`+24:59`), `+1500` (`+25:00` at
+    fraction lengths 1, 2, 3, 4, 5, 7, 8), `+1501` (`+25:01`), `+1561` (`+25:61`), `+1599`
+    (`+26:39`), `+1600` (`+26:40`), and `+6039` (`+99:99`) — and 11 negative totals — `-721`
+    (`-12:01`, `-11:61`), `-779` (`-12:59`), `-780` (`-12:60` `RESULTS6`, `-13:00` `RESULTS5`;
+    `RESULTS5`+`RESULTS6`), `-781` (`-12:61`), `-840` (`-14:00`), `-841` (`-13:61`, `-14:01`),
+    `-900` (`-15:00`), `-1500` (`-25:00`), `-1501` (`-25:01`), `-1599` (`-26:39`), and `-6039`
+    (`-99:99`). No span of totals is claimed to be measured wholesale; every span with no measured
+    sample is an explicit interpolation between its bounding measured refusal samples (with no
+    opening found at any sampled out-of-window total):
       - **Positive interpolation gaps:** `+782..=+839` (between `+781` and `+840`), `+842..=+899`
         (between `+841` and `+900`), `+901..=+1498` (between `+900` and `+1499`), `+1502..=+1560`
         (between `+1501` and `+1561`), `+1562..=+1598` (between `+1561` and `+1599`), and
@@ -839,7 +854,8 @@ and unit-qualified coordinate measures are preserved.
         `-1501` and `-1599`), and `-1600..=-6038` (between `-1599` and `-6039`).
     Unsampled alternative spellings of measured totals (e.g. `+24:60` at `+1500` or `-24:60` at
     `-1500`) and fraction lengths beyond the sampled lengths (1–5, 7, 8 at `+25:00`; 1 digit at
-    the remaining `RESULTS4`/`RESULTS5`/`RESULTS6` offsets) are extrapolated across all positive
-    digit counts up to the 256-byte cap.
+    the remaining `RESULTS4`/`RESULTS5`/`RESULTS6` [boundary-probes campaign record `RESULTS6.md`,
+    two fresh Windows-oracle sessions] offsets) are extrapolated across all positive digit counts
+    up to the 256-byte cap.
     (7) `modified` all-space length (`"   "` measured) and newline-wrapped space-indent count
     (`0, 2, 4, 8` spaces measured).

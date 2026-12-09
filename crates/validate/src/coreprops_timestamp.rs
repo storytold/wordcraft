@@ -866,8 +866,10 @@ mod tests {
             "2026-12-02T15:04:05.1-14:01",
             "2026-12-02T15:04:05.1234-14:01",
             "2026-12-02T15:04:05.1-15:00",
-            // Interpolated checks (±24:59, ±24:60) & RESULTS4 discrete outer samples
-            // (+1499, +1500, +1501, +1561, +1599, +1600, +6039; -1500, -1501, -1599, -6039; ±99:99 = ±6039)
+            // Outer-region checks: .1+24:59 (+1499) is directly measured in RESULTS4 (F06); .1-24:59 (-1499)
+            // is interpolation; .1+24:60 and .1-24:60 are unsampled spellings of the measured totals ±1500;
+            // remaining entries are RESULTS4 discrete outer samples (+1500, +1501, +1561, +1599, +1600,
+            // +6039; -1500, -1501, -1599, -6039; ±99:99 = ±6039).
             "2026-12-02T15:04:05.1+24:59",
             "2026-12-02T15:04:05.1-24:59",
             "2026-12-02T15:04:05.1+24:60",
