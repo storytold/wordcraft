@@ -136,7 +136,7 @@ impl WordApp {
 
 /// Window features for a followed link on the web: the new page gets no `window.opener` back to
 /// WordCraft's tab and no referrer (#3733).
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg(any(target_arch = "wasm32", test))]
 const NEW_TAB_FEATURES: &str = "noopener,noreferrer";
 
 /// Open a followed link in a new tab. On the web, eframe's `open_url` calls `window.open` without
