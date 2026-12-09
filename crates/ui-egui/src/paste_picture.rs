@@ -99,6 +99,26 @@ pub(crate) fn paste(app: &mut WordApp, allow_bitmap: bool) -> Option<Result<Valu
     Some(r)
 }
 
+/// Replacement edits one selected object, so a native file-list offer must name exactly one
+/// picture. Clipboard text is not a request to read a file. With no file offer, use native pixels.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn replacement_bytes(clip: &ClipboardHandle) -> Result<Option<Vec<u8>>, String> {
+    let pick_one = || tl!("Copy just one picture file to replace the selected picture.").to_string();
+    let files = clip.read_files().map_err(|error| match error {
+        ClipboardError::TooManyFiles { .. } => pick_one(),
+        _ => tl!("Couldn't read the copied file list.").to_string(),
+    })?;
+    match files.as_deref().unwrap_or_default() {
+        [] => bitmap_png(clip),
+        [path] if path.is_absolute() && is_picture_file(path) => {
+            let limit = MAX_FILE_BYTES.min(wordcraft_engine::cmd::paste::MAX_PICTURE_BYTES as u64 / 4 * 3);
+            read_picture_file(path, limit).map(Some).ok_or_else(|| tl!("Couldn't read the copied picture file, or it is too large.").to_string())
+        }
+        [_] => Err(tl!("The copied file is not a supported picture.").to_string()),
+        _ => Err(pick_one()),
+    }
+}
+
 /// Encode the bounded native bitmap through the same path for ordinary and mixed clipboard pastes.
 pub(crate) fn bitmap_png(clip: &ClipboardHandle) -> Result<Option<Vec<u8>>, String> {
     let image = clip.read_image().map_err(|e| match e {

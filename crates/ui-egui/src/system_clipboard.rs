@@ -519,6 +519,47 @@ mod tests {
         assert_eq!(a.session.undo_depth(), undo_before);
     }
 
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn change_picture_from_clipboard_accepts_a_file_manager_copy() {
+        use craft::platform::clipboard::URI_LIST;
+        use wordcraft_engine::cmd::objects::selected;
+        let path = std::env::temp_dir().join(format!("wordcraft-clipboard-change-{}-рисунок.PNG", std::process::id()));
+        let png = paste_picture::png_from_rgba(4, 8, vec![192; 4 * 8 * 4]).unwrap();
+        std::fs::write(&path, &png).unwrap();
+        let file = format!("file://{}\r\n", path.display());
+        let copy = Flavor::new(URI_LIST, file.as_bytes().to_vec());
+        let mut a = app_holding(&[copy.clone(), Flavor::text(path.to_string_lossy().as_ref())]);
+        let original = insert_existing_picture(&mut a);
+        let pos = selected(&a.session).unwrap().0;
+        let depth = a.session.undo_depth();
+        a.run("ui.changePictureFromClipboard", json!({})).unwrap();
+        let (after, picture) = selected(&a.session).unwrap();
+        assert_eq!(after, pos);
+        let wordcraft_doc::para::InlineObject::Image { media, w, h, alt, .. } = picture else { panic!("expected picture") };
+        assert_eq!(a.session.doc.media[&media].as_slice(), png.as_slice());
+        assert_eq!(alt, "Original description");
+        assert_eq!(h, 2.0 * w);
+        assert_eq!(a.session.undo_depth(), depth + 1);
+        a.run("edit.undo", json!({})).unwrap();
+        assert_eq!(a.selected_picture_media().as_deref(), Some(original.as_str()));
+
+        // Plain text, multiple files, and a file that has disappeared must not replace it.
+        for flavor in [
+            Flavor::text(path.to_string_lossy().as_ref()),
+            Flavor::new(URI_LIST, file.repeat(2).into_bytes()),
+            Flavor::new(URI_LIST, format!("file://{}-missing.png\r\n", path.display()).into_bytes()),
+        ] {
+            let mut a = app_holding(&[flavor]);
+            let original = insert_existing_picture(&mut a);
+            let depth = a.session.undo_depth();
+            assert!(a.run("ui.changePictureFromClipboard", json!({})).is_err());
+            assert_eq!(a.selected_picture_media().as_deref(), Some(original.as_str()));
+            assert_eq!(a.session.undo_depth(), depth);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
     /// A clipboard holding nothing pasteable says what it holds; an empty one says it is empty; a
     /// long list is capped; an unreadable picture says it couldn't be read.
     #[test]
