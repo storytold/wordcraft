@@ -2370,3 +2370,67 @@ fn the_wheel_in_the_font_size_box_steps_the_size_and_keeps_focus() {
     assert_ne!(size(&h), first, "a second notch steps again");
     assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard after the second notch");
 }
+
+/// #10255: when the system clipboard cannot be opened (`ClipboardError::Unavailable`),
+/// Ribbon › Home › Paste's Keep Text Only (`edit.pasteText`) and Merge Formatting
+/// (`edit.pasteMerge`) fall back to `RequestPaste` and deliver `Fired::pasted` without
+/// falling back to a stale internal copy.
+#[test]
+fn ribbon_paste_variants_fall_back_to_request_paste_when_clipboard_unavailable() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("BoldInternal")), crate::Services::default());
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("format.bold", json!({"value": true})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    app.run("document.setText", json!({"text": "Plain "})).unwrap();
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("format.bold", json!({"value": false})).unwrap();
+
+    let mut h = app_harness_with(app, vec2(2560.0, 900.0), || {
+        crate::test_harness::install_spec().clipboard(crate::system_clipboard::testing::unavailable_clipboard())
+    });
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    crate::test_harness::frames(&mut h, 2);
+
+    let options = crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("Paste"))]);
+    let body = |h: &Harness| h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    let took_request_paste =
+        |h: &Harness| h.output().viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste)));
+    let click_menu_expecting_request_paste = |h: &mut Harness, row_label: &str| {
+        h.query_all(menu_row(row_label)).next().unwrap_or_else(|| panic!("{row_label} menu row")).click();
+        let mut asked = false;
+        for _ in 0..3 {
+            crate::test_harness::frame(h);
+            asked |= took_request_paste(h);
+        }
+        asked
+    };
+
+    click_button(&mut h, &options);
+    assert!(click_menu_expecting_request_paste(&mut h, "Keep Text Only"), "Keep Text Only requests platform paste when clipboard is unavailable");
+    assert_eq!(body(&h), "Plain ", "Keep Text Only waits for Event::Paste instead of pasting stale internal copy");
+    h.event(egui::Event::Paste("external".into()));
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(body(&h), "Plain external");
+    assert!(!h.state().session.doc.body[0].as_para().unwrap().props_of_char(6).bold.unwrap_or(false));
+
+    h.state_mut().run("format.bold", json!({"value": true})).unwrap();
+    click_button(&mut h, &options);
+    assert!(click_menu_expecting_request_paste(&mut h, "Merge Formatting"), "Merge Formatting requests platform paste when clipboard is unavailable");
+    assert_eq!(body(&h), "Plain external", "Merge Formatting waits for Event::Paste");
+    h.event(egui::Event::Paste(" merged".into()));
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(body(&h), "Plain external merged");
+    assert!(h.state().session.doc.body[0].as_para().unwrap().props_of_char(15).bold.unwrap_or(false));
+
+    // An empty platform paste response fails cleanly instead of pasting stale internal copy or looping.
+    click_button(&mut h, &options);
+    assert!(click_menu_expecting_request_paste(&mut h, "Keep Text Only"));
+    h.event(egui::Event::Paste(String::new()));
+    crate::test_harness::frame(&mut h);
+    assert!(!took_request_paste(&h), "empty Event::Paste does not re-request RequestPaste");
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(body(&h), "Plain external merged");
+    assert_eq!(h.state().status.as_ref().map(|s| s.text.as_str()), Some("the clipboard is empty"));
+}

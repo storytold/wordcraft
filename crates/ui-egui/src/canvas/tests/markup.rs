@@ -1532,3 +1532,58 @@ fn rtl_odf_indent_drag_keeps_asymmetric_padding_on_the_correct_side() {
         assert!((marker(&h, label).x - to.x).abs() < 2.0, "{label} jumps after release");
     }
 }
+
+/// #10255: Keep Text Only and Merge Formatting in the canvas context menu fall back to
+/// `RequestPaste` when the system clipboard cannot be opened.
+#[test]
+fn context_menu_keep_text_only_and_merge_formatting_fall_back_when_clipboard_unavailable() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Stale")), Default::default());
+    app.run("select.all", json!({})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    app.run("document.setText", json!({"text": "Hello "})).unwrap();
+    app.run("caret.docEnd", json!({})).unwrap();
+
+    let mut h = crate::test_harness::builder_with(|| {
+        crate::test_harness::install_spec().clipboard(crate::system_clipboard::testing::unavailable_clipboard())
+    })
+    .with_size(egui::vec2(1440.0, 900.0))
+    .build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    steps(&mut h, 6);
+    let took_request_paste =
+        |h: &H| h.output().viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste)));
+    let click_menu_expecting_request_paste = |h: &mut H, label: &str| {
+        let entry = menu_entry(h, label).expect(label);
+        h.event(egui::Event::PointerMoved(entry));
+        h.app_frame();
+        for pressed in [true, false] {
+            h.event(button(entry, egui::PointerButton::Primary, pressed));
+            h.app_frame();
+        }
+        h.app_frame();
+        took_request_paste(h)
+    };
+
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    right_click(&mut h, at);
+    assert!(click_menu_expecting_request_paste(&mut h, "Keep Text Only"), "context menu Keep Text Only requests paste when clipboard is unavailable");
+    h.event(egui::Event::Paste("world".into()));
+    steps(&mut h, 3);
+    assert_eq!(h.state().session.doc.body[0].as_para().unwrap().plain_text(), "Hello world");
+
+    let at = caret_point(&mut h, &Pos::body(0, 11));
+    right_click(&mut h, at);
+    assert!(
+        click_menu_expecting_request_paste(&mut h, "Merge Formatting"),
+        "context menu Merge Formatting requests paste when clipboard is unavailable"
+    );
+    h.event(egui::Event::Paste("!".into()));
+    steps(&mut h, 3);
+    assert_eq!(h.state().session.doc.body[0].as_para().unwrap().plain_text(), "Hello world!");
+}

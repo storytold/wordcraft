@@ -1545,3 +1545,53 @@ fn shift_enter_breaks_the_line_and_enter_starts_a_paragraph() {
         assert_eq!(paragraphs(&h), start + 1, "table {in_table}: Enter starts a paragraph");
     }
 }
+
+/// #10255: `Mod+Shift+V` without copied formatting maps to `edit.pasteText` and falls back to
+/// `RequestPaste` when the system clipboard cannot be opened; a paste chord rebound to
+/// `edit.pasteMerge` receives `Fired::pasted` directly.
+#[test]
+fn mod_shift_v_and_rebound_paste_variants_deliver_pasted_when_clipboard_unavailable() {
+    let spec = || crate::test_harness::install_spec().clipboard(crate::system_clipboard::testing::unavailable_clipboard());
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        new_app(),
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    for _ in 0..8 {
+        crate::test_harness::frame(&mut h);
+        if h.state().canvas.focused(&ctx) {
+            break;
+        }
+    }
+    assert!(h.state().canvas.focused(&ctx));
+
+    let chord = Modifiers { shift: true, ..mod_held() };
+    batch_frame(&mut h, vec![egui::Event::ModifiersChanged(chord), key_event(Key::V, true, chord)]);
+    batch_frame(&mut h, vec![key_event(Key::V, false, Modifiers::NONE), egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    assert!(
+        h.output().viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))),
+        "Mod+Shift+V -> edit.pasteText requests paste when clipboard is unavailable"
+    );
+    batch_frame(&mut h, vec![egui::Event::Paste("plain".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()), "plain");
+
+    // A non-paste shortcut bound to `edit.pasteMerge` falls back to `request_paste` when the
+    // system clipboard is unavailable.
+    h.state_mut().session.keymap_mut().insert(craft::keymap::CommandRef::new("edit.pasteMerge").key(), vec!["Mod+Alt+M".to_string()]);
+    let merge_chord = Modifiers { alt: true, ..mod_held() };
+    batch_frame(&mut h, vec![egui::Event::ModifiersChanged(merge_chord), key_event(Key::M, true, merge_chord)]);
+    batch_frame(&mut h, vec![key_event(Key::M, false, Modifiers::NONE), egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    assert!(
+        h.output().viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))),
+        "Mod+Alt+M -> edit.pasteMerge requests paste when clipboard is unavailable"
+    );
+    batch_frame(&mut h, vec![egui::Event::Paste(" merged".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()), "plain merged");
+}

@@ -32,6 +32,37 @@ const MAX_NAMES: usize = 6;
 /// Longest format name shown.
 const MAX_NAME_CHARS: usize = 60;
 
+/// Whether two clipboard strings match when line endings are normalized.
+fn same_text(a: &str, b: &str) -> bool {
+    a.replace("\r\n", "\n") == b.replace("\r\n", "\n")
+}
+
+/// How the installed clipboard's plain-text flavor compares to text already in `params`.
+enum HostText {
+    /// Clipboard is available and its text flavor matches `text` (line endings aside).
+    Matches,
+    /// Clipboard is available and has no text flavor.
+    Missing,
+    /// Clipboard is unavailable, unreadable, or holds different text.
+    Other,
+}
+
+/// Compare `text` against the installed clipboard's plain-text flavor, distinguishing a missing
+/// text flavor from an unavailable clipboard or mismatched text.
+fn host_text_state(clip: &ClipboardHandle, text: &str) -> HostText {
+    match clip.read_text() {
+        Ok(Some(held)) if same_text(&held, text) => HostText::Matches,
+        Ok(None) => HostText::Missing,
+        Ok(Some(_)) | Err(_) => HostText::Other,
+    }
+}
+
+/// Whether the window's installed clipboard fails to open (`ClipboardError::Unavailable`),
+/// as on Linux Wayland/Flatpak without `data-control` or X11.
+pub(crate) fn is_unavailable(ctx: &egui::Context) -> bool {
+    matches!(ClipboardHandle::of(ctx).read_text(), Err(ClipboardError::Unavailable))
+}
+
 /// The clipboard of the app's window; `None` before the app has a context.
 pub(crate) fn handle(app: &WordApp) -> Option<ClipboardHandle> {
     app.ctx.as_ref().map(ClipboardHandle::of)
@@ -110,9 +141,21 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     }
     let (Some(clip), Some(o)) = (handle(app), params.as_object_mut()) else { return PasteFill::Continue };
     let explicit = ["text", "html", "rtf", "picture"].iter().any(|k| o.contains_key(*k));
+    // Text supplied by a caller or a fallback paste event must not inherit stale clipboard
+    // formats or owner marks when the system clipboard is unreachable or holds another copy.
+    // An empty `text` fallback (`""` from a textless paste event) still allows reading HTML/RTF
+    // when the clipboard is available without a text flavor, while keeping ownership false so
+    // stale internal copies are never substituted.
+    let supplied_text = o.get("text").and_then(Value::as_str).map(|t| (t, host_text_state(&clip, t)));
+    let other_copy = supplied_text.as_ref().is_some_and(|(t, state)| match state {
+        HostText::Matches => false,
+        HostText::Missing => !t.is_empty(),
+        HostText::Other => true,
+    });
+    let allow_own = supplied_text.as_ref().is_none_or(|(t, state)| !t.is_empty() && matches!(state, HostText::Matches));
     // A caller that captured ownership already (Paste Special's dialog) keeps that value.
     if !o.contains_key("privateClipboard") {
-        let own = app.clipboard_published && clip.holds_ours();
+        let own = allow_own && app.clipboard_published && clip.holds_ours();
         o.insert("privateClipboard".into(), Value::Bool(own));
     }
     let owned = app.session.clipboard.is_some() && o.get("privateClipboard").and_then(Value::as_bool) == Some(true);
@@ -131,7 +174,7 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     }
     // Keep Text Only needs nothing more; a caller that passed formats of its own (an agent, Paste
     // Special's OK) has them already.
-    if id == "edit.pasteText" || ["html", "rtf", "picture"].iter().any(|k| o.contains_key(*k)) {
+    if other_copy || id == "edit.pasteText" || ["html", "rtf", "picture"].iter().any(|k| o.contains_key(*k)) {
         return PasteFill::Continue;
     }
     if let Some(html) = read_markup(&clip, HTML) {
@@ -379,6 +422,37 @@ pub(crate) mod testing {
         }
     }
 
+    /// A clipboard that cannot be opened (`ClipboardError::Unavailable`), as on Linux
+    /// Wayland/Flatpak without `data-control` or X11.
+    struct UnavailableClipboard;
+
+    impl ClipboardBackend for UnavailableClipboard {
+        fn write(&mut self, _flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+            Err(ClipboardError::Unavailable)
+        }
+
+        fn read(&mut self, _mimes: &[&str], _limit: u64) -> Result<Option<Flavor>, ClipboardError> {
+            Err(ClipboardError::Unavailable)
+        }
+
+        fn read_image(&mut self, _limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+            Err(ClipboardError::Unavailable)
+        }
+
+        fn read_files(&mut self, _limit: usize) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
+            Err(ClipboardError::Unavailable)
+        }
+
+        fn has(&mut self, _mimes: &[&str]) -> bool {
+            false
+        }
+    }
+
+    /// A clipboard backend that always returns [`ClipboardError::Unavailable`].
+    pub(crate) fn unavailable_clipboard() -> Clipboard {
+        Clipboard::new(UnavailableClipboard)
+    }
+
     /// An empty document whose window's clipboard holds `flavors`.
     pub(crate) fn app_holding(flavors: &[Flavor]) -> WordApp {
         app_holding_with_image_error(flavors, None)
@@ -608,6 +682,103 @@ mod tests {
         assert_eq!(urls("https://ex.test/a\u{a0}b.png"), ["https://ex.test/a\u{a0}b.png"]);
         assert_eq!(urls("a.png 1x,\u{a0}b.png 2x"), ["a.png", "\u{a0}b.png"]);
         assert_eq!(urls("a.png 1x, b.png 2x"), ["a.png", "b.png"]);
+    }
+
+    #[test]
+    fn text_from_other_copy_does_not_inherit_stale_clipboard_formats() {
+        let html = Flavor::new(HTML, b"<p><b>held</b></p>".to_vec());
+        let mut a = app_holding(&[Flavor::text("held"), html]);
+        a.run("edit.pasteMerge", json!({"text": "held"})).unwrap();
+        assert_eq!(first_para(&a), "held");
+        assert!(bold_at(&a, 0), "matching host text keeps host HTML formatting");
+
+        let mut a = app_holding(&[Flavor::text("held"), Flavor::new(HTML, b"<p><b>held</b></p>".to_vec())]);
+        a.run("edit.pasteMerge", json!({"text": "newer copy"})).unwrap();
+        assert_eq!(first_para(&a), "newer copy");
+        assert!(!bold_at(&a, 0), "different text does not inherit stale host HTML");
+
+        let mut missing_text_html = app_holding(&[Flavor::new(HTML, b"<p><b>html only</b></p>".to_vec())]);
+        missing_text_html.run("edit.pasteMerge", json!({"text": ""})).unwrap();
+        assert_eq!(first_para(&missing_text_html), "html only");
+        assert!(bold_at(&missing_text_html, 0), "empty event text still reads HTML when clipboard has no text flavor");
+
+        let mut missing_text_rtf = app_holding(&[Flavor::new(RTF, br"{\rtf1\ansi {\b rtf only}}".to_vec())]);
+        missing_text_rtf.run("edit.pasteMerge", json!({"text": ""})).unwrap();
+        assert_eq!(first_para(&missing_text_rtf), "rtf only");
+        assert!(bold_at(&missing_text_rtf, 0), "empty event text still reads RTF when clipboard has no text flavor");
+
+        let mut non_empty_on_html_only = app_holding(&[Flavor::new(HTML, b"<p><b>html only</b></p>".to_vec())]);
+        non_empty_on_html_only.run("edit.pasteMerge", json!({"text": "newer copy"})).unwrap();
+        assert_eq!(first_para(&non_empty_on_html_only), "newer copy");
+        assert!(!bold_at(&non_empty_on_html_only, 0), "non-empty event text does not inherit HTML when clipboard has no text flavor");
+
+        let mut mismatch_empty = app_holding(&[Flavor::text("held"), Flavor::new(HTML, b"<p><b>held</b></p>".to_vec())]);
+        assert!(mismatch_empty.run("edit.pasteMerge", json!({"text": ""})).is_err());
+        assert_eq!(first_para(&mismatch_empty), "", "empty event text does not inherit mismatched host HTML");
+
+        let ctx = egui::Context::default();
+        craft::ui::install(&ctx, crate::test_harness::install_spec().clipboard(super::testing::unavailable_clipboard())).unwrap();
+        let mut unavail = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        unavail.ctx = Some(ctx);
+        unavail.run("document.setText", json!({"text": "internal"})).unwrap();
+        unavail.run("select.all", json!({})).unwrap();
+        unavail.run("format.bold", json!({"value": true})).unwrap();
+        unavail.run("edit.copy", json!({})).unwrap();
+        unavail.run("document.setText", json!({"text": ""})).unwrap();
+        unavail.run("format.bold", json!({"value": false})).unwrap();
+        unavail.run("edit.pasteMerge", json!({"text": "from event"})).unwrap();
+        assert_eq!(first_para(&unavail), "from event");
+        assert!(!bold_at(&unavail, 0), "unavailable clipboard does not inherit stale internal copy");
+        assert!(unavail.run("edit.pasteMerge", json!({"text": ""})).is_err());
+        assert_eq!(first_para(&unavail), "from event", "empty event text on unavailable clipboard does not paste stale internal copy");
+    }
+
+    struct FalseOwnershipEmptyClipboard;
+
+    impl craft::platform::clipboard::ClipboardBackend for FalseOwnershipEmptyClipboard {
+        fn write(&mut self, _flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+            Ok(0)
+        }
+
+        fn read(&mut self, _mimes: &[&str], _limit: u64) -> Result<Option<Flavor>, ClipboardError> {
+            Ok(None)
+        }
+
+        fn read_image(&mut self, _limit: u64) -> Result<Option<craft::platform::clipboard::ClipboardImage>, ClipboardError> {
+            Ok(None)
+        }
+
+        fn read_files(&mut self, _limit: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+            Ok(None)
+        }
+
+        fn has(&mut self, _mimes: &[&str]) -> bool {
+            false
+        }
+
+        fn owns(&mut self) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    #[test]
+    fn empty_paste_rejects_false_ownership_stale_internal_copy() {
+        let clipboard = craft::platform::clipboard::Clipboard::new(FalseOwnershipEmptyClipboard);
+        let ctx = egui::Context::default();
+        craft::ui::install(&ctx, crate::test_harness::install_spec().clipboard(clipboard)).unwrap();
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        a.ctx = Some(ctx);
+        a.run("document.setText", json!({"text": "internal"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        a.run("format.bold", json!({"value": true})).unwrap();
+        let ctx = a.ctx.clone().unwrap();
+        let copy = a.run("edit.copy", json!({})).unwrap();
+        put_result(&mut a, &ctx, &copy);
+        assert!(a.clipboard_published);
+        a.run("document.setText", json!({"text": ""})).unwrap();
+        a.run("format.bold", json!({"value": false})).unwrap();
+        assert!(a.run("edit.pasteMerge", json!({"text": ""})).is_err());
+        assert_eq!(first_para(&a), "", "false ownership must not resurrect stale internal copy on empty paste");
     }
 
     struct WriteErrorClipboard(fn() -> ClipboardError);
