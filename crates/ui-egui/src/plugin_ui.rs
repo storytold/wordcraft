@@ -233,6 +233,8 @@ enum Done {
         dir: std::path::PathBuf,
         confirmed: Vec<wordcraft_plugin::requires::Conflict>,
         fetched: Option<Box<wordcraft_plugin::install::Fetched>>,
+        /// Whether unpack set aside an earlier install; a first install has no backup to restore.
+        replaced: bool,
     },
     /// Required add-ins: per add-in, its folder and release, or why it failed.
     Requirements(Vec<(String, Result<(std::path::PathBuf, Option<String>), String>)>),
@@ -293,7 +295,9 @@ pub fn start_install(app: &mut WordApp, url: &str) {
         if !conflicts.is_empty() {
             return Ok(Done::Conflicts(Box::new(fetched), conflicts));
         }
-        fetched.unpack(&root).map(|dir| Done::Unpacked { dir, confirmed: Vec::new(), fetched: Some(Box::new(fetched)) })
+        let dir = fetched.unpack(&root)?;
+        let replaced = replaced_backup(&dir).is_some();
+        Ok(Done::Unpacked { dir, confirmed: Vec::new(), fetched: Some(Box::new(fetched)), replaced })
     });
 }
 
@@ -434,25 +438,25 @@ pub fn poll_events(app: &mut WordApp, ctx: &egui::Context) {
     }
 }
 
+/// The `.replaced-…` directory left beside `dir` when unpack replaced an earlier install.
+fn replaced_backup(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let (Some(id), Some(root)) = (dir.file_name().map(|s| s.to_string_lossy().into_owned()), dir.parent()) else {
+        return None;
+    };
+    let prefix = format!(".replaced-{id}-");
+    std::fs::read_dir(root).ok()?.flatten().find(|e| e.file_name().to_string_lossy().starts_with(&prefix)).map(|e| e.path())
+}
+
 /// An update's load: a version that works clears what `unpack` set aside, and one that fails puts
 /// the version it replaced back, so a broken update never leaves the add-in gone (#8297).
 fn settle_update(dir: &std::path::Path, loaded: bool) {
-    let (Some(id), Some(root)) = (dir.file_name().map(|s| s.to_string_lossy().into_owned()), dir.parent()) else {
-        return;
-    };
-    let prefix = format!(".replaced-{id}-");
-    let Ok(entries) = std::fs::read_dir(root) else { return };
-    for e in entries.flatten() {
-        if !e.file_name().to_string_lossy().starts_with(&prefix) {
-            continue;
-        }
+    if let Some(backup) = replaced_backup(dir) {
         if loaded {
-            let _ = std::fs::remove_dir_all(e.path());
+            let _ = std::fs::remove_dir_all(backup);
         } else {
             let _ = std::fs::remove_dir_all(dir);
-            let _ = std::fs::rename(e.path(), dir);
+            let _ = std::fs::rename(backup, dir);
         }
-        return;
     }
 }
 
@@ -476,7 +480,7 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
             let text = crate::i18n::fmt(tl!("{why}. Install {name} anyway?"), &[("why", &why.join("; ")), ("name", name.trim())]);
             app.plugin_install.confirm_update = Some((*fetched, text, conflicts));
         }
-        Ok(Done::Unpacked { dir, confirmed, fetched }) => {
+        Ok(Done::Unpacked { dir, confirmed, fetched, replaced }) => {
             // Recheck at load, not just when the prompt was shown: another dependent can be
             // activated while the download unpacks, and `force` would bypass its conflict (#8297).
             let current: Vec<wordcraft_plugin::requires::Conflict> =
@@ -485,7 +489,13 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
             if !new.is_empty()
                 && let Some(fetched) = fetched
             {
-                settle_update(&dir, false);
+                if replaced {
+                    settle_update(&dir, false);
+                } else {
+                    // A first install has no backup. Remove the candidate rather than leaving a
+                    // directory that the next desktop start would discover and register (#8297).
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
                 let name = format!("{} {}", fetched.manifest.name, fetched.manifest.version);
                 let why: Vec<String> = new.iter().map(|c| c.message.clone()).collect();
                 let text = crate::i18n::fmt(tl!("{why}. Install {name} anyway?"), &[("why", &why.join("; ")), ("name", name.trim())]);
@@ -603,7 +613,9 @@ pub fn install_row(app: &mut WordApp, ui: &mut Ui) {
                     let current: Vec<wordcraft_plugin::requires::Conflict> = wordcraft_plugin::conflicts(&fetched.manifest);
                     let new = newly_blocked(&current, &confirmed);
                     if new.is_empty() {
-                        spawn(app, move || fetched.unpack(&root).map(|dir| Done::Unpacked { dir, confirmed, fetched: Some(Box::new(fetched)) }));
+                        let dir = fetched.unpack(&root)?;
+                        let replaced = replaced_backup(&dir).is_some();
+                        Ok(Done::Unpacked { dir, confirmed, fetched: Some(Box::new(fetched)), replaced })
                     } else {
                         let name = format!("{} {}", fetched.manifest.name, fetched.manifest.version);
                         let why: Vec<String> = new.iter().map(|c| c.message.clone()).collect();
