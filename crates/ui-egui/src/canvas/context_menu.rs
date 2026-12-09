@@ -136,7 +136,10 @@ pub(crate) fn paste_menu_item(app: &mut WordApp, ui: &mut Ui) {
 /// action come from the command, its wording from the menu (one command id serves several rows).
 fn item(app: &mut WordApp, ui: &mut Ui, label: &str, id: &str, params: Value) {
     // `MenuItem::command`, not `new(..).command(..)`: only the row's own binding shows the command's chord.
-    if MenuItem::command(CommandRef::with_params(id, params)).label(tl!(label).to_string()).show(ui).ran && !id.starts_with("ui.") {
+    if MenuItem::command(CommandRef::with_params(id, params)).label(tl!(label).to_string()).show(ui).ran
+        && !id.starts_with("ui.")
+        && id != "review.newComment"
+    {
         refocus_canvas(app, ui);
     }
 }

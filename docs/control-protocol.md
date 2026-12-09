@@ -229,8 +229,9 @@ instead of hanging for 8 seconds and timing out. Select the root window with
 `view.switchWindows {"window": root}` and request the capture again. The error gives the root
 window key when it is available.
 
-The `CharProps` and `ParaProps` that `format.set`, `para.set` and `styles.modify` take are listed
-in [MCP server](mcp.md#character-and-paragraph-properties).
+The `CharProps` and `ParaProps` that `format.set`, `para.set` and `styles.modify` take, and the
+`para` of `table.newStyle` / `table.modifyStyle`, are listed in
+[MCP server](mcp.md#character-and-paragraph-properties).
 
 Positions are `{"story": "body" | {"part": n}, "path": [block, row, cell, block, …], "off": byteOffset}`.
 
