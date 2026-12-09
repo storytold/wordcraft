@@ -218,7 +218,7 @@ writeRoot = '{0}'
     let other = mcp_with(&roots(&elsewhere), &[ping, tool(2, "list_documents", json!({}))], &env);
     let stderr = String::from_utf8_lossy(&other.stderr);
     assert!(other.status.success(), "stderr: {stderr}");
-    assert!(stderr.contains("aren't the open window's agent folders"), "{stderr}");
+    assert!(stderr.contains("aren't WordCraft's agent folders"), "{stderr}");
     let call = replies(&other).into_iter().find(|r| r["id"] == 2).expect("the tool call is answered");
     assert!(!call.to_string().contains("isn't running"), "other roots: headless, not the app: {call}");
 }
