@@ -11332,8 +11332,10 @@ fn an_odf_section_says_whether_its_columns_are_balanced() {
 /// "Relevant legislation" heading on a page of its own), or a blank page. For every fill of the
 /// column before it, the heading and the line before it land where they do with no keeps at all:
 /// with keep with next, with a bookmark before the break (a heading in a table of contents), with
-/// keep lines together, and with keep with next on the paragraph before it. The paragraph kept with
-/// the heading starts in the heading's column.
+/// keep lines together, and with keep with next on the paragraph before it as well as on the heading
+/// (Word's heading styles keep with next, so a heading after a heading has both). The paragraph kept
+/// with the heading starts in the heading's column. The fills are ones near the column's bottom
+/// where a keep used to move it (every keep fails at one of them without the fix).
 #[test]
 fn a_paragraph_opening_with_a_break_moves_once_whatever_it_keeps() {
     #[derive(Clone, Copy, Debug)]
@@ -11342,7 +11344,7 @@ fn a_paragraph_opening_with_a_break_moves_once_whatever_it_keeps() {
         Next,
         NextWithBookmark,
         Lines,
-        NextOnTheLineBefore,
+        NextHereAndOnTheLineBefore,
     }
     let layout = |brk: char, cols: u32, filler: usize, keep: Keep| {
         let mut lines: Vec<String> = (0..filler).map(|i| format!("Filler line {i}")).collect();
@@ -11359,7 +11361,7 @@ fn a_paragraph_opening_with_a_break_moves_once_whatever_it_keeps() {
                 d.insert_object(&Pos::body(filler, 0), InlineObject::BookmarkStart { name: "_Toc1".into() }, &Default::default()).unwrap();
             }
             Keep::Lines => d.para_mut(StoryRef::Body, &Path::top(filler)).unwrap().props.keep_lines = Some(true),
-            Keep::NextOnTheLineBefore => {
+            Keep::NextHereAndOnTheLineBefore => {
                 d.para_mut(StoryRef::Body, &Path::top(filler - 1)).unwrap().props.keep_next = Some(true);
                 d.para_mut(StoryRef::Body, &Path::top(filler)).unwrap().props.keep_next = Some(true);
             }
@@ -11372,15 +11374,51 @@ fn a_paragraph_opening_with_a_break_moves_once_whatever_it_keeps() {
         let end = |b: usize| column(l.caret(&Pos::body(b, d.para(StoryRef::Body, &Path::top(b)).unwrap().text.len())).unwrap());
         (end(filler - 1), end(filler), column(l.caret(&Pos::body(filler + 1, 0)).unwrap()))
     };
-    for (brk, cols) in [(wordcraft_doc::para::COLUMN_BREAK, 2u32), (wordcraft_doc::para::PAGE_BREAK, 1)] {
-        for filler in 30..56 {
+    for (brk, cols, fills) in
+        [(wordcraft_doc::para::COLUMN_BREAK, 2u32, [34, 41, 48, 49, 50]), (wordcraft_doc::para::PAGE_BREAK, 1, [43, 46, 48, 49, 50])]
+    {
+        for filler in fills {
             let (before, heading, _) = layout(brk, cols, filler, Keep::None);
             assert_eq!(heading, before + 1, "{cols} column(s), {filler} filler lines, no keeps: the break moves once");
-            for keep in [Keep::Next, Keep::NextWithBookmark, Keep::Lines, Keep::NextOnTheLineBefore] {
+            for keep in [Keep::Next, Keep::NextWithBookmark, Keep::Lines, Keep::NextHereAndOnTheLineBefore] {
                 let (b, h, kept) = layout(brk, cols, filler, keep);
                 assert_eq!((b, h), (before, heading), "{cols} column(s), {filler} filler lines, {keep:?}: moved more than once");
                 assert_eq!(kept, h, "{cols} column(s), {filler} filler lines, {keep:?}: the kept paragraph left the heading");
             }
+        }
+    }
+}
+
+/// Issue #8605: a paragraph holding only a page break is an ordinary line (see `stays_at_bottom`),
+/// so a heading kept with it still needs room for that line. Where the heading fits at the bottom
+/// of a full page and the break line doesn't, the heading goes over with it: the break then starts
+/// the page after, and no page holds the break alone. A paragraph holding only a column break
+/// stays at the bottom of its column instead, so the heading stays there with it.
+#[test]
+fn keep_with_next_before_a_break_only_paragraph_goes_over_with_it() {
+    for (brk, cols) in [(wordcraft_doc::para::PAGE_BREAK, 1u32), (wordcraft_doc::para::COLUMN_BREAK, 2)] {
+        // 48 lines leave the heading the last whole line on the second page, its space before
+        // moving its end down to the page's bottom.
+        for before in (0..=24).step_by(2) {
+            let mut lines: Vec<String> = (0..48).map(|i| format!("Filler line {i}")).collect();
+            lines.push("Heading".into());
+            lines.push(brk.to_string());
+            lines.push("After the break".into());
+            let mut d = Document::from_text(&lines.join("\n"));
+            d.last_section.columns.count = cols;
+            let heading = &mut d.para_mut(StoryRef::Body, &Path::top(48)).unwrap().props;
+            heading.keep_next = Some(true);
+            heading.space_before = Some(before as f32);
+            heading.space_after = Some(0.0);
+            let l = lay(&d);
+            let mid = l.pages[0].w / 2.0;
+            let column = |b: usize| {
+                let c = l.caret(&Pos::body(b, 0)).unwrap();
+                c.page * cols as usize + usize::from(cols == 2 && c.x > mid)
+            };
+            let (heading, brk, after) = (column(48), column(49), column(50));
+            assert_eq!(heading, brk, "{cols} column(s), {before} pt before: the heading left the break-only paragraph");
+            assert_eq!(after, brk + 1, "{cols} column(s), {before} pt before: the break moves once");
         }
     }
 }

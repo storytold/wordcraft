@@ -569,9 +569,7 @@ impl<'a> Flow<'a> {
     /// text doesn't fit it goes to the next page, blank page and all.
     fn stays_at_bottom(&self, pb: &PageBuilder, li: usize) -> bool {
         let p = self.p;
-        let mark_only_after = self.pl.lines.get(li).is_some_and(|l| l.end == LineEnd::PageBreak)
-            && self.pl.lines.get(li + 1..).is_some_and(|rest| rest.iter().all(|m| only_markers(p, m.start..m.stop)));
-        (self.pl.only_break(li) && !mark_only_after) || (pb.next_starts_page && p.section.is_some() && p.text.is_empty())
+        (self.pl.only_break(li) && !mark_only_after(p, &self.pl, li)) || (pb.next_starts_page && p.section.is_some() && p.text.is_empty())
     }
 
     /// Whether the line (just taken, `fit.l1` is after it) forces a break, noted in `fit`.
@@ -1037,6 +1035,13 @@ fn only_markers(p: &Paragraph, range: std::ops::Range<usize>) -> bool {
     text.char_indices().all(|(i, c)| c == wordcraft_doc::para::OBJ && p.object_at(range.start + i).is_some_and(InlineObject::is_marker))
 }
 
+/// Whether line `li` ends in a page break with nothing but the paragraph mark (and markers) after
+/// it: a paragraph of only a page break, an ordinary line (see `Flow::stays_at_bottom`).
+fn mark_only_after(p: &Paragraph, pl: &ParaLayout, li: usize) -> bool {
+    pl.lines.get(li).is_some_and(|l| l.end == LineEnd::PageBreak)
+        && pl.lines.get(li + 1..).is_some_and(|rest| rest.iter().all(|m| only_markers(p, m.start..m.stop)))
+}
+
 /// The outline of the body for an Outline view pass.
 pub(crate) struct OutlinePass {
     view: outline::OutlineView,
@@ -1190,8 +1195,9 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
                 }
             };
             // One that opens with a page or column break needs no room here: its break line stays
-            // at the bottom of the column and the rest goes on past the break (#8605).
-            if pl.opens_with_break() && !matches!(ctx.opts.view, ViewMode::Web | ViewMode::Draft | ViewMode::Outline) {
+            // at the bottom of the column and the rest goes on past the break (#8605). Not one of
+            // only a page break: that is an ordinary line, which needs its room (`stays_at_bottom`).
+            if pl.opens_with_break() && !mark_only_after(p, &pl, 0) && !matches!(ctx.opts.view, ViewMode::Web | ViewMode::Draft | ViewMode::Outline) {
                 return 0.0;
             }
             // Its border room, unless it joins the paragraph before (or after) in one box.
