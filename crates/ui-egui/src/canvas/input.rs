@@ -328,6 +328,42 @@ impl CanvasTool for PageTextTool<'_> {
 /// misses drops; in an equation the caret goes there and the equation is edited (off it, an equation being edited is
 /// left); a picture, shape or text box under it is selected; otherwise a selection it lands in stays and the caret
 /// goes there.
+/// Make the clicked text the selection when a context menu is (re)opened at `at`. The fallback that
+/// repositions an already-open menu has no `PageBody` (Read Mode has none at all), so the placed
+/// pages come from the caller: the page view's pass or the reading columns. A click inside the
+/// current selection keeps it, as on the tool path.
+pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages: &[PlacedPage], at: Pos2) {
+    let Some((page, x, y)) = page_of(pages, at) else { return };
+    let point = wordcraft_geom::Point::new(x, y);
+    // An open equation keeps its own menu commands and its anchor. Leave it before moving the
+    // caret: `set_selection` does not clear `session.math`, and exiting afterwards would restore
+    // the equation's old anchor over the caret just set. The tool path does the same above.
+    match layout.equation_hit(page, x, y, app.session.sel.focus.story) {
+        Some((pos, inner)) => {
+            app.session.set_selection(wordcraft_engine::Selection::caret(pos));
+            let _ = app.run("equation.edit", json!({"pos": serde_json::to_value(&inner).unwrap_or_default()}));
+            return;
+        }
+        None if app.session.math.is_some() => {
+            let _ = app.run("equation.exit", json!({}));
+        }
+        None => {}
+    }
+    if app.session.math.is_some() {
+        return;
+    }
+    if !app.session.sel.is_collapsed() {
+        let (from, to) = app.session.sel.ordered();
+        if layout.selection_rects(&app.session.doc, &from, &to, page).into_iter().any(|(pi, r)| pi == page && r.contains(point)) {
+            return;
+        }
+    }
+    if let Some(pos) = layout.hit(page, x, y, app.session.sel.focus.story) {
+        app.session.set_selection(wordcraft_engine::Selection::caret(pos));
+        app.session.set_page_hint(page);
+    }
+}
+
 pub(crate) fn handle_secondary_selection(app: &mut WordApp, body: &PageBody<'_>, layout: &DocLayout, at: Pos2) {
     let Some((page, x, y)) = page_of(body.pages, at) else { return };
     let point = wordcraft_geom::Point::new(x, y);
