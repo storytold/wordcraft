@@ -24,8 +24,9 @@ fn select_similar_selects_only_first_match_and_returns_every_range() {
         json!({"runs": 2, "ranges": [
             {"anchor": Pos::body(0, 6), "focus": Pos::body(0, 10)},
             {"anchor": Pos::body(0, 17), "focus": Pos::body(0, 22)}
-        ]})
+        ], "truncated": false})
     );
+    assert!(s.status.contains("first of 2"), "the user is told only one match is selected: {}", s.status);
     assert!(s.doc.same_content(&before), "selection is not a document edit");
     run(&mut s, "format.italic", json!({"value": true}));
     let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
@@ -87,8 +88,20 @@ fn select_similar_ranges_keep_unicode_bytes_paragraph_order_and_story() {
 fn select_similar_empty_story_keeps_caret_and_returns_no_ranges() {
     let mut s = Session::new(Document::new());
     let before = s.sel.clone();
-    assert_eq!(run(&mut s, "select.similar", json!({})), json!({"runs": 0, "ranges": []}));
+    assert_eq!(run(&mut s, "select.similar", json!({})), json!({"runs": 0, "ranges": [], "truncated": false}));
     assert_eq!(s.sel, before);
+    assert!(s.status.is_empty());
+}
+
+#[test]
+fn select_similar_caps_ranges_but_counts_every_run() {
+    let text = vec!["a"; 600].join("\n");
+    let mut s = Session::new(Document::from_text(&text));
+    let r = run(&mut s, "select.similar", json!({}));
+    assert_eq!(r["runs"], 600);
+    assert!(r["ranges"].as_array().unwrap().len() < 600);
+    assert_eq!(r["truncated"], true);
+    assert_eq!(r["ranges"][0], json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 1)}));
 }
 
 #[test]

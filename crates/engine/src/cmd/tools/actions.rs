@@ -160,8 +160,12 @@ pub(super) fn hf_nav(s: &mut Session, dir: i32) -> CmdResult {
     sel_result(s)
 }
 
-/// Until separate selections are supported, select only the first match. Return every range
-/// so a caller can act on the matches without selecting the differently formatted text between.
+/// The most ranges `select.similar` returns; `runs` still counts every match.
+const MAX_SIMILAR_RANGES: usize = 500;
+
+/// Until separate selections are supported, select only the first match. Return the first
+/// [`MAX_SIMILAR_RANGES`] ranges so a caller can act on the matches without selecting the
+/// differently formatted text between; `truncated` says when more matches were left out.
 pub(super) fn select_similar(s: &mut Session, _: &Value) -> CmdResult {
     let f = s.sel.ordered().0;
     let target = s.doc.para_at(&f).map(|p| p.props_of_char(f.off).clone()).unwrap_or_default();
@@ -177,6 +181,7 @@ pub(super) fn select_similar(s: &mut Session, _: &Value) -> CmdResult {
             }
         }
     }
+    let runs = ranges.len();
     if let Some(first) = ranges.first() {
         s.sel = first.clone();
         // The same corners can belong to an old column or table-cell selection.
@@ -184,7 +189,12 @@ pub(super) fn select_similar(s: &mut Session, _: &Value) -> CmdResult {
         s.column_mode = false;
         s.pending = None;
     }
-    Ok(json!({"runs": ranges.len(), "ranges": ranges}))
+    if runs > 1 {
+        s.status = format!("Selected the first of {runs} runs with similar formatting; the others are not selected.");
+    }
+    let truncated = runs > MAX_SIMILAR_RANGES;
+    ranges.truncate(MAX_SIMILAR_RANGES);
+    Ok(json!({"runs": runs, "ranges": ranges, "truncated": truncated}))
 }
 
 /// Tools › Customize Keyboard: read and change the custom keyboard shortcuts ([`crate::KeyMap`]).
