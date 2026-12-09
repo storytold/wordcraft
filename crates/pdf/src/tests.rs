@@ -4261,6 +4261,283 @@ fn header_and_footer_link_annotations_are_tagged_on_every_page() {
     assert_eq!(top_roles, vec!["Div", "P", "Div", "Div", "P", "Div"], "header link before body, footer link after body");
 }
 
+/// A two-row table whose tall first row pushes the second onto page 2, in a document whose header
+/// and footer hold links when `links` is set.
+fn two_page_table(rows: [Vec<wordcraft_doc::Cell>; 2], links: bool) -> Document {
+    use wordcraft_doc::Row;
+    use wordcraft_doc::props::{HeightRule, RowProps};
+
+    let mut d = Document::new();
+    if links {
+        let header_props = CharProps { link: Some("https://header.example.com".into()), ..Default::default() };
+        let footer_props = CharProps { link: Some("https://footer.example.com".into()), ..Default::default() };
+        let header_id = d.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Header site", header_props))]);
+        let footer_id = d.add_part(wordcraft_doc::PartKind::Footer, vec![para_block(Paragraph::with_text("Footer site", footer_props))]);
+        d.last_section.headers.default = Some(header_id);
+        d.last_section.footers.default = Some(footer_id);
+    }
+    let [first, second] = rows;
+    let grid = vec![200.0; first.len()];
+    let tall =
+        Row { props: RowProps { height: Some(640.0), height_rule: HeightRule::Exact, ..Default::default() }, cells: first, ..Default::default() };
+    let next = Row { cells: second, ..Default::default() };
+    d.body = vec![Arc::new(Block::Table(Table { grid, rows: vec![tall, next], ..Default::default() }))];
+    d
+}
+
+/// A table that continues onto the next page: the rows there are read after page 1's footer link
+/// and page 2's header link, as a continued paragraph is (#8928).
+#[test]
+fn table_rows_on_the_next_page_are_read_after_the_footer_and_header_links() {
+    use hayro_syntax::object::{Dict, Name, Object};
+    use wordcraft_doc::Cell;
+
+    let d = two_page_table([vec![Cell::with_text("Page one")], vec![Cell::with_text("Page two")]], true);
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    assert_eq!(pdf.pages().len(), 2, "the second row goes to page 2");
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let struct_tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+    fn kids<'a>(d: &Dict<'a>) -> Vec<Dict<'a>> {
+        match d.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+            Some(Object::Dict(d)) => vec![d],
+            _ => Vec::new(),
+        }
+    }
+    let mut tops: Vec<Dict> = kids(&struct_tree);
+    while let [only] = tops.as_slice()
+        && only.get::<Name>(b"S").is_some_and(|s| s.as_str() == "Document")
+    {
+        tops = kids(only);
+    }
+    let top_roles: Vec<String> = tops.iter().map(|d| d.get::<Name>(b"S").map(|s| s.as_str().to_string()).unwrap_or_default()).collect();
+    // Page 1 header link, page 1 rows, page 1 footer link, page 2 header link, page 2 rows,
+    // page 2 footer link.
+    assert_eq!(top_roles, vec!["Div", "Table", "Div", "Div", "Table", "Div"], "page 2's rows come after the links between the pages");
+}
+
+/// A cell merged down across that split keeps no row span reaching into the next page's table,
+/// and keeps its span when the table stays whole.
+#[test]
+fn a_merge_across_a_split_table_spans_only_its_own_part() {
+    use wordcraft_doc::Cell;
+    use wordcraft_doc::props::VMerge;
+
+    let merged = |vmerge, text| {
+        let mut c = Cell::with_text(text);
+        c.props.vmerge = vmerge;
+        c
+    };
+    let row_spans = |rows, links| {
+        let d = two_page_table(rows, links);
+        let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap()).into_owned();
+        raw.matches("/RowSpan").count()
+    };
+    let one_merge =
+        || [vec![merged(VMerge::Restart, "Merged"), Cell::with_text("Page one")], vec![merged(VMerge::Continue, ""), Cell::with_text("Page two")]];
+    assert!(row_spans(one_merge(), false) > 0, "the whole table keeps its row span");
+    assert_eq!(row_spans(one_merge(), true), 0, "a split table's first part doesn't span into the second");
+    // A row of only merged cells has no content of its own to tag.
+    let all_merged =
+        [vec![merged(VMerge::Restart, "A"), merged(VMerge::Restart, "B")], vec![merged(VMerge::Continue, ""), merged(VMerge::Continue, "")]];
+    assert!(row_spans(all_merged, false) > 0, "a merge over a row of only merged cells keeps its span");
+
+    // A header row repeated at the top of page 2: the table's rows are `head`, two body rows and
+    // a tall last row on page 2.
+    use wordcraft_doc::props::{HeightRule, RowProps};
+    use wordcraft_doc::{Row, Table};
+    let with_header = |head: Cell, body: [Vec<Cell>; 2]| {
+        let mut d = two_page_table([vec![Cell::with_text("Head")], vec![Cell::with_text("Page two")]], true);
+        if let Some(Block::Table(t)) = d.body.first_mut().map(Arc::make_mut) {
+            let row = |cells, props| Row { cells, props, ..Default::default() };
+            let [one, two] = body;
+            t.grid = vec![200.0, 200.0];
+            t.rows = vec![
+                row(vec![head, Cell::with_text("Col")], RowProps { header: true, ..Default::default() }),
+                row(one, RowProps::default()),
+                row(two, RowProps::default()),
+                row(
+                    vec![Cell::with_text("Page two"), Cell::with_text("Three")],
+                    RowProps { height: Some(600.0), height_rule: HeightRule::Exact, ..Default::default() },
+                ),
+            ];
+        }
+        let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+        assert_eq!(hayro_syntax::Pdf::new(bytes.clone()).unwrap().pages().len(), 2, "the last row goes to page 2");
+        String::from_utf8_lossy(&bytes).matches("/RowSpan").count()
+    };
+    let spans = with_header(Cell::with_text("Head"), one_merge());
+    assert!(spans > 0, "a repeated header row doesn't cut a merge wholly on page 1");
+    // A table in the header row is drawn whole on each page: each copy keeps its own span.
+    let mut head = Cell::with_text("");
+    let inner = Table { grid: vec![80.0, 80.0], rows: one_merge().map(|cells| Row { cells, ..Default::default() }).to_vec(), ..Default::default() };
+    head.blocks.insert(0, Arc::new(Block::Table(inner)));
+    let plain = [vec![Cell::with_text("One"), Cell::with_text("1")], vec![Cell::with_text("Two"), Cell::with_text("2")]];
+    assert!(with_header(head, plain) > 1, "each copy of a table in a repeated header row keeps its span");
+    // A middle row long enough to run over three pages: the first part holds it and the row above,
+    // and no part holds all three merged rows.
+    let mut long = Cell::with_text("");
+    long.blocks = (0..120).map(|i| para_block(Paragraph::with_text(&format!("Line {i}"), CharProps::default()))).collect();
+    let rows = [
+        vec![merged(VMerge::Restart, "Merged"), Cell::with_text("Top")],
+        vec![merged(VMerge::Continue, ""), long],
+        vec![merged(VMerge::Continue, ""), Cell::with_text("Bottom")],
+    ];
+    let mut d = two_page_table([vec![Cell::with_text("x")], vec![Cell::with_text("y")]], true);
+    if let Some(Block::Table(t)) = d.body.first_mut().map(Arc::make_mut) {
+        t.grid = vec![200.0, 200.0];
+        t.rows = rows.into_iter().map(|cells| Row { cells, ..Default::default() }).collect();
+    }
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    assert!(hayro_syntax::Pdf::new(bytes.clone()).unwrap().pages().len() >= 3, "the middle row runs over three pages");
+    let raw = String::from_utf8_lossy(&bytes);
+    assert_eq!(raw.matches("/RowSpan").count(), 1, "the first part keeps its span over the row that breaks");
+    assert!(raw.contains("/RowSpan 2"), "a span doesn't reach past its part's rows");
+}
+
+/// When a row breaks across pages and header or footer links split the table into parts, the
+/// second Table part's TR still emits empty TD cells for columns that finished on page 1 so the
+/// continuing cells stay in their columns (#10164).
+#[test]
+fn a_row_breaking_across_pages_keeps_its_column_positions() {
+    use hayro_syntax::object::{Dict, Name, Object};
+    use wordcraft_doc::props::{RowProps, VMerge};
+    use wordcraft_doc::{Cell, Row};
+
+    fn kids<'a>(d: &Dict<'a>) -> Vec<Dict<'a>> {
+        match d.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+            Some(Object::Dict(d)) => vec![d],
+            _ => Vec::new(),
+        }
+    }
+    fn role(d: &Dict<'_>) -> String {
+        d.get::<Name>(b"S").map(|s| s.as_str().to_string()).unwrap_or_default()
+    }
+    fn collect_tables<'a>(d: &Dict<'a>, out: &mut Vec<Dict<'a>>) {
+        if role(d) == "Table" {
+            out.push(d.clone());
+            return;
+        }
+        for k in kids(d) {
+            collect_tables(&k, out);
+        }
+    }
+    fn has_content(d: &Dict<'_>) -> bool {
+        match d.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Object>().next().is_some(),
+            Some(_) => true,
+            None => false,
+        }
+    }
+    fn attr_i32(d: &Dict<'_>, key: &[u8]) -> Option<i32> {
+        match d.get::<Object>(b"A") {
+            Some(Object::Dict(a)) => a.get::<i32>(key),
+            Some(Object::Array(arr)) => arr.iter::<Dict>().find_map(|a| a.get::<i32>(key)),
+            _ => None,
+        }
+    }
+
+    let mut tall = Cell::with_text("");
+    tall.blocks = (0..50).map(|i| para_block(Paragraph::with_text(&format!("Line {i}"), CharProps::default()))).collect();
+
+    // 1. 3-column table with repeated header row and a breaking body row whose 3rd column continues.
+    let mut d = two_page_table([vec![Cell::with_text("x")], vec![Cell::with_text("y")]], true);
+    if let Some(Block::Table(t)) = d.body.first_mut().map(Arc::make_mut) {
+        t.grid = vec![140.0, 140.0, 140.0];
+        t.rows = vec![
+            Row {
+                props: RowProps { header: true, ..Default::default() },
+                cells: vec![Cell::with_text("H1"), Cell::with_text("H2"), Cell::with_text("H3")],
+                ..Default::default()
+            },
+            Row { cells: vec![Cell::with_text("A"), Cell::with_text("B"), tall.clone()], ..Default::default() },
+        ];
+    }
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    assert_eq!(pdf.pages().len(), 2, "the third column breaks onto page 2");
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let struct_tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+    let mut tables = Vec::new();
+    collect_tables(&struct_tree, &mut tables);
+    assert_eq!(tables.len(), 2, "header/footer links split the table into two Table elements");
+
+    let part2_rows = kids(&tables[1]);
+    assert_eq!(part2_rows.len(), 2, "part 2 has repeated header row and continued body row");
+    let part2_header_cells = kids(&part2_rows[0]);
+    assert_eq!(part2_header_cells.iter().map(role).collect::<Vec<_>>(), vec!["TH", "TH", "TH"]);
+    let part2_body_cells = kids(&part2_rows[1]);
+    assert_eq!(part2_body_cells.iter().map(role).collect::<Vec<_>>(), vec!["TD", "TD", "TD"]);
+    assert!(!has_content(&part2_body_cells[0]), "column 1 finished on page 1 so its placeholder TD is empty");
+    assert!(!has_content(&part2_body_cells[1]), "column 2 finished on page 1 so its placeholder TD is empty");
+    assert!(has_content(&part2_body_cells[2]), "column 3 holds the continued text in the 3rd TD");
+
+    // 2. A VMerge::Continue cell whose Restart was on page 1 gets a placeholder TD in part 2
+    // (not covered in part 2) while staying omitted in part 1.
+    let mut merged_start = Cell::with_text("M");
+    merged_start.props.vmerge = VMerge::Restart;
+    let mut merged_cont = Cell::with_text("");
+    merged_cont.props.vmerge = VMerge::Continue;
+
+    let mut d2 = two_page_table([vec![Cell::with_text("x")], vec![Cell::with_text("y")]], true);
+    if let Some(Block::Table(t)) = d2.body.first_mut().map(Arc::make_mut) {
+        t.grid = vec![130.0, 130.0, 130.0];
+        t.rows = vec![
+            Row { cells: vec![merged_start, Cell::with_text("Top1"), Cell::with_text("Top2")], ..Default::default() },
+            Row { cells: vec![merged_cont, Cell::with_text("Mid"), tall], ..Default::default() },
+        ];
+    }
+    let bytes2 = export(&d2, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf2 = hayro_syntax::Pdf::new(bytes2).unwrap();
+    assert_eq!(pdf2.pages().len(), 2, "the merged row breaks onto page 2");
+    let root2 = pdf2.xref().get::<Dict>(pdf2.xref().root_id()).unwrap();
+    let struct_tree2 = root2.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+    let mut tables2 = Vec::new();
+    collect_tables(&struct_tree2, &mut tables2);
+    assert_eq!(tables2.len(), 2);
+
+    let p1_rows = kids(&tables2[0]);
+    assert_eq!(p1_rows.len(), 2);
+    // In part 1, row 0's col 0 has RowSpan 2 covering row 1's col 0, so row 1 has 2 TDs.
+    assert_eq!(attr_i32(&kids(&p1_rows[0])[0], b"RowSpan"), Some(2));
+    assert_eq!(kids(&p1_rows[1]).len(), 2);
+
+    let p2_rows = kids(&tables2[1]);
+    assert_eq!(p2_rows.len(), 1);
+    // In part 2, row 0 is absent, so row 1's col 0 is not covered and needs an empty TD before col 1 and col 2.
+    let p2_cells = kids(&p2_rows[0]);
+    assert_eq!(p2_cells.len(), 3);
+    assert!(!has_content(&p2_cells[0]));
+    assert!(!has_content(&p2_cells[1]));
+    assert!(has_content(&p2_cells[2]));
+
+    // 3. A spanned cell that finishes on page 1 keeps its ColSpan on its part-2 placeholder TD.
+    let mut span_col = Cell::with_text("Wide");
+    span_col.props.span = 2;
+    let mut d3 = two_page_table([vec![Cell::with_text("x")], vec![Cell::with_text("y")]], true);
+    if let Some(Block::Table(t)) = d3.body.first_mut().map(Arc::make_mut) {
+        t.grid = vec![120.0, 120.0, 120.0];
+        let mut tall3 = Cell::with_text("");
+        tall3.blocks = (0..50).map(|i| para_block(Paragraph::with_text(&format!("Line {i}"), CharProps::default()))).collect();
+        t.rows = vec![Row { cells: vec![span_col, tall3], ..Default::default() }];
+    }
+    let bytes3 = export(&d3, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf3 = hayro_syntax::Pdf::new(bytes3).unwrap();
+    assert_eq!(pdf3.pages().len(), 2);
+    let root3 = pdf3.xref().get::<Dict>(pdf3.xref().root_id()).unwrap();
+    let struct_tree3 = root3.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+    let mut tables3 = Vec::new();
+    collect_tables(&struct_tree3, &mut tables3);
+    assert_eq!(tables3.len(), 2);
+    let p2_span_cells = kids(&kids(&tables3[1])[0]);
+    assert_eq!(p2_span_cells.len(), 2);
+    assert_eq!(attr_i32(&p2_span_cells[0], b"ColSpan"), Some(2));
+    assert!(!has_content(&p2_span_cells[0]));
+    assert!(has_content(&p2_span_cells[1]));
+}
+
 /// Neighbouring table cells carrying the same link URL keep separate Link elements, MCIDs, and
 /// OBJRs inside their own TD cells (both in RTL tables and when a right-aligned first cell puts
 /// the two runs within one em of each other).
