@@ -475,6 +475,35 @@ struct FileFingerprint {
     h2: u64,
 }
 
+impl FileFingerprint {
+    fn encode(&self) -> String {
+        match self.modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+            Some(d) => format!("{}:{:016x}:{:016x}:{}:{}", self.len, self.h1, self.h2, d.as_secs(), d.subsec_nanos()),
+            None => format!("{}:{:016x}:{:016x}:none", self.len, self.h1, self.h2),
+        }
+    }
+
+    fn decode(s: &str) -> Option<Self> {
+        let mut parts = s.trim().split(':');
+        let len = parts.next()?.parse().ok()?;
+        let h1 = u64::from_str_radix(parts.next()?, 16).ok()?;
+        let h2 = u64::from_str_radix(parts.next()?, 16).ok()?;
+        let modified = match (parts.next()?, parts.next()) {
+            ("none", None) => None,
+            (secs_s, Some(nanos_s)) => {
+                let secs: u64 = secs_s.parse().ok()?;
+                let nanos: u32 = nanos_s.parse().ok()?;
+                Some(std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos))
+            }
+            _ => return None,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self { len, modified, h1, h2 })
+    }
+}
+
 fn read_full_or_eof(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
@@ -514,6 +543,10 @@ fn fingerprint_open_file(file: &mut File) -> io::Result<FileFingerprint> {
 fn fingerprint_file(path: &Path) -> io::Result<FileFingerprint> {
     let mut file = File::open(path)?;
     fingerprint_open_file(&mut file)
+}
+
+pub(crate) fn backup_file_fingerprint(path: &Path) -> io::Result<String> {
+    fingerprint_file(path).map(|fp| fp.encode())
 }
 
 trait SaveOps {
@@ -749,20 +782,34 @@ fn backup_dir_seq_key(path: &Path) -> Option<(u64, u64)> {
     Some((pid.parse().ok()?, seq.parse().ok()?))
 }
 
-fn is_backup_file_locked(path: &Path) -> bool {
+fn lock_backup_file_if_present(path: &Path) -> Result<Option<File>, ()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) else {
-            return false;
+        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Ok(None),
         };
-        matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Err(()),
+            Err(fs::TryLockError::Error(_)) => Ok(None),
+        }
     }
     #[cfg(not(unix))]
     {
         let _ = path;
-        false
+        Ok(None)
     }
+}
+
+fn revalidate_backup_file(path: &Path, guard: Option<File>, expected: FileFingerprint) -> bool {
+    let actual = match guard {
+        Some(mut file) => fingerprint_open_file(&mut file),
+        None => fingerprint_file(path),
+    };
+    matches!(actual, Ok(fp) if fp == expected)
 }
 
 fn cleanup_backup_dir(dir: &Path, ops: &impl SaveOps) -> bool {
@@ -778,7 +825,10 @@ fn cleanup_backup_dir(dir: &Path, ops: &impl SaveOps) -> bool {
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return false;
     }
-    for file_name in ["backup.orig", "probe-1", "probe-2"] {
+    let Ok(lock_guard) = lock_backup_file_if_present(&dir.join("backup.orig")) else {
+        return false;
+    };
+    for file_name in ["backup.orig", "probe-1", "probe-2", "committed"] {
         let file_path = dir.join(file_name);
         if let Err(e) = ops.remove_file(&file_path)
             && e.kind() != io::ErrorKind::NotFound
@@ -786,6 +836,7 @@ fn cleanup_backup_dir(dir: &Path, ops: &impl SaveOps) -> bool {
             return false;
         }
     }
+    drop(lock_guard);
     match ops.remove_dir(dir) {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => true,
@@ -820,7 +871,21 @@ fn prune_retained_backup_dirs(destination: &Path, keep_dir: Option<&Path>, ops: 
                 if !orig_meta.is_file() || orig_meta.file_type().is_symlink() {
                     continue;
                 }
-                if is_backup_file_locked(&orig_path) {
+                let committed_path = path.join("committed");
+                let Ok(committed_meta) = fs::symlink_metadata(&committed_path) else {
+                    continue;
+                };
+                if !committed_meta.is_file() || committed_meta.file_type().is_symlink() {
+                    continue;
+                }
+                let Some(expected_fp) = fs::read_to_string(&committed_path).ok().and_then(|s| FileFingerprint::decode(&s)) else {
+                    continue;
+                };
+                let Ok(lock_guard) = lock_backup_file_if_present(&orig_path) else {
+                    continue;
+                };
+                if !revalidate_backup_file(&orig_path, lock_guard, expected_fp) {
+                    let _ = ops.remove_file(&committed_path);
                     continue;
                 }
                 let activity_time = match (dir_meta.modified().ok(), orig_meta.modified().ok()) {
@@ -1227,6 +1292,7 @@ impl PrivateBackup {
                 external_backup: None,
                 expires_at_unix_secs: None,
                 routine_retention: false,
+                backup_fingerprint: None,
             };
             let encoded = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
             manifest_file.write_all(&encoded)?;
@@ -1280,6 +1346,7 @@ fn register_retained_move_aside_backup(
     destination: &Path,
     backup_file: &Path,
     routine_retention: bool,
+    backup_fingerprint: Option<String>,
     ttl: std::time::Duration,
 ) {
     let Some(recovery_root) = recovery_root else {
@@ -1312,6 +1379,7 @@ fn register_retained_move_aside_backup(
                 external_backup: Some(canonical_backup),
                 expires_at_unix_secs: Some(now_secs.saturating_add(ttl.as_secs())),
                 routine_retention,
+                backup_fingerprint,
             };
             let encoded = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
             manifest_file.write_all(&encoded)?;
@@ -1337,8 +1405,21 @@ fn register_retained_move_aside_backup(
     }
 }
 
-fn retain_move_aside_backup(recovery_root: Option<&Path>, destination: &Path, holder: &BackupHolder, routine_retention: bool, ops: &impl SaveOps) {
-    register_retained_move_aside_backup(recovery_root, destination, holder.path(), routine_retention, RETAINED_BACKUP_MAX_AGE);
+fn retain_move_aside_backup(
+    recovery_root: Option<&Path>,
+    destination: &Path,
+    holder: &BackupHolder,
+    verified_fp: Option<FileFingerprint>,
+    ops: &impl SaveOps,
+) {
+    let routine_retention = verified_fp.is_some();
+    let encoded_fp = verified_fp.map(|fp| fp.encode());
+    if let Some(fp_str) = &encoded_fp
+        && let Ok(mut marker) = OpenOptions::new().write(true).create_new(true).open(holder.dir.join("committed"))
+    {
+        let _ = marker.write_all(fp_str.as_bytes());
+    }
+    register_retained_move_aside_backup(recovery_root, destination, holder.path(), routine_retention, encoded_fp, RETAINED_BACKUP_MAX_AGE);
     prune_retained_backup_dirs(destination, Some(&holder.dir), ops);
 }
 
@@ -2140,7 +2221,7 @@ impl Temporary {
                                         holder.path().display(),
                                         RETAINED_BACKUP_MAX_AGE.as_secs() / 3600
                                     );
-                                    retain_move_aside_backup(recovery_root, destination, &holder, true, ops);
+                                    retain_move_aside_backup(recovery_root, destination, &holder, Some(now_fp), ops);
                                 }
                             }
                             Ok(_) => {
@@ -2149,7 +2230,7 @@ impl Temporary {
                                     destination.display(),
                                     holder.path().display()
                                 );
-                                retain_move_aside_backup(recovery_root, destination, &holder, false, ops);
+                                retain_move_aside_backup(recovery_root, destination, &holder, None, ops);
                             }
                             Err(verify_err) => {
                                 log::warn!(
@@ -2157,7 +2238,7 @@ impl Temporary {
                                     destination.display(),
                                     holder.path().display()
                                 );
-                                retain_move_aside_backup(recovery_root, destination, &holder, false, ops);
+                                retain_move_aside_backup(recovery_root, destination, &holder, None, ops);
                             }
                         }
                     }
@@ -2168,12 +2249,12 @@ impl Temporary {
                             destination.display(),
                             holder.path().display()
                         );
-                        retain_move_aside_backup(recovery_root, destination, &holder, false, ops);
+                        retain_move_aside_backup(recovery_root, destination, &holder, None, ops);
                     }
                     (_, None) => {
                         drop(state);
                         log::warn!("saved to {}, and preserved the unverified backup at {}", destination.display(), holder.path().display());
-                        retain_move_aside_backup(recovery_root, destination, &holder, false, ops);
+                        retain_move_aside_backup(recovery_root, destination, &holder, None, ops);
                     }
                 }
                 BackupRename::Committed
@@ -3625,7 +3706,25 @@ mod tests {
         fs::write(&expired_file, b"Expired original.").unwrap();
         let old_time = std::time::SystemTime::now() - RETAINED_BACKUP_MAX_AGE - std::time::Duration::from_secs(60);
         File::options().write(true).open(&expired_file).unwrap().set_modified(old_time).unwrap();
+        fs::write(expired_dir.join("committed"), fingerprint_file(&expired_file).unwrap().encode()).unwrap();
         File::open(&expired_dir).unwrap().set_modified(old_time).unwrap();
+
+        let uncommitted_dir = d.0.join(".wordcraft-save-backup-dir-rollback-0.tmp");
+        fs::create_dir(&uncommitted_dir).unwrap();
+        let uncommitted_file = uncommitted_dir.join("backup.orig");
+        fs::write(&uncommitted_file, b"Failed rollback original.").unwrap();
+        File::options().write(true).open(&uncommitted_file).unwrap().set_modified(old_time).unwrap();
+        File::open(&uncommitted_dir).unwrap().set_modified(old_time).unwrap();
+
+        let changed_dir = d.0.join(".wordcraft-save-backup-dir-changed-0.tmp");
+        fs::create_dir(&changed_dir).unwrap();
+        let changed_file = changed_dir.join("backup.orig");
+        fs::write(&changed_file, b"Original before late write.").unwrap();
+        let before_fp = fingerprint_file(&changed_file).unwrap().encode();
+        fs::write(changed_dir.join("committed"), before_fp).unwrap();
+        fs::write(&changed_file, b"Original with late write.").unwrap();
+        File::options().write(true).open(&changed_file).unwrap().set_modified(old_time).unwrap();
+        File::open(&changed_dir).unwrap().set_modified(old_time).unwrap();
 
         let mut ops = NoReplaceRenameOps { destination: path.clone() };
         let save = SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None };
@@ -3634,7 +3733,13 @@ mod tests {
             write_checked_with_ops(&path, content.as_bytes(), save, |_| Ok(()), &mut ops).unwrap();
         }
         assert!(!expired_dir.exists(), "expired backup dir and backup.orig must be cleaned up");
-        let backup_dirs: Vec<PathBuf> = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect();
+        assert!(uncommitted_file.exists(), "uncommitted failed-rollback backup.orig must not be pruned");
+        assert!(changed_file.exists(), "backup.orig modified after verification must not be pruned");
+        let backup_dirs: Vec<PathBuf> = fs::read_dir(&d.0)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_dir() && p != &uncommitted_dir && p != &changed_dir)
+            .collect();
         assert_eq!(backup_dirs.len(), MAX_RETAINED_BACKUP_DIRS_PER_FOLDER);
         let retained_contents: Vec<Vec<u8>> = backup_dirs.iter().map(|dir| fs::read(dir.join("backup.orig")).unwrap()).collect();
         assert!(retained_contents.iter().any(|b| b == b"Version 4."), "latest overwritten version should remain protected");

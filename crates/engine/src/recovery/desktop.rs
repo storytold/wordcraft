@@ -70,6 +70,8 @@ pub(crate) struct InPlaceBackupManifest {
     pub expires_at_unix_secs: Option<u64>,
     #[serde(default)]
     pub routine_retention: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_fingerprint: Option<String>,
 }
 #[derive(Clone)]
 struct InPlaceEntry {
@@ -144,27 +146,32 @@ fn cleanup_external_backup(path: &Path, check_lock: bool) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "retained backup missing parent folder"));
     };
     #[cfg(unix)]
-    if check_lock {
+    let lock_guard = if check_lock {
         use std::os::unix::fs::OpenOptionsExt;
         match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
             Ok(file) => {
                 if let Err(fs::TryLockError::WouldBlock) = file.try_lock() {
                     return Err(io::Error::from(io::ErrorKind::WouldBlock));
                 }
+                Some(file)
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         }
-    }
+    } else {
+        None
+    };
     #[cfg(not(unix))]
     let _ = check_lock;
-    for file_path in [path.to_path_buf(), dir.join("probe-1"), dir.join("probe-2")] {
+    for file_path in [path.to_path_buf(), dir.join("probe-1"), dir.join("probe-2"), dir.join("committed")] {
         if let Err(e) = fs::remove_file(&file_path)
             && e.kind() != io::ErrorKind::NotFound
         {
             return Err(e);
         }
     }
+    #[cfg(unix)]
+    drop(lock_guard);
     match fs::remove_dir(dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -469,7 +476,7 @@ impl Store {
             }
             return Ok(None);
         }
-        let manifest = read_in_place_manifest(&manifest_path, id).map_err(|err| {
+        let mut manifest = read_in_place_manifest(&manifest_path, id).map_err(|err| {
             log::warn!("recovery: unreadable {}: {err}", manifest_path.display());
         })?;
         if let Some(ext_path) = &manifest.external_backup {
@@ -503,7 +510,24 @@ impl Store {
                     }
                 }
             }
-            if manifest.expires_at_unix_secs.is_some_and(|exp| unix_secs_now() >= exp) {
+            if manifest.routine_retention
+                && let Some(expected_fp) = &manifest.backup_fingerprint
+                && crate::io::backup_file_fingerprint(ext_path).ok().as_deref() != Some(expected_fp.as_str())
+            {
+                manifest.routine_retention = false;
+                manifest.expires_at_unix_secs = None;
+                if let Ok(encoded) = serde_json::to_vec(&manifest)
+                    && let Ok(mut f) = OpenOptions::new().write(true).truncate(true).open(&manifest_path)
+                {
+                    let _ = f.write_all(&encoded);
+                    let _ = f.flush();
+                    let _ = f.sync_all();
+                }
+                if let Some(ext_dir) = ext_path.parent() {
+                    let _ = fs::remove_file(ext_dir.join("committed"));
+                }
+            }
+            if manifest.routine_retention && manifest.expires_at_unix_secs.is_some_and(|exp| unix_secs_now() >= exp) {
                 match cleanup_external_backup(ext_path, true) {
                     Ok(()) => {
                         drop(guard);
@@ -652,7 +676,14 @@ impl Store {
             return Err("no such recovery copy".into());
         };
         self.acquire_in_place(id, &entry.dir)?;
-        let bytes = read_bounded_bytes(&entry.backup_path, MAX_IN_PLACE_BACKUP_BYTES)?;
+        let max_bytes = if entry.manifest.external_backup.is_some() { crate::io::MAX_READ_FILE } else { MAX_IN_PLACE_BACKUP_BYTES };
+        let bytes = read_bounded_bytes(&entry.backup_path, max_bytes).map_err(|err| {
+            if entry.manifest.external_backup.is_some() {
+                format!("{err}; open {} directly to recover it.", entry.backup_path.display())
+            } else {
+                err
+            }
+        })?;
         match crate::io::open_bytes_with(&entry.manifest.name, &bytes, None) {
             Ok((document, _)) => Ok(Snapshot { version: 1, info: entry.info, generation: 0, document }),
             Err(e) if crate::io::needs_password(&e) => Err(format!(
@@ -718,6 +749,7 @@ impl Store {
                 external_backup: None,
                 expires_at_unix_secs: None,
                 routine_retention: false,
+                backup_fingerprint: None,
             };
             let encoded = serde_json::to_vec(&staged_manifest).map_err(|e| e.to_string())?;
             let mut manifest_file = private_file(&staged_dir.join("manifest.json"), true).map_err(|e| e.to_string())?;
@@ -795,6 +827,7 @@ impl Store {
         Ok(())
     }
     fn reclaim_retained_backups(&mut self) -> Result<(), String> {
+        self.scan()?;
         let targets: Vec<(String, PathBuf)> =
             self.in_place_entries.iter().filter(|(_, e)| e.manifest.routine_retention).map(|(id, e)| (id.clone(), e.dir.clone())).collect();
         let mut first_err = None;
@@ -992,6 +1025,7 @@ pub(crate) struct Recovery {
     pub busy: bool,
     pub error: Option<String>,
     alive: bool,
+    refresh_pending: bool,
     /// Records of closed documents waiting to be deleted, and whether that is queued.
     closed: Vec<(String, bool)>,
     /// A loaded copy that replaces its (untouched blank) document once that document is active.
@@ -1089,6 +1123,7 @@ impl Recovery {
             busy: true,
             error: None,
             alive: true,
+            refresh_pending: false,
             closed: Vec::new(),
             held: None,
         })
@@ -1196,6 +1231,10 @@ impl Recovery {
         if self.busy || !self.ready || !self.alive {
             return Ok(());
         }
+        if self.refresh_pending {
+            self.refresh_pending = false;
+            return self.queue(Job::Scan);
+        }
         if let Some(at) = self.closed.iter().position(|(_, queued)| !queued) {
             let id = self.closed.get(at).map(|(id, _)| id.clone()).ok_or("recovery record list changed")?;
             self.queue(Job::Discard(id, None))?;
@@ -1237,7 +1276,7 @@ impl Recovery {
         }
         let now = Instant::now();
         let min = Duration::from_millis(100);
-        if self.closed.iter().any(|(_, queued)| !queued) || self.held.as_ref().is_some_and(|(_, r)| !r.replace) {
+        if self.refresh_pending || self.closed.iter().any(|(_, queued)| !queued) || self.held.as_ref().is_some_and(|(_, r)| !r.replace) {
             return Some(min);
         }
         docs.filter_map(|(wants_copy, rev, slot)| match (wants_copy, &slot.id) {
@@ -1265,7 +1304,20 @@ impl Recovery {
         self.queue(Job::Discard(id.into(), None))
     }
     pub fn refresh(&mut self) -> Result<(), String> {
+        self.refresh_pending = false;
         self.queue(Job::Scan)
+    }
+    pub fn request_refresh(&mut self) {
+        if !self.alive {
+            return;
+        }
+        if !self.busy && self.ready {
+            if self.queue(Job::Scan).is_ok() {
+                self.refresh_pending = false;
+            }
+        } else {
+            self.refresh_pending = true;
+        }
     }
     pub fn reclaim_retained_backups(&mut self) -> Result<(), String> {
         self.queue(Job::ReclaimRetainedBackups)

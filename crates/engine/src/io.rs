@@ -4,6 +4,8 @@ use wordcraft_doc::Document;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod safe_save;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use safe_save::backup_file_fingerprint;
 
 /// Formats WordCraft opens.
 pub const OPEN_EXTS: &[&str] = &[

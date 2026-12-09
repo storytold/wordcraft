@@ -697,6 +697,7 @@ fn interrupted_in_place_save_backup_is_discovered_restored_and_discarded() {
         external_backup: None,
         expires_at_unix_secs: None,
         routine_retention: false,
+        backup_fingerprint: None,
     };
     fs::write(ip_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
 
@@ -731,6 +732,7 @@ fn interrupted_in_place_save_backup_is_discovered_restored_and_discarded() {
         external_backup: None,
         expires_at_unix_secs: None,
         routine_retention: false,
+        backup_fingerprint: None,
     };
     fs::write(ip_dir2.join("manifest.json"), serde_json::to_vec(&manifest2).unwrap()).unwrap();
 
@@ -771,6 +773,7 @@ fn in_place_backup_survives_failed_snapshot_save_and_prunes_on_commit() {
         external_backup: None,
         expires_at_unix_secs: None,
         routine_retention: false,
+        backup_fingerprint: None,
     };
     fs::write(ip_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
 
@@ -823,6 +826,7 @@ fn in_place_discovery_accepts_up_to_300_mib_and_rejects_above() {
         external_backup: None,
         expires_at_unix_secs: None,
         routine_retention: false,
+        backup_fingerprint: None,
     };
     fs::write(dir_ok.join("manifest.json"), serde_json::to_vec(&m_ok).unwrap()).unwrap();
 
@@ -845,6 +849,7 @@ fn in_place_discovery_accepts_up_to_300_mib_and_rejects_above() {
         external_backup: None,
         expires_at_unix_secs: None,
         routine_retention: false,
+        backup_fingerprint: None,
     };
     fs::write(dir_over.join("manifest.json"), serde_json::to_vec(&m_over).unwrap()).unwrap();
 
@@ -875,6 +880,7 @@ fn committing_snapshot_retires_in_place_backup_while_keeping_staged_separately_r
         external_backup: None,
         expires_at_unix_secs: None,
         routine_retention: false,
+        backup_fingerprint: None,
     };
     fs::write(ip_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
 
@@ -924,6 +930,7 @@ fn scan_in_place_ignores_would_block_and_reports_non_contention_lock_errors() {
         external_backup: None,
         expires_at_unix_secs: None,
         routine_retention: false,
+        backup_fingerprint: None,
     };
     fs::write(ip_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
 
@@ -982,6 +989,7 @@ fn retained_move_aside_backup_expires_on_scan_and_is_reclaimable_via_file_recove
         external_backup: Some(active_orig),
         expires_at_unix_secs: Some(unix_secs_now().saturating_add(3600)),
         routine_retention: true,
+        backup_fingerprint: None,
     };
     fs::write(active_ip_dir.join("manifest.json"), serde_json::to_vec(&active_manifest).unwrap()).unwrap();
 
@@ -1002,6 +1010,7 @@ fn retained_move_aside_backup_expires_on_scan_and_is_reclaimable_via_file_recove
         external_backup: Some(expired_orig),
         expires_at_unix_secs: Some(1),
         routine_retention: true,
+        backup_fingerprint: None,
     };
     fs::write(expired_ip_dir.join("manifest.json"), serde_json::to_vec(&expired_manifest).unwrap()).unwrap();
 
@@ -1018,6 +1027,7 @@ fn retained_move_aside_backup_expires_on_scan_and_is_reclaimable_via_file_recove
         external_backup: Some(files.0.join(".wordcraft-save-backup-dir-100-3.tmp").join("backup.orig")),
         expires_at_unix_secs: Some(unix_secs_now().saturating_add(3600)),
         routine_retention: true,
+        backup_fingerprint: None,
     };
     fs::write(stale_ip_dir.join("manifest.json"), serde_json::to_vec(&stale_manifest).unwrap()).unwrap();
 
@@ -1054,6 +1064,7 @@ fn retained_move_aside_backup_expires_on_scan_and_is_reclaimable_via_file_recove
         external_backup: Some(conflict_orig),
         expires_at_unix_secs: Some(unix_secs_now().saturating_add(3600)),
         routine_retention: false,
+        backup_fingerprint: None,
     };
     fs::write(conflict_ip_dir.join("manifest.json"), serde_json::to_vec(&conflict_manifest).unwrap()).unwrap();
 
@@ -1065,4 +1076,73 @@ fn retained_move_aside_backup_expires_on_scan_and_is_reclaimable_via_file_recove
     assert!(s2.recovery_documents().is_empty());
     assert!(!conflict_dir.exists(), "discarding a conflicted retained backup must remove its folder");
     assert!(!conflict_ip_dir.exists(), "discarding must remove recovery registration");
+}
+
+#[test]
+fn reclaim_discovers_new_registrations_and_exposes_changed_retained_backups() {
+    let profile = Temp::new();
+    let files = Temp::new();
+    let dest = files.0.join("notes.docx");
+    let orig_bytes = crate::io::save_bytes("notes.docx", &Document::from_text("Original notes.")).unwrap();
+
+    // Start the session before any retained backup exists on disk.
+    let mut s = session(&profile.0);
+    assert_eq!(s.recovery_retained_backup_count(), 0);
+    assert!(s.recovery_documents().is_empty());
+
+    // 1. Register an unchanged routine-retention external backup after startup without calling refresh.
+    let unchanged_dir = files.0.join(".wordcraft-save-backup-dir-200-1.tmp");
+    private_dir(&unchanged_dir).unwrap();
+    let unchanged_orig = unchanged_dir.join("backup.orig");
+    fs::write(&unchanged_orig, &orig_bytes).unwrap();
+    let unchanged_fp = crate::io::backup_file_fingerprint(&unchanged_orig).unwrap();
+    let unchanged_id = new_id().unwrap();
+    let unchanged_ip_dir = in_place_dir(&profile.0).join(&unchanged_id);
+    private_dir(&unchanged_ip_dir).unwrap();
+    let unchanged_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: unchanged_id,
+        destination: dest.clone(),
+        name: "notes.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(unchanged_orig),
+        expires_at_unix_secs: Some(unix_secs_now().saturating_add(3600)),
+        routine_retention: true,
+        backup_fingerprint: Some(unchanged_fp),
+    };
+    fs::write(unchanged_ip_dir.join("manifest.json"), serde_json::to_vec(&unchanged_manifest).unwrap()).unwrap();
+
+    // 2. Register a routine-retention external backup that was modified after verification.
+    let changed_dir = files.0.join(".wordcraft-save-backup-dir-200-2.tmp");
+    private_dir(&changed_dir).unwrap();
+    let changed_orig = changed_dir.join("backup.orig");
+    fs::write(&changed_orig, &orig_bytes).unwrap();
+    let before_fp = crate::io::backup_file_fingerprint(&changed_orig).unwrap();
+    let late_bytes = crate::io::save_bytes("notes.docx", &Document::from_text("Late external write.")).unwrap();
+    fs::write(&changed_orig, &late_bytes).unwrap();
+    let changed_id = new_id().unwrap();
+    let changed_ip_dir = in_place_dir(&profile.0).join(&changed_id);
+    private_dir(&changed_ip_dir).unwrap();
+    let changed_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: changed_id.clone(),
+        destination: dest,
+        name: "notes.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(changed_orig.clone()),
+        expires_at_unix_secs: Some(1),
+        routine_retention: true,
+        backup_fingerprint: Some(before_fp),
+    };
+    fs::write(changed_ip_dir.join("manifest.json"), serde_json::to_vec(&changed_manifest).unwrap()).unwrap();
+
+    // Calling reclaimBackups directly (without a separate refresh) must discover and reclaim the unchanged
+    // backup while exposing the changed backup as a recovery copy.
+    s.run("file.recover", &json!({"reclaimBackups": true})).unwrap();
+    settle(&mut s);
+    assert!(!unchanged_dir.exists(), "unchanged retained backup must be reclaimed");
+    assert!(!unchanged_ip_dir.exists(), "unchanged registration must be removed");
+    assert!(changed_orig.exists(), "changed retained backup must not be deleted");
+    assert_eq!(s.recovery_retained_backup_count(), 0);
+    assert_eq!(s.recovery_documents().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec![changed_id.as_str()]);
 }

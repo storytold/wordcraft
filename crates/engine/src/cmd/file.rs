@@ -496,6 +496,10 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         }
         None => crate::io::save_path_checked_for_document(&path, doc, password, &opts, unchanged, target),
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    if recovery_root.is_some() {
+        s.request_recovery_refresh();
+    }
     #[cfg(target_arch = "wasm32")]
     let written = match &exact {
         Some(text) => crate::io::save_text_path_checked_for_document(&path, text, unchanged, allow_in_place),

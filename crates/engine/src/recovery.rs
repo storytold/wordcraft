@@ -21,6 +21,12 @@ pub(crate) use desktop::{
 };
 
 impl Session {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn request_recovery_refresh(&mut self) {
+        if let Some(r) = &mut self.recovery {
+            r.request_refresh();
+        }
+    }
     /// The recovery store folder when desktop recovery is enabled.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn recovery_root(&self) -> Option<&std::path::Path> {
