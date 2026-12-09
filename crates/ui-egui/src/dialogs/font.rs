@@ -225,9 +225,21 @@ impl FontForm {
             // back colour composited over the paper at its transparency — not the fallback colour
             // a gradient or pattern stores for older readers. The page's ink is applied before that
             // averaging (as the raster does it), and the result reaches the renderer already final.
-            paper: Some(
-                crate::canvas::page_render_options(app, false).visible_fill(&app.session.doc),
-            ),
+            paper: Some({
+                let mut opts = wordcraft_render::RenderOptions { dark: app.session.view.dark_mode, ..Default::default() };
+                if !opts.dark {
+                    opts.paper = app.session.prefs.paper_color.color();
+                }
+                if app.session.view.read_mode {
+                    use wordcraft_engine::cmd::view::ReadPageColor;
+                    opts.read_paper = Some(match app.session.view.read_page_color {
+                        ReadPageColor::None => app.session.prefs.paper_color.color(),
+                        ReadPageColor::Sepia => wordcraft_render::SEPIA_PAPER,
+                        ReadPageColor::Inverse => wordcraft_doc::props::Rgb::WHITE,
+                    });
+                }
+                opts.visible_fill(&app.session.doc)
+            }),
             dark: app.session.view.dark_mode,
             ..FontForm::default()
         };
