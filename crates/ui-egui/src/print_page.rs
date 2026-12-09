@@ -261,7 +261,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
             // Shown here, so the next opening needn't repeat it.
             app.print.said = result(&message).then_some(generation);
         }
-        let catalog_ready = wordcraft_fonts::FontDb::global().is_cataloged();
+        let catalog_ready = app.catalog_layout_ready();
         if !catalog_ready {
             wordcraft_fonts::FontDb::global().scan_in_background();
         }
@@ -290,7 +290,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
 pub(crate) fn print_requested(app: &mut WordApp, _ctx: &egui::Context) {
     let chooses = app.services.print.as_ref().is_some_and(|spool| spool.chooses_printer());
     let can_print = app.services.print.is_some();
-    let catalog_ready = wordcraft_fonts::FontDb::global().is_cataloged();
+    let catalog_ready = app.catalog_layout_ready();
     if !catalog_ready {
         wordcraft_fonts::FontDb::global().scan_in_background();
     }
@@ -686,5 +686,53 @@ mod tests {
         let mut cache = None;
         assert!(layout_of(&long, &mut cache).pages.len() > 1);
         assert_eq!(layout_of(&short, &mut cache).pages.len(), 1);
+    }
+
+    #[test]
+    fn print_waits_for_catalog_layout_readiness() {
+        use craft::print::spool::{Pending, Spool, SpoolBackend};
+        use egui_kittest::kittest::{By, Queryable};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSpool(Arc<AtomicUsize>);
+        impl SpoolBackend for CountingSpool {
+            fn chooses_printer(&self) -> bool {
+                false
+            }
+            fn printers(&self) -> Option<Vec<craft::print::Printer>> {
+                None
+            }
+            fn prepare(&self, _pdf: Vec<u8>, _job: craft::print::Job) -> Pending {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Pending { cancel: Box::new(|| false), run: Box::new(|| Ok(String::new())), waits_after_cancel: false }
+            }
+        }
+
+        wordcraft_fonts::FontDb::global().ensure_catalog_ready();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let services = Services {
+            print: Some(Spool::with_backend(Arc::new(craft::host::InlineJobs), Arc::new(CountingSpool(Arc::clone(&sent))))),
+            ..Services::default()
+        };
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Print readiness")), services);
+        // Simulate catalog scan completed while the app's preview/layout still reflects an earlier generation.
+        app.catalog_generation = wordcraft_fonts::FontDb::global().catalog_generation().wrapping_sub(1);
+        assert!(!app.catalog_layout_ready());
+
+        let ctx = crate::test_harness::context();
+        print_requested(&mut app, &ctx);
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "shortcut Print must wait for catalog_layout_ready");
+
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1000.0, 800.0)).build_ui_state(|ui, app: &mut WordApp| show(app, ui), app);
+        h.run_steps(2);
+        h.query_all(By::new().role(egui::accesskit::Role::Button).label("Print")).last().expect("Print button").click();
+        h.run_steps(2);
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "Print button must stay disabled until catalog_layout_ready");
+
+        let app = h.state_mut();
+        app.watch_fonts(&ctx);
+        assert!(app.catalog_layout_ready());
+        print_requested(app, &ctx);
+        assert_eq!(sent.load(Ordering::SeqCst), 1, "Print succeeds once catalog_layout_ready is true");
     }
 }

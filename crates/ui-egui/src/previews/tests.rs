@@ -73,3 +73,9 @@ fn symbol_thumbnails_read_in_the_strips_real_tiles() {
         assert!(lo > 0 && hi + 1 < w, "{c} touches the picture's edge ({lo}..{hi} of {w})");
     }
 }
+
+#[test]
+fn font_revision_differs_once_catalog_is_ready() {
+    assert_eq!(font_revision_for(7, false, 1), font_revision_for(7, false, 0));
+    assert_ne!(font_revision_for(7, false, 1), font_revision_for(7, true, 1));
+}

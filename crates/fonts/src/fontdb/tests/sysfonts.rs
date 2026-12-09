@@ -1351,3 +1351,36 @@ fn deferred_fallback_never_caches_provisional_miss_even_if_catalog_finishes_mid_
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn deferred_fallback_skips_searching_mutex_while_catalog_is_pending() {
+    let dir = font_dir("defer-searching-mutex");
+    let _ = std::fs::remove_file(dir.join("Sysfont-Regular.ttf"));
+    let _ = std::fs::remove_file(dir.join("Sub/Sysfont-Bold.TTF"));
+
+    let db = &FontDb::with_font_dirs(vec![dir.clone()]);
+    let primary = db.face("Source Sans 3", "Regular");
+    assert!(!db.is_cataloged());
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let _guard = db.searching.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        s.spawn(move || {
+            let res = crate::without_blocking_catalog(|| db.fallback_for('\u{F0200}', primary.id()));
+            let _ = done_tx.send(res);
+        });
+        let res = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+        let _ = release_tx.send(());
+        let res = res.expect("deferred fallback must not block on searching mutex while catalog is pending");
+        assert!(res.is_none());
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -169,10 +169,15 @@ pub(crate) fn preview_revision(styles: u64, fonts: u64, lang: &str, dark_page: b
     Revision::of(&(styles, fonts, lang, dark_page, dark))
 }
 
-/// Fingerprint of the font database generation and system catalog scan count for preview revisions.
+/// Fingerprint of the font database generation and system catalog readiness for preview revisions.
 pub(crate) fn font_revision() -> u64 {
     let db = wordcraft_fonts::FontDb::global();
-    db.generation() ^ (u64::from(db.catalog_generation()) << 32)
+    font_revision_for(db.generation(), db.is_cataloged(), db.catalog_generation())
+}
+
+fn font_revision_for(generation: u64, cataloged: bool, catalog_generation: u32) -> u64 {
+    let catalog_gen = if cataloged { catalog_generation } else { 0 };
+    generation ^ (u64::from(catalog_gen) << 32)
 }
 
 /// [`preview_revision`] for the document `app` shows, in the interface `mode`.
