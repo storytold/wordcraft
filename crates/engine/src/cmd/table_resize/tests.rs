@@ -205,6 +205,50 @@ fn a_floating_right_to_left_table_keeps_its_right_edge() {
     }
 }
 
+/// A floating right-to-left table near the foot of a page that a corner drag makes too tall to
+/// fit moves to the next page and keeps its right edge there, where it starts.
+#[test]
+fn a_floating_right_to_left_table_moved_to_the_next_page_keeps_its_right_edge() {
+    let mut d = Document::from_text("Text");
+    let mut t = Table::new(2, 3, 300.0);
+    t.props.bidi_visual = true;
+    t.props.float = Some(wordcraft_doc::props::TableFloat {
+        h_rel: wordcraft_doc::para::Anchor::Margin,
+        v_rel: wordcraft_doc::para::Anchor::Paragraph,
+        x: 100.0,
+        ..Default::default()
+    });
+    // After the text, so the table isn't at the top of its page.
+    d.insert_block(StoryRef::Body, &Path(vec![1]), wordcraft_doc::Block::Table(t)).unwrap();
+    let mut s = Session::new(d);
+    // Where cell (`row`, `cell`) is drawn: its page and rectangle.
+    let cell = |s: &mut Session, row: usize, cell: usize| {
+        let l = s.layout();
+        l.pages
+            .iter()
+            .enumerate()
+            .find_map(|(p, pg)| {
+                pg.items.iter().find_map(|it| match it {
+                    Placed::Cell { rect, row: r, cell: c, .. } if *r == row && *c == cell => Some((p, *rect)),
+                    _ => None,
+                })
+            })
+            .unwrap()
+    };
+    // Put the table 20 pt above the foot of the page.
+    let gap = s.layout().pages[0].body.bottom() - 20.0 - cell(&mut s, 1, 0).1.bottom();
+    s.doc.table_mut(StoryRef::Body, &Path(vec![1])).unwrap().props.float.as_mut().unwrap().y += gap;
+    s.touch();
+    let ((p0, first), (_, last)) = (cell(&mut s, 1, 0), cell(&mut s, 1, 2));
+    assert_eq!(p0, 0);
+    let (l0, r0) = (last.x, first.right());
+    let (hx, hy) = (l0 - 1.0 - HANDLE / 2.0, first.bottom() + 1.0 + HANDLE / 2.0);
+    s.run("table.resizeDrag", &json!({"page": 0, "x": hx, "y": hy, "toX": hx - 60.0, "toY": hy + 60.0})).unwrap();
+    let ((p1, first1), (_, last1)) = (cell(&mut s, 1, 0), cell(&mut s, 1, 2));
+    assert!(p1 > 0, "it moves to the next page");
+    assert!(last1.x < l0 - 30.0 && (first1.right() - r0).abs() < 1.0, "{l0} → {}, {r0} → {}", last1.x, first1.right());
+}
+
 /// A merged cell hides the border it covers: no column border to grab in its middle.
 #[test]
 fn merged_cells_have_no_border_inside() {

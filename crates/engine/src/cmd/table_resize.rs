@@ -528,7 +528,10 @@ pub fn borders(l: &DocLayout, doc: &Document, page: usize, reach: f32) -> Vec<(R
         let (left, right) = (target.left(), target.right());
         if target.ends_here {
             let h = target.handle();
-            add(span(h.x - reach / 2.0, h.y - reach / 2.0, h.right() + reach / 2.0, h.bottom() + reach / 2.0), Edge::Corner);
+            // A right-to-left table's handle is under the insert button below its last row, on
+            // the left as in every table: the button keeps its height there.
+            let top = if target.rtl { (h.y - reach / 2.0).max(target.bottom() + super::table_mouse::INSERT_REACH) } else { h.y - reach / 2.0 };
+            add(span(h.x - reach / 2.0, top, h.right() + reach / 2.0, h.bottom() + reach / 2.0), Edge::Corner);
         }
         // Column borders: only along the rows where the line is a cell border. The table's left edge is grabbed
         // from outside it, a point in at most, clear of its first cell's selection edge.
@@ -605,8 +608,7 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
     let t = s.doc.table_mut(target.story, &target.table)?;
     // A floating table placed at an offset keeps its start edge where it is when only its width
     // changes; the offset places its left edge, so a right-to-left table's has to move.
-    let keep_start =
-        plan.indent_by.is_none() && (plan.widths.is_some() || !plan.cells.is_empty()) && t.props.float.as_ref().is_some_and(|f| f.h_align.is_none());
+    let keep_start = plan.indent_by.is_none() && (plan.widths.is_some() || !plan.cells.is_empty()) && placed_at_offset(t);
     if let Some(widths) = plan.widths {
         set_widths(t, widths);
     }
@@ -633,12 +635,8 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
         move_start_edge(s.doc.table_mut(target.story, &target.table)?, d - got, false);
         touch(s, &target)?;
     }
-    if keep_start
-        && let Some(got) = drawn_start_in(&s.layout(), page, &target)
-        && got.abs() > 0.05
-    {
-        move_start_edge(s.doc.table_mut(target.story, &target.table)?, -got, false);
-        touch(s, &target)?;
+    if keep_start {
+        keep_start_edge(s, page, &target)?;
     }
     if plan.heights.is_empty() {
         return sel_result(s);
@@ -761,10 +759,43 @@ fn regrid(t: &mut Table, cols: &[f32], rows: &[(usize, Vec<f32>)]) -> Result<(),
     Ok(())
 }
 
+/// Whether `t` floats placed by an offset, which sets its left edge: a right-to-left one's start
+/// edge moves when its width changes, unless put back (`keep_start_edge`).
+pub(crate) fn placed_at_offset(t: &Table) -> bool {
+    t.props.float.as_ref().is_some_and(|f| f.h_align.is_none())
+}
+
+/// After `target`'s width changed, moves the table back so its start edge (left, or a
+/// right-to-left table's right) is drawn where it was, wherever the change took it.
+pub(crate) fn keep_start_edge(s: &mut Session, page: usize, target: &ResizeTarget) -> Result<(), CmdError> {
+    if let Some(got) = drawn_start_in(&s.layout(), page, target)
+        && got.abs() > 0.05
+    {
+        move_start_edge(s.doc.table_mut(target.story, &target.table)?, -got, false);
+        touch(s, target)?;
+    }
+    Ok(())
+}
+
+/// The page the table `target` was drawn on at `page` is drawn on now: that page, or when a
+/// change moved it off there (a taller row that no longer fits), the nearest one it's on.
+fn drawn_page(l: &DocLayout, page: usize, target: &ResizeTarget) -> usize {
+    let on = |p: usize| cell_boxes(l, p).iter().any(|b| b.story == target.story && b.table == target.table);
+    if on(page) {
+        return page;
+    }
+    (1..l.pages.len())
+        .flat_map(|d| [page.checked_add(d), page.checked_sub(d)])
+        .flatten()
+        .filter(|p| *p < l.pages.len())
+        .find(|p| on(*p))
+        .unwrap_or(page)
+}
+
 /// How far in from where `target` had it the table's start edge (left, or a right-to-left
-/// table's right) is drawn on `page` now.
+/// table's right) is drawn now: on `page`, or the page the change moved it to.
 fn drawn_start_in(l: &DocLayout, page: usize, target: &ResizeTarget) -> Option<f32> {
-    let boxes = cell_boxes(l, page);
+    let boxes = cell_boxes(l, drawn_page(l, page, target));
     let mine = boxes.iter().filter(|b| b.story == target.story && b.table == target.table);
     if target.rtl {
         mine.map(|b| b.rect.right()).max_by(f32::total_cmp).map(|right| target.right() - right)
@@ -784,9 +815,10 @@ pub(crate) fn set_widths(t: &mut Table, widths: Vec<f32>) {
     }
 }
 
-/// The drawn height of each of the target table's rows on `page`.
+/// The drawn height of each of the target table's rows on `page`, or the page a change moved
+/// the table to.
 fn drawn_heights(l: &DocLayout, doc: &Document, page: usize, target: &ResizeTarget) -> Vec<(usize, f32)> {
-    tables_on(l, doc, page)
+    tables_on(l, doc, drawn_page(l, page, target))
         .into_iter()
         .find(|t| t.story == target.story && t.table == target.table)
         .map(|t| t.rows.iter().map(|r| (r.row, r.bottom - r.top)).collect())

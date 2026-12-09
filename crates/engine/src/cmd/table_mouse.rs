@@ -31,7 +31,7 @@ const ROW_LEFT: f32 = 24.0;
 /// past the column border's resize reach.
 const CELL_EDGE: f32 = 5.5;
 /// The insert buttons answer this near a border (points), and above the table this far out.
-const INSERT_REACH: f32 = 3.5;
+pub(crate) const INSERT_REACH: f32 = 3.5;
 const INSERT_OUT: f32 = 14.0;
 /// An insert button's centre sits this far out from the table's edge (points).
 const BUTTON_OUT: f32 = 8.0;
@@ -617,8 +617,13 @@ fn fit_column(s: &mut Session, v: &Value) -> CmdResult {
     let dx = if target.rtl { current - want } else { want - current };
     if let Some(w) = target.plan(dx, 0.0, true).widths {
         let t = s.doc.table_mut(target.story, &target.table)?;
+        // A table placed at an offset keeps its start edge, as with a border drag.
+        let keep_start = table_resize::placed_at_offset(t);
         table_resize::set_widths(t, w);
         table_resize::touch(s, &target)?;
+        if keep_start {
+            table_resize::keep_start_edge(s, page, &target)?;
+        }
     }
     sel_result(s)
 }
