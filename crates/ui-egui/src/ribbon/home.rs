@@ -1,4 +1,4 @@
-use craft::behavior::{IconId, keyed};
+use craft::behavior::{EditEvent, IconId, keyed};
 use craft::menu::{CommandRef, RibbonGroup, RibbonRow};
 use craft::theme::variant::Tone;
 use craft::theme::{Emphasis, Variant};
@@ -21,6 +21,76 @@ use serde_json::Value;
 
 use super::{Ui, WordApp, json};
 use crate::colors::{Remember, Target};
+
+/// Tracks whether a ribbon combo edit was a closed-box arrow or mouse-wheel step (so keyboard
+/// focus stays in the control across repeated steps) rather than an Enter submit or list pick.
+fn stepped_in_combo(ctx: &egui::Context, edit: &craft::ui::contract::EditResponse<String>) -> bool {
+    let key = edit.response.id.with("wheel_step");
+    let (wheeled, arrows, enter) = ctx.input(|i| {
+        let mut wheeled = false;
+        let mut arrows = false;
+        let mut enter = false;
+        for e in &i.events {
+            match e {
+                egui::Event::MouseWheel { .. } => wheeled = true,
+                egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown, pressed: true, modifiers, .. }
+                    if !modifiers.alt && !modifiers.ctrl && !modifiers.command =>
+                {
+                    arrows = true;
+                }
+                egui::Event::Key { key: egui::Key::Enter, pressed: true, .. } => enter = true,
+                _ => {}
+            }
+        }
+        (wheeled, arrows, enter)
+    });
+    let focused = craft::ui::runtime::focus::has(ctx, edit.response.id);
+    let wheel_active = (edit.response.hovered() || focused) && wheeled;
+    let mut running = ctx.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
+    let mut wheel_commit = false;
+    let mut is_set = false;
+    for event in edit.events.iter() {
+        match event {
+            EditEvent::Begin { .. } | EditEvent::Update { .. } => {
+                running |= wheel_active && !enter;
+                is_set = false;
+            }
+            EditEvent::Commit { .. } => {
+                wheel_commit |= running && !enter;
+                running = false;
+                is_set = false;
+            }
+            EditEvent::Set { .. } => {
+                running = false;
+                is_set = true;
+            }
+            EditEvent::Cancel { .. } => running = false,
+            _ => {}
+        }
+    }
+    ctx.data_mut(|d| {
+        if running {
+            d.insert_temp(key, true);
+        } else {
+            d.remove::<bool>(key);
+        }
+    });
+    wheel_commit || (is_set && !edit.submitted && !enter && ((focused && arrows) || wheel_active))
+}
+
+/// Returns focus to the page after a ribbon combo commits, unless the user stepped with
+/// arrows/wheel or moved focus to another control (such as via Tab).
+fn return_focus_from_combo(ui: &Ui, app: &mut WordApp, edit: &craft::ui::contract::EditResponse<String>, applied: bool) {
+    let stepped = stepped_in_combo(ui.ctx(), edit);
+    if !applied || stepped || edit.left_by_tab.is_some() {
+        return;
+    }
+    let held = ui.ctx().memory(|m| m.focused());
+    if held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id) || app.canvas.focused(ui.ctx()) {
+        app.canvas.focus_page(ui.ctx());
+        app.canvas.focus_page_after_pass();
+    }
+}
 
 /// A ribbon group titled `title`, with the Dialog Launcher `launcher` when it has one.
 fn ribbon_group(key: &'static str, title: &str, icon: &'static str, launcher: Option<&str>) -> RibbonGroup<'static> {
@@ -182,11 +252,11 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 Row::new().gap(Gap::None).show(ui, |ui, _| {
                     let mut family = st.get("font").and_then(Value::as_str).unwrap_or("").to_string();
                     let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), &mut family);
+                    let font_committed = out.picked.is_some() || (out.edit.submitted && !out.edit.unparsed && !family.is_empty());
                     if let Some(f) = out.picked {
                         let _ = app.run("format.font", json!({"name": f}));
-                        app.canvas.focus_page(ui.ctx());
-                        app.canvas.focus_page_after_pass();
                     }
+                    return_focus_from_combo(ui, app, &out.edit, font_committed);
                     let fmt = |s: f64| if s.fract() == 0.0 { format!("{s:.0}") } else { format!("{s}") };
                     let size = st.get("size").and_then(Value::as_f64).map(fmt).unwrap_or_default();
                     let sizes: Vec<Entry<String>> =
@@ -194,15 +264,16 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size.clone()), &sizes)
                         .tooltip(tl!("Font Size").to_string())
                         .show(ui);
-                    let committed =
-                        out.edit.events.committed().cloned().or_else(|| out.edit.submitted.then(|| out.edit.value_text.clone()).flatten());
-                    if let Some(v) = committed
-                        && let Ok(x) = v.trim().parse::<f64>()
-                    {
-                        let _ = app.run("format.size", json!({"size": x}));
-                        app.canvas.focus_page(ui.ctx());
-                        app.canvas.focus_page_after_pass();
-                    }
+                    let committed = out.edit.events.committed().cloned();
+                    let applied_size = if let Some(v) = &committed {
+                        v.trim().parse::<f64>().is_ok_and(|x| {
+                            let _ = app.run("format.size", json!({"size": x}));
+                            true
+                        })
+                    } else {
+                        out.edit.submitted && !out.edit.unparsed && size.trim().parse::<f64>().is_ok()
+                    };
+                    return_focus_from_combo(ui, app, &out.edit, applied_size);
                     for (icon, tip, id) in [("grow", "Increase Font Size", "format.growFont"), ("shrink", "Decrease Font Size", "format.shrinkFont")]
                     {
                         IconButton::command(crate::icons::spec(icon), CommandRef::new(id))
