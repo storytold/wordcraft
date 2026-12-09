@@ -334,10 +334,10 @@ impl WordApp {
         // frames) must also invalidate it, or the memo serves stale controls (#8297).
         crate::chat_ui::has_button(self).hash(&mut h);
         self.collab.chat.unread.hash(&mut h);
-        self.collab.chat.flash_until.map(|f| f.elapsed().as_millis()).hash(&mut h);
-        // The room's participant count is not a field on `Room`; use the chat's peer list as a
-        // stable proxy for invalidating the title bar on participant changes (#8297).
-        self.collab.chat.peers.len().hash(&mut h);
+        if (wordcraft_engine::cmd::now_ms() as f64) < self.collab.chat.flash_until {
+            return None;
+        }
+        self.session.active_room().map(|room| room.peers().into_iter().map(|peer| (peer.client_id, peer.user)).collect::<Vec<_>>()).hash(&mut h);
         self.chrome.title_fit.step().hash(&mut h);
         self.chrome.focus_tick.hash(&mut h);
         self.command_states.revision().hash(&mut h);

@@ -1257,7 +1257,14 @@ impl Document {
 
     /// [`Self::adopt_with`], its permission range ids from at least `perms` on (and past ours);
     /// `perms` moves past them.
-    fn adopt_in_with<F>(&mut self, mut src: Document, keep_styles: bool, perms: &mut u32, budget: &mut BoxBudget, add_part: &mut F) -> Result<Fragment>
+    fn adopt_in_with<F>(
+        &mut self,
+        mut src: Document,
+        keep_styles: bool,
+        perms: &mut u32,
+        budget: &mut BoxBudget,
+        add_part: &mut F,
+    ) -> Result<Fragment>
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
@@ -1363,12 +1370,11 @@ impl Document {
             notes.insert(*id, self.try_add_part(part.kind, Vec::new())?);
         }
         let mut comments = BTreeMap::new();
-        let mut next_comment = self.comments.keys().next_back().map_or(0, |k| k.saturating_add(1));
         for (id, c) in &src.comments {
             if src.parts.get(&c.part).is_some_and(|p| p.kind == PartKind::Comment) {
                 notes.insert(c.part, self.try_add_part(PartKind::Comment, Vec::new())?);
-                comments.insert(*id, next_comment);
-                next_comment = next_comment.saturating_add(1);
+                let comment = self.next_comment_id().ok_or_else(|| DocError::Invalid("comment id space exhausted".into()))?;
+                comments.insert(*id, comment);
             }
         }
         let boxes: BTreeMap<u32, Part> = src.parts.iter().filter(|(_, p)| p.kind == PartKind::TextBox).map(|(k, p)| (*k, p.clone())).collect();

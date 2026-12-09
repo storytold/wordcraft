@@ -145,6 +145,7 @@ fn turned_off_plugins_refuse_their_commands() {
 }
 
 mod install {
+    use super::Scratch;
     use std::io::Write;
 
     use crate::install::{Repo, Version, parse_github_url, pick_asset, unpack};

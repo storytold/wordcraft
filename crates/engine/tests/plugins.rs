@@ -46,7 +46,6 @@ fn main() {
             }
         } else {
             want = Some(a);
-            break;
         }
     }
     // Discovery, not a run: nextest's `--list --ignored` asks which tests are ignored, and none of

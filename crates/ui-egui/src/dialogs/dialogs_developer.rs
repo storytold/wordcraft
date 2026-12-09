@@ -70,6 +70,8 @@ pub struct Editor {
     pub parked: Vec<(String, String)>,
     /// The document the modules were read from; writing them into another would cross the two.
     pub document: Option<u64>,
+    /// The add-in whose modules are open; writes must go back to that provider.
+    pub plugin: Option<String>,
     pub error: Option<String>,
     pub new_module: String,
 }
@@ -291,6 +293,7 @@ fn editor_of(app: &mut WordApp, module: Option<&str>, plugin: Option<&str>) -> E
     }
     e.text = e.modules.get(e.current).map(|(_, _, s)| s.clone()).unwrap_or_default();
     e.document = Some(app.session.document_id());
+    e.plugin = plugin.map(str::to_string);
     e
 }
 
@@ -441,7 +444,7 @@ fn error(ui: &mut Ui, e: &Option<String>) {
 }
 
 /// The Macros dialog: (close, the module to open in the editor, the macro to put on the ribbon).
-fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<String>, Option<String>) {
+fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<(String, Option<String>)>, Option<String>) {
     // The list is one document's: another one now gets its own, so Run never sends a name from a
     // document that is no longer open to whichever is (#8297).
     if f.document.is_some_and(|d| d != app.session.document_id()) {
@@ -585,7 +588,11 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
             if elsewhere {
                 crossed(e);
             } else {
-                match app.run("developer.saveModule", json!({"name": name, "source": e.text})) {
+                let mut params = json!({"name": name, "source": e.text});
+                if let Some(plugin) = &e.plugin {
+                    params["plugin"] = json!(plugin);
+                }
+                match app.run("developer.saveModule", params) {
                     Ok(_) => {
                         if let Some(m) = e.modules.get_mut(e.current) {
                             m.2 = e.text.clone();
@@ -607,7 +614,11 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
             if elsewhere {
                 crossed(e);
             } else {
-                match app.run("developer.saveModule", json!({"name": name, "source": source})) {
+                let mut params = json!({"name": name, "source": source});
+                if let Some(plugin) = &e.plugin {
+                    params["plugin"] = json!(plugin);
+                }
+                match app.run("developer.saveModule", params) {
                     Ok(_) => {
                         // The open module's unsaved text stays with it, as switching does (#8297).
                         if e.dirty
@@ -634,7 +645,11 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
             if elsewhere {
                 crossed(e);
             } else {
-                match app.run("developer.deleteModule", json!({"name": name})) {
+                let mut params = json!({"name": name});
+                if let Some(plugin) = &e.plugin {
+                    params["plugin"] = json!(plugin);
+                }
+                match app.run("developer.deleteModule", params) {
                     Ok(_) => {
                         e.parked.retain(|(n, _)| *n != name);
                         e.modules.remove(e.current);

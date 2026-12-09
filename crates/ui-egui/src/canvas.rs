@@ -916,7 +916,8 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             crate::table_mouse::show(app, ui, layout, body);
             crate::table_resize::show(app, ui, layout, body);
             crate::ink::show(app, ui, layout, body);
-            paint_live_session(app, ui.painter(), layout);
+            let placements: Vec<Rect> = body.pages.iter().map(|page| page.rect).collect();
+            paint_live_session(app, ui.painter(), layout, &placements);
             crate::dialogs_smart_art::frame_button(app, ui, body.pages, layout);
             if let Some(pass) = body.pass {
                 ran = true;
@@ -1116,13 +1117,12 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
 mod tests;
 
 /// Others in a live session: their selections, carets and recent edits.
-fn paint_live_session(app: &WordApp, painter: &egui::Painter, layout: &DocLayout) {
+fn paint_live_session(app: &WordApp, painter: &egui::Painter, layout: &DocLayout, placements: &[Rect]) {
     if app.session.active_room().is_none() {
         return;
     }
     // The current pass's page placement, not the last frame's: scrolling, zoom or reflow must not
     // leave a remote caret painted where its page used to be (#8297).
-    let rects: Vec<Rect> = layout.pages.iter().map(|p| p.rect).collect();
     let scale = |pi: usize, pr: Rect| layout.pages.get(pi).map_or(1.0, |page| pages::page_screen_scale(pr, page, 1.0));
-    crate::collab_ui::paint_remote(app, painter, layout, rects, &scale);
+    crate::collab_ui::paint_remote(app, painter, layout, placements, &scale);
 }

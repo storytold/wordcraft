@@ -6,6 +6,13 @@ use wordcraft_doc::{Document, StoryRef};
 
 use crate::Session;
 
+struct Scratch(std::path::PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn manifest(id: &str, permission: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -321,6 +328,7 @@ fn document_save_writes_the_document_to_its_file() {
     // ends: a predictable shared path would outlive a failed assertion (#8297).
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let dir = std::env::temp_dir().join(format!("wordcraft-office-save-{}-{nanos}", std::process::id()));
+    let _scratch = Scratch(dir.clone());
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("saved.docx");
     s.path = Some(path.clone());
@@ -330,5 +338,4 @@ fn document_save_writes_the_document_to_its_file() {
     assert!(!bytes.is_empty());
     assert!(!s.document_dirty(s.document_id()), "a save leaves the document clean");
     assert_eq!(s.undo_depth(), undo, "saving is not an undo step");
-    std::fs::remove_dir_all(&dir).unwrap();
 }

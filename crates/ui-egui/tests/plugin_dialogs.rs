@@ -45,7 +45,6 @@ fn main() {
             }
         } else {
             want = Some(a);
-            break;
         }
     }
     if std::env::args().any(|a| a == "--list") {
@@ -244,7 +243,7 @@ fn forms_send_their_fields_and_failures_keep_the_dialog() {
     h.get_by_label("OK").click();
     h.app_steps(4);
     assert!(h.state().dialog.is_none());
-    assert_eq!(h.state().session.doc.plain_text(wordcraft_engine::doc::StoryRef::Body), "Hi Ada (3.0)");
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_engine::doc::StoryRef::Body), "Hi Ada (3)");
 }
 
 /// Protocol 2.2: a multi-line code field is a multi-line editor. Enter adds a line instead of

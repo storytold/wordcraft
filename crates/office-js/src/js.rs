@@ -227,6 +227,10 @@ impl Kind {
             for part in p.split('/').map(str::trim) {
                 match kind.child(part) {
                     Some(k) => kind = k,
+                    None if kind.defaults.contains(&part) => {
+                        leads_to_object = false;
+                        break;
+                    }
                     None => {
                         leads_to_object = false;
                         break;
@@ -360,7 +364,9 @@ impl P {
                 match (kind.child(k), v) {
                     (Some(child), Json::Object(_)) if depth < 8 => validate(child, v, depth + 1)?,
                     (_, Json::Object(_) | Json::Array(_)) => return Err(js_error(&OfficeError::invalid(format!("`{k}` can't be set to an object")))),
-                    (None, _) => return Err(js_error(&OfficeError::invalid(format!("`{k}` is not a property")))),
+                    (None, _) if !kind.defaults.contains(&k.as_str()) => {
+                        return Err(js_error(&OfficeError::invalid(format!("`{k}` is not a property"))));
+                    }
                     _ => {}
                 }
             }
@@ -798,9 +804,8 @@ fn word_run(a: JsValue, b: JsValue) -> Promise {
     // The object's `context` is one of our exported `RequestContext` classes; the conversion
     // wasm-bindgen generates for an exported struct hands back the Rust value sharing its `Ctx`
     // (an exported struct doesn't implement `JsCast`).
-    let context_of = |v: &JsValue| -> Option<RequestContext> {
-        Reflect::get(v, &"context".into()).ok().and_then(|c| RequestContext::try_from_js_value(c).ok())
-    };
+    let context_of =
+        |v: &JsValue| -> Option<RequestContext> { Reflect::get(v, &"context".into()).ok().and_then(|c| RequestContext::try_from_js_value(c).ok()) };
     future_to_promise(async move {
         let batch = batch.map_err(|_| js_error(&OfficeError::invalid("Word.run needs a function")))?;
         // `Word.run(object, batch)` and `Word.run([objects], batch)` run on the objects' own
@@ -1043,10 +1048,14 @@ fn settings() -> Object {
 /// an error to the readiness path, not an empty store to report ready over (#8297); a successful
 /// reply, even an empty object, is a load.
 async fn load_settings() -> Result<(), JsValue> {
-    let answer = send(vec![json!({"op": "load", "path": [prop("settings")], "props": []})]).await?;
-    if let Some(Json::Object(saved)) = answer.get("results").and_then(|r| r.get(0)).cloned() {
-        SETTINGS.with(|s| *s.borrow_mut() = saved);
-    }
+    let answer = send(vec![json!({"op": "load", "path": [prop("settings")], "props": []})]).await.map_err(|e| js_error(&e))?;
+    let saved = crate::core::results(&answer)
+        .map_err(|e| js_error(&e))?
+        .first()
+        .and_then(Json::as_object)
+        .cloned()
+        .ok_or_else(|| js_sys::Error::new("The host did not return settings").into())?;
+    SETTINGS.with(|s| *s.borrow_mut() = saved);
     Ok(())
 }
 
@@ -1078,7 +1087,7 @@ fn office() -> Object {
             let ready = READY.with(|r| r.borrow().clone()).unwrap_or_else(|| Promise::resolve(&JsValue::UNDEFINED));
             let info = info.clone();
             future_to_promise(async move {
-                let _ = JsFuture::from(ready).await;
+                JsFuture::from(ready).await?;
                 if let Ok(f) = cb.dyn_into::<Function>() {
                     let _ = f.call1(&JsValue::UNDEFINED, &info);
                 }

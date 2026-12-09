@@ -201,7 +201,7 @@ pub struct Install {
     /// The last install's (or load's) outcome: `Ok(message)` or `Err(error)`.
     pub outcome: Option<Result<String, String>>,
     /// A download whose version an installed add-in that needs it doesn't accept: what to say.
-    pub confirm_update: Option<(wordcraft_plugin::install::Fetched, String)>,
+    pub confirm_update: Option<(wordcraft_plugin::install::Fetched, String, Vec<String>)>,
     /// The add-ins an add-in needs, offered for installing ("Install it too?").
     pub offer: Option<Offer>,
     /// Turning off or unloading an add-in others need: asking first.
@@ -228,7 +228,7 @@ enum Done {
     /// Downloaded; the add-ins that need it don't accept its version (the messages).
     Conflicts(Box<wordcraft_plugin::install::Fetched>, Vec<String>),
     /// Unpacked into this folder.
-    Unpacked(std::path::PathBuf),
+    Unpacked(std::path::PathBuf, bool),
     /// Required add-ins: per add-in, its folder and release, or why it failed.
     Requirements(Vec<(String, Result<(std::path::PathBuf, Option<String>), String>)>),
 }
@@ -288,7 +288,7 @@ pub fn start_install(app: &mut WordApp, url: &str) {
         if !conflicts.is_empty() {
             return Ok(Done::Conflicts(Box::new(fetched), conflicts.into_iter().map(|c| c.message).collect()));
         }
-        fetched.unpack(&root).map(Done::Unpacked)
+        fetched.unpack(&root).map(|dir| Done::Unpacked(dir, false))
     });
 }
 
@@ -345,12 +345,11 @@ pub fn can_install_missing(id: &str) -> bool {
     wordcraft_plugin::missing(id).iter().any(|m| !m.optional && m.github.is_some())
 }
 
-/// Loads an add-in unpacked by a download thread (its version was checked, or the user agreed).
-fn load_unpacked(app: &mut WordApp, dir: &std::path::Path) -> Result<Value, String> {
-    // No `force`: the engine's conflict check runs, so an update that would block a dependent the
-    // user turned on during the install fails the load and `settle_update` restores the version
-    // it replaced (#8297).
-    app.run("plugins.load", json!({"path": dir}))
+/// Loads an add-in unpacked by a download thread, carrying any checked user consent.
+fn load_unpacked(app: &mut WordApp, dir: &std::path::Path, force: bool) -> Result<Value, String> {
+    // Ordinary installs keep the engine's conflict check; only a user-confirmed update bypasses
+    // the conflicts that were shown to them. Newly appeared conflicts get a separate prompt.
+    app.run("plugins.load", json!({"path": dir, "force": force}))
 }
 
 /// After an add-in command the user ran (a ribbon button, a menu item, a dialog's OK): opens the
@@ -456,11 +455,11 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
         Ok(Done::Conflicts(fetched, why)) => {
             let name = format!("{} {}", fetched.manifest.name, fetched.manifest.version);
             let text = crate::i18n::fmt(tl!("{why}. Install {name} anyway?"), &[("why", &why.join("; ")), ("name", name.trim())]);
-            app.plugin_install.confirm_update = Some((*fetched, text));
+            app.plugin_install.confirm_update = Some((*fetched, text, why));
         }
-        Ok(Done::Unpacked(dir)) => {
+        Ok(Done::Unpacked(dir, force)) => {
             let outcome =
-                load_unpacked(app, &dir).map(|info| (info.get("id").and_then(Value::as_str).unwrap_or("").to_string(), loaded_message(&info)));
+                load_unpacked(app, &dir, force).map(|info| (info.get("id").and_then(Value::as_str).unwrap_or("").to_string(), loaded_message(&info)));
             settle_update(&dir, outcome.is_ok());
             if let Ok((id, _)) = &outcome {
                 app.plugin_install.url.clear();
@@ -473,7 +472,7 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
             let (mut done, mut failed, mut ids) = (Vec::new(), Vec::new(), Vec::new());
             for (id, r) in list {
                 match r.and_then(|(dir, release)| {
-                    let out = load_unpacked(app, &dir).map(|info| (info, release));
+                    let out = load_unpacked(app, &dir, false).map(|info| (info, release));
                     settle_update(&dir, out.is_ok());
                     out
                 }) {
@@ -554,7 +553,7 @@ pub fn install_row(app: &mut WordApp, ui: &mut Ui) {
             });
         });
     }
-    if let Some((_, text)) = &app.plugin_install.confirm_update {
+    if let Some((_, text, _)) = &app.plugin_install.confirm_update {
         let text = text.clone();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -563,10 +562,19 @@ pub fn install_row(app: &mut WordApp, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 if ui.button(tl!("Install Anyway")).clicked()
                     && !app.plugin_install.busy()
-                    && let Some((fetched, _)) = app.plugin_install.confirm_update.take()
+                    && let Some((fetched, _, confirmed)) = app.plugin_install.confirm_update.take()
                     && let Some(root) = install_root(app)
                 {
-                    spawn(app, move || fetched.unpack(&root).map(Done::Unpacked));
+                    let current_conflicts: Vec<String> = wordcraft_plugin::conflicts(&fetched.manifest).into_iter().map(|c| c.message).collect();
+                    let newly_blocked: Vec<String> = current_conflicts.iter().cloned().filter(|message| !confirmed.contains(message)).collect();
+                    if newly_blocked.is_empty() {
+                        spawn(app, move || fetched.unpack(&root).map(|dir| Done::Unpacked(dir, true)));
+                    } else {
+                        let name = format!("{} {}", fetched.manifest.name, fetched.manifest.version);
+                        let text =
+                            crate::i18n::fmt(tl!("{why}. Install {name} anyway?"), &[("why", &newly_blocked.join("; ")), ("name", name.trim())]);
+                        app.plugin_install.confirm_update = Some((fetched, text, current_conflicts));
+                    }
                 }
                 if ui.button(tl!("Cancel")).clicked() {
                     app.plugin_install.confirm_update = None;

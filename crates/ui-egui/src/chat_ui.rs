@@ -64,8 +64,7 @@ pub fn mentions(text: &str, name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    text.match_indices('@')
-        .any(|(i, _)| at_word(text, i) && text.get(i + 1..).is_some_and(|rest| starts_with_ignore_case(rest, name)))
+    text.match_indices('@').any(|(i, _)| at_word(text, i) && text.get(i + 1..).is_some_and(|rest| starts_with_ignore_case(rest, name)))
 }
 
 /// Whether `s` starts with `prefix`, letter for letter, any case: matched on the original bytes
@@ -404,6 +403,7 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     // Message dates against the messages' own clock (epoch milliseconds, as `chat.send` stamps
     // them); typing and the mention flash keep the monotonic UI clock in `track` (#8297).
     let now = wordcraft_engine::cmd::now_ms() as f64;
+    let monotonic_now = crate::now_ms();
     // The header: the title, the menu, close.
     let mut close = false;
     ui.horizontal(|ui| {
@@ -574,7 +574,7 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
         if app.collab.chat.typed_at == 0.0 {
             let _ = app.session.run("chat.typing", &json!({"typing": true}));
         }
-        app.collab.chat.typed_at = now;
+        app.collab.chat.typed_at = monotonic_now;
     }
     let mut send = enter;
     ui.horizontal(|ui| {

@@ -500,6 +500,9 @@ fn untranslated_interface_text() {
         record(&app, &format!("dialog {name}"), drawn);
         // PLAN(dialogs-w13): dg.A1 `close_all(app, ctx)` in `dialogs/host.rs`.
         crate::dialogs::host::close_all(&mut app, &ctx);
+        if name == "addIns" {
+            app.dialog = None;
+        }
     }
     let panes: Vec<String> =
         app.session.registry.all().iter().map(|c| c.id.to_string()).filter(|id| id.starts_with("view.") && id.ends_with("Pane")).collect();

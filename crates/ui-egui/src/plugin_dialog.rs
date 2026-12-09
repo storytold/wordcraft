@@ -168,9 +168,11 @@ impl PluginDialog {
                     let t = t.trim().replace(',', ".");
                     // Integers exactly first (an f64 round beyond 2^53 changes the value the field
                     // showed), then the decimal form for the rest (#8297).
-                    let n = t.parse::<i64>().map(Value::from).or_else(|_| {
-                        t.parse::<f64>().ok().filter(|x| x.is_finite()).and_then(serde_json::Number::from_f64).map(Value::Number)
-                    });
+                    let n = t
+                        .parse::<i64>()
+                        .ok()
+                        .map(Value::from)
+                        .or_else(|| t.parse::<f64>().ok().filter(|x| x.is_finite()).and_then(serde_json::Number::from_f64).map(Value::Number));
                     match n {
                         Some(n) => n,
                         None => return Err(if f.label.trim().is_empty() { f.id.clone() } else { f.label.clone() }),
