@@ -98,6 +98,8 @@ Table Sort refuses a table containing vertically merged cells before reordering 
 
 Tracked table edits (gap 5): pasted cell formatting history retains the source author of a tracked merge, and a merge whose revision is missing is discarded (#9867).
 
+Rich paste (#3303): the first of several pasted paragraphs now keeps its source paragraph formatting instead of the destination's. Synthetic HTML command tests cover Paste, Paste Special and Undo/Redo. Other source-formatting and clipboard fidelity gaps remain; no readiness estimate changes.
+
 ## Ranked
 
 | # | Gap | B | Evidence | Impact | Hours | Doc |
@@ -412,6 +414,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-21 | trivial | Gap 19: ODT table column widths are read on import, so they survive a save |
 | 2026-10-21 | trivial | Pin the font input of four geometric layout controls; assertions and renderer font policy unchanged. |
 | 2026-10-21 | trivial | #20 narrowed: a document with many content controls saves in the time the controls take (#13) |
+| 2026-10-20 | trivial | Rich paste keeps the first paragraph's source formatting when several paragraphs are inserted; synthetic HTML command regression for #3303, including Paste Special and Undo/Redo |
 | 2026-10-20 | minor | The Document Inspector's removals are refused while the document tracks changes (they aren't tracked), and a version snapshot belongs to the document it was taken from. No gap row (enforcement fix); estimates unchanged |
 | 2026-10-20 | trivial | Russian sorting keeps ё with е and recognises decomposed ё/й; synthetic ordering, case and index-heading regressions; broader parity estimates unchanged |
 | 2026-10-20 | trivial | Nested-picture textboxes retain their frames; WPS picture fills keep their existing image fallback. |

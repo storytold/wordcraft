@@ -478,6 +478,7 @@ Imported Word 97–2003 `.doc`/`.dot` files now ask for a supported DOCX target 
 - 2026-10-21: Screen readers: the ribbon's font name and size boxes, and the dropdown arrows beside them, say what they are (#3172). The
   boxes announced themselves only as "edit" and the arrows beside them only as "button".
 - 2026-10-21: A document with many content controls saves in the time the controls take (#13): the writer looked for each paragraph's markers in the whole set of markers, once per paragraph, and compared every control with every other one to find the ones that clash, so a document with 32,000 controls took four seconds to save. Both are a lookup and a sweep now, and what is written does not change.
+- 2026-10-20: Pasting several formatted paragraphs keeps the first paragraph's source style, like the following paragraphs, instead of taking the destination style (#3303). Synthetic HTML coverage includes Paste, Paste Special and Undo/Redo; readiness estimates unchanged.
 - 2026-10-20: A click below a floating table (one dragged by its move handle, or from a .docx) goes to the paragraph beside or after it, as in Word, instead of a cell of its last row, so the text after a moved table can be reached with the mouse again (#2038).
 - 2026-10-20: A picture cropped to a sliver of its source (under 5% of an axis) is drawn at the size the file gives, on screen and in PDF: a header bar cropped to 2.7% of a page-sized WMF is no longer half as tall, so the name in the text box over it shows (#1899).
 - 2026-10-20: Headers and footers: closing them with Esc or Close Header and Footer puts the caret back where it was in the body, as Word does, instead of on page 1 (the view no longer jumps to the top of the document, #3331).
@@ -1283,6 +1284,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 | 2026-10-20 | trivial | Progress log: the scrollbar page tip stays on one line (#3341) |
 | 2026-10-20 | trivial | Progress log: Times and Courier take their Windows counterparts' line spacing |
 | 2026-10-20 | trivial | Progress log: saving to a NAS share mounted by GVFS (#3003) |
+| 2026-10-20 | trivial | Rich paste keeps the first paragraph's source formatting when several paragraphs are inserted; synthetic HTML command regression for #3303, including Paste Special and Undo/Redo |
 | 2026-10-19 | trivial | Empty window (#3126): with no document open (Esc on the Start screen, File › Close), the page area says no document is open and offers Blank document, Browse… and Home; Home goes back to the Start screen without making a document |
 | 2026-10-19 | trivial | Progress log: Linux display server setting (#2184) |
 | 2026-10-19 | trivial | Progress log: the status bar's count can be words, characters or characters without spaces (#2797) |

@@ -128,6 +128,8 @@ audit, which measured WordCraft's own history.
 
 ## Paste
 
+Formatted paste (#3303): when several paragraphs are pasted, the first keeps the source paragraph formatting, including its inherited font size, just as the following paragraphs do. This is covered by the synthetic HTML command regression `pasted_html_keeps_first_paragraph_character_formatting`, for Paste and Paste Special into empty or nonempty Normal paragraphs, with Undo/Redo. No new black-box Word comparison was made.
+
 | Keys | Word's result | Test |
 |---|---|---|
 | Paste (⌘V) of plain text with several lines from another program, in the middle of a right-to-left paragraph | pasted as Keep Text Only pastes it: every line becomes a paragraph formatted like the paragraph it lands in (direction, style, alignment, indents, list), and so does the text after the caret. One ⌘Z takes the whole paste out ² | `plain_text_paste_gives_every_line_the_formatting_of_its_paragraph` |
@@ -717,6 +719,7 @@ DOCX and Undo/Redo (Leaf #152). No new Word or native UI comparison was run.
 | 2026-10-19 | trivial | Delete on whole selected cells (rows, columns, the table, a cell) leaves one empty paragraph in each, with the cell's last paragraph's formatting; nested tables go too (#2802) |
 | 2026-10-19 | trivial | Ctrl+Tab (⌥Tab on macOS) types a tab character in a table cell (#3137) |
 | 2026-10-16 | trivial | AltGr on Linux (Wayland) types ś, ł, ż… instead of opening KeyTips: the modifiers event without Alt that follows the Right Alt key no longer reads as Alt let go, and a bare AltGr tap doesn't open KeyTips (#2388) |
+| 2026-10-20 | trivial | Rich paste keeps the first paragraph's source formatting when several paragraphs are inserted; synthetic HTML command regression for #3303, including Paste Special and Undo/Redo |
 | 2026-10-20 | trivial | AutoFormat As You Type: optional "Add a period with double-space" (off by default), undoable (#2848) |
 | 2026-10-15 | trivial | Three-column header/footer preset: first-cell caret, Tab navigation, independent formatting and undo/redo regression coverage (#2197) |
 | 2026-10-18 | trivial | Typing over a selection takes the first selected character's formatting, also when the selection was made right to left (#2879) |
