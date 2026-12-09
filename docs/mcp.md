@@ -1,6 +1,7 @@
 # MCP server
 
-> **Last updated:** 2026-12-02 · Agents in the open window: while ArtCraft Launcher › Settings › AI agents is on, plain `wordcraft-cli mcp` sends each tool call to the open WordCraft window, confined to its agent folder, and `agent_folders` says where that is; `--connect` is deprecated (#8415). Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
+> **Last updated:** 2026-11-18 · A `tools/call` with an extra top-level argument the tool's schema does not list still runs, as it did before the shared core, while declared arguments are checked as before (#6972). Previously: the protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Earlier: Keep the complete `type_text` description in one tool-table row; behavior wording unchanged. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
+> **Last updated:** 2026-12-03 · Command `format.set`/`para.set`/`styles.modify`/table-style `para` params refuse unknown field names, and a `null` keeps the current value (#8350). Earlier: 2026-12-02 · Agents in the open window: while ArtCraft Launcher › Settings › AI agents is on, plain `wordcraft-cli mcp` sends each tool call to the open WordCraft window, confined to its agent folder, and `agent_folders` says where that is; `--connect` is deprecated (#8415). Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
 
 WordCraft speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so
 Claude and other agents can write and edit documents.
@@ -75,9 +76,13 @@ crate; WordCraft supplies the tools, resources and instructions. What that means
 
 - A request line over 1 MiB gets `-32600` "request too large" and the server keeps serving.
 - A JSON-RPC batch holds at most 1000 messages; a larger one gets `-32600` "batch too large".
-- A `tools/call` whose arguments do not match the tool's schema (a missing required argument, an
-  argument the tool does not list, or one of the wrong type) or that names an unknown tool returns
-  a tool result with `isError: true` naming the problem, not a JSON-RPC error.
+- A `tools/call` whose declared arguments do not match the tool's schema (a missing required
+  argument or one of the wrong type) or that names an unknown tool returns a tool result with
+  `isError: true` naming the problem, not a JSON-RPC error.
+- An extra top-level argument the tool's schema does not list is ignored and the call runs, as it
+  did before the shared core (#6972); the schemas leave the argument object open, so a client
+  following one may send it. Only the top level is affected: `execute`'s `params` are the
+  command's own and are passed on as sent.
 - `resources/read` with no `uri` is `-32002` (unknown resource), like any unknown `uri`.
 - `initialize` reports `listChanged: false` for tools and resources; `prompts/list` is empty.
 
@@ -139,9 +144,9 @@ config works across the suite) keep the agent to the folders you give it:
   `picture.change` with a `path`, `mailings.recipients` with a `path` (csv, tsv, txt, xlsx, xlsm,
   ods), `review.compare` (`path` and `original`), the templates and documents `tools.updateStyles`,
   `styles.organizer` and `styles.copyFrom` read, and the folders `file.options` takes
-  (`dictionariesFolder`, `userTemplatesFolder`). The pictures an opened HTML file names are read
-  from beside that file and must be inside the read root too, even when the file was opened through
-  a link (#3736).
+  (`dictionariesFolder`, `userTemplatesFolder`, `defaultFileLocation`). The pictures an opened HTML
+  file names are read from beside that file and must be inside the read root too, even when the
+  file was opened through a link (#3736).
 - Every file a command writes must lie inside the **write root**: `save_document`, `file.save`,
   `file.saveAs`, `file.rename` (the file and its new name), `file.exportPdf`, `file.exportPng`, `file.printPdf`,
   `file.saveTemplate`, and `mailings.finish` with a `path`. `font.add` and `font.remove` change the
@@ -228,7 +233,7 @@ test source in File › Options › Language and on the bar's Install.
 | `list_documents` | the open documents: `id`, `title`, `path`, `dirty`, `active` |
 | `type_text` | type at the caret (`paragraphs: true` splits lines into paragraphs: one undo step; each break is the Enter it stands for, so AutoFormat and AutoCorrect run and a one-line control refuses; at most 10,000 lines — the cap is `text.insert`'s own, so a control-channel or CLI call is held to it too) |
 | `select_text` | select the n-th occurrence of some text |
-| `get_text` / `inspect_document` | read the document back (verify without screenshots); a header or footer's `fields` mark those with `perPage` (PAGE, NUMPAGES, STYLEREF…), whose stored result isn't what every page shows (`render_page` shows that); `fieldsTruncated` means a part has more than the 200 listed; a field kept as a range (a TOC, a bibliography) gives at most 2000 characters of its result, with `resultTruncated` when it has more |
+| `get_text` / `inspect_document` | read the document back (verify without screenshots); positions and `len` count UTF-8 bytes, and count each object in a paragraph (a bookmark end, a field, a picture) as one 3-byte placeholder, while a paragraph's `text` has no placeholders, only the text an object shows (a field's result, an equation's linear text): each entry in `objects` has `off`, its position, and `textAt` and `textLen`, the place and length in `text` of what it shows, so the text after an object starts at position `off` + 3; a header or footer's `fields` mark those with `perPage` (PAGE, NUMPAGES, STYLEREF…), whose stored result isn't what every page shows (`render_page` shows that); `fieldsTruncated` means a part has more than the 200 listed; a field kept as a range (a TOC, a bibliography) gives at most 2000 characters of its result, with `resultTruncated` when it has more |
 | `render_page` | a page as PNG |
 | `parity` | feature coverage |
 | `screenshot`, `click`, `key`, `ui_inspect` | the open window only |
@@ -269,11 +274,13 @@ The acceptance test `crates/mcp/src/tests.rs` writes a formatted document using 
 `format.set {"props": CharProps}`, `para.set {"props": ParaProps}`,
 `styles.modify {"style": …, "chr"?: CharProps, "para"?: ParaProps}` and the `para` of
 `table.newStyle` / `table.modifyStyle` take these two objects. Every field is optional: a field
-left out keeps what the style chain gives. `styles.modify` refuses unknown keys in `chr` and `para`
-— both top-level and inside nested objects such as borders, a border, the frame, tab stops, line
-spacing, and text-effects fill — with a `Params` error (#9203, #9301); in `format.set`, `para.set`
-and `table.newStyle` / `table.modifyStyle`, a field name the object doesn't know is ignored, not
-refused, so check the spelling. Lengths are points. A colour is a hex string `"RRGGBB"` or
+left out keeps what the style chain gives. A field name the object doesn't know is refused, with
+an error naming it; `styles.modify` also refuses unknown keys inside nested objects such as borders, a
+border, the frame, tab stops, line spacing, and text-effects fill (#9203, #9301). A field set to
+`null` supplies no direct update; it does not clear the field, though the command's own fallback rules
+can still change a related field (for example `format.set` fills `sizeCs` from `size` when `sizeCs` is
+omitted or null). (An unknown name set to `null` is still ignored, except by `styles.modify`, which
+refuses it.) Lengths are points. A colour is a hex string `"RRGGBB"` or
 `"#RRGGBB"`, or `[r, g, b]` (three numbers 0–255); it reads back as `[r, g, b]` (#865).
 
 ```json
@@ -313,7 +320,7 @@ refused, so check the spelling. Lengths are points. A colour is a hex string `"R
 | `ins`, `del`, `fmtChange` | | Track Changes bookkeeping (revision indexes) |
 
 `format.set` also applies `size`, `bold` and `italic` to `sizeCs`, `boldCs` and `italicCs` when
-those aren't given; `styles.modify` sets only what it is given.
+those are omitted or null; `styles.modify` sets only what it is given.
 
 A **Border** is `{"style": …, "width": pt, "color": colour | null, "space": pt}` (`space` is
 the distance from the text). Missing fields are `none`, 0, no colour and 0, so a border needs a
