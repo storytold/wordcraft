@@ -5502,7 +5502,7 @@ fn core_timestamp_kind(id: &ElemId<'_>, attrs: &[Attribute<'_>], res: &Namespace
         _ => return None,
     };
     let xsi_type = attr_ns(attrs, res, NS_XSI, b"type")?;
-    let qname = xsi_type.trim();
+    let qname = xsi_type.trim_matches(xml_space);
     if qname.is_empty() {
         return None;
     }

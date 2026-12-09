@@ -8576,6 +8576,41 @@ fn coreprop_timestamp_carriers_xml_features_and_self_closing_empty() {
 }
 
 #[test]
+fn coreprop_timestamp_xsi_type_trims_xml_space_only() {
+    let make_core = |xsi_type: &str, value: &str| {
+        format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                r#"<dcterms:modified xsi:type="{}">{}</dcterms:modified>"#,
+                r#"</cp:coreProperties>"#,
+            ),
+            xsi_type, value
+        )
+    };
+
+    // Non-XML Unicode whitespace (e.g. NBSP U+00A0 or EM SPACE U+2003 via character reference) must
+    // NOT be trimmed from `xsi:type`: the element is out of scope, never a W3CDTF timestamp carrier.
+    for xsi_type in ["&#xA0;dcterms:W3CDTF", "dcterms:W3CDTF&#xA0;", "&#x2003;dcterms:W3CDTF"] {
+        let report = validate(&doc_with_core_xml(&make_core(xsi_type, "garbage")));
+        assert_eq!(report.verdict, Verdict::Pass, "non-XML whitespace in xsi:type={xsi_type:?}: {report:?}");
+        assert!(!has(&report, "COREPROP-TIMESTAMP"), "xsi:type={xsi_type:?}: {:?}", report.findings);
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "xsi:type={xsi_type:?}: {report:?}");
+    }
+
+    // Ordinary XML 1.0 whitespace (SP, TAB, CR, LF) padding around `xsi:type` still trims and grades.
+    for xsi_type in [" dcterms:W3CDTF ", "\t\r\ndcterms:W3CDTF\t ", "&#x9;&#xA;dcterms:W3CDTF&#xD; "] {
+        let report = validate(&doc_with_core_xml(&make_core(xsi_type, "garbage")));
+        assert_eq!(report.verdict, Verdict::Fail, "XML-space padding in xsi:type={xsi_type:?}: {report:?}");
+        let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed));
+        assert!(f.message.starts_with("coreprops/dcterms-modified/lexical:"), "{:?}", f.message);
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{report:?}");
+    }
+}
+
+#[test]
 fn coreprop_timestamp_no_timezone_fraction_cliff_is_ten_digits() {
     // RESULTS3 [H12]: 9-digit fraction with no timezone OPENS (separate cliff from Z >= 9).
     let open_notz_9 = validate(&doc_with_core_xml(&core_xml_with_modified("2026-12-02T15:04:05.123456789")));
