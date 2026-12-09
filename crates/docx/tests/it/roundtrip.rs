@@ -1566,11 +1566,11 @@ fn table_contextual_spacing_compatibility_flag_round_trips() {
     for mode in [11, 12, 14, 15] {
         for allow in [false, true] {
             let mut d = Document::new();
-            d.settings.compat_mode = mode;
+            d.settings.compat_mode = Some(mode);
             d.settings.allow_space_of_same_style_in_table = allow;
             let r = rt(&d);
             assert_eq!(r.settings.allow_space_of_same_style_in_table, allow);
-            assert_eq!(r.settings.compat_mode, mode);
+            assert_eq!(r.settings.compat_mode, Some(mode));
             if allow {
                 let bytes = wordcraft_docx::write(&d).unwrap();
                 let mut zip = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
@@ -1586,11 +1586,11 @@ fn table_contextual_spacing_compatibility_flag_round_trips() {
 fn compatibility_mode_round_trips() {
     // New documents are Word 2013+ documents; an older file keeps its mode, so saving it doesn't
     // change how Word lays it out.
-    assert_eq!(rt(&Document::new()).settings.compat_mode, wordcraft_doc::COMPAT_MODE_CURRENT);
+    assert_eq!(rt(&Document::new()).settings.compat_mode, Some(wordcraft_doc::COMPAT_MODE_CURRENT));
     for mode in [11, 12, 14, 15] {
         let mut d = Document::new();
-        d.settings.compat_mode = mode;
-        assert_eq!(rt(&d).settings.compat_mode, mode);
+        d.settings.compat_mode = Some(mode);
+        assert_eq!(rt(&d).settings.compat_mode, Some(mode));
     }
 }
 
