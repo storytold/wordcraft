@@ -73,9 +73,10 @@ fn resolve_para(
         // section (#8093), so accepting a deleted section (or rejecting an inserted one) does not
         // resurrect references the surviving section leaves unspecified.
         if (del.is_some() && accept) || (ins.is_some() && !accept) {
-            let sectioned = story == StoryRef::Body
-                && path.0.len() == 1
-                && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some())
+            let removed_section = (story == StoryRef::Body && path.0.len() == 1 && s.doc.para(story, path).is_some_and(|p| p.section.is_some()))
+                .then(|| s.doc.section_index_of(path.last()));
+            let sectioned = removed_section.is_some()
+                && s.doc.para(story, path).is_some_and(|p| p.is_empty())
                 && crate::cmd::can_remove_before_next(s, story, path);
             if sectioned {
                 if crate::cmd::has_next_para(s, story, path) {
@@ -88,6 +89,13 @@ fn resolve_para(
                 merged = Some(0);
             } else if crate::cmd::join_next_para(s, story, path)? {
                 merged = Some(prefix_len);
+            }
+            if merged.is_some()
+                && let Some(removed_sec) = removed_section
+                && let Some(active) = s.hf_section.as_mut()
+                && removed_sec < *active
+            {
+                *active -= 1;
             }
         }
         if merged.is_none() {

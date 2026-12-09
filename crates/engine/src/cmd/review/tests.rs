@@ -2805,6 +2805,82 @@ fn bulk_resolve_two_adjacent_empty_paras_before_table_keeps_endpoint_before_tail
     }
 }
 
+/// #8093 (#8152, thread 4830744370): in a three-section document where section 1's header is open
+/// and section 2 inherits it, dropping section 0's break before a table during Accept All (or
+/// Reject All) must remap `hf_section` from 1 to 0 so subsequent page-setup edits still target the
+/// section whose header is open rather than the inheriting later section. When no earlier break is
+/// removed, `hf_section` stays unchanged.
+#[test]
+fn accept_all_dropping_earlier_section_break_before_table_remaps_hf_section() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind, SectionProps, StoryRef, para_block};
+
+    let build_doc = |del: bool, drop_sec0_break: bool| {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision::new(if del { RevisionKind::Delete } else { RevisionKind::Insert }, "Alice", "2026-11-29T00:00:00Z"));
+        let h1 = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Sec1 Header", CharProps::default()))]);
+
+        let mut p0 = if drop_sec0_break { Paragraph::new() } else { Paragraph::with_text("Keep", CharProps::default()) };
+        if drop_sec0_break {
+            if del {
+                p0.mark.del = Some(0);
+            } else {
+                p0.mark.ins = Some(0);
+            }
+        } else {
+            // Tracked text change in section 0 that does NOT drop its section break.
+            p0.runs[0].props = CharProps { del: del.then_some(0), ins: (!del).then_some(0), ..Default::default() };
+        }
+        p0.section = Some(Box::new(SectionProps::default()));
+
+        let mut sec1 = SectionProps { margin_top: 72.0, ..Default::default() };
+        sec1.headers.default = Some(h1);
+        let mut p2 = Paragraph::with_text("Sec1 body", CharProps::default());
+        p2.section = Some(Box::new(sec1));
+
+        let p3 = Paragraph::with_text("Sec2 body", CharProps::default());
+        doc.last_section = SectionProps { margin_top: 72.0, ..Default::default() };
+        // Section 2 leaves headers.default = None, inheriting h1 from section 1.
+        doc.body = vec![Arc::new(Block::Para(p0)), Arc::new(Block::Table(sample_table_2x2())), Arc::new(Block::Para(p2)), Arc::new(Block::Para(p3))];
+        (doc, h1)
+    };
+
+    for (del, cmd) in [(true, "review.acceptAll"), (false, "review.rejectAll")] {
+        let (doc, h1) = build_doc(del, true);
+        let mut s = Session::new(doc);
+        // Open section 1's header via page 1 (section 1) so `hf_section` is set to Some(1).
+        s.run("insert.editHeader", &json!({"page": 1})).unwrap();
+        assert_eq!(s.sel.focus.story, StoryRef::Part(h1));
+        assert_eq!(s.hf_section, Some(1), "{cmd}: precondition hf_section == Some(1)");
+
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(s.doc.sections().len(), 2, "{cmd}: section 0 break before table dropped");
+        assert_eq!(s.sel.focus.story, StoryRef::Part(h1), "{cmd}: open header survives");
+        assert_eq!(s.hf_section, Some(0), "{cmd}: hf_section must remap 1 -> 0");
+
+        // A subsequent margin edit must change new section 0 (formerly section 1), not new section 1 (formerly section 2).
+        s.run("layout.margins", &json!({"top": 108.0})).unwrap();
+        let secs = s.doc.sections();
+        assert!((secs[0].1.margin_top - 108.0).abs() < 0.01, "{cmd}: former section 1 (now 0) must get top=108, got {}", secs[0].1.margin_top);
+        assert!((secs[1].1.margin_top - 72.0).abs() < 0.01, "{cmd}: former section 2 (now 1) must keep top=72, got {}", secs[1].1.margin_top);
+    }
+
+    // Control: when no earlier section break is removed, `hf_section` stays at Some(1) and a
+    // margin edit continues targeting section 1.
+    let (doc_ctrl, h1_ctrl) = build_doc(true, false);
+    let mut sc = Session::new(doc_ctrl);
+    sc.run("insert.editHeader", &json!({"page": 1})).unwrap();
+    assert_eq!(sc.sel.focus.story, StoryRef::Part(h1_ctrl));
+    assert_eq!(sc.hf_section, Some(1));
+    sc.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(sc.doc.sections().len(), 3, "control: section 0 break preserved");
+    assert_eq!(sc.hf_section, Some(1), "control: hf_section preserved when no earlier break dropped");
+    sc.run("layout.margins", &json!({"top": 108.0})).unwrap();
+    let secs = sc.doc.sections();
+    assert!((secs[1].1.margin_top - 108.0).abs() < 0.01, "control: section 1 must get top=108");
+    assert!((secs[2].1.margin_top - 72.0).abs() < 0.01, "control: section 2 must keep top=72");
+}
+
 /// Collect every revision reference `(location, idx, expected_kind)` surviving anywhere in `doc`
 /// and assert that each resolves to an existing entry in `doc.revisions` of the expected kind.
 fn assert_all_revision_refs_valid(doc: &Document, label: &str) -> usize {
