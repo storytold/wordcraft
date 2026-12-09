@@ -40,6 +40,7 @@ mod cursor;
 mod equation_frame;
 mod geometry;
 mod gridlines;
+mod hf_boundary;
 mod input;
 mod links;
 mod navigation;
@@ -125,6 +126,8 @@ pub struct CanvasState {
     pub(crate) comments: craft::review::ui::CommentsPanelState,
     /// Document comment ID of the inline draft; the shared editor stores only its current ordinal.
     pub(crate) comment_draft_id: Option<u32>,
+    /// `(document_id, comment_id)` whose edit field in the Comments pane should receive focus (#10027).
+    pub(crate) pending_comment_focus: Option<(u64, u32)>,
     /// The one context-menu ask waiting for the pass (`ui.contextMenu`).
     pub(crate) context_request: Option<ContextAsk>,
     /// A press on a table's selection area or move handle is held (`table_mouse`).
@@ -339,6 +342,12 @@ impl CanvasState {
         taken
     }
 
+    /// Clears any pending request to return keyboard focus to the page.
+    pub(crate) fn cancel_focus_page(&mut self) {
+        self.focus_pending = false;
+        self.focus_after_pass = None;
+    }
+
     /// Asks for the page's keyboard focus once this pass is over, for a control whose press moves focus at the
     /// pass's end (a ribbon tab: the framework's press focus would override a request made in the pass).
     pub(crate) fn focus_page_after_pass(&mut self) {
@@ -436,6 +445,7 @@ impl Default for CanvasState {
             glide: crate::caret_glide::CaretGlide::default(),
             comments: Default::default(),
             comment_draft_id: None,
+            pending_comment_focus: None,
             context_request: None,
             ruler_gesture: None,
             control_popup: None,
@@ -908,6 +918,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             // Canvas controls take their presses first, then the tool host runs, then the caret shows over them.
             TextMarks::over(body.pages).areas(&areas).show_at(ui, body.rect);
             gridlines::show(app, ui, layout, body);
+            hf_boundary::show(app, ui, layout, body);
             crate::content_controls::show(app, ui, layout, body);
             strip_click = equation_frame::show(app, ui, layout, body);
             crate::crop::show(app, ui, layout, body);
