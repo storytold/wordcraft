@@ -107,6 +107,23 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
     }
     if output.ruler.open_tabs_dialog {
         let _ = app.run("para.tabs", json!({}));
+    } else if !app.modal_open() && ui.rect_contains_pointer(output.ruler.edit.response.rect) {
+        // The text column belongs to the tab ruler. Page Setup is the shortcut on the
+        // horizontal margin bands, away from tab, indent and table handles.
+        let ruler = output.ruler.edit.response.rect;
+        let double_in_margin = ui.input(|input| {
+            input.pointer.button_double_clicked(egui::PointerButton::Primary)
+                && input.pointer.interact_pos().is_some_and(|point| {
+                    let x = (point.x - placed.rect.min.x) / placed.scale as f32;
+                    ruler.contains(point)
+                        && placed.rect.x_range().contains(point.x)
+                        && (x < page.body.x || x > page.body.right())
+                        && !output.ruler.items.iter().any(|rect| rect.contains(point))
+                })
+        });
+        if double_in_margin {
+            let _ = app.run("ui.dialog", json!({"name": "pageSetup"}));
+        }
     }
     drive(app, &output.ruler.edit.events, |app, id, v, last| {
         if let Some(p) = indent_params(&values, v, col_x, w, padding) {
