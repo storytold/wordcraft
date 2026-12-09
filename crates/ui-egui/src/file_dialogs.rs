@@ -758,6 +758,9 @@ mod picture_dispatch_tests {
     #[test]
     fn a_background_picture_picked_for_the_shown_document_lands_in_the_draft() {
         let (mut app, files) = held_app();
+        // The pick is made from an open Format Background pane; the closed-pane guard only drops
+        // answers whose pane was closed before they arrived.
+        app.session.view.format_background_pane = true;
         app.pick_background_picture();
         let png = crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap();
         files.answer(Picked::Contents(vec![("picked.png".into(), png)]));
@@ -810,6 +813,7 @@ mod picture_dispatch_tests {
             let (mut app, files) = held_app();
             let origin = app.session.document_id();
             app.background.fill = picture_fill("origin.png", "tile", 0.4);
+            app.session.view.format_background_pane = true;
             app.background.bind_to_document(origin, &app.session.doc);
             app.pick_background_picture();
             // The window shows another document and the pane reloads its fill: the opposite
