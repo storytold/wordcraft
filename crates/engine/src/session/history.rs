@@ -1,5 +1,7 @@
 use super::doc_state::{MAX_UNDO, Selection, UNDO_LIST_MAX, Undo, next_math_session};
-use super::{Arc, Document, Session};
+use super::{Arc, Document, Pos, Session, StoryRef};
+use wordcraft_doc::para::OBJ;
+use wordcraft_doc::{InlineObject, Paragraph};
 
 impl Session {
     /// Snapshot for undo before a change. Returns whether it took a step: typing that is
@@ -144,6 +146,17 @@ impl Session {
         self.history.last().map(|u| u.label.as_str())
     }
 
+    /// Whether a single stroke Undo restores the same selection in document text.
+    /// A stroke can put an object character in front of a selection without moving it.
+    pub fn stroke_undo_keeps_selection(&self) -> bool {
+        let (Some(step), Some(stroke)) = (self.history.last(), self.registry.get("draw.stroke")) else { return false };
+        if step.label != stroke.label {
+            return false;
+        }
+        let same = |saved, live| stroke_undo_endpoint_matches(&step.doc, &self.doc, saved, live);
+        same(&step.sel.anchor, &self.sel.anchor) && ((step.sel.is_collapsed() && self.sel.is_collapsed()) || same(&step.sel.focus, &self.sel.focus))
+    }
+
     pub fn redo_label(&self) -> Option<&str> {
         self.redo.last().map(|u| u.label.as_str())
     }
@@ -286,4 +299,40 @@ impl Session {
     pub fn clear_versions(&mut self) {
         self.versions.clear();
     }
+}
+
+/// Compare in the live document, using the same strict boundary rule as draw::place.
+fn stroke_undo_endpoint_matches(saved_doc: &Document, live_doc: &Document, saved: &Pos, live: &Pos) -> bool {
+    if saved.story != live.story || saved.path != live.path {
+        return false;
+    }
+    if saved.story != StoryRef::Body {
+        return saved.off == live.off;
+    }
+    let (Some(before), Some(after)) = (saved_doc.para_at(saved), live_doc.para_at(live)) else { return false };
+    if before.text == after.text && before.objects == after.objects {
+        return saved.off == live.off;
+    }
+    let Some(at) = inserted_stroke_offset(before, after) else { return false };
+    let shift = if saved.off > at { OBJ.len_utf8() } else { 0 };
+    saved.off + shift == live.off
+}
+
+/// Locate a single inserted drawing in the two snapshots. Compare both object order and the
+/// stored paragraph text so an equal or shifted raw offset alone cannot stand for a caret move.
+fn inserted_stroke_offset(before: &Paragraph, after: &Paragraph) -> Option<usize> {
+    if after.objects.len() != before.objects.len() + 1 || after.text.len() != before.text.len() + OBJ.len_utf8() {
+        return None;
+    }
+    let index = before.objects.iter().zip(&after.objects).position(|(before, after)| before != after).unwrap_or(before.objects.len());
+    let (at, inserted) = after.objects_with_offsets().nth(index)?;
+    if !matches!(inserted, InlineObject::Shape { .. })
+        || (index > 0 && &after.objects[index - 1] == inserted)
+        || before.objects[index..] != after.objects[index + 1..]
+    {
+        return None;
+    }
+    let (before_head, before_tail) = before.text.split_at_checked(at)?;
+    let (after_head, after_tail) = after.text.split_at(at);
+    (before_head == after_head && after_tail.strip_prefix(OBJ) == Some(before_tail)).then_some(at)
 }
