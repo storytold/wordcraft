@@ -2,6 +2,7 @@
 mod closed_stdout;
 mod convert_fields;
 mod convert_font_notices;
+mod convert_password;
 mod convert_region;
 mod custom_dictionary;
 mod folder_options;
@@ -15,5 +16,6 @@ mod non_utf8_args;
 mod picture_then_typing;
 mod reproducible_pdf;
 mod strict;
+mod styles;
 mod text_tracked;
 mod wrote_on_stdout;
