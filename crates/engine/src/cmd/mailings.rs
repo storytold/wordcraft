@@ -22,12 +22,12 @@ pub use filter::{FilterOp, FilterRule, SortKey, select_records};
 use filter::{apply_filter, filter_result, parse_rules, parse_sort, rules_json, sort_json};
 pub use labels::{ENVELOPE_SIZES, LABEL_PRODUCTS, LabelProduct};
 use labels::{envelopes, labels};
-use merge::{address_map, finish, go_to, merge_fields, step};
+use merge::{address_map, field_column, finish, go_to, merge_fields, step};
 pub use merge::{merge_range, refresh};
 #[cfg(test)]
 use merge::{mergefield_name, placeholder};
 use recipients::recipients;
-pub use recipients::{RECIPIENT_EXTENSIONS, is_spreadsheet_name, parse_csv};
+pub use recipients::{CsvLimits, MAX_CELLS, MAX_FIELDS, MAX_TEXT_BYTES, RECIPIENT_EXTENSIONS, RECIPIENT_LIMITS, is_spreadsheet_name, parse_csv};
 
 /// The mail-merge data source and preview state (lives in the session, not the document).
 #[derive(Clone, Debug, Default)]
@@ -195,12 +195,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"text": string}"#)
         .when(has_recipients),
         CommandSpec::new("mailings.checkErrors", "Check for Errors", "Mailings › Finish", |s, _| {
-            let mut missing = Vec::new();
-            for f in merge_fields(&s.doc) {
-                if !s.merge.headers.iter().any(|h| h.eq_ignore_ascii_case(&f)) {
-                    missing.push(f);
-                }
-            }
+            let missing: Vec<_> = merge_fields(&s.doc).into_iter().filter(|field| field_column(&s.merge.headers, field).is_none()).collect();
             Ok(json!({"ok": missing.is_empty(), "unknownFields": missing, "records": s.merge.rows.len()}))
         })
         .pure(),

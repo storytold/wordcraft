@@ -330,6 +330,82 @@ fn rtf_round_trip() {
     assert_eq!(back.core.creator, "Ada Writer");
 }
 
+/// A file the format cannot read is an error, not a blank document: the reader says what it
+/// could not read, so the caller can say so too.
+#[test]
+fn a_format_that_cannot_be_read_is_an_error_not_a_blank_document() {
+    let e = import("rtf", b"not an RTF document").unwrap().unwrap_err();
+    assert!(e.contains("RTF"), "{e}");
+}
+
+/// Every HTML, Markdown, LaTeX, RTF and MHT importer and exporter propagates `to_shared` /
+/// `from_shared` errors instead of falling back to an empty document or empty string.
+#[test]
+fn shared_conversion_errors_propagate_through_all_formats_without_empty_fallback() {
+    let doc = sample();
+    let page = wordcraft_doc::SectionProps::default();
+    let mht_bytes = b"MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>hello</p>\r\n--b--\r\n";
+    let msg = "simulated shared conversion failure";
+    let assert_err = |res: Result<String, String>, label: &str| {
+        let e = res.unwrap_err();
+        assert!(e.contains(msg), "{label}: {e}");
+    };
+
+    crate::with_shared_conversion_error(msg, || {
+        assert_err(crate::html::import("<p>hello</p>").map(|_| String::new()), "html::import");
+        assert_err(crate::html::import_page("<p>hello</p>", &|_| None).map(|_| String::new()), "html::import_page");
+        assert_err(crate::html::import_with("<p>hello</p>", &|_| None).map(|_| String::new()), "html::import_with");
+        assert_err(crate::html::import_on("<p>hello</p>", &|_| None, &page).map(|_| String::new()), "html::import_on (section)");
+        assert_err(crate::html::export(&doc), "html::export");
+        assert_err(crate::html::export_fragment(&doc), "html::export_fragment");
+
+        assert_err(crate::markdown::import("hello").map(|_| String::new()), "markdown::import");
+        assert_err(crate::markdown::import_on("hello", &page).map(|_| String::new()), "markdown::import_on (section)");
+        assert_err(crate::markdown::import_on_with_lines("hello", &page).map(|_| String::new()), "markdown::import_on_with_lines (section)");
+        assert_err(crate::markdown::export(&doc), "markdown::export");
+
+        assert_err(crate::latex::import(b"hello").map(|_| String::new()), "latex::import");
+        assert_err(crate::latex::import_on(b"hello", &page).map(|_| String::new()), "latex::import_on");
+        assert_err(crate::latex::export(&doc), "latex::export");
+
+        assert_err(crate::rtf::import(br"{\rtf1 hello}").map(|_| String::new()), "rtf::import");
+        assert_err(crate::rtf::export(&doc), "rtf::export");
+
+        assert_err(crate::mht::import(mht_bytes).map(|_| String::new()), "mht::import (section)");
+        assert_err(crate::mht::import_on(mht_bytes, &page).map(|_| String::new()), "mht::import_on (section)");
+
+        for (ext, bytes) in [("html", b"<p>hello</p>" as &[u8]), ("md", b"hello"), ("tex", b"hello"), ("rtf", br"{\rtf1 hello}"), ("mht", mht_bytes)]
+        {
+            assert_err(import(ext, bytes).unwrap().map(|_| String::new()), &format!("import({ext})"));
+            assert_err(crate::import_on(ext, bytes, &page).unwrap().map(|_| String::new()), &format!("import_on({ext})"));
+        }
+        for ext in ["html", "md", "tex", "rtf"] {
+            assert_err(export(ext, &doc).unwrap().map(|_| String::new()), &format!("export({ext})"));
+            assert_err(
+                crate::export_with(ext, &doc, &crate::ExportOptions { comments: true }).unwrap().map(|_| String::new()),
+                &format!("export_with({ext})"),
+            );
+        }
+    });
+
+    // For `import_on` helpers that first convert `page` via `shared_section`, also verify that
+    // a `from_shared` failure after `shared_section` succeeds still propagates as an error.
+    for (label, res) in [
+        (
+            "html::import_on (from_shared)",
+            crate::with_shared_conversion_error_after(1, msg, || crate::html::import_on("<p>hello</p>", &|_| None, &page)),
+        ),
+        ("markdown::import_on (from_shared)", crate::with_shared_conversion_error_after(1, msg, || crate::markdown::import_on("hello", &page))),
+        (
+            "markdown::import_on_with_lines (from_shared)",
+            crate::with_shared_conversion_error_after(1, msg, || crate::markdown::import_on_with_lines("hello", &page).map(|(d, _)| d)),
+        ),
+        ("mht::import_on (from_shared)", crate::with_shared_conversion_error_after(1, msg, || crate::mht::import_on(mht_bytes, &page))),
+    ] {
+        assert_err(res.map(|_| String::new()), label);
+    }
+}
+
 #[test]
 fn odt_round_trip() {
     check_round_trip("odt", true);
@@ -340,6 +416,75 @@ fn odt_round_trip() {
     assert_eq!(back.media.len(), 1, "picture survives");
     assert_eq!(back.core.title, "Sample Title");
     assert_eq!(back.core.creator, "Ada Writer");
+}
+
+#[test]
+fn open_document_import_on_reports_section_conversion_errors() {
+    // Original synthetic ODT, OTT and FODT without a page layout, so they use the supplied paper size.
+    let ns = concat!(
+        r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" "#,
+        r#"xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3""#,
+    );
+    let body = "<office:body><office:text><text:p>Page geometry</text:p></office:text></office:body>";
+    let packaged = |mime: &str| {
+        let content = format!("<office:document-content {ns}>{body}</office:document-content>");
+        let mut zip = craft_zip::Writer::new();
+        zip.add("mimetype", mime.as_bytes(), craft_zip::Compression::Stored).unwrap();
+        zip.add("content.xml", content.as_bytes(), craft_zip::Compression::Stored).unwrap();
+        zip.finish().unwrap()
+    };
+    let flat = format!(r#"<office:document {ns} office:mimetype="{}">{body}</office:document>"#, crate::odt::TEXT_MIME);
+    let cases = [("odt", packaged(crate::odt::TEXT_MIME)), ("ott", packaged(crate::odt::TEMPLATE_MIME)), ("fodt", flat.into_bytes())];
+    let page = wordcraft_doc::SectionProps { page_w: 505.0, page_h: 731.0, ..Default::default() };
+    let message = "OpenDocument page conversion failed";
+    for (ext, bytes) in cases {
+        let open = || crate::import_on(ext, &bytes, &page).unwrap();
+        let doc = open().unwrap();
+        assert_eq!((doc.last_section.page_w, doc.last_section.page_h), (page.page_w, page.page_h), "{ext}");
+        assert_eq!(doc.plain_text(wordcraft_doc::StoryRef::Body), "Page geometry", "{ext}");
+        assert_eq!(crate::with_shared_conversion_error(message, open).unwrap_err(), message, "{ext}");
+    }
+}
+
+/// A flat ODT on A4 with a header and a footer, their bands' minimum heights (`fo:min-height`)
+/// stated, and two body paragraphs.
+fn flat_odt_with_bands(header: &str, footer: &str) -> Vec<u8> {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" office:version="1.3" office:mimetype="application/vnd.oasis.opendocument.text">
+ <office:automatic-styles><style:page-layout style:name="pm1"><style:page-layout-properties fo:page-width="21cm" fo:page-height="29.7cm" fo:margin-top="2cm" fo:margin-bottom="1.5cm" fo:margin-left="2cm" fo:margin-right="2cm"/><style:header-style><style:header-footer-properties fo:min-height="{header}" fo:margin-bottom="0.25cm"/></style:header-style><style:footer-style><style:header-footer-properties fo:min-height="{footer}" fo:margin-top="0.5cm"/></style:footer-style></style:page-layout></office:automatic-styles>
+ <office:master-styles><style:master-page style:name="Standard" style:page-layout-name="pm1"><style:header><text:p>H</text:p></style:header><style:footer><text:p>F</text:p></style:footer></style:master-page></office:master-styles>
+ <office:body><office:text><text:p>a</text:p><text:p>b</text:p></office:text></office:body>
+</office:document>"#
+    )
+    .into_bytes()
+}
+
+#[test]
+fn a_header_band_as_tall_as_the_page_leaves_the_text_room() {
+    // #5806: a header's min-height raised to the page height (to fit a full-page picture) made the
+    // text's top margin the page's bottom edge, so each page drew one line off the paper and the
+    // rest of the text was lost. The bands grow the margins only while the text keeps half an
+    // inch, as Page Setup's margins must.
+    let cm = |v: f32| v * 72.0 / 2.54;
+    let near = |a: f32, b: f32| (a - b).abs() < 0.05;
+    let room = |header: &str, footer: &str| {
+        let doc = import("fodt", &flat_odt_with_bands(header, footer)).unwrap().unwrap();
+        let s = doc.last_section.clone();
+        (s.page_h - s.margin_top - s.margin_bottom, s)
+    };
+    let (left, s) = room("29.7cm", "1cm");
+    assert!(left >= 36.0 - 0.05, "text room {left}: {s:?}");
+    // The header still starts at the page margin; the text right after as much band as fits.
+    assert!(near(s.header, cm(2.0)) && near(s.margin_top, s.page_h - cm(3.0) - 36.0), "{s:?}");
+    // A footer as tall as the page leaves it too, and so do both at once.
+    let (left, s) = room("0.5cm", "29.7cm");
+    assert!(left >= 36.0 - 0.05 && near(s.margin_top, cm(2.75)), "text room {left}: {s:?}");
+    let (left, s) = room("29.7cm", "29.7cm");
+    assert!(left >= 36.0 - 0.05, "text room {left}: {s:?}");
+    // Bands that fit are as stated.
+    let (_, s) = room("0.5cm", "1cm");
+    assert!(near(s.margin_top, cm(2.75)) && near(s.margin_bottom, cm(3.0)), "{s:?}");
 }
 
 #[test]
@@ -558,7 +703,7 @@ fn latex_export_carries_no_commands_from_the_document() {
     assert_eq!(crate::latex::linear_to_latex("\\alpha+\\sin x+\\mathbb R"), "\\alpha+\\sin x+\\mathbb R");
     assert_eq!(crate::latex::linear_to_latex("x^2^3"), "x^2^3");
     // The same through a whole file, and for a bookmark name.
-    let d = crate::latex::import("Text $\\input secret.txt $ and \\hypertarget{^^5cinput secret.txt ^^5c}{here}.".as_bytes());
+    let d = crate::latex::import("Text $\\input secret.txt $ and \\hypertarget{^^5cinput secret.txt ^^5c}{here}.".as_bytes()).unwrap();
     let out = String::from_utf8(export("tex", &d).unwrap().unwrap()).unwrap();
     assert!(!out.contains("\\input") && !out.contains("^^"), "{out}");
 }
@@ -571,11 +716,11 @@ fn latex_export_carries_no_commands_from_the_document() {
 fn latex_labels_in_a_row_are_read_in_linear_time() {
     let started = std::time::Instant::now();
     for src in ["\\label{a} ".repeat(100_000) + "x", "\\label{a}".repeat(100_000) + "x", "\\hypertarget{a}{} ".repeat(100_000)] {
-        let d = crate::latex::import(src.as_bytes());
+        let d = crate::latex::import(src.as_bytes()).unwrap();
         assert!(d.body.len() <= 2);
     }
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
-    let d = crate::latex::import("\\label{one}First \\label{two}second \\label{three}third.".as_bytes());
+    let d = crate::latex::import("\\label{one}First \\label{two}second \\label{three}third.".as_bytes()).unwrap();
     let p = d.para_at(&wordcraft_doc::Pos::body(0, 0)).unwrap();
     let names: Vec<&str> = p
         .objects
@@ -692,7 +837,8 @@ fn html_img_sources_go_through_the_loader() {
     let d = crate::html::import_with(html, &|src| {
         seen.borrow_mut().push(src.to_string());
         (src == "logo.png").then(|| std::sync::Arc::new(pic.clone()))
-    });
+    })
+    .unwrap();
     assert_eq!(*seen.borrow(), ["logo.png", "gone.png"]);
     assert_eq!(d.media.len(), 1);
     let text = d.plain_text(wordcraft_doc::StoryRef::Body);
@@ -1080,7 +1226,7 @@ fn hidden_drawings_are_left_out_of_exports() {
         d.insert_object(&wordcraft_doc::Pos::body(0, 0), image, &Default::default()).unwrap();
     }
     // Two pictures, one hidden: one comes out.
-    assert_eq!(crate::html::export(&d).matches("<img").count(), 1);
+    assert_eq!(crate::html::export(&d).unwrap().matches("<img").count(), 1);
 }
 
 /// Every text span of the flow, with its formatting.
@@ -1168,16 +1314,17 @@ fn dropped_names_and_links_are_logged_once_per_document() {
     let count = |w: &[String], what: &str| w.iter().filter(|l| l.contains(what)).count();
     for _ in 0..2 {
         // Each import is its own document: the second is reported too.
-        let (doc, warned) = crate::test_log::warnings(|| crate::html::import(&html));
+        let (doc, warned) = crate::test_log::warnings(|| crate::html::import(&html).unwrap());
         assert!(doc.body.len() == 1, "the text is kept");
         assert_eq!(count(&warned, "font names longer"), 1, "{warned:?}");
         assert_eq!(count(&warned, "links longer"), 1, "{warned:?}");
     }
-    let (_, warned) = crate::test_log::warnings(|| crate::html::import("<p><a href=\"https://e.com\" style=\"font-family:Georgia\">fine</a></p>"));
+    let (_, warned) =
+        crate::test_log::warnings(|| crate::html::import("<p><a href=\"https://e.com\" style=\"font-family:Georgia\">fine</a></p>").unwrap());
     assert!(warned.is_empty(), "nothing left out, nothing said: {warned:?}");
 
     let md = format!("[a](https://e.com/{long}) [b](https://e.com/{long})");
-    let (_, warned) = crate::test_log::warnings(|| crate::markdown::import(&md));
+    let (_, warned) = crate::test_log::warnings(|| crate::markdown::import(&md).unwrap());
     assert_eq!(count(&warned, "links longer"), 1, "{warned:?}");
 
     let rtf =
@@ -1187,14 +1334,14 @@ fn dropped_names_and_links_are_logged_once_per_document() {
     assert_eq!(count(&warned, "style names longer"), 1, "{warned:?}");
 
     let tex = format!("\\href{{https://e.com/{long}}}{{a}} \\url{{https://e.com/{long}}}");
-    let (_, warned) = crate::test_log::warnings(|| crate::latex::import(tex.as_bytes()));
+    let (_, warned) = crate::test_log::warnings(|| crate::latex::import(tex.as_bytes()).unwrap());
     assert_eq!(count(&warned, "links longer"), 1, "{warned:?}");
 }
 
 #[test]
 fn html_title_outside_head_is_metadata_not_body() {
     for html in ["<title>T</title><p>b</p>", "<html><title>T</title><body>b</body></html>"] {
-        let d = crate::html::import(html);
+        let d = crate::html::import(html).unwrap();
         assert_eq!(para_texts(&d), vec!["b".to_string()], "{html}");
         assert_eq!(d.core.title, "T", "{html}");
     }
@@ -1206,4 +1353,68 @@ fn latex_export_keeps_repeated_spaces() {
     assert!(!tex.contains("  "), "{tex}");
     let d = crate::import("tex", tex.as_bytes()).unwrap().unwrap();
     assert_eq!(para_texts(&d), vec!["a  b   c".to_string()]);
+}
+
+/// Container `background-color` imports and round-trips as paragraph shading (including mixed
+/// inline highlights and blank lines), while inline `<span style="background-color:...">` and
+/// `<mark>` highlights remain character shading (#6157).
+#[test]
+fn html_container_shading_is_paragraph_shading_while_inline_highlight_stays_on_runs() {
+    let html = concat!(
+        r#"<div style="background-color:#1e1e1e"><p><span style="color:#569cd6">const</span> x = 1;</p></div>"#,
+        r#"<p><span style="background-color:#ffff00">highlighted</span></p>"#,
+        r#"<p><mark>marked</mark></p>"#,
+        r#"<div style="background-color:#1e1e1e"><p>text <code style="background-color:#eeeeee">x</code></p></div>"#,
+        r#"<div style="background-color:#1e1e1e"><div>a</div><div>&nbsp;</div><div>b</div></div>"#,
+    );
+    let doc = crate::html::import(html).unwrap();
+    assert_eq!(doc.body.len(), 7);
+
+    let Block::Para(code) = &*doc.body[0] else { panic!("expected code paragraph") };
+    assert_eq!(code.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)));
+    assert!(code.runs.iter().all(|r| r.props.shading.is_none()), "container background must not leak to runs");
+
+    let Block::Para(span_hl) = &*doc.body[1] else { panic!("expected highlighted paragraph") };
+    assert_eq!(span_hl.props.shading, None, "inline span highlight must not become paragraph shading");
+    assert_eq!(span_hl.runs.first().and_then(|r| r.props.shading), Some(wordcraft_doc::Rgb(0xff, 0xff, 0x00)));
+
+    let Block::Para(mark_hl) = &*doc.body[2] else { panic!("expected mark paragraph") };
+    assert_eq!(mark_hl.props.shading, None, "inline <mark> must not become paragraph shading");
+    assert_eq!(mark_hl.runs.first().and_then(|r| r.props.shading), Some(wordcraft_doc::Rgb(0xff, 0xff, 0x00)));
+
+    let Block::Para(mixed) = &*doc.body[3] else { panic!("expected mixed paragraph") };
+    assert_eq!(mixed.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)));
+    assert_eq!(mixed.props_of_char(0).shading, None, "unhighlighted text in shaded container has no run shading");
+    assert_eq!(mixed.props_of_char(5).shading, Some(wordcraft_doc::Rgb(0xee, 0xee, 0xee)), "inline <code> keeps its own run shading");
+
+    for idx in [4, 5, 6] {
+        let Block::Para(line) = &*doc.body[idx] else { panic!("expected block {idx}") };
+        assert_eq!(line.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)), "line {idx} (blank included) keeps container shading");
+    }
+
+    for exported in [crate::html::export(&doc).unwrap(), crate::html::export_fragment(&doc).unwrap()] {
+        let back = crate::html::import(&exported).unwrap();
+        let Block::Para(p0) = &*back.body[0] else { panic!("expected paragraph 0") };
+        let Block::Para(p1) = &*back.body[1] else { panic!("expected paragraph 1") };
+        let Block::Para(p2) = &*back.body[2] else { panic!("expected paragraph 2") };
+        assert_eq!(p0.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)), "{exported}");
+        assert!(p0.runs.iter().all(|r| r.props.shading.is_none()), "{exported}");
+        assert_eq!(p1.props.shading, None, "{exported}");
+        assert_eq!(p1.runs.first().and_then(|r| r.props.shading), Some(wordcraft_doc::Rgb(0xff, 0xff, 0x00)), "{exported}");
+        assert_eq!(p2.props.shading, None, "<p><mark>x</mark></p> round-trips as run shading: {exported}");
+        assert_eq!(p2.runs.first().and_then(|r| r.props.shading), Some(wordcraft_doc::Rgb(0xff, 0xff, 0x00)), "{exported}");
+    }
+}
+
+#[test]
+fn odt_list_item_later_paragraphs_stay_in_the_item() {
+    // "One" has two paragraphs. The second must stay inside item 1, so HTML's "Two" is item 2.
+    let fodt = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" office:version="1.3" office:mimetype="application/vnd.oasis.opendocument.text"><office:automatic-styles><text:list-style style:name="L1"><text:list-level-style-number text:level="1" style:num-format="1"/></text:list-style></office:automatic-styles><office:body><office:text><text:list text:style-name="L1"><text:list-item><text:p>One</text:p><text:p>Still one</text:p></text:list-item><text:list-item><text:p>Two</text:p></text:list-item></text:list></office:text></office:body></office:document>"#;
+    let doc = crate::odt::import_flat(fodt.as_bytes()).unwrap();
+    let html = crate::html::export(&doc).unwrap();
+    assert_eq!(html.matches("<ol").count(), 1, "one list, not restarted: {html}");
+    let (one, still, two) = (html.find("One").unwrap(), html.find("Still one").unwrap(), html.find("Two").unwrap());
+    assert!(one < still && still < two, "{html}");
+    assert!(html[one..still].matches("</li>").count() == 0, "later paragraph left item 1: {html}");
 }
