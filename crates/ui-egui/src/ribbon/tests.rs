@@ -519,6 +519,7 @@ fn ribbon_groups_fit_above_their_labels() {
         let missing_script = match lang.code() {
             "ar" => crate::test_harness::skip_without_embedded_script("ribbon::tests::ribbon_groups_fit_above_their_labels (ar)", "Arab"),
             "hi" => crate::test_harness::skip_without_embedded_script("ribbon::tests::ribbon_groups_fit_above_their_labels (hi)", "Deva"),
+            "ka" => crate::test_harness::skip_without_embedded_script("ribbon::tests::ribbon_groups_fit_above_their_labels (ka)", "Geor"),
             _ => false,
         };
         if missing_script {
