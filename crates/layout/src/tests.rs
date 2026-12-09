@@ -10296,6 +10296,42 @@ fn no_line_starts_with_a_note_mark_after_a_word_and_a_bookmark() {
     }
 }
 
+/// The glue clears the skipped markers too: a page break is a marker in a cell, and its own
+/// mandatory break would otherwise start the next line with the mark.
+#[test]
+fn no_line_starts_with_a_note_mark_after_a_page_break_in_a_cell() {
+    for w in (80..300).map(|w| w as f32 / 2.0) {
+        let mut d = Document::new();
+        let short = d.add_part(
+            wordcraft_doc::PartKind::Footnote,
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("A short note.", Default::default()).styled("FootnoteText"))],
+        );
+        let text = format!("aa bb cc dd\u{c} tail {}", "tail ".repeat(20));
+        let k = "aa bb cc dd".len();
+        let mut p = wordcraft_doc::Paragraph::with_text(&text, Default::default());
+        let noteref = InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: short, custom: String::new() };
+        p.insert_object(k + 1, noteref, &Default::default()).unwrap();
+        let mark = k + 1;
+        let mut table = Table::new(1, 1, w);
+        table.props.style = None;
+        table.props.cell_margins = Some([0.0; 4]);
+        table.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+        d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(table))];
+        let l = lay(&d);
+        for (pi, pg) in l.pages.iter().enumerate() {
+            for it in &pg.items {
+                if let Placed::Lines { para, l0, l1, story: StoryRef::Body, path, .. } = it
+                    && path.0 == [0, 0, 0, 0]
+                {
+                    for li in &para.lines[*l0..*l1] {
+                        assert!(![k, mark].contains(&li.start), "w={w}: a line on page {pi} starts with the mark after a page break");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// #4250: of two floats held back for page two, the one whose anchor comes back to page one stays
 /// there; the other is still drawn on page two.
 #[test]
