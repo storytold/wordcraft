@@ -731,15 +731,22 @@ impl WordApp {
             // it; with a caret it turns highlighter mode on, and a second click (or Esc) turns it
             // off, as in Word. `value` turns the mode on or off whatever is selected.
             "ui.highlighter" => {
+                let value = p.get("value").and_then(Value::as_bool);
+                // `value: false` needs no colour, so an unknown one doesn't keep the mode on.
+                if value == Some(false) {
+                    self.canvas.highlighter = None;
+                    return Some(Ok(json!({"active": false})));
+                }
                 let name = s("color").unwrap_or(&self.canvas.last_highlight).to_string();
                 let Some(h) = wordcraft_doc::props::Highlight::ALL.iter().find(|h| h.ooxml().eq_ignore_ascii_case(&name)) else {
                     return Some(Err(format!("unknown highlight colour `{name}`")));
                 };
-                let value = p.get("value").and_then(Value::as_bool);
-                if value == Some(false) || (value.is_none() && self.canvas.highlighter.is_some()) {
+                if value.is_none() && self.canvas.highlighter.is_some() {
                     self.canvas.highlighter = None;
                 } else if value.is_none() && !self.session.sel.is_collapsed() {
-                    return Some(self.run("format.highlight", json!({"color": h.ooxml()})));
+                    if let Err(e) = self.run("format.highlight", json!({"color": h.ooxml()})) {
+                        return Some(Err(e));
+                    }
                 } else {
                     self.canvas.highlighter = Some(h.ooxml().to_string());
                 }

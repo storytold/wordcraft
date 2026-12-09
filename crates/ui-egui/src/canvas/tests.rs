@@ -929,7 +929,11 @@ fn the_highlight_button_turns_highlighter_mode_on_and_off() {
     assert_eq!((hl("Mark ".len()), hl("Mark these words".len() - 1)), (Some(Highlight::Yellow), Some(Highlight::Yellow)), "the dragged words");
     assert_eq!((hl(0), hl(text.len() - 1)), (None, None), "the rest stays plain");
     assert_eq!(h.state().canvas.highlighter.as_deref(), Some("yellow"), "the mode stays on after a stroke");
-    // Picking another colour from the menu while highlighter mode is on updates the pen's colour.
+    // Picking another colour from the menu while highlighter mode is on, at a caret, updates the
+    // pen's colour and leaves no colour for what is typed next.
+    let caret = at(&mut h, 2);
+    click(&mut h, caret);
+    assert!(h.state().session.sel.is_collapsed());
     let arrow = h
         .get_all_by_label("Text Highlight Color options")
         .map(|n| n.rect())
@@ -940,6 +944,7 @@ fn the_highlight_button_turns_highlighter_mode_on_and_off() {
     let turquoise = h.query_all_by_label_contains("Turquoise").next().expect("Turquoise swatch").rect().center();
     click(&mut h, turquoise);
     assert_eq!(h.state().canvas.highlighter.as_deref(), Some("cyan"), "menu pick updates the pen's colour");
+    assert!(h.state().session.pending.as_ref().is_none_or(|p| p.highlight.is_none()), "a pick at a caret only changes the pen");
     let b = button(&h);
     click(&mut h, b);
     assert_eq!(h.state().canvas.highlighter, None, "a second click turns it off");
@@ -1000,14 +1005,15 @@ fn the_highlighter_command_highlights_a_selection_and_refuses_junk() {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     a.run("text.insert", json!({"text": "Alpha Beta"})).unwrap();
     a.run("select.text", json!({"text": "Beta"})).unwrap();
-    a.run("ui.highlighter", json!({"color": "green"})).unwrap();
+    assert_eq!(a.run("ui.highlighter", json!({"color": "green"})).unwrap()["active"], json!(false), "the same result shape");
     assert_eq!(a.canvas.highlighter, None);
     assert_eq!(a.session.doc.para_at(&Pos::body(0, 0)).unwrap().props_of_char("Alpha ".len()).highlight, Some(Highlight::BrightGreen));
     assert_eq!(a.run("ui.highlighter", json!({"value": true})).unwrap()["active"], json!(true));
     assert_eq!(a.canvas.highlighter.as_deref(), Some("yellow"), "the remembered colour");
     assert!(a.run("ui.highlighter", json!({"color": "plaid"})).is_err());
     assert!(a.run("ui.highlighter", json!({"color": 7})).is_ok(), "a non-string colour falls back to the remembered one");
-    assert_eq!(a.run("ui.highlighter", json!({"value": false})).unwrap()["active"], json!(false));
+    assert_eq!(a.run("ui.highlighter", json!({"color": "plaid", "value": false})).unwrap()["active"], json!(false), "off needs no colour");
+    assert_eq!(a.canvas.highlighter, None);
 }
 
 /// #9876: Tab in the page types a tab and leaves the keyboard on the page.

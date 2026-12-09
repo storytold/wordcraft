@@ -56,9 +56,13 @@ fn apply_format_painter(app: &mut WordApp) {
     if app.session.painter.is_some() {
         let _ = app.run("edit.pasteFormat", json!({}));
     }
-    // Highlighter mode highlights what the pointer selected and stays on, as in Word (#6461).
+    // Highlighter mode highlights what the pointer selected and stays on, as in Word (#6461): only
+    // a selection this press and release made or changed, so a click that leaves an earlier
+    // selection alone (one in the header or footer band) highlights nothing.
+    let pressed_from = app.canvas.press_sel.take();
     if let Some(color) = app.canvas.highlighter.clone()
         && !app.session.sel.is_collapsed()
+        && pressed_from.as_ref() != Some(&app.session.sel)
     {
         let _ = app.run("format.highlight", json!({"color": color}));
     }
@@ -260,6 +264,7 @@ impl CanvasTool for PageTextTool<'_> {
         }
         let hf_zone = self.hf_zone(page, y);
         let hf_enter = enters_header_footer(self.app, story, hf_zone);
+        self.app.canvas.press_sel = Some(self.app.session.sel.clone());
         handle_primary_press(self.app, &pp, mods, hf_zone, hf_enter);
         // A press in the header or footer band keeps the gesture: its release decides a double-click there
         // (`handle_completed_click` enters the header or footer), and a tool that is done gets no release.
