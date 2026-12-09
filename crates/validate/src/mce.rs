@@ -437,6 +437,7 @@ pub(crate) struct MceProjector<'a> {
     max_depth: usize,
     raw_events: usize,
     buffered: VecDeque<BufferedEvent<'a>>,
+    open_depth: usize,
     skip_depth: usize,
     frames: Vec<Frame>,
     alt_stack: Vec<AltState>,
@@ -463,7 +464,7 @@ impl<'a> MceProjector<'a> {
     }
 
     /// Construct a projector wrapping an existing [`XmlReader`] with explicit raw-event and depth bounds.
-    pub(crate) fn from_reader(reader: XmlReader<'a>, max_events: usize, max_depth: usize) -> Self {
+    pub(crate) fn from_reader(mut reader: XmlReader<'a>, max_events: usize, max_depth: usize) -> Self {
         observation_contract! {
             rules: "-";
             collections: "type.Vec*4";
@@ -473,12 +474,18 @@ impl<'a> MceProjector<'a> {
             package_loss: "independent";
         }
 
+        // Flush any deferred scope pop from an already-closed Event::Empty / Event::End read
+        // before adoption so resolver_level() equals the true count of open ancestor elements.
+        let _ = reader.apply_event(&Event::Eof);
+        let open_depth = usize::from(reader.resolver_level());
+
         Self {
             reader,
             max_events,
             max_depth,
             raw_events: 0,
             buffered: VecDeque::new(),
+            open_depth,
             skip_depth: 0,
             frames: Vec::new(),
             alt_stack: Vec::new(),
@@ -504,18 +511,10 @@ impl<'a> MceProjector<'a> {
         self.raw_events
     }
 
-    /// Current raw open-element nesting depth (0 at EOF for balanced XML).
+    /// Current raw open-element nesting depth, including ancestors already open when
+    /// constructed via [`Self::from_reader`] (0 at EOF for balanced XML).
     pub(crate) fn depth(&self) -> usize {
-        observation_contract! {
-            rules: "-";
-            collections: "field.frames*1";
-            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
-            loss: "malformed XML or event, depth, or MCE scope-table budget";
-            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
-            package_loss: "independent";
-        }
-
-        self.frames.len()
+        self.open_depth
     }
 
     /// Whether any [`ProjectedEvent::Unresolved`] outcome has been encountered so far.
@@ -613,6 +612,7 @@ impl<'a> MceProjector<'a> {
                     }
                 }
                 Event::End(e) => {
+                    self.open_depth = self.open_depth.saturating_sub(1);
                     let Some(frame) = self.frames.pop() else {
                         return Ok(ProjectedEvent::Event(Event::End(e)));
                     };
@@ -743,7 +743,7 @@ impl<'a> MceProjector<'a> {
     ) -> quick_xml::Result<Option<ProjectedEvent<'a>>> {
         observation_contract! {
             rules: "-";
-            collections: "field.frames*7";
+            collections: "field.frames*5";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
@@ -754,18 +754,19 @@ impl<'a> MceProjector<'a> {
 
         if self.skip_depth > 0 {
             if !is_empty {
-                if self.frames.len() >= self.max_depth {
+                if self.open_depth >= self.max_depth {
                     self.budget_limit = Some(BudgetLimit::Depth);
                     return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
                 }
                 self.skip_depth += 1;
+                self.open_depth += 1;
                 let scope = self.snapshot();
                 self.frames.push(Frame { kind: FrameKind::Skipped, scope });
             }
             return Ok(None);
         }
 
-        if !is_empty && self.frames.len() >= self.max_depth {
+        if !is_empty && self.open_depth >= self.max_depth {
             self.budget_limit = Some(BudgetLimit::Depth);
             return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
         }
@@ -790,6 +791,7 @@ impl<'a> MceProjector<'a> {
                     self.pending_empty_restore = Some(scope);
                     Ok(Some(ProjectedEvent::Event(Event::Empty(element))))
                 } else {
+                    self.open_depth += 1;
                     self.frames.push(Frame { kind: FrameKind::Normal, scope });
                     Ok(Some(ProjectedEvent::Event(Event::Start(element))))
                 }
@@ -799,6 +801,7 @@ impl<'a> MceProjector<'a> {
                     self.restore_scope(scope);
                 } else {
                     self.skip_depth += 1;
+                    self.open_depth += 1;
                     self.frames.push(Frame { kind: FrameKind::Skipped, scope });
                 }
                 Ok(None)
@@ -807,6 +810,7 @@ impl<'a> MceProjector<'a> {
                 if is_empty {
                     self.restore_scope(scope);
                 } else {
+                    self.open_depth += 1;
                     self.frames.push(Frame { kind, scope });
                 }
                 Ok(None)
@@ -817,6 +821,7 @@ impl<'a> MceProjector<'a> {
                     self.restore_scope(scope);
                 } else {
                     self.skip_depth += 1;
+                    self.open_depth += 1;
                     self.frames.push(Frame { kind: FrameKind::Skipped, scope });
                 }
                 Ok(Some(ProjectedEvent::Unresolved(reason)))
@@ -976,7 +981,7 @@ impl<'a> MceProjector<'a> {
     fn scan_fallback_loop(&mut self, is_empty: bool, fallback_level: u16, popped_fallback_level: &mut bool) -> quick_xml::Result<FallbackCheck> {
         observation_contract! {
             rules: "-";
-            collections: "field.buffered*7,field.frames*1,type.Vec*1";
+            collections: "field.buffered*7,type.Vec*1";
             scope: "single-pass bounded sibling lookahead from mc:Fallback to closing mc:AlternateContent";
             loss: "malformed XML or event or depth budget during lookahead";
             fallback: "return read error, BudgetExceeded, or treat branch order as Ambiguous (Unresolved)";
@@ -1009,7 +1014,7 @@ impl<'a> MceProjector<'a> {
                     return Ok(FallbackCheck::Ambiguous);
                 }
                 Event::Start(e) => {
-                    if self.frames.len().saturating_add(scan_stack.len().saturating_sub(1)) >= self.max_depth {
+                    if self.open_depth.saturating_add(scan_stack.len().saturating_sub(1)) >= self.max_depth {
                         return Ok(FallbackCheck::Budget(BudgetLimit::Depth));
                     }
                     self.reader.push_resolver_scope(&e)?;
