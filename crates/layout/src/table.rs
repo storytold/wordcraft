@@ -8,7 +8,7 @@ use wordcraft_doc::styles::{PartSet, TablePart, TableStyleProps};
 use wordcraft_doc::{Block, Blocks, Paragraph, Row, StoryRef, Table};
 use wordcraft_geom::Rect;
 
-use crate::boxes::BoxContext;
+use crate::boxes::{BoxContext, UprightTable, UprightTables, layout_box_with_upright_tables};
 use crate::para::{CellText, ClKind, ParaLayout};
 use crate::{BoxInput, BoxLayout, Ctx, Placed, ViewMode, layout_box};
 
@@ -102,6 +102,7 @@ struct Turned {
     ci: usize,
     /// Top margin plus top border band.
     top: f32,
+    upright_tables: Vec<UprightTable>,
 }
 
 /// The minimum height of the rows a vertically merged cell starting at row `ri`, grid column
@@ -854,7 +855,11 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 let preferred = merged.or(row.props.height.filter(|h| h.is_finite() && *h > 0.0)).map(|h| h.clamp(4.0, TURNED_LIMIT));
                 let at_least = merged.is_some() || row.props.height_rule == HeightRule::AtLeast;
                 let wrapped = preferred.filter(|_| !ctx.boxes.inside() && at_least).filter(|h| {
-                    let probe = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, *h, text, depth));
+                    let probe = layout_box_with_upright_tables(
+                        ctx,
+                        BoxInput::cell(story, &cell.blocks, &cpath, *h, text, depth),
+                        UprightTables::Turned { width: cw, reserve_space: false, turn },
+                    );
                     (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
                     probe.height.max(probe.floats_bottom) <= cw + 0.01
                 });
@@ -862,14 +867,23 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     (Some(h), HeightRule::Exact, _) if h > 0.0 => (h + row_bottom - insets).clamp(4.0, TURNED_LIMIT),
                     (_, _, Some(h)) => h,
                     _ => {
-                        let probe = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, TURNED_MAX, text, depth)).items;
+                        let probe = layout_box_with_upright_tables(
+                            ctx,
+                            BoxInput::cell(story, &cell.blocks, &cpath, TURNED_MAX, text, depth),
+                            UprightTables::Turned { width: cw, reserve_space: false, turn },
+                        )
+                        .items;
                         (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
                         natural_length(&probe).clamp(4.0, TURNED_MAX)
                     }
                 };
-                let BoxLayout { items, height, floats_bottom, .. } = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
+                let BoxLayout { items, upright_tables, height, floats_bottom, .. } = layout_box_with_upright_tables(
+                    ctx,
+                    BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth),
+                    UprightTables::Turned { width: cw, reserve_space: true, turn },
+                );
                 let across = height.max(floats_bottom);
-                turned = Some(Turned { turn, len, across, snap, region, ci, top: margins[0] + band_t });
+                turned = Some(Turned { turn, len, across, snap, region, ci, top: margins[0] + band_t, upright_tables });
                 (items, len)
             } else {
                 let BoxLayout { mut items, mut height, floats_bottom, last_top, .. } = layout_box(
@@ -1031,6 +1045,27 @@ fn cont_height(cont: &[Vec<usize>], heights: &[f32], ri: usize, g: usize, rh: f3
     total
 }
 
+fn place_upright_tables(tables: Vec<UprightTable>, turn: TextDirection, ox: f32, oy: f32, top: f32, items: &mut Vec<Placed>) {
+    if tables.is_empty() {
+        return;
+    }
+    let mut turned = std::mem::take(items).into_iter();
+    let mut preceding = 0;
+    for table in tables {
+        items.extend(turned.by_ref().take(table.preceding_items - preceding));
+        preceding = table.preceding_items;
+        let (x, y) = match turn {
+            TextDirection::Up => (ox + table.offset, if table.after_text { oy - table.height } else { top }),
+            _ => (ox - table.offset - table.width, top),
+        };
+        items.extend(table.items.into_iter().map(|mut item| {
+            item.translate(x, y);
+            item
+        }));
+    }
+    items.extend(turned);
+}
+
 /// Place the laid-out cells of every row: vertical alignment, turned text, borders and the cell
 /// rectangles, clipped where the row's exact height or a fixed table's column is too small for
 /// the cell's text.
@@ -1111,9 +1146,10 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             };
             let end = (c.vmerge != VMerge::Continue && c.turned.is_none()).then_some(c.end + dy);
             let mut cell_items = c.items;
-            if let Some(tn) = c.turned {
+            if let Some(mut tn) = c.turned {
                 dy = 0.0;
                 let m = c.margins;
+                let cw = (c.w - m[1] - m[3]).max(0.0);
                 // The lines run the cell's whole height (laid out again if the row grew).
                 let len = (align_span - (c.h - tn.len)).clamp(4.0, TURNED_LIMIT);
                 let mut across = tn.across;
@@ -1125,13 +1161,17 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     let text = cell_text.iter().find(|(r, _)| *r == tn.region).map(|(_, c)| c);
                     // Same list numbers as the first layout: lay it out from the same counters.
                     let now = (std::mem::replace(&mut ctx.counters, tn.snap.0), std::mem::replace(&mut ctx.eq_count, tn.snap.1));
-                    let b = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
+                    let b = layout_box_with_upright_tables(
+                        ctx,
+                        BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth),
+                        UprightTables::Turned { width: cw, reserve_space: true, turn: tn.turn },
+                    );
                     (cell_items, across) = (b.items, b.height.max(b.floats_bottom));
+                    tn.upright_tables = b.upright_tables;
                     (ctx.counters, ctx.eq_count) = now;
                 }
                 // Lines stack across the cell from its start edge (right for top-to-bottom text,
                 // left for bottom-to-top); the vertical alignment moves them across it.
-                let cw = (c.w - m[1] - m[3]).max(0.0);
                 let off = match c.valign {
                     VAlign::Top => 0.0,
                     VAlign::Center => ((cw - across) / 2.0).max(0.0),
@@ -1144,6 +1184,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 for it in &mut cell_items {
                     it.turn(tn.turn, ox, oy);
                 }
+                place_upright_tables(tn.upright_tables, tn.turn, ox, oy, tn.top, &mut cell_items);
             }
             let content = items.len();
             for mut it in cell_items {
@@ -1209,6 +1250,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 row: ri,
                 cell: ci,
                 story,
+                upright: false,
                 // A fixed table's cell too narrow for any text (its lines are laid out 4 pt wide)
                 // clips them, as Word does, rather than letting them run past its edges.
                 clip: (exact && c.h > span_h + 0.01) || (t.props.fixed && c.w - c.margins[1] - c.margins[3] < 4.0),
@@ -1484,10 +1526,18 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                     a.extend(above.map(|rect| Placed::Fill { rect, color: *color }));
                     b.extend(below.map(|rect| Placed::Fill { rect, color: *color }));
                 }
-                Placed::Cell { rect, covered, table, row: r, cell, story, clip } => {
+                Placed::Cell { rect, covered, table, row: r, cell, story, clip, upright } => {
                     let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
-                    let cell_at =
-                        |rect| Placed::Cell { rect, covered: *covered, table: table.clone(), row: *r, cell: *cell, story: *story, clip: *clip };
+                    let cell_at = |rect| Placed::Cell {
+                        rect,
+                        covered: *covered,
+                        table: table.clone(),
+                        row: *r,
+                        cell: *cell,
+                        story: *story,
+                        clip: *clip,
+                        upright: *upright,
+                    };
                     a.extend(above.map(cell_at));
                     b.extend(below.map(cell_at));
                 }

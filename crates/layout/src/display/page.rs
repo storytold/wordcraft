@@ -7,6 +7,7 @@ use super::{
     BezPath, Border, BorderStyle, ChangeBar, Document, Draw, HashMap, InlineObject, LineEnd, Page, Placed, Rect, Rgb, Spin, StoryRef, TextDirection,
     Underline,
 };
+use std::collections::HashSet;
 
 /// Colour of moved text (both ends of a tracked move).
 pub const MOVE_COLOR: Rgb = Rgb(0x1A, 0x7F, 0x37);
@@ -54,10 +55,9 @@ pub struct ItemDisplay<'a> {
 
 impl<'a> ItemDisplay<'a> {
     pub fn new(doc: &'a Document, page: &'a Page) -> Self {
-        let cells: Vec<Placed> =
-            page.header.iter().chain(&page.footer).chain(&page.items).filter(|c| matches!(c, Placed::Cell { clip: true, .. })).cloned().collect();
+        let cells = page.header.iter().chain(&page.footer).chain(&page.items);
         let turned = [&page.items, &page.header, &page.footer].into_iter().flat_map(|items| text_frames(items)).collect();
-        ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), turned }
+        ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(cells), turned }
     }
 
     /// The draw items of `it` alone, as [`page_display`] gives them for a page holding just it
@@ -123,7 +123,7 @@ fn stories_display(
         let clips = match shared {
             Some(c) => c,
             None => {
-                own = clipped_cells(items);
+                own = clipped_cells(*items);
                 &own
             }
         };
@@ -240,33 +240,48 @@ pub fn object_display(doc: &Document, page: &Page, o: &InlineObject, rect: Rect,
 /// The cells among `items` whose content is cut off at their edge (see [`Placed::Cell`]'s
 /// `clip`), by story and the path of their content (table, row, cell): their area, and the
 /// order they come in (the first of two that hold a line clips it).
-type Clips = HashMap<StoryRef, HashMap<Vec<u32>, (usize, Rect)>>;
+#[derive(Default)]
+struct Clips {
+    cells: HashMap<StoryRef, HashMap<Vec<u32>, (usize, Rect)>>,
+    upright_tables: HashMap<StoryRef, HashSet<Vec<u32>>>,
+}
 
-fn clipped_cells(items: &[Placed]) -> Clips {
-    let mut clips = Clips::new();
-    let cells = items.iter().filter_map(|it| match it {
-        Placed::Cell { rect, table, row, cell, story, clip: true, .. } => {
-            let mut prefix = table.0.clone();
-            prefix.extend([u32::try_from(*row).ok()?, u32::try_from(*cell).ok()?]);
-            Some((*story, prefix, *rect))
+fn clipped_cells<'a>(items: impl IntoIterator<Item = &'a Placed>) -> Clips {
+    let mut clips = Clips::default();
+    for (i, item) in items.into_iter().enumerate() {
+        let Placed::Cell { rect, table, row, cell, story, clip, upright, .. } = item else { continue };
+        if *upright {
+            let tables = clips.upright_tables.entry(*story).or_default();
+            if !tables.contains(table.0.as_slice()) {
+                tables.insert(table.0.clone());
+            }
         }
-        _ => None,
-    });
-    for (i, (story, prefix, rect)) in cells.enumerate() {
-        crate::work::steps(1);
-        clips.entry(story).or_default().entry(prefix).or_insert((i, rect));
+        if *clip && let (Ok(row), Ok(cell)) = (u32::try_from(*row), u32::try_from(*cell)) {
+            crate::work::steps(1);
+            let mut prefix = table.0.clone();
+            prefix.extend([row, cell]);
+            clips.cells.entry(*story).or_default().entry(prefix).or_insert((i, *rect));
+        }
     }
     clips
 }
 
-/// The area to clip a line at `path` of `story` to: its cell's, when that cell is clipped. Only
-/// the cells holding the line are looked up, not every clipped cell on the page.
+/// The area to clip a line at `path` of `story` to: its cell's, when that cell is clipped.
 fn cell_clip(clips: &Clips, story: StoryRef, path: &[u32]) -> Option<Rect> {
-    let cells = clips.get(&story)?;
+    let cells = clips.cells.get(&story)?;
+    let upright = clips.upright_tables.get(&story);
     (0..=path.len())
         .filter_map(|n| {
             crate::work::steps(1);
-            cells.get(path.get(..n)?)
+            let entry = cells.get(path.get(..n)?)?;
+            // Skip only the containing cell's clip. The table's own clips and those
+            // from other ancestors still apply.
+            if let Some(table) = path.get(..n + 1)
+                && upright.is_some_and(|tables| tables.contains(table))
+            {
+                return None;
+            }
+            Some(entry)
         })
         .min_by_key(|(i, _)| *i)
         .map(|(_, r)| *r)
@@ -541,7 +556,7 @@ mod tests_clips {
 
     /// A cell whose area is told apart by `x`.
     fn cell(story: StoryRef, table: Vec<u32>, row: usize, cell: usize, clip: bool, x: f32) -> Placed {
-        Placed::Cell { rect: Rect::new(x, 0.0, 1.0, 1.0), covered: false, table: DocPath(table), row, cell, story, clip }
+        Placed::Cell { rect: Rect::new(x, 0.0, 1.0, 1.0), covered: false, table: DocPath(table), row, cell, story, clip, upright: false }
     }
 
     /// Which cell (by its `x`) clips a line at `path` of `story`.
@@ -570,6 +585,20 @@ mod tests_clips {
         assert_eq!(found(&clips, StoryRef::Body, &[2, 0, 0, 0]), None, "another row");
         assert_eq!(found(&clips, StoryRef::Part(7), &[0, 0, 0, 2]), Some(4.0));
         assert_eq!(found(&clips, StoryRef::Body, &[0, 0, 0, 2]), None, "another story");
+    }
+
+    #[test]
+    fn only_an_upright_nested_table_escapes_its_turned_parent_clip() {
+        let parent = cell(StoryRef::Body, vec![0], 0, 0, true, 1.0);
+        let mut nested = cell(StoryRef::Body, vec![0, 0, 0, 1], 0, 0, true, 2.0);
+        let path = &[0, 0, 0, 1, 0, 0, 0];
+        assert_eq!(found(&clipped_cells([&parent, &nested]), StoryRef::Body, path), Some(1.0));
+        if let Placed::Cell { upright, .. } = &mut nested {
+            *upright = true;
+        }
+        let clips = clipped_cells([&parent, &nested]);
+        assert_eq!(found(&clips, StoryRef::Body, &[0, 0, 0, 0]), Some(1.0));
+        assert_eq!(found(&clips, StoryRef::Body, path), Some(2.0));
     }
 
     /// Thousands of clipped cells and as many lines: a lookup each, not a pass over the cells each.

@@ -3918,6 +3918,139 @@ fn turned_lines(l: &DocLayout) -> &Placed {
     l.pages[0].items.iter().find(|it| matches!(it, Placed::Lines { path, .. } if path.0 == [1, 0, 1, 0])).unwrap()
 }
 
+#[test]
+fn a_nested_table_stays_upright_inside_a_turned_cell() {
+    for direction in [TextDirection::Up, TextDirection::Down] {
+        let mut doc = turned_table(direction, "Side label", Some(80.0));
+        let table = doc.table_mut(StoryRef::Body, &Path::top(1)).expect("outer table");
+        let mut inner = Table::new(1, 2, 100.0);
+        inner.rows[0].cells[0] = wordcraft_doc::Cell::with_text("left");
+        inner.rows[0].cells[1] = wordcraft_doc::Cell::with_text("right");
+        table.rows[0].cells[1].blocks.push(Arc::new(Block::Table(inner)));
+        let layout = lay(&doc);
+        assert!(layout.pages[0].items.iter().any(|item| { matches!(item, Placed::Cell { table, upright: true, .. } if table.0 == [1, 0, 1, 1]) }));
+        let lines = |column| {
+            layout.pages[0]
+                .items
+                .iter()
+                .find_map(|it| match it {
+                    Placed::Lines { path, turn, x, y, .. } if path.0 == [1, 0, 1, 1, 0, column, 0] => Some((*turn, *x, *y)),
+                    _ => None,
+                })
+                .expect("nested cell text")
+        };
+        let (first_turn, first_x, first_y) = lines(0);
+        let (second_turn, second_x, second_y) = lines(1);
+        assert_eq!(first_turn, TextDirection::Horizontal);
+        assert_eq!(second_turn, TextDirection::Horizontal);
+        assert!(second_x > first_x && (second_y - first_y).abs() < 0.1);
+        assert!(matches!(turned_lines(&layout), Placed::Lines { turn, .. } if *turn == direction));
+    }
+}
+
+#[test]
+fn paragraph_space_after_moves_upright_nested_table_in_a_turned_cell() {
+    let x = |direction, space| {
+        let mut doc = turned_table(direction, "Side label", Some(80.0));
+        let outer = doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        let blocks = &mut outer.rows[0].cells[1].blocks;
+        let Block::Para(p) = Arc::make_mut(&mut blocks[0]) else { panic!("turned paragraph") };
+        p.props.space_after = Some(space);
+        blocks.push(Arc::new(Block::Table(Table::new(1, 1, 40.0))));
+        lay(&doc).pages[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Placed::Cell { table, rect, .. } if table.0 == [1, 0, 1, 1] => Some(rect.x),
+                _ => None,
+            })
+            .unwrap()
+    };
+    for (direction, sign) in [(TextDirection::Up, 1.0), (TextDirection::Down, -1.0)] {
+        assert!((x(direction, 18.0) - x(direction, 0.0) - sign * 18.0).abs() < 0.1, "{direction:?}");
+    }
+}
+
+#[test]
+fn a_nested_table_keeps_its_document_order_inside_a_turned_cell() {
+    let mut doc = turned_table(TextDirection::Up, "Before", Some(80.0));
+    let outer = doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    let blocks = &mut outer.rows[0].cells[1].blocks;
+    let mut inner = Table::new(1, 1, 40.0);
+    inner.rows[0].cells[0] = wordcraft_doc::Cell::with_text("Inside");
+    blocks.push(Arc::new(Block::Table(inner)));
+    blocks.extend(wordcraft_doc::Cell::with_text("After").blocks);
+    let layout = lay(&doc);
+    let paths: Vec<_> = layout.pages[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Placed::Lines { path, .. } if path.0.starts_with(&[1, 0, 1]) => Some(path.0.as_slice()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths, [&[1, 0, 1, 0][..], &[1, 0, 1, 1, 0, 0, 0], &[1, 0, 1, 2]]);
+}
+
+#[test]
+fn aligned_upright_nested_tables_do_not_overlap_in_turned_cells() {
+    for (turn, aligns) in [(TextDirection::Up, [Align::Right, Align::Left]), (TextDirection::Down, [Align::Left, Align::Right])] {
+        let mut doc = turned_table(turn, "Before", Some(80.0));
+        let outer = doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        let blocks = &mut outer.rows[0].cells[1].blocks;
+        for align in aligns {
+            let mut inner = Table::new(1, 1, 32.0);
+            inner.props.width = Some(32.0);
+            inner.props.align = Some(align);
+            blocks.push(Arc::new(Block::Table(inner)));
+        }
+        let layout = lay(&doc);
+        let rects: Vec<_> = layout.pages[0]
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Cell { table, rect, .. } if table.0.starts_with(&[1, 0, 1]) => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        let [first, second] = rects.as_slice() else { panic!("two nested table cells: {rects:?}") };
+        let gap = if turn == TextDirection::Up { second.x - first.right() } else { first.x - second.right() };
+        assert!(gap >= -0.1, "{turn:?}: {first:?} and {second:?} must follow the cell flow without overlap");
+    }
+}
+
+#[test]
+fn an_upright_nested_table_does_not_set_its_turned_cells_row_height() {
+    let mut doc = turned_table(TextDirection::Up, "", None);
+    let baseline = lay(&doc);
+    let table = doc.table_mut(StoryRef::Body, &Path::top(1)).expect("outer table");
+    let mut inner = Table::new(3, 2, 100.0);
+    inner.rows[2].cells[1] = wordcraft_doc::Cell::with_text("last nested cell");
+    table.rows[0].cells[1].blocks = vec![Arc::new(Block::Table(inner))];
+    let layout = lay(&doc);
+    let outer_cell = |layout: &DocLayout| {
+        layout.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Cell { table, row: 0, cell: 1, rect, .. } if table.0 == [1] => Some(*rect),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let parent = outer_cell(&layout);
+    assert!((parent.h - outer_cell(&baseline).h).abs() < 0.1);
+    let last = layout.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { table, row: 2, cell: 1, rect, .. } if table.0 == [1, 0, 1, 0] => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    assert!(last.bottom() > parent.bottom());
+}
+
 /// Table Layout › Text Direction (#226): turned cell text runs along the cell's height, the row
 /// grows to fit it, and caret, clicks and drawing follow the turn.
 #[test]
@@ -4143,6 +4276,17 @@ fn turned_text_wraps_in_an_exact_row() {
     assert!(b.h <= 72.0 && b.w > 30.0, "{b:?}");
     let after = l.caret(&Pos::body(2, 0)).unwrap();
     assert!(after.top < b.y + 72.0 + 30.0, "the row keeps its exact height: {after:?}");
+}
+
+#[test]
+fn a_nested_table_does_not_change_wrapping_at_the_minimum_row_height() {
+    let mut doc = turned_table(TextDirection::Up, "Compensation pad type", Some(80.0));
+    let outer = doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    outer.rows[0].props.height_rule = wordcraft_doc::props::HeightRule::AtLeast;
+    let cell = &mut outer.rows[0].cells[1];
+    cell.blocks.push(Arc::new(Block::Table(Table::new(1, 1, 400.0))));
+    let layout = lay(&doc);
+    assert!(matches!(turned_lines(&layout), Placed::Lines { l0, l1, .. } if l1 - l0 > 1), "turned text should wrap at the minimum row height");
 }
 
 #[test]
