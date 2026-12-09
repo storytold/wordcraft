@@ -431,8 +431,10 @@ pub(super) fn write_blocks(blocks: &[FBlock], out: &mut Vec<String>) {
                                 unindent_after_item(escape_lines(body), after_item)
                             }
                         };
+                        // A blank paragraph (quoted or not) reads back as a blank line only, so
+                        // the item is still what comes before the next paragraph.
+                        after_item &= line.trim_start_matches('>').trim().is_empty();
                         out.push(line);
-                        after_item = false;
                         out.push(quote_gap(p, blocks.get(i + 1)));
                     }
                 }

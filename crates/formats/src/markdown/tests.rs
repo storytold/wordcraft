@@ -695,6 +695,27 @@ fn an_indented_paragraph_after_a_list_item_stays_separate() {
     let mut out = Vec::new();
     write_blocks(&[FBlock::Para(item), FBlock::Para(after)], &mut out);
     assert_eq!(out.join("\n").trim_end(), "> - one\n>\n> after");
+    // A blank paragraph in between is only a blank line in Markdown, so it doesn't end the item.
+    for kind in [Kind::Quote, Kind::Normal] {
+        for text in ["", "  ", "\u{3000}"] {
+            let mut item = Para::new(kind);
+            item.list = Some(ListInfo { ordered: false, level: 0, start: 1, ..Default::default() });
+            item.push_text("one", &Fmt::default());
+            let mut blank = Para::new(kind);
+            blank.push_text(text, &Fmt::default());
+            let mut after = Para::new(kind);
+            after.push_text("\tafter", &Fmt::default());
+            let mut out = Vec::new();
+            write_blocks(&[FBlock::Para(item), FBlock::Para(blank), FBlock::Para(after)], &mut out);
+            let md = out.join("\n");
+            let got: Vec<(Kind, bool, String)> = parse(&md)
+                .blocks
+                .iter()
+                .filter_map(|b| if let FBlock::Para(p) = b { Some((p.kind, p.list.is_some(), p.text())) } else { None })
+                .collect();
+            assert_eq!(got, vec![(kind, true, "one".to_string()), (kind, false, "after".to_string())], "{text:?} -> {md:?}");
+        }
+    }
 }
 
 #[test]
