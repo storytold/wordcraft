@@ -111,6 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 return Ok(json!({"exported": false}));
             };
             let path = if path.to_ascii_lowercase().ends_with(".pdf") { path.to_string() } else { format!("{path}.pdf") };
+            check_copy_destination(s, std::path::Path::new(&path))?;
             let opts = export_options(s, v);
             crate::io::save_path_with(std::path::Path::new(&path), &s.doc, None, &opts).map_err(CmdError::Failed)?;
             Ok(json!({"path": path, "markup": opts.markup}))
@@ -388,7 +389,25 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Executes `file.save`: writes the document or text to disk, preserving exact file text for
 /// unedited Markdown files, and updating session path and dirty state.
+fn check_copy_destination(s: &Session, output: &std::path::Path) -> Result<(), CmdError> {
+    if let Some(source) = s.path.as_deref() {
+        let same_path = source == output || crate::io::canonical(source).is_some_and(|source| crate::io::canonical(output).as_ref() == Some(&source));
+        #[cfg(unix)]
+        let same_path = same_path || {
+            use std::os::unix::fs::MetadataExt;
+            matches!((std::fs::metadata(source), std::fs::metadata(output)),
+                (Ok(source), Ok(output)) if (source.dev(), source.ino()) == (output.dev(), output.ino()))
+        };
+        if same_path {
+            return Err(CmdError::Params("An export copy cannot replace the working document".into()));
+        }
+    }
+    Ok(())
+}
+
 fn save(s: &mut Session, v: &Value) -> CmdResult {
+    #[cfg(target_os = "linux")]
+    let confirmed = s.confirmed_output.take();
     // A copy (File › Export, #6131) is written and nothing else: the document keeps its own file,
     // its unsaved changes and its save stamps, so the next Save still goes to the original.
     // It never falls back to the document's own file or opens the Save As picker (whose answer is
@@ -404,6 +423,9 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
             return Ok(json!({"saved": false}));
         }
     };
+    if as_copy {
+        check_copy_destination(s, &path)?;
+    }
     check_strict_output(p::bool(v, "strict").unwrap_or(false), &path.to_string_lossy())?;
     // AutoSave (`ifUnchanged`) never writes over the document's own file once another program has
     // changed it since the document was read from it or last saved to it: that program's changes
@@ -468,17 +490,34 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let exact = super::md_source::text_to_save(s, &path, opts.markup);
     let rewritten = exact.is_none() && !s.md_file.is_empty() && super::md_source::is_markdown_file(&path);
     let doc = copy.as_ref().unwrap_or(&s.doc);
+    let pdf_notices = p::bool(v, "metricFontNotices") == Some(true) && ext == "pdf";
     let mut metric_font_notices = None;
-    let written = match &exact {
+    let mut write = || match &exact {
         Some(text) => crate::io::save_text_path_checked(&path, text, unchanged),
-        None if p::bool(v, "metricFontNotices") == Some(true) && path.to_string_lossy().to_ascii_lowercase().ends_with(".pdf") => {
-            crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged).map(|(stamp, notices)| {
-                metric_font_notices = Some(notices);
-                stamp
-            })
-        }
+        None if pdf_notices => crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged).map(|(stamp, notices)| {
+            metric_font_notices = Some(notices);
+            stamp
+        }),
         None => crate::io::save_path_checked(&path, doc, password, &opts, unchanged),
     };
+    #[cfg(target_os = "linux")]
+    let written = match confirmed {
+        Some(output) if output.path() == path => (|| {
+            let name = path.to_string_lossy();
+            let bytes = match &exact {
+                Some(text) => text.as_bytes().to_vec(),
+                None if pdf_notices => crate::io_ext::export_pdf(doc, &opts, |layout| {
+                    metric_font_notices = Some(crate::cmd::font::output_metric_font_notices(&layout.pages));
+                })?,
+                None => crate::io::save_bytes_with(&name, doc, password, &opts)?,
+            };
+            crate::io::confirmed_output::write_captured(&output, &bytes)
+        })(),
+        Some(_) => Err("The save destination did not match the confirmed output".into()),
+        None => write(),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let written = write();
     let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
     if written.is_err() || as_copy {
         (s.doc.settings.zoom, s.doc.core.last_modified_by, s.doc.core.created, s.doc.core.modified, s.doc.core.revision) = before_stamp;
@@ -601,6 +640,7 @@ fn export_png(s: &mut Session, v: &Value) -> CmdResult {
         s.push_ui_request(json!({"open": "exportPng"}));
         return Ok(json!({"exported": false}));
     };
+    check_copy_destination(s, std::path::Path::new(path))?;
     let page = crate::p::page_index(p::u64(v, "page").unwrap_or(1));
     let strict = p::bool(v, "strict").unwrap_or(false);
     let scale = p::f32(v, "scale").unwrap_or(2.0).clamp(0.1, 8.0);
