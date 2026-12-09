@@ -420,7 +420,10 @@ pub(crate) fn snippet_blocks(base: &Document, blocks: Vec<Block>, options: Snipp
     let page = l.pages.first()?;
     let mut opts = crate::canvas::screen_render_options();
     if let Some(p) = paper {
+        // The caller's paper is the fill as the reader sees it (the font sample composites it
+        // with the page's ink before handing it over): painted as it stands, never inked again.
         opts.paper = p;
+        opts.paper_mapped = true;
     }
     opts.dark = dark;
     let img = wordcraft_render::render_area(&d, page, wordcraft_geom::Rect::new(0.0, 0.0, w + 2.0 * margin, h + margin), ppp, &opts);

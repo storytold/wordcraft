@@ -96,9 +96,12 @@ pub struct Settings {
     /// Picture or texture page background (Design › Page Color › Fill Effects), drawn over the colour.
     pub page_picture: Option<PagePicture>,
     /// Gradient page background (Fill Effects › Gradient), drawn over the colour and under a
-    /// picture, as Word draws its one fill.
+    /// picture, as Word draws its one fill. Not written to DOCX: the shared `craft-wordmodel`
+    /// has no field for it, so a DOCX save keeps the colour alone (craft-libs#3264; the Fill
+    /// Effects gap records the limitation — do not describe DOCX as preserving it before then).
     pub page_gradient: Option<Gradient>,
-    /// Pattern page background (Fill Effects › Pattern).
+    /// Pattern page background (Fill Effects › Pattern). Not written to DOCX either: the shared
+    /// model has no field for it (craft-libs#3264; recorded in the Fill Effects gap).
     pub page_pattern: Option<PagePattern>,
     pub watermark: Option<Watermark>,
     /// Theme fonts (major = headings, minor = body).
@@ -256,7 +259,9 @@ pub struct PagePicture {
     pub fill_type: String,
     /// `o:title` of the fill (texture name), kept for round trip.
     pub title: String,
-    /// How much of the fill shows through, percent (100 = invisible); `v:fill/@opacity`.
+    /// How much of the fill shows through, percent (100 = invisible); `v:fill/@opacity` in the
+    /// document. A DOCX save writes no opacity through the shared `craft-wordmodel` yet, so a
+    /// reopened picture shows its fill opaque (craft-libs#3264; recorded in the Fill Effects gap).
     pub transparency: f32,
 }
 

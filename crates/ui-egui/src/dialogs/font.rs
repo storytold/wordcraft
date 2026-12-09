@@ -222,8 +222,11 @@ impl FontForm {
             names,
             // The sample sits on the page's visible fill — a gradient's mean stop or a pattern's
             // back colour composited over the paper at its transparency — not the fallback colour
-            // a gradient or pattern stores for older readers.
-            paper: Some(wordcraft_render::RenderOptions::default().visible_fill(&app.session.doc)),
+            // a gradient or pattern stores for older readers. The page's ink is applied before that
+            // averaging (as the raster does it), and the result reaches the renderer already final.
+            paper: Some(
+                wordcraft_render::RenderOptions { dark: app.session.view.dark_mode, ..Default::default() }.visible_fill(&app.session.doc),
+            ),
             dark: app.session.view.dark_mode,
             ..FontForm::default()
         };
@@ -626,14 +629,16 @@ mod tests {
         assert_eq!(FontForm::read(&mut a).paper, Some(Rgb::WHITE), "a fully transparent pattern leaves the white paper");
     }
 
-    /// The sample paper stays the file's colour on a dark page: `dark` inks the preview itself,
-    /// not the paper it hands to the renderer.
+    /// The sample paper is the fill as a dark page shows it: the page's ink is applied before the
+    /// fill averages (the raster does the same), and the result reaches the renderer as it
+    /// stands — `dark` maps the sample's text, not this background.
     #[test]
-    fn the_sample_paper_is_not_inked_for_a_dark_page() {
+    fn the_sample_paper_is_inked_before_it_reaches_the_renderer() {
         let mut a = app();
         a.run("design.pageColor", json!({"color": "#F0E0D0"})).unwrap();
         a.session.view.dark_mode = true;
-        assert_eq!(FontForm::read(&mut a).paper, Some(Rgb(0xF0, 0xE0, 0xD0)));
+        let mapped = wordcraft_render::RenderOptions { dark: true, ..Default::default() }.ink(Rgb(0xF0, 0xE0, 0xD0));
+        assert_eq!(FontForm::read(&mut a).paper, Some(mapped));
     }
 
     #[test]

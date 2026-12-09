@@ -190,6 +190,9 @@ pub struct RenderOptions {
     /// Read Mode's Page Color: paper drawn instead of the document's page color and page
     /// picture. `None` shows the document's page background. Screen only.
     pub read_paper: Option<Rgb>,
+    /// `paper` is already the colour on screen (a caller that computed the visible fill with
+    /// this option set's ink, as the font sample does): drawn as it stands, not inked again.
+    pub paper_mapped: bool,
 }
 
 /// The order of a screen's red, green and blue stripes, left to right, within each pixel.
@@ -225,6 +228,9 @@ impl RenderOptions {
     /// fill, not the paper, so a translucent fill composites over the paper instead.
     pub fn paper_of(&self, doc: &Document) -> Rgb {
         let base = if doc.settings.page_gradient.is_some() || doc.settings.page_pattern.is_some() { None } else { doc.settings.page_color };
+        if self.paper_mapped {
+            return self.read_paper.or(base).unwrap_or(self.paper);
+        }
         self.ink(self.read_paper.or(base).unwrap_or(self.paper))
     }
 
@@ -276,18 +282,26 @@ impl RenderOptions {
         if self.read_paper.is_some() || !(x.is_finite() && y.is_finite()) {
             return self.visible_fill(doc);
         }
-        let Some(paint) = doc.settings.page_gradient.as_ref().and_then(|g| media::page_gradient_paint(page, g, |c| self.ink(c))) else {
-            return self.visible_fill(doc);
-        };
-        // Print Markup's comment column, and any point off the page, lies on the paper.
         let Some(rect) = media::page_fill_rect(page) else { return self.visible_fill(doc) };
         if !rect.contains(kurbo::Point::new(f64::from(x), f64::from(y))) {
             return self.paper_of(doc);
         }
-        let (colour, alpha) = paint.at(x, y);
-        let paper = self.ink(self.paper);
-        let mix = |over: u8, under: u8| (over as f32 * alpha + under as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
-        Rgb(mix(colour.0, paper.0), mix(colour.1, paper.1), mix(colour.2, paper.2))
+        if let Some(paint) = doc.settings.page_gradient.as_ref().and_then(|g| media::page_gradient_paint(page, g, |c| self.ink(c))) {
+            let (colour, alpha) = paint.at(x, y);
+            let paper = self.ink(self.paper);
+            let mix = |over: u8, under: u8| (over as f32 * alpha + under as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
+            return Rgb(mix(colour.0, paper.0), mix(colour.1, paper.1), mix(colour.2, paper.2));
+        }
+        // A pattern has no gradient line: its repeated tile is evaluated at the point itself, so
+        // the caret contrasts with the foreground where it sits, over the gaps' back colour.
+        if let Some(p) = &doc.settings.page_pattern
+            && let Some((colour, alpha)) = media::page_pattern_at(p, page, x, y, |c| self.ink(c))
+        {
+            let paper = self.ink(self.paper);
+            let mix = |over: u8, under: u8| (over as f32 * alpha + under as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
+            return Rgb(mix(colour.0, paper.0), mix(colour.1, paper.1), mix(colour.2, paper.2));
+        }
+        self.visible_fill(doc)
     }
 
     /// The on-screen color of paper with no page color: [`RenderOptions::read_paper`], else

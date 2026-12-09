@@ -305,6 +305,8 @@ mod tests {
         let mut app = WordApp::new(Session::new(doc), crate::Services::default());
         app.print.settings.pages_per_sheet = "2".into();
         app.print.settings.orientation = "landscape".into();
+        // The preview shows the fills only while Print backgrounds is on, as the job prints them.
+        app.ui.print_backgrounds = true;
         let request = ThumbRequest::for_cell(192.0, 1.0);
         let image = render_first_sheet(&app, &request);
         let [w, h] = image.size;

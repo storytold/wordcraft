@@ -61,7 +61,10 @@ pub enum DraftFill {
         /// The cache key of `data`, hashed once when the picker hands the picture over: the pane
         /// must not hash a large base64 string on every repaint.
         data_key: Option<String>,
-        tile: bool,
+        /// The picture's placement, as `v:fill/@type` says: `frame`, `tile` or `center`. Kept as
+        /// the document has it, so applying only a transparency doesn't move a centered picture;
+        /// a new picture starts `frame` and only the user's Tile toggle changes it.
+        fill_type: String,
         transparency: f32,
     },
     Pattern {
@@ -79,6 +82,9 @@ pub struct Draft {
     pub loaded: bool,
     pub doc: u64,
     pub base: u64,
+    /// Which open of the pane this draft belongs to: a file picker answer opened on an earlier
+    /// visit is dropped, not written into this visit's draft.
+    pub visit: u32,
     pub fill: DraftFill,
 }
 
@@ -102,7 +108,7 @@ impl Draft {
                 media: Some(p.media.clone()),
                 data: None,
                 data_key: None,
-                tile: p.fill_type.eq_ignore_ascii_case("tile"),
+                fill_type: if p.fill_type.is_empty() { "frame".into() } else { p.fill_type.clone() },
                 transparency: p.transparency,
             }
         } else if let Some(g) = &s.page_gradient {
@@ -122,7 +128,7 @@ impl Draft {
         } else {
             DraftFill::None
         };
-        Draft { loaded: true, doc: 0, base: fill_fingerprint(doc), fill }
+        Draft { loaded: true, doc: 0, base: fill_fingerprint(doc), visit: 0, fill }
     }
 
     /// The command params that make this fill (a picture keeps the path or data the picker gave,
@@ -165,8 +171,8 @@ impl Draft {
                     GradientKind::Path { .. } => json!({"fill": "gradient", "stops": list}),
                 }
             }
-            DraftFill::Picture { path, media, data, tile, transparency, .. } => {
-                let mut p = json!({"fill": "picture", "tile": tile, "transparency": transparency});
+            DraftFill::Picture { path, media, data, fill_type, transparency, .. } => {
+                let mut p = json!({"fill": "picture", "type": fill_type, "transparency": transparency});
                 if let Some(o) = p.as_object_mut() {
                     if let Some(path) = path {
                         o.insert("path".into(), json!(path));
@@ -198,7 +204,10 @@ pub(crate) fn fill_fingerprint(doc: &wordcraft_doc::Document) -> u64 {
 /// The pane was closed: drop the draft, including any unsaved picture bytes a browser selection
 /// put in it, and read the document's fill afresh next time it opens.
 pub fn forget(app: &mut WordApp) {
+    // The visit counter survives the draft: the pane's next open is another visit.
+    let visit = app.background.visit;
     app.background = Draft::default();
+    app.background.visit = visit;
 }
 
 /// The pane, while open.
@@ -206,8 +215,12 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     let doc_id = app.session.document_id();
     let fp = fill_fingerprint(&app.session.doc);
     if !app.background.loaded || app.background.doc != doc_id || app.background.base != fp {
+        // The pane's first frame after opening is another visit; a reload within one open (the
+        // document changed under it) stays in the visit it belongs to.
+        let visit = if app.background.loaded { app.background.visit } else { app.background.visit.wrapping_add(1) };
         app.background = Draft::from_doc(&app.session.doc);
         app.background.doc = doc_id;
+        app.background.visit = visit;
     }
     let theme = app.session.doc.settings.theme_colors.clone();
     let accent = theme.get(4).copied().unwrap_or(Rgb(0x15, 0x60, 0x82));
@@ -236,7 +249,7 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
                 stops: Vec::new(),
                 kind: GradientKind::Linear { angle: 90.0, scaled: false },
             },
-            3 => DraftFill::Picture { path: None, media: None, data: None, data_key: None, tile: false, transparency: 0.0 },
+            3 => DraftFill::Picture { path: None, media: None, data: None, data_key: None, fill_type: "frame".into(), transparency: 0.0 },
             4 => DraftFill::Pattern { preset: "ltDnDiag".into(), fore: Rgb::BLACK, back: Rgb::WHITE, transparency: 0.0 },
             _ => DraftFill::None,
         };
@@ -306,13 +319,18 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
             }
             *transparency = now;
         }
-        DraftFill::Picture { path, media, data, tile, transparency, .. } => {
+        DraftFill::Picture { path, media, data, fill_type, transparency, .. } => {
             let chosen = path.is_some() || media.is_some() || data.is_some();
             Text::new(Label::from(if chosen { tl!("Picture") } else { tl!("No picture chosen") })).show(ui);
             if Button::new(tl!("Select Picture…").to_string()).show(ui).clicked() {
                 picking = true;
             }
-            Checkbox::new(Bind::bound(tile)).label(Label::from(tl!("Tile picture as texture"))).show(ui);
+            let was_tile = fill_type.eq_ignore_ascii_case("tile");
+            let mut tile = was_tile;
+            Checkbox::new(Bind::bound(&mut tile)).label(Label::from(tl!("Tile picture as texture"))).show(ui);
+            if tile != was_tile {
+                *fill_type = if tile { "tile" } else { "frame" }.to_string();
+            }
             let mut t = f64::from(*transparency);
             SliderField::new(tl!("Transparency"), Bind::bound(&mut t), 0.0..=100.0).unit_kind(UnitKind::Percent).show(ui);
             *transparency = (t as f32).clamp(0.0, 100.0);
@@ -368,13 +386,17 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
         if Button::new(tl!("Apply").to_string()).show(ui).clicked() {
             let params = app.background.params();
             if app.run("design.pageFill", params).is_ok() {
+                let visit = app.background.visit;
                 app.background = Draft::from_doc(&app.session.doc);
                 app.background.doc = app.session.document_id();
+                app.background.visit = visit;
             }
         }
         if Button::new(tl!("Reset").to_string()).show(ui).clicked() {
+            let visit = app.background.visit;
             app.background = Draft::from_doc(&app.session.doc);
             app.background.doc = app.session.document_id();
+            app.background.visit = visit;
         }
         if Button::new(tl!("Close").to_string()).show(ui).clicked() {
             let _ = app.run("view.formatBackgroundPane", serde_json::json!({"value": false}));
@@ -476,17 +498,28 @@ struct ColorButtonOut {
 /// start, end, pattern foreground or background needs a colour and offers none.
 fn color_button(ui: &mut Ui, palette: &Palette, label: &str, c: Rgb, empty: &ColorFieldEmpty) -> ColorButtonOut {
     let mut value = c.hex();
-    let out = color_field(ui, &Label::from(label.to_string()), &mut value, empty, palette);
-    if out.more_colors {
+    let (mut picked, mut more, mut cleared) = (None, false, false);
+    // A visible caption: the field itself shows only the hex, so a gradient's Start and End (and
+    // a pattern's Foreground and Background) need telling apart on screen. The field's own
+    // accessible name already carries the same words.
+    Field::new(Label::from(label.to_string())).show(ui, |ui, _| {
+        let out = color_field(ui, &Label::from(label.to_string()), &mut value, empty, palette);
+        more = out.more_colors;
+        cleared = out.changed && value.is_empty();
+        picked = out.changed.then(|| Rgb::parse(&value)).flatten().filter(|n| *n != c);
+    });
+    if more {
         return ColorButtonOut { picked: None, more: true, cleared: false };
     }
-    let cleared = out.changed && value.is_empty();
-    ColorButtonOut { picked: out.changed.then(|| Rgb::parse(&value)).flatten().filter(|n| *n != c), more: false, cleared }
+    ColorButtonOut { picked, more: false, cleared }
 }
 
-/// Opens the Colors dialog for a pane colour field; its answer goes into the draft.
+/// Opens the Colors dialog for a pane colour field; its answer goes into the draft. The draft
+/// the field belonged to rides in the key: a document change under the modal rebinds the draft,
+/// and the answer must not land in that new one.
 fn open_more_colors(app: &mut WordApp, field: DraftColor, current: Rgb) {
-    let dialog = crate::colors::more_colors(Some(current), field.key().to_string(), Default::default());
+    let at = format!("{}|{}|{}", field.key(), app.session.document_id(), app.background.base);
+    let dialog = crate::colors::more_colors(Some(current), at, Default::default());
     crate::dialogs::host::open_with(app, None, dialog, DialogHooks { prepare: None, settle: settle_more_colors });
 }
 
@@ -494,9 +527,18 @@ fn open_more_colors(app: &mut WordApp, field: DraftColor, current: Rgb) {
 fn settle_more_colors(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
     match app.dialog_host.take_by_id::<ColorPickerDialog>(id) {
         Some(DialogResult::Ok(result)) => {
+            // The draft is still the one the dialog was opened for, or the answer (and its
+            // result) is consumed here: an external change while the dialog was up wins.
+            let mut parts = result.key.splitn(3, '|');
+            let key = parts.next().unwrap_or_default();
+            let doc = parts.next().and_then(|d| d.parse::<u64>().ok());
+            let base = parts.next().and_then(|b| b.parse::<u64>().ok());
+            let same_draft = doc == Some(app.session.document_id()) && base == Some(app.background.base);
             let c = result.picked.color;
             let channel = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
-            if let Some(field) = DraftColor::from_key(&result.key) {
+            if same_draft
+                && let Some(field) = DraftColor::from_key(key)
+            {
                 field.set(&mut app.background.fill, Rgb(channel(c.r), channel(c.g), channel(c.b)));
             }
             Settle::Done
@@ -683,14 +725,19 @@ fn paint_gradient(p: &egui::Painter, rect: Rect, stops: &[GradStop], (dx, dy): (
         Color32::from_rgb(mix(r, 255), mix(g, 255), mix(b, 255))
     };
     let mut mesh = egui::Mesh::default();
-    for k in 0..=steps {
-        let t = lo + span * k as f32 / steps as f32;
-        let colour = colour_at(t);
-        let centre = c + d * t;
+    // Uniform samples plus each stop's exact position: a narrow opaque band between two uniform
+    // samples would not show at all.
+    let mut samples: Vec<f32> = (0..=steps).map(|k| lo + span * k as f32 / steps as f32).collect();
+    samples.extend(stops.iter().map(|s| lo + span * (s.pos / 100.0).clamp(0.0, 1.0)));
+    samples.sort_by(f32::total_cmp);
+    samples.dedup();
+    for t in &samples {
+        let colour = colour_at(*t);
+        let centre = c + d * *t;
         mesh.colored_vertex(centre + n * reach, colour);
         mesh.colored_vertex(centre - n * reach, colour);
     }
-    for k in 0..steps {
+    for k in 0..samples.len().saturating_sub(1) {
         let (a, b, d, e) = (k * 2, k * 2 + 1, k * 2 + 2, k * 2 + 3);
         mesh.add_triangle(a, b, d);
         mesh.add_triangle(b, d, e);
@@ -712,7 +759,7 @@ fn over_paper(stop: GradStop) -> Color32 {
 /// (or replaced bytes under one key) can't serve the wrong cached texture.
 pub(crate) fn picture_cache_key(
     path: &Option<String>,
-    data: &Option<String>,
+    data: Option<&str>,
     media: &Option<String>,
     doc_id: u64,
     media_len: impl Fn(&str) -> usize,
@@ -731,7 +778,7 @@ pub(crate) fn picture_cache_key(
 /// The chosen picture's thumbnail, its texture cached by path, data or media key; a dashed frame
 /// when none is chosen or it can't be read.
 fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) {
-    let DraftFill::Picture { path, media, data, data_key, tile, transparency } = &app.background.fill else {
+    let DraftFill::Picture { path, media, data, data_key, fill_type, transparency } = &app.background.fill else {
         return;
     };
     // `data_key` was hashed when the picture arrived; hashing the whole base64 string here would
@@ -766,13 +813,22 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
             let loaded = (|| {
                 // Past the thumbnail limit the pane shows a dashed frame, not the picture:
                 // a 2 GiB selection is refused after a 64 MiB capped read, not held whole.
-                let bytes = if let Some(path) = path {
-                    read_preview_file(path)
+                // Document media is borrowed: the limit checks it where it lies, and only a
+                // picture small enough to decode is ever copied.
+                let bytes: std::borrow::Cow<'_, [u8]> = if let Some(path) = path {
+                    read_preview_file(path).map(std::borrow::Cow::Owned)
                 } else if let Some(media) = media {
-                    app.session.doc.media.get(media).map(|b| b.to_vec())
+                    app
+                        .session
+                        .doc
+                        .media
+                        .get(media)
+                        .filter(|b| b.len() as u64 <= MAX_PREVIEW_BYTES)
+                        .map(std::borrow::Cow::Borrowed)
                 } else {
                     data.as_deref()
                         .and_then(|d| wordcraft_engine::cmd::insert::base64_decode_bounded(d, MAX_PREVIEW_BYTES as usize)?.or(Some(Vec::new())))
+                        .map(std::borrow::Cow::Owned)
                 }?;
                 let img = thumbnail(&bytes)?;
                 Some(ui.ctx().load_texture(format!("formatBackground.picture::{key}"), img, egui::TextureOptions::LINEAR))
@@ -788,7 +844,7 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
     p.rect_filled(rect, 0.0, Color32::WHITE);
     let a = (1.0 - transparency.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
     let tint = Color32::WHITE.gamma_multiply(a);
-    if *tile {
+    if fill_type.eq_ignore_ascii_case("tile") {
         let size = 28.0_f32;
         let mut x = rect.min.x;
         while x < rect.max.x {
@@ -881,7 +937,7 @@ mod tests {
         // A fill pointing at a missing file caches its failed load. The write lands at the end
         // of one pass and is visible from the next, as the pane's own repaints do.
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("x")), Default::default());
-        app.background.fill = DraftFill::Picture { path: Some(key.clone()), media: None, data: None, data_key: None, tile: false, transparency: 0.0 };
+        app.background.fill = DraftFill::Picture { path: Some(key.clone()), media: None, data: None, data_key: None, fill_type: "frame".into(), transparency: 0.0 };
         let ctx = egui::Context::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             paint_picture_preview(&app, ui, ui.painter(), Rect::from_min_size(pos2(10.0, 10.0), vec2(40.0, 30.0)));
@@ -945,12 +1001,12 @@ mod tests {
         let good = format!("media:{doc_id}:good.png:{good_len}");
         let junk = format!("media:{doc_id}:junk.png:{junk_len}");
         a.background.fill =
-            DraftFill::Picture { path: None, media: Some("good.png".into()), data: None, data_key: None, tile: false, transparency: 0.0 };
+            DraftFill::Picture { path: None, media: Some("good.png".into()), data: None, data_key: None, fill_type: "frame".into(), transparency: 0.0 };
         frame(&ctx, &a);
         assert!(matches!(entry(&ctx, &good), Some(Some(_))), "the decoded picture is cached");
         // An unreadable one caches its failure, so it isn't decoded every frame.
         a.background.fill =
-            DraftFill::Picture { path: None, media: Some("junk.png".into()), data: None, data_key: None, tile: false, transparency: 0.0 };
+            DraftFill::Picture { path: None, media: Some("junk.png".into()), data: None, data_key: None, fill_type: "frame".into(), transparency: 0.0 };
         frame(&ctx, &a);
         assert!(matches!(entry(&ctx, &junk), Some(None)), "the failed load is cached");
         frame(&ctx, &a);
@@ -969,7 +1025,7 @@ mod tests {
             media: None,
             data: Some("bm90IGFuIGltYWdl".into()), // "not an image": the load fails and caches that
             data_key: Some("data:12:sentinel".into()),
-            tile: false,
+            fill_type: "frame".into(),
             transparency: 0.0,
         };
         let ctx = egui::Context::default();

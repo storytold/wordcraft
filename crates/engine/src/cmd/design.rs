@@ -84,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"color": "RRGGBB" | null}"#),
         CommandSpec::new("design.pageFill", "Format Background", "Design › Page Background", page_fill).params(
-            r#"{"fill": "none|solid|gradient|picture|pattern", "color"?: "RRGGBB" (solid), "start"?: "RRGGBB", "end"?: "RRGGBB", "stops"?: [{"pos": 0-100, "color": "RRGGBB", "transparency"?: 0-100}], "angle"?: degrees, "preset"?: pattern name (see design.pageFills), "fore"?: "RRGGBB", "back"?: "RRGGBB", "media"?: picture media key | "path"?: image file path | "data"?: base64 image (picture fill: exactly one of media, path, data), "tile"?: bool, "transparency"?: 0-100}"#,
+            r#"{"fill": "none|solid|gradient|picture|pattern", "color"?: "RRGGBB" (solid), "start"?: "RRGGBB", "end"?: "RRGGBB", "stops"?: [{"pos": 0-100, "color": "RRGGBB", "transparency"?: 0-100}], "angle"?: degrees, "preset"?: pattern name (see design.pageFills), "fore"?: "RRGGBB", "back"?: "RRGGBB", "media"?: picture media key | "path"?: image file path | "data"?: base64 image (picture fill: exactly one of media, path, data), "tile"?: bool, "type"?: "frame"|"tile"|"center" (picture placement; `type` names it, else `tile` decides), "transparency"?: 0-100}"#,
         ),
         CommandSpec::new("design.pageFills", "Background Fills", "Design › Page Background", |_, _| {
             Ok(json!({
@@ -334,9 +334,13 @@ fn page_fill(s: &mut Session, v: &Value) -> CmdResult {
         }
         "picture" => {
             let media = picture_media(s, v)?;
-            let tile = p::bool(v, "tile").unwrap_or(false);
-            s.doc.settings.page_picture =
-                Some(wordcraft_doc::PagePicture { media, fill_type: if tile { "tile" } else { "frame" }.into(), title: String::new(), transparency });
+            // The placement as it stands: `type` keeps an existing one (a centered picture stays
+            // centered when only the transparency changed); `tile` is the yes/no form, and `frame`
+            // the default for a new picture.
+            let fill_type = p::str(v, "type")
+                .map(str::to_owned)
+                .unwrap_or_else(|| if p::bool(v, "tile").unwrap_or(false) { "tile".into() } else { "frame".into() });
+            s.doc.settings.page_picture = Some(wordcraft_doc::PagePicture { media, fill_type, title: String::new(), transparency });
             s.doc.settings.page_gradient = None;
             s.doc.settings.page_pattern = None;
             s.doc.settings.page_color = None;

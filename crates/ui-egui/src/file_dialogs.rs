@@ -115,7 +115,15 @@ pub(crate) struct PendingDialog {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BackgroundPick {
     document: u64,
-    tile: bool,
+    /// The document's fill as it was when the picker opened: an answer whose fill has changed
+    /// under it (a reload, another fill applied) is dropped rather than written into that fill.
+    fill: u64,
+    /// The pane visit the picker was opened on: an answer started before the pane was closed and
+    /// reopened must not land in the new visit's draft, even on the same document.
+    visit: u32,
+    /// The draft's picture placement (`v:fill/@type`) from when the picker opened, so an answer
+    /// does not move a centered picture when only its transparency was being edited.
+    fill_type: String,
     transparency: f32,
 }
 
@@ -175,7 +183,12 @@ impl WordApp {
             // The window may show another document than the one the Format Background picker was
             // opened for. Its draft now belongs to that document, so the stale answer is dropped
             // rather than written into it.
-            if background.is_some_and(|pick| pick.document != self.session.document_id()) {
+            let stale = background.is_some_and(|pick| {
+                pick.document != self.session.document_id()
+                    || pick.fill != crate::format_background::fill_fingerprint(&self.session.doc)
+                    || pick.visit != self.background.visit
+            });
+            if stale {
                 return Some(self.finish_pick(d.after, None, background));
             }
             self.finish_dialog(d, picked, background)
@@ -343,7 +356,7 @@ impl WordApp {
                     media: None,
                     data: None,
                     data_key: None,
-                    tile: pick.tile,
+                    fill_type: pick.fill_type.clone(),
                     transparency: pick.transparency,
                 };
                 // The pane reloads a draft whose document or fingerprint does not match the one it
@@ -606,11 +619,17 @@ impl WordApp {
     /// its draft has. A picker's answer carries the one from when it opened instead, since the
     /// draft can reload another document's fill in between.
     fn background_pick(&self) -> BackgroundPick {
-        let (tile, transparency) = match &self.background.fill {
-            crate::format_background::DraftFill::Picture { tile, transparency, .. } => (*tile, *transparency),
-            _ => (false, 0.0),
+        let (fill_type, transparency) = match &self.background.fill {
+            crate::format_background::DraftFill::Picture { fill_type, transparency, .. } => (fill_type.clone(), *transparency),
+            _ => ("frame".to_string(), 0.0),
         };
-        BackgroundPick { document: self.session.document_id(), tile, transparency }
+        BackgroundPick {
+            document: self.session.document_id(),
+            fill: crate::format_background::fill_fingerprint(&self.session.doc),
+            visit: self.background.visit,
+            fill_type,
+            transparency,
+        }
     }
 
     /// The background draft's picture from bytes the browser's picker handed over (no path): the
@@ -624,13 +643,13 @@ impl WordApp {
         let data = wordcraft_engine::cmd::insert::base64_encode(bytes);
         let pick = background.unwrap_or_else(|| self.background_pick());
         let doc_id = self.session.document_id();
-        let data_key = crate::format_background::picture_cache_key(&None, &Some(data.clone()), &None, doc_id, |_| 0);
+        let data_key = crate::format_background::picture_cache_key(&None, Some(data.as_str()), &None, doc_id, |_| 0);
         self.background.fill = crate::format_background::DraftFill::Picture {
             path: None,
             media: None,
             data: Some(data),
             data_key,
-            tile: pick.tile,
+            fill_type: pick.fill_type.clone(),
             transparency: pick.transparency,
         };
         // The pane reloads a draft whose document or fingerprint does not match the one it draws.
@@ -746,8 +765,15 @@ mod picture_dispatch_tests {
     }
 
     /// The pane's picture draft with these settings.
-    fn picture_fill(path: &str, tile: bool, transparency: f32) -> crate::format_background::DraftFill {
-        crate::format_background::DraftFill::Picture { path: Some(path.into()), media: None, data: None, data_key: None, tile, transparency }
+    fn picture_fill(path: &str, fill_type: &str, transparency: f32) -> crate::format_background::DraftFill {
+        crate::format_background::DraftFill::Picture {
+            path: Some(path.into()),
+            media: None,
+            data: None,
+            data_key: None,
+            fill_type: fill_type.into(),
+            transparency,
+        }
     }
 
     /// A pick keeps its own document's tile and transparency: the draft may have reloaded another
@@ -759,14 +785,14 @@ mod picture_dispatch_tests {
         for bytes in [false, true] {
             let (mut app, files) = held_app();
             let origin = app.session.document_id();
-            app.background.fill = picture_fill("origin.png", true, 0.4);
+            app.background.fill = picture_fill("origin.png", "tile", 0.4);
             app.background.bind_to_document(origin, &app.session.doc);
             app.pick_background_picture();
             // The window shows another document and the pane reloads its fill: the opposite
             // settings, which a pick read at the answer would copy.
             app.session.add_document(wordcraft_doc::Document::from_text("Other"));
             let other = app.session.document_id();
-            app.background.fill = picture_fill("other.png", false, 0.0);
+            app.background.fill = picture_fill("other.png", "frame", 0.0);
             app.background.bind_to_document(other, &app.session.doc);
             // Back to the origin before the answer arrives, and before the pane draws again.
             app.show_document(origin).expect("the origin is still open");
@@ -776,10 +802,10 @@ mod picture_dispatch_tests {
                 files.answer(Picked::Paths(vec!["picked.png".into()]));
             }
             app.poll_file_dialog().expect("the answer is handled").unwrap();
-            let crate::format_background::DraftFill::Picture { tile, transparency, .. } = app.background.fill else {
+            let crate::format_background::DraftFill::Picture { fill_type, transparency, .. } = app.background.fill else {
                 panic!("the pick is the draft: {:?}", app.background.fill)
             };
-            assert_eq!((tile, transparency), (true, 0.4), "the origin document's settings, not the other document's (bytes: {bytes})");
+            assert_eq!((fill_type.as_str(), transparency), ("tile", 0.4), "the origin document's settings, not the other document's (bytes: {bytes})");
             assert_eq!(app.background.doc, origin, "the draft is bound to the origin document (bytes: {bytes})");
         }
     }

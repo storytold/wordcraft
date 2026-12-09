@@ -737,6 +737,45 @@ fn pattern_pixmap(p: &wordcraft_doc::PagePattern) -> Option<Arc<Pixmap>> {
     Some(Arc::new(Pixmap::from_parts(data, PATTERN_TILE_PX as u16, PATTERN_TILE_PX as u16)))
 }
 
+/// A pattern page background, at page point (`x`, `y`): the tile repeated there (an 8-point
+/// pitch, sampled over one pixel as the raster does), its foreground over the gaps' back colour,
+/// and the pattern's transparency as the alpha to composite that with over the paper. The
+/// colours pass through `ink`. `None` for a page of no finite size.
+pub(crate) fn page_pattern_at(
+    p: &wordcraft_doc::PagePattern,
+    page: &Page,
+    x: f32,
+    y: f32,
+    ink: impl Fn(wordcraft_doc::props::Rgb) -> wordcraft_doc::props::Rgb,
+) -> Option<(wordcraft_doc::props::Rgb, f32)> {
+    use wordcraft_doc::props::Rgb;
+    let rect = page_fill_rect(page)?;
+    let p = p.sanitized();
+    let alpha = (1.0 - p.transparency.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
+    let tile = p.tile();
+    const TILE: f32 = 8.0;
+    const SUB: usize = 3;
+    // One pixel's box around the point (the tile renders at four pixels per point), sampled the
+    // way `pattern_pixmap` samples each of its pixels: soft ink edges, no binary guess.
+    let (mut hits, mut n) = (0u32, 0u32);
+    for sy in 0..SUB {
+        for sx in 0..SUB {
+            let dx = ((sx as f32 + 0.5) / SUB as f32 - 0.5) * 0.25;
+            let dy = ((sy as f32 + 0.5) / SUB as f32 - 0.5) * 0.25;
+            let fx = (x - rect.x0() + dx).rem_euclid(TILE) / TILE;
+            let fy = (y - rect.y0() + dy).rem_euclid(TILE) / TILE;
+            n += 1;
+            if in_pattern_tile(&tile, fx, fy) {
+                hits += 1;
+            }
+        }
+    }
+    let k = hits as f32 / n as f32;
+    let (fore, back) = (ink(p.fore), ink(p.back));
+    let mix = |a: u8, b: u8| (f32::from(a) * k + f32::from(b) * (1.0 - k)).round().clamp(0.0, 255.0) as u8;
+    Some((Rgb(mix(fore.0, back.0), mix(fore.1, back.1), mix(fore.2, back.2)), alpha))
+}
+
 /// Whether the point (`x`, `y`) in a unit tile is inked.
 fn in_pattern_tile(t: &wordcraft_doc::PatternTile, x: f32, y: f32) -> bool {
     for [rx, ry, rw, rh] in &t.rects {
