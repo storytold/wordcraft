@@ -284,6 +284,8 @@ impl Session {
             ui_requests: _,
             read_aloud: _,
             prefs: _,
+            new_document_ruler: _,
+            ruler_choice_revision: _,
             system_region: _,
             keymap: _,
             // Stamped with the document id and revision, so one cache serves every document.
@@ -496,7 +498,7 @@ impl Session {
     /// Open `doc` as another document and make it active; the one that was active stays open.
     /// The new document starts as a replaced one does ([`Session::set_document`]): caret at the
     /// start, no undo history, not dirty, no path, an untitled name (`Document2`), and the view
-    /// the active document had. Returns its id.
+    /// the active document had, with the host's new-document ruler default. Returns its id.
     pub fn add_document(&mut self, doc: Document) -> u64 {
         self.untitled_count = self.untitled_count.saturating_add(1);
         self.add(doc, self.untitled_count)
@@ -516,6 +518,7 @@ impl Session {
         let mut view = self.view.clone();
         view.outline.collapsed.clear();
         view.follow_prefs(&self.prefs);
+        view.ruler = self.new_document_ruler.unwrap_or(view.ruler);
         let mut d = DocState::new(doc, untitled, view);
         let id = d.document_id;
         self.order.push(id);
@@ -591,6 +594,7 @@ impl Session {
                 self.untitled_count = self.untitled_count.saturating_add(1);
                 let mut view = self.view.clone();
                 view.outline.collapsed.clear();
+                view.ruler = self.new_document_ruler.unwrap_or(view.ruler);
                 let mut fresh = DocState::new(doc, self.untitled_count, view);
                 self.order = vec![fresh.document_id];
                 self.swap_doc(&mut fresh);

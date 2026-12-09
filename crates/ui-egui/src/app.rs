@@ -43,7 +43,7 @@ static APP_SIZES: std::sync::LazyLock<std::sync::Arc<craft::theme::AppSizes>> = 
 impl WordApp {
     /// Creates the app: adopts the system locale, then initializes the document session, UI state,
     /// services, printing, canvas, dialogs, previews and font tracking.
-    pub fn new(session: Session, services: Services) -> Self {
+    pub fn new(mut session: Session, services: Services) -> Self {
         // The app's own icons (ribbon, menus) sit beside the framework's catalog; registering twice is a no-op.
         crate::icons::register();
         // Numeral › System follows the system locale, found here rather than in layout.
@@ -95,9 +95,11 @@ impl WordApp {
             backstage_page,
             nav_collapsed,
         } = window_ui::WindowUi::new(session.document_id());
+        let ui = super::prefs::Prefs { tab, backstage, backstage_page, nav_collapsed, ..super::prefs::Prefs::default() };
+        session.new_document_ruler = Some(ui.ruler);
         WordApp {
             session,
-            ui: super::prefs::Prefs { tab, backstage, backstage_page, nav_collapsed, ..super::prefs::Prefs::default() },
+            ui,
             services,
             host: std::sync::Arc::new(craft::host::Host::builder(super::APP).i18n(i18n::catalogs()).lang(craft::i18n::Lang::EN).build()),
             settings: None,

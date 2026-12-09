@@ -71,6 +71,12 @@ impl Session {
         }
     }
 
+    /// Changes when a successful command (including a macro) explicitly chooses ruler visibility.
+    /// A host can compare it across a command to decide whether to save its ruler preference.
+    pub fn ruler_choice_revision(&self) -> u64 {
+        self.ruler_choice_revision
+    }
+
     /// Run a command by id with JSON params (the single entry point for the UI, CLI, MCP and
     /// control channel). Mutating commands are undoable; a failed command leaves the document as
     /// it was; a panic inside a command becomes an error.
@@ -91,7 +97,12 @@ impl Session {
         let document_before = self.document_id;
         let waiting_before = (self.pending.clone(), self.pending_at.clone());
         let sel_before = self.sel.clone();
+        let ruler_before = (self.new_document_ruler, self.ruler_choice_revision);
         let result = self.run_command(id, params);
+        if result.is_err() {
+            // A macro can set the ruler before a later step fails. Keep the previous default.
+            (self.new_document_ruler, self.ruler_choice_revision) = ruler_before;
+        }
         // A command that moves the selection (a caret or select command, Next Comment, Find…)
         // ends the change Next / Previous Change selected, unless it is that navigation or the
         // Accept or Reject that follows it, which set or end it themselves.
