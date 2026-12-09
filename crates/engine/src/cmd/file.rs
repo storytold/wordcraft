@@ -251,7 +251,8 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     // replaces while it is being read then no longer matches, and AutoSave leaves it (#7069).
     let disk_stamp = if p::str(v, "data").is_none() { crate::io::file_stamp(std::path::Path::new(path)) } else { None };
     // An empty file opens as a new blank document that saves back to it (#1384).
-    let (doc, encrypted) = read_document(s, path, v)?;
+    let mut warnings = Vec::new();
+    let (doc, encrypted) = read_document(s, path, v, &mut warnings)?;
     match s.used_because() {
         None => s.set_document(doc),
         Some(why) => {
@@ -272,9 +273,18 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     if encrypted {
         s.password = password.map(crate::io::Password::new);
     }
-    Ok(
+    Ok(with_warnings(
         json!({"path": path, "paragraphs": s.doc.paragraph_count(), "words": s.doc.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id()}),
-    )
+        &warnings,
+    ))
+}
+
+/// `result` with a `warning` saying what the file named but could not be brought in, if anything.
+fn with_warnings(mut result: Value, warnings: &[String]) -> Value {
+    if !warnings.is_empty() {
+        result["warning"] = json!(warnings.join("; "));
+    }
+    result
 }
 
 /// A Markdown file's own text as `file.open` finds it: the bytes the caller hands over (base64 in
@@ -303,8 +313,9 @@ fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
 /// naming it), read with `password`, and whether it was encrypted: what `file.open` and
 /// `file.newFromTemplate` read. An empty file (File Explorer's New › Microsoft Word Document makes
 /// one) is a new blank document (#1384). Plain text and Markdown carry no language, so they are
-/// in the editing language.
-fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bool), CmdError> {
+/// in the editing language. What the file names but could not be brought in (a picture an HTML
+/// file refers to) is added to `warnings`.
+fn read_document(s: &mut Session, path: &str, v: &Value, warnings: &mut Vec<String>) -> Result<(Document, bool), CmdError> {
     let password = p::str(v, "password");
     let (mut doc, encrypted) = if let Some(data) = p::str(v, "data") {
         let bytes = super::insert::base64_decode(data).ok_or_else(|| CmdError::Params("bad base64".into()))?;
@@ -316,7 +327,7 @@ fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bo
     } else if crate::io::is_empty_file(std::path::Path::new(path)) {
         (s.normal_document(), false)
     } else {
-        crate::io::open_path_in(std::path::Path::new(path), password, &s.region()).map_err(CmdError::Failed)?
+        crate::io::open_path_noting(std::path::Path::new(path), password, &s.region(), warnings).map_err(CmdError::Failed)?
     };
     let ext = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
     // They also take the Normal template's formatting (#4237).
@@ -334,7 +345,8 @@ fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bo
 /// saving it asks where to write, and a protected template's password doesn't come along.
 pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
     let path = p::req_str(v, "path")?;
-    let (mut doc, _) = read_document(s, path, v)?;
+    let mut warnings = Vec::new();
+    let (mut doc, _) = read_document(s, path, v, &mut warnings)?;
     doc.settings.attached_template = Some(path.to_string());
     // A new document: not created when the template was. Saving stamps its creation date.
     doc.core.created.clear();
@@ -344,7 +356,7 @@ pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
         s.add_document(doc);
     }
     s.dirty = true;
-    sel_result(s)
+    sel_result(s).map(|r| with_warnings(r, &warnings))
 }
 
 /// Close a document with no window to ask about it (agents, headless sessions).
