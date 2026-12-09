@@ -30,6 +30,9 @@ struct Breaker<'e> {
     /// Word 2013+ (compatibility mode 15) fits more text on a justified line by shrinking its
     /// spaces (`space_room`); on a line with tabs, only the spaces after a final left/default tab.
     shrink_spaces: bool,
+    /// Word 2013+ (compatibility mode 15) ends the text after a right or centre tab past the
+    /// right margin at the right indent; Word 2010 and before put it at the stop.
+    clamp_far_tabs: bool,
     /// Word 2013+ layout (compatibility mode 15): the narrowest span beside a Tight or Through
     /// object is the same as beside any other ([`min_span`]).
     layout_2013: bool,
@@ -102,8 +105,11 @@ struct Scan {
     last_break: Option<usize>,
     /// The last non-hyphen break and the x after it.
     last_plain: Option<(usize, f32)>,
-    /// Where the space before the current word starts.
+    /// Where the spaces before the current word start.
     word_from: f32,
+    /// Where the current run of spaces starts; a zero-width marker in it (a bookmark, hidden
+    /// text) doesn't end it.
+    space_from: f32,
     /// After `hyph_limit` hyphenated lines in a row this one may not end with a hyphen.
     hyph_ok: bool,
     end: LineEnd,
@@ -195,6 +201,8 @@ pub(super) fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, l
 }
 
 impl<'e> Breaker<'e> {
+    /// A breaker for `pl` in `env`: the paragraph's resolved properties, widths and the
+    /// document settings that change how its lines break (space shrinking, far tabs, hyphenation).
     fn new(pl: &ParaLayout, (env, exclusions): (&'e ParaEnv<'e>, &'e [Exclusion]), mark_style: u32, level: Option<&'e Level>) -> Self {
         let rp = pl.rp.clone();
         let width = env.width.max(MIN_LINE_WIDTH);
@@ -219,6 +227,7 @@ impl<'e> Breaker<'e> {
             hanging_at: if rp.indent_first < 0.0 { Some(rp.indent_left) } else { None },
             tab_origin: if settings.odf.is_some_and(|o| o.tabs_from_indent) { rp.indent_left } else { 0.0 },
             shrink_spaces: rp.align == Align::Justify && settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT,
+            clamp_far_tabs: settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT,
             layout_2013: settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT,
             tight_indent: settings.do_not_suppress_indentation
                 && settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT
@@ -362,6 +371,7 @@ impl<'e> Breaker<'e> {
             last_break: None,
             last_plain: None,
             word_from: left,
+            space_from: left,
             hyph_ok: self.hyph_limit == 0 || self.lines.iter().rev().take_while(|l| l.hyphen.is_some()).count() < self.hyph_limit,
             end: LineEnd::Para,
             j: self.i,
@@ -525,6 +535,9 @@ impl<'e> Breaker<'e> {
             let object = if let ClKind::Object(o) = c.kind { Some(o) } else { None };
             let math = object.is_some_and(|o| pl.maths.iter().any(|(k, _)| *k == o));
             let check_box = object.is_some_and(|o| pl.check_boxes.contains(&o));
+            // A text box (or a shape with text in it) is no picture: Word keeps the font's
+            // descent below a line of them, alone or beside pictures (#2454).
+            let holds_text = object.is_some_and(|o| pl.text_objects.contains(&o));
             // A picture sits on the baseline of its run (raised or lowered by its position):
             // the line keeps that font's ascent and descent, and grows to fit it.
             let (a, d) = if check_box {
@@ -557,7 +570,8 @@ impl<'e> Breaker<'e> {
             any = true;
             // Text needs its descent below the line; so do inline math (an object with its own
             // descent) and a check box. A line break ending the line is no text.
-            ex.text |= math || check_box || !matches!(c.kind, ClKind::Object(_) | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak);
+            ex.text |=
+                math || check_box || holds_text || !matches!(c.kind, ClKind::Object(_) | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak);
         }
         if (!any || (ex.asc == 0.0 && ex.desc == 0.0))
             && let Some(st) = pl.styles.get(self.mark_style as usize)
@@ -935,7 +949,12 @@ impl Scan {
         resolve_tab(pl, &mut self.pending_tab, &mut self.xs, self.c0, self.x, &mut self.x);
         let rp = &bk.rp;
         let ptab = pl.ptabs.iter().find(|t| t.0 == j).map(|&(_, a, b, l)| ptab_stop(a, b, l, bk.width, (rp.indent_left, rp.indent_right)));
-        let stop = ptab.unwrap_or_else(|| next_tab(self.x, &rp.tabs, bk.default_tab, bk.hanging_at, bk.tab_origin));
+        let mut stop = ptab.unwrap_or_else(|| next_tab(self.x, &rp.tabs, bk.default_tab, bk.hanging_at, bk.tab_origin));
+        if ptab.is_none() && bk.clamp_far_tabs && matches!(stop.align, TabAlign::Right | TabAlign::Center) && stop.pos > bk.width + 0.01 {
+            // Past the margin, Word 2013+ ends the text at the right indent, as a right tab, with
+            // the leader; a stop between the indent and the margin stays where it is.
+            stop = TabStop { pos: self.right_edge, align: TabAlign::Right, leader: stop.leader };
+        }
         // A positional tab whose place the text has passed goes there on the next line
         // (ECMA-376 §17.3.3.23); a line with nothing but markers on it is empty.
         if ptab.is_some() && stop.pos < self.x - 0.01 && has_content(pl, self.c0, j) {
@@ -1072,6 +1091,10 @@ impl Scan {
             return true;
         }
         self.xs.push(self.x);
+        let blank = |c: &Cluster| matches!(c.kind, ClKind::Space | ClKind::Marker);
+        if blank(c) && !(j > c0 && pl.clusters.get(j - 1).is_some_and(blank)) {
+            self.space_from = self.x;
+        }
         self.x += c.adv;
         if c.kind == ClKind::Space {
             self.space_w += c.adv;
@@ -1155,7 +1178,9 @@ impl Scan {
         if pl.hyph_after.binary_search(&(j as u32)).is_err() {
             self.last_break = Some(j);
             self.last_plain = Some((j, self.x));
-            self.word_from = if c.kind == ClKind::Space { self.x - c.adv } else { self.x };
+            // From the start of the spaces before the word, all of them: Word lets a word after a
+            // run of spaces ("terms      and") overrun as far as the word and the run allow.
+            self.word_from = if matches!(c.kind, ClKind::Space | ClKind::Marker) { self.space_from } else { self.x };
         } else if self.hyph_ok
             && !pl.clusters.get(j + 1).is_some_and(|n| n.kind == ClKind::Text && n.g1 <= n.g0)
             && self.x - line_end_kern(pl, j) + hyphen_glyph(pl, c.style, &mut bk.hcache).2 <= self.right_edge + shrink + 0.01
