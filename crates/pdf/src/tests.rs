@@ -781,6 +781,31 @@ fn styleref_headers_show_each_page_s_chapter() {
     assert!(!pages.iter().any(|p| p.contains("Stale")), "{pages:?}");
 }
 
+/// #3585: automatic text on dark paragraph shading is white in the PDF in the header, the footer
+/// and the body alike. Each of the three is drawn item by item, so each keeps the backgrounds drawn
+/// before its items for the text drawn over them.
+#[test]
+fn automatic_text_on_dark_shading_is_white_in_the_header_footer_and_body() {
+    use wordcraft_doc::props::Rgb;
+    let shaded = |text: &str| {
+        let mut p = Paragraph::with_text(text, CharProps::default());
+        p.props.shading = Some(Rgb::BLACK);
+        para_block(p)
+    };
+    let mut d = Document::new();
+    let header = d.add_part(wordcraft_doc::PartKind::Header, vec![shaded("HeaderOnDark")]);
+    let footer = d.add_part(wordcraft_doc::PartKind::Footer, vec![shaded("FooterOnDark")]);
+    d.last_section.headers.default = Some(header);
+    d.last_section.footers.default = Some(footer);
+    d.body = vec![para_block(Paragraph::with_text("BodyOnWhite", CharProps::default())), shaded("BodyOnDark")];
+    let runs = extract_colored_text(&export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap());
+    let color = |want: &str| runs.iter().find(|(s, _)| s.contains(want)).map(|(_, c)| *c);
+    assert_eq!(color("BodyOnWhite"), Some([0, 0, 0]), "{runs:?}");
+    for text in ["HeaderOnDark", "FooterOnDark", "BodyOnDark"] {
+        assert_eq!(color(text), Some([255, 255, 255]), "{text}: {runs:?}");
+    }
+}
+
 /// Bundled Source Sans 3 renamed to `family`, with glyph `gid` turned into a composite glyph whose
 /// component list is cut off: fonts still parse and shape, but krilla's subsetter rejects it.
 fn unsubsettable_font(family: &str, gid: u16) -> Vec<u8> {
