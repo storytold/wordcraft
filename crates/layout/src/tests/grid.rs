@@ -171,3 +171,37 @@ fn an_exact_character_grid_line_fits_all_its_cells_with_kerning() {
         assert_eq!(got[0], "AVAVA", "kerning threshold {kern}: {got:?}");
     }
 }
+
+#[test]
+fn a_joined_paragraph_s_spacing_in_lines_is_as_the_same_spacing_in_points() {
+    // A paragraph going on from one with a hidden mark (#3986) starts on that one's line with no
+    // space before, spacing in lines included, and its space after in lines is the grid's line,
+    // as in points: every paragraph lands where it does with the spacing given in points.
+    let tops = |in_lines: bool| {
+        let mut d = with_grid("Alpha\nBeta\nGamma", DocGridType::Lines, 0);
+        d.last_section.doc_grid = Some(DocGrid { kind: DocGridType::Lines, line_pitch: 10.0, char_space: 0 });
+        d.para_mut(wordcraft_doc::StoryRef::Body, &Path::top(0)).unwrap().mark.hidden = Some(true);
+        let beta = d.para_mut(wordcraft_doc::StoryRef::Body, &Path::top(1)).unwrap();
+        if in_lines {
+            beta.props.space_before_lines = Some(1.0);
+            beta.props.space_after_lines = Some(1.0);
+        } else {
+            beta.props.space_after = Some(10.0);
+        }
+        let l = lay(&d);
+        let tops: Vec<(Path, f32)> = l.pages[0]
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Lines { path, y, .. } => Some((path.clone(), *y)),
+                _ => None,
+            })
+            .collect();
+        tops
+    };
+    let (points, lines) = (tops(false), tops(true));
+    assert_eq!(points.len(), lines.len(), "{points:?} / {lines:?}");
+    for ((path, p), (_, l)) in points.iter().zip(&lines) {
+        assert!((p - l).abs() < 0.01, "{path:?} is at {l} with spacing in lines, {p} in points");
+    }
+}
