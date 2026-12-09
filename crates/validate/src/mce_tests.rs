@@ -1663,3 +1663,40 @@ fn projector_eof_with_unclosed_elements_returns_read_error() {
     assert!(fb_proj.next_event().is_err(), "replayed EOF with unclosed AlternateContent/sectPr must return Err");
     assert!(matches!(fb_proj.next_event().expect("fused eof"), ProjectedEvent::Event(Event::Eof)));
 }
+
+fn assert_latched_eof(proj: &mut MceProjector<'_>, expected_raw_events: usize) {
+    for _ in 0..4 {
+        assert!(matches!(proj.next_event().expect("latched eof"), ProjectedEvent::Event(Event::Eof)));
+        assert_eq!(proj.raw_events(), expected_raw_events);
+        assert!(proj.budget_exceeded().is_none());
+    }
+}
+
+#[test]
+fn projector_eof_is_latched_without_charging_extra_events() {
+    // Tight budget: <root/> + Eof uses exactly 2 raw events. Calls after Eof must keep returning
+    // Eof without surfacing BudgetExceeded(Events) or incrementing raw_events.
+    let mut tight = MceProjector::with_limits("<root/>", 2, 64);
+    assert!(matches!(tight.next_event().expect("root"), ProjectedEvent::Event(Event::Empty(_))));
+    assert_eq!(tight.raw_events(), 1);
+    assert!(matches!(tight.next_event().expect("first eof"), ProjectedEvent::Event(Event::Eof)));
+    assert_eq!(tight.raw_events(), 2);
+    assert_latched_eof(&mut tight, 2);
+
+    // Generous budget: repeated calls after Eof must not increment raw_events.
+    let mut generous = MceProjector::with_limits("<root/>", 64, 64);
+    assert!(matches!(generous.next_event().expect("root"), ProjectedEvent::Event(Event::Empty(_))));
+    assert!(matches!(generous.next_event().expect("first eof"), ProjectedEvent::Event(Event::Eof)));
+    assert_eq!(generous.raw_events(), 2);
+    assert_latched_eof(&mut generous, 2);
+
+    // Replayed EOF from Fallback lookahead (exact max_events = 3: <mc:AlternateContent>,
+    // <mc:Fallback/>, buffered Eof) charges EOF once and latches completion afterward.
+    let unclosed_fb = format!(r#"<mc:AlternateContent xmlns:mc="{NS_MC}"><mc:Fallback/>"#);
+    let mut replayed = MceProjector::with_limits(&unclosed_fb, 3, 64);
+    assert!(matches!(replayed.next_event().expect("fallback order"), ProjectedEvent::Unresolved(UnresolvedReason::FallbackOrder)));
+    assert_eq!(replayed.raw_events(), 3);
+    assert!(replayed.next_event().is_err(), "replayed EOF with unclosed AlternateContent must return Err");
+    assert_eq!(replayed.raw_events(), 3);
+    assert_latched_eof(&mut replayed, 3);
+}
