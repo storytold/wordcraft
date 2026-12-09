@@ -226,7 +226,7 @@ impl FontForm {
             // a gradient or pattern stores for older readers. The page's ink is applied before that
             // averaging (as the raster does it), and the result reaches the renderer already final.
             paper: Some(
-                wordcraft_render::RenderOptions { dark: app.session.view.dark_mode, ..Default::default() }.visible_fill(&app.session.doc),
+                crate::canvas::page_render_options(app, false).visible_fill(&app.session.doc),
             ),
             dark: app.session.view.dark_mode,
             ..FontForm::default()
