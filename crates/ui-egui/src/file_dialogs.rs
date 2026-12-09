@@ -99,6 +99,9 @@ fn interface_path(path: &str) -> String {
 pub(crate) enum AfterPick {
     /// Open the picked document from the window showing `document` ([`WordApp::open_file`]).
     OpenDocument { document: u64 },
+    /// Insert the picked document's text into the document that requested it (#4721).
+    #[cfg(not(target_arch = "wasm32"))]
+    TextFromFile { document: u64 },
     /// Insert the picked picture, or replace the pending Change Picture target.
     Picture,
     /// Insert the contents of the picked file at the caret.
@@ -415,6 +418,15 @@ impl WordApp {
     /// Do what the dialog was for with the picked path (`None`: the user cancelled).
     pub(crate) fn finish_pick(&mut self, after: AfterPick, picked: Option<String>) -> Result<Value, String> {
         match after {
+            #[cfg(not(target_arch = "wasm32"))]
+            AfterPick::TextFromFile { document } => {
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                if !self.has_document() || self.session.document_id() != document {
+                    self.status(tl!("The document changed while choosing the file, so its text was not inserted."));
+                    return Ok(json!({"cancelled": true}));
+                }
+                self.run("insert.textFromFile", json!({"path": path}))
+            }
             AfterPick::OpenDocument { document } => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 let r = self.open_file(&path, Some(document));
