@@ -107,7 +107,7 @@ fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
     let mut rp = doc.styles.resolve_para_in(&p.props, env.table.map(|t| &t.para));
     // Before Word 2013 layout (compatibility mode 15) a row split across pages divides its cells'
     // text at any line: widow/orphan control doesn't apply in a table (measured in modes 12, 14).
-    if env.table.is_some() && doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT {
+    if env.table.is_some() && doc.settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT {
         rp.widow_control = false;
     }
     if let Some(spacing) = env.read_line_spacing.filter(|s| s.is_finite() && (1.0..=2.0).contains(s)) {
@@ -420,7 +420,7 @@ impl<'a> Shaped<'a> {
             // The line makes room for effects (shadows) around the picture too, and
             // for a rotated one's bounds, as Word does.
             let [el, et, er, eb] = float.effect_extent();
-            let (px, py) = float.line_pad(w * s, h * s, env.doc.settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT);
+            let (px, py) = float.line_pad(w * s, h * s, env.doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT);
             let tall = h * s + et + eb + 2.0 * py;
             // Lowered further than its height, its top stays on the baseline while the line
             // reaches as far down as the lowering (Word, measured: a 6 pt picture lowered 30 pt

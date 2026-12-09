@@ -124,10 +124,9 @@ pub struct Settings {
     /// `w:cryptAlgorithmSid`, `w:hash`, `w:salt`…). Empty: no password.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub protect_hash: Vec<(String, String)>,
-    /// Word compatibility mode the document is laid out in (`compatibilityMode`): 15 for Word
-    /// 2013 and later, which places a table's border at the margin rather than its text and lets
-    /// justified lines shrink their spaces to fit more text.
-    pub compat_mode: u32,
+    /// The authored Word `compatibilityMode`, or `None` if the document omits it.
+    /// Serialize `None` as null so older snapshots without the key keep the constructor default.
+    pub compat_mode: Option<u32>,
     /// Fonts the document's font table classes as roman (serif, `w:family w:val="roman"`): Word
     /// draws one that isn't installed in a serif face.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -316,6 +315,13 @@ pub const THEME_COLORS: [Rgb; 12] = [
     Rgb(0x96, 0x60, 0x7D),
 ];
 
+impl Settings {
+    /// The authored compatibility mode, or Word 2007 rules when the document omits it.
+    pub fn effective_compat_mode(&self) -> u32 {
+        self.compat_mode.unwrap_or(LEGACY_COMPAT_MODE)
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -344,7 +350,7 @@ impl Default for Settings {
             protection: None,
             protect_formatting: false,
             protect_hash: Vec::new(),
-            compat_mode: COMPAT_MODE_CURRENT,
+            compat_mode: Some(COMPAT_MODE_CURRENT),
             roman_fonts: Vec::new(),
             modern_fonts: Vec::new(),
             font_alt_names: Vec::new(),
