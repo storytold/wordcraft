@@ -565,6 +565,30 @@ fn contextual_automatic_lists_do_not_subtract_the_gap_twice() {
     }
 }
 
+/// A paragraph left out whole (an empty paragraph whose mark is a hidden tracked deletion)
+/// takes no part in paragraph spacing: in the final view the gap between the paragraphs
+/// around it is settled between them, as in Word.
+#[test]
+fn a_paragraph_left_out_whole_takes_no_part_in_spacing() {
+    crate::test_fonts();
+    let mut d = Document::from_text("First\n\nThird");
+    d.revisions.push(wordcraft_doc::Revision {
+        kind: wordcraft_doc::RevisionKind::Delete,
+        author: "Ana".into(),
+        date: String::new(),
+        move_name: None,
+        date_utc: None,
+    });
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.space_after = Some(12.0);
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().mark.del = Some(0);
+    d.para_mut(StoryRef::Body, &Path::top(2)).unwrap().props.space_before = Some(12.0);
+    let fin = LayoutOptions { hide_deleted: true, ..Default::default() };
+    let l = layout(&d, &mut LayoutCache::new(), &fin);
+    let boxes = para_boxes(&l);
+    let gap = boxes.last().unwrap().2 - boxes.first().unwrap().3;
+    assert!((gap - 12.0).abs() < 0.01, "one merged gap, not two: {boxes:?}");
+}
+
 fn lines_of(l: &DocLayout) -> usize {
     l.pages.iter().flat_map(|p| p.items.iter()).map(|it| if let Placed::Lines { l0, l1, .. } = it { l1 - l0 } else { 0 }).sum()
 }
