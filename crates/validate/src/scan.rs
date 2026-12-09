@@ -3110,10 +3110,10 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
     }
     match id.local.as_str() {
         "fldChar" => {
-            if let Some(t) = attr_ns_legacy(attrs, res, NS_W, b"fldCharType") {
-                match t.as_str() {
-                    "begin" => state.fld_depth += 1,
-                    "end" => {
+            if let Some(attr) = select_fld_char_type(attrs, res) {
+                match crate::xml::attr_value_legacy(attr).as_deref() {
+                    Some("begin") => state.fld_depth += 1,
+                    Some("end") => {
                         if state.fld_depth == 0 {
                             if state.fld_state_unknown {
                             } else if state.fld_unresolved_seen {
@@ -3125,21 +3125,13 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
                             state.fld_depth -= 1;
                         }
                     }
-                    "separate" => {}
-                    // Word accepts noncanonical spellings without requiring a balanced field.
-                    // Do not guess aliases or let the remaining canonical markers cause a Fail.
-                    _ => state.fld_noncanonical = true,
+                    Some("separate") => {}
+                    // Word accepts noncanonical spellings without requiring a balanced field;
+                    // a present w:fldCharType whose value is obscured (general entity) or rejected
+                    // likewise cannot be classified as canonical. Do not guess aliases or let the
+                    // remaining canonical markers cause a Fail.
+                    Some(_) | None => state.fld_noncanonical = true,
                 }
-            } else if attrs.iter().any(|a| {
-                a.key.local_name().as_ref() == b"fldCharType" && has_valid_ncname_prefix(a.key) && ns_matches(res.resolve_attribute(a.key).0, NS_W)
-            }) {
-                // Present w:fldCharType whose value is obscured (general entity) or rejected
-                // cannot be classified as canonical; suppress canonical balance failures just like
-                // other noncanonical spellings rather than treating the attribute as absent.
-                // Require a lexically valid NCName prefix so permissively bound malformed prefixes
-                // (e.g. `xmlns:&#119;="..."` with `&#119;:fldCharType="&amp"`) do not count as
-                // present and suppress `FLD-UNBALANCED` without an XML diagnostic.
-                state.fld_noncanonical = true;
             }
         }
         "moveFromRangeStart" => {
@@ -4113,6 +4105,18 @@ fn ns_matches(r: ResolveResult<'_>, uri: &str) -> bool {
 /// (`craft_xml::is_name` with no `':'`, since `split_once(':')` yields the slice before the first colon).
 fn has_valid_ncname_prefix(key: QName<'_>) -> bool {
     std::str::from_utf8(key.as_ref()).ok().and_then(|raw| raw.split_once(':')).is_some_and(|(prefix, _)| craft_xml::is_name(prefix))
+}
+
+/// Select the single `w:fldCharType` attribute eligible to govern a `w:fldChar` element.
+///
+/// Considers only attributes whose local name is `fldCharType`, whose raw prefix is a lexically
+/// valid XML Namespaces 1.0 `NCName`, and whose prefix resolves to `NS_W`. Permissively bound
+/// malformed prefixes (e.g. `xmlns:&#119;="..."` with `&#119;:fldCharType="..."`) are invisible
+/// to both value decoding and presence handling regardless of attribute order.
+fn select_fld_char_type<'a, 'b>(attrs: &'a [Attribute<'b>], res: &NamespaceResolver) -> Option<&'a Attribute<'b>> {
+    attrs
+        .iter()
+        .find(|a| a.key.local_name().as_ref() == b"fldCharType" && has_valid_ncname_prefix(a.key) && ns_matches(res.resolve_attribute(a.key).0, NS_W))
 }
 
 /// Find an unprefixed attribute by exact name, returning its taint-carrying value.
@@ -5986,61 +5990,60 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fld_char_presence_fallback_requires_valid_ncname_prefix() {
+    fn make_fld_docx(document_xml: &str) -> Vec<u8> {
         use std::io::{Cursor, Write};
         use zip::write::SimpleFileOptions;
 
-        let make_docx = |document_xml: &str| {
-            let ct = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
-                crate::package::MAIN_CONTENT_TYPE
-            );
-            let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
-            let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
-            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-            for (name, data) in
-                [("[Content_Types].xml", ct.as_bytes()), ("_rels/.rels", rels.as_bytes()), ("word/document.xml", document_xml.as_bytes())]
-            {
-                w.start_file(name, opts).unwrap();
-                w.write_all(data).unwrap();
-            }
-            w.finish().unwrap().into_inner()
-        };
+        let ct = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            crate::package::MAIN_CONTENT_TYPE
+        );
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in [("[Content_Types].xml", ct.as_bytes()), ("_rels/.rels", rels.as_bytes()), ("word/document.xml", document_xml.as_bytes())]
+        {
+            w.start_file(name, opts).unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
 
+    fn scan_fld_with_prefix(doctype: &str, prefix: &str, body_runs: &str) -> (PartScan, crate::Report) {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>{doctype}<w:document xmlns:w="{NS_W}" xmlns:{prefix}="{NS_W}"><w:body><w:p><w:r>{body_runs}</w:r></w:p></w:body></w:document>"#
+        );
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let scan = scan_part("word/document.xml", &xml, PartRole::Main, &mut acc);
+        (scan, acc.finish())
+    }
+
+    #[test]
+    fn fld_char_presence_fallback_requires_valid_ncname_prefix() {
         // Reviewer reproducer: permissively bound char-ref prefix `&#119;` + non-operative
         // value `&amp` must NOT count as present and must keep FLD-UNBALANCED live (Verdict::Fail).
         let char_ref_doc = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{NS_W}" xmlns:&#119;="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar &#119;:fldCharType="&amp"/></w:r></w:p></w:body></w:document>"#
         );
-        let report = crate::validate_bytes(&make_docx(&char_ref_doc));
+        let report = crate::validate_bytes(&make_fld_docx(&char_ref_doc));
         assert_eq!(report.verdict, crate::Verdict::Fail, "char-ref prefix reproducer must grade Fail: {report:?}");
         assert!(
             report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 unclosed w:fldChar begin(s)")),
             "char-ref prefix reproducer must report FLD-UNBALANCED: {report:?}"
         );
 
-        let scan_with_prefix = |doctype: &str, prefix: &str, body_runs: &str| {
-            let xml = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>{doctype}<w:document xmlns:w="{NS_W}" xmlns:{prefix}="{NS_W}"><w:body><w:p><w:r>{body_runs}</w:r></w:p></w:body></w:document>"#
-            );
-            let mut acc = Acc::with_limits(crate::Limits::default());
-            let _ = scan_part("word/document.xml", &xml, PartRole::Main, &mut acc);
-            acc.finish()
-        };
-
         // Invalid NCName prefixes must not satisfy the presence fallback.
         for bad_prefix in ["&#119;", "", "1w", "-w", "w&a;"] {
-            let unclosed =
-                scan_with_prefix("", bad_prefix, &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar {bad_prefix}:fldCharType="&amp"/>"#));
+            let (_, unclosed) =
+                scan_fld_with_prefix("", bad_prefix, &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar {bad_prefix}:fldCharType="&amp"/>"#));
             assert_eq!(unclosed.verdict, crate::Verdict::Fail, "bad prefix {bad_prefix:?} must keep Fail: {unclosed:?}");
             assert!(
                 unclosed.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
                 "bad prefix {bad_prefix:?} must not suppress unclosed begin: {unclosed:?}"
             );
 
-            let extra_end =
-                scan_with_prefix("", bad_prefix, &format!(r#"<w:fldChar {bad_prefix}:fldCharType="&amp"/><w:fldChar w:fldCharType="end"/>"#));
+            let (_, extra_end) =
+                scan_fld_with_prefix("", bad_prefix, &format!(r#"<w:fldChar {bad_prefix}:fldCharType="&amp"/><w:fldChar w:fldCharType="end"/>"#));
             assert_eq!(extra_end.verdict, crate::Verdict::Fail, "bad prefix {bad_prefix:?} must keep Fail on extra end: {extra_end:?}");
             assert!(
                 extra_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
@@ -6048,23 +6051,131 @@ mod tests {
             );
         }
 
-        // Valid NCName prefix aliases with non-operative values still suppress FLD-UNBALANCED.
+        // Valid NCName prefix aliases with non-operative values still suppress FLD-UNBALANCED
+        // while completing syntax cleanly.
         for good_prefix in ["w1", "_w-1.a"] {
-            let tainted = scan_with_prefix(
+            let (tainted_scan, tainted) = scan_fld_with_prefix(
                 r#"<!DOCTYPE w:document [<!ENTITY e "end">]>"#,
                 good_prefix,
                 &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar {good_prefix}:fldCharType="&e;"/>"#),
+            );
+            assert!(
+                tainted_scan.syntax_complete,
+                "valid NCName alias {good_prefix:?} with entity-tainted value must complete syntax: {:?}",
+                tainted_scan.malformed
             );
             assert!(
                 !tainted.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
                 "valid NCName alias {good_prefix:?} with entity-tainted value must still suppress FLD-UNBALANCED: {tainted:?}"
             );
 
-            let rejected =
-                scan_with_prefix("", good_prefix, &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar {good_prefix}:fldCharType="&amp"/>"#));
+            let (rejected_scan, rejected) =
+                scan_fld_with_prefix("", good_prefix, &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar {good_prefix}:fldCharType="&amp"/>"#));
+            assert!(
+                rejected_scan.syntax_complete,
+                "valid NCName alias {good_prefix:?} with rejected value must complete syntax: {:?}",
+                rejected_scan.malformed
+            );
             assert!(
                 !rejected.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
                 "valid NCName alias {good_prefix:?} with rejected value must still suppress FLD-UNBALANCED: {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fld_char_unified_selection_ignores_malformed_prefix_values_and_preserves_canonical_order() {
+        // Readable canonical ("end") and noncanonical ("other") values on a malformed prefix must
+        // be invisible to both value lookup and presence handling (no silent Pass).
+        for bad_prefix in ["&#119;", "", "1w", "-w", "w&a;"] {
+            for val in ["end", "other"] {
+                let (_, report) = scan_fld_with_prefix(
+                    "",
+                    bad_prefix,
+                    &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar {bad_prefix}:fldCharType="{val}"/>"#),
+                );
+                assert_eq!(report.verdict, crate::Verdict::Fail, "bad prefix {bad_prefix:?} with readable {val:?} must not pass: {report:?}");
+                assert!(
+                    report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 unclosed w:fldChar begin(s)")),
+                    "bad prefix {bad_prefix:?} with readable {val:?} must leave begin unclosed: {report:?}"
+                );
+            }
+        }
+
+        // End-to-end DOCX reproducers for readable values on char-ref prefix `&#119;`.
+        for val in ["end", "other"] {
+            let doc = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{NS_W}" xmlns:&#119;="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar &#119;:fldCharType="{val}"/></w:r></w:p></w:body></w:document>"#
+            );
+            let report = crate::validate_bytes(&make_fld_docx(&doc));
+            assert_eq!(report.verdict, crate::Verdict::Fail, "char-ref prefix with {val:?} must grade Fail: {report:?}");
+            assert!(
+                report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 unclosed w:fldChar begin(s)")),
+                "char-ref prefix with {val:?} must report FLD-UNBALANCED: {report:?}"
+            );
+        }
+
+        // Malformed-prefix attribute preceding (or following) a genuine canonical w:fldCharType="end":
+        // the genuine canonical attribute still governs regardless of attribute order.
+        for bad_val in ["other", "begin", "&amp"] {
+            let (bal_scan, bal_report) = scan_fld_with_prefix(
+                "",
+                "&#119;",
+                &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar &#119;:fldCharType="{bad_val}" w:fldCharType="end"/>"#),
+            );
+            assert!(bal_scan.syntax_complete, "preceding bad attr ({bad_val:?}) + canonical end must complete syntax: {:?}", bal_scan.malformed);
+            assert_eq!(
+                bal_report.verdict,
+                crate::Verdict::Pass,
+                "preceding bad attr ({bad_val:?}) must let canonical end close begin: {bal_report:?}"
+            );
+
+            // Two begins + one (bad-attr + canonical end) must report 1 unclosed begin (proving
+            // the canonical end actually decremented depth AND the bad attr did not set fld_noncanonical).
+            let (dec_scan, dec_report) = scan_fld_with_prefix(
+                "",
+                "&#119;",
+                &format!(
+                    r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="begin"/><w:fldChar &#119;:fldCharType="{bad_val}" w:fldCharType="end"/>"#
+                ),
+            );
+            assert!(dec_scan.syntax_complete, "two begins + bad attr ({bad_val:?}) + canonical end must complete syntax: {:?}", dec_scan.malformed);
+            assert!(
+                dec_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 unclosed w:fldChar begin(s)")),
+                "preceding bad attr ({bad_val:?}) must let canonical end decrement depth: {dec_report:?}"
+            );
+
+            // Standalone (bad-attr + canonical end) and reverse order both report 1 extra end.
+            for elem in [
+                format!(r#"<w:fldChar &#119;:fldCharType="{bad_val}" w:fldCharType="end"/>"#),
+                format!(r#"<w:fldChar w:fldCharType="end" &#119;:fldCharType="{bad_val}"/>"#),
+            ] {
+                let (extra_scan, extra_report) = scan_fld_with_prefix("", "&#119;", &elem);
+                assert!(
+                    extra_scan.syntax_complete,
+                    "bad attr ({bad_val:?}) + canonical end ({elem}) must complete syntax: {:?}",
+                    extra_scan.malformed
+                );
+                assert!(
+                    extra_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 w:fldChar end(s)")),
+                    "bad attr ({bad_val:?}) must let canonical end count as extra end ({elem}): {extra_report:?}"
+                );
+            }
+        }
+
+        // Valid NCName prefix aliases with canonical "end" close "begin" cleanly.
+        for good_prefix in ["w1", "_w-1.a"] {
+            let (canonical_scan, canonical) =
+                scan_fld_with_prefix("", good_prefix, &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar {good_prefix}:fldCharType="end"/>"#));
+            assert!(
+                canonical_scan.syntax_complete,
+                "valid NCName alias {good_prefix:?} with canonical \"end\" must complete syntax: {:?}",
+                canonical_scan.malformed
+            );
+            assert_eq!(
+                canonical.verdict,
+                crate::Verdict::Pass,
+                "valid NCName alias {good_prefix:?} with canonical \"end\" must close begin: {canonical:?}"
             );
         }
     }
