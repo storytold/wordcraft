@@ -1266,12 +1266,15 @@ fn a_metafile_drawn_again_in_the_same_frame_reuses_its_placement() {
 fn retaining_a_metafile_placement_does_not_evict_another_parsed_drawing() {
     let mut doc = Document::new();
     let first_key = doc.add_media(emf_with_shapes(20), "emf");
-    let second_key = doc.add_media(emf_with_shapes(21), "emf");
+    let second_key = "second.emf";
+    // Keep this source owned only by the media map. The deduplication index used by
+    // add_media retains a separate strong reference after removing the map entry.
+    doc.media.insert(second_key.into(), Arc::new(emf_with_shapes(21)));
     let cache = media::VectorCache::default();
     let first = vector_for(&cache, &doc, &first_key).expect("first drawing");
-    let second = vector_for(&cache, &doc, &second_key).expect("second drawing");
+    let second = vector_for(&cache, &doc, second_key).expect("second drawing");
     // Simulate a full cache without allocating a large metafile.
-    lock(&cache).insert(&second_key, &doc.media[&second_key], Some(Arc::clone(&second)), CACHE_BYTES - first.bytes());
+    lock(&cache).insert(second_key, &doc.media[second_key], Some(Arc::clone(&second)), CACHE_BYTES - first.bytes());
 
     let frame = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0);
     let placed = placed_for(&cache, &doc, &first_key, &first, &frame, &[0.0; 4]);
@@ -1279,10 +1282,10 @@ fn retaining_a_metafile_placement_does_not_evict_another_parsed_drawing() {
     let drawn_again = placed_for(&cache, &doc, &first_key, &first, &frame, &[0.0; 4]);
     assert!(!Arc::ptr_eq(&placed, &drawn_again), "the placement is used for one draw when the cache is full");
     assert!(Arc::ptr_eq(&first, &vector_for(&cache, &doc, &first_key).expect("first drawing is still cached")));
-    assert!(Arc::ptr_eq(&second, &vector_for(&cache, &doc, &second_key).expect("second drawing is still cached")));
+    assert!(Arc::ptr_eq(&second, &vector_for(&cache, &doc, second_key).expect("second drawing is still cached")));
     assert_eq!(lock(&cache).bytes, CACHE_BYTES);
 
-    doc.media.remove(&second_key);
+    drop(doc.media.remove(second_key));
     let placed = placed_for(&cache, &doc, &first_key, &first, &frame, &[0.0; 4]);
     let drawn_again = placed_for(&cache, &doc, &first_key, &first, &frame, &[0.0; 4]);
     assert!(Arc::ptr_eq(&placed, &drawn_again), "a dropped source must not crowd out a live placement");
