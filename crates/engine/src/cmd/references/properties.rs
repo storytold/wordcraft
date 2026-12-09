@@ -58,13 +58,24 @@ pub const IF_UNKNOWN_OP: &str = "Error! Unknown op code for conditional.";
 /// `=` and `<>` the second expression may hold `?` (any one character) and `*` (any run). A
 /// missing text is empty. `None` for a code holding a field written out in braces
 /// (`IF { PAGE } = 1 …`, as mail merge rules are), which isn't evaluated here: it keeps its
-/// result.
+/// result. So does a code that doesn't read as an `IF` (fewer than three expressions, more than
+/// two texts, or a word where the operator should be): a field nested in a code read from
+/// DOCX is flattened into its result, which shifts the words when it is empty or has several.
 pub(super) fn if_result(instr: &str) -> Option<String> {
     let words = if_words(instr);
     if words.iter().any(|(w, quoted)| !quoted && w.contains(['{', '}'])) {
         return None;
     }
-    let [left, op, right, rest @ ..] = words.as_slice() else { return Some(String::new()) };
+    // The DOCX reader flattens a field nested in the code into its stored result, so an empty
+    // result or one of several words shifts the words below: a code that doesn't read as three
+    // expressions and at most two texts, or whose operator is no operator, keeps its result.
+    let [left, op, right, rest @ ..] = words.as_slice() else { return None };
+    let is_op = |w: &str| matches!(w, "=" | "<>" | "<" | ">" | "<=" | ">=");
+    // An unknown operator is Word's error only when the first expression holds the symbol
+    // (`IF 1=1 …`); a lone symbol there is the operator of a code whose first expression was empty.
+    if rest.len() > 2 || (!is_op(&op.0) && (left.1 || is_op(&left.0) || !left.0.contains(['=', '<', '>']))) {
+        return None;
+    }
     let ord = match (if_number(left), if_number(right)) {
         (Some(a), Some(b)) => a.partial_cmp(&b),
         _ => None,

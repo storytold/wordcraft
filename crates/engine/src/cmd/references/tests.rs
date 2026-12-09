@@ -600,6 +600,12 @@ fn update_fields_evaluates_if_fields_as_word_does() {
         (r#"IF "a\"b" = "a" "T" "F""#, "F"),
         // A field written out in braces isn't evaluated: the IF keeps its result.
         (r#"IF { PAGE } = 1 "first" "other""#, "stale"),
+        // A nested field read from DOCX is flattened into its result: an empty one or one of
+        // several words moves the words, and the IF keeps its result.
+        (r#"IF  = "" "empty" "set""#, "stale"),
+        (r#"IF  <> "" "x" "y""#, "stale"),
+        (r#"IF John Smith = "John Smith" "a" "b""#, "stale"),
+        (r#"IF "John Smith" = John Smith "a" "b""#, "stale"),
     ];
     let mut s = Session::new(wordcraft_doc::Document::from_text("If "));
     s.run("caret.docEnd", &json!({})).unwrap();
