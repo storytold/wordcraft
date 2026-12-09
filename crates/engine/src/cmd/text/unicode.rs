@@ -1,5 +1,6 @@
 use super::autoformat::insert;
-use super::{CmdError, CmdResult, Pos, Selection, Session, Value, p, sel_result, type_text};
+use super::{CmdError, CmdResult, PAGE_BREAK, Pos, Selection, Session, Value, p, sel_result, type_text};
+use crate::cmd::type_page_break;
 
 /// Toggle Unicode Character (Alt+X): the hex code before the caret (up to six digits, `U+`
 /// optional) or the selected code becomes its character; otherwise the character before the
@@ -112,15 +113,22 @@ pub(super) fn ins_char(s: &mut Session, c: char) -> CmdResult {
 }
 
 /// A line, page or column break. On a selected picture or shape, Word puts the break in front of
-/// it and keeps it selected, rather than replacing it (#4126).
+/// it and keeps it selected, rather than replacing it (#4126). A page break gets a paragraph of
+/// its own ([`type_page_break`], #3403).
 pub(super) fn insert_break(s: &mut Session, c: char) -> CmdResult {
-    let Some(at) = crate::cmd::objects::object_selection(s).map(|(p, _)| p) else { return ins_char(s, c) };
-    s.sel = Selection::caret(at.clone());
-    ins_char(s, c)?;
-    // The break goes in front of the object, or of the content control around it.
-    let at = Pos { off: at.off + c.len_utf8(), ..at };
-    if s.doc.para_at(&at).and_then(|p| p.object_at(at.off)).is_some_and(|o| o.is_drawing()) {
-        crate::cmd::objects::select_object(s, &at);
+    let type_break = |s: &mut Session| if c == PAGE_BREAK { type_page_break(s).and_then(|()| sel_result(s)) } else { ins_char(s, c) };
+    let Some(at) = crate::cmd::objects::object_selection(s).map(|(p, _)| p) else { return type_break(s) };
+    // The break only moves what is before the object, so it stays this far from its paragraph's end.
+    let tail = s.doc.para_at(&at).map_or(0, |p| p.text.len().saturating_sub(at.off));
+    // The break goes in front of the object, or of the content control around it, which may be
+    // the paragraph's start.
+    let front = s.doc.control_at(&at).filter(|r| !r.control.kind.takes_typing() && r.content_start() == at).map_or(at, |r| r.start);
+    s.sel = Selection::caret(front);
+    type_break(s)?;
+    let caret = s.sel.focus.clone();
+    let para = s.doc.para_at(&caret);
+    if let Some(off) = para.and_then(|p| p.text.len().checked_sub(tail).filter(|off| p.object_at(*off).is_some_and(|o| o.is_drawing()))) {
+        crate::cmd::objects::select_object(s, &Pos { off, ..caret });
     }
     sel_result(s)
 }
