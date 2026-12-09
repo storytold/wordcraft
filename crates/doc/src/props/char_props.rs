@@ -329,6 +329,11 @@ pub struct CharProps {
     /// inherit, then `font`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_ea: Option<String>,
+    /// The run's characters whose script is ambiguous (curly quotes, dashes, ellipses, middle
+    /// dots…) are East Asian text, set in `font_ea` (`w:rFonts/@w:hint="eastAsia"`). `None` =
+    /// inherit, then no.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint_ea: Option<bool>,
     /// The theme font slot of the East Asian font (`w:rFonts/@w:eastAsiaTheme`: `minorEastAsia`,
     /// `majorEastAsia`…), taking precedence over `font_ea` when set.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -572,7 +577,7 @@ impl CharProps {
         // A theme slot stays while its named font does; a same font stays when its slot differs.
         let keep = self.font_ea_theme;
         let ea = self.font_ea.clone();
-        drop_same_fields!(self, base; cs, font_cs, font_ea, font_ea_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
+        drop_same_fields!(self, base; cs, font_cs, font_ea, font_ea_theme, hint_ea, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
         if self.font_ea.is_none() && keep != base.font_ea_theme {
             self.font_ea = ea;
         }
@@ -614,7 +619,7 @@ impl CharProps {
         if patch.font_ea.is_some() && patch.font_ea_theme.is_none() {
             self.font_ea_theme = None;
         }
-        overlay_fields!(self, patch; cs, font_cs, font_ea, font_ea_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
+        overlay_fields!(self, patch; cs, font_cs, font_ea, font_ea_theme, hint_ea, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
     }
 
     fn overlay_document_marks(&mut self, patch: &CharProps) {

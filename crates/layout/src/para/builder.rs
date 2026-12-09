@@ -3,7 +3,7 @@ use super::chars::{
     SegKey, caps_expands, context_digit_dirs, draws_something, is_khmer, is_mark, is_numeral_digit, ligature_features, lookup_family,
     lookup_script_family, remap_range, reported_font_name, thai_run_face, upper_char,
 };
-use super::grid::east_asian;
+use super::grid::{east_asian, hint_ambiguous};
 use super::model::{ClKind, Cluster, Enclosed, Glyph, ParaEnv, RubyLayout, StyleRun, SymbolRun};
 use super::{Arc, Document, FaceRef, NumeralMode, OBJ, ResolvedChar, RubyAlign, SOFT_HYPHEN};
 use crate::substituted::{MetricNoticeIndex, MetricNotices, metric_notices_at};
@@ -205,7 +205,7 @@ impl<'a> Builder<'a> {
             let face = match (moved, cur) {
                 (Some(face), _) => face,
                 (None, Some(k)) if with_base => k.face,
-                _ if !complex && east_asian(c) && primary_ea.is_some_and(|f| f.covers(c)) => primary_ea,
+                _ if !complex && (east_asian(c) || (rc.hint_ea && hint_ambiguous(c))) && primary_ea.is_some_and(|f| f.covers(c)) => primary_ea,
                 _ if !c.is_control() && c != SOFT_HYPHEN && run_face.is_some_and(|f| f.covers(dc)) => run_face,
                 _ if primary.covers(dc) || c.is_whitespace() || c.is_control() || c == SOFT_HYPHEN => None,
                 (None, Some(SegKey { face: Some(face), .. })) if face.covers(dc) => Some(face),
@@ -425,15 +425,23 @@ impl<'a> Builder<'a> {
         let primary_cs = resolved_cs.map(|(face, _, _)| face);
         // Chinese, Japanese and Korean characters use the run's East Asian font (`w:eastAsiaTheme`
         // over `w:eastAsia`) when it, or the font table alternate it is drawn in (#2702), is
-        // installed and has them.
-        let wanted_ea =
-            super::chars::east_asian_font(self.env.doc, rc).filter(|f| !f.eq_ignore_ascii_case(&rc.font) && text.chars().any(east_asian)).map(|f| {
-                let family = lookup_script_family(self.env.doc, f);
-                let resolved = wordcraft_fonts::word::resolve(family, rc.bold, rc.italic);
-                let missing = resolved.substituted || !family.eq_ignore_ascii_case(f);
-                (f, resolved, missing, metric_notice(f, family, resolved, missing))
-            });
-        let primary_ea = wanted_ea.filter(|(_, r, _, _)| !r.substituted).map(|(_, r, _, _)| r.face);
+        // installed and has them, or a substitute chosen for it by name (仿宋_GB2312 drawn in an
+        // installed FangSong, not in whatever CJK face comes first); with `w:hint="eastAsia"`,
+        // characters of ambiguous script (curly quotes, dashes, ellipses) too.
+        let ea_text = text.chars().any(|c| east_asian(c) || (rc.hint_ea && hint_ambiguous(c)));
+        let wanted_ea = super::chars::east_asian_font(self.env.doc, rc).filter(|f| !f.eq_ignore_ascii_case(&rc.font) && ea_text).map(|f| {
+            let family = lookup_script_family(self.env.doc, f);
+            let resolved = wordcraft_fonts::word::resolve(family, rc.bold, rc.italic);
+            let missing = resolved.substituted || !family.eq_ignore_ascii_case(f);
+            (f, resolved, missing, metric_notice(f, family, resolved, missing))
+        });
+        // A named family none of whose substitutes is installed resolves to the generic fallback,
+        // which stands in for nothing: the run's own fonts are used instead.
+        let named = |f: &str, r: &wordcraft_fonts::word::Resolved| {
+            wordcraft_fonts::word::has_named_substitutes(lookup_script_family(self.env.doc, f))
+                && r.face != wordcraft_fonts::word::resolve(wordcraft_fonts::FALLBACK_FAMILY, rc.bold, rc.italic).face
+        };
+        let primary_ea = wanted_ea.as_ref().filter(|(f, r, _, _)| !r.substituted || named(f, r)).map(|(_, r, _, _)| r.face);
         // The levels by byte of `text`, from `lbase` on.
         let (levels, lbase): (&[u8], usize) = match dir {
             Dir::Para => (&self.levels, base),
