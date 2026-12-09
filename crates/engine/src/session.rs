@@ -90,6 +90,9 @@ pub struct Session {
     pub clipboard: Option<Fragment>,
     /// The document styles at Copy or Cut, for Merge Formatting after switching documents.
     pub(crate) clipboard_styles: Option<Arc<wordcraft_doc::styles::StyleSheet>>,
+    /// The list definitions at Copy or Cut, paired with [`Self::clipboard_styles`] so imported
+    /// styles keep their numbering references.
+    pub(crate) clipboard_numbering: Option<Arc<wordcraft_doc::Numbering>>,
     /// A tracked cut the next paste can turn into a move (see `cmd::moves`).
     pub pending_move: Option<crate::cmd::moves::PendingMove>,
     /// Plain text mirror of the clipboard (for the system clipboard).
@@ -173,6 +176,9 @@ pub struct Session {
     protect_facts: std::sync::Mutex<Option<((u64, u64, String), crate::cmd::protect::Facts)>>,
     /// Cached result of [`crate::cmd::format::cached_state`] and the state key it was made for.
     pub(crate) format_state: std::sync::Mutex<Option<crate::cmd::format::StateCache>>,
+    /// Style use counts and the `(document_id, rev)` stamp they were made for. The Styles pane
+    /// asks for the style list every frame; walking the whole document that often is wasteful.
+    pub(crate) style_counts: std::sync::Mutex<Option<((u64, u64), std::collections::BTreeMap<String, usize>)>>,
     /// How many times the document's body was replaced under the same [`Self::document_id`]
     /// (`document.setText`, version restore, compare, Undo/Redo). It is the body's IME
     /// replacement epoch: a composition must not survive the swap, even when the new body has
