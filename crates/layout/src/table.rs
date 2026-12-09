@@ -396,6 +396,11 @@ fn first_cell_left_margin_in(t: &Table, def: [f32; 4]) -> f32 {
     t.rows.first().and_then(|r| r.cells.first()).map_or(def, |cell| cell.props.resolved_margins(def))[1]
 }
 
+/// The right margin of the first row's last cell (the table's default without a row).
+fn last_cell_right_margin_in(t: &Table, def: [f32; 4]) -> f32 {
+    t.rows.first().and_then(|r| r.cells.last()).map_or(def, |cell| cell.props.resolved_margins(def))[3]
+}
+
 /// How far an older-mode document (compatibility mode below 15) moves a table in the text out
 /// past its indent. With an explicit indent (`w:tblInd`, even 0) Word lines the first cell's text
 /// up with the text around the table, so the distance is the first cell's own left margin
@@ -586,6 +591,17 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     // A top-level table in an inherited header or footer takes its share of the defining
     // section's width (`Ctx::pct_base`).
     let pct_base = if depth <= 1 { ctx.pct_base.unwrap_or(avail) } else { avail };
+    let margins_def = default_margins(t, style);
+    // Before Word 2013 (compatibility mode 14 and earlier) a table's edges stand outside the text
+    // by its outer cells' margins, and a percentage is a share of the text width with those
+    // margins added: 100% with 3.75pt margins is the text width plus 7.5pt (measured in Word for
+    // Windows). From mode 15 it is a share of the text width alone, as it is in a cell in every
+    // mode, where the table's edges don't stand out.
+    let pct_base = if ctx.doc.settings.compat_mode >= 15 || in_cell {
+        pct_base
+    } else {
+        pct_base + (first_cell_left_margin_in(t, margins_def) + last_cell_right_margin_in(t, margins_def)).max(0.0)
+    };
     let target = match (t.props.width_pct, t.props.width) {
         // Word keeps a percentage past 100%; the cap only bounds hostile input.
         (Some(p), _) if p > 0.0 => Some(pct_base * (p / 100.0).min(MAX_WIDTH_SHARE)),
