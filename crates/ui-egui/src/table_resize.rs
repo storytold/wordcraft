@@ -50,6 +50,11 @@ pub(crate) struct ResizeDrag {
 }
 
 impl ResizeDrag {
+    /// Started on a ruler marker.
+    pub(crate) fn on_ruler(&self) -> bool {
+        self.ruler
+    }
+
     /// Who makes up a column border's move, by the keys held: Ctrl the columns on the
     /// right; Shift nobody on the page but the neighbour on a ruler marker, which works the other
     /// way round; else the neighbour on the page and nobody on the ruler. The one place the key rule lives.

@@ -707,7 +707,7 @@ fn a_toc_inserted_in_the_middle_of_a_document_leaves_the_caret_after_it() {
     s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(1), off: 0 });
     s.run("references.toc", &json!({"levels": 2})).unwrap();
     let (start, end) = toc_range(&s).unwrap();
-    assert!(start > 0, "the TOC is inserted after the intro paragraph");
+    assert_eq!(start, 1, "the TOC must immediately follow Intro without an extra blank paragraph");
     assert_eq!(s.doc.body[0].as_para().map(|p| p.plain_text()).as_deref(), Some("Intro"));
     assert_eq!(
         s.sel.focus,
@@ -1129,6 +1129,36 @@ fn a_missing_references_error_is_in_the_interface_language() {
     assert_eq!(shown, [french, "Target"]);
 }
 
+#[test]
+fn full_context_ref_keeps_an_ancestor_when_the_label_contains_literal_percent_zero() {
+    use std::sync::Arc;
+    use wordcraft_doc::numbering::Level;
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::{Document, ListKind};
+
+    for (template, own, full) in [("%0-%2.", "%0-1", "1%0-1"), ("%1-%2.", "1-1", "1-1"), ("(%2).", "(1)", "1(1)")] {
+        let mut doc = Document::from_text("Parent\nTarget\nRefs ");
+        let numbering = Arc::make_mut(&mut doc.numbering);
+        let num = numbering.add_list(ListKind::Numbered);
+        numbering.nums[0].level_overrides = vec![(1, Level { text: template.into(), ..Default::default() })];
+        for level in 0..=1u8 {
+            doc.para_mut(StoryRef::Body, &Path::top(usize::from(level))).unwrap().props.numbering = Some(NumRef { num, level });
+        }
+
+        let mut s = Session::new(doc);
+        s.run("select.text", &json!({"text": "Target"})).unwrap();
+        s.run("insert.bookmark", &json!({"name": "Mark"})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        for instr in [r"REF Mark \n", r"REF Mark \w"] {
+            s.run("insert.field", &json!({"instr": instr})).unwrap();
+            s.run("text.insert", &json!({"text": " "})).unwrap();
+        }
+        let refs = stale_last_paragraph(&mut s, "stale");
+        update_fields(&mut s).unwrap();
+        assert_eq!(results_in(&s.doc, &refs), [own, full], "{template}");
+    }
+}
+
 /// A REF showing the bookmarked paragraph's number (`\r`, `\n`, `\w`), which output doesn't
 /// compute, keeps its stored number when printed or exported rather than show the paragraph's
 /// text; a plain REF to the same bookmark is filled in.
@@ -1279,4 +1309,38 @@ fn output_gives_every_reference_its_bookmarks_text() {
     let expected: Vec<String> = targets.iter().map(|t| super::bookmark_text(&s.doc, t).unwrap_or_else(|| REFERENCE_NOT_FOUND.to_string())).collect();
     assert_eq!(results, expected);
     assert_eq!(results, ["First target", "Second target", "First target", REFERENCE_NOT_FOUND, "First target"]);
+}
+
+/// #9927: a file from elsewhere may not define the contents and caption styles. The commands that
+/// put paragraphs in them bring them in, so no paragraph names a style the document lacks.
+#[test]
+fn a_contents_table_and_a_caption_bring_the_styles_they_use() {
+    let mut doc = wordcraft_doc::Document::new();
+    let gone: Vec<String> =
+        doc.styles.styles.iter().map(|st| st.id.clone()).filter(|id| id.starts_with("TOC") || id == "Caption" || id == "Heading1").collect();
+    for id in &gone {
+        std::sync::Arc::make_mut(&mut doc.styles).remove(id);
+    }
+    let mut s = Session::new(doc);
+    for (text, style) in [("One", "Heading 2"), ("Two", "Heading 3"), ("Body", "Normal")] {
+        s.run("text.insert", &json!({"text": text})).unwrap();
+        s.run("para.style", &json!({"style": style})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+    }
+    s.run("references.caption", &json!({"label": "Table", "text": "A caption"})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    let used: std::collections::BTreeSet<String> =
+        s.doc.para_paths(StoryRef::Body).iter().filter_map(|p| s.doc.para(StoryRef::Body, p)?.props.style.clone()).collect();
+    for id in ["TOCHeading", "TOC2", "TOC3", "Caption"] {
+        assert!(used.contains(id), "{id} is used: {used:?}");
+    }
+    let undefined: Vec<&String> = used.iter().filter(|id| s.doc.styles.get(id).is_none()).collect();
+    assert!(undefined.is_empty(), "styles used without a definition: {undefined:?}");
+    // The contents heading's style is based on Heading 1, which comes with it; a level with no
+    // entry stays out.
+    assert!(s.doc.styles.get("Heading1").is_some());
+    assert!(s.doc.styles.get("TOC1").is_none() && s.doc.styles.get("TOC4").is_none());
+    let indent = |id: &str| s.doc.styles.get(id).and_then(|st| st.para.indent_left).unwrap_or(0.0);
+    assert!(indent("TOC3") > indent("TOC2"), "a deeper level is indented further");
 }
