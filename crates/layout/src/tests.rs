@@ -8908,12 +8908,6 @@ fn leading_spaces_keep_their_width_in_justified_lines() {
     }
 }
 
-/// Measured in Word for Mac (compatibility mode 15, justified paragraphs of one repeated word,
-/// the right indent leaving room for N words plus one more that fits only if the spaces shrink):
-/// the spaces give up at most a quarter of their width, and a word with the space before it may
-/// overrun the line by at most 0.3337 + 0.215 / n of its own width, n the line's spaces ("nn"
-/// fitted with its line's spaces 14.5% shrunk, "nnnn" with 25%). WordCraft allowed 20% whatever the word, so long words wrapped too
-/// early and short ones too late.
 /// On a justified line of many spaces a word may overrun it by less of its width than on one of
 /// few: Word for Mac 16.114.4, Georgia 11 pt, "the" after 50 one-letter words fits up to 0.3388
 /// of its width with the space before it, after 13 four-letter words up to 0.349.
@@ -8955,6 +8949,12 @@ fn a_word_overruns_a_justified_line_of_many_spaces_by_less() {
     }
 }
 
+/// Measured in Word for Mac (compatibility mode 15, justified paragraphs of one repeated word,
+/// the right indent leaving room for N words plus one more that fits only if the spaces shrink):
+/// the spaces give up at most a quarter of their width, and a word with the space before it may
+/// overrun the line by at most 0.3337 + 0.215 / n of its own width, n the line's spaces ("nn"
+/// fitted with its line's spaces 14.5% shrunk, "nnnn" with 25%). WordCraft allowed 20% whatever the word, so long words wrapped too
+/// early and short ones too late.
 #[test]
 fn justified_spaces_shrink_a_quarter_at_most_and_by_the_word() {
     let chr = wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(12.0), ..Default::default() };
