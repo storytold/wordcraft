@@ -4,8 +4,8 @@
 //! choice.
 
 use craft::menu::{THEME_COMMAND, ThemeChoice};
-use craft::theme::{AppDefaults, AppId, ComponentSet, ModeChoice, MotionChoice, Size, ThemeId, ThemePair};
-use craft::theme_store::{AppearanceAction, AppearanceDraft, SelectionChange};
+use craft::theme::{AppDefaults, AppId, ComponentSet, ModeChoice, MotionChoice, Size, SuiteChoice, ThemeId, ThemePair};
+use craft::theme_store::{AppearanceAction, AppearanceDraft, SelectionChange, ShownBefore};
 use craft::ui::runtime::env::RootEnv;
 use craft::ui::runtime::frame::FrameInput;
 use craft::ui::shell::SuiteFollow;
@@ -79,16 +79,18 @@ impl WordApp {
     /// Opens the suite folder this machine shares with the other Craft apps, in place of the in-memory suite the app
     /// starts with. The one place the app opens the suite: the desktop and the web app both call it, and the web's
     /// folder is the browser's storage once craft-libs' `SuiteDir::resolve` gives it one.
-    pub fn open_suite(&mut self, ctx: &egui::Context) {
-        self.open_suite_in(ctx, &craft::theme_store::SuiteDir::resolve(false));
+    ///
+    /// `fresh_profile` is [`WordApp::is_fresh_profile`] of the report the preferences opened with.
+    pub fn open_suite(&mut self, ctx: &egui::Context, fresh_profile: bool) {
+        self.open_suite_in(ctx, &craft::theme_store::SuiteDir::resolve(false), fresh_profile);
     }
 
     /// Opens the suite folder `dir`.
-    pub(crate) fn open_suite_in(&mut self, ctx: &egui::Context, dir: &craft::theme_store::SuiteDir) {
+    pub(crate) fn open_suite_in(&mut self, ctx: &egui::Context, dir: &craft::theme_store::SuiteDir, fresh_profile: bool) {
         use craft::theme_store::{StoreOptions, SuiteWatch};
         let ctx = ctx.clone();
         let options = StoreOptions::new(concat!("wordcraft ", env!("CARGO_PKG_VERSION")));
-        self.follow_watch(SuiteWatch::open(dir, options, move || ctx.request_repaint()));
+        self.start_suite(SuiteWatch::open(dir, options, move || ctx.request_repaint()), fresh_profile);
     }
 
     /// Follows the suite `watch` shows, in place of the one the app has.
@@ -176,25 +178,50 @@ impl WordApp {
         env.motion = self.drawn_motion(env.motion);
     }
 
-    /// The copy of the settings older builds saved under `theme`, `dark` and `animations`, as a change of WordCraft's
-    /// own choice. Only a choice the person made is copied: `system` is what following the suite already gives. The
-    /// fields are taken, so the next save drops the keys from the file and the copy happens once.
-    pub(crate) fn take_legacy_appearance(&mut self) -> Option<SelectionChange> {
-        let theme = self.ui.legacy_theme.take();
-        let dark = self.ui.legacy_dark.take();
-        let animations = self.ui.legacy_animations.take();
-        let mode = match (dark, theme) {
+    /// What WordCraft showed before it followed the suite: its own mode and motion from the settings older builds saved
+    /// under `theme`, `dark` and `animations`, every other field its default. `Nothing` on a profile that had no
+    /// preferences file.
+    fn shown_before(&self) -> ShownBefore {
+        if self.fresh_profile {
+            return ShownBefore::Nothing;
+        }
+        let mode = match (self.ui.legacy_dark, self.ui.legacy_theme) {
             (Some(true), _) | (None, Some(LegacyMode::Dark)) => Some(ModeChoice::Dark),
             (Some(false), _) | (None, Some(LegacyMode::Light)) => Some(ModeChoice::Light),
-            _ => None,
+            (None, Some(LegacyMode::System)) => Some(ModeChoice::System),
+            (None, None) => None,
         };
-        let motion = match animations {
-            Some(LegacyMotion::On) => Some(MotionChoice::Full),
-            Some(LegacyMotion::Off) => Some(MotionChoice::Reduced),
-            _ => None,
-        };
-        let change = SelectionChange { mode, motion, ..SelectionChange::default() };
-        (!change.is_empty()).then_some(change)
+        let motion = self.ui.legacy_animations.map(|m| match m {
+            LegacyMotion::On => MotionChoice::Full,
+            LegacyMotion::Off => MotionChoice::Reduced,
+            LegacyMotion::System => MotionChoice::System,
+        });
+        ShownBefore::Own(SuiteChoice { mode, motion, ..SuiteChoice::default() })
+    }
+
+    /// Follows `watch`, the suite folder on disk, and adopts it once: the look the settings showed becomes WordCraft's
+    /// own choice. Called once per start, never on a later switch of folder.
+    pub(crate) fn start_suite(&mut self, watch: craft::theme_store::SuiteWatch, fresh_profile: bool) {
+        self.follow_watch(watch);
+        self.fresh_profile = fresh_profile;
+        self.suite_on_disk = true;
+        self.suite.adopt(self.shown_before());
+    }
+
+    /// Adopts on the in-memory suite the app starts with (a Nightly build or a run without preferences), so it shows
+    /// the look the settings held too. The mark does not outlast the run, so the old keys stay in the file.
+    pub fn adopt_in_memory(&mut self, fresh_profile: bool) {
+        self.fresh_profile = fresh_profile;
+        self.suite.adopt(self.shown_before());
+    }
+
+    /// Drops the old keys from the preferences once the suite on disk holds the adoption.
+    fn drop_legacy_appearance(&mut self) {
+        if self.suite_on_disk && self.suite.adopted() {
+            self.ui.legacy_theme = None;
+            self.ui.legacy_dark = None;
+            self.ui.legacy_animations = None;
+        }
     }
 
     /// Writes the Appearance group's draft (File › Options is a live page: each change is written at once) and keeps
@@ -211,13 +238,11 @@ impl WordApp {
         self.ui.backstage && self.ui.backstage_page == "options" && self.ui.options_pane == "general"
     }
 
-    /// One frame's suite work, from [`WordApp::frame_input`] on the input it built: writes the copied legacy settings,
+    /// One frame's suite work, from [`WordApp::frame_input`] on the input it built: drops the old preference keys once the suite holds the adoption,
     /// tells the follow whether the Appearance group is open (an import then lands in its draft), runs the follow's
     /// frame and puts the group's imported theme in the draft.
     pub(crate) fn appearance_frame(&mut self, ctx: &egui::Context, input: &mut FrameInput) {
-        if let Some(change) = self.legacy_appearance.take() {
-            self.suite.choose(change);
-        }
+        self.drop_legacy_appearance();
         if self.appearance_group_open() {
             self.suite.preview(Some(&self.appearance_draft));
         } else {

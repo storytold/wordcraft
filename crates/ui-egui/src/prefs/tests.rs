@@ -153,39 +153,79 @@ fn recently_used_fonts_refuse_overlong_names_and_huge_lists() {
     assert_eq!(b.ui.font_picker.recent, ["Arial"]);
 }
 
-/// The interface theme, the dark-mode switch before it and the animation setting live in the suite's choice now:
-/// what the person chose is copied once into WordCraft's own entry, `system` is not copied, and the keys leave the
-/// saved file.
+/// One start of the app over the suite folder `dir`: the preferences `prefs` held, the suite opened and adopted, a few
+/// frames. The watches answer inside each call, so nothing waits.
+fn start_over(dir: &std::path::Path, prefs: Prefs, fresh: bool) -> WordApp {
+    use craft::theme_store::{Store, StoreOptions, SuiteDir, SuiteWatch};
+    let ctx = crate::test_harness::context();
+    let mut a = app();
+    a.apply_prefs(prefs);
+    a.ctx = Some(ctx.clone());
+    a.start_suite(SuiteWatch::inline(Store::open(&SuiteDir::at(dir), StoreOptions::new("wordcraft")), || {}), fresh);
+    for _ in 0..3 {
+        crate::test_harness::pass(&ctx, &mut a, egui::RawInput::default());
+    }
+    a
+}
+
+fn suite_dir(name: &str) -> std::path::PathBuf {
+    store_dir(&format!("suite-{name}"))
+}
+
+/// The theme and animation settings older builds saved become WordCraft's own choice, `system` included, and an All
+/// Apps pick made by another app does not reach WordCraft.
 #[test]
-fn the_old_theme_and_animation_settings_are_copied_into_the_suite_choice_once() {
+fn the_old_theme_and_animation_settings_are_pinned_as_the_apps_own_choice() {
     use craft::theme::{ModeChoice, MotionChoice};
+    use craft::theme_store::{Scope, SelectionChange, Store, StoreOptions, SuiteDir};
     type Case = (&'static str, Option<ModeChoice>, Option<MotionChoice>);
     let cases: [Case; 6] = [
         (r#"{"dark": false}"#, Some(ModeChoice::Light), None),
         (r#"{"dark": true}"#, Some(ModeChoice::Dark), None),
         (r#"{"theme": "dark", "animations": "off"}"#, Some(ModeChoice::Dark), Some(MotionChoice::Reduced)),
         (r#"{"theme": "light", "animations": "on"}"#, Some(ModeChoice::Light), Some(MotionChoice::Full)),
-        (r#"{"theme": "system", "animations": "system"}"#, None, None),
+        (r#"{"theme": "system", "animations": "system"}"#, Some(ModeChoice::System), Some(MotionChoice::System)),
         ("{}", None, None),
     ];
-    for (saved, mode, motion) in cases {
-        let ctx = crate::test_harness::context();
-        let mut a = app();
-        a.apply_prefs(legacy_ui_json(saved.as_bytes()).unwrap().0);
-        for _ in 0..3 {
-            crate::test_harness::pass(&ctx, &mut a, egui::RawInput::default());
-        }
+    for (i, (saved, mode, motion)) in cases.into_iter().enumerate() {
+        let dir = suite_dir(&format!("pin-{i}"));
+        let mut other = Store::open(&SuiteDir::at(&dir), StoreOptions::new("another app"));
+        other.load_selection().unwrap();
+        let base = other.accepted().clone();
+        let pick = SelectionChange { mode: Some(ModeChoice::Light), motion: Some(MotionChoice::Full), ..SelectionChange::default() };
+        other.update(&base, Scope::Suite, pick).unwrap();
+        let a = start_over(&dir, legacy_ui_json(saved.as_bytes()).unwrap().0, false);
         let own = a.suite.view().own;
-        assert_eq!((own.mode, own.motion), (mode, motion), "{saved}");
-        let written = serde_json::to_string(&a.prefs()).unwrap();
-        assert!(!written.contains(r#""theme""#) && !written.contains(r#""animations""#), "the keys are not written again: {written}");
+        assert_eq!((own.mode, own.motion), (mode.or(Some(ModeChoice::System)), motion.or(Some(MotionChoice::System))), "{saved}");
+        let shown = a.suite.selection();
+        assert_eq!(
+            (shown.mode, shown.motion),
+            (mode.unwrap_or(ModeChoice::System), motion.unwrap_or(MotionChoice::System)),
+            "{saved}: the all-apps pick does not reach it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
-/// The file's `theme` and `animations` keys are removed by the save after the copy, and a second start copies nothing.
+/// A profile without preferences shows the shipped defaults and holds no choice of its own.
 #[test]
-fn the_old_theme_keys_leave_the_file_after_the_copy() {
+fn a_fresh_profile_shows_the_shipped_defaults() {
+    use craft::theme::{ModeChoice, MotionChoice};
+    let dir = suite_dir("fresh");
+    let a = start_over(&dir, Prefs::default(), true);
+    assert!(a.suite.view().own.is_empty());
+    assert_eq!((a.suite.selection().mode, a.suite.selection().motion), (ModeChoice::System, MotionChoice::System));
+    assert!(a.suite.adopted());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The old keys stay in the file until the suite on disk holds the adoption, then the next save drops them, and the
+/// next start pins nothing again.
+#[test]
+fn the_old_theme_keys_leave_the_file_once_the_suite_holds_the_adoption() {
+    use craft::theme::ModeChoice;
     let dir = store_dir("old-theme-keys");
+    let suite = suite_dir("keys");
     std::fs::create_dir_all(&dir).unwrap();
     {
         let mut prefs = Prefs::default();
@@ -195,11 +235,10 @@ fn the_old_theme_keys_leave_the_file_after_the_copy() {
         shared.lock().set(prefs);
         shared.lock().flush().unwrap();
     }
+    let prefs = open(&dir).lock().get().clone();
+    let mut a = start_over(&suite, prefs, false).with_settings(open(&dir));
     let ctx = crate::test_harness::context();
-    let mut a = app().with_settings(open(&dir));
-    for _ in 0..3 {
-        crate::test_harness::pass(&ctx, &mut a, egui::RawInput::default());
-    }
+    crate::test_harness::pass(&ctx, &mut a, egui::RawInput::default());
     assert!(matches!(a.flush_prefs(), Some(Ok(()))), "the preferences save");
     let reread = open(&dir);
     let (theme, animations) = {
@@ -207,9 +246,26 @@ fn the_old_theme_keys_leave_the_file_after_the_copy() {
         (store.get().legacy_theme, store.get().legacy_animations)
     };
     assert_eq!((theme, animations), (None, None), "both keys left the file");
-    let b = app().with_settings(open(&dir));
-    assert!(b.legacy_appearance.is_none(), "a second start copies nothing");
+    let b = start_over(&suite, reread.lock().get().clone(), false);
+    assert_eq!(b.suite.selection().mode, ModeChoice::Dark, "the pin outlasts the keys");
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&suite);
+}
+
+/// On the in-memory suite the old look shows too, and its keys stay in the file: the mark does not outlast the run.
+#[test]
+fn the_in_memory_suite_shows_the_old_look_and_keeps_the_keys() {
+    use craft::theme::ModeChoice;
+    let ctx = crate::test_harness::context();
+    let mut a = app();
+    a.apply_prefs(legacy_ui_json(br#"{"theme": "dark"}"#).unwrap().0);
+    a.ctx = Some(ctx.clone());
+    a.adopt_in_memory(false);
+    for _ in 0..3 {
+        crate::test_harness::pass(&ctx, &mut a, egui::RawInput::default());
+    }
+    assert_eq!(a.suite.selection().mode, ModeChoice::Dark);
+    assert!(serde_json::to_string(&a.prefs()).unwrap().contains(r#""theme":"dark""#), "the key is still written");
 }
 
 /// #822: a `ui.json` from before saved `interfaceSize` on top of the display scale; it becomes

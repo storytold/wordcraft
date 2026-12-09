@@ -496,9 +496,12 @@ pub struct WordApp {
     /// What WordCraft shows of the suite's appearance: the mode, theme, size, text size, contrast and motion
     /// ([`app::suite`]).
     pub(crate) suite: craft::ui::shell::SuiteFollow,
-    /// The mode and motion older preferences held, to write into WordCraft's own suite choice at the next frame
-    /// ([`WordApp::take_legacy_appearance`]).
-    legacy_appearance: Option<craft::theme_store::SelectionChange>,
+    /// The profile had no preferences file when the app started: nothing was shown before the suite, so the adoption
+    /// pins nothing ([`WordApp::shown_before`]).
+    fresh_profile: bool,
+    /// The suite lives in the shared folder on disk, where the adoption mark outlasts the run: only then do the old
+    /// preference keys leave the file ([`WordApp::appearance_frame`]).
+    suite_on_disk: bool,
     /// What the Appearance group of File › Options edits between a change and its commit: where the next change goes.
     pub(crate) appearance_draft: craft::theme_store::AppearanceDraft,
     /// The interface language and the editing language the session last got for it

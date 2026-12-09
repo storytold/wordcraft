@@ -39,14 +39,8 @@ impl WordApp {
         self.ui.font_picker.recent = recent_fonts;
         let mut seen_recent = std::collections::HashSet::with_capacity(self.ui.recent.len());
         self.ui.recent = self.ui.recent.iter().map(|p| crate::prefs::expand_recent_path(p)).filter(|p| seen_recent.insert(p.clone())).collect();
-        // The interface theme, the dark-mode switch before it and the animation setting now live in the suite's choice:
-        // what the person chose is copied into WordCraft's own entry at the next frame, and the keys leave the file.
-        if let Some(change) = self.take_legacy_appearance() {
-            self.legacy_appearance = Some(match self.legacy_appearance.take() {
-                Some(earlier) => earlier.then(change),
-                None => change,
-            });
-        }
+        // The interface theme, the dark-mode switch before it and the animation setting stay in `ui` until the suite
+        // holds the adoption that pins them as WordCraft's own choice ([`WordApp::shown_before`]).
         // Settings from before #822: the interface size was on top of the display scale, so it
         // becomes absolute on the first frame that knows that scale (`logic`). A chosen `uiScale`
         // (the current key) wins; "auto" can't be told from a missing key, so the old size does.
@@ -104,6 +98,11 @@ impl WordApp {
         self.apply_prefs(loaded);
         self.settings = Some(settings);
         self
+    }
+
+    /// Whether the preferences opened without a file: this profile never ran the app, so there is no earlier look to keep.
+    pub fn is_fresh_profile(report: &LoadReport) -> bool {
+        matches!(report.source, craft::settings::Source::Defaults)
     }
 
     /// Tells the notices what the store reported when it loaded: values reset, a file moved
