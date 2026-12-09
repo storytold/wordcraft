@@ -663,11 +663,16 @@ impl BackupHolder {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RenameKind {
+    Replace { stop_if_vacant: bool, conditional: bool },
+    BackupMove,
+}
+
 struct RenameAttempt<'a> {
     from: &'a Path,
     to: &'a Path,
-    stop_if_vacant: bool,
-    conditional: bool,
+    kind: RenameKind,
     delays_ms: &'a [u64],
 }
 
@@ -686,11 +691,31 @@ fn try_rename(
     check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
     ops: &impl SaveOps,
 ) -> Result<(), RenameFailure> {
-    let attempt = RenameAttempt { from, to, stop_if_vacant, conditional, delays_ms: ops.rename_retry_delays_ms() };
+    let attempt = RenameAttempt { from, to, kind: RenameKind::Replace { stop_if_vacant, conditional }, delays_ms: ops.rename_retry_delays_ms() };
     retry_rename_with(
         attempt,
         |e| ops.is_retryable_rename_error(e),
         |a, b| ops.rename(a, b),
+        check,
+        |ms| {
+            if ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+        },
+    )
+}
+
+fn try_backup_move(
+    from: &Path,
+    to: &Path,
+    check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+    ops: &impl SaveOps,
+) -> Result<(), RenameFailure> {
+    let attempt = RenameAttempt { from, to, kind: RenameKind::BackupMove, delays_ms: ops.rename_retry_delays_ms() };
+    retry_rename_with(
+        attempt,
+        |e| ops.is_retryable_rename_error(e),
+        |a, b| ops.restore_no_replace(a, b),
         check,
         |ms| {
             if ms > 0 {
@@ -715,12 +740,26 @@ fn retry_rename_with(
         match rename(attempt.from, attempt.to) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                if attempt.stop_if_vacant && matches!(fs::symlink_metadata(attempt.to), Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound) {
-                    return Err(RenameFailure::DestinationVacant(e));
-                }
-                // Never retry an overwriting rename for conditional (`ifUnchanged`) saves: sleeping
-                // and re-checking without writer coordination widens the overwrite TOCTOU window.
-                if !(attempt.conditional && attempt.stop_if_vacant)
+                let can_retry = match attempt.kind {
+                    RenameKind::Replace { stop_if_vacant, conditional } => {
+                        if stop_if_vacant && matches!(fs::symlink_metadata(attempt.to), Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound) {
+                            return Err(RenameFailure::DestinationVacant(e));
+                        }
+                        // Never retry an overwriting rename for conditional (`ifUnchanged`) saves: sleeping
+                        // and re-checking without writer coordination widens the overwrite TOCTOU window.
+                        !(conditional && stop_if_vacant)
+                    }
+                    RenameKind::BackupMove => {
+                        if !should_retry(&e) {
+                            false
+                        } else {
+                            let src_exists = fs::symlink_metadata(attempt.from).is_ok();
+                            let dst_missing = matches!(fs::symlink_metadata(attempt.to), Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound);
+                            src_exists && dst_missing
+                        }
+                    }
+                };
+                if can_retry
                     && should_retry(&e)
                     && let Some(ms) = delays.next()
                 {
@@ -999,72 +1038,76 @@ impl Temporary {
             return Err(MoveAside::Untouched(leftover));
         }
         let file = dir.join("backup.orig");
-        match try_rename(destination, &file, false, false, check, ops) {
+        match try_backup_move(destination, &file, check, ops) {
             Ok(()) => Ok(BackupHolder { dir, file }),
-            Err(RenameFailure::Check { err: check_err, .. }) => {
+            Err(RenameFailure::Check { err: check_err, attempted_rename: false }) => {
                 let _ = ops.remove_dir(&dir);
                 Err(MoveAside::Failed(check_err))
             }
+            Err(RenameFailure::Check { err: check_err, attempted_rename: true }) => {
+                Err(self.recover_move_aside(dir, destination, &file, check_err, true, ops))
+            }
             Err(RenameFailure::Rename(err)) | Err(RenameFailure::DestinationVacant(err)) => {
-                let dst_exists = match fs::symlink_metadata(destination) {
-                    Ok(_) => true,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                    Err(meta_err) => {
-                        return Err(MoveAside::Failed(attach_cleanup_error(
-                            err,
-                            &format!("inspecting {} after move failure also failed ({meta_err})", destination.display()),
-                        )));
-                    }
-                };
-                let bak_exists = match fs::symlink_metadata(&file) {
-                    Ok(_) => true,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                    Err(meta_err) => {
-                        return Err(MoveAside::Failed(attach_cleanup_error(
-                            err,
-                            &format!("inspecting backup {} after move failure also failed ({meta_err})", file.display()),
-                        )));
-                    }
-                };
-                match (dst_exists, bak_exists) {
-                    (true, false) => {
-                        if ops.remove_dir(&dir).is_err() {
-                            return Err(MoveAside::Untouched(Some(dir)));
-                        }
-                        Err(MoveAside::Untouched(None))
-                    }
-                    (false, true) => match ops.restore_no_replace(&file, destination) {
-                        Ok(()) => {
-                            if ops.remove_dir(&dir).is_err() {
-                                return Err(MoveAside::Untouched(Some(dir)));
-                            }
-                            Err(MoveAside::Untouched(None))
-                        }
-                        Err(restore_err) => Err(MoveAside::Failed(attach_cleanup_error(
-                            err,
-                            &format!("restoring the previous file from {} also failed ({restore_err})", file.display()),
-                        ))),
-                    },
-                    (true, true) => Err(MoveAside::Failed(attach_cleanup_error(
-                        err,
-                        &format!("both {} and the backup at {} exist; both copies were preserved", destination.display(), file.display()),
-                    ))),
-                    (false, false) => {
-                        let leftover = if ops.remove_dir(&dir).is_err() { Some(dir) } else { None };
-                        let mut failed = attach_leftover_dir(err, leftover.as_deref());
-                        failed = attach_cleanup_error(
-                            failed,
-                            &format!(
-                                "neither {} nor {} exists; a complete copy was kept at {}",
-                                destination.display(),
-                                file.display(),
-                                self.path.display()
-                            ),
-                        );
-                        self.committed = true;
-                        Err(MoveAside::Failed(failed))
-                    }
-                }
+                Err(self.recover_move_aside(dir, destination, &file, err, false, ops))
+            }
+        }
+    }
+
+    fn recover_move_aside(
+        &mut self,
+        dir: PathBuf,
+        destination: &Path,
+        file: &Path,
+        err: io::Error,
+        preserve_err_on_untouched: bool,
+        ops: &impl SaveOps,
+    ) -> MoveAside {
+        let dst_exists = match fs::symlink_metadata(destination) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(meta_err) => {
+                return MoveAside::Failed(attach_cleanup_error(
+                    err,
+                    &format!("inspecting {} after move failure also failed ({meta_err})", destination.display()),
+                ));
+            }
+        };
+        let bak_exists = match fs::symlink_metadata(file) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(meta_err) => {
+                return MoveAside::Failed(attach_cleanup_error(
+                    err,
+                    &format!("inspecting backup {} after move failure also failed ({meta_err})", file.display()),
+                ));
+            }
+        };
+        let finish_untouched = |err: io::Error, dir: PathBuf| {
+            let leftover = if ops.remove_dir(&dir).is_err() { Some(dir) } else { None };
+            if preserve_err_on_untouched { MoveAside::Failed(attach_leftover_dir(err, leftover.as_deref())) } else { MoveAside::Untouched(leftover) }
+        };
+        match (dst_exists, bak_exists) {
+            (true, false) => finish_untouched(err, dir),
+            (false, true) => match ops.restore_no_replace(file, destination) {
+                Ok(()) => finish_untouched(err, dir),
+                Err(restore_err) => MoveAside::Failed(attach_cleanup_error(
+                    err,
+                    &format!("restoring the previous file from {} also failed ({restore_err})", file.display()),
+                )),
+            },
+            (true, true) => MoveAside::Failed(attach_cleanup_error(
+                err,
+                &format!("both {} and the backup at {} exist; both copies were preserved", destination.display(), file.display()),
+            )),
+            (false, false) => {
+                let leftover = if ops.remove_dir(&dir).is_err() { Some(dir) } else { None };
+                let mut failed = attach_leftover_dir(err, leftover.as_deref());
+                failed = attach_cleanup_error(
+                    failed,
+                    &format!("neither {} nor {} exists; a complete copy was kept at {}", destination.display(), file.display(), self.path.display()),
+                );
+                self.committed = true;
+                MoveAside::Failed(failed)
             }
         }
     }
@@ -1474,7 +1517,7 @@ mod tests {
         let checks = Cell::new(0usize);
         let mut sleeps = Vec::new();
         retry_rename_with(
-            RenameAttempt { from: &from, to: &to, stop_if_vacant: true, conditional: false, delays_ms: &[15, 30, 60] },
+            RenameAttempt { from: &from, to: &to, kind: RenameKind::Replace { stop_if_vacant: true, conditional: false }, delays_ms: &[15, 30, 60] },
             |e| is_transient_rename_error(true, e),
             |src, dst| {
                 let n = attempts.get();
@@ -1503,7 +1546,7 @@ mod tests {
         fs::write(&from, b"Newest.").unwrap();
         let checks = Cell::new(0usize);
         let err = retry_rename_with(
-            RenameAttempt { from: &from, to: &to, stop_if_vacant: true, conditional: false, delays_ms: &[15, 30, 60] },
+            RenameAttempt { from: &from, to: &to, kind: RenameKind::Replace { stop_if_vacant: true, conditional: false }, delays_ms: &[15, 30, 60] },
             |e| is_transient_rename_error(true, e),
             |_, _| Err(io::Error::from_raw_os_error(33)), // ERROR_LOCK_VIOLATION
             |_| {
@@ -1520,7 +1563,7 @@ mod tests {
         // Conditional overwrites fail closed on transient rename errors without retrying.
         let cond_attempts = Cell::new(0usize);
         let cond_err = retry_rename_with(
-            RenameAttempt { from: &from, to: &to, stop_if_vacant: true, conditional: true, delays_ms: &[15, 30, 60] },
+            RenameAttempt { from: &from, to: &to, kind: RenameKind::Replace { stop_if_vacant: true, conditional: true }, delays_ms: &[15, 30, 60] },
             |e| is_transient_rename_error(true, e),
             |_, _| {
                 cond_attempts.set(cond_attempts.get() + 1);
@@ -1905,11 +1948,6 @@ mod tests {
                 if to == self.destination && to.exists() {
                     return Err(io::Error::from(io::ErrorKind::PermissionDenied));
                 }
-                if from == self.destination {
-                    let _ = fs::remove_file(from);
-                    fs::create_dir(to)?;
-                    return Ok(());
-                }
                 fs::rename(from, to)
             }
             fn create_dir(&self, path: &Path) -> io::Result<()> {
@@ -1925,6 +1963,11 @@ mod tests {
                 RealOps.hard_link(from, to)
             }
             fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if from == self.destination {
+                    let _ = fs::remove_file(from);
+                    fs::create_dir(to)?;
+                    return Ok(());
+                }
                 if self.fail_rollback && to == self.destination {
                     return Err(io::Error::from(io::ErrorKind::PermissionDenied));
                 }
@@ -1977,12 +2020,6 @@ mod tests {
                 if to == self.destination && to.exists() {
                     return Err(io::Error::from(io::ErrorKind::PermissionDenied));
                 }
-                if from == self.destination {
-                    let _ = fs::remove_file(from);
-                    fs::create_dir(to)?;
-                    fs::write(to.join("inner.txt"), b"keep me")?;
-                    return Ok(());
-                }
                 fs::rename(from, to)
             }
             fn create_dir(&self, path: &Path) -> io::Result<()> {
@@ -1998,6 +2035,12 @@ mod tests {
                 RealOps.hard_link(from, to)
             }
             fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if from == self.destination {
+                    let _ = fs::remove_file(from);
+                    fs::create_dir(to)?;
+                    fs::write(to.join("inner.txt"), b"keep me")?;
+                    return Ok(());
+                }
                 RealOps.restore_no_replace(from, to)
             }
         }
@@ -2038,15 +2081,6 @@ mod tests {
                 if to == self.destination && to.exists() {
                     return Err(io::Error::from(io::ErrorKind::PermissionDenied));
                 }
-                if from == self.destination {
-                    if self.leave_both {
-                        fs::rename(from, to)?;
-                        fs::write(from, b"Concurrent 2.")?;
-                    } else {
-                        fs::rename(from, to)?;
-                    }
-                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-                }
                 RealOps.rename(from, to)
             }
             fn create_dir(&self, path: &Path) -> io::Result<()> {
@@ -2062,7 +2096,20 @@ mod tests {
                 RealOps.hard_link(from, to)
             }
             fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if from == self.destination {
+                    RealOps.restore_no_replace(from, to)?;
+                    if self.leave_both {
+                        fs::write(from, b"Concurrent 2.")?;
+                    }
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
                 RealOps.restore_no_replace(from, to)
+            }
+            fn rename_retry_delays_ms(&self) -> &'static [u64] {
+                &[0, 0]
+            }
+            fn is_retryable_rename_error(&self, e: &io::Error) -> bool {
+                is_transient_rename_error(true, e)
             }
         }
 
@@ -2101,7 +2148,26 @@ mod tests {
         fs::write(&path, b"Readonly original.").unwrap();
         let fp = fingerprint_file(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
-        assert!(verify_backup_unchanged(&path, fp).unwrap());
+
+        let writable_blocked = matches!(OpenOptions::new().read(true).write(true).open(&path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied);
+        let readonly_lock_err = if writable_blocked {
+            let ro_file = File::open(&path).unwrap();
+            match ro_file.try_lock() {
+                Ok(()) => None,
+                Err(fs::TryLockError::Error(e)) => Some(e),
+                Err(fs::TryLockError::WouldBlock) => panic!("unexpected lock contention on fresh readonly file"),
+            }
+        } else {
+            None
+        };
+        match readonly_lock_err {
+            None => assert!(verify_backup_unchanged(&path, fp).unwrap()),
+            Some(lock_err) => {
+                let verify_err = verify_backup_unchanged(&path, fp).unwrap_err();
+                assert_eq!(verify_err.kind(), lock_err.kind());
+                assert_eq!(verify_err.raw_os_error(), lock_err.raw_os_error());
+            }
+        }
     }
 
     #[test]
@@ -2112,10 +2178,6 @@ mod tests {
         impl SaveOps for VanishOnMoveOps {
             fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
                 if to == self.destination && to.exists() {
-                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-                }
-                if from == self.destination {
-                    let _ = fs::remove_file(from);
                     return Err(io::Error::from(io::ErrorKind::PermissionDenied));
                 }
                 RealOps.rename(from, to)
@@ -2133,6 +2195,10 @@ mod tests {
                 RealOps.hard_link(from, to)
             }
             fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if from == self.destination {
+                    let _ = fs::remove_file(from);
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
                 RealOps.restore_no_replace(from, to)
             }
         }
@@ -2211,5 +2277,178 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path).unwrap(), b"Changed concurrently!");
+    }
+
+    #[test]
+    fn backup_move_retry_inspects_both_names_and_recovers_after_retry_check_failure() {
+        use std::cell::Cell;
+
+        #[derive(Debug)]
+        struct SentinelCheckErr;
+        impl std::fmt::Display for SentinelCheckErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("sentinel retry check error")
+            }
+        }
+        impl std::error::Error for SentinelCheckErr {}
+
+        // 1. BackupMove retries only while `from` exists and `to` is absent, never overwriting an existing backup.
+        let d_retry = Scratch::new();
+        let from_r = d_retry.target();
+        let to_r = d_retry.0.join("backup.orig");
+        fs::write(&from_r, b"Original backup.").unwrap();
+        let attempts = Cell::new(0usize);
+        let err = retry_rename_with(
+            RenameAttempt { from: &from_r, to: &to_r, kind: RenameKind::BackupMove, delays_ms: &[0, 0] },
+            |e| is_transient_rename_error(true, e),
+            |src, dst| {
+                attempts.set(attempts.get() + 1);
+                fs::rename(src, dst)?;
+                fs::write(src, b"Concurrent replacement.")?;
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            },
+            |_| Ok(()),
+            |_| panic!("must not sleep and retry once backup exists"),
+        )
+        .unwrap_err();
+        assert_eq!(attempts.get(), 1);
+        assert!(matches!(err, RenameFailure::Rename(_)));
+        assert_eq!(fs::read(&to_r).unwrap(), b"Original backup.");
+        assert_eq!(fs::read(&from_r).unwrap(), b"Concurrent replacement.");
+
+        // 2. RenameFailure::Check with attempted_rename=true restores original, reports unrecoverable backup, or keeps staged copy.
+        struct RetryCheckAfterMoveOps {
+            destination: PathBuf,
+            fail_restore: bool,
+        }
+        impl SaveOps for RetryCheckAfterMoveOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.destination && to.exists() {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                RealOps.rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if from == self.destination {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                if self.fail_restore && to == self.destination {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                RealOps.restore_no_replace(from, to)
+            }
+            fn rename_retry_delays_ms(&self) -> &'static [u64] {
+                &[0]
+            }
+            fn is_retryable_rename_error(&self, e: &io::Error) -> bool {
+                e.kind() == io::ErrorKind::PermissionDenied
+            }
+        }
+
+        // Case A: destination moved to backup during retry sleep, retry check fails -> restores original and discards staged copy.
+        let d_a = Scratch::new();
+        let path_a = d_a.target();
+        fs::write(&path_a, b"Original A.").unwrap();
+        let temp_a = prepared(&path_a, b"Staged A.");
+        let staged_a = temp_a.path.clone();
+        let checks_a = Cell::new(0usize);
+        let mut ops_a = RetryCheckAfterMoveOps { destination: path_a.clone(), fail_restore: false };
+        let err_a = temp_a
+            .commit_with_ops(
+                &path_a,
+                FallbackPolicy::ReplaceOnly,
+                false,
+                &mut |_| {
+                    let n = checks_a.get();
+                    checks_a.set(n + 1);
+                    if n == 3 {
+                        let backup_dir = fs::read_dir(&d_a.0).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
+                        fs::rename(&path_a, backup_dir.join("backup.orig")).unwrap();
+                        return Err(io::Error::other(SentinelCheckErr));
+                    }
+                    Ok(())
+                },
+                &mut ops_a,
+            )
+            .unwrap_err();
+        assert_eq!(checks_a.get(), 4);
+        assert!(has_error::<SentinelCheckErr>(&err_a), "{err_a}");
+        assert_eq!(fs::read(&path_a).unwrap(), b"Original A.");
+        assert!(!staged_a.exists());
+        assert_eq!(fs::read_dir(&d_a.0).unwrap().count(), 1);
+
+        // Case B: restore fails after retry check fails -> preserves backup, reports backup.orig, preserves SentinelCheckErr.
+        let d_b = Scratch::new();
+        let path_b = d_b.target();
+        fs::write(&path_b, b"Original B.").unwrap();
+        let checks_b = Cell::new(0usize);
+        let mut ops_b = RetryCheckAfterMoveOps { destination: path_b.clone(), fail_restore: true };
+        let err_b = prepared(&path_b, b"Staged B.")
+            .commit_with_ops(
+                &path_b,
+                FallbackPolicy::ReplaceOnly,
+                false,
+                &mut |_| {
+                    let n = checks_b.get();
+                    checks_b.set(n + 1);
+                    if n == 3 {
+                        let backup_dir = fs::read_dir(&d_b.0).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
+                        fs::rename(&path_b, backup_dir.join("backup.orig")).unwrap();
+                        return Err(io::Error::other(SentinelCheckErr));
+                    }
+                    Ok(())
+                },
+                &mut ops_b,
+            )
+            .unwrap_err();
+        assert_eq!(checks_b.get(), 4);
+        assert!(has_error::<SentinelCheckErr>(&err_b), "{err_b}");
+        assert!(err_b.to_string().contains("backup.orig"), "{err_b}");
+        assert!(!path_b.exists());
+        let backup_dir_b = fs::read_dir(&d_b.0).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
+        assert_eq!(fs::read(backup_dir_b.join("backup.orig")).unwrap(), b"Original B.");
+
+        // Case C: destination vanished during retry sleep -> preserves staged copy and SentinelCheckErr.
+        let d_c = Scratch::new();
+        let path_c = d_c.target();
+        fs::write(&path_c, b"Original C.").unwrap();
+        let temp_c = prepared(&path_c, b"Staged C.");
+        let staged_c = temp_c.path.clone();
+        let checks_c = Cell::new(0usize);
+        let mut ops_c = RetryCheckAfterMoveOps { destination: path_c.clone(), fail_restore: false };
+        let err_c = temp_c
+            .commit_with_ops(
+                &path_c,
+                FallbackPolicy::ReplaceOnly,
+                false,
+                &mut |_| {
+                    let n = checks_c.get();
+                    checks_c.set(n + 1);
+                    if n == 3 {
+                        fs::remove_file(&path_c).unwrap();
+                        return Err(io::Error::other(SentinelCheckErr));
+                    }
+                    Ok(())
+                },
+                &mut ops_c,
+            )
+            .unwrap_err();
+        assert_eq!(checks_c.get(), 4);
+        assert!(has_error::<SentinelCheckErr>(&err_c), "{err_c}");
+        assert!(err_c.to_string().contains("a complete copy was kept at"), "{err_c}");
+        assert!(staged_c.exists());
+        assert_eq!(fs::read(&staged_c).unwrap(), b"Staged C.");
     }
 }
