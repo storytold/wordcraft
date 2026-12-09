@@ -3818,21 +3818,84 @@ fn backspace_on_one_selected_cell_of_a_one_row_or_one_column_table_clears_it() {
     }
 }
 
-/// #1670: smart quotes in Hebrew follow the characters around the quote in logical order, as
-/// Word does (Word for Mac 16.113.4): an opening “ after a space or at the start, a closing ”
-/// after a letter, and ” inside an acronym (צה"ל), not gershayim; ' after a letter is ’.
+/// #1670: smart quotes in a right-to-left paragraph mirror, as CLDR's `ar` and `ur` locales give
+/// it: `”` opens (on the right of the word) and `“` closes. Which one opens still follows the
+/// characters around the quote in logical order. CLDR's `he` gives `”` at both ends; the
+/// paragraph's direction alone cannot tell Hebrew from Arabic, so Hebrew gets the mirrored pair
+/// too. The single quote keeps ‘ and ’, because the same mark is the apostrophe and the Hebrew
+/// geresh (`ג'ירפה`).
 #[test]
-fn smart_quotes_in_hebrew_use_logical_order() {
+fn smart_quotes_in_right_to_left_paragraphs_mirror() {
     let bidi = |s: &Session| s.doc.body.iter().filter_map(|b| b.as_para()).next().and_then(|p| p.props.bidi);
     let s = typed("הוא אמר \"שלום\" לי");
     assert_eq!(bidi(&s), Some(true), "a right-to-left paragraph");
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "הוא אמר “שלום” לי");
-    let s = typed("\"שלום\"");
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "“שלום”");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "הוא אמר ”שלום“ לי");
+    let s = typed("שלום \"שלום\"");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "שלום ”שלום“");
+    // Gershayim typed as a straight quote take the closing double of the paragraph's direction.
     let s = typed("צה\"ל ");
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "צה”ל ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "צה“ל ");
+    // A geresh stays ’, not the mirrored ‘.
     let s = typed("ג'ירפה 'כן'");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "ג’ירפה ‘כן’");
+    // A pair typed while the paragraph's direction is still undecided stays a pair: the first
+    // quote cannot know that the first letter will make the paragraph right to left.
+    let s = typed("\"שלום\"");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "“שלום”");
+    // A single quote nests inside a double quote by that quote's open role, not by its shape or
+    // the paragraph's direction: both openers typed before the direction was settled.
+    let mut s = typed("\"שלום\"");
+    run(&mut s, "select.range", json!({"anchor": wordcraft_doc::Pos::body(0, 3), "focus": wordcraft_doc::Pos::body(0, 3)}));
+    typ(&mut s, "'");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "“‘שלום”");
+    let mut s = super::s();
+    run(&mut s, "para.rtl", json!({}));
+    typ(&mut s, "\"שלום\"");
+    run(&mut s, "select.range", json!({"anchor": wordcraft_doc::Pos::body(0, 3), "focus": wordcraft_doc::Pos::body(0, 3)}));
+    typ(&mut s, "'");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "”‘שלום“");
+    // After the closing double quote of a pair, a single quote closes.
+    let mut s = super::s();
+    run(&mut s, "para.rtl", json!({}));
+    typ(&mut s, "\"שלום\"'");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "”שלום“’");
+    // A closing double can share its shape with an earlier opener that is still unmatched: the
+    // single quote after it still closes.
+    let mut s = super::s();
+    run(&mut s, "document.setText", json!({"text": "“ ”hi“"}));
+    run(&mut s, "para.rtl", json!({}));
+    run(&mut s, "select.range", json!({"anchor": wordcraft_doc::Pos::body(0, 12), "focus": wordcraft_doc::Pos::body(0, 12)}));
+    typ(&mut s, "'");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "“ ”hi“’");
+}
+
+/// #1670: a paragraph whose direction is set before the quote is typed — a right-to-left
+/// document, style or paragraph — mirrors from the first quote, so an Arabic quotation opens with
+/// the mark that shows on its right.
+#[test]
+fn smart_quotes_in_a_paragraph_set_right_to_left_mirror_from_the_first_quote() {
+    let mut one = s();
+    run(&mut one, "para.rtl", json!({}));
+    typ(&mut one, "\"سلوك\"");
+    assert_eq!(one.doc.plain_text(StoryRef::Body), "”سلوك“");
+    let mut two = s();
+    run(&mut two, "para.rtl", json!({}));
+    typ(&mut two, "\"أفعال\" أو \"سلوك\"");
+    assert_eq!(two.doc.plain_text(StoryRef::Body), "”أفعال“ أو ”سلوك“");
+}
+
+/// The same in Arabic, whose double quotes are the reported case: `”` opens and `“` closes, so
+/// the quote on the right of the word opens and the one on the left closes.
+#[test]
+fn smart_quotes_in_arabic_mirror_for_right_to_left() {
+    let s = typed("قال \"إن العلم نور\" ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "قال ”إن العلم نور“ ");
+    // Two pairs in one paragraph, and a quote after the Arabic comma.
+    let s = typed("لكن البكاء \"سلوك\" أو \"أفعال فطريّة\"، ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "لكن البكاء ”سلوك“ أو ”أفعال فطريّة“، ");
+    // A left-to-right paragraph keeps the left-to-right pair.
+    let s = typed("he said \"hello\"");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "He said “hello”");
 }
 
 /// #1923: Turkish and Azerbaijani case mapping (i↔İ, ı↔I) in AutoCorrect, checked against Word
