@@ -76,6 +76,9 @@ pub struct FileText {
     /// The text a save wrote by writing the document out again ([`rewrite`]): it no longer
     /// stands for the document, but still holds the front matter and comments to carry.
     rewritten: Option<String>,
+    /// The file's front matter, when none of the above holds the file's text (too long for the
+    /// view, or not UTF-8), so a save still puts it back first (#9455).
+    front: Option<String>,
 }
 
 impl FileText {
@@ -84,7 +87,8 @@ impl FileText {
     pub fn from_bytes(bytes: &[u8]) -> Self {
         let keep = !bytes.is_empty() && bytes.len() <= MAX_SOURCE_BYTES;
         let saved = keep.then(|| std::str::from_utf8(bytes).ok()).flatten().map(str::to_string);
-        Self { saved, ..Self::default() }
+        let front = if saved.is_some() { None } else { front_matter_of(bytes) };
+        Self { saved, front, ..Self::default() }
     }
 
     /// The text just written to the file, which is the file's own text now.
@@ -101,6 +105,18 @@ impl FileText {
     pub fn is_empty(&self) -> bool {
         self.saved.is_none() && self.latest.is_none()
     }
+}
+
+/// The front matter at the start of a Markdown file's `bytes`, which may be only its head, read
+/// as the file is: UTF-8 (a character the head cuts off left out), else the encoding it looks like.
+fn front_matter_of(bytes: &[u8]) -> Option<String> {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => std::borrow::Cow::Borrowed(text),
+        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&bytes[..e.valid_up_to()]),
+        Err(_) => std::borrow::Cow::Owned(crate::io::decode_text(bytes)),
+    };
+    let front = wordcraft_formats::markdown::split_front_matter(&text).0;
+    (!front.is_empty()).then(|| front.to_string())
 }
 
 /// The kept text that stands for the document as it is, if one does: the latest first.
@@ -135,7 +151,12 @@ pub(crate) fn rewrite(s: &Session, doc: &Document, path: &std::path::Path) -> Op
     if !is_markdown_file(path) {
         return None;
     }
-    let kept = [&s.md_file.latest, &s.md_file.saved, &s.md_file.rewritten].into_iter().find_map(Option::as_deref)?;
+    let kept = [&s.md_file.latest, &s.md_file.saved, &s.md_file.rewritten].into_iter().find_map(Option::as_deref);
+    let Some(kept) = kept else {
+        // The file's text is not kept, but its front matter is.
+        let front = s.md_file.front.as_deref()?;
+        return Some(rewrite_with(s, doc, front, "", &[]));
+    };
     let (front, body) = wordcraft_formats::markdown::split_front_matter(kept);
     let comments = block_comments(body);
     if front.is_empty() && comments.is_empty() {
@@ -152,6 +173,11 @@ fn rewrite_with(s: &Session, doc: &Document, front: &str, body: &str, comments: 
         wordcraft_formats::markdown::export(&part)
     };
     let mut out = String::from(front);
+    // A closing delimiter at the very end of the file still ends its line.
+    if !front.is_empty() && !front.ends_with('\n') {
+        out.push('\n');
+    }
+    let front_end = out.len();
     if comments.is_empty() {
         out.push_str(&export(&doc.body)?);
         return Ok(out);
@@ -185,13 +211,13 @@ fn rewrite_with(s: &Session, doc: &Document, front: &str, body: &str, comments: 
     for (&(start, end), &k) in comments.iter().zip(&before) {
         let to = at(k).max(done);
         if to > done {
-            push_part(&mut out, front.len(), &export(&new[done..to])?);
+            push_part(&mut out, front_end, &export(&new[done..to])?);
             done = to;
         }
-        push_part(&mut out, front.len(), &body[start..end]);
+        push_part(&mut out, front_end, &body[start..end]);
     }
     if done < new.len() {
-        push_part(&mut out, front.len(), &export(&new[done..])?);
+        push_part(&mut out, front_end, &export(&new[done..])?);
     }
     Ok(out)
 }
@@ -241,8 +267,10 @@ fn block_comments(text: &str) -> Vec<(usize, usize)> {
             }
             continue;
         }
-        if indent <= 3 && (run(b'`') >= 3 || run(b'~') >= 3) {
-            let c = if run(b'`') >= 3 { b'`' } else { b'~' };
+        // A backtick fence's info string has no backtick, or the line is not a fence.
+        let backticks = run(b'`') >= 3 && !rest[run(b'`')..].contains('`');
+        if indent <= 3 && (backticks || run(b'~') >= 3) {
+            let c = if backticks { b'`' } else { b'~' };
             fence = Some((c, run(c)));
             continue;
         }

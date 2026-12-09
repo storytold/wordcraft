@@ -19,7 +19,7 @@ fn notes() -> String {
 
 struct Scratch(PathBuf);
 impl Scratch {
-    fn new(text: &str) -> Self {
+    fn new(text: impl AsRef<[u8]>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!("wordcraft-md-kept-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir(&dir).unwrap();
@@ -61,7 +61,7 @@ fn save(s: &mut Session) {
 
 #[test]
 fn front_matter_is_not_document_text() {
-    let file = Scratch::new(&notes());
+    let file = Scratch::new(notes());
     let s = file.open();
     let text = body_text(&s);
     assert!(!text.contains("title") && !text.contains("status"), "{text}");
@@ -70,7 +70,7 @@ fn front_matter_is_not_document_text() {
 
 #[test]
 fn an_edited_file_keeps_its_front_matter_and_comments_where_they_were() {
-    let file = Scratch::new(&notes());
+    let file = Scratch::new(notes());
     let mut s = file.open();
     caret_at(&mut s, "A paragraph to edit.");
     s.run("text.insert", &json!({"text": "Edited. "})).unwrap();
@@ -119,4 +119,49 @@ fn a_rule_at_the_start_is_still_a_rule() {
     let file = Scratch::new("---\ntitle: Unclosed\n");
     let s = file.open();
     assert!(body_text(&s).contains("Unclosed"), "{}", body_text(&s));
+}
+
+#[test]
+fn front_matter_closed_at_the_end_of_the_file_stays_front_matter() {
+    // The closing `---` has no line break after it.
+    let file = Scratch::new("---\ntitle: Keep\n---");
+    let mut s = file.open();
+    caret_at(&mut s, "");
+    s.run("text.insert", &json!({"text": "One"})).unwrap();
+    save(&mut s);
+    let written = file.read();
+    assert!(written.starts_with("---\ntitle: Keep\n---\n"), "{written}");
+    let s = file.open();
+    let text = body_text(&s);
+    assert!(text.contains("One") && !text.contains("title"), "{text}");
+}
+
+#[test]
+fn a_comment_after_a_line_that_only_looks_like_a_fence_is_kept() {
+    // A backtick in its info string makes it a paragraph, not the start of a code block.
+    let file = Scratch::new("```not`a-fence\n\n<!-- keep -->\n\nPara.\n");
+    let mut s = file.open();
+    caret_at(&mut s, "Para.");
+    s.run("text.insert", &json!({"text": "Edited. "})).unwrap();
+    save(&mut s);
+    let written = file.read();
+    assert!(written.contains("Edited. ") && written.contains("<!-- keep -->"), "{written}");
+}
+
+#[test]
+fn front_matter_is_kept_when_the_file_text_is_not() {
+    // Not UTF-8, or longer than the view takes: the file's text is not kept to write back, but
+    // its front matter is.
+    let legacy = b"---\ntitle: Legacy\n---\n\nCaf\xe9 au lait.\n".to_vec();
+    let long = format!("---\ntitle: Long\n---\n\n{}", "A line of the long file.\n\n".repeat(2 * 1024 * 1024 / 20)).into_bytes();
+    for (text, front) in [(legacy, "---\ntitle: Legacy\n---\n"), (long, "---\ntitle: Long\n---\n")] {
+        let file = Scratch::new(&text);
+        let mut s = file.open();
+        assert!(!body_text(&s).contains("title"), "front matter is not document text");
+        caret_at(&mut s, "");
+        s.run("text.insert", &json!({"text": "Edited. "})).unwrap();
+        save(&mut s);
+        let written = file.read();
+        assert!(written.starts_with(front) && written.contains("Edited. "), "{}", written.chars().take(200).collect::<String>());
+    }
 }
