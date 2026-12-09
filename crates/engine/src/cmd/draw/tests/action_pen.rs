@@ -62,7 +62,7 @@ fn scratch(tag: &str) -> std::path::PathBuf {
 }
 
 /// Save the document, open it again, and check the text and that no ink came along.
-fn round_trip(s: &mut Session, tag: &str, expect: &str) {
+fn round_trip(s: &mut Session, tag: &str, expect: &str) -> Session {
     let dir = scratch(tag);
     let path = dir.join("gesture.docx");
     s.run("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
@@ -71,6 +71,7 @@ fn round_trip(s: &mut Session, tag: &str, expect: &str) {
     assert_eq!(opened.doc.plain_text(StoryRef::Body), expect, "{tag}: the saved file keeps the gesture's text");
     assert!(super::ink(&opened).is_empty(), "{tag}: no ink is left in the saved file");
     let _ = std::fs::remove_dir_all(&dir);
+    opened
 }
 
 fn word_offsets(s: &Session) -> (usize, usize) {
@@ -99,8 +100,9 @@ fn circle_select_is_a_normal_selection_formatting_uses() {
     assert!(!s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().runs.iter().any(|r| r.props.bold == Some(true)));
     s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
     s.run("format.bold", &json!({})).unwrap();
-    round_trip(&mut s, "circle", "alpha beta gamma");
-    let bold: usize = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().runs.iter().filter(|r| r.props.bold == Some(true)).map(|r| r.len).sum();
+    let reopened = round_trip(&mut s, "circle", "alpha beta gamma");
+    let bold: usize =
+        reopened.doc.para(StoryRef::Body, &Path::top(0)).unwrap().runs.iter().filter(|r| r.props.bold == Some(true)).map(|r| r.len).sum();
     assert_eq!(bold, 5, "the saved selection's formatting is still there");
 }
 
@@ -318,6 +320,7 @@ fn tracked_gestures_record_revisions() {
     let x = (c[1].right() + c[2].x) / 2.0;
     let split = down(x, c[0].y - 1.0, c[0].bottom() + 1.0);
     s.run("draw.actionPenStroke", &json!({"page": 0, "points": split})).unwrap();
+    assert_eq!(s.doc.final_text(StoryRef::Body), " b eta gamma", "the tracked split inserts a space");
     assert!(!s.doc.revisions.is_empty(), "the split's space is a revision");
     s.run("review.rejectAll", &json!({})).unwrap();
     assert_eq!(s.doc.final_text(StoryRef::Body), " beta gamma", "rejecting the split takes the space out");

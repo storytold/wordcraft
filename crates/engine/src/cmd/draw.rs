@@ -438,6 +438,15 @@ fn next_order(s: &Session) -> u32 {
 
 /// Draw an ink stroke through page points.
 fn stroke(s: &mut Session, v: &Value) -> CmdResult {
+    stroke_with_shape_conversion(s, v, true)
+}
+
+/// Draw a stroke without consulting the user's Ink to Shape setting.
+pub(super) fn stroke_ink_only(s: &mut Session, v: &Value) -> CmdResult {
+    stroke_with_shape_conversion(s, v, false)
+}
+
+fn stroke_with_shape_conversion(s: &mut Session, v: &Value, allow_shape_conversion: bool) -> CmdResult {
     let (page, layout) = page_param(s, v)?;
     let tool = match p::str(v, "tool") {
         Some(t) => InkTool::parse(t).ok_or_else(|| CmdError::Params("`tool` is pen, pencil or highlighter".into()))?,
@@ -483,7 +492,7 @@ fn stroke(s: &mut Session, v: &Value) -> CmdResult {
     let at = place(s, &layout, obj, page, (fx, fy), (first[0], first[1]))?;
     // Ink to Shape: a stroke that looks like a shape becomes it, and a line and a head drawn as two
     // strokes become one arrow (in the same undo step).
-    let (at, shape, rect) = if s.view.draw.ink_to_shape && tool != InkTool::Highlighter {
+    let (at, shape, rect) = if allow_shape_conversion && s.view.draw.ink_to_shape && tool != InkTool::Highlighter {
         match pair_with_neighbour(s, page, &at)? {
             Some(arrow) => {
                 // The arrow is the line drawn earlier (or just now): its frame, not the stroke's.

@@ -103,6 +103,9 @@ pub struct CharBox {
     pub end: usize,
     /// Its box on the page, points.
     pub rect: Rect,
+    /// Caret x coordinates retain their logical start/end association in bidirectional text.
+    pub start_x: f32,
+    pub end_x: f32,
     /// The character at `pos` (the object character for a picture, field or equation).
     pub ch: char,
 }
@@ -193,7 +196,7 @@ impl RowBox {
     fn pos_at(&self, x: f32) -> Option<Pos> {
         let mut best: Option<(Pos, f32)> = None;
         for c in &self.cells {
-            for (off, cx) in [(c.pos.off, c.rect.x), (c.end, c.rect.right())] {
+            for (off, cx) in [(c.pos.off, c.start_x), (c.end, c.end_x)] {
                 let d = (cx - x).abs();
                 if best.as_ref().is_none_or(|(_, bd)| d < *bd) {
                     best = Some((Pos { off, ..c.pos.clone() }, d));
@@ -218,7 +221,17 @@ impl PageText {
     /// The position nearest page point (x, y): the line whose band is nearest, then its nearest
     /// caret edge.
     pub fn hit(&self, x: f32, y: f32) -> Option<Pos> {
-        let row = self.rows.iter().filter(|r| !r.cells.is_empty()).min_by(|a, b| band_distance(y, a).total_cmp(&band_distance(y, b)))?;
+        const TOL: f32 = 8.0;
+        let row = self
+            .rows
+            .iter()
+            .filter(|r| !r.cells.is_empty())
+            .filter(|r| {
+                x >= r.cells.iter().map(|c| c.rect.x).fold(f32::INFINITY, f32::min) - TOL
+                    && x <= r.cells.iter().map(|c| c.rect.right()).fold(f32::NEG_INFINITY, f32::max) + TOL
+                    && band_distance(y, r) <= TOL
+            })
+            .min_by(|a, b| band_distance(y, a).total_cmp(&band_distance(y, b)))?;
         row.pos_at(x)
     }
 
@@ -672,8 +685,7 @@ fn join_gap(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
 
 /// The range of characters the stroke crosses: from the first crossed character to the last.
 fn crossed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
-    let mut lo: Option<Pos> = None;
-    let mut hi: Option<Pos> = None;
+    let mut hits: Vec<(Pos, usize)> = Vec::new();
     for row in &text.rows {
         for c in &row.cells {
             if c.ch.is_whitespace() || c.rect.w <= 0.0 {
@@ -682,19 +694,26 @@ fn crossed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
             // Inset so a stroke running along a line's edge doesn't count every character.
             let r = c.rect.inset(c.rect.w * 0.1, c.rect.h * 0.25, c.rect.w * 0.1, c.rect.h * 0.25);
             let hit = p.windows(2).filter_map(|w| Some((w.first()?, w.get(1)?))).any(|(a, b)| seg_hits_rect(*a, *b, &r));
-            if !hit {
-                continue;
-            }
-            if lo.as_ref().is_none_or(|l| c.pos < *l) {
-                lo = Some(c.pos.clone());
-            }
-            let end = Pos { off: c.end, ..c.pos.clone() };
-            if hi.as_ref().is_none_or(|h| end > *h) {
-                hi = Some(end);
+            if hit {
+                hits.push((c.pos.clone(), c.end));
             }
         }
     }
-    let (a, b) = (lo?, hi?);
+    hits.sort_by(|a, b| a.0.cmp(&b.0));
+    let first = hits.first()?.0.clone();
+    let last = hits.last()?;
+    // Don't turn separated marks into one deletion spanning untouched characters.
+    for row in &text.rows {
+        for c in &row.cells {
+            if c.ch.is_whitespace() || c.rect.w <= 0.0 {
+                continue;
+            }
+            if c.pos >= first && c.pos < last.0 && !hits.iter().any(|(p, end)| *p == c.pos && *end == c.end) {
+                return None;
+            }
+        }
+    }
+    let (a, b) = (first, Pos { off: last.1, ..last.0.clone() });
     (a < b).then_some((a, b))
 }
 
@@ -786,8 +805,42 @@ fn page_text_in(s: &Session, layout: &DocLayout, page: usize, band: Option<(f32,
             let Some(ch) = seg.chars().next() else { continue };
             let (left, right) = (x.min(*nx), x.max(*nx));
             let rect = Rect::new(line.x + left, line.top, right - left, (line.bottom - line.top).max(1.0));
-            row.cells.push(CharBox { pos: Pos { story: line.story, path: line.path.clone(), off: *off }, end: *next, rect, ch });
+            row.cells.push(CharBox {
+                pos: Pos { story: line.story, path: line.path.clone(), off: *off },
+                end: *next,
+                rect,
+                start_x: line.x + *x,
+                end_x: line.x + *nx,
+                ch,
+            });
             cells += 1;
+        }
+        // A wrapped line intentionally has no keyboard caret stop after its last grapheme.
+        // Still map that visible cluster for strike-through hit testing.
+        if row.cells.len() < MAX_ROW_CELLS
+            && cells < MAX_CELLS
+            && let Some(placed_line) = line.para.lines.get(line.li)
+            && placed_line.end == wordcraft_layout::LineEnd::Wrap
+            && let Some(cluster) = placed_line.c1.checked_sub(1).and_then(|k| line.para.clusters.get(k))
+            && cluster.end > cluster.start
+            && let Some(seg) = para.text.get(cluster.start..cluster.end)
+            && let Some(ch) = seg.chars().next()
+            && let Some((left, right)) = line.para.x_spans(line.li, cluster.start, cluster.end).first().copied()
+        {
+            let rect = Rect::new(line.x + left.min(right), line.top, (right - left).abs(), (line.bottom - line.top).max(1.0));
+            if !row.cells.iter().any(|c| c.pos.off == cluster.start) {
+                let start_x = line.para.x_of(line.li, cluster.start).unwrap_or(line.x + left);
+                let end_x = line.x + if (start_x - (line.x + left)).abs() < (start_x - (line.x + right)).abs() { right } else { left };
+                row.cells.push(CharBox {
+                    pos: Pos { story: line.story, path: line.path.clone(), off: cluster.start },
+                    end: cluster.end,
+                    rect,
+                    start_x,
+                    end_x,
+                    ch,
+                });
+                cells += 1;
+            }
         }
         if !row.cells.is_empty() {
             text.rows.push(row);
@@ -840,11 +893,11 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
     let (page, layout) = super::page_param(s, v)?;
     let pg = layout.pages.get(page).ok_or_else(|| CmdError::Params(format!("no page {page}")))?;
     let (pw, ph) = (pg.w.max(1.0), pg.h.clamp(1.0, 1.0e5));
-    let pts = super::points_param(v, MAX_GESTURE_POINTS, pw, ph)?;
+    let pts = super::points_param(v, MAX_GESTURE_POINTS.saturating_mul(8), pw, ph)?;
     let text = text_for_stroke(s, &layout, page, &pts);
     let Some(gesture) = classify(&pts, &text) else {
         // Unrecognised (or too small): it stays ink. One undo step with the rest of the stroke.
-        let mut out = super::stroke(s, v)?;
+        let mut out = super::stroke_ink_only(s, v)?;
         if let Some(o) = out.as_object_mut() {
             o.insert("gesture".into(), Value::from("ink"));
         }
@@ -920,6 +973,8 @@ mod tests {
                     pos: Pos { story: StoryRef::Body, path: path.clone(), off: i },
                     end: i + ch.len_utf8(),
                     rect: Rect::new(x, top, 10.0, 12.0),
+                    start_x: x,
+                    end_x: x + 10.0,
                     ch,
                 });
             }
