@@ -748,6 +748,195 @@ fn list_label_after_leading_page_break_uses_its_text_lines_alignment() {
     }
 }
 
+#[test]
+fn list_label_after_leading_page_break_places_label_and_text_like_the_first_line() {
+    crate::test_fonts();
+    use wordcraft_doc::numbering::{Level, LevelSuffix};
+
+    let make = |rtl: bool, text: &str, page_break: bool, setup_level: &dyn Fn(&mut Level)| {
+        let contents = if page_break { format!("\u{000C}{text}") } else { text.to_string() };
+        let mut d = doc_of(&[("Before", false), (&contents, rtl)]);
+        let id = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+        for a in &mut Arc::make_mut(&mut d.numbering).abstracts {
+            let level = a.levels.first_mut().unwrap();
+            level.start = 2;
+            setup_level(level);
+        }
+        let at = Pos::body(1, 0);
+        d.format_paragraphs(&at, &at, &|p| {
+            p.numbering = Some(wordcraft_doc::props::NumRef { num: id, level: 0 });
+            p.align = Some(Align::Left);
+        })
+        .unwrap();
+        lay(&d)
+    };
+
+    fn page_two_para(l: &DocLayout) -> (&ParaLayout, f32) {
+        l.pages[1]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Placed::Lines { story: StoryRef::Body, path, para, l0, l1, x, .. } if path.0 == vec![1] && *l0 <= 1 && *l1 > 1 => {
+                    Some((para.as_ref(), *x))
+                }
+                _ => None,
+            })
+            .expect("paragraph 1 text line on page 2")
+    }
+
+    let cases: Vec<(&str, bool, &str, Box<dyn Fn(&mut Level)>)> = vec![
+        (
+            "left zero-indent heading, default tab",
+            false,
+            "Equipment to be commissioned",
+            Box::new(|l| {
+                l.indent = 0.0;
+                l.hanging = 0.0;
+                l.suffix = LevelSuffix::Tab;
+            }),
+        ),
+        (
+            "left zero-indent heading, level tab",
+            false,
+            "Equipment to be commissioned",
+            Box::new(|l| {
+                l.indent = 0.0;
+                l.hanging = 0.0;
+                l.suffix = LevelSuffix::Tab;
+                l.tab = Some(21.6);
+            }),
+        ),
+        (
+            "wide multi-part number past hanging indent",
+            false,
+            "Equipment to be commissioned",
+            Box::new(|l| {
+                l.text = "10.1.2.".into();
+                l.indent = 21.6;
+                l.hanging = 21.6;
+                l.suffix = LevelSuffix::Tab;
+            }),
+        ),
+        (
+            "space suffix",
+            false,
+            "Equipment to be commissioned",
+            Box::new(|l| {
+                l.indent = 21.6;
+                l.hanging = 21.6;
+                l.suffix = LevelSuffix::Space;
+            }),
+        ),
+        (
+            "nothing suffix",
+            false,
+            "Equipment to be commissioned",
+            Box::new(|l| {
+                l.indent = 21.6;
+                l.hanging = 21.6;
+                l.suffix = LevelSuffix::Nothing;
+            }),
+        ),
+        (
+            "positive first-line indent",
+            false,
+            "Equipment to be commissioned",
+            Box::new(|l| {
+                l.indent = 0.0;
+                l.hanging = -18.0;
+                l.suffix = LevelSuffix::Tab;
+            }),
+        ),
+        (
+            "rtl zero-indent heading",
+            true,
+            "عنوان القسم",
+            Box::new(|l| {
+                l.indent = 0.0;
+                l.hanging = 0.0;
+                l.suffix = LevelSuffix::Tab;
+            }),
+        ),
+    ];
+
+    for (name, rtl, text, setup) in &cases {
+        let without = make(*rtl, text, false, setup.as_ref());
+        let with = make(*rtl, text, true, setup.as_ref());
+        let (plain, plain_x) = first_line(&without, 1);
+        let (broken, broken_x) = page_two_para(&with);
+        let plain_label = plain.label.as_ref().unwrap();
+        let broken_label = broken.label.as_ref().unwrap();
+
+        assert_eq!(broken.label_line(), 1, "{name}");
+        assert_eq!(with.pages.len(), 2, "{name}");
+        let label_delta = (broken_x + broken_label.x) - (plain_x + plain_label.x);
+        assert!(label_delta.abs() < 0.01, "{name}: label moved {label_delta}");
+        let broken_text_x = caret_x(&with, 1, 1);
+        let plain_text_x = caret_x(&without, 1, 0);
+        let text_delta = broken_text_x - plain_text_x;
+        assert!(text_delta.abs() < 0.01, "{name}: text moved {text_delta}");
+        if !rtl {
+            let label_right = broken_x + broken_label.x + broken_label.width;
+            assert!(label_right <= broken_text_x + 0.01, "{name}: label right {label_right} overlaps text start {broken_text_x}");
+        }
+    }
+
+    // Tall label inflates the text line on page 2, not the break line on page 1.
+    let tall_setup = |l: &mut Level| {
+        l.indent = 21.6;
+        l.hanging = 21.6;
+        l.chr.size = Some(24.0);
+    };
+    let tall_without = make(false, "Heading", false, &tall_setup);
+    let tall_with = make(false, "Heading", true, &tall_setup);
+    let (tall_plain, _) = first_line(&tall_without, 1);
+    let (tall_broken, _) = page_two_para(&tall_with);
+    assert!(
+        (tall_broken.lines[1].height - tall_plain.lines[0].height).abs() < 0.01,
+        "tall label height mismatch: {} vs {}",
+        tall_broken.lines[1].height,
+        tall_plain.lines[0].height
+    );
+    assert!(
+        tall_broken.lines[0].height < tall_broken.lines[1].height - 1.0,
+        "break line should not take tall label height: {} vs {}",
+        tall_broken.lines[0].height,
+        tall_broken.lines[1].height
+    );
+
+    // Wrapped heading: first text line starts after the label's tab, wrapped continuation returns to indent_left.
+    let long = "Equipment to be commissioned across every laboratory and workshop building in the facility ".repeat(3);
+    let wrap_setup = |l: &mut Level| {
+        l.indent = 0.0;
+        l.hanging = 0.0;
+        l.suffix = LevelSuffix::Tab;
+    };
+    let wrap_without = make(false, &long, false, &wrap_setup);
+    let wrap_with = make(false, &long, true, &wrap_setup);
+    let (wrap_plain, _) = first_line(&wrap_without, 1);
+    let (wrap_broken, _) = page_two_para(&wrap_with);
+    assert!(wrap_plain.lines.len() >= 2 && wrap_broken.lines.len() >= 3);
+    assert!(
+        wrap_broken.lines[1].xs[0] > wrap_broken.lines[2].xs[0] + 1.0,
+        "first text line ({}) must start past wrapped continuation ({})",
+        wrap_broken.lines[1].xs[0],
+        wrap_broken.lines[2].xs[0]
+    );
+    assert!(
+        (wrap_broken.lines[1].xs[0] - wrap_plain.lines[0].xs[0]).abs() < 0.01,
+        "first text line x mismatch: {} vs {}",
+        wrap_broken.lines[1].xs[0],
+        wrap_plain.lines[0].xs[0]
+    );
+    assert!(
+        (wrap_broken.lines[2].xs[0] - wrap_plain.lines[1].xs[0]).abs() < 0.01,
+        "wrapped line x mismatch: {} vs {}",
+        wrap_broken.lines[2].xs[0],
+        wrap_plain.lines[1].xs[0]
+    );
+    assert!(wrap_broken.lines[2].xs[0].abs() < 0.01);
+}
+
 /// The glyph ids of each letter of paragraph 0 as laid out (marks of runs left out have none).
 fn letters(l: &DocLayout) -> Vec<Vec<u32>> {
     let (pl, _) = first_line(l, 0);

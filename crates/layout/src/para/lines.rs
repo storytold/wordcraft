@@ -63,6 +63,8 @@ struct Breaker<'e> {
     /// The label is drawn on line 0 or, after an opening page break, line 1. Apply that
     /// line's alignment once both lines are known, before mirroring right-to-left labels.
     label_shifts: [f32; 2],
+    /// Line index where the list label is placed and drawn (0, or 1 after a leading page break).
+    label_line: usize,
     /// The first cluster of the next line.
     i: usize,
     top: f32,
@@ -253,6 +255,7 @@ impl<'e> Breaker<'e> {
             hcache: Vec::new(),
             lines: Vec::new(),
             label_shifts: [0.0; 2],
+            label_line: usize::from(pl.label.is_some() && opens_with_page_break(pl)),
             i: 0,
             top: 0.0,
             first: true,
@@ -267,6 +270,16 @@ impl<'e> Breaker<'e> {
         }
     }
 
+    /// Whether the line being laid out is the one that carries the list label.
+    fn on_label_line(&self) -> bool {
+        self.lines.len() == self.label_line
+    }
+
+    /// Whether the line being laid out takes the paragraph's first-line indent.
+    fn uses_first_indent(&self) -> bool {
+        self.first || (self.label_line > 0 && self.on_label_line())
+    }
+
     /// The first line's start: a joined paragraph's first line pushed below the shared line (its
     /// first word didn't fit there) starts at the paragraph's left indent, as its other lines do.
     fn first_indent(&self) -> f32 {
@@ -275,7 +288,7 @@ impl<'e> Breaker<'e> {
 
     /// The left edge of the row's first span: the indent, behind a drop cap on its lines.
     fn row_left(&self, pl: &ParaLayout) -> f32 {
-        let lo = if self.first { self.first_indent() } else { self.rp.indent_left };
+        let lo = if self.uses_first_indent() { self.first_indent() } else { self.rp.indent_left };
         match pl.drop_cap {
             Some((_, dl, dw)) if dw > 0.0 && self.lines.len() < dl as usize => self.first_left.max(self.rp.indent_left) + dw,
             _ => lo,
@@ -342,9 +355,9 @@ impl<'e> Breaker<'e> {
         }
     }
 
-    /// The start of a line: its span, and the list label if it is the first.
+    /// The start of a line: its span, and the list label on its label line.
     fn begin_line(&mut self, pl: &mut ParaLayout) -> Scan {
-        let row_lo = if self.first { self.first_indent() } else { self.rp.indent_left };
+        let row_lo = if self.uses_first_indent() { self.first_indent() } else { self.rp.indent_left };
         // A span that ends before the carried place is passed over: the text goes to the row's next
         // span. On the row's last one (spaces after the last tab can carry past its end) it starts at
         // the span's left instead of past the margin; not compared with Word.
@@ -356,7 +369,11 @@ impl<'e> Breaker<'e> {
             }
         };
         let line_carry = self.carry.take();
-        let x = if self.first { self.place_label(pl, left) } else { line_carry.filter(|c| *c < right_edge - 0.01).map_or(left, |c| c.max(left)) };
+        let x = if self.on_label_line() {
+            self.place_label(pl, left)
+        } else {
+            line_carry.filter(|c| *c < right_edge - 0.01).map_or(left, |c| c.max(left))
+        };
         Scan {
             left,
             right_edge,
@@ -615,7 +632,7 @@ impl<'e> Breaker<'e> {
         // label: 3.6 pt below it, as without a label).
         let font_natural = text_natural;
         let mut label_extra = 0.0;
-        if self.first
+        if self.on_label_line()
             && let Some(lab) = &pl.label
         {
             if !matches!(rp.line_spacing, LineSpacing::Exactly(_)) {
@@ -823,6 +840,13 @@ impl<'e> Breaker<'e> {
             }
         }
     }
+}
+
+/// Whether `pl` opens with a break-only page-break line followed by content, matching
+/// [`ParaLayout::label_line`].
+fn opens_with_page_break(pl: &ParaLayout) -> bool {
+    let mut cs = pl.clusters.iter().skip_while(|c| c.kind == ClKind::Marker);
+    matches!(cs.next().map(|c| c.kind), Some(ClKind::PageBreak)) && cs.next().is_some()
 }
 
 /// A line's ascent and descent over the baseline, and the tallest picture on it.
