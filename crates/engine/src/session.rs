@@ -36,7 +36,6 @@ use ime_state::ImeCaretState;
 pub use locale::set_system_locale;
 pub use locale::system_locale;
 pub use prefs::Prefs;
-pub use query::blank_document;
 pub use snapshot_types::EditSnapshot;
 use snapshot_types::{LayoutSlots, RunSnapshot};
 pub use view::{StylesPaneDock, ViewState};
@@ -59,6 +58,10 @@ pub struct Session {
     /// Last highlighter choice for the shortcut; palette state, outside document undo.
     pub(crate) last_highlight: wordcraft_doc::props::Highlight,
     pub path: Option<std::path::PathBuf>,
+    /// How `path` looked on disk (size and modified time) when the document was read from it or
+    /// last saved to it: AutoSave writes it only while it still looks so (#7069). `None` when the
+    /// document didn't come from that file here.
+    pub disk_stamp: Option<crate::io::FileStamp>,
     /// Name given to a document not saved yet (File › Info › Rename): what Save suggests. A file
     /// name, not document metadata, so it is not part of the document or its undo history.
     pub file_name: Option<String>,
@@ -68,10 +71,25 @@ pub struct Session {
     /// `None`, so an agent's words stay in memory and never change the person's dictionary.
     /// Add to Dictionary and File › Options › Proofing save through it (#40).
     pub user_dict_path: Option<std::path::PathBuf>,
+    /// Where the Normal template is kept, if the host wired one up (the desktop app: the
+    /// settings folder; the web app: `localStorage`). Headless sessions, tests and runs without
+    /// preferences leave `None`: new documents use the built-in formatting and Set As Default for
+    /// all new documents is refused there (#4237). An agent driving the desktop app (`--control`,
+    /// `mcp --connect`) runs in the app's session and so can change them, as it can the saved
+    /// proofing language.
+    pub normal_store: Option<Arc<dyn crate::normal_template::NormalStore>>,
+    /// Set As Default changes waiting for the Normal template: written by [`Session::run`] only
+    /// once the command has succeeded (see `cmd::defaults::TemplateEdit`).
+    pub(crate) pending_template: Vec<crate::cmd::defaults::TemplateEdit>,
+    /// How many [`Session::run`] calls are dispatching right now: a nested run hands its
+    /// template queue to the outermost one.
+    pub(crate) run_depth: u32,
     /// The default user dictionary path wired up by the host (usually `custom-dictionary.txt` in
     /// the settings directory), used when [`Prefs::custom_dictionary`] is reset to auto (#5840).
     pub default_user_dict_path: Option<std::path::PathBuf>,
     pub clipboard: Option<Fragment>,
+    /// The document styles at Copy or Cut, for Merge Formatting after switching documents.
+    pub(crate) clipboard_styles: Option<Arc<wordcraft_doc::styles::StyleSheet>>,
     /// A tracked cut the next paste can turn into a move (see `cmd::moves`).
     pub pending_move: Option<crate::cmd::moves::PendingMove>,
     /// Plain text mirror of the clipboard (for the system clipboard).
@@ -108,10 +126,14 @@ pub struct Session {
     pub new_header_parts: Vec<u32>,
     /// The body selection a command left for a header or footer: `insert.closeHeader` puts it back.
     pub hf_return: Option<Selection>,
+    /// The section of the page whose header or footer is open, which section commands act on
+    /// (#5855). Kept apart from `page_hint`, which stops naming that section once a taller footer
+    /// repaginates the pages, and from `hf_return`, which stays the body position to go back to.
+    pub(crate) hf_section: Option<usize>,
     /// The style-definition change Next / Previous Change selected, for the Accept or Reject that
     /// follows (`cmd::review`). It names its document and selection, so it is shared by the open
     /// documents and stops counting once either changes.
-    pub(crate) review_style: Option<crate::cmd::review::StyleTarget>,
+    pub(crate) review_target: Option<crate::cmd::review::ReviewTarget>,
     /// Undo and redo steps. Shared so `run` can snapshot both stacks cheaply (a pointer per
     /// step) and put them back exactly when a command fails.
     history: Vec<Arc<Undo>>,
@@ -297,5 +319,21 @@ impl Session {
             self.findings = Some((stamp, crate::cmd::accessibility::check(&self.doc)));
         }
         self.findings.as_ref().map_or(&[], |(_, findings)| findings.as_slice())
+    }
+
+    /// Update `page_hint` and, when editing a header or footer, keep `hf_section` aligned
+    /// with the section of `page` if that section displays the active part.
+    pub fn set_page_hint(&mut self, page: usize) {
+        self.page_hint = page;
+        if let StoryRef::Part(id) = self.sel.focus.story
+            && self.doc.parts.get(&id).is_some_and(|p| matches!(p.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
+            && let Some(sec) = self.cached_layout().and_then(|l| l.pages.get(page)).map(|pg| pg.section)
+        {
+            let sections = self.doc.sections();
+            let sec = sec.min(sections.len().saturating_sub(1));
+            if crate::cmd::page::section_uses_hf_part(&sections, sec, id) {
+                self.hf_section = Some(sec);
+            }
+        }
     }
 }

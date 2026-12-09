@@ -57,6 +57,12 @@ fn apply_format_painter(app: &mut WordApp) {
     }
 }
 
+/// The text cursor a `ShellInfo` uses over page text: native Windows paints its own I-beam so it
+/// contrasts with dark pages, while other native shells and Web shells use the system text cursor.
+pub(crate) fn text_cursor(shell: &ShellInfo) -> Cursor {
+    if shell.os == Os::Windows && shell.runtime == Runtime::Native { Cursor::Painted(PaintedCursor::IBeam) } else { Cursor::System(CursorIcon::Text) }
+}
+
 /// The page's text tool: selection, caret placement and the page's editor input of one pass. Built
 /// inside the page-view body and dropped there, so nothing outlives the pass; `body` is this
 /// pass's placement, never the last pass's record.
@@ -64,8 +70,8 @@ pub(crate) struct PageTextTool<'a> {
     app: &'a mut WordApp,
     layout: Arc<DocLayout>,
     body: &'a PageBody<'a>,
-    /// The Windows shell draws its own I-beam.
-    draws_ibeam: bool,
+    /// The cursor over page text for the active shell.
+    text_cursor: Cursor,
     /// The modifier a link tip names for following the link.
     link_key: &'static str,
 }
@@ -98,9 +104,9 @@ impl<'a> PageTextTool<'a> {
     /// drawn (Windows, native: on the web the host OS is the browser's) and which key follows a link.
     // PLAN: the sheet's `pass` and `ctx` parameters are not taken: the page's keys run from `run_page_tool` (S-L240) and the tip goes through `ToolContext::tip`; canvas-w9 drops both from its call.
     pub(crate) fn new(app: &'a mut WordApp, layout: Arc<DocLayout>, body: &'a PageBody<'a>, shell: &ShellInfo) -> Self {
-        let draws_ibeam = shell.os == Os::Windows && shell.runtime == Runtime::Native;
+        let text_cursor = text_cursor(shell);
         let link_key = if shell.os == Os::Mac { "⌘" } else { "Ctrl" };
-        PageTextTool { app, layout, body, draws_ibeam, link_key }
+        PageTextTool { app, layout, body, text_cursor, link_key }
     }
 
     fn pointer_at(&self, pos: Pos2, clicks: u32) -> Option<(usize, f32, f32, u8)> {
@@ -143,7 +149,7 @@ impl<'a> PageTextTool<'a> {
                 d.last = pos.clone();
                 let params = json!({"unit": d.unit, "start": d.start, "end": d.end, "pos": pos});
                 let _ = app.run("select.dragUnit", params);
-                app.session.page_hint = page;
+                app.session.set_page_hint(page);
                 app.canvas.glide.restart(craft::platform::clock::monotonic_ms());
             }
         } else if let Some(pos) = layout.hit(page, x, y, story)
@@ -153,7 +159,7 @@ impl<'a> PageTextTool<'a> {
             // (Word); straight to the session, as the app's `run` would scroll on every frame.
             let pj = serde_json::to_value(&pos).unwrap_or_default();
             let _ = app.session.run("caret.set", &json!({"pos": pj, "extend": true}));
-            app.session.page_hint = page;
+            app.session.set_page_hint(page);
             app.canvas.glide.restart(craft::platform::clock::monotonic_ms());
         }
     }
@@ -288,7 +294,7 @@ impl CanvasTool for PageTextTool<'_> {
     }
 
     fn cursor(&self, cx: &ToolContext<'_>) -> Cursor {
-        let text = || if self.draws_ibeam { Cursor::Painted(PaintedCursor::IBeam) } else { Cursor::System(CursorIcon::Text) };
+        let text = || self.text_cursor.clone();
         let Some(pointer) = cx.pointer else { return text() };
         if let Some(c) = ObjectGesture::cursor(&*self.app, &self.layout, self.body, pointer.pos, pointer.mods) {
             return c;
@@ -336,7 +342,7 @@ pub(crate) fn handle_secondary_selection(app: &mut WordApp, body: &PageBody<'_>,
         }
         if let Some(pos) = layout.hit(page, x, y, app.session.sel.focus.story) {
             app.session.set_selection(wordcraft_engine::Selection::caret(pos));
-            app.session.page_hint = page;
+            app.session.set_page_hint(page);
         }
     }
     match layout.equation_hit(page, x, y, app.session.sel.focus.story) {
@@ -366,7 +372,7 @@ pub(crate) fn handle_secondary_selection(app: &mut WordApp, body: &PageBody<'_>,
     }
     if let Some(pos) = layout.hit(page, x, y, app.session.sel.focus.story) {
         app.session.set_selection(wordcraft_engine::Selection::caret(pos));
-        app.session.page_hint = page;
+        app.session.set_page_hint(page);
     }
 }
 
@@ -405,7 +411,7 @@ fn handle_primary_press(
             if let Some(pos) = app.session.layout().hit(page, x, y, to) {
                 app.session.set_selection(wordcraft_engine::Selection::caret(pos));
             }
-            app.session.page_hint = page;
+            app.session.set_page_hint(page);
         }
         return true;
     }
@@ -421,7 +427,7 @@ fn handle_primary_press(
     {
         app.session.set_selection(wordcraft_engine::Selection::caret(at));
         let _ = app.run("equation.edit", json!({"pos": serde_json::to_value(&inner).unwrap_or_default()}));
-        app.session.page_hint = page;
+        app.session.set_page_hint(page);
         return true;
     }
     if app.session.math.is_some() {
@@ -435,7 +441,7 @@ fn handle_primary_press(
         && let Some(line) = layout.selection_bar_at(page, x, y)
     {
         app.canvas.column_drag = None;
-        app.session.page_hint = page;
+        app.session.set_page_hint(page);
         let lj = serde_json::to_value(&line).unwrap_or_default();
         let (unit, start, end) = if mods.shift {
             let anchor = app.session.sel.anchor.clone();
@@ -476,13 +482,23 @@ fn handle_primary_press(
     // Alt+drag selects a column (block) of text.
     if mods.alt && !mods.shift && !mods.command {
         let _ = app.run("caret.set", json!({"pos": pj}));
-        app.session.page_hint = page;
+        app.session.set_page_hint(page);
         app.canvas.column_drag = Some(((page, x, y), (page, x, y)));
         app.canvas.dragging = true;
         return true;
     }
     app.canvas.column_drag = None;
+    let previous_story = app.session.sel.focus.story;
     let _ = app.run("caret.set", json!({"pos": pj, "extend": mods.shift}));
+    // Open Shape Format on entry when it has a target. Further clicks keep a tab the user chose.
+    if !mods.shift
+        && !mods.command
+        && app.session.sel.focus.story != previous_story
+        && in_text_box(app)
+        && crate::ribbon::has_shape_selected(&app.session)
+    {
+        app.ui.tab = "Shape Format".into();
+    }
     // Double-click selects a word, triple-click a paragraph, Ctrl/⌘+click a sentence; holding
     // the button and dragging then extends by whole units (Word, #549).
     let unit = match clicks {
@@ -497,7 +513,7 @@ fn handle_primary_press(
         let (start, end) = app.session.sel.ordered();
         app.canvas.unit_drag = Some(UnitDrag { unit, clicks, start, end, last: pos });
     }
-    app.session.page_hint = page;
+    app.session.set_page_hint(page);
     app.canvas.dragging = true;
     // Format painter applies on mouse up
     false
@@ -597,7 +613,7 @@ fn skip_equation_or_outline(app: &mut WordApp, pointer: &PagePointer<'_>) -> boo
             let _ = app.run("outline.toggle", json!({ "block": block }));
         } else {
             let _ = app.run("outline.selectSubtree", json!({ "block": block }));
-            app.session.page_hint = page;
+            app.session.set_page_hint(page);
         }
         return true;
     }

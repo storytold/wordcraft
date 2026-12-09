@@ -1,10 +1,10 @@
 use super::ctx::{Ctx, Joining, page_anchored};
 use super::floats::{
-    AnchoredFloat, AreaKind, ObjFrame, ObjectPlacement, WrapArea, align_in, float_rect, floating, left_out_objects, place_objects, rel_exclusions,
-    wrap_area,
+    AnchoredFloat, AreaKind, ObjFrame, ObjectPlacement, WrapArea, align_in, drawn_size, float_rect, floating, left_out_objects, place_objects,
+    rel_exclusions, wrap_area,
 };
 use super::flow::again;
-use super::page::PageFrame;
+use super::page::{PageFrame, margin_y};
 use super::placed::Placed;
 use super::table_flow::below;
 use super::{
@@ -333,13 +333,18 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     if left_out(oi) {
                         continue;
                     }
-                    let h = ctx.float_height(o, w, h);
-                    if let Some(pin) = ctx.pin.as_ref().filter(|pin| in_cell && pin.story == story && float.outside_cell && page_anchored(float)) {
-                        let page =
-                            PageFrame { sect: &pin.sect, margin_top: pin.margin_top, origin: (0.0, 0.0), number: pin.number, mirror: pin.mirror };
+                    let pin = ctx
+                        .pin
+                        .as_ref()
+                        .filter(|pin| in_cell && pin.story == story && float.outside_cell && page_anchored(float))
+                        .map(|pin| (pin.sect.clone(), pin.margin_area, pin.number, pin.mirror));
+                    if let Some((sect, margin_area, number, mirror)) = pin {
+                        let page = PageFrame { sect: &sect, margin_area, origin: (0.0, 0.0), number, mirror };
+                        let (w, h) = drawn_size(ctx, Some(&page), o, w, h, float);
                         pinned.insert(oi, float_rect(Some(page), (0.0, width), para_top, w, h, float));
                         continue;
                     }
+                    let (w, h) = drawn_size(ctx, frame.as_ref(), o, w, h, float);
                     // Only paragraph-relative placement excludes space-before. Line anchors
                     // and frameless page/margin fallbacks retain the text-top origin.
                     let float_y = if float.v_rel == Anchor::Paragraph { para_top } else { y };
@@ -359,7 +364,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                         // These objects do not reflow the legacy header's own text in Word.
                         legacy_reach.extend(legacy_reach_of(float, r));
                     } else {
-                        let outline = ctx.wrap_outline(o);
+                        let outline = ctx.wrap_outline(o, (r.w, r.h));
                         excl.extend(wrap_area(r, float, outline.as_deref().map(Vec::as_slice)));
                     }
                     floats.insert(oi, AnchoredFloat::new(r));
@@ -562,11 +567,7 @@ fn box_float_table_rect(
         let s = fr.sect;
         match f.v_rel {
             Anchor::Page => Some((0.0, s.page_h)),
-            Anchor::Margin => {
-                let mut reference = s.clone();
-                reference.margin_top = fr.margin_top.unwrap_or(s.margin_top);
-                Some((reference.margin_top, reference.text_height()))
-            }
+            Anchor::Margin => Some(margin_y(fr)),
             _ => None,
         }
     };
@@ -682,6 +683,10 @@ pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
 /// border goes above the first of them only, the bottom one below the last, and the shading and
 /// side borders run on through the space between them (`table`: the cell's paragraph properties).
 fn border_group(doc: &Document, a: &Paragraph, b: &Paragraph, table: Option<&wordcraft_doc::props::ParaProps>) -> bool {
+    // An empty paragraph that ends a section has no borders (see `paragraph_props`), so it is no part of a group.
+    if [a, b].iter().any(|p| p.section.is_some() && p.text.is_empty()) {
+        return false;
+    }
     let (a, b) = (doc.styles.resolve_para_in(&a.props, table), doc.styles.resolve_para_in(&b.props, table));
     a.borders.is_some() && a.borders == b.borders && a.indent_left == b.indent_left && a.indent_right == b.indent_right
 }
@@ -813,7 +818,7 @@ impl Joint {
         let probe = again(ctx, eq, |ctx| ctx.para_labelled(q, width, table, &[], 0.0, None));
         let (gap, height) = probe.lines.first().map_or((0.0, self.height), |l| ((self.baseline - (l.baseline - l.top)).max(0.0), l.height));
         let rect = Rect::new(self.left, self.top, (self.end - self.left).max(0.0), (gap + height - 0.01).max(0.01));
-        let mut areas = vec![(rect, false, None, WrapText::Right, AreaKind::Object)];
+        let mut areas = vec![(rect, false, None, WrapText::Right, AreaKind::Joint)];
         // Just below the first row as the line breaker tests it: the breaker tests every row at
         // its estimate (`row_est`), not at the line's height, so the first row never meets this
         // area and every later row, starting lower, does and moves below it. The probe's own first
@@ -821,7 +826,7 @@ impl Joint {
         // line), so its height can't be used here.
         let below = self.top + gap + probe.row_est + 0.01;
         if self.bottom() > below {
-            areas.push((Rect::new(self.left, below, width.max(0.01), self.bottom() - below), true, None, WrapText::BothSides, AreaKind::Object));
+            areas.push((Rect::new(self.left, below, width.max(0.01), self.bottom() - below), true, None, WrapText::BothSides, AreaKind::Joint));
         }
         (gap, areas)
     }

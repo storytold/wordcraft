@@ -123,10 +123,16 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
                         if c.covered || depth > 8 {
                             cells.push(String::new());
                         } else {
-                            let mut v = Vec::new();
-                            blocks_text(&c.blocks, &mut v, &mut ListCounter::default(), depth + 1);
-                            // Flatten breaks and tabs inside a field without changing its spacing.
-                            cells.push(v.join(" ").replace("\r\n", " ").replace(['\t', '\r', '\n', '\u{000B}', '\u{000E}'], " "));
+                            let mut parts = Vec::new();
+                            blocks_text(&c.blocks, &mut parts, &mut ListCounter::default(), depth + 1);
+                            parts.retain(|part| !part.is_empty());
+                            // Flatten structural separators while preserving spaces typed in the cell.
+                            cells.push(
+                                parts
+                                    .join(" ")
+                                    .replace("\r\n", " ")
+                                    .replace(['\t', '\r', '\n', '\u{000B}', '\u{000E}', '\u{0085}', '\u{2028}', '\u{2029}'], " "),
+                            );
                         }
                         for _ in 1..c.colspan.clamp(1, 63) {
                             cells.push(String::new());
@@ -215,6 +221,24 @@ mod tests {
         doc.body = vec![std::sync::Arc::new(Block::Table(table))];
 
         assert_eq!(export(&doc), "  A\u{00A0}B  C D E F G\u{2009}H  \tRight\r\n\tLast".as_bytes());
+    }
+
+    #[test]
+    fn txt_table_export_flattens_record_separators_without_adding_spaces_for_empty_paragraphs() {
+        let paragraph = |text| para_block(Paragraph::with_text(text, CharProps::default()));
+        let mut nested = Table::new(1, 2, 40.0);
+        nested.rows[0].cells[0].blocks = vec![paragraph("p")];
+        nested.rows[0].cells[1].blocks = vec![paragraph("q")];
+        let mut table = Table::new(2, 3, 200.0);
+        table.rows[0].cells[0].blocks = vec![paragraph("A"), paragraph(""), paragraph("B"), paragraph("")];
+        table.rows[0].cells[1].blocks = vec![paragraph("X"), std::sync::Arc::new(Block::Table(nested)), paragraph("")];
+        table.rows[0].cells[2].blocks = vec![paragraph("  C\u{00A0}D  E\u{0085}F\u{2028}G\u{2029}H\tI\nJ\u{000E}K  ")];
+        table.rows[1].cells[1].blocks = vec![paragraph("L"), paragraph("  "), paragraph("R")];
+        table.rows[1].cells[2].blocks = vec![paragraph("End")];
+        let mut doc = Document::new();
+        doc.body = vec![std::sync::Arc::new(Block::Table(table))];
+
+        assert_eq!(export(&doc), "A B\tX p q\t  C\u{00A0}D  E F G H I J K  \r\n\tL    R\tEnd".as_bytes());
     }
 
     #[test]

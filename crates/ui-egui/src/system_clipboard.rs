@@ -47,34 +47,9 @@ fn read_markup(clip: &ClipboardHandle, mime: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&flavor.data).into_owned()).filter(|t| !t.trim().is_empty())
 }
 
-/// The image URLs in a srcset, following its candidate URL and descriptor syntax.
-fn srcset_urls(srcset: &str) -> impl Iterator<Item = &str> {
-    let mut rest = srcset;
-    std::iter::from_fn(move || {
-        loop {
-            rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
-            if rest.is_empty() {
-                return None;
-            }
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let (raw_url, tail) = rest.split_at(end);
-            let url = raw_url.trim_end_matches(',');
-            rest = tail;
-            if url.is_empty() {
-                continue;
-            }
-            if !raw_url.ends_with(',') {
-                let descriptor_end = rest.find(',').unwrap_or(rest.len());
-                rest = if descriptor_end < rest.len() { &rest[descriptor_end + 1..] } else { "" };
-            }
-            return Some(url);
-        }
-    })
-}
-
 /// A browser image copy can carry a source address or the image's alt text alongside the bitmap.
 fn single_image_offer(html: &str, text: Option<&str>) -> bool {
-    use craft_html::{Lexer, Token, unescape};
+    use craft_html::{Lexer, Token, srcset_urls, unescape};
     use wordcraft_engine::cmd::paste::html_fragment;
 
     let fragment = html_fragment(html);
@@ -115,7 +90,7 @@ fn single_image_offer(html: &str, text: Option<&str>) -> bool {
         || text == alt
         || text == title
         || text == src
-        || srcset_urls(srcset).any(|url| url == text)
+        || srcset_urls(srcset).any(|url| url.trim() == text)
         || text.split_once('\n').is_some_and(|(address, description)| address.trim() == src && description.trim() == alt)
 }
 
@@ -271,6 +246,7 @@ fn copied_image(app: &WordApp) -> Option<Result<egui::ColorImage, String>> {
                 rect,
                 media: media.clone(),
                 crop: [0.0; 4],
+                link: None,
                 alpha: 1.0,
                 alt: String::new(),
                 fx: Default::default(),
@@ -600,5 +576,27 @@ mod tests {
         assert!(!a2.clipboard_published);
         assert!(a2.run("edit.copy", json!({})).is_err(), "Copy with nothing selected is refused");
         assert!(!a2.clipboard_published, "empty copy must not change published-copy state when false");
+    }
+
+    /// A srcset candidate URL ends at ASCII whitespace, so a space of another kind stays in the
+    /// URL, and a candidate that starts with one is read instead of looped over forever (#8940).
+    #[test]
+    fn srcset_candidate_urls_end_at_ascii_whitespace() {
+        use craft_html::srcset_urls;
+
+        // A candidate that starts with a non-breaking space used to spin in the parser forever, so
+        // the reading happens on its own thread and the test waits for it.
+        let urls = |srcset: &str| {
+            let srcset = srcset.to_string();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(srcset_urls(&srcset).map(str::to_string).collect::<Vec<_>>());
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(10)).expect("reading a srcset should finish")
+        };
+        assert_eq!(urls("a.png,\u{a0}b.png"), ["a.png,\u{a0}b.png"]);
+        assert_eq!(urls("https://ex.test/a\u{a0}b.png"), ["https://ex.test/a\u{a0}b.png"]);
+        assert_eq!(urls("a.png 1x,\u{a0}b.png 2x"), ["a.png", "\u{a0}b.png"]);
+        assert_eq!(urls("a.png 1x, b.png 2x"), ["a.png", "b.png"]);
     }
 }

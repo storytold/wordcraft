@@ -1,5 +1,5 @@
 use super::export::Fit;
-use super::glyphs::{baseline, cluster_ends, glyph_id, glyph_outlines, left_to_right, split_clusters, visual_order};
+use super::glyphs::{baseline, cluster_ends, glyph_id, glyph_outlines, left_to_right, split_clusters_with_actual, visual_order};
 use super::options::{PdfError, PdfOptions};
 use super::paint::{append_path, fill, grown, norm, ok, paint_fill, pdf_line_cap, rect_path, shape_effects, shape_path};
 use super::picture::{Vector, build_vector, load_image, paint_of, vector_picture};
@@ -35,6 +35,8 @@ pub(crate) struct LinkRect {
     pub(crate) x1: f32,
     pub(crate) y1: f32,
     pub(crate) target: String,
+    /// A picture has its own rectangle even if adjacent linked text uses the same address.
+    pub(crate) picture: bool,
     /// `(para_idx, child_idx)` in `Exporter::tags` for this link's `Tag::Link` group.
     pub(crate) tag: Option<(usize, usize)>,
     /// Reading-order position ([`TagEntry::at`]) where this link was drawn.
@@ -271,7 +273,8 @@ impl Exporter<'_> {
                 s.end_tagged();
                 self.attach_para_link(idx, id);
             }
-            Draw::Glyphs { .. } | Draw::Turned { .. } => self.tagged(s, Role::Para(idx), None, |me, s| me.draw(s, d)),
+            Draw::Glyphs { .. } => self.draw_glyphs_item(s, d, Some(idx)),
+            Draw::Turned { .. } => self.tagged(s, Role::Para(idx), None, |me, s| me.draw(s, d)),
             // A picture marked decorative: an artifact screen readers skip.
             Draw::Image { decorative: true, .. } => self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| me.draw(s, d)),
             Draw::Image { alt, .. } => self.tagged(s, Role::Figure(Some((story, path))), Some(alt), |me, s| me.draw(s, d)),
@@ -329,9 +332,11 @@ impl Exporter<'_> {
         let dopts = self.opts.display_options();
         // What the items share (the authors' colours, the clipped cells) is worked out once per page.
         let shown = ItemDisplay::new(self.doc, page);
+        let page_bounds = kurbo::Rect::new(0.0, 0.0, f64::from(page.w), f64::from(page.h));
         self.at.1 = 0;
         for it in &page.header {
             let draws = shown.draws(it, &dopts);
+            self.picture_links(&draws, page_bounds);
             self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| {
                 for d in &draws {
                     me.draw(s, d);
@@ -341,6 +346,7 @@ impl Exporter<'_> {
         self.at.1 = usize::MAX;
         for it in &page.footer {
             let draws = shown.draws(it, &dopts);
+            self.picture_links(&draws, page_bounds);
             self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| {
                 for d in &draws {
                     me.draw(s, d);
@@ -350,11 +356,14 @@ impl Exporter<'_> {
         for (i, it) in page.items.iter().enumerate() {
             self.at.1 = page.reading.get(i).copied().unwrap_or(i).saturating_add(1).min(usize::MAX - 1);
             let draws = shown.draws(it, &dopts);
+            self.picture_links(&draws, page_bounds);
             match it {
-                Placed::Lines { story, path, para, .. } => {
-                    let idx = self.entry(*story, path, para);
-                    for d in &draws {
-                        self.line_item(s, d, idx, *story, path);
+                Placed::Lines { story, path, para, l0, l1, .. } => {
+                    let idx = self.entry(*story, path, para, *l0..*l1);
+                    for i in visual_text_order(&draws) {
+                        if let Some(d) = draws.get(i) {
+                            self.line_item(s, d, idx, *story, path);
+                        }
                     }
                 }
                 Placed::Image { story, path, off, .. } => {
@@ -412,21 +421,33 @@ impl Exporter<'_> {
         p.text_without(&dropped)
     }
 
-    /// The structure entry for a paragraph on this page (created on first sight, in reading order).
-    fn entry(&mut self, story: StoryRef, path: &DocPath, pl: &wordcraft_layout::para::ParaLayout) -> usize {
-        if let Some(i) = self.tag_index.get(&(story, path.clone())) {
-            return *i;
-        }
-        let kind: TagKind = match self.doc.para(story, path).map(|p| self.doc.styles.resolve_para(&p.props).outline_level) {
-            Some(Some(l)) if l < 6 => {
+    /// The structure entry for a paragraph on this page. A heading starts at its first visible line.
+    fn entry(&mut self, story: StoryRef, path: &DocPath, pl: &wordcraft_layout::para::ParaLayout, lines: std::ops::Range<usize>) -> usize {
+        let key = (story, path.clone());
+        let existing = self.tag_index.get(&key).copied();
+        let heading: Option<TagKind> = match self.doc.para(story, path).map(|p| self.doc.styles.resolve_para(&p.props).outline_level) {
+            Some(Some(l)) if l < 6 && lines.contains(&nav::first_heading_line(pl)) => {
                 let title = self.doc.para(story, path).map(|p| self.title_text(p, pl).trim().chars().take(200).collect::<String>());
-                Tag::Hn(NonZeroU16::new(u16::from(l) + 1).unwrap_or(NonZeroU16::MIN), title).into()
+                Some(Tag::Hn(NonZeroU16::new(u16::from(l) + 1).unwrap_or(NonZeroU16::MIN), title).into())
             }
-            _ => Tag::P.into(),
+            _ => None,
         };
-        self.tags.push(TagEntry { kind, children: Vec::new(), source: Some((story, path.clone())), at: self.at });
+        if let Some(i) = existing {
+            // A break-only piece in an earlier column can already have opened an entry: empty, or
+            // holding only the list number the layout still draws before a column break.
+            if let Some(kind) = heading
+                && !matches!(self.tags[i].kind, TagKind::Hn(..))
+            {
+                self.tags[i].kind = kind;
+                if self.tags[i].children.is_empty() {
+                    self.tags[i].at = self.at;
+                }
+            }
+            return i;
+        }
+        self.tags.push(TagEntry { kind: heading.unwrap_or_else(|| Tag::P.into()), children: Vec::new(), source: Some(key.clone()), at: self.at });
         let i = self.tags.len() - 1;
-        self.tag_index.insert((story, path.clone()), i);
+        self.tag_index.insert(key, i);
         i
     }
 
@@ -503,4 +524,48 @@ impl Exporter<'_> {
         s.set_fill(None);
         s.pop();
     }
+}
+
+/// The order to write a paragraph's draws in: as given, except that the glyph runs of a line holding
+/// right-to-left text go left to right as they appear. Layout gives a line's runs in reading order,
+/// but PDF viewers read the runs as written and take them to be in visual order, as each run's own
+/// glyphs are (`visual_order`): a right-to-left word in another face than the Latin around it came
+/// out in the wrong place. A line's runs are the glyph draws one after another whose baselines are
+/// within half a size of each other (a raised or lowered run stays on its line).
+fn visual_text_order(draws: &[Draw]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..draws.len()).collect();
+    let runs: Vec<(usize, f32, f32, f32, bool)> = draws
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| match d {
+            Draw::Glyphs { glyphs, size, text, .. } => {
+                let y = baseline(glyphs)?;
+                let left = glyphs.iter().map(|g| g.1).fold(f32::INFINITY, f32::min);
+                Some((i, y, *size, left, text.chars().any(wordcraft_fonts::is_rtl)))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut start = 0;
+    while start < runs.len() {
+        let mut end = start + 1;
+        while let (Some(a), Some(b)) = (runs.get(end - 1), runs.get(end))
+            && (a.1 - b.1).abs() < a.2.max(b.2) / 2.0
+        {
+            end += 1;
+        }
+        if let Some(line) = runs.get(start..end)
+            && line.iter().any(|r| r.4)
+        {
+            let mut sorted = line.to_vec();
+            sorted.sort_by(|a, b| a.3.total_cmp(&b.3));
+            for (slot, run) in line.iter().zip(&sorted) {
+                if let Some(o) = order.get_mut(slot.0) {
+                    *o = run.0;
+                }
+            }
+        }
+        start = end;
+    }
+    order
 }
