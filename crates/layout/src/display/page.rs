@@ -457,12 +457,12 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
         Placed::Image { rect, media, crop, spin, fx, story, path, off } => {
             let alpha = alpha * fx.opacity();
             // A floating picture keeps its anchor character's link, as an inline picture keeps its
-            // run's; a group's members (anchored at the group) and cell pictures carry none.
-            let link = doc
-                .para(*story, path)
-                .filter(|p| matches!(p.object_at(*off), Some(InlineObject::Image { .. })))
-                .and_then(|p| p.props_of_char(*off).link.clone())
-                .filter(|l| !l.is_empty());
+            // run's; a group's members (anchored at the group) and cell pictures carry none. The
+            // anchor is checked only when it has a link, as `object_at` counts the objects before it.
+            let link = doc.para(*story, path).and_then(|p| {
+                let link = p.props_of_char(*off).link.as_ref().filter(|l| !l.is_empty())?;
+                matches!(p.object_at(*off), Some(InlineObject::Image { .. })).then(|| link.clone())
+            });
             spun(
                 *spin,
                 *rect,
