@@ -1,6 +1,6 @@
 use super::page::revision_color;
 use super::paint::Stroke;
-use super::{Document, Draw, HashMap, Rect, Rgb, ShapeKind, Spin, TextColor};
+use super::{Document, Draw, HashMap, Rect, Rgb, Spin, TextColor};
 
 /// Each author's place among `authors` in order of first appearance (which colour marks their
 /// changes and comments), found in one pass.
@@ -40,23 +40,14 @@ pub const CHECK_BOX_INSET: f32 = 1.16;
 /// as the text's line is tall): a square inset [`CHECK_BOX_INSET`] with a 0.72 pt border, and,
 /// checked, an X from corner to corner in 0.48 pt lines, in the text's colour. Measured on Word's
 /// PDF export: a 9.96 pt square for 10 pt Calibri, 22.08 pt for 20 pt.
-pub fn check_box(frame: Rect, checked: bool, color: Rgb, alpha: f32, out: &mut Vec<Draw>) {
+pub fn check_box(frame: Rect, checked: bool, color: Rgb, alpha: f32, text_bg: Option<Rgb>, out: &mut Vec<Draw>) {
     let i = CHECK_BOX_INSET.min(frame.w / 4.0).min(frame.h / 4.0).max(0.0);
     let sq = Rect::new(frame.x + i, frame.y + i, (frame.w - 2.0 * i).max(0.5), (frame.h - 2.0 * i).max(0.5));
-    let line =
-        |x0: f32, y0: f32, x1: f32, y1: f32, width: f32| Draw::Line { x0, y0, x1, y1, width, color, stroke: Stroke::Solid, alpha, text_bg: None };
+    let line = |x0, y0, x1, y1, width| Draw::Line { x0, y0, x1, y1, width, color, stroke: Stroke::Solid, alpha, text_bg };
     let (l, t, r, b) = (sq.x, sq.y, sq.x + sq.w, sq.y + sq.h);
-    out.push(Draw::Shape {
-        rect: sq,
-        kind: ShapeKind::Rectangle,
-        fill: None,
-        stroke: Some(color),
-        stroke_width: 0.72,
-        effects: Default::default(),
-        corner: None,
-        dash: Vec::new(),
-        cap: Default::default(),
-    });
+    let w = 0.72;
+    let half = w * 0.5;
+    out.extend([line(l - half, t, r + half, t, w), line(l - half, b, r + half, b, w), line(l, t, l, b, w), line(r, t, r, b, w)]);
     if checked {
         out.extend([line(l, t, r, b, 0.48), line(r, t, l, b, 0.48)]);
     }

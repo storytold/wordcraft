@@ -180,7 +180,7 @@ fn pagination_write_styles(out: &mut String, para: &ParaLayout) {
 /// One placed paragraph line range and its styles.
 fn pagination_write_lines(out: &mut String, ii: usize, item: &Placed, doc: Option<&Document>) {
     use std::fmt::Write as _;
-    let Placed::Lines { story, path, para, l0, l1, x, y, turn } = item else {
+    let Placed::Lines { story, path, para, l0, l1, x, y, turn, .. } = item else {
         return;
     };
     let text = doc.and_then(|d| d.para(*story, path)).map(|p| p.text.chars().take(96).collect::<String>());
@@ -1563,40 +1563,48 @@ fn legacy_form_fields_are_drawn() {
         form: form.into(),
     };
     let check_box = |state: &str| format!(r#"<w:ffData><w:name w:val="Box"/><w:checkBox><w:sizeAuto/>{state}</w:checkBox></w:ffData>"#);
-    let draws_of = |o: InlineObject| {
+    let draws_of = |o: InlineObject, highlight| {
         let mut d = Document::from_text("ab");
-        d.insert_object(&Pos::body(0, 1), o, &Default::default()).unwrap();
+        d.insert_object(&Pos::body(0, 1), o, &CharProps { highlight, ..Default::default() }).unwrap();
         let l = lay(&d);
         let b_x = l.caret(&Pos::body(0, 1 + wordcraft_doc::para::OBJ.len_utf8())).unwrap().x;
         let a_x = l.caret(&Pos::body(0, 1)).unwrap().x;
         (display::page_display(&d, &l.pages[0], &display::DisplayOptions::default()), b_x - a_x)
     };
-    let squares = |items: &[display::Draw]| -> Vec<wordcraft_geom::Rect> {
-        items
+    let square = |items: &[display::Draw]| {
+        let edges: Vec<_> = items
             .iter()
-            .filter_map(|i| {
-                if let display::Draw::Shape { rect, kind: wordcraft_doc::para::ShapeKind::Rectangle, stroke: Some(_), .. } = i {
-                    Some(*rect)
-                } else {
-                    None
-                }
+            .filter_map(|i| match i {
+                display::Draw::Line { x0, x1, y0, y1, width, .. } if x0 == x1 && *width == 0.72 => Some((*x0, *y0, *y1)),
+                _ => None,
             })
-            .collect()
+            .collect();
+        let [(l, t, b), (r, t2, b2)] = edges[..] else { panic!("one square: {items:?}") };
+        assert_eq!((t, b), (t2, b2));
+        Rect::new(l, t, r - l, b - t)
     };
     let diagonals = |items: &[display::Draw]| {
         items.iter().filter(|i| matches!(i, display::Draw::Line { x0, x1, y0, y1, .. } if (x1 - x0).abs() > 1.0 && (y1 - y0).abs() > 1.0)).count()
     };
-    let (items, room) = draws_of(field(&check_box(r#"<w:default w:val="0"/>"#)));
-    let sq = squares(&items);
-    assert_eq!(sq.len(), 1, "one square: {items:?}");
-    assert!((sq[0].w - sq[0].h).abs() < 0.01 && (room - sq[0].w - 2.0 * display::CHECK_BOX_INSET).abs() < 0.01, "{:?} in {room}", sq[0]);
-    assert!(sq[0].w > 8.0 && sq[0].w < 14.0, "about the line's height: {}", sq[0].w);
+    let (items, room) = draws_of(field(&check_box(r#"<w:default w:val="0"/>"#)), None);
+    let sq = square(&items);
+    assert!((sq.w - sq.h).abs() < 0.01 && (room - sq.w - 2.0 * display::CHECK_BOX_INSET).abs() < 0.01, "{sq:?} in {room}");
+    assert!(sq.w > 8.0 && sq.w < 14.0, "about the line's height: {}", sq.w);
     assert_eq!(diagonals(&items), 0, "unchecked");
-    assert_eq!(diagonals(&draws_of(field(&check_box(r#"<w:default w:val="1"/>"#))).0), 2, "checked by default");
-    assert_eq!(diagonals(&draws_of(field(&check_box(r#"<w:default w:val="1"/><w:checked w:val="0"/>"#))).0), 0, "w:checked wins");
+    assert_eq!(diagonals(&draws_of(field(&check_box(r#"<w:default w:val="1"/>"#)), None).0), 2, "checked by default");
+    assert_eq!(diagonals(&draws_of(field(&check_box(r#"<w:default w:val="1"/><w:checked w:val="0"/>"#)), None).0), 0, "w:checked wins");
+    let (highlighted, _) = draws_of(field(&check_box(r#"<w:default w:val="1"/>"#)), Some(wordcraft_doc::props::Highlight::Black));
+    let strokes: Vec<_> = highlighted
+        .iter()
+        .filter_map(|d| match d {
+            display::Draw::Line { color, text_bg, .. } => Some((*color, *text_bg)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(strokes, [(Rgb::WHITE, Some(Rgb::BLACK)); 6], "dark mode must get the highlight on every outline and check stroke");
     // An explicit size: 20 pt is about twice the 10-11 pt text's square.
-    let (big, _) = draws_of(field(&check_box(r#"<w:size w:val="40"/><w:default w:val="0"/>"#)));
-    assert!(squares(&big)[0].w > sq[0].w * 1.6, "{:?} vs {:?}", squares(&big), sq);
+    let (big, _) = draws_of(field(&check_box(r#"<w:size w:val="40"/><w:default w:val="0"/>"#)), None);
+    assert!(square(&big).w > sq.w * 1.6, "{:?} vs {sq:?}", square(&big));
     // A drop-down shows its selected entry.
     let dd = InlineObject::Field {
         instr: "FORMDROPDOWN".into(),
@@ -1606,7 +1614,7 @@ fn legacy_form_fields_are_drawn() {
         code: false,
         form: r#"<w:ffData><w:name w:val="List"/><w:ddList><w:result w:val="1"/><w:listEntry w:val="Alpha"/><w:listEntry w:val="Beta"/></w:ddList></w:ffData>"#.into(),
     };
-    let (items, _) = draws_of(dd);
+    let (items, _) = draws_of(dd, None);
     let text: String = items.iter().filter_map(|i| if let display::Draw::Glyphs { text, .. } = i { Some(text.as_str()) } else { None }).collect();
     assert!(text.contains("Beta") && !text.contains("Alpha"), "{text}");
 }
@@ -2145,10 +2153,10 @@ fn leader_dots_are_spaced_and_placed_as_in_word() {
     }
     // A leader across most of the page keeps its last dot: from 72 to 528 pt at 2.64 pt the dots
     // go from 73.92 to 525.36, the last ending on 528, each place worked out from its grid index.
-    let xs = display::leader_xs(72.0, 528.0, pitch(162.0, 1000.0, 16.0));
+    let xs: Vec<_> = display::leader_xs(72.0, 528.0, pitch(162.0, 1000.0, 16.0)).collect();
     assert_eq!(xs.len(), 172, "{} dots, from {:?} to {:?}", xs.len(), xs.first(), xs.last());
     assert!((xs[0] - 73.92).abs() < 1e-3 && (xs[171] - 525.36).abs() < 1e-3, "{:?} to {:?}", xs.first(), xs.last());
-    assert!(display::leader_xs(72.0, 528.0, f32::NAN).is_empty() && display::leader_xs(72.0, 528.0, 0.0).is_empty());
+    assert!(display::leader_xs(72.0, 528.0, f32::NAN).next().is_none() && display::leader_xs(72.0, 528.0, 0.0).next().is_none());
     // Labels of several lengths and stops at several places: the text before the tab and the
     // number after it end and start anywhere against the grid.
     for label in ["E", "Entr", "Entry one", "Entry number two"] {
@@ -3176,9 +3184,9 @@ fn a_joined_paragraphs_shading_and_borders_start_below_the_shared_line() {
         let rules: Vec<(f32, f32, f32, f32)> = l.pages[0]
             .items
             .iter()
-            .filter_map(
-                |i| if let Placed::Rule { x0, y0, x1, y1, border } = i { (border.width == 1.5).then_some((*x0, *y0, *x1, *y1)) } else { None },
-            )
+            .filter_map(|i| {
+                if let Placed::Rule { x0, y0, x1, y1, border, .. } = i { (border.width == 1.5).then_some((*x0, *y0, *x1, *y1)) } else { None }
+            })
             .collect();
         (alpha.top, alpha.top + alpha.height, after.top, fills, rules)
     };
@@ -5519,6 +5527,53 @@ fn character_border_draws_one_box_around_run() {
 }
 
 #[test]
+fn automatic_character_border_has_no_internal_sides_across_comment_highlight() {
+    let mut d = Document::from_text("abcd");
+    d.settings.page_color = Some(Rgb::BLACK);
+    let part = d.add_part(wordcraft_doc::PartKind::Comment, vec![wordcraft_doc::para_block(Paragraph::new())]);
+    d.comments.insert(0, wordcraft_doc::Comment { part, parent: None, ..Default::default() });
+    let props = CharProps { border: Some(wordcraft_doc::props::Border::single(0.5)), ..Default::default() };
+    d.format_range(&Pos::body(0, 0), &Pos::body(0, 4), &|c| c.border = props.border).unwrap();
+    d.insert_object(&Pos::body(0, 4), InlineObject::CommentEnd { id: 0 }, &props).unwrap();
+    d.insert_object(&Pos::body(0, 2), InlineObject::CommentStart { id: 0 }, &props).unwrap();
+    let l = lay(&d);
+    let draws = display::page_display(&d, &l.pages[0], &Default::default());
+    let sides: Vec<_> = draws
+        .iter()
+        .filter_map(|d| match d {
+            display::Draw::Line { x0, x1, color, .. } if x0 == x1 => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sides, [Rgb::WHITE, Rgb::BLACK], "only the left and right sides of a single border group");
+    for color in [Rgb::WHITE, Rgb::BLACK] {
+        assert_eq!(draws.iter().filter(|d| matches!(d, display::Draw::Line { y0, y1, color: c, .. } if y0 == y1 && *c == color)).count(), 2);
+    }
+}
+
+#[test]
+fn automatic_text_contrasts_on_both_sides_of_comment_highlight_over_dark_shading() {
+    for (start, end, colors) in [(0, 2, [Rgb::BLACK, Rgb::WHITE]), (2, 4, [Rgb::WHITE, Rgb::BLACK])] {
+        let mut d = Document::from_text("abcd");
+        d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.shading = Some(Rgb::BLACK);
+        let part = d.add_part(wordcraft_doc::PartKind::Comment, vec![wordcraft_doc::para_block(Paragraph::new())]);
+        d.comments.insert(0, wordcraft_doc::Comment { part, parent: None, ..Default::default() });
+        d.insert_object(&Pos::body(0, end), InlineObject::CommentEnd { id: 0 }, &Default::default()).unwrap();
+        d.insert_object(&Pos::body(0, start), InlineObject::CommentStart { id: 0 }, &Default::default()).unwrap();
+        let l = lay(&d);
+        let draws = display::page_display(&d, &l.pages[0], &Default::default());
+        let glyphs: Vec<_> = draws
+            .iter()
+            .filter_map(|d| match d {
+                display::Draw::Glyphs { color, text, .. } if !text.is_empty() => Some((text.as_str(), *color)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(glyphs, [("ab", colors[0]), ("cd", colors[1])], "comment range {start}..{end}");
+    }
+}
+
+#[test]
 fn words_underline_draws_one_line_per_word() {
     let mut d = Document::from_text("ab cd");
     d.format_range(&Pos::body(0, 0), &Pos::body(0, 5), &|c| c.underline = Some(wordcraft_doc::props::Underline::Words)).unwrap();
@@ -7116,7 +7171,17 @@ fn split_row_rejects_a_hostile_cut() {
     let Some(Placed::Lines { story, path, para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })).cloned() else {
         panic!("no line")
     };
-    let line = |y: f32| Placed::Lines { story, path: path.clone(), para: para.clone(), l0: 0, l1: 1, x: 0.0, y, turn: TextDirection::Horizontal };
+    let line = |y: f32| Placed::Lines {
+        story,
+        path: path.clone(),
+        para: para.clone(),
+        l0: 0,
+        l1: 1,
+        x: 0.0,
+        y,
+        turn: TextDirection::Horizontal,
+        shade: None,
+    };
     let row = |height: f32, bottom: f32| RowLayout {
         edge: 0.0,
         height,
@@ -12957,7 +13022,7 @@ fn a_split_row_moves_shading_below_the_cut_with_it() {
         let Some(Placed::Lines { story, path, para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })).cloned() else {
             panic!("no line")
         };
-        Placed::Lines { story, path, para, l0: 0, l1: 1, x: 0.0, y, turn: TextDirection::Horizontal }
+        Placed::Lines { story, path, para, l0: 0, l1: 1, x: 0.0, y, turn: TextDirection::Horizontal, shade: None }
     };
     let fill = |y: f32, h: f32| Placed::Fill { rect: wordcraft_geom::Rect::new(0.0, y, 100.0, h), color: wordcraft_doc::props::Rgb(200, 0, 0) };
     // The row's own shading (from its top) and a nested cell's shading starting below the cut.
@@ -22769,4 +22834,1029 @@ fn bare_code_wingdings_bullet_draws_its_square() {
     // The label reads as the standard character whether Wingdings is installed (which draws its
     // own glyph at the private-use code, keeping Word's line height) or not.
     assert_eq!(label.text, "\u{25AA}");
+}
+
+/// Automatic text and border colours resolve against the effective background stack: run highlight
+/// / shading → paragraph shading → table cell shading → text box fill → page colour (overridden
+/// by `paper_override` in Read Mode).
+#[test]
+fn automatic_text_and_borders_contrast_with_page_cell_para_and_box_backgrounds() {
+    crate::test_fonts();
+    use wordcraft_doc::fill::Fill;
+    use wordcraft_doc::props::{Border, Borders};
+
+    let navy = Rgb(0x00, 0x12, 0x36);
+    let silver = Rgb(0xC0, 0xC0, 0xC0);
+    let accent = Rgb(0x5C, 0x9C, 0xCC);
+
+    let mut d = Document::new();
+    d.settings.page_color = Some(navy);
+
+    // Body paragraphs: plain auto, explicit accent, and light-shaded paragraph.
+    let p_auto = wordcraft_doc::Paragraph::with_text("BodyAuto", Default::default());
+    let p_accent = wordcraft_doc::Paragraph::with_text(
+        "BodyAccent",
+        wordcraft_doc::CharProps { color: Some(wordcraft_doc::TextColor::Rgb(accent)), ..Default::default() },
+    );
+    let mut p_light_bg = wordcraft_doc::Paragraph::with_text("LightPara", Default::default());
+    p_light_bg.props.shading = Some(Rgb(0xE0, 0xE0, 0xE0));
+
+    // Table with auto borders: row 0 light silver fill, row 1 transparent over dark page.
+    let mut t = Table::new(2, 1, 300.0);
+    let b = Some(Border::single(0.5));
+    t.props.borders = Some(Borders { top: b, bottom: b, left: b, right: b, between: b, inside_v: b });
+    t.rows[0].cells[0].props.shading = Some(silver);
+    let mut hdr_para = wordcraft_doc::Paragraph::with_text("HdrCell", Default::default());
+    hdr_para.props.borders = Some(Borders { bottom: b, ..Default::default() });
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(hdr_para)];
+    t.rows[1].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("DataCell", Default::default()))];
+
+    d.body = vec![
+        wordcraft_doc::para_block(p_auto),
+        wordcraft_doc::para_block(p_accent),
+        wordcraft_doc::para_block(p_light_bg),
+        std::sync::Arc::new(wordcraft_doc::Block::Table(t)),
+    ];
+
+    // Footer paragraph on dark page.
+    let ftr_id = d.add_part(
+        wordcraft_doc::PartKind::Footer,
+        vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("FooterAuto", Default::default()))],
+    );
+    d.last_section.footers.default = Some(ftr_id);
+
+    // Transparent text box (no fill) and opaque white-filled text box on dark page.
+    let _clear_box = text_box(&mut d, 0, "ClearBox", 120.0, 40.0, page_float(100.0, 400.0));
+    let white_id = d.add_part(
+        wordcraft_doc::PartKind::TextBox,
+        vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("WhiteBox", Default::default()))],
+    );
+    let white_shape = wordcraft_doc::para::InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::Rectangle,
+        w: 120.0,
+        h: 40.0,
+        fill: Some(Fill::solid(Rgb::WHITE)),
+        stroke: None,
+        stroke_width: 0.0,
+        float: page_float(260.0, 400.0),
+        story: Some(white_id),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    d.insert_object(&Pos::body(0, 0), white_shape, &Default::default()).unwrap();
+
+    let l = lay(&d);
+    let page = &l.pages[0];
+    let opts = display::DisplayOptions::default();
+    let items = display::page_display(&d, page, &opts);
+
+    let glyph_color = |draws: &[display::Draw], needle: &str| {
+        draws.iter().find_map(|i| match i {
+            display::Draw::Glyphs { text, color, .. } if text.contains(needle) => Some(*color),
+            _ => None,
+        })
+    };
+
+    assert_eq!(glyph_color(&items, "BodyAuto"), Some(Rgb::WHITE), "auto body text on dark page");
+    assert_eq!(glyph_color(&items, "BodyAccent"), Some(accent), "explicit RGB text keeps its colour");
+    assert_eq!(glyph_color(&items, "LightPara"), Some(Rgb::BLACK), "light paragraph shading overrides dark page");
+    assert_eq!(glyph_color(&items, "HdrCell"), Some(Rgb::BLACK), "light cell shading overrides dark page");
+    assert_eq!(glyph_color(&items, "DataCell"), Some(Rgb::WHITE), "transparent cell inherits dark page");
+    assert_eq!(glyph_color(&items, "FooterAuto"), Some(Rgb::WHITE), "footer auto text contrasts with dark page");
+    assert_eq!(glyph_color(&items, "ClearBox"), Some(Rgb::WHITE), "no-fill text box inherits dark page");
+    assert_eq!(glyph_color(&items, "WhiteBox"), Some(Rgb::BLACK), "white-filled text box overrides dark page");
+
+    let line_colors: Vec<Rgb> = items
+        .iter()
+        .filter_map(|i| match i {
+            display::Draw::Line { color, .. } => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert!(line_colors.contains(&Rgb::BLACK), "w:pBdr inside light-shaded header cell draws dark: {line_colors:?}");
+    assert!(line_colors.contains(&Rgb::WHITE), "outer table auto borders on dark page draw white: {line_colors:?}");
+    // ItemDisplay (used by PDF export) matches page_display across header/footer/body/table cells.
+    let shown = display::ItemDisplay::new(&d, page);
+    let pdf_items: Vec<display::Draw> = page.header.iter().chain(&page.footer).chain(&page.items).flat_map(|it| shown.draws(it, &opts)).collect();
+    assert_eq!(glyph_color(&pdf_items, "BodyAuto"), Some(Rgb::WHITE));
+    assert_eq!(glyph_color(&pdf_items, "HdrCell"), Some(Rgb::BLACK));
+    assert_eq!(glyph_color(&pdf_items, "DataCell"), Some(Rgb::WHITE));
+    assert_eq!(glyph_color(&pdf_items, "FooterAuto"), Some(Rgb::WHITE));
+    assert_eq!(glyph_color(&pdf_items, "ClearBox"), Some(Rgb::WHITE));
+    assert_eq!(glyph_color(&pdf_items, "WhiteBox"), Some(Rgb::BLACK));
+
+    // Read Mode paper override replaces page_color for auto contrast.
+    let read_opts = display::DisplayOptions { paper_override: Some(Rgb::WHITE), ..Default::default() };
+    let read_items = display::page_display(&d, page, &read_opts);
+    assert_eq!(glyph_color(&read_items, "BodyAuto"), Some(Rgb::BLACK));
+    assert_eq!(glyph_color(&read_items, "DataCell"), Some(Rgb::BLACK));
+
+    // On a white page, dark cell and paragraph shading still produce white automatic text while
+    // the table's and paragraph's own borders sit on the white page (black) and a w:pBdr inside
+    // the dark cell flips to white.
+    d.settings.page_color = None;
+    if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut d.body[2]) {
+        p.props.shading = Some(navy);
+        p.props.borders = Some(Borders { bottom: b, ..Default::default() });
+    }
+    if let wordcraft_doc::Block::Table(t) = std::sync::Arc::make_mut(&mut d.body[3]) {
+        t.rows[0].cells[0].props.shading = Some(navy);
+    }
+    let l2 = lay(&d);
+    let items2 = display::page_display(&d, &l2.pages[0], &opts);
+    assert_eq!(glyph_color(&items2, "BodyAuto"), Some(Rgb::BLACK));
+    assert_eq!(glyph_color(&items2, "LightPara"), Some(Rgb::WHITE));
+    assert_eq!(glyph_color(&items2, "HdrCell"), Some(Rgb::WHITE));
+    assert_eq!(glyph_color(&items2, "DataCell"), Some(Rgb::BLACK));
+    let line_colors2: Vec<Rgb> = items2
+        .iter()
+        .filter_map(|i| match i {
+            display::Draw::Line { color, .. } => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert!(line_colors2.contains(&Rgb::BLACK), "outer table and shaded-para own borders stay black on white page: {line_colors2:?}");
+    assert!(line_colors2.contains(&Rgb::WHITE), "w:pBdr inside navy cell flips white: {line_colors2:?}");
+}
+
+/// `Placed::Rule` automatic borders (`color: None`) resolve against the enclosing surface stack
+/// (enclosing cell fill -> text-box fill -> effective page background), matching identically
+/// across screen (`page_display` / `page_layers`) and PDF (`ItemDisplay`).
+#[test]
+fn automatic_rule_borders_contrast_in_light_box_and_cell_over_dark_page() {
+    crate::test_fonts();
+    use wordcraft_doc::fill::Fill;
+    use wordcraft_doc::props::{Border, Borders};
+
+    let navy = Rgb(0x00, 0x12, 0x36);
+    let silver = Rgb(0xC0, 0xC0, 0xC0);
+    let auto_bdr = Some(Border::single(0.5));
+    let all_auto = Borders { top: auto_bdr, bottom: auto_bdr, left: auto_bdr, right: auto_bdr, between: auto_bdr, inside_v: auto_bdr };
+
+    let mut d = Document::new();
+    d.settings.page_color = Some(navy);
+
+    // On a dark navy page, a 2x1 table with automatic borders: row 0 cell 0 has light silver
+    // shading (#C0C0C0) and holds both a paragraph with w:pBdr and a nested 1x1 table with
+    // automatic borders; row 1 cell 0 is transparent over the navy page.
+    let mut pbdr_in_cell = wordcraft_doc::Paragraph::with_text("CellParaBdr", Default::default());
+    pbdr_in_cell.props.borders = Some(all_auto);
+    let mut nested = Table::new(1, 1, 200.0);
+    nested.props.borders = Some(all_auto);
+    nested.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("NestedCell", Default::default()))];
+
+    let mut outer = Table::new(2, 1, 300.0);
+    outer.props.borders = Some(all_auto);
+    outer.rows[0].cells[0].props.shading = Some(silver);
+    outer.rows[0].cells[0].props.margins = Some([4.0; 4]);
+    outer.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(pbdr_in_cell), std::sync::Arc::new(wordcraft_doc::Block::Table(nested))];
+    outer.rows[1].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("ClearRow", Default::default()))];
+
+    d.body = vec![
+        wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Anchor", Default::default())),
+        std::sync::Arc::new(wordcraft_doc::Block::Table(outer)),
+    ];
+
+    // A white-filled text box on the navy page holding a paragraph with w:pBdr and a 1x1 table
+    // with automatic borders.
+    let mut pbdr_in_box = wordcraft_doc::Paragraph::with_text("BoxParaBdr", Default::default());
+    pbdr_in_box.props.borders = Some(all_auto);
+    let mut box_tbl = Table::new(1, 1, 180.0);
+    box_tbl.props.borders = Some(all_auto);
+    box_tbl.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("BoxTableCell", Default::default()))];
+    let white_box_id = d.add_part(
+        wordcraft_doc::PartKind::TextBox,
+        vec![wordcraft_doc::para_block(pbdr_in_box), std::sync::Arc::new(wordcraft_doc::Block::Table(box_tbl))],
+    );
+    let white_box_rect = Rect::new(100.0, 420.0, 220.0, 140.0);
+    let white_shape = wordcraft_doc::para::InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::Rectangle,
+        w: white_box_rect.w,
+        h: white_box_rect.h,
+        fill: Some(Fill::solid(Rgb::WHITE)),
+        stroke: None,
+        stroke_width: 0.0,
+        float: page_float(white_box_rect.x, white_box_rect.y),
+        story: Some(white_box_id),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    d.insert_object(&Pos::body(0, 0), white_shape, &Default::default()).unwrap();
+
+    let l = lay(&d);
+    let page = &l.pages[0];
+    let opts = display::DisplayOptions::default();
+
+    // Locate the outer table's row 0 (silver) and row 1 (transparent) cell rectangles.
+    let row0_rect = page
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row: 0, cell: 0, story: StoryRef::Body, .. } if table.0 == [1] => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    let row1_rect = page
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row: 1, cell: 0, story: StoryRef::Body, .. } if table.0 == [1] => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    let box_rect = page
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Object { rect, text_box: Some(id), .. } if *id == white_box_id => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+
+    let check_draws = |label: &str, draws: &[display::Draw]| {
+        let lines: Vec<(f32, f32, f32, f32, Rgb)> = draws
+            .iter()
+            .filter_map(|d| match d {
+                display::Draw::Line { x0, y0, x1, y1, color, .. } => Some((*x0, *y0, *x1, *y1, *color)),
+                _ => None,
+            })
+            .collect();
+
+        // Every rule inside the white text box (both w:pBdr and 1x1 table auto borders) must be
+        // black, not white-on-white.
+        let in_white_box: Vec<Rgb> = lines
+            .iter()
+            .filter(|(x0, y0, x1, y1, _)| {
+                let (mx, my) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+                mx >= box_rect.x - 1.0 && mx <= box_rect.right() + 1.0 && my >= box_rect.y - 1.0 && my <= box_rect.bottom() + 1.0
+            })
+            .map(|(.., c)| *c)
+            .collect();
+        assert!(in_white_box.len() >= 8, "{label}: expected w:pBdr + 1x1 table lines in white text box, got {}", in_white_box.len());
+        assert!(in_white_box.iter().all(|&c| c == Rgb::BLACK), "{label}: rules in white text box must be black: {in_white_box:?}");
+
+        // Descendant borders strictly inside the #C0C0C0 cell (w:pBdr and nested 1x1 table) sit on
+        // the #C0C0C0 surface and must be black.
+        let inside_silver_cell: Vec<Rgb> = lines
+            .iter()
+            .filter(|(x0, y0, x1, y1, _)| {
+                let (mx, my) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+                mx > row0_rect.x + 0.5 && mx < row0_rect.right() - 0.5 && my > row0_rect.y + 0.5 && my < row0_rect.bottom() - 0.5
+            })
+            .map(|(.., c)| *c)
+            .collect();
+        assert!(
+            inside_silver_cell.len() >= 8,
+            "{label}: expected w:pBdr + nested table lines strictly inside #C0C0C0 cell, got {}",
+            inside_silver_cell.len()
+        );
+        assert!(
+            inside_silver_cell.iter().all(|&c| c == Rgb::BLACK),
+            "{label}: descendant borders inside #C0C0C0 cell must be black: {inside_silver_cell:?}"
+        );
+
+        // The outer table's own top/left/right borders on row 0 sit on the enclosing navy page
+        // surface and must stay crisp white.
+        let outer_row0_borders: Vec<Rgb> = lines
+            .iter()
+            .filter(|(x0, y0, x1, y1, _)| {
+                let (mx, my) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+                let in_band = mx >= row0_rect.x - 1.0 && mx <= row0_rect.right() + 1.0 && my >= row0_rect.y - 1.0 && my < row0_rect.bottom() - 0.5;
+                let on_outer_edge = my <= row0_rect.y + 0.5 || mx <= row0_rect.x + 0.5 || mx >= row0_rect.right() - 0.5;
+                in_band && on_outer_edge
+            })
+            .map(|(.., c)| *c)
+            .collect();
+        assert!(outer_row0_borders.len() >= 3, "{label}: expected outer table top/left/right borders on row 0, got {}", outer_row0_borders.len());
+        assert!(
+            outer_row0_borders.iter().all(|&c| c == Rgb::WHITE),
+            "{label}: outer table borders on navy page must be white: {outer_row0_borders:?}"
+        );
+        // Left/right/bottom borders of transparent row 1 over navy must remain crisp white.
+        let on_clear_row: Vec<Rgb> = lines
+            .iter()
+            .filter(|(x0, y0, x1, y1, _)| {
+                let (mx, my) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+                mx >= row1_rect.x - 1.0 && mx <= row1_rect.right() + 1.0 && my > row1_rect.y + 0.5 && my <= row1_rect.bottom() + 1.0
+            })
+            .map(|(.., c)| *c)
+            .collect();
+        assert!(on_clear_row.len() >= 3, "{label}: expected left/right/bottom borders on transparent cell, got {}", on_clear_row.len());
+        assert!(on_clear_row.iter().all(|&c| c == Rgb::WHITE), "{label}: transparent cell borders over navy must be white: {on_clear_row:?}");
+    };
+
+    let screen = display::page_display(&d, page, &opts);
+    let layers: Vec<display::Draw> = display::page_layers(&d, page, &opts).into_iter().flat_map(|(_, ds)| ds).collect();
+    let shown = display::ItemDisplay::new(&d, page);
+    let pdf: Vec<display::Draw> = page.header.iter().chain(&page.footer).chain(&page.items).flat_map(|it| shown.draws(it, &opts)).collect();
+
+    check_draws("page_display", &screen);
+    check_draws("page_layers", &layers);
+    check_draws("ItemDisplay", &pdf);
+}
+
+/// Linked text boxes with different fills (white -> navy) on the same page resolve automatic text
+/// and borders per frame deterministically across repeated `page_display`, `page_layers`, and PDF
+/// `ItemDisplay` calls.
+#[test]
+fn linked_text_boxes_with_different_fills_resolve_per_frame_deterministically() {
+    crate::test_fonts();
+    use wordcraft_doc::fill::Fill;
+    use wordcraft_doc::props::{Border, Borders};
+
+    let navy = Rgb(0x00, 0x12, 0x36);
+    let auto_bdr = Some(Border::single(0.5));
+    let all_auto = Borders { top: auto_bdr, bottom: auto_bdr, left: auto_bdr, right: auto_bdr, between: auto_bdr, inside_v: auto_bdr };
+
+    let mut d = Document::from_text("Anchor");
+    let mut p_a = wordcraft_doc::Paragraph::with_text("AlphaFirstBoxLine ".repeat(6).trim(), Default::default());
+    p_a.props.borders = Some(all_auto);
+    let mut p_b = wordcraft_doc::Paragraph::with_text("BetaSecondBoxLine ".repeat(6).trim(), Default::default());
+    p_b.props.borders = Some(all_auto);
+
+    let box_a = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(p_a), wordcraft_doc::para_block(p_b)]);
+    let box_b = d.add_part(wordcraft_doc::PartKind::TextBox, vec![]);
+    d.parts.get_mut(&box_a).unwrap().body.next = Some(box_b);
+
+    // Box A (white fill, small height so p_b overflows into Box B).
+    let rect_a = Rect::new(72.0, 120.0, 180.0, 52.0);
+    let shape_a = wordcraft_doc::para::InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w: rect_a.w,
+        h: rect_a.h,
+        fill: Some(Fill::solid(Rgb::WHITE)),
+        stroke: None,
+        stroke_width: 0.0,
+        float: page_float(rect_a.x, rect_a.y),
+        story: Some(box_a),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    // Box B (navy fill, tall enough for the overflowed text).
+    let rect_b = Rect::new(72.0, 260.0, 180.0, 160.0);
+    let shape_b = wordcraft_doc::para::InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w: rect_b.w,
+        h: rect_b.h,
+        fill: Some(Fill::solid(navy)),
+        stroke: None,
+        stroke_width: 0.0,
+        float: page_float(rect_b.x, rect_b.y),
+        story: Some(box_b),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    d.insert_object(&Pos::body(0, 0), shape_a, &Default::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), shape_b, &Default::default()).unwrap();
+
+    let l = lay(&d);
+    let page = &l.pages[0];
+    let opts = display::DisplayOptions::default();
+
+    let summarize = |draws: &[display::Draw]| -> (Vec<Rgb>, Vec<Rgb>, Vec<Rgb>, Vec<Rgb>) {
+        let mut text_a = Vec::new();
+        let mut text_b = Vec::new();
+        let mut rules_a = Vec::new();
+        let mut rules_b = Vec::new();
+        for dr in draws {
+            match dr {
+                display::Draw::Glyphs { glyphs, text, color, .. } if text.contains("Alpha") || text.contains("Beta") => {
+                    if let Some(&(_, x, y)) = glyphs.first() {
+                        if x >= rect_a.x - 1.0 && x <= rect_a.right() + 1.0 && y >= rect_a.y - 1.0 && y <= rect_a.bottom() + 1.0 {
+                            text_a.push(*color);
+                        } else if x >= rect_b.x - 1.0 && x <= rect_b.right() + 1.0 && y >= rect_b.y - 1.0 && y <= rect_b.bottom() + 1.0 {
+                            text_b.push(*color);
+                        }
+                    }
+                }
+                display::Draw::Line { x0, y0, x1, y1, color, .. } => {
+                    let (mx, my) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+                    if mx >= rect_a.x - 1.0 && mx <= rect_a.right() + 1.0 && my >= rect_a.y - 1.0 && my <= rect_a.bottom() + 1.0 {
+                        rules_a.push(*color);
+                    } else if mx >= rect_b.x - 1.0 && mx <= rect_b.right() + 1.0 && my >= rect_b.y - 1.0 && my <= rect_b.bottom() + 1.0 {
+                        rules_b.push(*color);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (text_a, text_b, rules_a, rules_b)
+    };
+
+    let baseline = summarize(&display::page_display(&d, page, &opts));
+    let (ta, tb, ra, rb) = &baseline;
+    assert!(!ta.is_empty() && ta.iter().all(|&c| c == Rgb::BLACK), "Box A (white fill) text must be black: {ta:?}");
+    assert!(!tb.is_empty() && tb.iter().all(|&c| c == Rgb::WHITE), "Box B (navy fill) text must be white: {tb:?}");
+    assert!(!ra.is_empty() && ra.iter().all(|&c| c == Rgb::BLACK), "Box A (white fill) auto borders must be black: {ra:?}");
+    assert!(!rb.is_empty() && rb.iter().all(|&c| c == Rgb::WHITE), "Box B (navy fill) auto borders must be white: {rb:?}");
+
+    for run in 0..30 {
+        let screen = summarize(&display::page_display(&d, page, &opts));
+        let layers: Vec<display::Draw> = display::page_layers(&d, page, &opts).into_iter().flat_map(|(_, ds)| ds).collect();
+        let layers_sum = summarize(&layers);
+        let shown = display::ItemDisplay::new(&d, page);
+        let pdf: Vec<display::Draw> = page.header.iter().chain(&page.footer).chain(&page.items).flat_map(|it| shown.draws(it, &opts)).collect();
+        let pdf_sum = summarize(&pdf);
+        assert_eq!(screen, baseline, "run {run}: page_display drifted");
+        assert_eq!(layers_sum, baseline, "run {run}: page_layers differed from page_display");
+        assert_eq!(pdf_sum, baseline, "run {run}: ItemDisplay differed from page_display");
+    }
+}
+
+/// On a white page, a 3x2 table with automatic borders and a dark navy (`#001236`) header row —
+/// and a navy-shaded paragraph with automatic `w:pBdr` — resolve their automatic text to white
+/// while keeping all of their own automatic borders (top, left, right, inner gridlines, bottom,
+/// and `w:pBdr`) black `(0, 0, 0)` across `page_display`, `page_layers`, and PDF `ItemDisplay`.
+#[test]
+fn dark_header_row_and_para_shading_on_white_page_keep_black_auto_borders() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{Border, Borders};
+
+    let navy = Rgb(0x00, 0x12, 0x36);
+    let auto_bdr = Some(Border::single(0.5));
+    let all_auto = Borders { top: auto_bdr, bottom: auto_bdr, left: auto_bdr, right: auto_bdr, between: auto_bdr, inside_v: auto_bdr };
+
+    let mut d = Document::new();
+    let mut p_navy = wordcraft_doc::Paragraph::with_text("NavyPara", Default::default());
+    p_navy.props.shading = Some(navy);
+    p_navy.props.borders = Some(all_auto);
+
+    let mut t = Table::new(3, 2, 360.0);
+    t.props.borders = Some(all_auto);
+    for (ci, label) in ["HdrColA", "HdrColB"].into_iter().enumerate() {
+        t.rows[0].cells[ci].props.shading = Some(navy);
+        t.rows[0].cells[ci].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(label, Default::default()))];
+    }
+    for (ri, labels) in [(1, ["Row1ColA", "Row1ColB"]), (2, ["Row2ColA", "Row2ColB"])] {
+        for (ci, label) in labels.into_iter().enumerate() {
+            t.rows[ri].cells[ci].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(label, Default::default()))];
+        }
+    }
+
+    d.body = vec![wordcraft_doc::para_block(p_navy), std::sync::Arc::new(wordcraft_doc::Block::Table(t))];
+
+    let l = lay(&d);
+    let page = &l.pages[0];
+    let opts = display::DisplayOptions::default();
+
+    let hdr_left = page
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row: 0, cell: 0, story: StoryRef::Body, .. } if table.0 == [1] => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    let hdr_right = page
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row: 0, cell: 1, story: StoryRef::Body, .. } if table.0 == [1] => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    let grid_x = hdr_left.right();
+
+    let check = |label: &str, draws: &[display::Draw]| {
+        let glyph_color = |needle: &str| {
+            draws.iter().find_map(|dr| match dr {
+                display::Draw::Glyphs { text, color, .. } if text.contains(needle) => Some(*color),
+                _ => None,
+            })
+        };
+        for white_text in ["HdrColA", "HdrColB", "NavyPara"] {
+            assert_eq!(glyph_color(white_text), Some(Rgb::WHITE), "{label}: {white_text} on navy must be white");
+        }
+        for black_text in ["Row1ColA", "Row1ColB", "Row2ColA", "Row2ColB"] {
+            assert_eq!(glyph_color(black_text), Some(Rgb::BLACK), "{label}: {black_text} on white must be black");
+        }
+
+        let lines: Vec<(f32, f32, f32, f32, Rgb)> = draws
+            .iter()
+            .filter_map(|dr| match dr {
+                display::Draw::Line { x0, y0, x1, y1, color, .. } => Some((*x0, *y0, *x1, *y1, *color)),
+                _ => None,
+            })
+            .collect();
+
+        let has_top = lines.iter().any(|(x0, y0, x1, y1, _)| {
+            (y0 - y1).abs() < 0.5 && (y0 - hdr_left.y).abs() < 1.0 && x0.min(*x1) <= hdr_left.x + 1.0 && x0.max(*x1) >= hdr_left.right() - 1.0
+        });
+        let has_left = lines.iter().any(|(x0, y0, x1, y1, _)| {
+            (x0 - x1).abs() < 0.5 && (x0 - hdr_left.x).abs() < 1.0 && y0.min(*y1) <= hdr_left.y + 1.0 && y0.max(*y1) >= hdr_left.bottom() - 1.0
+        });
+        let has_right = lines.iter().any(|(x0, y0, x1, y1, _)| {
+            (x0 - x1).abs() < 0.5
+                && (x0 - hdr_right.right()).abs() < 1.0
+                && y0.min(*y1) <= hdr_right.y + 1.0
+                && y0.max(*y1) >= hdr_right.bottom() - 1.0
+        });
+        let has_inner_v = lines.iter().any(|(x0, y0, x1, y1, _)| {
+            (x0 - x1).abs() < 0.5 && (x0 - grid_x).abs() < 1.0 && y0.min(*y1) <= hdr_left.y + 1.0 && y0.max(*y1) >= hdr_left.bottom() - 1.0
+        });
+        assert!(has_top && has_left && has_right && has_inner_v, "{label}: expected header top/left/right/inner gridlines");
+
+        let para_lines = lines.iter().filter(|(_, y0, _, y1, _)| y0.max(*y1) < hdr_left.y - 0.5).count();
+        assert_eq!(para_lines, 4, "{label}: expected 4 w:pBdr rules on navy-shaded paragraph");
+
+        let all_colors: Vec<Rgb> = lines.iter().map(|(.., c)| *c).collect();
+        assert!(
+            !all_colors.is_empty() && all_colors.iter().all(|&c| c == Rgb::BLACK),
+            "{label}: ALL header, table, and navy-para borders on white page must stay crisp black (0, 0, 0): {all_colors:?}"
+        );
+    };
+
+    let screen = display::page_display(&d, page, &opts);
+    let layers: Vec<display::Draw> = display::page_layers(&d, page, &opts).into_iter().flat_map(|(_, ds)| ds).collect();
+    let shown = display::ItemDisplay::new(&d, page);
+    let pdf: Vec<display::Draw> = page.header.iter().chain(&page.footer).chain(&page.items).flat_map(|it| shown.draws(it, &opts)).collect();
+
+    check("page_display", &screen);
+    check("page_layers", &layers);
+    check("ItemDisplay", &pdf);
+}
+
+/// Comment balloons are drawn on white cards in the markup margin, and commented body ranges get
+/// a lavender fill when comment markup is enabled. On a dark page, uncommented body text resolves
+/// to white, commented body text over lavender resolves to black (flipping back to white when
+/// markup or comments are hidden), and automatic text and borders inside the comment balloon card
+/// stay black identically across `page_display`, `page_layers`, and PDF `ItemDisplay`.
+#[test]
+fn comment_balloons_on_dark_page_keep_dark_auto_text_and_borders() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{Border, Borders};
+
+    let navy = Rgb(0x00, 0x12, 0x36);
+    let auto_bdr = Some(Border::single(0.5));
+    let all_auto = Borders { top: auto_bdr, bottom: auto_bdr, left: auto_bdr, right: auto_bdr, between: auto_bdr, inside_v: auto_bdr };
+
+    let mut d = Document::from_text("Uncommented Commented");
+    d.settings.page_color = Some(navy);
+    let mut comment_p = Paragraph::with_text("CommentAutoText", CharProps::default());
+    comment_p.props.borders = Some(all_auto);
+    let part = d.add_part(wordcraft_doc::PartKind::Comment, vec![wordcraft_doc::para_block(comment_p)]);
+    d.comments.insert(0, wordcraft_doc::Comment { author: "Ada Reviewer".into(), part, parent: None, ..Default::default() });
+    let p = CharProps::default();
+    d.insert_object(&Pos::body(0, 21), InlineObject::CommentEnd { id: 0 }, &p).unwrap();
+    d.insert_object(&Pos::body(0, 12), InlineObject::CommentStart { id: 0 }, &p).unwrap();
+
+    let l = balloon_layout(&d);
+    let page = &l.pages[0];
+    let opts = display::DisplayOptions::default();
+    let markup_x = page.w - page.markup;
+
+    let card_rect = page
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Fill { rect, color } if *color == Rgb::WHITE && rect.x >= markup_x => Some(*rect),
+            _ => None,
+        })
+        .expect("expected white comment balloon card in markup area");
+
+    let glyph_color = |draws: &[display::Draw], needle: &str| {
+        draws.iter().find_map(|dr| match dr {
+            display::Draw::Glyphs { text, color, .. } if text.contains(needle) => Some(*color),
+            _ => None,
+        })
+    };
+
+    let check = |label: &str, draws: &[display::Draw]| {
+        assert_eq!(glyph_color(draws, "Uncommented"), Some(Rgb::WHITE), "{label}: uncommented body auto text on dark page must be white");
+        assert_eq!(glyph_color(draws, "Commented"), Some(Rgb::BLACK), "{label}: commented body auto text over lavender must be black");
+        assert_eq!(glyph_color(draws, "CommentAutoText"), Some(Rgb::BLACK), "{label}: comment auto text on white balloon card must be black");
+
+        let card_inner_rules: Vec<Rgb> = draws
+            .iter()
+            .filter_map(|dr| match dr {
+                display::Draw::Line { x0, y0, x1, y1, color, .. } => {
+                    let (mx, my) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+                    (mx > card_rect.x + 1.0 && mx < card_rect.right() - 1.0 && my > card_rect.y + 1.0 && my < card_rect.bottom() - 1.0)
+                        .then_some(*color)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(card_inner_rules.len(), 4, "{label}: expected 4 auto w:pBdr rules inside comment card, got {card_inner_rules:?}");
+        assert!(
+            card_inner_rules.iter().all(|&c| c == Rgb::BLACK),
+            "{label}: auto borders inside comment balloon card must be black: {card_inner_rules:?}"
+        );
+    };
+
+    let screen = display::page_display(&d, page, &opts);
+    let layers: Vec<display::Draw> = display::page_layers(&d, page, &opts).into_iter().flat_map(|(_, ds)| ds).collect();
+    let shown = display::ItemDisplay::new(&d, page);
+    let pdf: Vec<display::Draw> = page.header.iter().chain(&page.footer).chain(&page.items).flat_map(|it| shown.draws(it, &opts)).collect();
+
+    check("page_display", &screen);
+    check("page_layers", &layers);
+    check("ItemDisplay", &pdf);
+
+    // When markup or comments are hidden, no lavender fill is painted, so commented body text
+    // falls back to the underlying dark page colour and renders white again.
+    for (mode, hidden_opts) in [
+        ("markup=false", display::DisplayOptions { markup: false, ..Default::default() }),
+        ("comments=false", {
+            let mut o = display::DisplayOptions::default();
+            o.revisions.comments = false;
+            o
+        }),
+    ] {
+        for (label, draws) in [
+            ("page_display", display::page_display(&d, page, &hidden_opts)),
+            ("page_layers", display::page_layers(&d, page, &hidden_opts).into_iter().flat_map(|(_, ds)| ds).collect()),
+            ("ItemDisplay", page.header.iter().chain(&page.footer).chain(&page.items).flat_map(|it| shown.draws(it, &hidden_opts)).collect()),
+        ] {
+            assert_eq!(
+                glyph_color(&draws, "Uncommented"),
+                Some(Rgb::WHITE),
+                "{mode}/{label}: uncommented body auto text on dark page must stay white"
+            );
+            assert_eq!(
+                glyph_color(&draws, "Commented"),
+                Some(Rgb::WHITE),
+                "{mode}/{label}: commented body auto text without lavender must flip back to white"
+            );
+        }
+    }
+}
+
+/// List labels and line-end hyphens do not paint a run highlight behind themselves, so automatic
+/// colours on them resolve against the paragraph/cell/box/page surface rather than a dark run
+/// highlight.
+#[test]
+fn list_labels_and_line_end_hyphens_ignore_unpainted_dark_highlights() {
+    crate::test_fonts();
+    use wordcraft_doc::props::Highlight;
+
+    let mut d = Document::from_text("HighlightedItem\nab\u{ad}cdef");
+    let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 })).unwrap();
+    d.format_range(&Pos::body(0, 0), &Pos::body(0, 15), &|c| c.highlight = Some(Highlight::DarkBlue)).unwrap();
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.highlight = Some(Highlight::DarkBlue);
+
+    d.format_range(&Pos::body(1, 0), &Pos::body(1, 8), &|c| c.highlight = Some(Highlight::Black)).unwrap();
+    d.format_paragraphs(&Pos::body(1, 0), &Pos::body(1, 0), &|p| p.indent_right = Some(468.0 - 26.0)).unwrap();
+
+    let opts = display::DisplayOptions::default();
+    let glyph_color = |draws: &[display::Draw], exact: &str| {
+        draws.iter().find_map(|dr| match dr {
+            display::Draw::Glyphs { text, color, .. } if text == exact => Some(*color),
+            _ => None,
+        })
+    };
+
+    // On a white page, highlighted run text turns white while the unpainted list label and
+    // trailing hyphen remain black.
+    let l = lay(&d);
+    let page = &l.pages[0];
+    for (label, draws) in [
+        ("page_display", display::page_display(&d, page, &opts)),
+        ("ItemDisplay", {
+            let shown = display::ItemDisplay::new(&d, page);
+            page.header.iter().chain(&page.footer).chain(&page.items).flat_map(|it| shown.draws(it, &opts)).collect()
+        }),
+    ] {
+        assert_eq!(glyph_color(&draws, "HighlightedItem"), Some(Rgb::WHITE), "{label}: dark-highlighted item text must be white");
+        assert_eq!(glyph_color(&draws, "1."), Some(Rgb::BLACK), "{label}: unpainted list label on white page must stay black");
+        assert_eq!(glyph_color(&draws, "ab"), Some(Rgb::WHITE), "{label}: dark-highlighted prefix before hyphen must be white");
+        assert_eq!(glyph_color(&draws, "-"), Some(Rgb::BLACK), "{label}: unpainted line-end hyphen on white page must stay black");
+    }
+
+    // On a dark page, list labels and trailing hyphens still contrast with the page surface.
+    d.settings.page_color = Some(Rgb(0x00, 0x12, 0x36));
+    let draws_dark = display::page_display(&d, page, &opts);
+    assert_eq!(glyph_color(&draws_dark, "1."), Some(Rgb::WHITE), "list label on dark page must be white");
+    assert_eq!(glyph_color(&draws_dark, "-"), Some(Rgb::WHITE), "line-end hyphen on dark page must be white");
+}
+
+fn contrast_text_box(story: u32, fill: Fill, float: wordcraft_doc::para::Float) -> InlineObject {
+    InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w: 160.0,
+        h: 48.0,
+        fill: Some(fill),
+        stroke: None,
+        stroke_width: 0.0,
+        float,
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    }
+}
+
+#[test]
+fn automatic_text_in_nested_boxes_uses_the_painted_outer_frame() {
+    let mut d = Document::from_text("");
+    d.settings.page_color = Some(Rgb(0, 18, 54));
+    let mut outer = Paragraph::new();
+    let cases = [
+        ("Clear", 0.0, None, Rgb::BLACK),
+        ("Translucent", 85.0, Some(Fill::Solid { color: Rgb::BLACK, transparency: 75.0 }), Rgb::BLACK),
+        ("Opaque", 170.0, Some(Fill::solid(Rgb::BLACK)), Rgb::WHITE),
+        ("Outside", 300.0, None, Rgb::WHITE),
+    ];
+    for (text, x, fill, _) in &cases {
+        let id = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::with_text(text, Default::default()))]);
+        let mut shape = contrast_text_box(id, Fill::solid(Rgb::BLACK), page_float(*x, 0.0));
+        if let InlineObject::Shape { w, fill: inner_fill, .. } = &mut shape {
+            *w = 85.0;
+            inner_fill.clone_from(fill);
+        }
+        outer.insert_object(outer.len(), shape, &Default::default()).unwrap();
+    }
+    let id = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(outer)]);
+    let mut shape = contrast_text_box(id, Fill::solid(Rgb::WHITE), page_float(100.0, 260.0));
+    if let InlineObject::Shape { w, h, .. } = &mut shape {
+        *w = 280.0;
+        *h = 75.0;
+    }
+    d.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
+
+    let l = lay(&d);
+    let page = &l.pages[0];
+    let opts = display::DisplayOptions::default();
+    let shown = display::ItemDisplay::new(&d, page);
+    for draws in [display::page_display(&d, page, &opts), page.items.iter().flat_map(|it| shown.draws(it, &opts)).collect()] {
+        for (needle, _, _, expected) in &cases {
+            let color = draws.iter().find_map(|draw| match draw {
+                display::Draw::Glyphs { text, color, .. } if text == *needle => Some(*color),
+                _ => None,
+            });
+            assert_eq!(color, Some(*expected), "{needle}");
+        }
+    }
+}
+
+#[test]
+fn automatic_text_uses_dark_box_fill_inside_nested_canvas_clips() {
+    use wordcraft_doc::para::{CanvasStyle, GroupChild};
+    let mut d = Document::from_text("WhitePage");
+    let id = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::with_text("CanvasText", Default::default()))]);
+    let canvas = InlineObject::Group {
+        w: 200.0,
+        h: 80.0,
+        float: page_float(100.0, 300.0),
+        ch_w: 200.0,
+        ch_h: 80.0,
+        children: vec![GroupChild { x: 20.0, y: 15.0, obj: contrast_text_box(id, Fill::solid(Rgb::BLACK), Default::default()) }],
+        canvas: Some(CanvasStyle { fill: None, stroke: None, stroke_width: 0.0 }),
+    };
+    d.insert_object(&Pos::body(0, 0), canvas, &Default::default()).unwrap();
+    let mut l = lay(&d);
+    let page = &mut l.pages[0];
+    // Keep the canvas and laid-out text, but move its non-drawing frame metadata inside two
+    // clips. It uses the same coordinates as when it was indexed at the page level.
+    let index = page.items.iter().position(|it| matches!(it, Placed::Object { group_boxes, .. } if !group_boxes.is_empty())).unwrap();
+    let metadata = page.items.remove(index);
+    let Some(Placed::Clip { rect, items, .. }) = page.items.iter_mut().find(|it| matches!(it, Placed::Clip { .. })) else {
+        panic!("expected the Drawing Canvas clip");
+    };
+    items.push(Placed::Clip { rect: *rect, spin: Default::default(), items: vec![metadata] });
+    let draws = display::page_display(&d, page, &Default::default());
+    let ink = |needle: &str| {
+        draws.iter().find_map(|d| match d {
+            display::Draw::Glyphs { color, text, .. } if text == needle => Some(*color),
+            _ => None,
+        })
+    };
+    assert_eq!(ink("WhitePage"), Some(Rgb::BLACK));
+    assert_eq!(ink("CanvasText"), Some(Rgb::WHITE));
+}
+
+fn contrast_gradient(angle: f32) -> Fill {
+    use wordcraft_doc::fill::{Gradient, GradientKind};
+    use wordcraft_doc::wordart::GradStop;
+    Fill::Gradient(Arc::new(Gradient {
+        kind: GradientKind::Linear { angle, scaled: false },
+        stops: vec![GradStop { pos: 0.0, color: Rgb::WHITE, transparency: 0.0 }, GradStop { pos: 100.0, color: Rgb::BLACK, transparency: 0.0 }],
+        tile: None,
+        rot_with_shape: true,
+        flip: Default::default(),
+    }))
+}
+
+#[test]
+fn automatic_text_samples_gradient_at_both_ends_of_one_line() {
+    use wordcraft_doc::props::TabStop;
+    let mut d = Document::from_text("");
+    let mut text = Paragraph::with_text("Light\tDark", Default::default());
+    // Leave room for the whole second word in the bundled Inter font, still over the darker fill.
+    text.props.tabs = Some(vec![TabStop { pos: 105.0, align: Default::default(), leader: Default::default() }]);
+    let id = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(text)]);
+    let fill = contrast_gradient(0.0);
+    d.insert_object(&Pos::body(0, 0), contrast_text_box(id, fill, page_float(100.0, 300.0)), &Default::default()).unwrap();
+    let l = lay(&d);
+    let draws = display::page_display(&d, &l.pages[0], &Default::default());
+    let ink: Vec<_> = draws
+        .iter()
+        .filter_map(|d| match d {
+            display::Draw::Glyphs { color, text, glyphs, .. } if !text.is_empty() => Some((text.as_str(), *color, glyphs[0].2)),
+            _ => None,
+        })
+        .collect();
+    let [("Light", left, y0), ("Dark", right, y1)] = ink[..] else { panic!("expected both text runs: {ink:?}") };
+    assert_eq!((left, right), (Rgb::BLACK, Rgb::WHITE));
+    assert_eq!(y0, y1, "both samples must come from the same text line");
+}
+
+#[test]
+fn automatic_text_samples_flipped_box_fill_without_mirroring_text() {
+    use wordcraft_doc::props::TabStop;
+    fn ink(draws: &[display::Draw]) -> Vec<(&str, Rgb, f32, f32)> {
+        let mut runs = Vec::new();
+        for draw in draws {
+            match draw {
+                display::Draw::Glyphs { text, color, glyphs, .. } if !text.is_empty() => runs.push((text.as_str(), *color, glyphs[0].1, glyphs[0].2)),
+                display::Draw::Rotated { items, .. } => runs.extend(ink(items)),
+                _ => {}
+            }
+        }
+        runs
+    }
+
+    for (rot, flip_h, flip_v) in [(0.0, true, false), (90.0, true, false), (90.0, false, true), (90.0, true, true)] {
+        let mut d = Document::from_text("");
+        let mut p = Paragraph::with_text("A\tZ", Default::default());
+        p.props.tabs = Some(vec![TabStop { pos: 120.0, align: Default::default(), leader: Default::default() }]);
+        let id = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(p)]);
+        let float = wordcraft_doc::para::Float { rot, flip_h, flip_v, ..page_float(100.0, 300.0) };
+        d.insert_object(&Pos::body(0, 0), contrast_text_box(id, contrast_gradient(0.0), float), &Default::default()).unwrap();
+        let l = lay(&d);
+        let page = &l.pages[0];
+        let opts = display::DisplayOptions::default();
+        let shown = display::ItemDisplay::new(&d, page);
+        let (left, right) = if flip_h != flip_v { (Rgb::WHITE, Rgb::BLACK) } else { (Rgb::BLACK, Rgb::WHITE) };
+        for draws in [display::page_display(&d, page, &opts), page.items.iter().flat_map(|it| shown.draws(it, &opts)).collect()] {
+            let runs = ink(&draws);
+            let [("A", lc, x0, y0), ("Z", rc, x1, y1)] = runs[..] else { panic!("expected both text runs: {runs:?}") };
+            assert!(x0 < x1 && y0 == y1, "both samples must come from opposite ends of the same line");
+            assert_eq!((lc, rc), (left, right), "rotation={rot}, flip_h={flip_h}, flip_v={flip_v}");
+        }
+    }
+}
+
+#[test]
+fn mixed_direction_character_border_preserves_comment_contrast() {
+    let mut d = Document::from_text("aאבb");
+    d.settings.page_color = Some(Rgb::BLACK);
+    let part = d.add_part(wordcraft_doc::PartKind::Comment, vec![wordcraft_doc::para_block(Paragraph::new())]);
+    d.comments.insert(0, wordcraft_doc::Comment { part, ..Default::default() });
+    let props = CharProps { border: Some(Border::single(0.5)), ..Default::default() };
+    d.format_range(&Pos::body(0, 0), &Pos::body(0, "aאבb".len()), &|c| c.border = props.border).unwrap();
+    // The comment covers aleph, visually between the other Hebrew letter and the trailing Latin
+    // letter. Those two are consecutive in logical order, but their white strokes must not join.
+    d.insert_object(&Pos::body(0, "aא".len()), InlineObject::CommentEnd { id: 0 }, &props).unwrap();
+    d.insert_object(&Pos::body(0, 1), InlineObject::CommentStart { id: 0 }, &props).unwrap();
+    let l = lay(&d);
+    let draws = display::page_display(&d, &l.pages[0], &Default::default());
+    let Some(rect) = draws.iter().find_map(|d| match d {
+        display::Draw::Fill { rect, .. } if rect.w > 0.0 => Some(*rect),
+        _ => None,
+    }) else {
+        panic!("no comment highlight")
+    };
+    let x = rect.x + rect.w * 0.5;
+    let across_comment = |y| {
+        draws.iter().filter_map(move |d| match d {
+            display::Draw::Line { x0, y0, x1, y1, color, .. } if *x0 < x && *x1 > x && *y0 == y && *y1 == y => Some(*color),
+            _ => None,
+        })
+    };
+    for y in [rect.y, rect.bottom()] {
+        assert_eq!(across_comment(y).collect::<Vec<_>>(), [Rgb::BLACK]);
+    }
+    assert_eq!(draws.iter().filter(|d| matches!(d, display::Draw::Line { x0, x1, y0, y1, .. } if x0 == x1 && y0 != y1)).count(), 2);
+}
+
+#[test]
+fn automatic_numbering_uses_only_shading_under_its_label() {
+    use wordcraft_doc::numbering::{Level, LevelSuffix};
+    use wordcraft_doc::props::NumRef;
+    let navy = Rgb(0, 18, 54);
+    for (align, expected) in [(Align::Right, Rgb::BLACK), (Align::Left, Rgb::WHITE)] {
+        let mut d = Document::from_text("Numbered text");
+        let level = Level { align, indent: 72.0, hanging: 0.0, suffix: LevelSuffix::Space, ..Default::default() };
+        let num = Arc::make_mut(&mut d.numbering).try_add_levels(None, vec![level]).unwrap();
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.numbering = Some(NumRef { num, level: 0 });
+        p.props.shading = Some(navy);
+        let l = lay(&d);
+        let draws = display::page_display(&d, &l.pages[0], &Default::default());
+        let ink = |needle| {
+            draws.iter().find_map(|d| match d {
+                display::Draw::Glyphs { text, color, .. } if text == needle => Some(*color),
+                _ => None,
+            })
+        };
+        assert_eq!(ink("1."), Some(expected), "{align:?} label");
+        assert_eq!(ink("Numbered text"), Some(Rgb::WHITE), "the paragraph text stays over navy shading");
+    }
+}
+
+#[test]
+fn automatic_nested_float_text_inherits_only_covered_cell_shading() {
+    use wordcraft_doc::para::Anchor;
+    use wordcraft_doc::props::TableFloat;
+    let text = |s| wordcraft_doc::para_block(Paragraph::with_text(s, Default::default()));
+    let mut inner = Table::new(1, 2, 220.0);
+    inner.props.fixed = true;
+    inner.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, x: 100.0, ..Default::default() });
+    inner.rows[0].cells[0].blocks = vec![text("Inside")];
+    inner.rows[0].cells[1].blocks = vec![text("Outside")];
+    let mut outer = Table::new(1, 1, 180.0);
+    outer.props.fixed = true;
+    let navy = Rgb(0, 18, 54);
+    outer.rows[0].cells[0].props.shading = Some(navy);
+    outer.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(inner)), text("")];
+    let mut d = Document::from_text("Below");
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(outer)).unwrap();
+    let l = lay(&d);
+    let draws = display::page_display(&d, &l.pages[0], &Default::default());
+    let parent = draws
+        .iter()
+        .find_map(|d| match d {
+            display::Draw::Fill { rect, color, .. } if *color == navy => Some(*rect),
+            _ => None,
+        })
+        .expect("navy parent cell");
+    for (needle, expected, inside) in [("Inside", Rgb::WHITE, true), ("Outside", Rgb::BLACK, false)] {
+        let (color, x, y) = draws
+            .iter()
+            .find_map(|d| match d {
+                display::Draw::Glyphs { text, color, glyphs, .. } if text == needle => Some((*color, glyphs[0].1, glyphs[0].2)),
+                _ => None,
+            })
+            .expect(needle);
+        assert_eq!(parent.contains(wordcraft_geom::Point::new(x, y)), inside, "{needle} must land on the intended surface");
+        assert_eq!(color, expected, "{needle}");
+    }
+}
+
+#[test]
+fn automatic_tab_leader_dots_contrast_at_both_ends_of_a_gradient() {
+    use wordcraft_doc::props::{TabLeader, TabStop};
+    let draws_for = |fill, color| {
+        let mut d = Document::from_text("");
+        let mut p = Paragraph::with_text("A\tZ", CharProps { color, size: Some(10.0), font: Some(WRAP_TEST_FONT.into()), ..Default::default() });
+        p.props.tabs = Some(vec![TabStop { pos: 136.0, align: Default::default(), leader: TabLeader::Dot }]);
+        let id = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(p)]);
+        d.insert_object(&Pos::body(0, 0), contrast_text_box(id, fill, page_float(100.0, 300.0)), &Default::default()).unwrap();
+        let l = lay(&d);
+        display::page_display(&d, &l.pages[0], &Default::default())
+            .into_iter()
+            .filter_map(|d| match d {
+                display::Draw::Glyphs { glyphs, text, color, .. } if text.is_empty() && !glyphs.is_empty() => Some((color, glyphs)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let graded = draws_for(contrast_gradient(0.0), None);
+    let flat = draws_for(Fill::solid(Rgb::BLACK), None);
+    let accent = Rgb(220, 30, 30);
+    let fixed = draws_for(contrast_gradient(0.0), Some(wordcraft_doc::TextColor::Rgb(accent)));
+    let [(Rgb::BLACK, left), (Rgb::WHITE, right)] = graded.as_slice() else { panic!("expected two contrasting dot runs: {graded:?}") };
+    assert!(left.last().unwrap().1 < right.first().unwrap().1);
+    let [(Rgb::WHITE, flat_dots)] = flat.as_slice() else { panic!("flat fill should give one dot run") };
+    let [(color, fixed_dots)] = fixed.as_slice() else { panic!("explicit ink should give one dot run") };
+    assert_eq!(*color, accent);
+    assert!(left.iter().chain(right).eq(flat_dots) && flat_dots == fixed_dots, "ink changes must not move or drop dots");
+}
+
+#[test]
+fn automatic_vertical_rule_contrasts_over_the_complete_gradient() {
+    let accent = Rgb(220, 30, 30);
+    let rules_for = |fill| {
+        let mut d = Document::from_text("");
+        let mut p = Paragraph::with_text("Box border", Default::default());
+        p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(38.0));
+        let auto = Border::single(0.5);
+        p.props.borders = Some(Borders { left: Some(auto), right: Some(Border { color: Some(accent), ..auto }), ..Default::default() });
+        let id = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(p)]);
+        d.insert_object(&Pos::body(0, 0), contrast_text_box(id, fill, page_float(100.0, 300.0)), &Default::default()).unwrap();
+        let l = lay(&d);
+        display::page_display(&d, &l.pages[0], &Default::default())
+            .into_iter()
+            .filter_map(|d| match d {
+                display::Draw::Line { x0, y0, x1, y1, color, .. } if x0 == x1 && y0 < y1 => Some((x0, y0, y1, color)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let graded = rules_for(contrast_gradient(90.0));
+    let flat = rules_for(Fill::solid(Rgb::BLACK));
+    let [(x, top, bottom, Rgb::WHITE), explicit] = flat.as_slice() else { panic!("expected two unsplit rules on flat fill: {flat:?}") };
+    let [(lx, y0, seam, Rgb::BLACK), (rx, join, y1, Rgb::WHITE), fixed] = graded.as_slice() else {
+        panic!("expected automatic rule to change colour, and explicit rule to stay intact: {graded:?}")
+    };
+    assert_eq!((lx, rx, y0, y1, seam), (x, x, top, bottom, join), "only ink changes; there is no gap");
+    assert!(top < seam && seam < bottom, "both contrasting segments are visible");
+    assert_eq!(explicit.3, accent);
+    assert_eq!(fixed, explicit);
 }

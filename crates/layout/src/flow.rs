@@ -270,13 +270,18 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
 fn strip_mark(page: &mut Page, drawn: usize, keep_others: bool) {
     let tail = page.items.split_off(drawn.min(page.items.len()));
     page.items.extend(tail.into_iter().filter_map(|item| match item {
-        Placed::Lines { story, path, para, l0, l1, x, y, turn } if para.label.is_some() => {
+        Placed::Lines { story, path, para, l0, l1, x, y, turn, shade } if para.label.is_some() => {
             let mut bare = (*para).clone();
             bare.label = None;
-            Some(Placed::Lines { story, path, para: Arc::new(bare), l0, l1, x, y, turn })
+            Some(Placed::Lines { story, path, para: Arc::new(bare), l0, l1, x, y, turn, shade: shade.filter(|_| keep_others) })
         }
         Placed::Lines { story, .. } if story == DECOR_STORY && !keep_others => None,
-        line @ Placed::Lines { .. } => Some(line),
+        mut line @ Placed::Lines { .. } => {
+            if !keep_others && let Placed::Lines { shade, .. } = &mut line {
+                *shade = None;
+            }
+            Some(line)
+        }
         other => keep_others.then_some(other),
     }));
 }
@@ -1128,6 +1133,7 @@ fn line_numbers(ctx: &mut Ctx, pb: &mut PageBuilder, pl: &ParaLayout, (l0, l1): 
                 x: pb.col_x() - dist - w,
                 y: ly,
                 turn: TextDirection::Horizontal,
+                shade: None,
             });
         }
     }
