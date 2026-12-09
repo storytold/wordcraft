@@ -14479,6 +14479,46 @@ fn keep_with_next_before_a_break_only_paragraph_goes_over_with_it() {
     }
 }
 
+/// Issue #8605, with main's fit by the last line's text: a paragraph kept with one that opens with
+/// a break needs no room for it, so it fits where its own text does, its last line's leading
+/// running into the bottom margin. Moved instead, it went over alone and the break then moved the
+/// next one again, leaving a page or column holding only it.
+#[test]
+fn a_paragraph_kept_with_an_opening_break_fits_where_its_text_does() {
+    use wordcraft_doc::props::LineSpacing;
+    let fill = 52;
+    for (brk, cols) in [(wordcraft_doc::para::PAGE_BREAK, 1u32), (wordcraft_doc::para::COLUMN_BREAK, 2)] {
+        for push in [0.0f32, 4.0, 8.0] {
+            let column = |keep: bool| {
+                let mut d = Document::from_text(&format!("{}Caption\n{brk}After the break", "filler\n".repeat(fill)));
+                d.last_section.columns.count = cols;
+                let styles = Arc::make_mut(&mut d.styles);
+                styles.default_chr.font = Some(WRAP_TEST_FONT.into());
+                styles.default_chr.size = Some(12.0);
+                for i in 0..=fill + 1 {
+                    let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+                    p.props.line_spacing = Some(if i == fill { LineSpacing::Multiple(2.0) } else { LineSpacing::Exactly(12.0) });
+                    p.props.space_before = Some(if i == fill { push } else { 0.0 });
+                    p.props.space_after = Some(0.0);
+                    p.props.keep_next = Some(i == fill && keep);
+                }
+                let l = lay(&d);
+                let mid = l.pages[0].w / 2.0;
+                let at = |b: usize, off: usize| {
+                    let c = l.caret(&Pos::body(b, off)).unwrap();
+                    c.page * cols as usize + usize::from(cols == 2 && c.x > mid)
+                };
+                // The caption, and the text after the break.
+                (at(fill, 0), at(fill + 1, brk.len_utf8()))
+            };
+            let (alone, _) = column(false);
+            let (kept, after) = column(true);
+            assert_eq!(kept, alone, "{cols} column(s), {push} pt before: the kept paragraph moved for nothing");
+            assert_eq!(after, kept + 1, "{cols} column(s), {push} pt before: the break moves once");
+        }
+    }
+}
+
 /// Issue #8605: a bookmark before an opening break (a heading in a table of contents) changes
 /// nothing about where the heading's text starts after the break. A heading opening with a page
 /// break starts on the new page below its space before, bookmarked or not, with keep with next or

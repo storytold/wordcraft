@@ -573,12 +573,19 @@ impl<'a> Flow<'a> {
         let closes_page = pb.next_starts_page && self.p.section.is_some();
         // A table starts below the paragraph's space after.
         let gap = if matches!(ctx.doc.body.get(self.block + 1).map(|b| &**b), Some(Block::Table(_))) { rp.space_after } else { 0.0 };
-        let need = height
-            + if rp.keep_next && !closes_page {
-                gap + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone())
-            } else {
-                0.0
-            };
+        let ahead = if rp.keep_next && !closes_page {
+            gap + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone())
+        } else {
+            0.0
+        };
+        // A next paragraph that opens with a page or column break needs no room here (#8605): kept
+        // with it alone, this one needs only the room its lines are placed in (`own`, as above).
+        let alone = rp.keep_next
+            && !rp.keep_lines
+            && !closes_page
+            && ahead <= 0.0
+            && matches!(ctx.doc.body.get(self.block + 1).map(|b| &**b), Some(Block::Para(_)));
+        let need = if alone { own } else { height + ahead };
         // (Against the whole column: balanced columns grow to hold it.)
         // With the 0.01 pt of slack the other fit checks take. Balancing from Word 2013's layout
         // keeps the lines and the next paragraph together at the top of a column too (#6821).
