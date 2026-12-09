@@ -387,7 +387,7 @@ fn adopt_revised_blocks(
     if parts.is_empty() {
         return frag_blocks.into_iter().map(Arc::new).collect();
     }
-    let frag = wordcraft_doc::edit::Fragment { parts, media: BTreeMap::new(), blocks: frag_blocks };
+    let frag = wordcraft_doc::edit::Fragment::new(frag_blocks, parts, BTreeMap::new());
     doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
 }
 

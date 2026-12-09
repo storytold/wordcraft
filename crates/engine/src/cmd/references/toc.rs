@@ -434,6 +434,7 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Failed("a table of contents goes in the main text".into()));
     }
     // Title paragraph carrying the TOC field marker.
+    crate::cmd::para::ensure_builtin_style(s, "TOCHeading");
     let mut head = Paragraph::with_text(&title, CharProps::default()).styled("TOCHeading");
     head.insert_object(
         head.len(),
@@ -459,12 +460,14 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Like Word, the caret lands in the paragraph right after the table, ready to keep typing — not
 /// inside the table's own title or entries, where typing (or Enter) would corrupt them. When a
-/// table (or nothing) follows, a paragraph is added there first, and the entries are rebuilt so
-/// their page numbers count it.
+/// table (or nothing) follows, or another generated list's title/field paragraph starts there, a
+/// paragraph is added first, and the entries are rebuilt so their page numbers count it.
 fn caret_after_toc(s: &mut Session) -> Result<(), CmdError> {
     if let Some((_, end)) = toc_range(s) {
         let after = end + 1;
-        if !s.doc.body.get(after).is_some_and(|b| b.as_para().is_some()) {
+        let next = s.doc.body.get(after);
+        let starts_list = next.and_then(|b| b.as_para()).is_some_and(crate::cmd::citations::starts_generated_list);
+        if starts_list || !next.is_some_and(|b| b.as_para().is_some()) {
             s.doc.insert_block(StoryRef::Body, &Path::top(after), Block::Para(Paragraph::new()))?;
             // Rebuilt as they now are (their leader and tabs), only the page numbers can change.
             let tabs = cached_toc_tabs(s);
@@ -604,6 +607,9 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     let column = |x: &wordcraft_doc::SectionProps| x.column_boxes().first().map_or(x.text_width(), |(_, w)| *w);
     let width = s.doc.sections().get(section).map_or_else(|| column(&crate::cmd::page::sect(s)), |(_, x)| column(x));
     let entries = toc_entries(s, &f);
+    for level in entries.iter().map(|e| e.level + 1).collect::<std::collections::BTreeSet<_>>() {
+        crate::cmd::para::ensure_builtin_style(s, &format!("TOC{level}"));
+    }
     let links: Vec<Option<String>> = if f.has('h') {
         let mut v = Vec::new();
         for e in &entries {
@@ -622,7 +628,7 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
         // Pass 1 lays out with the entries in place, so headings below the TOC sit `entries.len()`
         // blocks further down and their pages account for the TOC's own length.
         s.touch();
-        let l = s.layout();
+        let l = s.page_layout();
         if pass == 1 {
             // Replace the page numbers now that the entries exist.
             for _ in 0..entries.len() {
