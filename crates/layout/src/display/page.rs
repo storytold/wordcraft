@@ -454,21 +454,19 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
     match it {
         Placed::Fill { rect, color } => out.push(Draw::Fill { rect: *rect, color: *color, alpha, text_bg: false }),
         Placed::Rule { x0, y0, x1, y1, border } => out.push(rule(*x0, *y0, *x1, *y1, border, alpha)),
-        Placed::Image { rect, media, crop, spin, fx, .. } => {
+        Placed::Image { rect, media, crop, spin, fx, story, path, off } => {
             let alpha = alpha * fx.opacity();
+            // A floating picture keeps its anchor character's link, as an inline picture keeps its
+            // run's; a group's members (anchored at the group) and cell pictures carry none.
+            let link = doc
+                .para(*story, path)
+                .filter(|p| matches!(p.object_at(*off), Some(InlineObject::Image { .. })))
+                .and_then(|p| p.props_of_char(*off).link.clone())
+                .filter(|l| !l.is_empty());
             spun(
                 *spin,
                 *rect,
-                vec![Draw::Image {
-                    rect: *rect,
-                    media: media.clone(),
-                    crop: *crop,
-                    link: None,
-                    alpha,
-                    alt: String::new(),
-                    fx: *fx,
-                    decorative: false,
-                }],
+                vec![Draw::Image { rect: *rect, media: media.clone(), crop: *crop, link, alpha, alt: String::new(), fx: *fx, decorative: false }],
                 out,
             )
         }
