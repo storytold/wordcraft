@@ -77,9 +77,7 @@ fn navigation_page_highlights_refresh_after_edits_and_replace_on_every_tab() {
         let layout = app.session.layout();
         let expected: Vec<_> = ranges
             .iter()
-            .flat_map(|&(start, end)| {
-                layout.selection_rects(&app.session.doc, &Pos::body(0, start), &Pos::body(0, end), app.session.page_hint)
-            })
+            .flat_map(|&(start, end)| layout.selection_rects(&app.session.doc, &Pos::body(0, start), &Pos::body(0, end), app.session.page_hint))
             .map(|(page, rect)| {
                 let bounds = Rect::new(f64::from(rect.x), f64::from(rect.y), f64::from(rect.x + rect.w), f64::from(rect.y + rect.h));
                 MarkArea::new(page, bounds, MarkKind::Found)
