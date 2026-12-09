@@ -436,8 +436,18 @@ fn next_order(s: &Session) -> u32 {
     latest.saturating_add(1)
 }
 
-/// Draw an ink stroke through page points.
+/// Draw an ink stroke through page points, converted by Ink to Shape like any pen's stroke.
 fn stroke(s: &mut Session, v: &Value) -> CmdResult {
+    stroke_as(s, v, false)
+}
+
+/// A stroke that stays ink however Ink to Shape is set: the Action Pen's fallback for a stroke
+/// that made no gesture, which must not become a shape while its result reports `gesture: "ink"`.
+fn stroke_ink(s: &mut Session, v: &Value) -> CmdResult {
+    stroke_as(s, v, true)
+}
+
+fn stroke_as(s: &mut Session, v: &Value, ink_only: bool) -> CmdResult {
     let (page, layout) = page_param(s, v)?;
     let tool = match p::str(v, "tool") {
         Some(t) => InkTool::parse(t).ok_or_else(|| CmdError::Params("`tool` is pen, pencil or highlighter".into()))?,
@@ -483,7 +493,7 @@ fn stroke(s: &mut Session, v: &Value) -> CmdResult {
     let at = place(s, &layout, obj, page, (fx, fy), (first[0], first[1]))?;
     // Ink to Shape: a stroke that looks like a shape becomes it, and a line and a head drawn as two
     // strokes become one arrow (in the same undo step).
-    let (at, shape, rect) = if s.view.draw.ink_to_shape && tool != InkTool::Highlighter {
+    let (at, shape, rect) = if !ink_only && s.view.draw.ink_to_shape && tool != InkTool::Highlighter {
         match pair_with_neighbour(s, page, &at)? {
             Some(arrow) => {
                 // The arrow is the line drawn earlier (or just now): its frame, not the stroke's.

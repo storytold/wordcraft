@@ -61,8 +61,9 @@ fn scratch(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-/// Save the document, open it again, and check the text and that no ink came along.
-fn round_trip(s: &mut Session, tag: &str, expect: &str) {
+/// Save the document, open it again, and check the text and that no ink came along. Returns the
+/// reopened session, so a caller can check what survived the file itself.
+fn round_trip(s: &mut Session, tag: &str, expect: &str) -> Session {
     let dir = scratch(tag);
     let path = dir.join("gesture.docx");
     s.run("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
@@ -71,6 +72,7 @@ fn round_trip(s: &mut Session, tag: &str, expect: &str) {
     assert_eq!(opened.doc.plain_text(StoryRef::Body), expect, "{tag}: the saved file keeps the gesture's text");
     assert!(super::ink(&opened).is_empty(), "{tag}: no ink is left in the saved file");
     let _ = std::fs::remove_dir_all(&dir);
+    opened
 }
 
 fn word_offsets(s: &Session) -> (usize, usize) {
@@ -99,8 +101,16 @@ fn circle_select_is_a_normal_selection_formatting_uses() {
     assert!(!s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().runs.iter().any(|r| r.props.bold == Some(true)));
     s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
     s.run("format.bold", &json!({})).unwrap();
-    round_trip(&mut s, "circle", "alpha beta gamma");
-    let bold: usize = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().runs.iter().filter(|r| r.props.bold == Some(true)).map(|r| r.len).sum();
+    let reopened = round_trip(&mut s, "circle", "alpha beta gamma");
+    let bold: usize = reopened
+        .doc
+        .para(StoryRef::Body, &Path::top(0))
+        .unwrap()
+        .runs
+        .iter()
+        .filter(|r| r.props.bold == Some(true))
+        .map(|r| r.len)
+        .sum();
     assert_eq!(bold, 5, "the saved selection's formatting is still there");
 }
 
@@ -317,7 +327,9 @@ fn tracked_gestures_record_revisions() {
     let c = cells(&text_map(&mut s));
     let x = (c[1].right() + c[2].x) / 2.0;
     let split = down(x, c[0].y - 1.0, c[0].bottom() + 1.0);
-    s.run("draw.actionPenStroke", &json!({"page": 0, "points": split})).unwrap();
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": split})).unwrap();
+    assert_eq!(out["gesture"], json!("split"), "{out}");
+    assert_eq!(s.doc.final_text(StoryRef::Body), " b eta gamma", "the split's space reads as a tracked insertion");
     assert!(!s.doc.revisions.is_empty(), "the split's space is a revision");
     s.run("review.rejectAll", &json!({})).unwrap();
     assert_eq!(s.doc.final_text(StoryRef::Body), " beta gamma", "rejecting the split takes the space out");
@@ -382,3 +394,110 @@ fn the_gesture_map_keeps_only_the_lines_near_the_stroke() {
     let below = full.rows.last().map_or(0.0, |r| r.bottom);
     assert!(action_pen::preview(&s, &layout, 0, &across(100.0, 200.0, below + 200.0)).is_none());
 }
+
+/// A stroke that crosses parts of the first and third paragraphs but passes through the margin
+/// beside the second deletes only what it crossed: the untouched middle paragraph stays.
+#[test]
+fn a_cross_out_through_separate_places_keeps_the_text_it_did_not_cross() {
+    let mut s = session("first line of text\nx\nfirst line of text");
+    let before = s.doc.plain_text(StoryRef::Body);
+    let map = text_map(&mut s);
+    assert_eq!(map.rows.len(), 3, "three lines are laid out");
+    // Down the right of the long lines, right of the middle line's single character.
+    let cut = map.rows[0].cells.get(15).expect("the first line has sixteen characters").pos.off;
+    let x0 = map.rows[0].cells[cut].rect;
+    let x2 = map.rows[2].cells[cut].rect;
+    assert_eq!(x0.x, x2.x, "the two long lines start together");
+    let x = x0.x + x0.w / 2.0;
+    let pts = down(x, map.rows[0].top - 2.0, map.rows[2].bottom + 2.0);
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("delete"), "{out}");
+    let mut lines: Vec<String> = before.split('\n').map(String::from).collect();
+    lines[0].remove(cut);
+    lines[2].remove(cut);
+    let expect = lines.join("\n");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), expect, "only the two crossed characters go");
+    assert!(s.doc.plain_text(StoryRef::Body).contains("\nx\n"), "the untouched middle paragraph stays whole");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), before, "one undo step takes both deletions back");
+}
+
+/// The backwards L is a point gesture: drawn in the margin, beside every line, it meets no line
+/// and breaks no paragraph.
+#[test]
+fn a_backwards_l_drawn_in_the_margin_stays_ink() {
+    let mut s = session("alpha beta gamma");
+    let before = s.doc.plain_text(StoryRef::Body);
+    let c = cells(&text_map(&mut s));
+    let x = c[0].x - 40.0;
+    let mut pts = down(x, c[0].y - 6.0, c[0].bottom() + 10.0);
+    pts.extend(across(x, x - 26.0, c[0].bottom() + 10.0).into_iter().skip(1));
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("ink"), "no line is under the point: {out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), before, "the margin edits nothing");
+    assert_eq!(super::ink(&s).len(), 1, "the stroke stays ink");
+}
+
+/// A word wrapping mid-word leaves its last visible character without a caret stop, so a strike
+/// through that character must still delete it.
+#[test]
+fn a_strike_through_the_last_visible_character_of_a_wrapped_line_deletes_it() {
+    let text = "a".repeat(240);
+    let mut s = session(&text);
+    let map = text_map(&mut s);
+    assert!(map.rows.len() >= 2, "the long word wraps over {} lines", map.rows.len());
+    let first = &map.rows[0];
+    let c: Vec<_> = first.cells.iter().collect();
+    let last = c.last().expect("the first line has characters");
+    // The last cell's rect spans the cluster; strike through its whole width.
+    let y = (first.top + first.bottom) / 2.0;
+    let pts = across(last.rect.x, last.rect.right(), y);
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("delete"), "{out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body).len(), text.len() - 1, "exactly one character goes");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), text, "one undo step");
+}
+
+/// The command classifies the whole stroke the preview does: a loop closed within the first
+/// 2,048 points with the pen carrying on past it is no loop, so release must not select from
+/// the closed prefix while the preview shows nothing.
+#[test]
+fn release_classifies_the_whole_stroke_the_preview_does() {
+    let mut s = session("alpha beta gamma");
+    let r = word_box(&text_map(&mut s), 0, 5).expand(6.0);
+    let mut pts: Vec<[f32; 2]> = (0..2048)
+        .map(|i| {
+            let t = i as f32 / 2048.0 * std::f32::consts::TAU;
+            [r.x + r.w / 2.0 + (r.w / 2.0 + 4.0) * t.cos(), r.y + r.h / 2.0 + (r.h / 2.0 + 4.0) * t.sin()]
+        })
+        .collect();
+    let end = *pts.last().unwrap();
+    pts.extend((1..=150).map(|i| [end[0], end[1] + i as f32]));
+    assert!(pts.len() > 2048, "longer than the command's old budget");
+    let layout = s.layout();
+    let preview = action_pen::preview(&s, &layout, 0, &pts).map(|g| g.name());
+    assert_ne!(preview, Some("select"), "the whole stroke is no loop");
+    let expected = preview.unwrap_or("ink");
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"].as_str(), Some(expected), "release reads the stroke the preview did: {out}");
+}
+
+/// Ink to Shape converts an ordinary pen's straight stroke, but the Action Pen's fallback for a
+/// stroke that made no gesture is ink, as its result reports.
+#[test]
+fn an_unrecognised_action_pen_stroke_stays_ink_even_with_ink_to_shape_on() {
+    let mut s = session("alpha beta gamma");
+    s.run("draw.inkToShape", &json!({"value": true})).unwrap();
+    assert!(s.view.draw.ink_to_shape, "Ink to Shape is on");
+    let straight = [[80.0, 400.0], [300.0, 410.0]];
+    // An ordinary pen's stroke in blank space becomes a shape…
+    let ordinary = s.run("draw.stroke", &json!({"page": 0, "points": straight})).unwrap();
+    assert!(ordinary["shape"].is_string(), "Ink to Shape converted the pen's stroke: {ordinary}");
+    s.run("edit.undo", &json!({})).unwrap();
+    // …but the Action Pen's unrecognised stroke stays the ink it says it is.
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": straight})).unwrap();
+    assert_eq!(out["gesture"], json!("ink"), "{out}");
+    assert_eq!(super::ink(&s).len(), 1, "the stroke is ink, not a converted shape");
+}
+

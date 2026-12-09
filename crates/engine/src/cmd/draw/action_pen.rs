@@ -38,6 +38,10 @@ const LINE_RATIO: f32 = 1.12;
 /// Points either side of a stroke's vertical extent whose lines still join its map: a stroke on
 /// a line's edge, or just above its text, meets that line.
 const BAND_MARGIN: f32 = 8.0;
+/// Points either side of a line's band and horizontal bounds a point may sit in and still meet
+/// that line: a caret drawn just past its text is that line's, one drawn in the margin, between
+/// columns or far below every line meets nothing.
+const HIT_MARGIN: f32 = 8.0;
 /// How far apart (points, as a share of the stroke's size, within fixed bounds) the way out and
 /// the way back may be and still be the same ground: a cross-out drawn back over itself overlaps
 /// itself within a few points, where a loop's two legs are a line of text apart at least.
@@ -52,8 +56,9 @@ const RETRACE_SAMPLES: usize = 48;
 pub enum Gesture {
     /// Select the words the loop encloses.
     Select { a: Pos, b: Pos },
-    /// Delete the characters the stroke crosses.
-    Delete { a: Pos, b: Pos },
+    /// Delete the characters the stroke crosses: one range per run of them, so a stroke through
+    /// separate places never takes the untouched text between them.
+    Delete { ranges: Vec<(Pos, Pos)> },
     /// Join the words at the stroke's two ends (the gap between them goes).
     Join { a: Pos, b: Pos },
     /// Split the word the vertical line is drawn in (a space goes in at `at`).
@@ -77,10 +82,12 @@ impl Gesture {
         }
     }
 
-    /// The range it selects, deletes or joins (a highlight while the stroke is drawn).
+    /// The range it selects, deletes or joins (a highlight while the stroke is drawn): for a
+    /// cross-out of several runs, the span from its first to its last.
     pub fn range(&self) -> Option<(&Pos, &Pos)> {
         match self {
-            Gesture::Select { a, b } | Gesture::Delete { a, b } | Gesture::Join { a, b } => Some((a, b)),
+            Gesture::Select { a, b } | Gesture::Join { a, b } => Some((a, b)),
+            Gesture::Delete { ranges } => Some((&ranges.first()?.0, &ranges.last()?.1)),
             _ => None,
         }
     }
@@ -101,8 +108,12 @@ pub struct CharBox {
     pub pos: Pos,
     /// Where its byte range ends in the paragraph.
     pub end: usize,
-    /// Its box on the page, points.
+    /// Its box on the page, points: the two caret edges, left first, for shape tests.
     pub rect: Rect,
+    /// The x of the caret at `pos` and of the caret at `end`, each with the offset it belongs to:
+    /// the logical order, which in right-to-left text runs opposite to the `rect`'s.
+    pub start_x: f32,
+    pub end_x: f32,
     /// The character at `pos` (the object character for a picture, field or equation).
     pub ch: char,
 }
@@ -121,6 +132,10 @@ pub struct RowBox {
     /// The line's text band on the page, points.
     pub top: f32,
     pub bottom: f32,
+    /// The line's horizontal bounds on the page, points: where its column and indent put it, so
+    /// a point in the margin or in another column meets no line here.
+    pub left: f32,
+    pub right: f32,
     /// Its characters, in the paragraph's order.
     pub cells: Vec<CharBox>,
 }
@@ -189,11 +204,13 @@ impl RowBox {
         self.words().into_iter().find(|(_, _, r)| x >= r.x - tol && x <= r.right() + tol).map(|(a, b, _)| (a, b))
     }
 
-    /// The position under page x `x`: the nearest caret edge of any of its characters.
+    /// The position under page x `x`: the nearest caret edge of any of its characters, each
+    /// caret with the x it was laid out at (in right-to-left text the logical start sits on the
+    /// glyph's right, where the sorted `rect` would name `end`).
     fn pos_at(&self, x: f32) -> Option<Pos> {
         let mut best: Option<(Pos, f32)> = None;
         for c in &self.cells {
-            for (off, cx) in [(c.pos.off, c.rect.x), (c.end, c.rect.right())] {
+            for (off, cx) in [(c.pos.off, c.start_x), (c.end, c.end_x)] {
                 let d = (cx - x).abs();
                 if best.as_ref().is_none_or(|(_, bd)| d < *bd) {
                     best = Some((Pos { off, ..c.pos.clone() }, d));
@@ -215,10 +232,25 @@ pub struct PageText {
 }
 
 impl PageText {
-    /// The position nearest page point (x, y): the line whose band is nearest, then its nearest
-    /// caret edge.
+    /// The position nearest page point (x, y): the line whose band and horizontal bounds both
+    /// reach it, then its nearest caret edge. Lines in different columns share a y, and a point
+    /// no line reaches — in the margin, between columns, below every line — meets nothing, so a
+    /// gesture drawn there edits nothing.
     pub fn hit(&self, x: f32, y: f32) -> Option<Pos> {
-        let row = self.rows.iter().filter(|r| !r.cells.is_empty()).min_by(|a, b| band_distance(y, a).total_cmp(&band_distance(y, b)))?;
+        let reach = |r: &RowBox| {
+            let v = band_distance(y, r);
+            let h = if x < r.left { r.left - x } else if x > r.right { x - r.right } else { 0.0 };
+            (v, h)
+        };
+        let row = self
+            .rows
+            .iter()
+            .filter(|r| !r.cells.is_empty())
+            .filter(|r| {
+                let (v, h) = reach(r);
+                v <= HIT_MARGIN && h <= HIT_MARGIN
+            })
+            .min_by(|a, b| reach(a).0.total_cmp(&reach(b).0).then(reach(a).1.total_cmp(&reach(b).1)))?;
         row.pos_at(x)
     }
 
@@ -311,13 +343,20 @@ fn clean(points: &[[f32; 2]], w: f32, h: f32) -> Vec<[f32; 2]> {
         }
     }
     if v.len() > MAX_GESTURE_POINTS {
-        let step = v.len() as f32 / MAX_GESTURE_POINTS as f32;
+        // Evenly along the stroke, keeping its final point: where the pen ended is part of the
+        // gesture, and the preview and the command must sample the same stroke the same way.
+        let step = v.len() as f32 / (MAX_GESTURE_POINTS - 1) as f32;
         let mut out = Vec::with_capacity(MAX_GESTURE_POINTS);
         let mut i = 0.0f32;
-        while out.len() < MAX_GESTURE_POINTS {
-            let Some(p) = v.get((i as usize).min(v.len().saturating_sub(1))) else { break };
+        while out.len() < MAX_GESTURE_POINTS - 1 {
+            let Some(p) = v.get(i as usize) else { break };
             out.push(*p);
             i += step.max(1.0);
+        }
+        if let Some(last) = v.last()
+            && out.last() != Some(last)
+        {
+            out.push(*last);
         }
         v = out;
     }
@@ -670,11 +709,14 @@ fn join_gap(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
     Some((a, b))
 }
 
-/// The range of characters the stroke crosses: from the first crossed character to the last.
-fn crossed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
-    let mut lo: Option<Pos> = None;
-    let mut hi: Option<Pos> = None;
+/// The runs of characters the stroke crosses: each from its first crossed character to its last,
+/// ending where the stroke stops touching text, so a stroke through separate places never takes
+/// the untouched text between them. Whitespace between crossed characters of one line goes with
+/// them (a strike through a phrase takes its spaces); each line's runs are separate.
+fn crossed(p: &[[f32; 2]], text: &PageText) -> Vec<(Pos, Pos)> {
+    let mut runs: Vec<(Pos, Pos)> = Vec::new();
     for row in &text.rows {
+        let mut open: Option<(Pos, Pos)> = None;
         for c in &row.cells {
             if c.ch.is_whitespace() || c.rect.w <= 0.0 {
                 continue;
@@ -682,20 +724,21 @@ fn crossed(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
             // Inset so a stroke running along a line's edge doesn't count every character.
             let r = c.rect.inset(c.rect.w * 0.1, c.rect.h * 0.25, c.rect.w * 0.1, c.rect.h * 0.25);
             let hit = p.windows(2).filter_map(|w| Some((w.first()?, w.get(1)?))).any(|(a, b)| seg_hits_rect(*a, *b, &r));
-            if !hit {
-                continue;
-            }
-            if lo.as_ref().is_none_or(|l| c.pos < *l) {
-                lo = Some(c.pos.clone());
-            }
-            let end = Pos { off: c.end, ..c.pos.clone() };
-            if hi.as_ref().is_none_or(|h| end > *h) {
-                hi = Some(end);
+            if hit {
+                match open.as_mut() {
+                    Some((_, end)) => end.off = c.end,
+                    None => open = Some((c.pos.clone(), Pos { off: c.end, ..c.pos.clone() })),
+                }
+            } else if let Some(run) = open.take() {
+                // The stroke left the text: the run ends at its last crossed character.
+                runs.push(run);
             }
         }
+        if let Some(run) = open.take() {
+            runs.push(run);
+        }
     }
-    let (a, b) = (lo?, hi?);
-    (a < b).then_some((a, b))
+    runs
 }
 
 /// The gesture `points` makes on the page's text, if it makes one.
@@ -731,16 +774,16 @@ pub fn classify(points: &[[f32; 2]], text: &PageText) -> Option<Gesture> {
         return Some(Gesture::Split { at });
     }
     // Characters the stroke crosses: a join's curve passes between its words, over none of them.
-    let cross = crossed(&p, text);
+    let crosses = crossed(&p, text);
     // A curve touching two words joins them.
-    if cross.is_none()
+    if crosses.is_empty()
         && curved(&p)
         && let Some((a, b)) = join_gap(&p, text)
     {
         return Some(Gesture::Join { a, b });
     }
     // Anything else through text crosses the characters out.
-    cross.map(|(a, b)| Gesture::Delete { a, b })
+    (!crosses.is_empty()).then_some(Gesture::Delete { ranges: crosses })
 }
 
 /// The text map of `page` as it is laid out: every body line's characters, their boxes and their
@@ -773,7 +816,15 @@ fn page_text_in(s: &Session, layout: &DocLayout, page: usize, band: Option<(f32,
         }
         let Some(para) = s.doc.para(line.story, line.path) else { continue };
         let carets = line.para.line_carets(line.li);
-        let mut row = RowBox { story: line.story, path: line.path.clone(), top: line.top, bottom: line.bottom, cells: Vec::new() };
+        let mut row = RowBox {
+            story: line.story,
+            path: line.path.clone(),
+            top: line.top,
+            bottom: line.bottom,
+            left: line.left,
+            right: line.right,
+            cells: Vec::new(),
+        };
         for pair in carets.windows(2) {
             if cells >= MAX_CELLS || row.cells.len() >= MAX_ROW_CELLS {
                 break;
@@ -786,7 +837,38 @@ fn page_text_in(s: &Session, layout: &DocLayout, page: usize, band: Option<(f32,
             let Some(ch) = seg.chars().next() else { continue };
             let (left, right) = (x.min(*nx), x.max(*nx));
             let rect = Rect::new(line.x + left, line.top, right - left, (line.bottom - line.top).max(1.0));
-            row.cells.push(CharBox { pos: Pos { story: line.story, path: line.path.clone(), off: *off }, end: *next, rect, ch });
+            row.cells.push(CharBox {
+                pos: Pos { story: line.story, path: line.path.clone(), off: *off },
+                end: *next,
+                rect,
+                // In page coordinates, like the rect: the caret x's the layout gives are line-relative.
+                start_x: line.x + *x,
+                end_x: line.x + *nx,
+                ch,
+            });
+            cells += 1;
+        }
+        // The last visible character of a wrapped line has no caret after it (the layout keeps
+        // keyboard carets off the wrap), so `windows(2)` leaves it without a box and a strike
+        // through it would read as ink. Build it from the laid-out cluster's extent — this
+        // line's last caret to the next line's first — without adding a caret stop to the
+        // layout.
+        if cells < MAX_CELLS
+            && row.cells.len() < MAX_ROW_CELLS
+            && let (Some(&(last_off, Some(last_x))), Some(&(next_off, _))) = (carets.last(), line.para.line_carets(line.li + 1).first())
+            && next_off > last_off
+            && let Some(ch) = para.text.get(last_off..next_off).and_then(|t| t.chars().next())
+            && !ch.is_whitespace()
+            && !ch.is_control()
+            // The cluster's own extent: its caret edge to the line's end x, which past a wrap is
+            // the far side of this very cluster (the xs carry it as their last entry), never the
+            // column's far edge.
+            && let Some(limit) = line.para.lines.get(line.li).and_then(|l| l.xs.last().copied())
+            && limit > last_x
+        {
+            let rect = Rect::new(line.x + last_x, line.top, limit - last_x, (line.bottom - line.top).max(1.0));
+            let pos = Pos { story: line.story, path: line.path.clone(), off: last_off };
+            row.cells.push(CharBox { pos, end: next_off, rect, start_x: line.x + last_x, end_x: line.x + limit, ch });
             cells += 1;
         }
         if !row.cells.is_empty() {
@@ -840,11 +922,15 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
     let (page, layout) = super::page_param(s, v)?;
     let pg = layout.pages.get(page).ok_or_else(|| CmdError::Params(format!("no page {page}")))?;
     let (pw, ph) = (pg.w.max(1.0), pg.h.clamp(1.0, 1.0e5));
-    let pts = super::points_param(v, MAX_GESTURE_POINTS, pw, ph)?;
+    // The whole stroke, up to the budget `clean` samples from: the preview classifies every point
+    // the pointer collected, so release must too, or a stroke whose first points close a loop
+    // while the rest carries on would select on release and show nothing live.
+    let pts = super::points_param(v, MAX_GESTURE_POINTS.saturating_mul(8), pw, ph)?;
     let text = text_for_stroke(s, &layout, page, &pts);
     let Some(gesture) = classify(&pts, &text) else {
-        // Unrecognised (or too small): it stays ink. One undo step with the rest of the stroke.
-        let mut out = super::stroke(s, v)?;
+        // Unrecognised (or too small): it stays ink — ink only, so Ink to Shape can't turn the
+        // fallback into a shape while the result says "ink". One undo step with the stroke.
+        let mut out = super::stroke_ink(s, v)?;
         if let Some(o) = out.as_object_mut() {
             o.insert("gesture".into(), Value::from("ink"));
         }
@@ -858,13 +944,32 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
             out["gesture"] = Value::from("select");
             Ok(out)
         }
-        // Deleting and joining both remove a range: the engine's delete path records it as a
-        // tracked revision, keeps runs and fields around it, and leaves one undo step.
-        Gesture::Delete { a, b } | Gesture::Join { a, b } => {
+        // Joining removes one range; the engine's delete path records it as a tracked revision,
+        // keeps runs and fields around it, and leaves one undo step.
+        Gesture::Join { a, b } => {
             let (a, b) = if a <= b { (a, b) } else { (b, a) };
             s.sel = Selection { anchor: a.clone(), focus: b.clone() };
             let at = delete_selection(s)?;
             Ok(json!({"gesture": name, "anchor": pos_json(&a), "focus": pos_json(&b), "at": pos_json(&at)}))
+        }
+        // Each run of crossed characters, deleted last first so the earlier offsets stay valid:
+        // several deletions inside this one command are still one undo step.
+        Gesture::Delete { ranges } => {
+            let mut runs = ranges;
+            runs.sort_by(|a, b| a.0.cmp(&b.0));
+            let (anchor, focus) = (runs.first().map(|(a, _)| a.clone()), runs.last().map(|(_, b)| b.clone()));
+            let mut at = None;
+            for (a, b) in runs.into_iter().rev() {
+                let (a, b) = if a <= b { (a, b) } else { (b, a) };
+                s.sel = Selection { anchor: a, focus: b };
+                at = Some(delete_selection(s)?);
+            }
+            match (anchor, focus, at) {
+                (Some(anchor), Some(focus), Some(at)) => {
+                    Ok(json!({"gesture": name, "anchor": pos_json(&anchor), "focus": pos_json(&focus), "at": pos_json(&at)}))
+                }
+                _ => Err(CmdError::Params("the stroke crossed nothing".into())),
+            }
         }
         // A split puts a space in the word, through the typing path (tracked when Track Changes
         // is on, and content controls and fields are respected).
@@ -920,10 +1025,20 @@ mod tests {
                     pos: Pos { story: StoryRef::Body, path: path.clone(), off: i },
                     end: i + ch.len_utf8(),
                     rect: Rect::new(x, top, 10.0, 12.0),
+                    start_x: x,
+                    end_x: x + 10.0,
                     ch,
                 });
             }
-            rows.push(RowBox { story: StoryRef::Body, path: path.clone(), top, bottom: top + 12.0, cells });
+            rows.push(RowBox {
+                story: StoryRef::Body,
+                path: path.clone(),
+                top,
+                bottom: top + 12.0,
+                left: x0,
+                right: x0 + line.chars().count() as f32 * 10.0,
+                cells,
+            });
         }
         PageText { page: 0, w: 600.0, h: 800.0, rows }
     }
@@ -968,12 +1083,83 @@ mod tests {
     #[test]
     fn a_line_a_diagonal_and_a_squiggle_through_text_delete_the_crossed_range() {
         let text = page(&["alpha beta gamma"]);
-        let Some(Gesture::Delete { a, b }) = classify(&across(105.0, 200.0, 106.0), &text) else { panic!("line") };
+        let Some(Gesture::Delete { ranges }) = classify(&across(105.0, 200.0, 106.0), &text) else { panic!("line") };
+        assert_eq!(ranges.len(), 1, "one line struck through is one run: {ranges:?}");
+        let (a, b) = (ranges[0].0.clone(), ranges[0].1.clone());
         assert!(a.off <= 1 && b.off >= 9, "{a:?} {b:?}");
         let diagonal: Vec<[f32; 2]> = (0..=10).map(|i| [105.0 + i as f32 * 9.0, 101.0 + i as f32]).collect();
         assert_eq!(classify(&diagonal, &text).map(|g| g.name()), Some("delete"));
         let squiggle: Vec<[f32; 2]> = (0..=40).map(|i| [105.0 + i as f32 * 2.5, 106.0 + (i as f32 * 0.9).sin() * 3.0]).collect();
         assert_eq!(classify(&squiggle, &text).map(|g| g.name()), Some("delete"));
+    }
+
+    /// A stroke crossing two separate places takes only what it crossed: one run per place, so
+    /// the untouched text between them survives the delete.
+    #[test]
+    fn a_stroke_crossing_two_lines_takes_only_what_it_crossed() {
+        let text = page(&["alpha", "beta!"]);
+        // Down the right of both lines: it crosses the last character of each and nothing else.
+        let Some(Gesture::Delete { ranges }) = classify(&down(145.0, 95.0, 145.0), &text) else { panic!("delete") };
+        assert_eq!(ranges.len(), 2, "one run per line: {ranges:?}");
+        assert_eq!((ranges[0].0.off, ranges[0].1.off), (4, 5), "only the last letter of the first line");
+        assert_eq!((ranges[1].0.off, ranges[1].1.off), (4, 5), "only the last character of the second line");
+    }
+
+    /// Two lines sharing a y are told apart by their columns, and a point no line reaches — in
+    /// the margin, between the columns, below every line — meets nothing.
+    #[test]
+    fn a_point_meets_the_line_under_it_and_no_line_in_the_margin() {
+        let path = Path::top(0);
+        let row = |off: usize, x: f32, s: &str| RowBox {
+            story: StoryRef::Body,
+            path: path.clone(),
+            top: 100.0,
+            bottom: 112.0,
+            left: x,
+            right: x + s.chars().count() as f32 * 10.0,
+            cells: s
+                .char_indices()
+                .map(|(i, ch)| CharBox {
+                    pos: Pos { story: StoryRef::Body, path: path.clone(), off: off + i },
+                    end: off + i + ch.len_utf8(),
+                    rect: Rect::new(x + i as f32 * 10.0, 100.0, 10.0, 12.0),
+                    start_x: x + i as f32 * 10.0,
+                    end_x: x + (i as f32 + 1.0) * 10.0,
+                    ch,
+                })
+                .collect(),
+        };
+        let text = PageText { page: 0, w: 600.0, h: 800.0, rows: vec![row(0, 100.0, "ab"), row(2, 300.0, "cd")] };
+        assert_eq!(text.hit(305.0, 106.0).map(|p| p.off), Some(2), "the pen over the second column reads that column");
+        assert_eq!(text.hit(105.0, 106.0).map(|p| p.off), Some(0));
+        assert_eq!(text.hit(200.0, 106.0), None, "between the columns is nobody's line");
+        assert_eq!(text.hit(105.0, 300.0), None, "below every line is nobody's line");
+    }
+
+    /// Each caret keeps the x it was laid out at: in right-to-left text the logical start sits
+    /// on the glyph's right, where the sorted box would name `end`.
+    #[test]
+    fn right_to_left_caret_edges_map_to_their_own_offsets() {
+        let path = Path::top(0);
+        let cell = CharBox {
+            pos: Pos { story: StoryRef::Body, path: path.clone(), off: 0 },
+            end: 2,
+            rect: Rect::new(100.0, 100.0, 10.0, 12.0),
+            start_x: 110.0,
+            end_x: 100.0,
+            ch: 'א',
+        };
+        let row = RowBox {
+            story: StoryRef::Body,
+            path,
+            top: 100.0,
+            bottom: 112.0,
+            left: 100.0,
+            right: 110.0,
+            cells: vec![cell],
+        };
+        assert_eq!(row.pos_at(110.0).map(|p| p.off), Some(0), "the right edge is where the letter starts");
+        assert_eq!(row.pos_at(100.0).map(|p| p.off), Some(2), "the left edge is where it ends");
     }
 
     #[test]
