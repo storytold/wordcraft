@@ -281,6 +281,12 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 .then(|| crate::wordart::run_effects(rc, color))
                 .flatten()
                 .filter(|_| !st.face.has_color_glyphs());
+        // Effects that change nothing but the colour (Word writes them on ordinary text) draw
+        // as ordinary glyphs, in the solid fill's colour when there is one.
+        let (art, glyph_color) = match art {
+            Some(fx) if fx.is_plain() => (None, fx.solid_fill_color().unwrap_or(color)),
+            a => (a, color),
+        };
         let has_art = art.is_some();
         if let Some(mut fx) = art {
             if synth_bold {
@@ -294,7 +300,7 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 face: st.face,
                 size: st.size,
                 glyphs,
-                color,
+                color: glyph_color,
                 alpha: if has_art { 0.0 } else { alpha },
                 synth_bold,
                 synth_italic,
