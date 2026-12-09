@@ -100,18 +100,35 @@ fn object_value_from_shared(
             float: convert(float)?,
             ch_w,
             ch_h,
-            children: children.into_iter().map(|c| group_child_value_from_shared(c, graphics)).collect::<Result<_, _>>()?,
+            children: group_children_from_shared(children, graphics)?,
             canvas: canvas.map(convert).transpose()?,
         }),
         other => convert(other),
     }
 }
 
-fn group_child_value_from_shared(
-    source: craft_wordmodel::para::GroupChild,
+/// A group's members. The shared reader keeps a hyperlinked nested group whole; WordCraft's
+/// text box, layout and edit code looks one level deep, so lift its members into this group
+/// (their offsets composed, scaled from the nested group's child space), as the reader does for
+/// an unlinked one. The nested group's own link is dropped.
+// lean: nested groups are flattened until WordCraft supports them (follow-up issue).
+fn group_children_from_shared(
+    children: Vec<craft_wordmodel::para::GroupChild>,
     graphics: &mut GraphicCache,
-) -> Result<wordcraft_doc::para::GroupChild, DocxError> {
-    Ok(wordcraft_doc::para::GroupChild { x: source.x, y: source.y, obj: object_value_from_shared(source.obj, graphics)? })
+) -> Result<Vec<wordcraft_doc::para::GroupChild>, DocxError> {
+    let mut out = Vec::with_capacity(children.len());
+    for c in children {
+        let (x, y) = (c.x, c.y);
+        match object_value_from_shared(c.obj, graphics)? {
+            wordcraft_doc::para::InlineObject::Group { w, h, ch_w, ch_h, children, .. } => {
+                let (kx, ky) = (if ch_w > 0.0 { w / ch_w } else { 1.0 }, if ch_h > 0.0 { h / ch_h } else { 1.0 });
+                // `children` is already flat: the recursion converted the nested group first.
+                out.extend(children.into_iter().map(|m| wordcraft_doc::para::GroupChild { x: x + m.x * kx, y: y + m.y * ky, obj: m.obj }));
+            }
+            obj => out.push(wordcraft_doc::para::GroupChild { x, y, obj }),
+        }
+    }
+    Ok(out)
 }
 
 fn table_value_from_shared(source: craft_wordmodel::table::Table, graphics: &mut GraphicCache) -> Result<wordcraft_doc::table::Table, DocxError> {
@@ -157,6 +174,19 @@ fn glossary_value_from_shared(
         types: source.types,
         behaviors: source.behaviors,
         blocks: blocks_from_shared(source.blocks, graphics)?,
+    })
+}
+
+fn note_separators_from_shared(
+    source: craft_wordmodel::NoteSeparators,
+    graphics: &mut GraphicCache,
+) -> Result<wordcraft_doc::NoteSeparators, DocxError> {
+    let craft_wordmodel::NoteSeparators { separator, continuation_separator, continuation_notice } = source;
+    let mut blocks = |b: Option<craft_wordmodel::Blocks>| b.map(|b| blocks_from_shared(b, graphics)).transpose();
+    Ok(wordcraft_doc::NoteSeparators {
+        separator: blocks(separator)?,
+        continuation_separator: blocks(continuation_separator)?,
+        continuation_notice: blocks(continuation_notice)?,
     })
 }
 
@@ -215,12 +245,15 @@ pub fn from_shared_model(mut source: craft_wordmodel::Document) -> Result<wordcr
     document.numbering = Arc::new(convert((*numbering).clone())?);
     document.comments = convert(comments)?;
     document.revisions = convert(revisions)?;
+    // The shared model keeps an omitted `compatibilityMode` as `None` (Word 2007 rules); the app model has no `None`.
+    let compat_mode = settings.effective_compat_mode();
     document.settings = convert(settings)?;
+    document.settings.compat_mode = compat_mode;
     document.core = convert(core)?;
     document.sources = convert(sources)?;
     document.custom_props = convert(custom_props)?;
-    document.footnote_separators = convert(footnote_separators)?;
-    document.endnote_separators = convert(endnote_separators)?;
+    document.footnote_separators = note_separators_from_shared(footnote_separators, &mut graphics)?;
+    document.endnote_separators = note_separators_from_shared(endnote_separators, &mut graphics)?;
     document.media = media;
     document.passthrough = passthrough;
     document.glossary = glossary.into_iter().map(|g| glossary_value_from_shared(g, &mut graphics)).collect::<Result<_, _>>()?;
@@ -321,7 +354,7 @@ fn object_value_to_shared(source: &wordcraft_doc::para::InlineObject) -> Result<
 }
 
 fn group_child_value_to_shared(source: &wordcraft_doc::para::GroupChild) -> Result<craft_wordmodel::para::GroupChild, DocxError> {
-    Ok(craft_wordmodel::para::GroupChild { x: source.x, y: source.y, obj: object_value_to_shared(&source.obj)? })
+    Ok(craft_wordmodel::para::GroupChild { link: None, x: source.x, y: source.y, obj: object_value_to_shared(&source.obj)? })
 }
 
 fn table_value_to_shared(source: &wordcraft_doc::table::Table) -> Result<craft_wordmodel::table::Table, DocxError> {
@@ -442,6 +475,110 @@ pub fn to_shared_model(source: &wordcraft_doc::Document) -> Result<craft_wordmod
 mod tests {
     use super::*;
 
+    fn doc_with(objects: Vec<craft_wordmodel::para::InlineObject>) -> craft_wordmodel::Document {
+        let mut source = craft_wordmodel::Document::new();
+        let mut para = craft_wordmodel::para::Paragraph::new();
+        para.objects = objects;
+        source.body = vec![Arc::new(craft_wordmodel::Block::Para(para))];
+        source
+    }
+
+    fn objects(doc: &wordcraft_doc::Document) -> Vec<wordcraft_doc::para::InlineObject> {
+        doc.body.first().and_then(|b| b.as_para()).map(|p| p.objects.clone()).unwrap_or_default()
+    }
+
+    fn chart_object(spec: craft_wordmodel::chart::ChartSpec) -> craft_wordmodel::para::InlineObject {
+        let graphic = craft_wordmodel::graphic::Graphic { chart: Some(Arc::new(spec)), ..Default::default() };
+        craft_wordmodel::para::InlineObject::Graphic { w: 100.0, h: 60.0, alt: String::new(), float: Default::default(), graphic: Arc::new(graphic) }
+    }
+
+    fn charts(doc: &wordcraft_doc::Document) -> Vec<Option<wordcraft_doc::chart::ChartSpec>> {
+        objects(doc)
+            .iter()
+            .filter_map(|o| match o {
+                wordcraft_doc::para::InlineObject::Graphic { graphic, .. } => Some(graphic.chart.as_deref().cloned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A picture frame shape opens as a frame and keeps its own border width.
+    #[test]
+    fn a_frame_shape_keeps_its_kind_and_border_width() {
+        let shape = |kind| craft_wordmodel::para::InlineObject::Shape {
+            kind,
+            w: 40.0,
+            h: 30.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 1.0,
+            float: Default::default(),
+            story: None,
+            freeform: None,
+            effects: Default::default(),
+            extra: craft_wordmodel::connector::ShapeExtra { corner: Some(2604), ..Default::default() },
+        };
+        let doc = from_shared_model(doc_with(vec![shape(craft_wordmodel::para::ShapeKind::Frame)])).expect("from_shared_model");
+        let found = objects(&doc);
+        let [wordcraft_doc::para::InlineObject::Shape { kind, w, extra, .. }] = found.as_slice() else { panic!("{found:?}") };
+        assert_eq!((*kind, *w, extra.corner), (wordcraft_doc::para::ShapeKind::Frame, 40.0, Some(2604)));
+    }
+
+    /// A chart's series formatting and axis settings survive the trip through this model, so
+    /// saving writes the chart part the reader read.
+    #[test]
+    fn chart_formatting_survives_the_bridge() {
+        use craft_wordmodel::chart::{ChartSpec, ChartType};
+        let mut formatted = ChartSpec::sample(ChartType::Line);
+        formatted.series[0].fill = Some(craft_wordmodel::props::Rgb(0x12, 0x34, 0x56));
+        formatted.series[0].line_w = Some(2.5);
+        formatted.series[1].smooth = true;
+        formatted.series[1].markers = Some(true);
+        formatted.series[2].labels = Some(true);
+        formatted.series[2].fmt = Some("0.0".into());
+        formatted.val_axis.title = Some("Sales".into());
+        formatted.val_axis.min = Some(0.0);
+        formatted.cat_axis.gridlines = true;
+        let mut scatter_lines = ChartSpec::sample(ChartType::Scatter);
+        scatter_lines.series[0].no_line = false;
+        let all = [formatted, ChartSpec::sample(ChartType::Scatter), ChartSpec::sample(ChartType::Pie), scatter_lines];
+        let doc = from_shared_model(doc_with(all.iter().cloned().map(chart_object).collect())).expect("from_shared_model");
+        assert!(charts(&doc).iter().all(Option::is_some));
+        let back = to_shared_model(&doc).expect("to_shared_model");
+        let back: Vec<ChartSpec> = back
+            .body
+            .first()
+            .and_then(|b| b.as_para())
+            .map(|p| {
+                p.objects
+                    .iter()
+                    .filter_map(|o| match o {
+                        craft_wordmodel::para::InlineObject::Graphic { graphic, .. } => graphic.chart.as_deref().cloned(),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(back, all);
+    }
+
+    /// A scatter chart this model makes is written as markers without lines, the same part the
+    /// shared model writes for its own new scatter chart.
+    #[test]
+    fn a_new_scatter_chart_is_written_without_lines() {
+        let local = wordcraft_doc::chart::ChartSpec::sample(wordcraft_doc::chart::ChartType::Scatter);
+        assert!(!local.series.is_empty() && local.series.iter().all(|s| s.no_line));
+        assert_eq!(
+            crate::chart_xml(&local),
+            craft_docx::chart_xml(&craft_wordmodel::chart::ChartSpec::sample(craft_wordmodel::chart::ChartType::Scatter)).into_bytes()
+        );
+        for kind in wordcraft_doc::chart::ChartType::ALL {
+            let local = wordcraft_doc::chart::ChartSpec::sample(kind);
+            let shared: craft_wordmodel::chart::ChartSpec = convert_ref(&local).expect("convert");
+            assert_eq!(shared, craft_wordmodel::chart::ChartSpec::sample(shared.kind), "{kind:?}");
+        }
+    }
+
     #[test]
     fn bridges_nested_stories_and_moves_media_both_directions() {
         let mut source = craft_wordmodel::Document::new();
@@ -454,6 +591,7 @@ mod tests {
             ch_w: 64.0,
             ch_h: 48.0,
             children: vec![craft_wordmodel::para::GroupChild {
+                link: None,
                 x: 4.0,
                 y: 6.0,
                 obj: craft_wordmodel::para::InlineObject::Field {
@@ -481,7 +619,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        source.settings.compat_mode = 11;
+        source.settings.compat_mode = Some(11);
         let image = Arc::new(vec![0x5a; 1 << 16]);
         source.media.insert("image1.png".into(), image.clone());
 
