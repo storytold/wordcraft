@@ -4364,6 +4364,76 @@ fn undoing_a_pen_stroke_keeps_the_view_but_undoing_text_reveals_the_caret() {
     assert!(a.canvas.scroll_to_caret, "stroke Undo must reveal a restored caret that moved");
 }
 
+/// A float anchored on page one shifts the caret's byte offset on page two when both
+/// pages share a paragraph. The viewport follows Undo only for an actual caret move.
+#[test]
+fn stroke_undo_compares_caret_positions_across_a_shared_paragraph() {
+    use egui::{Event, Key, Modifiers, PointerButton, vec2};
+    use wordcraft_doc::para::OBJ;
+
+    for move_caret in [false, true] {
+        let mut a = app();
+        a.ui.animations = crate::theme::Animations::Off;
+        a.run("text.insert", json!({"text": "First page"})).unwrap();
+        a.run("layout.break", json!({"kind": "page"})).unwrap();
+        a.run("text.insert", json!({"text": "The same paragraph ends here"})).unwrap();
+        assert_eq!(a.session.doc.body.len(), 1);
+        let saved = a.session.sel.clone();
+        assert_eq!(a.session.layout().caret(&saved.focus).unwrap().page, 1);
+        a.run("draw.pen", json!({})).unwrap();
+
+        let mut h = crate::test_harness::builder().with_size(vec2(1100.0, 750.0)).build_eframe(|_| a);
+        h.run_steps(6);
+        let ctx = h.ctx.clone();
+        h.state_mut().canvas.focus_page(&ctx);
+        h.state_mut().canvas.view.offset.1 = 0.0;
+        h.run_steps(6);
+
+        let start = canvas::page_to_screen(h.state_mut(), 0, 120.0, 255.0).unwrap();
+        let end = start + vec2(100.0, 20.0);
+        assert!(h.state().canvas.canvas_rect().unwrap().contains(end));
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.event(Event::PointerMoved(start));
+        h.step();
+        h.event(button(start, true));
+        h.step();
+        h.event(Event::PointerMoved(end));
+        h.step();
+        h.event(button(end, false));
+        h.run_steps(6);
+
+        let shifted = h.state().session.sel.focus.clone();
+        assert_eq!(shifted.path, saved.focus.path);
+        assert_eq!(shifted.off, saved.focus.off + OBJ.len_utf8());
+        assert_eq!(h.state_mut().session.layout().caret(&shifted).unwrap().page, 1);
+        assert_eq!(h.state().session.doc.para_at(&shifted).unwrap().objects.len(), 1);
+
+        if move_caret {
+            // This byte offset equals the old offset, but points to earlier text
+            // in the document that still has the stroke object.
+            h.state_mut().run("caret.set", json!({"pos": saved.focus})).unwrap();
+            assert_eq!(h.state().session.sel, saved);
+            assert_eq!(h.state_mut().session.layout().caret(&saved.focus).unwrap().page, 1);
+            h.run_steps(6);
+            h.state_mut().canvas.view.offset.1 = 0.0;
+            h.run_steps(6);
+        }
+
+        let before = h.state().canvas.view.offset.1;
+        assert!(before.abs() < 1.0, "the viewport starts on page one");
+        press(&mut h, Key::Z, Modifiers::COMMAND);
+        h.run_steps(8);
+        assert_eq!(h.state().session.sel, saved);
+        assert!(h.state().session.doc.para_at(&saved.focus).unwrap().objects.is_empty());
+        let scroll = h.state().canvas.view.offset.1 - before;
+        if move_caret {
+            assert!(scroll > 100.0, "Undo reveals the restored caret after a real move: {scroll}");
+        } else {
+            assert!(scroll.abs() < 1.0, "Undo stays on the drawing despite the changed offset: {scroll}");
+        }
+    }
+}
+
 /// #3864: Save (Ctrl+S, the Save button) jumped the view back to the caret, pages away from
 /// where the user was reading. Saving, exporting, printing and the document's properties move
 /// neither the caret nor the text, so the view stays, as in Word; opening another document
