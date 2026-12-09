@@ -603,6 +603,10 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
         return sel_result(s);
     }
     let t = s.doc.table_mut(target.story, &target.table)?;
+    // A floating table placed at an offset keeps its start edge where it is when only its width
+    // changes; the offset places its left edge, so a right-to-left table's has to move.
+    let keep_start =
+        plan.indent_by.is_none() && (plan.widths.is_some() || !plan.cells.is_empty()) && t.props.float.as_ref().is_some_and(|f| f.h_align.is_none());
     if let Some(widths) = plan.widths {
         set_widths(t, widths);
     }
@@ -627,6 +631,13 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
         && (got - d).abs() > 0.05
     {
         move_start_edge(s.doc.table_mut(target.story, &target.table)?, d - got, false);
+        touch(s, &target)?;
+    }
+    if keep_start
+        && let Some(got) = drawn_start_in(&s.layout(), page, &target)
+        && got.abs() > 0.05
+    {
+        move_start_edge(s.doc.table_mut(target.story, &target.table)?, -got, false);
         touch(s, &target)?;
     }
     if plan.heights.is_empty() {

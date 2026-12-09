@@ -176,6 +176,35 @@ fn a_right_to_left_tables_drags_are_mirrored() {
     assert!((cell_rect(&mut s, 0, 0).h - (a.h + 20.0)).abs() < 0.1, "the row border moves");
 }
 
+/// A right-to-left table floating at an offset grows from its left too: its right edge, where it
+/// starts, stays put when the handle or its left edge is dragged out, though the offset places its
+/// left edge.
+#[test]
+fn a_floating_right_to_left_table_keeps_its_right_edge() {
+    let mut d = Document::from_text("Text");
+    let mut t = Table::new(2, 3, 300.0);
+    t.props.bidi_visual = true;
+    t.props.float = Some(wordcraft_doc::props::TableFloat {
+        h_rel: wordcraft_doc::para::Anchor::Margin,
+        v_rel: wordcraft_doc::para::Anchor::Paragraph,
+        x: 100.0,
+        ..Default::default()
+    });
+    d.insert_block(StoryRef::Body, &Path(vec![0]), wordcraft_doc::Block::Table(t)).unwrap();
+    let mut s = Session::new(d);
+    let edges = |s: &mut Session| (cell_rect(s, 0, 2).x, cell_rect(s, 0, 0).right());
+    let (l0, r0) = edges(&mut s);
+    let y = cell_rect(&mut s, 0, 0).y + 5.0;
+    let bottom = cell_rect(&mut s, 1, 0).bottom();
+    let (hx, hy) = (l0 - 1.0 - HANDLE / 2.0, bottom + 1.0 + HANDLE / 2.0);
+    for (x, y, to) in [(hx, hy, hx - 60.0), (l0, y, l0 - 60.0)] {
+        s.run("table.resizeDrag", &json!({"page": 0, "x": x, "y": y, "toX": to, "toY": y})).unwrap();
+        let (l1, r1) = edges(&mut s);
+        assert!(l1 < l0 - 30.0 && (r1 - r0).abs() < 1.0, "from {x}: {l0} → {l1}, {r0} → {r1}");
+        s.run("edit.undo", &json!({})).unwrap();
+    }
+}
+
 /// A merged cell hides the border it covers: no column border to grab in its middle.
 #[test]
 fn merged_cells_have_no_border_inside() {
