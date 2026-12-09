@@ -827,14 +827,17 @@ fn quitting_from_the_empty_window_asks_about_the_other_windows() {
 #[ignore = "blocked on #10135: same-frame Mod+W queues file.close for next frame so Text(\"x\") dirties the closing child"]
 fn keys_after_closing_a_window_go_nowhere() {
     let mut rig = Rig::new();
+    // Both documents in Focus view: no ribbon to draw in either window's first frame, which kept
+    // this test over the 1 s budget for an app-harness test; the shortcut and the typing don't use it.
     let mut a = app("First");
-    rig.frames(&mut a, 2);
+    a.run("view.focus", json!({"value": true})).unwrap();
     a.run("file.new", json!({})).unwrap();
-    rig.frames(&mut a, 2);
+    a.run("view.focus", json!({"value": true})).unwrap();
+    rig.frame(&mut a);
     let child = a.active_viewport();
     assert_ne!(child, ViewportId::ROOT);
+    // The child's window takes focus in the next frame, ahead of the keys.
     rig.focus(child);
-    rig.frames(&mut a, 2);
 
     let mac = cfg!(target_os = "macos");
     let chord = egui::Modifiers { ctrl: !mac, mac_cmd: mac, command: true, ..Default::default() };
@@ -847,9 +850,9 @@ fn keys_after_closing_a_window_go_nowhere() {
     ];
     rig.frame_events(&mut a, Vec::new(), same_frame);
     // `file.close` runs in the next frame's `before_input` (`run_fired`).
-    rig.frames(&mut a, 1);
+    rig.frame(&mut a);
     assert_eq!(a.window_count(), 1, "the child window closed");
-    rig.frames(&mut a, 2);
+    rig.frame(&mut a);
     assert_eq!(text(&a), "First", "keys after closing a window go nowhere");
 }
 
