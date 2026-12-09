@@ -7,7 +7,7 @@ use wordcraft_doc::connector::{ArrowStyle, LineCap};
 /// The draws of a chart or diagram's items inside `rect` (page coordinates). The items were built
 /// for the size `g.w` × `g.h` (0: `rect`'s own size), so they are scaled to `rect`; strokes and text
 /// by the mean of the two scales.
-pub(super) fn graphic_draws(doc: &Document, g: &Graphic, rect: Rect, alpha: f32) -> Vec<Draw> {
+pub fn graphic_draws(doc: &Document, g: &Graphic, rect: Rect, alpha: f32) -> Vec<Draw> {
     let (sx, sy) = (scale_of(rect.w, g.w), scale_of(rect.h, g.h));
     let k = (sx + sy) / 2.0;
     let inside = |r: &[f32; 4]| Rect::new(rect.x + r[0] * sx, rect.y + r[1] * sy, r[2] * sx, r[3] * sy);
@@ -112,6 +112,7 @@ pub(super) fn graphic_draws(doc: &Document, g: &Graphic, rect: Rect, alpha: f32)
                 rect: inside(r),
                 media: media.clone(),
                 crop: [0.0; 4],
+                link: None,
                 alpha,
                 alt: String::new(),
                 fx: Default::default(),
@@ -615,13 +616,27 @@ pub(super) fn spun(spin: Spin, rect: Rect, items: Vec<Draw>, out: &mut Vec<Draw>
 /// A picture, shape or group drawn in `rect` (its unturned frame), turned by its own spin about
 /// the rect's centre; a group's members are turned inside it. `outer` is the spin it is already
 /// drawn inside (its group's). Nothing for anything else.
-pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32, opts: &DisplayOptions, out: &mut Vec<Draw>) {
+pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32, opts: &DisplayOptions, link: Option<&str>, out: &mut Vec<Draw>) {
     let own = o.frame().map(|(_, _, f)| f.spin()).unwrap_or_default();
     match o {
         InlineObject::Image { media, crop, alt, fx, .. } => {
             let alpha = alpha * fx.opacity();
             let decorative = o.is_decorative();
-            spun(own, rect, vec![Draw::Image { rect, media: media.clone(), crop: *crop, alpha, alt: alt.clone(), fx: *fx, decorative }], out)
+            spun(
+                own,
+                rect,
+                vec![Draw::Image {
+                    rect,
+                    media: media.clone(),
+                    crop: *crop,
+                    link: link.map(str::to_owned),
+                    alpha,
+                    alt: alt.clone(),
+                    fx: *fx,
+                    decorative,
+                }],
+                out,
+            )
         }
         InlineObject::Shape { kind, fill, stroke, stroke_width, effects, freeform, extra, .. } => {
             let effects = effects_in(*effects, own.within(outer));
@@ -656,7 +671,7 @@ pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32
                 if c.frame().is_some_and(|(_, _, f)| f.hidden) {
                     continue;
                 }
-                object_draws(c, Rect::new(x, y, w, h), own.within(outer), alpha, opts, &mut members);
+                object_draws(c, Rect::new(x, y, w, h), own.within(outer), alpha, opts, None, &mut members);
             }
             match o.canvas_style() {
                 // A Drawing Canvas: its background and outline, then its members clipped to its
@@ -676,6 +691,7 @@ pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32
                         rect: Rect::new(rect.x + r[0] * sx, rect.y + r[1] * sy, r[2] * sx, r[3] * sy),
                         media: media.clone(),
                         crop: [0.0; 4],
+                        link: None,
                         alpha,
                         alt: String::new(),
                         fx: Default::default(),
