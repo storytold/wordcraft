@@ -8,6 +8,10 @@ WordCraft, results read back paragraph by paragraph) and pinned by tests in
 tests together. Line breaking and pagination are in [`layout-parity.md`](layout-parity.md); the
 overall picture is in [`target-app-parity.md`](target-app-parity.md).
 
+## Equation nesting (#3618)
+
+Equation structure insertion, typing and caret-triggered build-up share a conservative nesting budget derived from the existing math-reader limit. Empty and hidden arguments reserve room for later text. Matrices and lists of arguments use extra budget for their native-format arrays, and enclosing table cells reduce the available budget. A request that would grow beyond the limit returns an error before committing its candidate tree. Refusal preserves content, the math caret, document revision and undo/redo history, including build-up during otherwise pure navigation. Existing deeper equations may be made shallower; property-only edits remain available. Parser grammar and import limits are unchanged. These are engine safety bounds, with no new native Word comparison.
+
 ## Additional editing command: Delete Previous Sentence (#3693)
 
 `text.deleteSentenceBack` is a WordCraft extension requested for Ctrl+Shift+Backspace
@@ -674,6 +678,7 @@ DOCX and Undo/Redo (Leaf #152). No new Word or native UI comparison was run.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-10-28 | trivial | Equation editing refuses excessive nesting with atomic command failure; empty slots, native matrix/list arrays and table context count (#3618). |
 | 2026-12-04 | trivial | Ctrl+K: a changed Text to display that a selection can't take is reported on the status line and as a `warning` in the `insert.link` result (#8541) |
 | 2026-12-03 | trivial | Ctrl+K on a column selection: the block holds a piece of each line it covers, so Text to display shows `<<Selection in Document>>` and the block keeps its text, even when both its ends are in one paragraph (#8581); the link doesn't reach the block: `insert.link` inserts the link text at the block's top-left corner and leaves the block's own text unlinked (#8602) |
 | 2026-11-27 | trivial | Replace with: a typed `"` or `'` goes in curly by the typing rule when smart quotes are on; `^034`/`^039` stay straight; a match that already is a curly quote of that kind is left and not counted (#7307) |
