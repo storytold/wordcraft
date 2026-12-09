@@ -573,19 +573,19 @@ impl<'a> Flow<'a> {
         let closes_page = pb.next_starts_page && self.p.section.is_some();
         // A table starts below the paragraph's space after.
         let gap = if matches!(ctx.doc.body.get(self.block + 1).map(|b| &**b), Some(Block::Table(_))) { rp.space_after } else { 0.0 };
+        // None: the next paragraph opens with a page or column break and needs no room here (#8605).
         let ahead = if rp.keep_next && !closes_page {
-            gap + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone())
+            next_room(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone()).map(|room| gap + room)
         } else {
-            0.0
+            Some(0.0)
         };
-        // A next paragraph that opens with a page or column break needs no room here (#8605): kept
-        // with it alone, this one needs only the room its lines are placed in (`own`, as above).
-        let alone = rp.keep_next
-            && !rp.keep_lines
-            && !closes_page
-            && ahead <= 0.0
-            && matches!(ctx.doc.body.get(self.block + 1).map(|b| &**b), Some(Block::Para(_)));
-        let need = if alone { own } else { height + ahead };
+        // Kept with that paragraph alone, this one needs only the room its lines are placed in
+        // (`own`, as above).
+        let need = match ahead {
+            Some(ahead) => height + ahead,
+            None if rp.keep_lines => height,
+            None => own,
+        };
         // (Against the whole column: balanced columns grow to hold it.)
         // With the 0.01 pt of slack the other fit checks take. Balancing from Word 2013's layout
         // keeps the lines and the next paragraph together at the top of a column too (#6821).
@@ -1376,6 +1376,13 @@ fn gap_after(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::ResolvedPara,
 /// when the paragraph after it cannot start on the page (#966). `new_page`: the next section starts
 /// on a new page, so the chain ends at the paragraph closing this one.
 fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_page: bool, counters: &mut Counters) -> f32 {
+    next_room(ctx, block, width, depth, new_page, counters).unwrap_or(0.0)
+}
+
+/// `next_first_line`, or None when the next paragraph opens with a page or column break: its break
+/// line stays at the bottom of the column and the rest goes on past the break, so it needs no room
+/// here (#8605).
+fn next_room(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_page: bool, counters: &mut Counters) -> Option<f32> {
     // Where the paragraph at `block` ends a section, the lists that start over after a section
     // break do before the next one counts, as when it is placed (#7382).
     if let Some(Block::Para(prev)) = ctx.doc.body.get(block).map(|b| &**b)
@@ -1383,7 +1390,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
     {
         counters.section_break(&ctx.doc.numbering);
     }
-    match ctx.doc.body.get(block + 1).map(|b| &**b) {
+    Some(match ctx.doc.body.get(block + 1).map(|b| &**b) {
         Some(Block::Para(p)) => {
             // Keep list indents and label metrics without consuming the document counters.
             let rp = ctx.doc.styles.resolve_para(&p.props);
@@ -1416,11 +1423,10 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
                     Arc::new(para::layout_para(p, &env))
                 }
             };
-            // One that opens with a page or column break needs no room here: its break line stays
-            // at the bottom of the column and the rest goes on past the break (#8605). Not one of
-            // only a page break: that is an ordinary line, which needs its room (`stays_at_bottom`).
+            // One that opens with a page or column break needs no room here (#8605). Not one of only
+            // a page break: that is an ordinary line, which needs its room (`stays_at_bottom`).
             if pl.opens_with_break() && !mark_only_after(p, &pl, 0) && !matches!(ctx.opts.view, ViewMode::Web | ViewMode::Draft | ViewMode::Outline) {
-                return 0.0;
+                return None;
             }
             // Its border room, unless it joins the paragraph before (or after) in one box.
             let own = Edges::own(&pl, 0, pl.lines.len());
@@ -1469,7 +1475,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
         }
         Some(Block::Table(_)) => 24.0,
         None => 0.0,
-    }
+    })
 }
 
 #[cfg(test)]

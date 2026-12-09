@@ -14519,6 +14519,35 @@ fn a_paragraph_kept_with_an_opening_break_fits_where_its_text_does() {
     }
 }
 
+/// Issue #8605: only a next paragraph that opens with a break lets a kept paragraph fit where its
+/// own text does. One needing no room for another reason, an empty paragraph with a hidden mark,
+/// changes nothing: the kept caption goes where it goes without that paragraph.
+#[test]
+fn only_an_opening_break_lets_a_kept_paragraph_fit_by_its_text() {
+    use wordcraft_doc::props::LineSpacing;
+    let fill = 52;
+    for push in [0.0f32, 4.0, 8.0] {
+        let caption = |hidden: bool| {
+            let mut d = Document::from_text(&format!("{}Caption\n{}After", "filler\n".repeat(fill), if hidden { "\n" } else { "" }));
+            let styles = Arc::make_mut(&mut d.styles);
+            styles.default_chr.font = Some(WRAP_TEST_FONT.into());
+            styles.default_chr.size = Some(12.0);
+            for i in 0..d.body.len() {
+                let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+                p.props.line_spacing = Some(if i == fill { LineSpacing::Multiple(2.0) } else { LineSpacing::Exactly(12.0) });
+                p.props.space_before = Some(if i == fill { push } else { 0.0 });
+                p.props.space_after = Some(0.0);
+                p.props.keep_next = Some(i == fill);
+                if hidden && i == fill + 1 {
+                    p.mark.hidden = Some(true);
+                }
+            }
+            lay(&d).caret(&Pos::body(fill, 0)).unwrap().page
+        };
+        assert_eq!(caption(true), caption(false), "{push} pt before: a hidden empty paragraph let the kept caption stay");
+    }
+}
+
 /// Issue #8605: a bookmark before an opening break (a heading in a table of contents) changes
 /// nothing about where the heading's text starts after the break. A heading opening with a page
 /// break starts on the new page below its space before, bookmarked or not, with keep with next or
