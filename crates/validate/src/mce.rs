@@ -1,0 +1,1427 @@
+//! Shared Markup Compatibility and Extensibility (MCE, ECMA-376 Part 3) namespace
+//! classification tables and streaming projector for `wordcraft-validate`.
+//!
+//! All namespace classifications encode measured Windows Word behaviour from:
+//! - **MCE Requires census (2026-12-04)**: Azure Windows Word oracle, probe v2
+//!   (`OracleProbe` -> `word-com-probe2.ps1`), session 1 `verdicts2-run-20261204-133051.jsonl`
+//!   (37 files, 0 no-verdict) and fresh session 2 refusal re-probe
+//!   `verdicts2-run-20261204-133709.jsonl` (all 28 candidate refusals + positive control
+//!   reproduced).
+//! - **Critic-probe campaign (2026-12-05)**: Azure Windows Word oracle, probe v2, two fresh
+//!   sessions per fixture, run ids `verdicts2-run-20261205-221005` / `221252` (set 1),
+//!   `221654` / `221854` (set 2), `222211` / `222358` (set 3).
+//!
+//! `mc:Choice/@Requires` support and `mc:Ignorable` stripping are **separate** mechanisms:
+//! `http://schemas.microsoft.com/office/drawing/2016/5/11/chartex` is NOT supported in
+//! `mc:Choice/@Requires` (census row #20), yet KEEPS its content under `mc:Ignorable`
+//! (critic-probe P2/P2c).
+//!
+//! ## Lookahead design
+//!
+//! Before selecting an `mc:Fallback`, the projector verifies that no `Choice`, second
+//! `Fallback`, or unresolved `Choice`/`Fallback` sibling follows before the enclosing
+//! `mc:AlternateContent` closes. Rather than re-reading descendants for each nested
+//! `mc:Fallback` (which would do quadratic event work and double-charge `max_events`),
+//! lookahead pulls raw zero-copy events from the single underlying [`XmlReader`] into an
+//! internal FIFO buffer, counting each raw XML event once against `max_events`. One
+//! forward scan through an outer `mc:Fallback` to `</mc:AlternateContent>` tracks nested
+//! `mc:AlternateContent` frames and precomputes the finality verdict for every inner
+//! `mc:Fallback` in the same pass, so replaying buffered events decides nested Fallbacks
+//! in O(1) with strictly linear total event work. Lookahead reuses the reader's
+//! `NamespaceResolver` stack in place (unwinding back to the `mc:Fallback` level and
+//! re-pushing only that element's own bindings on exit), so sibling Fallbacks under large
+//! inherited namespace declarations never clone ancestor namespace buffers.
+
+use std::collections::VecDeque;
+
+use quick_xml::{
+    XmlVersion,
+    events::{BytesStart, Event},
+    name::{Namespace, NamespaceResolver, QName, ResolveResult},
+};
+
+use crate::{
+    Limits, NS_MC,
+    xml::{XmlReader, resolve_element},
+};
+
+/// Maximum active `mc:Ignorable` strip URIs or `mc:ProcessContent` rules tracked at once.
+const MAX_SCOPE_ENTRIES: usize = 4_096;
+
+/// Classification of a resolved namespace URI for `mc:Choice/@Requires`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequiresSupport {
+    /// Measured supported by Windows Word (census 2026-12-04): an `mc:Choice` requiring
+    /// only supported namespaces is selected.
+    Supported,
+    /// Definite-unsupported by Windows Word: either one of the 7 measured NOT-supported
+    /// census rows (2026-12-04) or an unlisted URI (critic-probe U1, 2026-12-05).
+    Unsupported,
+}
+
+/// Classification of a resolved namespace URI when listed in an in-scope `mc:Ignorable`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IgnorableAction {
+    /// Content is kept even when the namespace prefix appears in `mc:Ignorable` (the 28
+    /// Requires-supported namespaces plus the measured `chartex 2016/5/11` exception,
+    /// critic-probe P2/P2c, 2026-12-05).
+    Keep,
+    /// Subtree is stripped when the namespace prefix appears in `mc:Ignorable` unless
+    /// unwrapped by `mc:ProcessContent` (critic-probes N1–N6 and U2, 2026-12-05).
+    Strip,
+}
+
+/// Active `mc:Ignorable` strip status for a namespace URI or resolved attribute namespace.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IgnorableScopeStatus {
+    /// Definitely not stripped by any active `mc:Ignorable` declaration (either the
+    /// namespace is kept under `mc:Ignorable` / is the MC namespace, or every in-scope
+    /// `mc:Ignorable` declaration was read cleanly and none strips it).
+    Kept,
+    /// Definitely stripped by an active, resolved `mc:Ignorable` declaration.
+    Stripped,
+    /// Cannot be decided because an in-scope `mc:Ignorable` declaration could not be
+    /// fully read, or because the queried namespace is itself unresolved while an active
+    /// `mc:Ignorable` strip rule (known or unresolved) could match it.
+    Unresolved,
+}
+
+/// The 28 namespace URIs measured as SUPPORTED in `mc:Choice/@Requires` on Windows Word.
+///
+/// Provenance: MCE census 2026-12-04 (`verdicts2-run-20261204-133051.jsonl`, re-probed in
+/// `verdicts2-run-20261204-133709.jsonl`). Exact URI equality only; any URI not in this
+/// table is Definite-unsupported (critic-probe U1, 2026-12-05).
+pub(crate) const REQUIRES_SUPPORTED: &[&str] = &[
+    // Census #1–#4: core OOXML DrawingML and WordprocessingML.
+    "http://schemas.openxmlformats.org/drawingml/2006/main",
+    "http://schemas.openxmlformats.org/drawingml/2006/picture",
+    "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+    "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    // Census #5–#12: Word 2010–2016 extensions.
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing",
+    "http://schemas.microsoft.com/office/word/2010/wordml",
+    "http://schemas.microsoft.com/office/word/2012/wordml",
+    "http://schemas.microsoft.com/office/word/2015/wordml/symex",
+    "http://schemas.microsoft.com/office/word/2016/wordml/cid",
+    // Census #13–#15: Office DrawingML extensions.
+    "http://schemas.microsoft.com/office/drawing/2010/slicer",
+    "http://schemas.microsoft.com/office/drawing/2012/chartStyle",
+    "http://schemas.microsoft.com/office/drawing/2013/main/command",
+    // Census #16–#19, #21–#22: supported chartex URIs (2016/5/11 is NOT supported).
+    "http://schemas.microsoft.com/office/drawing/2014/chartex",
+    "http://schemas.microsoft.com/office/drawing/2015/9/8/chartex",
+    "http://schemas.microsoft.com/office/drawing/2016/5/9/chartex",
+    "http://schemas.microsoft.com/office/drawing/2016/5/10/chartex",
+    "http://schemas.microsoft.com/office/drawing/2016/5/12/chartex",
+    "http://schemas.microsoft.com/office/drawing/2016/5/13/chartex",
+    // Census #26–#30: DrawingML chart/diagram/spreadsheet and OPC relationships.
+    "http://schemas.openxmlformats.org/drawingml/2006/chart",
+    "http://schemas.openxmlformats.org/drawingml/2006/chartDrawing",
+    "http://schemas.openxmlformats.org/drawingml/2006/diagram",
+    "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    // Census #33–#34: PowerPoint and Excel 2010 namespaces measured supported.
+    "http://schemas.microsoft.com/office/powerpoint/2010/main",
+    "http://schemas.microsoft.com/office/excel/2010/spreadsheetDrawing",
+];
+
+/// The 7 candidate namespace URIs measured as NOT supported in `mc:Choice/@Requires` on
+/// Windows Word (recorded explicitly for auditability and exhaustive census tests).
+///
+/// Provenance: MCE census 2026-12-04 (`verdicts2-run-20261204-133051.jsonl`, rows #20,
+/// #23–#25, #31–#32, #35). Unlisted URIs are also Definite-unsupported.
+pub(crate) const REQUIRES_UNSUPPORTED_MEASURED: &[&str] = &[
+    // Census #20: unsupported in Requires, but KEPT under mc:Ignorable (P2/P2c).
+    "http://schemas.microsoft.com/office/drawing/2016/5/11/chartex",
+    // Census #23–#25: unsupported chartex and wordml12 namespaces.
+    "http://schemas.microsoft.com/office/drawing/2017/3/21/chartex",
+    "http://schemas.microsoft.com/office/drawing/2008/1/11/chartex",
+    "http://schemas.microsoft.com/office/word/2006/wordml12",
+    // Census #31–#32: Mac Word namespaces.
+    "http://schemas.microsoft.com/office/mac/word/2011/1",
+    "http://schemas.microsoft.com/office/mac/word/2012/1",
+    // Census #35: negative control URI.
+    "urn:example.com/definitely-not-a-word-namespace",
+];
+
+/// The 29 namespace URIs whose content is KEPT when listed in `mc:Ignorable` on Windows Word.
+///
+/// Separate table from [`REQUIRES_SUPPORTED`]: contains the 28 Requires-supported URIs
+/// (census 2026-12-04) PLUS `http://schemas.microsoft.com/office/drawing/2016/5/11/chartex`,
+/// which is unsupported in `@Requires` (census #20) yet keeps its content under
+/// `mc:Ignorable` (critic-probe P2/P2c, 2026-12-05, `verdicts2-run-20261205-221005` /
+/// `221252`, `221654` / `221854`, `222211` / `222358`). Any URI outside this table is
+/// stripped under `mc:Ignorable` (critic-probes N1–N6 and U2, 2026-12-05).
+pub(crate) const IGNORABLE_KEPT: &[&str] = &[
+    // The 28 Requires-supported namespaces (census 2026-12-04).
+    "http://schemas.openxmlformats.org/drawingml/2006/main",
+    "http://schemas.openxmlformats.org/drawingml/2006/picture",
+    "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+    "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing",
+    "http://schemas.microsoft.com/office/word/2010/wordml",
+    "http://schemas.microsoft.com/office/word/2012/wordml",
+    "http://schemas.microsoft.com/office/word/2015/wordml/symex",
+    "http://schemas.microsoft.com/office/word/2016/wordml/cid",
+    "http://schemas.microsoft.com/office/drawing/2010/slicer",
+    "http://schemas.microsoft.com/office/drawing/2012/chartStyle",
+    "http://schemas.microsoft.com/office/drawing/2013/main/command",
+    "http://schemas.microsoft.com/office/drawing/2014/chartex",
+    "http://schemas.microsoft.com/office/drawing/2015/9/8/chartex",
+    "http://schemas.microsoft.com/office/drawing/2016/5/9/chartex",
+    "http://schemas.microsoft.com/office/drawing/2016/5/10/chartex",
+    // Critic-probe P2/P2c exception (2026-12-05): unsupported in @Requires, KEPT in mc:Ignorable.
+    "http://schemas.microsoft.com/office/drawing/2016/5/11/chartex",
+    "http://schemas.microsoft.com/office/drawing/2016/5/12/chartex",
+    "http://schemas.microsoft.com/office/drawing/2016/5/13/chartex",
+    "http://schemas.openxmlformats.org/drawingml/2006/chart",
+    "http://schemas.openxmlformats.org/drawingml/2006/chartDrawing",
+    "http://schemas.openxmlformats.org/drawingml/2006/diagram",
+    "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "http://schemas.microsoft.com/office/powerpoint/2010/main",
+    "http://schemas.microsoft.com/office/excel/2010/spreadsheetDrawing",
+];
+
+/// The 6 measured census-unsupported namespace URIs confirmed STRIPPED under `mc:Ignorable`
+/// on Windows Word (recorded explicitly for auditability and tests).
+///
+/// Provenance: critic-probe campaign 2026-12-05 (probes N1–N6, `verdicts2-run-20261205-221005` /
+/// `221252`, `221654` / `221854`, `222211` / `222358`). Unlisted URIs are also stripped (U2).
+pub(crate) const IGNORABLE_STRIP_MEASURED: &[&str] = &[
+    // N1
+    "http://schemas.microsoft.com/office/drawing/2017/3/21/chartex",
+    // N2
+    "http://schemas.microsoft.com/office/drawing/2008/1/11/chartex",
+    // N3
+    "http://schemas.microsoft.com/office/word/2006/wordml12",
+    // N4
+    "http://schemas.microsoft.com/office/mac/word/2011/1",
+    // N5
+    "http://schemas.microsoft.com/office/mac/word/2012/1",
+    // N6
+    "urn:example.com/definitely-not-a-word-namespace",
+];
+
+/// Classify a resolved namespace URI for `mc:Choice/@Requires` evaluation.
+///
+/// Returns [`RequiresSupport::Supported`] iff `uri` matches an exact entry in
+/// [`REQUIRES_SUPPORTED`]; any other resolved URI (measured unsupported or unlisted)
+/// returns [`RequiresSupport::Unsupported`].
+pub(crate) fn classify_requires(uri: &[u8]) -> RequiresSupport {
+    if REQUIRES_SUPPORTED.iter().any(|entry| entry.as_bytes() == uri) { RequiresSupport::Supported } else { RequiresSupport::Unsupported }
+}
+
+/// Classify a resolved namespace URI for `mc:Ignorable` subtree stripping.
+///
+/// Uses [`IGNORABLE_KEPT`] (distinct from [`REQUIRES_SUPPORTED`] because
+/// `http://schemas.microsoft.com/office/drawing/2016/5/11/chartex` is kept under
+/// `mc:Ignorable` despite being unsupported in `@Requires`). Any resolved URI not in
+/// [`IGNORABLE_KEPT`] returns [`IgnorableAction::Strip`].
+pub(crate) fn classify_ignorable(uri: &[u8]) -> IgnorableAction {
+    if IGNORABLE_KEPT.iter().any(|entry| entry.as_bytes() == uri) { IgnorableAction::Keep } else { IgnorableAction::Strip }
+}
+
+/// Why an MCE construct could not be decided cleanly.
+///
+/// Whenever the projector encounters one of these conditions, it skips the undecided
+/// subtree (never presenting undecided branch content as clean projected content) and
+/// yields [`ProjectedEvent::Unresolved`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnresolvedReason {
+    /// An `mc:Choice` had a missing, empty, malformed, entity-obscured, or
+    /// unresolved-prefix `@Requires` attribute before any branch was selected.
+    ChoiceRequires,
+    /// An element named `AlternateContent` had an unresolved namespace
+    /// (`ResolveResult::Unknown`), so it could not be established as either
+    /// `mc:AlternateContent` or an ordinary element.
+    UnresolvedAlternateContent,
+    /// A direct child of `mc:AlternateContent` named `Choice` or `Fallback` had an
+    /// unresolved namespace (`ResolveResult::Unknown`) before any branch was selected.
+    UnresolvedBranch,
+    /// An `mc:Fallback` could not be established as the final branch of its
+    /// `mc:AlternateContent` (for example, a leading `mc:Fallback` followed by a
+    /// `Choice`, a second `mc:Fallback`, an unresolved branch sibling, or an unclosed
+    /// `mc:AlternateContent`).
+    FallbackOrder,
+    /// An element's `mc:Ignorable` inclusion could not be decided: either an in-scope
+    /// `mc:Ignorable` (or unknown-namespace `*:Ignorable`) attribute could not be
+    /// completely resolved, or the element's own namespace was unresolved
+    /// (`ResolveResult::Unknown`) while an active `mc:Ignorable` strip rule could match it.
+    IgnorableScope,
+    /// An in-scope `mc:ProcessContent` (or unknown-namespace `*:ProcessContent`)
+    /// attribute could not be completely resolved, leaving an ignorable-strip element's
+    /// unwrapping undecided.
+    ProcessContentScope,
+}
+
+impl UnresolvedReason {
+    /// Short, stable description suitable for validator coverage notes.
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::ChoiceRequires => "mc:Choice/@Requires could not be resolved",
+            Self::UnresolvedAlternateContent => "AlternateContent element namespace could not be resolved",
+            Self::UnresolvedBranch => "Choice/Fallback branch namespace could not be resolved",
+            Self::FallbackOrder => "mc:Fallback branch order could not be established",
+            Self::IgnorableScope => "mc:Ignorable scope could not be resolved",
+            Self::ProcessContentScope => "mc:ProcessContent scope could not be resolved",
+        }
+    }
+}
+
+/// Which projector resource bound stopped streaming before EOF.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BudgetLimit {
+    /// Raw XML event budget exhausted (counts events inside skipped subtrees too).
+    Events,
+    /// XML element nesting depth budget exhausted.
+    Depth,
+    /// Active MCE scope table (`mc:Ignorable` / `mc:ProcessContent` entries) exhausted.
+    Scope,
+}
+
+impl BudgetLimit {
+    /// Short budget name matching validator coverage-note wording (`"event"`, `"depth"`, `"MCE scope"`).
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Events => "event",
+            Self::Depth => "depth",
+            Self::Scope => "MCE scope",
+        }
+    }
+}
+
+/// One step yielded by [`MceProjector::next_event`].
+pub(crate) enum ProjectedEvent<'a> {
+    /// A projected XML event from the effective content stream (following measured Windows
+    /// Word behaviour and the `#8231` Fallback-only deferral policy documented on
+    /// [`MceProjector`]).
+    ///
+    /// `mc:AlternateContent`, `mc:Choice`, and `mc:Fallback` wrapper tags, unselected
+    /// branches, stripped `mc:Ignorable` subtrees, and `mc:ProcessContent` wrapper tags
+    /// are omitted; projected `Start` and `End` tags remain balanced for well-formed XML.
+    Event(Event<'a>),
+    /// An MCE construct whose effective content could not be decided. Its undecided
+    /// subtree is skipped rather than yielded as clean projected content.
+    Unresolved(UnresolvedReason),
+    /// A projector resource bound was exhausted before EOF.
+    BudgetExceeded(BudgetLimit),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    /// Projected element whose `Start` and `End` are both yielded to the caller.
+    Normal,
+    /// `mc:AlternateContent` wrapper; owns the top entry of `alt_stack`.
+    AlternateContent,
+    /// Selected `mc:Choice` or `mc:Fallback` wrapper; omitted while children project.
+    SelectedBranch,
+    /// Ignorable-strip element matched by `mc:ProcessContent`; omitted while children project.
+    ProcessContentUnwrap,
+    /// Root or descendant of a skipped subtree (unselected branch, unresolved MCE, or stripped ignorable).
+    Skipped,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AltState {
+    /// No branch selected and no Choice unresolved yet.
+    Searching,
+    /// Currently projecting children of the selected `Choice` or `Fallback`.
+    InSelectedBranch,
+    /// A selected branch has already closed; trailing siblings are skipped.
+    SelectedDone,
+    /// Selection could not be decided (`Unresolved` already emitted); all remaining siblings are skipped.
+    Unresolved,
+}
+
+#[derive(Clone, Copy)]
+struct ScopeSnapshot {
+    ignorable_len: usize,
+    process_content_len: usize,
+    unresolved_ignorable_depth: usize,
+    unresolved_process_content_depth: usize,
+}
+
+struct Frame {
+    kind: FrameKind,
+    scope: ScopeSnapshot,
+}
+
+enum ProcessContentTarget {
+    Wildcard,
+    Local(Vec<u8>),
+}
+
+struct ProcessContentRule {
+    namespace_uri: Vec<u8>,
+    target: ProcessContentTarget,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChoiceEval {
+    Supported,
+    Unsupported,
+    Unresolved,
+}
+
+#[derive(Clone, Copy)]
+enum FallbackCheck {
+    /// `mc:Fallback` is the final branch before `</mc:AlternateContent>` closes cleanly.
+    Final,
+    /// Followed by a `Choice`, a second `Fallback`, an unresolved `Choice`/`Fallback`,
+    /// or EOF before `</mc:AlternateContent>` closes.
+    Ambiguous,
+    /// Event or depth budget exhausted during sibling lookahead.
+    Budget(BudgetLimit),
+}
+
+#[derive(Clone, Copy)]
+enum PendingFallback {
+    /// The `mc:Fallback` that initiated the current forward lookahead scan.
+    Root,
+    /// An inner `mc:Fallback` buffered at this index in `MceProjector::buffered`.
+    Buffered(usize),
+}
+
+enum ScanFrame {
+    /// An open `mc:AlternateContent` during a forward lookahead scan.
+    Alt(Option<PendingFallback>),
+    /// Any other open element during a forward lookahead scan.
+    Other,
+}
+
+struct BufferedEvent<'a> {
+    event: Event<'a>,
+    fallback_check: Option<FallbackCheck>,
+}
+
+enum ElementOutcome {
+    Emit,
+    Skip,
+    PushFrame(FrameKind),
+    Unresolved(UnresolvedReason),
+    BudgetExceeded(BudgetLimit),
+}
+
+/// Streaming MCE projector over [`XmlReader`].
+///
+/// Yields the effective XML event stream for measured Windows Word MCE behaviour and the
+/// validator's `#8231` Fallback-only deferral policy:
+/// - Evaluates `mc:AlternateContent` / `mc:Choice` / `mc:Fallback` using [`classify_requires`]:
+///   - `Choice(Unsupported)+` followed by a final `Fallback` selects the `Fallback` (measured
+///     on Windows Word in the 2026-12-04 census and 2026-12-05 critic-probe U1).
+///   - A closed Fallback-only `mc:AlternateContent` (a single resolved `mc:Fallback` with no
+///     `Choice`, no second `Fallback`, and no unresolved branch sibling) is projected as
+///     selected under the `#8231` validator deferral rule.
+///   - Word's branch activation for Fallback-first orders is unmeasured (Mac Word `s2` /
+///     `s2-int` refused in `crates/validate/corpus/EVIDENCE.md`; the Windows Word census
+///     and U1 record cover `Choice`-then-`Fallback` only). Accordingly, ambiguous orders
+///     (leading or non-final `Fallback` followed by a `Choice`, second `Fallback`, unresolved
+///     branch sibling, or premature EOF) withhold as [`UnresolvedReason::FallbackOrder`].
+/// - Strips `mc:Ignorable` subtrees using [`classify_ignorable`] (preserving the
+///   `chartex 2016/5/11` keep exception and all supported namespaces).
+/// - Unwraps `mc:ProcessContent` QName and `prefix:*` wildcard matches (drops only the
+///   wrapper tag, projects children).
+/// - Ignores `mc:MustUnderstand` (measured negative: never fails or withholds).
+/// - Surfaces undecided MCE constructs explicitly via [`ProjectedEvent::Unresolved`] and
+///   skips their undecided subtrees rather than silently passing them through.
+pub(crate) struct MceProjector<'a> {
+    reader: XmlReader<'a>,
+    max_events: usize,
+    max_depth: usize,
+    raw_events: usize,
+    buffered: VecDeque<BufferedEvent<'a>>,
+    skip_depth: usize,
+    frames: Vec<Frame>,
+    alt_stack: Vec<AltState>,
+    ignorable_strip_uris: Vec<Vec<u8>>,
+    process_content_rules: Vec<ProcessContentRule>,
+    unresolved_ignorable_depth: usize,
+    unresolved_process_content_depth: usize,
+    pending_empty_restore: Option<ScopeSnapshot>,
+    saw_unresolved: bool,
+    budget_limit: Option<BudgetLimit>,
+    fused: bool,
+}
+
+impl<'a> MceProjector<'a> {
+    /// Construct a projector over decoded XML `text` using default validation limits.
+    pub(crate) fn new(text: &'a str) -> Self {
+        let limits = Limits::default();
+        Self::with_limits(text, limits.events, limits.depth)
+    }
+
+    /// Construct a projector over decoded XML `text` with explicit raw-event and nesting-depth bounds.
+    pub(crate) fn with_limits(text: &'a str, max_events: usize, max_depth: usize) -> Self {
+        Self::from_reader(XmlReader::new(text), max_events, max_depth)
+    }
+
+    /// Construct a projector wrapping an existing [`XmlReader`] with explicit raw-event and depth bounds.
+    pub(crate) fn from_reader(reader: XmlReader<'a>, max_events: usize, max_depth: usize) -> Self {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*4";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        Self {
+            reader,
+            max_events,
+            max_depth,
+            raw_events: 0,
+            buffered: VecDeque::new(),
+            skip_depth: 0,
+            frames: Vec::new(),
+            alt_stack: Vec::new(),
+            ignorable_strip_uris: Vec::new(),
+            process_content_rules: Vec::new(),
+            unresolved_ignorable_depth: 0,
+            unresolved_process_content_depth: 0,
+            pending_empty_restore: None,
+            saw_unresolved: false,
+            budget_limit: None,
+            fused: false,
+        }
+    }
+
+    /// Current in-scope XML namespace bindings for the most recently yielded event.
+    pub(crate) fn resolver(&self) -> &NamespaceResolver {
+        self.reader.resolver()
+    }
+
+    /// Total raw XML events read so far, including skipped MCE wrappers, unselected subtrees,
+    /// and buffered lookahead reads (counted once per raw XML event).
+    pub(crate) fn raw_events(&self) -> usize {
+        self.raw_events
+    }
+
+    /// Current raw open-element nesting depth (0 at EOF for balanced XML).
+    pub(crate) fn depth(&self) -> usize {
+        observation_contract! {
+            rules: "-";
+            collections: "field.frames*1";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        self.frames.len()
+    }
+
+    /// Whether any [`ProjectedEvent::Unresolved`] outcome has been encountered so far.
+    pub(crate) fn saw_unresolved(&self) -> bool {
+        self.saw_unresolved
+    }
+
+    /// The first resource bound hit by this projector, if streaming stopped early due to a limit.
+    pub(crate) fn budget_exceeded(&self) -> Option<BudgetLimit> {
+        self.budget_limit
+    }
+
+    /// Query the active `mc:Ignorable` strip status of a resolved namespace URI `ns`
+    /// (useful for callers filtering attributes on a projected element without discarding
+    /// the element itself).
+    pub(crate) fn ignorable_scope_status(&self, ns: &[u8]) -> IgnorableScopeStatus {
+        observation_contract! {
+            rules: "-";
+            collections: "field.ignorable_strip_uris*1";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        if self.ignorable_strip_uris.iter().any(|uri| uri.as_slice() == ns) {
+            IgnorableScopeStatus::Stripped
+        } else if ns == NS_MC.as_bytes() || classify_ignorable(ns) == IgnorableAction::Keep {
+            IgnorableScopeStatus::Kept
+        } else if self.unresolved_ignorable_depth > 0 {
+            IgnorableScopeStatus::Unresolved
+        } else {
+            IgnorableScopeStatus::Kept
+        }
+    }
+
+    /// Query the active `mc:Ignorable` strip status for an attribute namespace returned by
+    /// `self.resolver().resolve_attribute(...)`, handling `Unbound` and `Unknown` directly.
+    pub(crate) fn ignorable_attr_status(&self, ns: &ResolveResult<'_>) -> IgnorableScopeStatus {
+        observation_contract! {
+            rules: "-";
+            collections: "field.ignorable_strip_uris*1";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        match ns {
+            ResolveResult::Bound(Namespace(uri)) => self.ignorable_scope_status(uri),
+            ResolveResult::Unbound => IgnorableScopeStatus::Kept,
+            ResolveResult::Unknown(_) => {
+                if !self.ignorable_strip_uris.is_empty() || self.unresolved_ignorable_depth > 0 {
+                    IgnorableScopeStatus::Unresolved
+                } else {
+                    IgnorableScopeStatus::Kept
+                }
+            }
+        }
+    }
+
+    /// Pull the next projected event, unresolved MCE notice, or budget stop.
+    pub(crate) fn next_event(&mut self) -> quick_xml::Result<ProjectedEvent<'a>> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.alt_stack*2,field.frames*2";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        if let Some(snapshot) = self.pending_empty_restore.take() {
+            self.restore_scope(snapshot);
+        }
+        if self.fused || self.budget_limit.is_some() {
+            return Ok(ProjectedEvent::Event(Event::Eof));
+        }
+
+        loop {
+            let Some(buffered) = self.read_next_raw_event()? else {
+                return Ok(ProjectedEvent::BudgetExceeded(BudgetLimit::Events));
+            };
+            let fallback_check = buffered.fallback_check;
+            match buffered.event {
+                Event::Eof => return Ok(ProjectedEvent::Event(Event::Eof)),
+                Event::Start(e) => {
+                    if let Some(step) = self.handle_open(e, false, fallback_check)? {
+                        return Ok(step);
+                    }
+                }
+                Event::Empty(e) => {
+                    if let Some(step) = self.handle_open(e, true, fallback_check)? {
+                        return Ok(step);
+                    }
+                }
+                Event::End(e) => {
+                    let Some(frame) = self.frames.pop() else {
+                        return Ok(ProjectedEvent::Event(Event::End(e)));
+                    };
+                    self.restore_scope(frame.scope);
+                    match frame.kind {
+                        FrameKind::Normal => return Ok(ProjectedEvent::Event(Event::End(e))),
+                        FrameKind::AlternateContent => {
+                            self.alt_stack.pop();
+                        }
+                        FrameKind::SelectedBranch => {
+                            if let Some(state) = self.alt_stack.last_mut() {
+                                *state = AltState::SelectedDone;
+                            }
+                        }
+                        FrameKind::ProcessContentUnwrap => {}
+                        FrameKind::Skipped => {
+                            self.skip_depth = self.skip_depth.saturating_sub(1);
+                        }
+                    }
+                }
+                other => {
+                    if self.skip_depth == 0 && !self.frames.last().is_some_and(|f| f.kind == FrameKind::AlternateContent) {
+                        return Ok(ProjectedEvent::Event(other));
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_next_raw_event(&mut self) -> quick_xml::Result<Option<BufferedEvent<'a>>> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.buffered*1";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        if let Some(buffered) = self.buffered.pop_front() {
+            let pre_open_level = self.flush_pending_pop_level();
+            if let Err(err) = self.reader.apply_event(&buffered.event) {
+                self.abort_stream(pre_open_level);
+                return Err(err);
+            }
+            return Ok(Some(buffered));
+        }
+        if self.raw_events >= self.max_events {
+            self.budget_limit = Some(BudgetLimit::Events);
+            return Ok(None);
+        }
+        self.raw_events += 1;
+        let pre_open_level = self.flush_pending_pop_level();
+        match self.reader.read_event() {
+            Ok(event) => Ok(Some(BufferedEvent { event, fallback_check: None })),
+            Err(err) => {
+                self.abort_stream(pre_open_level);
+                Err(err)
+            }
+        }
+    }
+
+    fn flush_pending_pop_level(&mut self) -> u16 {
+        let _ = self.reader.apply_event(&Event::Eof);
+        self.reader.resolver_level()
+    }
+
+    fn abort_stream(&mut self, resolver_level: u16) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.buffered*1";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        self.reader.pop_resolver_to(resolver_level);
+        self.reader.set_pending_pop(false);
+        self.buffered.clear();
+        self.fused = true;
+    }
+
+    fn abort_open(&mut self, scope: ScopeSnapshot, pre_open_level: u16) {
+        self.restore_scope(scope);
+        self.abort_stream(pre_open_level);
+    }
+
+    fn snapshot(&self) -> ScopeSnapshot {
+        observation_contract! {
+            rules: "-";
+            collections: "field.ignorable_strip_uris*1,field.process_content_rules*1";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        ScopeSnapshot {
+            ignorable_len: self.ignorable_strip_uris.len(),
+            process_content_len: self.process_content_rules.len(),
+            unresolved_ignorable_depth: self.unresolved_ignorable_depth,
+            unresolved_process_content_depth: self.unresolved_process_content_depth,
+        }
+    }
+
+    fn restore_scope(&mut self, snapshot: ScopeSnapshot) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.ignorable_strip_uris*1,field.process_content_rules*1";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        self.ignorable_strip_uris.truncate(snapshot.ignorable_len);
+        self.process_content_rules.truncate(snapshot.process_content_len);
+        self.unresolved_ignorable_depth = snapshot.unresolved_ignorable_depth;
+        self.unresolved_process_content_depth = snapshot.unresolved_process_content_depth;
+    }
+
+    fn handle_open(
+        &mut self,
+        element: BytesStart<'a>,
+        is_empty: bool,
+        fallback_check: Option<FallbackCheck>,
+    ) -> quick_xml::Result<Option<ProjectedEvent<'a>>> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.frames*7";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        let pre_open_level = self.reader.resolver_level().saturating_sub(1);
+
+        if self.skip_depth > 0 {
+            if !is_empty {
+                if self.frames.len() >= self.max_depth {
+                    self.budget_limit = Some(BudgetLimit::Depth);
+                    return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
+                }
+                self.skip_depth += 1;
+                let scope = self.snapshot();
+                self.frames.push(Frame { kind: FrameKind::Skipped, scope });
+            }
+            return Ok(None);
+        }
+
+        if !is_empty && self.frames.len() >= self.max_depth {
+            self.budget_limit = Some(BudgetLimit::Depth);
+            return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
+        }
+
+        let scope = self.snapshot();
+        match self.push_scope_attrs(&element) {
+            Ok(Ok(())) => {}
+            Ok(Err(limit)) => {
+                self.restore_scope(scope);
+                self.budget_limit = Some(limit);
+                return Ok(Some(ProjectedEvent::BudgetExceeded(limit)));
+            }
+            Err(err) => {
+                self.abort_open(scope, pre_open_level);
+                return Err(err);
+            }
+        }
+
+        match self.classify_open(&element, is_empty, fallback_check) {
+            Ok(ElementOutcome::Emit) => {
+                if is_empty {
+                    self.pending_empty_restore = Some(scope);
+                    Ok(Some(ProjectedEvent::Event(Event::Empty(element))))
+                } else {
+                    self.frames.push(Frame { kind: FrameKind::Normal, scope });
+                    Ok(Some(ProjectedEvent::Event(Event::Start(element))))
+                }
+            }
+            Ok(ElementOutcome::Skip) => {
+                if is_empty {
+                    self.restore_scope(scope);
+                } else {
+                    self.skip_depth += 1;
+                    self.frames.push(Frame { kind: FrameKind::Skipped, scope });
+                }
+                Ok(None)
+            }
+            Ok(ElementOutcome::PushFrame(kind)) => {
+                if is_empty {
+                    self.restore_scope(scope);
+                } else {
+                    self.frames.push(Frame { kind, scope });
+                }
+                Ok(None)
+            }
+            Ok(ElementOutcome::Unresolved(reason)) => {
+                self.saw_unresolved = true;
+                if is_empty {
+                    self.restore_scope(scope);
+                } else {
+                    self.skip_depth += 1;
+                    self.frames.push(Frame { kind: FrameKind::Skipped, scope });
+                }
+                Ok(Some(ProjectedEvent::Unresolved(reason)))
+            }
+            Ok(ElementOutcome::BudgetExceeded(limit)) => {
+                self.restore_scope(scope);
+                self.budget_limit = Some(limit);
+                Ok(Some(ProjectedEvent::BudgetExceeded(limit)))
+            }
+            Err(err) => {
+                self.abort_open(scope, pre_open_level);
+                Err(err)
+            }
+        }
+    }
+
+    fn classify_open(
+        &mut self,
+        element: &BytesStart<'_>,
+        is_empty: bool,
+        fallback_check: Option<FallbackCheck>,
+    ) -> quick_xml::Result<ElementOutcome> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.alt_stack*1,field.frames*1";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        let parent_is_alt = self.frames.last().is_some_and(|f| f.kind == FrameKind::AlternateContent);
+        let (ns_res, local_name) = resolve_element(self.reader.resolver(), element.name());
+        let local = local_name.as_ref();
+        let is_mc = matches!(&ns_res, ResolveResult::Bound(Namespace(uri)) if *uri == NS_MC.as_bytes());
+        let is_unknown = matches!(&ns_res, ResolveResult::Unknown(_));
+
+        if parent_is_alt {
+            return self.classify_alt_child(element, is_empty, fallback_check, is_mc, is_unknown, local);
+        }
+
+        if is_mc && local == b"AlternateContent" {
+            if !is_empty {
+                self.alt_stack.push(AltState::Searching);
+            }
+            return Ok(ElementOutcome::PushFrame(FrameKind::AlternateContent));
+        }
+        if is_unknown && local == b"AlternateContent" {
+            return Ok(ElementOutcome::Unresolved(UnresolvedReason::UnresolvedAlternateContent));
+        }
+
+        Ok(self.classify_regular_element(ns_res, local))
+    }
+
+    fn classify_alt_child(
+        &mut self,
+        element: &BytesStart<'_>,
+        is_empty: bool,
+        fallback_check: Option<FallbackCheck>,
+        is_mc: bool,
+        is_unknown: bool,
+        local: &[u8],
+    ) -> quick_xml::Result<ElementOutcome> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.alt_stack*6";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        let state = self.alt_stack.last().copied().unwrap_or(AltState::Unresolved);
+        if state != AltState::Searching {
+            return Ok(ElementOutcome::Skip);
+        }
+
+        if is_mc && local == b"Choice" {
+            return Ok(match eval_choice_requires(element, self.reader.resolver()) {
+                ChoiceEval::Supported => {
+                    if let Some(top) = self.alt_stack.last_mut() {
+                        *top = if is_empty { AltState::SelectedDone } else { AltState::InSelectedBranch };
+                    }
+                    ElementOutcome::PushFrame(FrameKind::SelectedBranch)
+                }
+                ChoiceEval::Unsupported => ElementOutcome::Skip,
+                ChoiceEval::Unresolved => {
+                    if let Some(top) = self.alt_stack.last_mut() {
+                        *top = AltState::Unresolved;
+                    }
+                    ElementOutcome::Unresolved(UnresolvedReason::ChoiceRequires)
+                }
+            });
+        }
+
+        // Select mc:Fallback only once established as the final branch before
+        // </mc:AlternateContent>: measured Choice(Unsupported)+ -> Fallback and the closed
+        // Fallback-only case (#8231 deferral rule) select cleanly; Fallback-first /
+        // non-final / unclosed orders are unmeasured on Word and withhold as FallbackOrder.
+        if is_mc && local == b"Fallback" {
+            let check = match fallback_check {
+                Some(precomputed) => precomputed,
+                None => self.scan_fallback_is_final(element, is_empty)?,
+            };
+            return Ok(match check {
+                FallbackCheck::Final => {
+                    if let Some(top) = self.alt_stack.last_mut() {
+                        *top = if is_empty { AltState::SelectedDone } else { AltState::InSelectedBranch };
+                    }
+                    ElementOutcome::PushFrame(FrameKind::SelectedBranch)
+                }
+                FallbackCheck::Ambiguous => {
+                    if let Some(top) = self.alt_stack.last_mut() {
+                        *top = AltState::Unresolved;
+                    }
+                    ElementOutcome::Unresolved(UnresolvedReason::FallbackOrder)
+                }
+                FallbackCheck::Budget(limit) => ElementOutcome::BudgetExceeded(limit),
+            });
+        }
+
+        if is_unknown && (local == b"Choice" || local == b"Fallback") {
+            if let Some(top) = self.alt_stack.last_mut() {
+                *top = AltState::Unresolved;
+            }
+            return Ok(ElementOutcome::Unresolved(UnresolvedReason::UnresolvedBranch));
+        }
+
+        Ok(ElementOutcome::Skip)
+    }
+
+    /// Scan ahead from an `mc:Fallback` open tag to verify that no `Choice`, second
+    /// `Fallback`, or unresolved `Choice`/`Fallback` sibling follows before the enclosing
+    /// `mc:AlternateContent` closes.
+    ///
+    /// Implements the `#8231` deferral policy alongside measured `Choice`-then-`Fallback`
+    /// selection: a closed Fallback-only `mc:AlternateContent` projects as selected, while
+    /// Fallback-first and other ambiguous orders (unmeasured on Word; Mac `s2`/`s2-int`
+    /// refused and Windows census/U1 cover `Choice`-then-`Fallback` only) withhold as
+    /// [`UnresolvedReason::FallbackOrder`].
+    ///
+    /// Raw XML events are buffered once into `self.buffered` and counted once against
+    /// `self.max_events`; nested `mc:Fallback` elements inside the scanned subtree have
+    /// their finality precomputed during the same pass so replay never rescans descendants.
+    /// The reader's `NamespaceResolver` is reused in place and restored on every exit path
+    /// without cloning ancestor namespace bindings: `Final`, `Ambiguous`, and `Budget`
+    /// restore the Fallback element's resolver level (with `pending_pop = is_empty`), while
+    /// `Err` unwinds to the pre-Fallback level so `handle_open` restores the projector's MCE
+    /// scope, clears buffered lookahead events, and fuses `next_event()` to `Event::Eof`.
+    fn scan_fallback_is_final(&mut self, element: &BytesStart<'_>, is_empty: bool) -> quick_xml::Result<FallbackCheck> {
+        let fallback_level = self.reader.resolver_level();
+        let mut popped_fallback_level = false;
+        let result = self.scan_fallback_loop(is_empty, fallback_level, &mut popped_fallback_level);
+        self.finish_fallback_scan(element, is_empty, fallback_level, popped_fallback_level, result)
+    }
+
+    fn scan_fallback_loop(&mut self, is_empty: bool, fallback_level: u16, popped_fallback_level: &mut bool) -> quick_xml::Result<FallbackCheck> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.buffered*7,field.frames*1,type.Vec*1";
+            scope: "single-pass bounded sibling lookahead from mc:Fallback to closing mc:AlternateContent";
+            loss: "malformed XML or event or depth budget during lookahead";
+            fallback: "return read error, BudgetExceeded, or treat branch order as Ambiguous (Unresolved)";
+            package_loss: "independent";
+        }
+
+        let mut scan_pending_pop = is_empty;
+        let mut scan_stack = Vec::with_capacity(2);
+        scan_stack.push(ScanFrame::Alt(Some(PendingFallback::Root)));
+        if !is_empty {
+            scan_stack.push(ScanFrame::Other);
+        }
+
+        loop {
+            if self.raw_events >= self.max_events {
+                return Ok(FallbackCheck::Budget(BudgetLimit::Events));
+            }
+            self.raw_events += 1;
+            let event = self.reader.read_raw_event()?;
+            if scan_pending_pop {
+                if self.reader.resolver_level() == fallback_level {
+                    *popped_fallback_level = true;
+                }
+                self.reader.pop_resolver_scope();
+                scan_pending_pop = false;
+            }
+            match event {
+                Event::Eof => {
+                    self.buffered.push_back(BufferedEvent { event: Event::Eof, fallback_check: None });
+                    return Ok(FallbackCheck::Ambiguous);
+                }
+                Event::Start(e) => {
+                    if self.frames.len().saturating_add(scan_stack.len().saturating_sub(1)) >= self.max_depth {
+                        return Ok(FallbackCheck::Budget(BudgetLimit::Depth));
+                    }
+                    self.reader.push_resolver_scope(&e)?;
+                    let buf_idx = self.buffered.len();
+                    let early = self.scan_step_open(&mut scan_stack, &e, false, buf_idx);
+                    self.buffered.push_back(BufferedEvent { event: Event::Start(e), fallback_check: None });
+                    if let Some(verdict) = early {
+                        return Ok(verdict);
+                    }
+                }
+                Event::Empty(e) => {
+                    self.reader.push_resolver_scope(&e)?;
+                    scan_pending_pop = true;
+                    let buf_idx = self.buffered.len();
+                    let early = self.scan_step_open(&mut scan_stack, &e, true, buf_idx);
+                    self.buffered.push_back(BufferedEvent { event: Event::Empty(e), fallback_check: None });
+                    if let Some(verdict) = early {
+                        return Ok(verdict);
+                    }
+                }
+                Event::End(e) => {
+                    scan_pending_pop = true;
+                    self.buffered.push_back(BufferedEvent { event: Event::End(e), fallback_check: None });
+                    if let Some(verdict) = self.scan_step_end(&mut scan_stack) {
+                        return Ok(verdict);
+                    }
+                }
+                other => {
+                    self.buffered.push_back(BufferedEvent { event: other, fallback_check: None });
+                }
+            }
+        }
+    }
+
+    fn finish_fallback_scan(
+        &mut self,
+        element: &BytesStart<'_>,
+        is_empty: bool,
+        fallback_level: u16,
+        popped_fallback_level: bool,
+        result: quick_xml::Result<FallbackCheck>,
+    ) -> quick_xml::Result<FallbackCheck> {
+        let pre_fallback_level = fallback_level.saturating_sub(1);
+        match result {
+            Ok(verdict) => {
+                if popped_fallback_level {
+                    self.reader.pop_resolver_to(pre_fallback_level);
+                    if let Err(err) = self.reader.push_resolver_scope(element) {
+                        self.reader.pop_resolver_to(pre_fallback_level);
+                        self.reader.set_pending_pop(false);
+                        return Err(err);
+                    }
+                } else {
+                    self.reader.pop_resolver_to(fallback_level);
+                }
+                self.reader.set_pending_pop(is_empty);
+                Ok(verdict)
+            }
+            Err(err) => {
+                self.reader.pop_resolver_to(pre_fallback_level);
+                self.reader.set_pending_pop(false);
+                Err(err)
+            }
+        }
+    }
+
+    fn scan_step_open(&mut self, scan_stack: &mut Vec<ScanFrame>, element: &BytesStart<'_>, is_empty: bool, buf_idx: usize) -> Option<FallbackCheck> {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*1";
+            scope: "single-pass bounded sibling lookahead from mc:Fallback to closing mc:AlternateContent";
+            loss: "malformed XML or event or depth budget during lookahead";
+            fallback: "return read error, BudgetExceeded, or treat branch order as Ambiguous (Unresolved)";
+            package_loss: "independent";
+        }
+
+        let (ns_res, local_name) = resolve_element(self.reader.resolver(), element.name());
+        let local = local_name.as_ref();
+        let is_mc = matches!(&ns_res, ResolveResult::Bound(Namespace(uri)) if *uri == NS_MC.as_bytes());
+        let is_unknown = matches!(&ns_res, ResolveResult::Unknown(_));
+
+        if let Some(ScanFrame::Alt(pending_fallback)) = scan_stack.last_mut() {
+            let early = if is_mc && local == b"Fallback" {
+                let prev = pending_fallback.replace(PendingFallback::Buffered(buf_idx));
+                prev.and_then(|p| self.mark_pending_fallback(p, FallbackCheck::Ambiguous))
+            } else if (is_mc && local == b"Choice") || (is_unknown && (local == b"Choice" || local == b"Fallback")) {
+                pending_fallback.take().and_then(|p| self.mark_pending_fallback(p, FallbackCheck::Ambiguous))
+            } else {
+                None
+            };
+            if !is_empty {
+                scan_stack.push(ScanFrame::Other);
+            }
+            return early;
+        }
+
+        if !is_empty {
+            if is_mc && local == b"AlternateContent" {
+                scan_stack.push(ScanFrame::Alt(None));
+            } else {
+                scan_stack.push(ScanFrame::Other);
+            }
+        }
+        None
+    }
+
+    fn scan_step_end(&mut self, scan_stack: &mut Vec<ScanFrame>) -> Option<FallbackCheck> {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*1";
+            scope: "single-pass bounded sibling lookahead from mc:Fallback to closing mc:AlternateContent";
+            loss: "malformed XML or event or depth budget during lookahead";
+            fallback: "return read error, BudgetExceeded, or treat branch order as Ambiguous (Unresolved)";
+            package_loss: "independent";
+        }
+
+        let Some(frame) = scan_stack.pop() else {
+            return Some(FallbackCheck::Final);
+        };
+        let verdict = match frame {
+            ScanFrame::Alt(Some(pending)) => self.mark_pending_fallback(pending, FallbackCheck::Final),
+            ScanFrame::Alt(None) | ScanFrame::Other => None,
+        };
+        verdict.or_else(|| scan_stack.is_empty().then_some(FallbackCheck::Final))
+    }
+
+    fn mark_pending_fallback(&mut self, pending: PendingFallback, verdict: FallbackCheck) -> Option<FallbackCheck> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.buffered*1";
+            scope: "single-pass bounded sibling lookahead from mc:Fallback to closing mc:AlternateContent";
+            loss: "malformed XML or event or depth budget during lookahead";
+            fallback: "return read error, BudgetExceeded, or treat branch order as Ambiguous (Unresolved)";
+            package_loss: "independent";
+        }
+
+        match pending {
+            PendingFallback::Root => Some(verdict),
+            PendingFallback::Buffered(idx) => {
+                if let Some(entry) = self.buffered.get_mut(idx) {
+                    entry.fallback_check = Some(verdict);
+                }
+                None
+            }
+        }
+    }
+
+    fn classify_regular_element(&self, ns_res: ResolveResult<'_>, local: &[u8]) -> ElementOutcome {
+        observation_contract! {
+            rules: "-";
+            collections: "field.namespace_uri*1,field.process_content_rules*1";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        match ns_res {
+            ResolveResult::Bound(Namespace(uri)) => match self.ignorable_scope_status(uri) {
+                IgnorableScopeStatus::Stripped => {
+                    let matched_pc = self.process_content_rules.iter().any(|rule| {
+                        rule.namespace_uri.as_slice() == uri
+                            && match &rule.target {
+                                ProcessContentTarget::Wildcard => true,
+                                ProcessContentTarget::Local(name) => name.as_slice() == local,
+                            }
+                    });
+                    if matched_pc {
+                        ElementOutcome::PushFrame(FrameKind::ProcessContentUnwrap)
+                    } else if self.unresolved_process_content_depth > 0 {
+                        ElementOutcome::Unresolved(UnresolvedReason::ProcessContentScope)
+                    } else {
+                        ElementOutcome::Skip
+                    }
+                }
+                IgnorableScopeStatus::Unresolved => ElementOutcome::Unresolved(UnresolvedReason::IgnorableScope),
+                IgnorableScopeStatus::Kept => ElementOutcome::Emit,
+            },
+            ResolveResult::Unknown(_) => {
+                if self.ignorable_attr_status(&ns_res) == IgnorableScopeStatus::Unresolved {
+                    ElementOutcome::Unresolved(UnresolvedReason::IgnorableScope)
+                } else {
+                    ElementOutcome::Emit
+                }
+            }
+            ResolveResult::Unbound => ElementOutcome::Emit,
+        }
+    }
+
+    /// Read MCE scoping attributes (`mc:Ignorable`, `mc:ProcessContent`) from `element` into
+    /// the projector's active delta stacks. `mc:MustUnderstand` is explicitly ignored per
+    /// measured Windows Word behaviour (critic-probes M1/M2, 2026-12-05).
+    fn push_scope_attrs(&mut self, element: &BytesStart<'_>) -> quick_xml::Result<Result<(), BudgetLimit>> {
+        for attr_res in element.attributes() {
+            let attr = attr_res?;
+            if attr.key.as_namespace_binding().is_some() {
+                continue;
+            }
+            let (attr_ns, attr_local) = self.reader.resolver().resolve_attribute(attr.key);
+            match (attr_ns, attr_local.as_ref()) {
+                (ResolveResult::Bound(Namespace(ns)), b"Ignorable") if ns == NS_MC.as_bytes() => {
+                    if let Err(limit) = self.push_ignorable_attr(&attr) {
+                        return Ok(Err(limit));
+                    }
+                }
+                (ResolveResult::Bound(Namespace(ns)), b"ProcessContent") if ns == NS_MC.as_bytes() => {
+                    if let Err(limit) = self.push_process_content_attr(&attr) {
+                        return Ok(Err(limit));
+                    }
+                }
+                (ResolveResult::Bound(Namespace(ns)), b"MustUnderstand") if ns == NS_MC.as_bytes() => {
+                    // Measured negative (critic-probes M1/M2, 2026-12-05): Windows Word does
+                    // not enforce mc:MustUnderstand in this carrier.
+                }
+                (ResolveResult::Unknown(_), b"Ignorable") => {
+                    self.unresolved_ignorable_depth += 1;
+                }
+                (ResolveResult::Unknown(_), b"ProcessContent") => {
+                    self.unresolved_process_content_depth += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    fn push_ignorable_attr(&mut self, attr: &quick_xml::events::attributes::Attribute<'_>) -> Result<(), BudgetLimit> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.ignorable_strip_uris*3";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        // AttrValue (PR 3) is not on main yet: normalize via quick-xml and treat
+        // any unresolvable general entity as an unresolved Ignorable scope.
+        let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0) else {
+            self.unresolved_ignorable_depth += 1;
+            return Ok(());
+        };
+        for prefix in split_xml_whitespace(&value) {
+            let Some(uri) = resolve_prefix(self.reader.resolver(), prefix) else {
+                self.unresolved_ignorable_depth += 1;
+                continue;
+            };
+            // ECMA-376 Part 3 §10.1.1: the MC namespace itself is never ignorable.
+            if uri == NS_MC.as_bytes() || classify_ignorable(uri) == IgnorableAction::Keep {
+                continue;
+            }
+            if !self.ignorable_strip_uris.iter().any(|entry| entry.as_slice() == uri) {
+                if self.ignorable_strip_uris.len() >= MAX_SCOPE_ENTRIES {
+                    return Err(BudgetLimit::Scope);
+                }
+                self.ignorable_strip_uris.push(uri.to_vec());
+            }
+        }
+        Ok(())
+    }
+
+    fn push_process_content_attr(&mut self, attr: &quick_xml::events::attributes::Attribute<'_>) -> Result<(), BudgetLimit> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.process_content_rules*2";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0) else {
+            self.unresolved_process_content_depth += 1;
+            return Ok(());
+        };
+        for token in split_xml_whitespace(&value) {
+            let Some((prefix, local_name)) = token.split_once(':') else {
+                self.unresolved_process_content_depth += 1;
+                continue;
+            };
+            if local_name != "*" && !is_xml_ncname(local_name) {
+                self.unresolved_process_content_depth += 1;
+                continue;
+            }
+            let Some(uri) = resolve_prefix(self.reader.resolver(), prefix) else {
+                self.unresolved_process_content_depth += 1;
+                continue;
+            };
+            if self.process_content_rules.len() >= MAX_SCOPE_ENTRIES {
+                return Err(BudgetLimit::Scope);
+            }
+            let target = if local_name == "*" { ProcessContentTarget::Wildcard } else { ProcessContentTarget::Local(local_name.as_bytes().to_vec()) };
+            self.process_content_rules.push(ProcessContentRule { namespace_uri: uri.to_vec(), target });
+        }
+        Ok(())
+    }
+}
+
+/// Split an XML attribute value on XML 1.0 whitespace (`S` = SP, HTAB, CR, LF).
+fn split_xml_whitespace(value: &str) -> impl Iterator<Item = &str> {
+    value.split([' ', '\t', '\r', '\n']).filter(|token| !token.is_empty())
+}
+
+/// Whether `c` is a legal XML 1.0 (5th ed.) `NCNameStartChar` (`NameStartChar` without `':'`).
+fn is_ncname_start_char(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        0x0041..=0x005A
+            | 0x005F
+            | 0x0061..=0x007A
+            | 0x00C0..=0x00D6
+            | 0x00D8..=0x00F6
+            | 0x00F8..=0x02FF
+            | 0x0370..=0x037D
+            | 0x037F..=0x1FFF
+            | 0x200C..=0x200D
+            | 0x2070..=0x218F
+            | 0x2C00..=0x2FEF
+            | 0x3001..=0xD7FF
+            | 0xF900..=0xFDCF
+            | 0xFDF0..=0xFFFD
+            | 0x10000..=0xEFFFF
+    )
+}
+
+/// Whether `c` is a legal XML 1.0 (5th ed.) `NCNameChar` (`NameChar` without `':'`).
+fn is_ncname_char(c: char) -> bool {
+    if is_ncname_start_char(c) {
+        return true;
+    }
+    let u = c as u32;
+    matches!(u, 0x002D | 0x002E | 0x0030..=0x0039 | 0x00B7 | 0x0300..=0x036F | 0x203F..=0x2040)
+}
+
+/// Whether `s` is a valid XML 1.0 Namespaces `NCName` (`NCNameStartChar NCNameChar*`).
+fn is_xml_ncname(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    is_ncname_start_char(first) && chars.all(is_ncname_char)
+}
+
+/// Resolve an XML namespace prefix against the current scope.
+///
+/// Returns `None` for invalid XML 1.0 `NCName`s (empty, containing `:` or `&`, starting with a
+/// digit, etc.), reserved (`xmlns`), undeclared, or entity-obscured (`xmlns:p="&ent;"`) prefixes.
+fn resolve_prefix<'r>(res: &'r NamespaceResolver, prefix: &str) -> Option<&'r [u8]> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "namespace prefix lookup for one MCE token in the active XML scope";
+        loss: "undeclared, malformed, or entity-obscured namespace declaration";
+        fallback: "return None so the caller treats the MCE reference as unresolved";
+        package_loss: "independent";
+    }
+
+    if prefix == "xmlns" || !is_xml_ncname(prefix) {
+        return None;
+    }
+    let mut qname = Vec::with_capacity(prefix.len().saturating_add(2));
+    qname.extend_from_slice(prefix.as_bytes());
+    qname.extend_from_slice(b":_");
+    match res.resolve_attribute(QName(&qname)).0 {
+        ResolveResult::Bound(Namespace(uri)) => Some(uri),
+        ResolveResult::Unbound | ResolveResult::Unknown(_) => None,
+    }
+}
+
+/// Evaluate `mc:Choice/@Requires` in the current namespace scope.
+///
+/// - Missing, empty, whitespace-only, malformed, or entity-obscured `@Requires` returns
+///   [`ChoiceEval::Unresolved`] (conservative: missing `@Requires` is not measured on
+///   Windows Word, and general-entity-obscured `@Requires` must not silently pass through;
+///   this is the seam where PR 3's `AttrValue` taint check plugs in once landed).
+/// - If any listed prefix is undeclared, malformed, or bound via an entity-obscured
+///   `xmlns:prefix` declaration, returns [`ChoiceEval::Unresolved`].
+/// - Otherwise every listed prefix resolves to a concrete URI: returns
+///   [`ChoiceEval::Supported`] iff ALL URIs classify as [`RequiresSupport::Supported`],
+///   and [`ChoiceEval::Unsupported`] if any URI classifies as [`RequiresSupport::Unsupported`].
+fn eval_choice_requires(element: &BytesStart<'_>, res: &NamespaceResolver) -> ChoiceEval {
+    let mut found = None;
+    for attr_res in element.attributes() {
+        let Ok(attr) = attr_res else { return ChoiceEval::Unresolved };
+        if attr.key.as_ref() == b"Requires" {
+            found = Some(attr);
+            break;
+        }
+    }
+    let Some(attr) = found else {
+        return ChoiceEval::Unresolved;
+    };
+    let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0) else {
+        return ChoiceEval::Unresolved;
+    };
+    let mut saw_prefix = false;
+    let mut any_unsupported = false;
+    for prefix in split_xml_whitespace(&value) {
+        saw_prefix = true;
+        let Some(uri) = resolve_prefix(res, prefix) else {
+            return ChoiceEval::Unresolved;
+        };
+        if classify_requires(uri) == RequiresSupport::Unsupported {
+            any_unsupported = true;
+        }
+    }
+    if !saw_prefix {
+        ChoiceEval::Unresolved
+    } else if any_unsupported {
+        ChoiceEval::Unsupported
+    } else {
+        ChoiceEval::Supported
+    }
+}
