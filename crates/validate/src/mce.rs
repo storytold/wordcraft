@@ -32,11 +32,14 @@
 //! re-pushing only that element's own bindings on exit), so sibling Fallbacks under large
 //! inherited namespace declarations never clone ancestor namespace buffers.
 
-use std::{borrow::Cow, collections::VecDeque};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, VecDeque},
+};
 
 use quick_xml::{
     XmlVersion,
-    events::{BytesStart, Event},
+    events::{BytesStart, Event, attributes::AttrError},
     name::{Namespace, NamespaceResolver, QName, ResolveResult},
 };
 
@@ -806,7 +809,7 @@ impl<'a> MceProjector<'a> {
             self.budget_limit = Some(BudgetLimit::Depth);
             return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
         }
-        if let Err(err) = check_element_attributes(&element) {
+        if let Err(err) = check_element_attributes(&element, self.reader.resolver()) {
             self.abort_stream(pre_open_level);
             return Err(err);
         }
@@ -1399,13 +1402,48 @@ fn check_attribute_whitespace(raw: &[u8], attr: &quick_xml::events::attributes::
     Ok(())
 }
 
-/// Validate attribute syntax (including whitespace separation and duplicate-attribute detection)
-/// on every element processed by `MceProjector`.
-fn check_element_attributes(element: &BytesStart<'_>) -> quick_xml::Result<()> {
+/// Validate attribute syntax, whitespace separation, and uniqueness (both raw QName and
+/// namespace-expanded `(uri, local)` for bound ordinary attributes) on every element
+/// processed by `MceProjector`, after its namespace bindings are applied to `resolver`.
+fn check_element_attributes(element: &BytesStart<'_>, resolver: &NamespaceResolver) -> quick_xml::Result<()> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashMap*1";
+        scope: "expanded-name duplicate attribute check for one element in the active XML scope";
+        loss: "malformed or duplicate XML attribute";
+        fallback: "return read error and abort streaming";
+        package_loss: "independent";
+    }
+
     let raw = element.as_ref();
+    let mut first_bound: Option<(&[u8], &[u8], usize)> = None;
+    let mut seen_bound = None;
     for attr_res in element.attributes() {
         let attr = attr_res?;
         check_attribute_whitespace(raw, &attr)?;
+        if attr.key.as_namespace_binding().is_some() {
+            continue;
+        }
+        let (ResolveResult::Bound(Namespace(uri)), local) = resolver.resolve_attribute(attr.key) else {
+            continue;
+        };
+        let key_pos = attr.key.as_ref().as_ptr().addr().saturating_sub(raw.as_ptr().addr());
+        let expanded = (uri, local.into_inner());
+        if let Some((first_uri, first_local, first_pos)) = first_bound {
+            if (first_uri, first_local) == expanded {
+                return Err(AttrError::Duplicated(key_pos, first_pos).into());
+            }
+            let map = seen_bound.get_or_insert_with(|| {
+                let mut seen = HashMap::new();
+                seen.insert((first_uri, first_local), first_pos);
+                seen
+            });
+            if let Some(prev_pos) = map.insert(expanded, key_pos) {
+                return Err(AttrError::Duplicated(key_pos, prev_pos).into());
+            }
+        } else {
+            first_bound = Some((uri, expanded.1, key_pos));
+        }
     }
     Ok(())
 }
