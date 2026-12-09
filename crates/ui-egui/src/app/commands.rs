@@ -378,10 +378,11 @@ impl WordApp {
         let math_session = self.session.math.as_ref().map(|m| m.session);
         let composing_before = !self.canvas.ime_preedit.is_empty();
         let old_path = self.session.path.clone();
-        // A freehand stroke leaves the text caret where it was, possibly on another page.
-        // Undoing that stroke should keep the viewport on the drawing too.
-        let undoing_ink_stroke =
-            id == "edit.undo" && self.session.registry.get("draw.stroke").is_some_and(|spec| self.session.undo_label() == Some(spec.label));
+        // Stroke Undo keeps the view only if the saved selection matches the current one.
+        // The user may have moved the caret since drawing the stroke.
+        let ink_undo_selection = (id == "edit.undo"
+            && self.session.registry.get("draw.stroke").is_some_and(|spec| self.session.undo_label() == Some(spec.label)))
+        .then(|| self.session.sel.clone());
         let r = if self.ime_origin { self.session.run_ime(id, &params) } else { self.session.run(id, &params) };
         // Only the engine's no-content result can fall back. Protection and insertion failures
         // still report their own error, and the empty paste did not create an undo step.
@@ -439,7 +440,8 @@ impl WordApp {
         if let Ok(v) = &r {
             self.keep_web_font(id, &params, v);
         }
-        self.after_command(id, undoing_ink_stroke && r.is_ok());
+        let undo_keeps_view = r.is_ok() && ink_undo_selection.as_ref() == Some(&self.session.sel);
+        self.after_command(id, undo_keeps_view);
         panes::after_comment_command(self, id, r.is_ok());
         if let Err(e) = &r {
             self.status(e.clone());

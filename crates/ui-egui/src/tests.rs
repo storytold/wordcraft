@@ -4346,6 +4346,22 @@ fn undoing_a_pen_stroke_keeps_the_view_but_undoing_text_reveals_the_caret() {
     assert_eq!(body_text(&a), before);
     assert_eq!(objects(&a), 1);
     assert!(a.canvas.scroll_to_caret, "ordinary text Undo still requests caret reveal");
+
+    // The first stroke is still the newest edit. Clicking into page two moves the
+    // selection without adding a history step, so Undo restores the page-one caret.
+    let depth = a.session.undo_depth();
+    a.run("caret.set", json!({"page": 1, "x": 95, "y": 83})).unwrap();
+    let page = a.session.layout().caret_on(&a.session.sel.focus, a.session.page_hint).unwrap().page;
+    assert_eq!(page, 1);
+    assert_ne!(a.session.sel, caret);
+    assert_eq!(a.session.undo_depth(), depth);
+    a.canvas.scroll_to_caret = false;
+    a.run("edit.undo", json!({})).unwrap();
+    assert_eq!(objects(&a), 0, "Undo removes the remaining stroke");
+    assert_eq!(a.session.sel, caret);
+    let page = a.session.layout().caret_on(&a.session.sel.focus, a.session.page_hint).unwrap().page;
+    assert_eq!(page, 0);
+    assert!(a.canvas.scroll_to_caret, "stroke Undo must reveal a restored caret that moved");
 }
 
 /// #3864: Save (Ctrl+S, the Save button) jumped the view back to the caret, pages away from
