@@ -75,34 +75,64 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
         s.sel = Selection::caret(end);
         s.pending = Some(CharProps::default());
     } else {
+        // A Text to display that differs from the selection but can't retype it is not applied:
+        // the caller is told so rather than left to think it was (#8541).
+        let kept = p::str(v, "text").is_some_and(|t| !t.is_empty() && one_line_selection(s) != Some(t) && s.selected_text() != t);
         let (a, b) = s.sel.ordered();
         s.doc.format_range(&a, &b, &|c| {
             c.link = Some(url.clone());
             c.style = style.clone();
         })?;
+        if kept {
+            const KEPT: &str = "Text to display was not applied: the selection is linked with its own text.";
+            s.status = KEPT.into();
+            let mut out = sel_result(s)?;
+            out["warning"] = json!(KEPT);
+            return Ok(out);
+        }
     }
     sel_result(s)
 }
 
-/// The `text` to retype a selection with before linking it: only when it differs from the selected
-/// text and both fit in one line of one paragraph without pictures or fields, outside any field's
-/// result. Otherwise (as Word shows `<<Selection in Document>>`) the selection keeps its text.
-fn retyped_text(s: &Session, v: &Value) -> Option<String> {
+/// What can't stand in one line of text: breaks, and pictures or fields.
+const NOT_ONE_LINE: [char; 7] = {
     use wordcraft_doc::para::{COLUMN_BREAK, LINE_BREAK, OBJ, PAGE_BREAK};
-    /// What can't stand in one line of text: breaks, and pictures or fields.
-    const NOT_ONE_LINE: [char; 7] = [LINE_BREAK, '\r', '\u{2029}', '\u{b}', PAGE_BREAK, COLUMN_BREAK, OBJ];
-    let text = p::str(v, "text").filter(|t| !t.is_empty() && t.len() <= 4096)?;
-    if text.contains(NOT_ONE_LINE) {
+    [LINE_BREAK, '\r', '\u{2029}', '\u{b}', PAGE_BREAK, COLUMN_BREAK, OBJ]
+};
+
+/// The raw text of the selection when it is one run of one paragraph without breaks, pictures or fields.
+fn one_line_selection(s: &Session) -> Option<&str> {
+    // A column (block) selection has both ends in one paragraph but holds a piece of each line it
+    // covers: it isn't one line of text (#8581).
+    if s.column_segments().is_some_and(|segs| !segs.is_empty()) {
         return None;
     }
     let (a, b) = s.sel.ordered();
     if a.story != b.story || a.path != b.path {
         return None;
     }
-    let shown = s.doc.para(a.story, &a.path)?.text.get(a.off..b.off)?;
-    if shown.contains(NOT_ONE_LINE) || shown == text {
+    s.doc.para(a.story, &a.path)?.text.get(a.off..b.off).filter(|t| !t.contains(NOT_ONE_LINE))
+}
+
+/// Whether the selection is plain text in one line of one paragraph: otherwise (as Word shows
+/// `<<Selection in Document>>`) Text to display can't show it and linking keeps its content (#8286).
+pub fn selection_is_one_line(s: &Session) -> bool {
+    one_line_selection(s).is_some()
+}
+
+/// The `text` to retype a selection with before linking it: only when it differs from the selected
+/// text and both fit in one line of one paragraph without pictures or fields, outside any field's
+/// result. Otherwise (as Word shows `<<Selection in Document>>`) the selection keeps its text.
+fn retyped_text(s: &Session, v: &Value) -> Option<String> {
+    let text = p::str(v, "text").filter(|t| !t.is_empty() && t.len() <= 4096)?;
+    if text.contains(NOT_ONE_LINE) {
         return None;
     }
+    let shown = one_line_selection(s)?;
+    if shown == text {
+        return None;
+    }
+    let (a, b) = s.sel.ordered();
     // A selection in a field's result (between its markers, which it doesn't hold) is retyped by
     // the next update of the field, not here.
     if s.doc.field_ranges(a.story).iter().any(|r| r.start < b && a <= r.end) {
