@@ -742,6 +742,26 @@ impl<'a> MceProjector<'a> {
         self.unresolved_process_content_depth = snapshot.unresolved_process_content_depth;
     }
 
+    fn install_scope(
+        &mut self,
+        element: &BytesStart<'_>,
+        scope: ScopeSnapshot,
+        pre_open_level: u16,
+    ) -> quick_xml::Result<Option<ProjectedEvent<'a>>> {
+        match self.push_scope_attrs(element) {
+            Ok(Ok(())) => Ok(None),
+            Ok(Err(limit)) => {
+                self.restore_scope(scope);
+                self.budget_limit = Some(limit);
+                Ok(Some(ProjectedEvent::BudgetExceeded(limit)))
+            }
+            Err(err) => {
+                self.abort_open(scope, pre_open_level);
+                Err(err)
+            }
+        }
+    }
+
     fn handle_open(
         &mut self,
         element: BytesStart<'a>,
@@ -750,7 +770,7 @@ impl<'a> MceProjector<'a> {
     ) -> quick_xml::Result<Option<ProjectedEvent<'a>>> {
         observation_contract! {
             rules: "-";
-            collections: "field.frames*5";
+            collections: "field.frames*6";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
@@ -783,21 +803,33 @@ impl<'a> MceProjector<'a> {
         }
 
         let scope = self.snapshot();
-        match self.push_scope_attrs(&element) {
-            Ok(Ok(())) => {}
-            Ok(Err(limit)) => {
-                self.restore_scope(scope);
-                self.budget_limit = Some(limit);
-                return Ok(Some(ProjectedEvent::BudgetExceeded(limit)));
+        let parent_is_alt = self.frames.last().is_some_and(|f| f.kind == FrameKind::AlternateContent);
+        if parent_is_alt {
+            if let Err(err) = check_element_attributes(&element) {
+                self.abort_stream(pre_open_level);
+                return Err(err);
             }
+        } else if let Some(budget_step) = self.install_scope(&element, scope, pre_open_level)? {
+            return Ok(Some(budget_step));
+        }
+
+        let outcome = match self.classify_open(&element, is_empty, fallback_check, parent_is_alt) {
+            Ok(outcome) => outcome,
             Err(err) => {
                 self.abort_open(scope, pre_open_level);
                 return Err(err);
             }
+        };
+
+        if parent_is_alt
+            && matches!(outcome, ElementOutcome::PushFrame(FrameKind::SelectedBranch))
+            && let Some(budget_step) = self.install_scope(&element, scope, pre_open_level)?
+        {
+            return Ok(Some(budget_step));
         }
 
-        match self.classify_open(&element, is_empty, fallback_check) {
-            Ok(ElementOutcome::Emit) => {
+        match outcome {
+            ElementOutcome::Emit => {
                 if is_empty {
                     self.pending_empty_restore = Some(scope);
                     Ok(Some(ProjectedEvent::Event(Event::Empty(element))))
@@ -807,7 +839,7 @@ impl<'a> MceProjector<'a> {
                     Ok(Some(ProjectedEvent::Event(Event::Start(element))))
                 }
             }
-            Ok(ElementOutcome::Skip) => {
+            ElementOutcome::Skip => {
                 if is_empty {
                     self.restore_scope(scope);
                 } else {
@@ -817,7 +849,7 @@ impl<'a> MceProjector<'a> {
                 }
                 Ok(None)
             }
-            Ok(ElementOutcome::PushFrame(kind)) => {
+            ElementOutcome::PushFrame(kind) => {
                 if is_empty {
                     self.restore_scope(scope);
                 } else {
@@ -826,7 +858,7 @@ impl<'a> MceProjector<'a> {
                 }
                 Ok(None)
             }
-            Ok(ElementOutcome::Unresolved(reason)) => {
+            ElementOutcome::Unresolved(reason) => {
                 self.saw_unresolved = true;
                 if is_empty {
                     self.restore_scope(scope);
@@ -837,14 +869,10 @@ impl<'a> MceProjector<'a> {
                 }
                 Ok(Some(ProjectedEvent::Unresolved(reason)))
             }
-            Ok(ElementOutcome::BudgetExceeded(limit)) => {
+            ElementOutcome::BudgetExceeded(limit) => {
                 self.restore_scope(scope);
                 self.budget_limit = Some(limit);
                 Ok(Some(ProjectedEvent::BudgetExceeded(limit)))
-            }
-            Err(err) => {
-                self.abort_open(scope, pre_open_level);
-                Err(err)
             }
         }
     }
@@ -854,17 +882,17 @@ impl<'a> MceProjector<'a> {
         element: &BytesStart<'_>,
         is_empty: bool,
         fallback_check: Option<FallbackCheck>,
+        parent_is_alt: bool,
     ) -> quick_xml::Result<ElementOutcome> {
         observation_contract! {
             rules: "-";
-            collections: "field.alt_stack*1,field.frames*1";
+            collections: "field.alt_stack*1";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
             package_loss: "independent";
         }
 
-        let parent_is_alt = self.frames.last().is_some_and(|f| f.kind == FrameKind::AlternateContent);
         let (ns_res, local_name) = resolve_element(self.reader.resolver(), element.name());
         let local = local_name.as_ref();
         let is_mc = matches!(&ns_res, ResolveResult::Bound(Namespace(uri)) if *uri == NS_MC.as_bytes());
