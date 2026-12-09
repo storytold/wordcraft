@@ -451,6 +451,8 @@ impl Exporter<'_> {
         i
     }
 
+    /// Consume the collected nonempty tag groups into a tree using the document's default
+    /// language. Drains the pending entries; call after painting has attached their children.
     pub(crate) fn tag_tree(&mut self) -> TagTree {
         // In reading order: a floating object drawn over the text after it is read after its
         // anchor (#5534). The sort is stable, so what is read at one place keeps its order.

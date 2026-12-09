@@ -250,13 +250,16 @@ and save, in raster output and in PDF. Synthetic controls cover red rectangles, 
 connectors. Custom lists are capped at 64 pairs; painted spans are bounded to 0.01–20000 pt.
 Theme-inherited dash styles, ink and open freeform stroke dashes are not covered by the dash regressions.
 
-### Outline caps (cu20we)
+### Outline caps (#4074)
 
 Explicit DrawingML flat, square and round caps survive import/save and reach both preset-shape
 and path strokes in the screen renderer and PDF export. Missing or unknown caps use flat ends.
 Raster endpoint/corner probes and uncompressed PDF content checks cover preset lines and
 connectors. VML end caps, including shapetype inheritance, are kept when saved as DrawingML.
-Native Word screenshot comparison and theme-inherited caps remain unverified.
+Picture-outline caps (`pic:spPr/a:ln/@cap`) are not imported or preserved on save. Shape caps
+inherited from a theme line style (`a:lnRef`) are not resolved; without an explicit cap they use
+flat ends. These cases are outside the support above. Native Word screenshot comparison remains
+unverified.
 When content exceeds a preferred column width, AutoFit donors lose equal widths until they reach their content minima. Original synthetic Word probes cover donor reductions; cached field refresh and wrapping remain separate gaps.
 
 Behind-text pictures in table cells participate in centre and bottom vertical alignment without increasing row flow height.
@@ -362,6 +365,7 @@ The front-of-text opt-out is retained from the earlier implementation; this patc
 | 2026-12-04 | trivial | WordCraft puts a floating right-to-left table (`w:bidiVisual`) placed by an offset with its left edge at the offset in every mode. As measured in Word for Windows, before Word 2013 Word moves such a table out by neither its first cell's left margin nor `w:tblInd`, and from it not in by half its left border (#8517). Before Word 2013 this matches Word within 0.12 pt. From it a gap remains: Word puts the table 0.72 pt right of the offset with no `w:left` border at its start, and 0.36 pt left of it with a 2 pt `w:left` border on its second cell; no rule for this was found (#8949). An inline one still moves out by that margin before Word 2013, as in Word. Fitting a column of a table nested in a right-to-left cell stops at that cell's right margin (#8441) |
 | 2026-12-05 | trivial | From Word 2013 layout a right-to-left table (`w:bidiVisual`) moves by the `w:left` border of its first row's last cell, as XML names them, as measured in Word for Windows. Inline it moves in from the right margin by half of it, besides half its first cell's. Floating, it moves left of its offset by half of it, and right by 0.72 pt when its first cell has no `w:left` border. This closes the gap left in #8949: the 130 floating or Word 2013 cases measured, in both directions, are within 0.1 pt of Word |
 | 2026-11-14 | trivial | No automatic space (`w:autoSpaceDE`, `w:autoSpaceDN`) beside an ideograph whose run names an installed East Asian font without it (#6591) |
+| 2026-11-14 | trivial | Outline-cap limits documented after #4074: picture-outline caps are not imported or saved, theme line-style caps are not resolved; field docs for shape and path caps and existing helpers and tests; documentation only, readiness estimates unchanged |
 | 2026-10-29 | trivial | A list item deleted whole under Track Changes shows its number in the deletion's colour and with its mark (struck through by default) with markup, and not at all without (#4828) |
 | 2026-11-11 | trivial | The line a paragraph shares with the one before, whose mark is hidden, shows that one's shading and borders: the next paragraph's shading and borders no longer cover the text before it and start on its own next line, and what follows the shared line starts below the first one's bottom border. The joined copy keeps the paragraph's revision, so the word being typed in it gets no squiggle and its layouts are reused between passes (#3986) |
 | 2026-10-29 | trivial | A paragraph whose mark is hidden is shown on one line with the next one, as in Word: the next paragraph's first line goes on beside its text, on its baseline, without a space before or a list number (still counted), in the body and in table cells, headers and text boxes; clicks on the joined text land in the paragraph it belongs to; a first word that doesn't fit goes on the next line at the paragraph's left indent, and a paragraph moved on to the next column or page is laid out on its own there; the shared line has one line number and stays one block for justified vertical alignment (#3986) |
