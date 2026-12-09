@@ -46,3 +46,22 @@ fn directory_count_residual_is_signed_and_ignores_truncation() {
     assert_eq!(directory_residual(7, 4, 2, true), None);
     assert_eq!(directory_residual(5, 4, 2, true), None);
 }
+
+#[test]
+fn attributed_local_offset_withholds_unresolved_sentinels_and_malformed_extra() {
+    let mut header = [0u8; 46];
+    header[42..46].copy_from_slice(&u32::MAX.to_le_bytes());
+    // Sentinel local offset with no ZIP64 block or a too-short ZIP64 block -> withheld.
+    assert!(matches!(attributed_local_offset(&header, &[], 0), Err(WithheldLocalAttribution::UnresolvedLocalOffset)));
+    assert!(matches!(
+        attributed_local_offset(&header, &[0x01, 0x00, 0x04, 0x00, 0, 0, 0, 0], 0),
+        Err(WithheldLocalAttribution::UnresolvedLocalOffset)
+    ));
+    // Sentinel local offset resolved from a single 8-byte ZIP64 block with explicit disk 0 -> attributed.
+    let mut single_offset = vec![0x01, 0x00, 0x08, 0x00];
+    single_offset.extend_from_slice(&123u64.to_le_bytes());
+    assert!(matches!(attributed_local_offset(&header, &single_offset, 0), Ok(123)));
+    // Truncated extra-field header -> withheld as malformed extra.
+    header[42..46].copy_from_slice(&42u32.to_le_bytes());
+    assert!(matches!(attributed_local_offset(&header, &[0x01, 0x00], 0), Err(WithheldLocalAttribution::MalformedExtra)));
+}
