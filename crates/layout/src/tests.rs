@@ -14093,6 +14093,21 @@ fn continuous_section_on_different_paper_starts_a_new_page() {
     }
 }
 
+/// Read view is unchanged by the paper-change promotion: two short continuous sections on
+/// different paper share one viewport page, while Print puts the second on a new page.
+#[test]
+fn continuous_section_on_different_paper_shares_the_read_view_page() {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let mut d = Document::from_text("First section\nSecond section");
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section =
+        Some(Box::new(SectionProps { start: SectionStart::Continuous, ..Default::default() }));
+    d.last_section = SectionProps { start: SectionStart::Continuous, page_w: 792.0, page_h: 612.0, landscape: true, ..Default::default() };
+    let opts = LayoutOptions { view: ViewMode::Read, web_width: 360.0, read_height: 600.0, ..Default::default() };
+    let read = layout(&d, &mut LayoutCache::new(), &opts);
+    assert_eq!(read.pages.len(), 1, "Read view keeps both sections on one viewport page");
+    assert_eq!(lay(&d).pages.len(), 2, "Print still starts a new page");
+}
+
 /// #6829's case: Letter page, three columns, exact 14 pt lines. 135 one-line filler paragraphs,
 /// then P (5 lines, kept with the next) with `space_after` after it, then Q, then a section after
 /// Q starting continuously, so the columns of the section ending at Q are balanced.
