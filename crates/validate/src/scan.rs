@@ -3485,7 +3485,7 @@ fn unresolved_pairing_pending(state: &State) -> bool {
     }
 
     let families = state.unresolved_families;
-    (families & FAMILY_FIELD != 0 && (state.fld_depth > 0 || state.fld_end_withheld))
+    (families & FAMILY_FIELD != 0 && !state.fld_noncanonical && (state.fld_depth > 0 || state.fld_end_withheld))
         || (families & FAMILY_MOVE != 0
             && (state.move_from_start != state.move_from_end
                 || state.move_to_start != state.move_to_end
@@ -5525,6 +5525,29 @@ mod tests {
             "pairing coverage note must name comment ranges: {:?}",
             report.coverage_notes
         );
+    }
+
+    #[test]
+    fn unresolved_field_char_withholds_nothing_when_a_noncanonical_marker_suppresses_field_pairing() {
+        let scan = |fields: &str| {
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY ns "http://schemas.openxmlformats.org/wordprocessingml/2006/main">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:u="&ns;"><w:body><w:p><w:r>{fields}<u:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#
+            );
+            let _ = scan_part("word/document.xml", &xml, PartRole::Main, &mut acc);
+            acc.finish()
+        };
+        let pairing_note = |report: &crate::Report| report.coverage_notes.iter().any(|n| n.contains("namespace is not resolved"));
+
+        // An open begin the unresolved fldChar may close: field pairing could not be examined.
+        let canonical = scan(r#"<w:fldChar w:fldCharType="begin"/>"#);
+        assert_eq!(canonical.verdict, crate::Verdict::Incomplete, "{canonical:?}");
+        assert!(pairing_note(&canonical), "{canonical:?}");
+
+        // A noncanonical marker turns the part's field pairing check off whatever the unresolved element is.
+        let noncanonical = scan(r#"<w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="begin"/>"#);
+        assert!(!pairing_note(&noncanonical), "{noncanonical:?}");
+        assert_eq!(noncanonical.verdict, crate::Verdict::Pass, "{noncanonical:?}");
     }
 
     #[test]
