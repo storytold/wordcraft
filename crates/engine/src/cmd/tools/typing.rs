@@ -128,8 +128,12 @@ pub fn autocorrect_word(s: &mut Session, on_enter: bool) -> Result<(), CmdError>
         let href = if lower.starts_with("www.") { format!("http://{url}") } else { url.to_string() };
         let url_end = start + url.len();
         s.doc.format_range(&at(start), &at(url_end), &|c| {
+            // A link the file already had to this same address keeps its history setting;
+            // only a new target starts again with history on.
+            if c.link.as_deref() != Some(href.as_str()) {
+                c.link_history = None;
+            }
             c.link = Some(href.clone());
-            c.link_history = None;
             c.style = Some("Hyperlink".into());
         })?;
         // Typing after the link isn't part of it (but keeps the text's other formatting, or

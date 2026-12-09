@@ -826,6 +826,28 @@ fn an_autolink_typed_inside_a_history_off_link_does_not_inherit_its_history() {
 }
 
 #[test]
+fn retyping_a_links_own_address_keeps_its_history_setting() {
+    // A link whose text is its own address, opened from a file with its history off. The
+    // address goes in with one insert, so no autocorrect runs while it is built.
+    let mut s = typed("");
+    run(&mut s, "text.insert", json!({"text": "https://example.org"}));
+    let end = s.doc.plain_text(StoryRef::Body).len();
+    s.doc
+        .format_range(&Pos::body(0, 0), &Pos::body(0, end), &|c| {
+            c.link = Some("https://example.org".into());
+            c.link_history = Some(LinkHistory::Off);
+        })
+        .unwrap();
+    // Caret at the end of the link; a space makes autocorrect recognize the address again.
+    s.sel = crate::Selection::caret(Pos::body(0, end));
+    typ(&mut s, " ");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    let at = p.text.find("https://example.org").unwrap();
+    assert_eq!(p.props_of_char(at).link.as_deref(), Some("https://example.org"));
+    assert_eq!(p.props_of_char(at).link_history, Some(LinkHistory::Off), "recognizing the link's own address again keeps its history setting");
+}
+
+#[test]
 fn dashes() {
     let s = typed("a -- b and c - d and e--f and café--g ");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "A – b and c – d and e—f and café—g ");
