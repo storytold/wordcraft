@@ -17,12 +17,14 @@ impl WordApp {
         ui.read_aloud_rate = self.session.read_aloud.rate();
         ui.read_aloud_skip_citations = self.session.read_aloud.skip_citations;
         ui.dark_page = self.session.view.dark_mode;
+        ui.numerals = self.session.view.numeral;
         ui.nav_pane = self.session.view.nav_pane;
         ui.styles_pane_dock = self.session.view.styles_pane_dock;
         ui.check_spelling = self.session.view.proofing;
         ui.keyboard = Shortcuts(self.session.keymap().clone());
         ui.ribbon = self.session.ribbon.clone();
         ui.ink_pens = self.session.view.draw.pens.clone();
+        ui.recent = ui.recent.iter().map(|p| crate::prefs::contract_recent_path(p)).collect();
         ui
     }
 
@@ -35,6 +37,8 @@ impl WordApp {
         self.ui.tab = DEFAULT_TAB.into();
         let recent_fonts = recent_fonts_from(self.ui.font_picker.recent.iter().map(String::as_str));
         self.ui.font_picker.recent = recent_fonts;
+        let mut seen_recent = std::collections::HashSet::with_capacity(self.ui.recent.len());
+        self.ui.recent = self.ui.recent.iter().map(|p| crate::prefs::expand_recent_path(p)).filter(|p| seen_recent.insert(p.clone())).collect();
         // Settings from before the theme setting: their dark-mode switch picks Dark or Light.
         if let Some(dark) = self.ui.legacy_dark.take() {
             self.ui.theme = if dark { theme::Appearance::Dark } else { theme::Appearance::Light };
@@ -75,6 +79,7 @@ impl WordApp {
         self.session.read_aloud.set_rate(self.ui.read_aloud_rate);
         self.session.read_aloud.skip_citations = self.ui.read_aloud_skip_citations;
         self.session.view.dark_mode = self.ui.dark_page;
+        self.session.view.numeral = self.ui.numerals;
         self.session.view.nav_pane = self.ui.nav_pane;
         self.session.view.styles_pane_dock = self.ui.styles_pane_dock;
         self.session.view.proofing = self.ui.check_spelling;
