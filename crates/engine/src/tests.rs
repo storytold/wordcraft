@@ -6,7 +6,9 @@ mod czech_test_dict;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use wordcraft_doc::props::BorderStyle;
+use wordcraft_doc::numbering::{AbstractNum, Num, Numbering};
+use wordcraft_doc::props::{BorderStyle, NumRef, ParaProps};
+use wordcraft_doc::styles::{Style, StyleKind};
 use wordcraft_doc::{Pos, StoryRef};
 
 use crate::{Session, cmd};
@@ -8748,6 +8750,44 @@ fn html_pictures_share_one_read_and_a_per_document_budget() {
 
 fn para_style(s: &Session, i: usize) -> Option<String> {
     s.doc.para_at(&Pos::body(i, 0)).and_then(|p| p.props.style.clone())
+}
+
+/// A WordCraft-to-WordCraft copy carries style ids but not definitions. Pasting a structural
+/// heading into a document that does not define that style must import it, or the fragment is
+/// resolved as Normal and the heading is pasted inline into the destination paragraph.
+#[test]
+fn pasting_a_heading_into_a_document_without_its_style_imports_the_style() {
+    let mut src = s();
+    Arc::make_mut(&mut src.doc.styles).upsert(Style {
+        id: "NavCustomHeading".into(),
+        name: "Nav Custom Heading".into(),
+        kind: StyleKind::Paragraph,
+        para: ParaProps { outline_level: Some(0), ..Default::default() },
+        ..Default::default()
+    });
+    run(&mut src, "text.insert", json!({ "text": "Heading" }));
+    run(&mut src, "styles.apply", json!({ "style": "NavCustomHeading" }));
+    run(&mut src, "select.all", json!({}));
+    run(&mut src, "edit.copy", json!({}));
+
+    let mut dst = s();
+    run(&mut dst, "text.insert", json!({ "text": "target" }));
+    dst.clipboard = src.clipboard.clone();
+    dst.clipboard_styles = src.clipboard_styles.clone();
+    dst.clipboard_numbering = src.clipboard_numbering.clone();
+    dst.clipboard_text = src.clipboard_text.clone();
+    dst.clipboard_html = src.clipboard_html.clone();
+    dst.clipboard_rtf = src.clipboard_rtf.clone();
+    run(&mut dst, "select.range", json!({ "anchor": Pos::body(0, 0), "focus": Pos::body(0, 0) }));
+    run(&mut dst, "edit.paste", json!({}));
+
+    assert_eq!(
+        dst.doc.styles.get("NavCustomHeading").map(|st| st.name.as_str()),
+        Some("Nav Custom Heading"),
+        "the destination must gain the style definition used by the pasted fragment"
+    );
+    assert_eq!(para_style(&dst, 0).as_deref(), Some("NavCustomHeading"));
+    assert!(text(&dst).contains("Heading") && text(&dst).contains("target"));
 }
 
 #[test]
@@ -17596,3 +17636,42 @@ fn a_checked_save_writes_only_over_the_file_it_expects() {
     assert_eq!(crate::io::file_stamp(&path), Some(stamp));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn clipboard_history_item_uses_the_stylesheet_captured_when_it_was_copied() {
+    fn styled_session(name: &str, text: &str) -> Session {
+        let mut s = s();
+        Arc::make_mut(&mut s.doc.styles).upsert(Style {
+            id: "HistoryStyle".into(),
+            name: name.into(),
+            kind: StyleKind::Paragraph,
+            para: ParaProps { outline_level: Some(0), ..Default::default() },
+            ..Default::default()
+        });
+        run(&mut s, "text.insert", json!({"text": text}));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "styles.apply", json!({"style": "HistoryStyle"}));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "edit.copy", json!({}));
+        s
+    }
+
+    // Different text keeps both copies in the pane; the clip pane de-duplicates identical fragments.
+    let a = styled_session("History A", "Heading A");
+    let b = styled_session("History B", "Heading B");
+    let mut c = s();
+    run(&mut c, "text.insert", json!({"text": "target"}));
+    c.clip_history = a.clip_history.clone();
+    let frag = b.clipboard.as_ref().unwrap();
+    let styles = b.clipboard_styles.clone().unwrap();
+    let numbering = b.clipboard_numbering.clone().unwrap();
+    c.clip_history.push(frag, &frag.clipboard_text(), styles, numbering);
+    // Index 1 is the older A item; index 0 is the newer B item.
+    run(&mut c, "edit.pasteClipboardItem", json!({"index": 1}));
+    assert_eq!(
+        c.doc.styles.get("HistoryStyle").map(|st| st.name.as_str()),
+        Some("History A"),
+        "the historical item must bring its own stylesheet, not the latest copy's"
+    );
+}
+

@@ -1565,3 +1565,221 @@ fn copy_range_from_cell_into_para_after_table() {
         .collect();
     assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
 }
+
+/// A heading fragment copied from the middle of its text keeps the run's heading style but not
+/// the paragraph mark; pasting it inline must not create a new heading paragraph.
+#[test]
+fn partial_heading_text_pastes_inline_without_a_paragraph_mark() {
+    let mut src = doc(&["Alpha Beta"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 6), &Pos::body(0, 10));
+    assert!(!frag.includes_paragraph_boundary, "selecting Beta ends at the text end, not the paragraph mark");
+
+    let mut d = doc(&["leftright"]);
+    d.insert_fragment(&Pos::body(0, 4), &frag).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "leftBetaright");
+    assert_eq!(
+        d.para(StoryRef::Body, &Path::top(0)).unwrap().props.style.as_deref(),
+        None,
+        "the destination paragraph keeps its own style"
+    );
+}
+
+/// A heading copied from its start through the paragraph mark remains a structural paste.
+#[test]
+fn whole_heading_copy_still_pastes_as_a_heading_paragraph() {
+    let mut src = doc(&["Alpha Beta"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(0, 10));
+    assert!(frag.includes_paragraph_boundary);
+
+    let mut d = doc(&["leftright"]);
+    d.insert_fragment(&Pos::body(0, 4), &frag).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "left\nAlpha Beta\nright");
+    assert_eq!(d.para(StoryRef::Body, &Path::top(1)).unwrap().props.style.as_deref(), Some("Heading2"));
+}
+
+/// A structural paste that ends in a table returns the paragraph after it, not a table path.
+#[test]
+fn heading_fragment_ending_in_a_table_returns_a_paragraph_position() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = Fragment {
+        blocks: vec![
+            Block::Para(src.para(StoryRef::Body, &Path::top(0)).unwrap().clone()),
+            Block::Table(Table::new(1, 1, 100.0)),
+        ],
+        includes_paragraph_boundary: true,
+        ..Default::default()
+    };
+
+    let mut d = doc(&["left|right"]);
+    let end = d.insert_fragment(&Pos::body(0, 4), &frag).unwrap();
+    assert!(d.para(end.story, &end.path).is_some(), "the returned caret must be in a paragraph");
+    assert_ne!(end.path.last(), 0, "the caret must not point at the pasted table");
+}
+
+/// The boundary metadata must not depend on which end of the selection was dragged first.
+#[test]
+fn copy_range_backwards_matches_forwards() {
+    let mut src = doc(&["Alpha", "Beta"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let forward = src.copy_range(&Pos::body(0, 0), &Pos::body(1, 4));
+    let backward = src.copy_range(&Pos::body(1, 4), &Pos::body(0, 0));
+    assert!(forward.includes_paragraph_boundary);
+    assert_eq!(backward, forward);
+}
+
+/// Select Paragraph ends at offset 0 of the next paragraph: that includes the previous mark but
+/// not the next paragraph itself. The empty endpoint stays in the fragment so ordinary paste
+/// keeps the paragraph break, while structural heading paste drops it before inserting.
+#[test]
+fn select_paragraph_copy_ends_at_next_paragraph_start_without_extra_pasted_paragraph() {
+    let mut src = doc(&["Heading", "Next"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+    assert!(frag.includes_paragraph_boundary);
+    assert_eq!(frag.blocks.len(), 2, "the endpoint block carries the paragraph mark for inline paste");
+
+    let mut d = doc(&["target"]);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Normal".into());
+    d.insert_fragment(&Pos::body(0, 3), &frag).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "tar\nHeading\nget");
+    assert_eq!(d.para(StoryRef::Body, &Path::top(1)).unwrap().props.style.as_deref(), Some("Heading2"));
+    assert_eq!(d.para(StoryRef::Body, &Path::top(2)).unwrap().props.style.as_deref(), Some("Normal"));
+}
+
+/// `nav.copy` on a section whose last heading is an empty numbered paragraph ends at that
+/// paragraph's offset 0. It is a selected block, not the endpoint marker of Select Paragraph,
+/// and must survive a structural paste.
+#[test]
+fn nav_style_copy_keeps_a_real_empty_numbered_heading() {
+    let mut src = doc(&["One", "", "Next"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+    let empty = src.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    empty.props.style = Some("Heading2".into());
+    empty.props.numbering = Some(crate::props::NumRef { num: 1, level: 1 });
+    src.para_mut(StoryRef::Body, &Path::top(2)).unwrap().props.style = Some("Heading1".into());
+
+    let frag = src.copy_range_keeping_endpoint(&Pos::body(0, 0), &Pos::body(1, 0));
+    assert!(frag.includes_paragraph_boundary);
+    assert!(!frag.trailing_endpoint_is_placeholder, "the empty heading is selected");
+    assert_eq!(frag.blocks.len(), 2);
+
+    let mut d = doc(&["target"]);
+    d.insert_fragment(&Pos::body(0, 3), &frag).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "tar\nOne\n\nget", "the empty heading is pasted");
+    let p = d.para(StoryRef::Body, &Path::top(2)).unwrap();
+    assert_eq!(p.props.style.as_deref(), Some("Heading2"));
+    assert_eq!(p.props.numbering, Some(crate::props::NumRef { num: 1, level: 1 }));
+}
+
+/// A tracked structural heading paste into the middle of a paragraph makes two new breaks; the
+/// destination's own mark stays past them so it is not marked as an insertion.
+#[test]
+fn tracked_heading_paste_marks_only_the_two_new_breaks() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(0, 7));
+    assert!(frag.includes_paragraph_boundary);
+
+    let mut d = doc(&["leftright"]);
+    d.settings.track_changes = true;
+    let at = Pos::body(0, 4);
+    let end = d.insert_fragment(&at, &frag).unwrap();
+    // Mirror the engine's inserted-break marking (paste.rs `insert_as_is`).
+    for i in at.path.last()..end.path.last() {
+        if let Ok(p) = d.para_mut(at.story, &at.path.with_last(i)) {
+            p.mark.ins = Some(1);
+            p.mark.del = None;
+        }
+    }
+    assert_eq!(d.plain_text(StoryRef::Body), "left\nHeading\nright");
+    assert_eq!(d.para(StoryRef::Body, &Path::top(0)).unwrap().mark.ins, Some(1), "break before the heading");
+    assert_eq!(d.para(StoryRef::Body, &Path::top(1)).unwrap().mark.ins, Some(1), "break after the heading");
+    assert_eq!(d.para(StoryRef::Body, &Path::top(2)).unwrap().mark.ins, None, "the original mark stays untracked");
+}
+
+#[test]
+fn tracked_heading_paste_at_boundaries_tracks_the_new_break_only() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(0, 7));
+    assert!(frag.includes_paragraph_boundary);
+
+    for at_start in [true, false] {
+        let mut d = doc(&["target"]);
+        d.settings.track_changes = true;
+        let at = Pos::body(0, if at_start { 0 } else { 6 });
+        let (end, breaks) = d.insert_fragment_with_breaks(&at, &frag).unwrap();
+        let (from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
+        for i in from..to {
+            if let Ok(p) = d.para_mut(StoryRef::Body, &Path::top(i)) {
+                p.mark.ins = Some(1);
+                p.mark.del = None;
+            }
+        }
+        if at_start {
+            assert_eq!(d.plain_text(StoryRef::Body), "Heading\ntarget");
+            assert_eq!(d.para(StoryRef::Body, &Path::top(0)).unwrap().mark.ins, Some(1));
+            assert_eq!(d.para(StoryRef::Body, &Path::top(1)).unwrap().mark.ins, None, "original mark stays untracked");
+        } else {
+            assert_eq!(d.plain_text(StoryRef::Body), "target\nHeading");
+            assert_eq!(d.para(StoryRef::Body, &Path::top(0)).unwrap().mark.ins, None, "original mark stays untracked");
+            assert_eq!(d.para(StoryRef::Body, &Path::top(1)).unwrap().mark.ins, Some(1));
+        }
+        assert!(end.path.last() < 3);
+    }
+}
+
+/// A structural paste that ends in a table reports the paragraph after the table. When that
+/// paragraph is the destination's original paragraph, its mark must not be reported as inserted:
+/// Reject All would otherwise merge the original paragraph into the next one.
+#[test]
+fn tracked_heading_table_paste_at_start_keeps_the_original_mark_untracked() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = Fragment {
+        blocks: vec![
+            Block::Para(src.para(StoryRef::Body, &Path::top(0)).unwrap().clone()),
+            Block::Table(Table::new(1, 1, 100.0)),
+        ],
+        includes_paragraph_boundary: true,
+        ..Default::default()
+    };
+
+    let mut d = doc(&["target", "next"]);
+    d.settings.track_changes = true;
+    let (end, breaks) = d.insert_fragment_with_breaks(&Pos::body(0, 0), &frag).unwrap();
+    let (from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
+    assert_eq!((from, to), (0, 2), "only the pasted heading and table are new");
+    for i in from..to {
+        if let Ok(p) = d.para_mut(StoryRef::Body, &Path::top(i)) {
+            p.mark.ins = Some(1);
+            p.mark.del = None;
+        }
+    }
+    assert_eq!(d.para(StoryRef::Body, &Path::top(0)).unwrap().mark.ins, Some(1));
+    assert_eq!(d.para(StoryRef::Body, &Path::top(2)).unwrap().mark.ins, None, "original target mark stays untracked");
+    assert_eq!(end.path.last(), 2);
+}
+
+/// An empty heading copied as the endpoint of a normal range carries the paragraph break for an
+/// inline paste. It must not turn that paste into a three-paragraph structural insertion, and the
+/// right half of the destination must keep its own paragraph style.
+#[test]
+fn empty_heading_endpoint_does_not_split_an_inline_paste() {
+    let mut src = doc(&["Body", "Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+
+    let mut d = doc(&["left|right"]);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Normal".into());
+    let end = d.insert_fragment(&Pos::body(0, 2), &frag).unwrap();
+
+    assert_eq!(d.story(StoryRef::Body).expect("body story").len(), 2, "no extra paragraph was inserted");
+    assert_eq!(d.plain_text(StoryRef::Body), "leBody\nft|right");
+    assert_eq!(end.path.last(), 1, "the caret stays in the right half after the split");
+    let right_style = d.para(StoryRef::Body, &Path::top(1)).unwrap().props.style.as_deref();
+    assert_ne!(right_style, Some("Heading2"), "the tail keeps the destination style");
+}
