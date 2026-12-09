@@ -17,6 +17,20 @@ FIELDS = {
     'refs','entries','rels','content_types', 'note_listings',
 }
 BASE_FIELDS = frozenset(FIELDS)
+EXCLUDED_TABLE_POLICY_SOURCES = frozenset({
+    'model.rs',
+    'reserved.rs',
+    'contracts_generated.rs',
+})
+EXCLUDED_TEST_SOURCES = frozenset({
+    'contract_tests.rs',
+    'glossary_descendant_tests.rs',
+    'glossary_tests.rs',
+    'model_tests.rs',
+    'resolution_tests.rs',
+    'zip_name_tests.rs',
+})
+EXCLUDED_SOURCES = EXCLUDED_TABLE_POLICY_SOURCES | EXCLUDED_TEST_SOURCES
 ACCESSORS = {'prefix','is_complete','project','into_complete_set','missing','append','retain_budget','push_bounded','invalidate'}
 # Input here is the recognizer's canonical Rust token stream, with literals masked.
 # Non-ASCII token characters are identifier characters; Python's \w omits Rust XID
@@ -238,8 +252,49 @@ cached_field_line=lru_cache(maxsize=8192)(field_line)
 
 def discover_fields(sources):
     for name,text in sources.items():
-        if name in {"model.rs", "reserved.rs", "contracts_generated.rs"} or name.endswith("_tests.rs"): continue
+        if name in EXCLUDED_SOURCES: continue
         FIELDS.update(discovered_fields(text))
+
+
+def module_base_dir(name, inline_path=()):
+    path = Path(name)
+    if name in ('lib.rs', 'main.rs') or path.name == 'mod.rs':
+        base = path.parent
+    else:
+        base = path.parent / path.stem
+    for segment in inline_path:
+        base = base / segment
+    return base
+
+
+def module_candidates(name, module, inline_path=()):
+    base = module_base_dir(name, inline_path)
+    return [
+        (base / f'{module}.rs').as_posix(),
+        (base / module / 'mod.rs').as_posix(),
+    ]
+
+
+def parse_module_decl(decl):
+    if isinstance(decl, str):
+        return decl, ()
+    return decl[-1], tuple(decl[:-1])
+
+
+def resolve_external_module(name, decl, sources, allowed_targets, errors):
+    module, inline_path = parse_module_decl(decl)
+    label = '::'.join((*inline_path, module)) if inline_path else module
+    candidates = module_candidates(name, module, inline_path)
+    present = [candidate for candidate in candidates if candidate in sources]
+    if not present:
+        errors.append(f'{name}: external module {label} has no supplied audited source or explicit excluded table/test/policy source')
+        return
+    if len(present) > 1:
+        errors.append(f'{name}: external module {label} is ambiguous across supplied sources {present}')
+        return
+    target = present[0]
+    if target not in allowed_targets:
+        errors.append(f'{name}: external module {label} resolves to excluded test source {target} without #[cfg(test)]')
 
 
 
@@ -303,20 +358,19 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
     structural_membership = {
         ('lib.rs', 'absence_suppressed', 'PACKAGE_ABSENCE_RULES'),
         ('lib.rs', 'check_note_pr', 'reverse_ok'),
-        ('lib.rs', 'report_malformed', 'pkg.reachable'),
-        ('lib.rs', 'report_unknown_story_reachability', 'pkg.reachable'),
         ('lib.rs', 'check_typed_content', 'non_main_owner_rels'),
         ('lib.rs', 'report_unreferenced_comments', 'incomplete_owners'),
-        ('lib.rs', 'supporting_part', 'acc.coverage'),
         ('lib.rs', 'check_custom_xml', 'custom_xml_owners'),
-        ('lib.rs', 'check_media', 'image_targets'),
+        ('package/authority.rs', 'next', 'self.image_targets'),
         ('scan.rs', 'check_protection', 'k'),
         ('scan.rs', 'check_para_ids', 'state.para_ids'),
         ('scan.rs', 'attr_plain', 'k'),
         ('package.rs', 'is_main_content_type', 'MAIN_CONTENT_TYPES'),
-        ('package.rs', 'load', 'xml_parts'),
-        ('package.rs', 'classified_xml_parts', 'role_targets'),
-        ('package.rs', 'is_xml_part', 'pkg.xml_parts'),
+        ('package/authority.rs', 'seal', 'xml_parts'),
+        ('package/authority.rs', 'classified_xml_parts', 'role_targets'),
+        ('package/authority.rs', 'is_xml_part_name', 'self.xml_parts'),
+        ('package/authority.rs', 'is_reachable', 'self.reachable'),
+        ('package/authority.rs', 'is_collapsed', 'self.collapsed_names'),
         ('ownership.rs', 'with_budget', 'roots'),
         ('ownership.rs', 'parts', 'owners'),
         # Traversal state of the TIFF directory graph, not an observed definition set.
@@ -366,7 +420,7 @@ def declarations(sources):
     discover_fields(sources)
     known_rules=rule_registry(sources['lib.rs'])
     audited = {name: text for name, text in sources.items()
-               if not name.endswith('_tests.rs') and name not in {'model.rs','reserved.rs','contracts_generated.rs'}}
+               if name not in EXCLUDED_SOURCES}
     recognized = recognize(audited)
     reader_contracts = json.loads((Path(__file__).parent / 'reader-contracts.json').read_text())
     allowed_readers = Counter(json.dumps(r, sort_keys=True) for r in reader_contracts['readers'])
@@ -377,12 +431,14 @@ def declarations(sources):
     FIELDS.update(f for file in recognized.values() for f in file['collection_fields'])
     enum_variants = [v for file in recognized.values() for v in file['enum_variants']]
     field_key=frozenset(FIELDS); variant_key=tuple(enum_variants); rule_key=tuple(sorted(known_rules))
+    allowed_prod_modules = set(audited) | EXCLUDED_TABLE_POLICY_SOURCES
     for name,text in sorted(sources.items()):
-        if name.endswith('_tests.rs') or name in {'model.rs','reserved.rs','contracts_generated.rs'}:
+        if name in EXCLUDED_SOURCES:
             continue
-        for module in recognized[name]['modules']:
-            if module + '.rs' not in sources:
-                errors.append(f'{name}: external module {module} has no supplied audited source or explicit excluded table/test/policy source')
+        for decl in recognized[name]['modules']:
+            resolve_external_module(name, decl, sources, allowed_prod_modules, errors)
+        for decl in recognized[name].get('test_modules', ()):
+            resolve_external_module(name, decl, sources, sources, errors)
         surface = surface_text(name, tuple(recognized[name]['surface']), sources['lib.rs'])
         if re.search(r'\bPackageRegistryContext\b|(?:\.|::)\s*contexts\b', surface):
             errors.append(f'{name}: module-scope package-registry aliases/queries are unsupported')
@@ -415,7 +471,7 @@ def outputs(rows):
     header = ('# Validator observation contracts\n\n'
         'Generated by `python3 crates/validate/observations/generate.py`; do not edit.\n'
         'Run with `--check` to audit consumers and drift; `--self-test` exercises rejection paths.\n\n'
-        'The gate enforces fail-closed syntax recognition over the production Rust in `src/lib.rs`, `src/observed.rs`, `src/ownership.rs`, `src/package.rs`, `src/resolution.rs`, and `src/scan.rs`. Inline `#[cfg(test)]` modules, separate test files, generated policy, and the non-consuming `model.rs`/`reserved.rs` tables are outside this boundary.\n'
+        'The gate enforces fail-closed syntax recognition over the production Rust in `src/lib.rs`, `src/observed.rs`, `src/ownership.rs`, `src/package.rs`, `src/package/authority.rs`, `src/resolution.rs`, and `src/scan.rs`. Inline `#[cfg(test)]` modules, separate test files, generated policy, and the non-consuming `model.rs`/`reserved.rs` tables are outside this boundary.\n'
         'Every item, expression body and pattern in those files must match the closed grammar in `observations/recognizer/src/main.rs`; unsupported syntax fails. External module declarations must resolve to a supplied source file or an explicit table/test/policy exclusion. Functions and impl methods, nested closures, const/static initializers, discriminants and type-level expressions are audited. Named-field patterns in binding, parameter, closure, match and assignment positions, pattern macros, traits and unaudited item/body kinds are rejected. Raw identifiers are normalized before footprint and registry checks.\n'
         'Single-arm item macro templates with ident/literal fragments and no repetition are instantiated and audited, both at definition and invocation; all other definitions and item macros fail. `observation_contract!` must expand to no code. The recognized `format!`, `vec!`, `matches!` and `debug_assert!` argument grammars (unqualified or canonical `std::` paths only) are parsed and traversed, including their patterns and nested bodies; other expression macros and local definitions/imports shadowing these standard macros and glob imports fail. Named collection fields are discovered from recognized expansions too. Footprint identifiers retain complete Unicode identifiers, including combining marks; Python word boundaries are not Rust identifier boundaries.\n'
         'Exact declared lexical footprints cover structural adapters and collection-typed locals; enum values alone do not trigger a collection declaration. Private representation providers have explicit signature/footprint contracts in `observations/representation-contracts.json`, with no file-wide function exemption. Macro instances with identical normalized bodies/headers/contracts share a register row. Package helper imports, module aliases and local function bindings are resolved in the closed grammar. Entry lookups carry Resolution; absence requires an explicit Absent arm, with Unknown separate. Literal Absent construction is sealed to resolution.rs, discovered lookups must consult both entry-loss states, and producer/conservative state predicates are pinned in observations/entry-loss-contracts.json. Raw iterator/map absence cannot be laundered by a contract. Value-level polarity decisions are not audited by the gate: equality against a `Resolution` variant (S1/I7), and branching on its `Debug` rendering (the type has `Debug`, not `Display`), are accepted even when the branch is inverted. The gate still traverses arm bodies syntactically and rejects unsupported shapes; the exception is the body\'s truth value, not the body\'s syntax. The suite catches these forms only where a wired site is covered by a test; an uncalled helper (S10) changes no verdict. Fixtures check semantic truth; this is not general Rust name resolution or a whole-program dataflow proof.\n'
@@ -446,8 +502,8 @@ def mutation_cases():
       'missing fallback': ('lib.rs', lambda s:s.replace('fallback: \"', 'removed_fallback: \"',1)),
       'accessor bypass': ('lib.rs', lambda s:s+'\nfn invented_bypass(value: Observed<Vec<u8>>) { let _ = value.observed_value; }\n'),
       'exception leakage': ('lib.rs', lambda s:s+'\nfn invented_registry() { let _ = ownership::PackageRegistryContext::new(graph); }\n'),
-      'new undeclared accessor': ('lib.rs',lambda s:s.replace('acc.ran("CUSTOMXML-SCHEMA");','acc.ran("CUSTOMXML-SCHEMA"); let _ = new_collection.prefix();',1)),
-      'raw membership bypass': ('lib.rs',lambda s:s.replace('acc.ran("CUSTOMXML-SCHEMA");','acc.ran("CUSTOMXML-SCHEMA"); let absent = !raw.contains(&1);',1)),
+      'new undeclared accessor': ('lib.rs',lambda s:s.replace('ctx.ran("CUSTOMXML-SCHEMA");','ctx.ran("CUSTOMXML-SCHEMA"); let _ = new_collection.prefix();',1)),
+      'raw membership bypass': ('lib.rs',lambda s:s.replace('ctx.ran("CUSTOMXML-SCHEMA");','ctx.ran("CUSTOMXML-SCHEMA"); let absent = !raw.contains(&1);',1)),
       'raw absence difference': ('lib.rs',lambda s:s+'\nfn invented_absence() { let _ = a.difference(b); }\n'),
       'destructured package read': ('lib.rs',lambda s:s+'\nfn unregistered_read(pkg: &Package) -> usize { let Package { entries: items, .. } = pkg; items.len() }\n'),
       'module registry alias and method pointer': ('lib.rs',lambda s:s+'''\nuse ownership::PackageRegistryContext as HiddenRegistry;
@@ -530,21 +586,21 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
       'representation membership bypass': ('observed.rs', lambda s:s.replace('!self.0.contains(key)', '!self.0.contains(key) || raw.contains(key)', 1)),
     })
     mutations.update({
-      'R18 obsolete Option absence': ('lib.rs', lambda s: re.sub(r'if match package::canonical_entry\(pkg, target\) \{.*?\n            \} \{', 'if package::canonical_entry(pkg, target).is_none() {', s, count=1, flags=re.S)),
+      'R18 obsolete Option absence': ('lib.rs', lambda s: re.sub(r'if match ctx\.lookup_part_legacy\(target\) \{.*?\n            \} \{', 'if ctx.lookup_part_legacy(target).is_none() {', s, count=1, flags=re.S)),
       'R18 raw iterator absence': ('package.rs', lambda s: s+'\nfn unregistered_absence(entries: &[Entry], name: &str) -> bool { !entries.iter().any(|entry| entry.name == name) }'),
       'R18 contracted raw iterator absence': ('package.rs', lambda s: s+\
           '\nfn unregistered_absence(entries: &[Entry], name: &str) -> bool { observation_contract! { rules: "-"; collections: "field.entries*1"; scope: "x"; loss: "x"; fallback: "x"; package_loss: "independent"; } !entries.iter().any(|entry| entry.name == name) }'),
       'R18 helper-mediated absence': ('lib.rs', lambda s: s+'\nfn unregistered_absence(pkg: &Package, name: &str) -> bool { entry_by_name(pkg, name).is_none() }'),
       'R18 raw slice alias': ('package.rs', lambda s: s+'\ntype HiddenEntries = [Entry]; fn unregistered_absence(entries: &HiddenEntries, name: &str) -> bool { !entries.iter().any(|entry| entry.name == name) }'),
       'R18 fabricated absence': ('package.rs', lambda s: s+'\nfn invented() -> Resolution<()> { Resolution::Absent }'),
-      'R18 fabricated completeness': ('package.rs', lambda s: s.replace('Resolution::discovered(canonical(&pkg.entries, name), !pkg.entries_truncated && !pkg.identity_incomplete)', 'Resolution::discovered(canonical(&pkg.entries, name), true)', 1)),
+      'R18 fabricated completeness': ('package/authority.rs', lambda s: s.replace('Resolution::discovered(canonical(&pkg.entries, name), !pkg.entries_truncated && !pkg.identity_incomplete)', 'Resolution::discovered(canonical(&pkg.entries, name), true)', 1)),
       'R18 Unknown-or-Absent': ('lib.rs', lambda s: s.replace('Resolution::Absent => true,\n                Resolution::Unknown(_) => false,', 'Resolution::Absent | Resolution::Unknown(_) => true,', 1)),
       'R18 missing Unknown': ('lib.rs', lambda s: s.replace('                Resolution::Unknown(_) => false,\n', '', 1)),
-      'R18 direct state deletion': ('lib.rs', lambda s: s.replace('pkg.entries_truncated || pkg.identity_incomplete', 'pkg.identity_incomplete', 1)),
-      'R18 direct state negation': ('lib.rs', lambda s: s.replace('pkg.entries_truncated || pkg.identity_incomplete', '!pkg.entries_truncated || pkg.identity_incomplete', 1)),
-      'R18 discovery complete deletion': ('lib.rs', lambda s: s.replace('!pkg.entries_truncated\n        && !pkg.identity_incomplete', '!pkg.identity_incomplete', 1)),
-      'R18 discovery complete negation': ('lib.rs', lambda s: s.replace('!pkg.entries_truncated\n        && !pkg.identity_incomplete', 'pkg.entries_truncated\n        && !pkg.identity_incomplete', 1)),
-      'R18 reader assembly limit inversion': ('package.rs', lambda s: s.replace('zip.len() > limits.entries', 'zip.len() < limits.entries', 1)),
+      'R18 direct state deletion': ('package/authority.rs', lambda s: s.replace('self.entries_truncated || self.identity_incomplete', 'self.identity_incomplete', 1)),
+      'R18 direct state negation': ('package/authority.rs', lambda s: s.replace('self.entries_truncated || self.identity_incomplete', '!self.entries_truncated || self.identity_incomplete', 1)),
+      'R18 discovery complete deletion': ('package/authority.rs', lambda s: s.replace('!self.entries_truncated\n            && !self.identity_incomplete', '!self.identity_incomplete', 1)),
+      'R18 discovery complete negation': ('package/authority.rs', lambda s: s.replace('!self.entries_truncated\n            && !self.identity_incomplete', 'self.entries_truncated\n            && !self.identity_incomplete', 1)),
+      'R18 reader assembly limit inversion': ('package/authority.rs', lambda s: s.replace('zip.len() > limits.entries', 'zip.len() < limits.entries', 1)),
       'R18 canonical external call': ('package.rs', lambda s: s+'\nfn invented(entries: &[Entry], name: &str) -> bool { canonical(entries, name).is_none() }'),
     })
     for helper in ['canonical_entry', 'entry_by_name', 'content_unavailable']:
@@ -581,14 +637,14 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
     mutations['R18 inline outside closed options'] = ('lib.rs', lambda s: s+'\n#[inline(sometimes)] fn unregistered() {}')
     getter_contract = 'observation_contract! { rules: "-"; collections: "access.prefix*1"; scope: "prefix presence control"; loss: "incomplete observed map"; fallback: "only presence is established"; package_loss: "independent"; }'
     mutations['R18 contracted retained get equality absence'] = ('lib.rs', lambda s: s+'\nimpl Observed<HashMap<String, String>> { fn unregistered_absence(&self, key: &String) -> bool { '+getter_contract+' Self::prefix(self).get(key) == None } }')
-    mutations['R18 local Resolution matches else collapse'] = ('lib.rs', lambda s: re.sub(r'if match package::canonical_entry\(pkg, target\) \{.*?\n            \} \{', 'if { let outcome = package::canonical_entry(pkg, target); if matches!(outcome, Resolution::One(_)) { false } else { true } } {', s, count=1, flags=re.S))
+    mutations['R18 local Resolution matches else collapse'] = ('lib.rs', lambda s: re.sub(r'if match ctx\.lookup_part_legacy\(target\) \{.*?\n            \} \{', 'if { let outcome = ctx.lookup_part_legacy(target); if matches!(outcome, Resolution::One(_)) { false } else { true } } {', s, count=1, flags=re.S))
     for ty in ['Resolution<String>', 'HiddenResolution']:
         mutations['R18 Resolution parameter collapse '+ty] = ('lib.rs', lambda s,t=ty: s+'\ntype HiddenResolution = Resolution<String>; fn unregistered_resolution_absence(value: '+t+') -> bool { match value { Resolution::One(_) => false, Resolution::Absent | Resolution::Unknown(_) => true, Resolution::Ambiguous(_) => false } }')
     mutations['R18 Resolution Self collapse'] = ('resolution.rs', lambda s: s+'\nimpl<T> Resolution<T> { fn unregistered_resolution_absence(&self) -> bool { match self { Self::One(_) => false, Self::Absent | Self::Unknown(_) => true, Self::Ambiguous(_) => false } } }')
     mutations['R18 aliased bool cannot launder raw absence'] = ('package.rs', lambda s: s+'\ntype HiddenVerdict = (bool); fn unregistered_return_alias(entries: &[Entry], name: &str) -> HiddenVerdict { observation_contract! { rules: "-"; collections: "-"; scope: "raw absence control"; loss: "entry prefix"; fallback: "skip unknown"; package_loss: "independent"; } !entries.iter().any(|entry| entry.name == name) }')
-    mutations['R18 opaque function cannot collapse package Resolution'] = ('lib.rs', lambda s: re.sub(r'if match package::canonical_entry\(pkg, target\) \{.*?\n            \} \{', 'if opaque_verdict(package::canonical_entry(pkg, target)) {', s, count=1, flags=re.S)+'\nfn opaque_verdict<T>(_value: T) -> bool { true }')
+    mutations['R18 opaque function cannot collapse package Resolution'] = ('lib.rs', lambda s: re.sub(r'if match ctx\.lookup_part_legacy\(target\) \{.*?\n            \} \{', 'if opaque_verdict(ctx.lookup_part_legacy(target)) {', s, count=1, flags=re.S)+'\nfn opaque_verdict<T>(_value: T) -> bool { true }')
     # The new-accessor mutation must introduce a different access kind to test exact declaration matching.
-    mutations['new undeclared accessor']=('lib.rs', lambda s:s.replace('acc.ran("CUSTOMXML-SCHEMA");','acc.ran("CUSTOMXML-SCHEMA"); let _ = new_collection.retain_budget(n, cap);',1))
+    mutations['new undeclared accessor']=('lib.rs', lambda s:s.replace('ctx.ran("CUSTOMXML-SCHEMA");','ctx.ran("CUSTOMXML-SCHEMA"); let _ = new_collection.retain_budget(n, cap);',1))
     return mutations
 
 
@@ -834,7 +890,7 @@ EXPECTED_REJECTIONS = {
     'missing fallback': 'lib.rs: macro argument mismatch',
     'accessor bypass': 'lib.rs::invented_bypass: bypasses private observation representation',
     'exception leakage': 'lib.rs::invented_registry: undeclared package-registry exception',
-    'new undeclared accessor': "lib.rs::check_custom_xml: declared collections differ from bounded accesses: declared=['access.into_complete_set*2', 'access.missing*1', 'field.content_types*3', 'field.contexts*2', 'field.entries*3', 'lookup.content_unavailable*1', 'parser.parse_attached_schemas*1', 'parser.parse_custom_xml_schemas*1', 'type.CompleteSet*1', 'type.HashSet*3', 'type.Observed*2', 'type.Vec*3'], used=['access.into_complete_set*2', 'access.missing*1', 'access.retain_budget*1', 'field.content_types*3', 'field.contexts*2', 'field.entries*3', 'lookup.content_unavailable*1', 'parser.parse_attached_schemas*1', 'parser.parse_custom_xml_schemas*1', 'type.CompleteSet*1', 'type.HashSet*3', 'type.Observed*2', 'type.Vec*3']",
+    'new undeclared accessor': "lib.rs::check_custom_xml: declared collections differ from bounded accesses: declared=['access.into_complete_set*2', 'access.missing*1', 'field.content_types*1', 'field.contexts*2', 'parser.parse_attached_schemas*1', 'parser.parse_custom_xml_schemas*1', 'type.CompleteSet*1', 'type.HashSet*3', 'type.Observed*2', 'type.Vec*3'], used=['access.into_complete_set*2', 'access.missing*1', 'access.retain_budget*1', 'field.content_types*1', 'field.contexts*2', 'parser.parse_attached_schemas*1', 'parser.parse_custom_xml_schemas*1', 'type.CompleteSet*1', 'type.HashSet*3', 'type.Observed*2', 'type.Vec*3']",
     'raw membership bypass': 'lib.rs::check_custom_xml: raw membership raw bypasses CompleteSet or undeclared structural scope',
     'raw absence difference': 'lib.rs::invented_absence: raw absence difference bypasses CompleteSet',
     'destructured package read': 'lib.rs: unrecognized pattern: Package { entries : items , .. }',
@@ -912,14 +968,14 @@ EXPECTED_REJECTIONS = {
     'R18 helper-mediated absence': 'lib.rs::unregistered_absence: unsupported package Resolution operation; match One/Absent/Unknown/Ambiguous explicitly',
     'R18 raw slice alias': 'package.rs::unregistered_absence: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     'R18 fabricated absence': 'package.rs::invented: unauthorized literal Resolution::Absent construction; use discovered with package loss evidence',
-    'R18 fabricated completeness': 'package.rs::canonical_entry: literal true is not package completeness evidence',
+    'R18 fabricated completeness': 'package/authority.rs::canonical_entry: literal true is not package completeness evidence',
     'R18 Unknown-or-Absent': 'lib.rs::check_rels: absence polarity: package lookup Unknown must have an explicit separate unguarded arm; catch-all/Absent collapse is forbidden',
     'R18 missing Unknown': 'lib.rs::check_rels: package Resolution match must explicitly cover One, Absent, Unknown and Ambiguous',
-    'R18 direct state deletion': 'lib.rs::has_unique_rels_owner: entry-loss predicate differs from its named conservative/lookup contract',
-    'R18 direct state negation': 'lib.rs::has_unique_rels_owner: entry-loss predicate differs from its named conservative/lookup contract',
-    'R18 discovery complete deletion': 'lib.rs::ownership_discovery_complete: entry-loss predicate differs from its named conservative/lookup contract',
-    'R18 discovery complete negation': 'lib.rs::ownership_discovery_complete: entry-loss predicate differs from its named conservative/lookup contract',
-    'R18 reader assembly limit inversion': 'package.rs::load: entry-loss predicate differs from its named conservative/lookup contract',
+    'R18 direct state deletion': 'package/authority.rs::has_unique_rels_owner: entry-loss predicate differs from its named conservative/lookup contract',
+    'R18 direct state negation': 'package/authority.rs::has_unique_rels_owner: entry-loss predicate differs from its named conservative/lookup contract',
+    'R18 discovery complete deletion': 'package/authority.rs::ownership_discovery_complete: entry-loss predicate differs from its named conservative/lookup contract',
+    'R18 discovery complete negation': 'package/authority.rs::ownership_discovery_complete: entry-loss predicate differs from its named conservative/lookup contract',
+    'R18 reader assembly limit inversion': 'package/authority.rs::read_zip_entries: entry-loss predicate differs from its named conservative/lookup contract',
     'R18 canonical external call': 'package.rs::invented: raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness',
     'R18 helper alias/value canonical_entry/hidden_lookup': "lib.rs::unregistered_absence: bounded consumption has no observation contract: ['lookup.canonical_entry*1']",
     'R18 helper alias/value canonical_entry/package::canonical_entry': "lib.rs::unregistered_absence: bounded consumption has no observation contract: ['lookup.canonical_entry*1']",
@@ -1121,8 +1177,162 @@ def case_pool(rows, mutations, controls, jobs, timings):
                 process.wait()
 
 
+def module_audit_self_test(sources, rows):
+    # Rust 2018 candidate resolution unit checks: crate roots (`lib.rs`, `main.rs`) and `mod.rs`
+    # own their parent directory; other files own `<parent>/<stem>/`; inline `mod` nesting extends
+    # that directory.
+    assert module_candidates('lib.rs', 'model_tests') == ['model_tests.rs', 'model_tests/mod.rs']
+    assert module_candidates('main.rs', 'model_tests') == ['model_tests.rs', 'model_tests/mod.rs']
+    assert module_candidates('package.rs', 'authority') == ['package/authority.rs', 'package/authority/mod.rs']
+    assert module_candidates('package/mod.rs', 'authority') == ['package/authority.rs', 'package/authority/mod.rs']
+    assert module_candidates('sub/lib.rs', 'child') == ['sub/lib/child.rs', 'sub/lib/child/mod.rs']
+    assert module_candidates('lib.rs', 'inner', ('outer',)) == ['outer/inner.rs', 'outer/inner/mod.rs']
+    assert module_candidates('package.rs', 'leaf', ('outer', 'mid')) == ['package/outer/mid/leaf.rs', 'package/outer/mid/leaf/mod.rs']
+    assert module_candidates('package/mod.rs', 'leaf', ('outer',)) == ['package/outer/leaf.rs', 'package/outer/leaf/mod.rs']
+
+    # Astra Finding 1 mutation: removing `#[cfg(test)]` from root `mod model_tests;`, adding an
+    # unregistered Vec consumer to `src/model_tests.rs`, and supplying a clean decoy
+    # `src/lib/model_tests.rs` must be REJECTED (rustc loads `src/model_tests.rs`, not `lib/model_tests.rs`).
+    astra_decoy = dict(sources)
+    replaced_model = astra_decoy['lib.rs'].replace(
+        '#[cfg(test)]\n#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]\nmod model_tests;',
+        '#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]\nmod model_tests;',
+        1,
+    )
+    assert replaced_model != astra_decoy['lib.rs'], 'expected #[cfg(test)] mod model_tests in lib.rs'
+    astra_decoy['lib.rs'] = replaced_model
+    astra_decoy['model_tests.rs'] += '\nfn unregistered_vec_leak() -> Vec<u8> { Vec::new() }\n'
+    astra_decoy['lib/model_tests.rs'] = 'pub fn clean_decoy() {}\n'
+    try:
+        declarations(astra_decoy)
+    except ValueError as error:
+        assert 'lib.rs: external module model_tests resolves to excluded test source model_tests.rs' in str(error), (
+            f'unexpected diagnostic for Astra decoy mutation: {error}'
+        )
+    else:
+        raise AssertionError('audit accepted unconditional root mod model_tests via unrelated lib/model_tests.rs decoy')
+
+    # Clean control for Astra Finding 1: keeping `#[cfg(test)]` on `mod model_tests;` accepts
+    # `src/model_tests.rs` as the resolved test-excluded file (even with an unrelated clean file).
+    clean_control = dict(sources)
+    assert declarations(clean_control) == rows, 'pristine crate with #[cfg(test)] mod model_tests must pass audit'
+
+    # Ambiguity between `foo.rs` and `foo/mod.rs` must be rejected (matches rustc E0761).
+    ambiguous = dict(sources)
+    ambiguous['lib.rs'] += '\nmod ambig_probe;\n'
+    ambiguous['ambig_probe.rs'] = 'pub fn a() {}\n'
+    ambiguous['ambig_probe/mod.rs'] = 'pub fn b() {}\n'
+    try:
+        declarations(ambiguous)
+    except ValueError as error:
+        assert 'lib.rs: external module ambig_probe is ambiguous' in str(error), f'unexpected diagnostic for ambiguous module: {error}'
+    else:
+        raise AssertionError('audit accepted ambiguous external module with both .rs and /mod.rs')
+
+    # Non-root file (`package.rs`) must NOT resolve `mod sibling_decoy;` to sibling `sibling_decoy.rs`.
+    sibling_decoy = dict(sources)
+    sibling_decoy['package.rs'] += '\nmod sibling_decoy;\n'
+    sibling_decoy['sibling_decoy.rs'] = 'pub fn wrong_dir() {}\n'
+    try:
+        declarations(sibling_decoy)
+    except ValueError as error:
+        assert 'package.rs: external module sibling_decoy has no supplied audited source' in str(error), (
+            f'unexpected diagnostic for sibling decoy: {error}'
+        )
+    else:
+        raise AssertionError('audit allowed package.rs external module to resolve to sibling root file')
+
+    # `mod.rs` file owns its parent directory (`dir_mod/mod.rs` -> `dir_mod/child.rs`, never `dir_mod/mod/child.rs`).
+    mod_rs_wrong = dict(sources)
+    mod_rs_wrong['lib.rs'] += '\nmod dir_mod;\n'
+    mod_rs_wrong['dir_mod/mod.rs'] = 'mod child;\n'
+    mod_rs_wrong['dir_mod/mod/child.rs'] = 'pub fn wrong() {}\n'
+    try:
+        declarations(mod_rs_wrong)
+    except ValueError as error:
+        assert 'dir_mod/mod.rs: external module child has no supplied audited source' in str(error), (
+            f'unexpected diagnostic for mod.rs wrong-dir decoy: {error}'
+        )
+    else:
+        raise AssertionError('audit allowed dir_mod/mod.rs external module to resolve to dir_mod/mod/child.rs')
+
+    mod_rs_clean = dict(sources)
+    mod_rs_clean['lib.rs'] += '\nmod dir_mod;\n'
+    mod_rs_clean['dir_mod/mod.rs'] = 'mod child;\n'
+    mod_rs_clean['dir_mod/child.rs'] = 'pub fn ok() {}\n'
+    assert declarations(mod_rs_clean) == rows, 'clean mod.rs -> sibling child.rs should pass audit'
+
+    # Nested inline-module declaration case: `#[cfg(test)] mod outer { mod inner; }` resolves
+    # relative to `<dir(F)>/outer/`, rejecting wrong-directory decoys and accepting the rustc path.
+    nested_inline_wrong = dict(sources)
+    nested_inline_wrong['lib.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    mod inner_probe;\n}\n'
+    nested_inline_wrong['inner_probe.rs'] = 'pub fn wrong_root() {}\n'
+    nested_inline_wrong['lib/outer_probe/inner_probe.rs'] = 'pub fn wrong_lib_dir() {}\n'
+    try:
+        declarations(nested_inline_wrong)
+    except ValueError as error:
+        assert 'lib.rs: external module outer_probe::inner_probe has no supplied audited source' in str(error), (
+            f'unexpected diagnostic for nested inline wrong-dir decoy: {error}'
+        )
+    else:
+        raise AssertionError('audit accepted nested inline module declaration via wrong directory')
+
+    nested_inline_clean = dict(sources)
+    nested_inline_clean['lib.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    mod inner_probe;\n}\n'
+    nested_inline_clean['outer_probe/inner_probe.rs'] = 'pub fn ok() {}\n'
+    assert declarations(nested_inline_clean) == rows, 'clean nested inline module declaration in lib.rs should pass audit'
+
+    nested_inline_pkg_wrong = dict(sources)
+    nested_inline_pkg_wrong['package.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    mod inner_probe;\n}\n'
+    nested_inline_pkg_wrong['outer_probe/inner_probe.rs'] = 'pub fn missing_package_dir() {}\n'
+    nested_inline_pkg_wrong['package/inner_probe.rs'] = 'pub fn missing_outer_dir() {}\n'
+    try:
+        declarations(nested_inline_pkg_wrong)
+    except ValueError as error:
+        assert 'package.rs: external module outer_probe::inner_probe has no supplied audited source' in str(error), (
+            f'unexpected diagnostic for nested inline package wrong-dir decoy: {error}'
+        )
+    else:
+        raise AssertionError('audit accepted nested inline module declaration in package.rs via wrong directory')
+
+    nested_inline_pkg_clean = dict(sources)
+    nested_inline_pkg_clean['package.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    mod inner_probe;\n}\n'
+    nested_inline_pkg_clean['package/outer_probe/inner_probe.rs'] = 'pub fn ok() {}\n'
+    assert declarations(nested_inline_pkg_clean) == rows, 'clean nested inline module declaration in package.rs should pass audit'
+
+    # Unconditional production modules ending in `_tests.rs` must still be audited, never skipped by suffix.
+    nested_leak = dict(sources)
+    nested_leak['package.rs'] += '\nmod fixture_tests;\n'
+    nested_leak['package/fixture_tests.rs'] = 'fn leak(pkg: &crate::package::Package) -> usize { pkg.entries.len() }\n'
+    try:
+        declarations(nested_leak)
+    except ValueError as error:
+        assert 'package/fixture_tests.rs::leak' in str(error), f'unexpected diagnostic for nested _tests.rs leak: {error}'
+    else:
+        raise AssertionError('audit skipped unconditional nested _tests.rs production module with undeclared consumption')
+
+    # Clean non-consuming unconditional nested `_tests.rs` module is audited and accepted.
+    nested_clean = dict(sources)
+    nested_clean['package.rs'] += '\nmod fixture_tests;\n'
+    nested_clean['package/fixture_tests.rs'] = 'pub(crate) fn helper() -> usize { 1 }\n'
+    assert declarations(nested_clean) == rows, 'clean unconditional nested _tests.rs module should pass audit'
+
+    # Removing `#[cfg(test)]` from an allowlisted test module must fail closed.
+    unconditional_test_mod = dict(sources)
+    replaced = unconditional_test_mod['lib.rs'].replace('#[cfg(test)]\nmod contract_tests;', 'mod contract_tests;', 1)
+    assert replaced != unconditional_test_mod['lib.rs'], 'expected #[cfg(test)] mod contract_tests in lib.rs'
+    unconditional_test_mod['lib.rs'] = replaced
+    try:
+        declarations(unconditional_test_mod)
+    except ValueError as error:
+        assert 'lib.rs: external module contract_tests' in str(error), f'unexpected diagnostic for unconditional contract_tests: {error}'
+    else:
+        raise AssertionError('audit accepted allowlisted test module declared unconditionally without #[cfg(test)]')
+
+
 def self_test(sources, rows, jobs=1, timings=False):
     artifact_self_test()
+    module_audit_self_test(sources, rows)
     mutations=checked_mutations()
     controls=checked_controls(sources)
     if jobs == 1:
@@ -1180,7 +1390,7 @@ def main():
     if args.no_verify != (args.shard is not None) or (args.shard is not None and (not args.self_test or args.check)):
         parser.error('--no-verify is only for --self-test --shard i/n workers without --check')
     root=Path(__file__).resolve().parents[1]
-    sources={p.name:p.read_text() for p in (root/'src').glob('*.rs')}
+    sources={p.relative_to(root/'src').as_posix():p.read_text() for p in sorted((root/'src').rglob('*.rs'))}
     start=time.perf_counter()
     if args.shard is not None:
         index, count=args.shard

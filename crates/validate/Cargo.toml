@@ -21,5 +21,7 @@ png = "0.18"
 rayon = { workspace = true }
 
 [dev-dependencies]
+litrs = "1"
+proc-macro2 = { version = "1", default-features = false }
 serde_json = { workspace = true }
 zip = { workspace = true }

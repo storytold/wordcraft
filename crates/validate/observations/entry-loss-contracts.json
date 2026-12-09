@@ -5,40 +5,54 @@
   "lib.rs::absence_suppressed": [
     "self . unknown_unreadable && matches ! (severity , Severity :: Corrupt | Severity :: Error) && contracts_generated :: PACKAGE_ABSENCE_RULES . contains (& rule)"
   ],
-  "lib.rs::has_unique_rels_owner": [
-    "pkg . entries_truncated || pkg . identity_incomplete || pkg . directory_truncated"
-  ],
-  "lib.rs::discovery_unavailable": [
-    "pkg . entries_truncated || pkg . identity_incomplete"
-  ],
-  "lib.rs::ownership_discovery_complete": [
-    "! pkg . entries_truncated && ! pkg . identity_incomplete && ! pkg . content_types . incomplete && ! (match package :: content_unavailable (pkg , \"[Content_Types].xml\") { Resolution :: One (unavailable) => unavailable , Resolution :: Absent => false , Resolution :: Unknown (_) => true , Resolution :: Ambiguous (_) => true , }) && ! pkg . rels . iter () . any (| rp | rp . incomplete)"
-  ],
-  "package.rs::load": [
-    "producer entries_truncated = zip . len () > limits . entries",
-    "entries_truncated",
-    "producer mut unknown_unreadable = false",
-    "unknown_unreadable = true",
+  "package/authority.rs::seal": [
     "unknown_unreadable |= directory_disagreement",
     "unknown_unreadable |= unexplained",
     "unknown_unreadable",
-    "! content_types_present && ! entries_truncated",
-    "! content_types_present && entries_truncated",
-    "! entries_truncated && ! unknown_unreadable && ! package_rels_unavailable && ! package_rels . is_some_and (| rp | rp . incomplete)",
-    "! entries_truncated && ! unknown_unreadable",
+    "entries_truncated",
+    "entries_truncated",
+    "unknown_unreadable",
     "entries_truncated",
     "unknown_unreadable"
   ],
-  "package.rs::canonical_entry": [
+  "package/authority.rs::part_ref_by_name_legacy": [
+    "! self . entries_truncated && ! self . identity_incomplete"
+  ],
+  "package/authority.rs::has_unique_rels_owner": [
+    "self . entries_truncated || self . identity_incomplete || self . directory_truncated"
+  ],
+  "package/authority.rs::discovery_unavailable": [
+    "self . entries_truncated || self . identity_incomplete"
+  ],
+  "package/authority.rs::ownership_discovery_complete": [
+    "! self . entries_truncated && ! self . identity_incomplete && ! self . content_types . incomplete && ! (match content_unavailable (self , \"[Content_Types].xml\") { Resolution :: One (unavailable) => unavailable , Resolution :: Absent => false , Resolution :: Unknown (_) => true , Resolution :: Ambiguous (_) => true , }) && ! self . rels . iter () . any (| rp | rp . incomplete)"
+  ],
+  "package/authority.rs::read_zip_entries": [
+    "producer entries_truncated = zip . len () > limits . entries",
+    "entries_truncated",
+    "producer mut unknown_unreadable = false",
+    "unknown_unreadable |= unnamed_error",
+    "entries_truncated",
+    "unknown_unreadable"
+  ],
+  "package/authority.rs::load_manifest_from_entries": [
+    "! content_types_present && ! entries_truncated",
+    "! content_types_present && entries_truncated"
+  ],
+  "package/authority.rs::resolve_roots": [
+    "! entries_truncated && ! unknown_unreadable && ! package_rels_unavailable && ! package_rels . is_some_and (| rp | rp . incomplete)",
+    "! entries_truncated && ! unknown_unreadable"
+  ],
+  "package/authority.rs::canonical_entry": [
     "! pkg . entries_truncated && ! pkg . identity_incomplete"
   ],
-  "package.rs::entry_by_name": [
+  "package/authority.rs::entry_by_name": [
     "! pkg . entries_truncated && ! pkg . identity_incomplete"
   ],
-  "package.rs::content_unavailable": [
+  "package/authority.rs::content_unavailable": [
     "! pkg . entries_truncated && ! pkg . identity_incomplete"
   ],
-  "package.rs::entry_point_profile": [
+  "package/authority.rs::entry_point_profile": [
     "! pkg . entries_truncated && ! pkg . identity_incomplete && (match content_unavailable (pkg , \"_rels/.rels\") { Resolution :: One (unavailable) => ! unavailable , Resolution :: Absent => true , Resolution :: Unknown (_) => false , Resolution :: Ambiguous (_) => false , }) && ! pkg . rels . iter () . any (| rp | rp . name . eq_ignore_ascii_case (\"_rels/.rels\") && rp . incomplete)"
   ]
 }

@@ -1,5 +1,6 @@
 //! Explicit document scopes and the bounded part graph used by owner-local joins.
-use crate::{Package, Resolution, package};
+use crate::package::authority::SealedPackage;
+use crate::{Resolution, package};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A normalized package identity; original entry names remain available for diagnostics.
@@ -46,10 +47,10 @@ pub(crate) enum Membership {
 }
 
 /// Root scopes do not depend on selecting a unique package glossary source.
-pub(crate) fn owner_scopes(pkg: &Package) -> Vec<OwnerContext> {
+pub(crate) fn owner_scopes(pkg: &SealedPackage) -> Vec<OwnerContext> {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.entries*1,type.BTreeSet*1,type.Vec*2";
+        collections: "type.BTreeSet*1,type.Vec*2";
         scope: "explicit nearest-story-root graph; each glossary-typed part is its own root; shared membership retained; Unowned and Unknown distinct";
         loss: "missing/truncated manifest or relationships; unavailable entry identity; graph traversal/fanout budget";
         fallback: "never substitute main for unreached references; incomplete discovery yields Unknown; only named package-registry consumers may admit unowned declarations";
@@ -57,19 +58,18 @@ pub(crate) fn owner_scopes(pkg: &Package) -> Vec<OwnerContext> {
     }
 
     let mut scopes = Vec::new();
-    if let Resolution::One(main) = &pkg.main {
-        scopes.push(OwnerContext::Main(main.clone()));
+    if let Resolution::One(main) = pkg.main_name() {
+        scopes.push(OwnerContext::Main(main.to_string()));
     }
-    if let Resolution::One(glossary) = &pkg.glossary
+    if let Resolution::One(glossary) = pkg.glossary_name()
         && !scopes.iter().any(|o| o.root().is_some_and(|r| r.eq_ignore_ascii_case(glossary)))
     {
-        scopes.push(OwnerContext::Glossary(glossary.clone()));
+        scopes.push(OwnerContext::Glossary(glossary.to_string()));
     }
     let roots: BTreeSet<_> = pkg
-        .entries
-        .iter()
-        .filter(|e| !e.is_dir && pkg.content_types.of(&e.name) == Some(package::GLOSSARY_CONTENT_TYPE))
-        .map(|e| e.name.clone())
+        .file_part_names()
+        .filter(|name| pkg.content_type_of_target_legacy(name) == Some(package::GLOSSARY_CONTENT_TYPE))
+        .map(str::to_string)
         .collect();
     for root in roots {
         if !scopes.iter().any(|o| o.root().is_some_and(|r| r.eq_ignore_ascii_case(&root))) {
@@ -91,15 +91,15 @@ pub(crate) struct PartGraph {
 }
 impl PartGraph {
     /// Traverse each context independently, stopping at every other story root.
-    pub(crate) fn new(pkg: &Package) -> Self {
+    pub(crate) fn new(pkg: &SealedPackage) -> Self {
         // Each glossary is independent: cap root-by-edge fanout as well as the package's input bytes.
         Self::with_budget(pkg, 200_000)
     }
     /// Bound traversal steps and queued edges; retain known memberships and mark unreached entries unknown on loss.
-    fn with_budget(pkg: &Package, mut remaining: usize) -> Self {
+    fn with_budget(pkg: &SealedPackage, mut remaining: usize) -> Self {
         observation_contract! {
             rules: "-";
-            collections: "field.entries*1,field.rels*2,type.BTreeMap*3,type.BTreeSet*2";
+            collections: "field.rels*1,type.BTreeMap*3,type.BTreeSet*2";
             scope: "explicit nearest-story-root graph; each glossary-typed part is its own root; shared membership retained; Unowned and Unknown distinct";
             loss: "missing/truncated manifest or relationships; unavailable entry identity; graph traversal/fanout budget";
             fallback: "never substitute main for unreached references; incomplete discovery yields Unknown; only named package-registry consumers may admit unowned declarations";
@@ -107,9 +107,9 @@ impl PartGraph {
         }
 
         let owners = owner_scopes(pkg);
-        let complete = crate::ownership_discovery_complete(pkg);
-        let names: BTreeMap<_, _> = pkg.entries.iter().filter(|e| !e.is_dir).map(|e| (PartId::new(&e.name), e.name.as_str())).collect();
-        let relationships: BTreeMap<_, _> = pkg.rels.iter().map(|rp| (PartId::new(&rp.name), rp)).collect();
+        let complete = pkg.ownership_discovery_complete();
+        let names: BTreeMap<_, _> = pkg.file_part_names().map(|name| (PartId::new(name), name)).collect();
+        let relationships: BTreeMap<_, _> = pkg.all_rels_legacy().iter().map(|rp| (PartId::new(&rp.name), rp)).collect();
         let mut memberships: BTreeMap<_, _> =
             names.keys().cloned().map(|id| (id, if complete { Membership::Unowned } else { Membership::Unknown })).collect();
         if owners == [OwnerContext::Fallback] {
@@ -281,20 +281,20 @@ impl PackageRegistryContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Acc;
     use crate::resolution_tests::common;
-    use crate::{Acc, package};
 
     #[test]
     fn package_registry_exception_never_grants_story_ownership() {
         let mut doc = common::Doc::minimal();
         doc.add_with_override("word/orphan.xml", common::CT_COMMENTS, format!(r#"<w:comments {}/>"#, common::NS));
-        let mut pkg = package::load(&doc.build(), &mut Acc::default()).unwrap();
+        let mut pkg = SealedPackage::open_and_seal(&doc.build(), &mut Acc::default()).unwrap();
         let graph = PartGraph::new(&pkg);
         assert!(graph.owners("word/orphan.xml").is_empty());
         assert!(!graph.unknown("word/orphan.xml"));
         assert_eq!(PackageRegistryContext::new(&graph).contexts("word/orphan.xml"), &[OwnerId(0)]);
         assert!(graph.owners("word/orphan.xml").is_empty());
-        pkg.entries_truncated = true;
+        pkg.test_set_entries_truncated(true);
         let graph = PartGraph::new(&pkg);
         assert!(graph.unknown("word/orphan.xml"));
         assert!(PackageRegistryContext::new(&graph).contexts("word/orphan.xml").is_empty());
@@ -303,7 +303,7 @@ mod tests {
     fn graph_budget_preserves_roots_without_manufacturing_unowned_membership() {
         let mut doc = common::Doc::minimal();
         doc.add_with_override("word/orphan.xml", common::CT_HEADER, format!(r#"<w:hdr {}><w:p/></w:hdr>"#, common::NS));
-        let pkg = package::load(&doc.build(), &mut Acc::default()).unwrap();
+        let pkg = SealedPackage::open_and_seal(&doc.build(), &mut Acc::default()).unwrap();
         let graph = PartGraph::with_budget(&pkg, 0);
         assert!(graph.budget_exhausted());
         assert_eq!(graph.owners("word/document.xml"), &[OwnerId(0)]);

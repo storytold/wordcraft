@@ -8,15 +8,15 @@ use common::{CT_STYLES, Doc, NS};
 
 #[test]
 fn empty_incomplete_discovery_is_unknown() {
-    let mut pkg = package::load(&Doc::minimal().build(), &mut Acc::with_limits(Limits::default())).unwrap();
-    assert!(matches!(owner_rel_part(&pkg, "word/document.xml", "styles"), Resolution::Absent));
-    pkg.entries_truncated = true;
-    assert!(matches!(owner_rel_part(&pkg, "word/document.xml", "styles"), Resolution::Unknown(_)));
-    assert!(matches!(find_by_type(&pkg, CT_STYLES), Resolution::Unknown(_)));
-    pkg.entries_truncated = false;
-    pkg.identity_incomplete = true;
-    assert!(matches!(owner_rel_part(&pkg, "word/document.xml", "styles"), Resolution::Unknown(_)));
-    assert!(matches!(find_by_type(&pkg, CT_STYLES), Resolution::Unknown(_)));
+    let mut pkg = SealedPackage::open_and_seal(&Doc::minimal().build(), &mut Acc::with_limits(Limits::default())).unwrap();
+    assert!(matches!(pkg.test_owner_rel_part_legacy("word/document.xml", "styles"), Resolution::Absent));
+    pkg.test_set_entries_truncated(true);
+    assert!(matches!(pkg.test_owner_rel_part_legacy("word/document.xml", "styles"), Resolution::Unknown(_)));
+    assert!(matches!(pkg.test_find_by_type_legacy(CT_STYLES), Resolution::Unknown(_)));
+    pkg.test_set_entries_truncated(false);
+    pkg.test_set_identity_incomplete(true);
+    assert!(matches!(pkg.test_owner_rel_part_legacy("word/document.xml", "styles"), Resolution::Unknown(_)));
+    assert!(matches!(pkg.test_find_by_type_legacy(CT_STYLES), Resolution::Unknown(_)));
 }
 
 #[test]
@@ -29,8 +29,8 @@ fn content_type_singletons_never_choose_by_zip_order() {
         if reverse {
             d.entries.reverse();
         }
-        let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
-        assert!(matches!(find_by_type(&pkg, CT_STYLES), Resolution::Ambiguous(_)));
+        let pkg = SealedPackage::open_and_seal(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+        assert!(matches!(pkg.test_find_by_type_legacy(CT_STYLES), Resolution::Ambiguous(_)));
     }
 }
 
@@ -38,9 +38,9 @@ fn content_type_singletons_never_choose_by_zip_order() {
 fn unreadable_root_discovery_never_establishes_absence() {
     let mut d = Doc::minimal();
     d.set("_rels/.rels", vec![0xff]);
-    let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
-    assert!(matches!(pkg.main, Resolution::Unknown(_)));
-    assert!(matches!(package::entry_point_profile(&pkg), Resolution::Unknown(_)));
+    let pkg = SealedPackage::open_and_seal(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+    assert!(matches!(pkg.main_name(), Resolution::Unknown(_)));
+    assert!(matches!(pkg.test_entry_point_profile(), Resolution::Unknown(_)));
 }
 
 /// R18/45: identity loss never erases a found prefix or establishes missing identity.
@@ -56,14 +56,13 @@ fn round18_entry_lookup_truth_table() {
             d.entries.reverse();
         }
         for (truncated, identity) in [(false, false), (true, false), (false, true), (true, true)] {
-            let mut pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
-            pkg.entries_truncated = truncated;
-            pkg.identity_incomplete = identity;
-            assert!(matches!(canonical_entry(&pkg, "/WORD/header.xml"), Resolution::One(n) if n == "word/Header.XML"));
-            assert!(matches!(entry_by_name(&pkg, "/WORD/header.xml"), Resolution::One(e) if e.name == "word/Header.XML"));
-            assert!(matches!(package::content_unavailable(&pkg, "word/Header.XML"), Resolution::One(false)));
-            let missing = canonical_entry(&pkg, "word/missing.xml");
-            let unavailable = package::content_unavailable(&pkg, "word/missing.xml");
+            let mut pkg = SealedPackage::open_and_seal(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+            pkg.test_set_entries_truncated(truncated);
+            pkg.test_set_identity_incomplete(identity);
+            assert!(matches!(pkg.test_canonical_entry("/WORD/header.xml"), Resolution::One(n) if n == "word/Header.XML"));
+            assert!(matches!(pkg.test_content_unavailable("/WORD/header.xml"), Resolution::One(false)));
+            let missing = pkg.test_canonical_entry("word/missing.xml");
+            let unavailable = pkg.test_content_unavailable("word/missing.xml");
             if truncated || identity {
                 assert!(matches!(missing, Resolution::Unknown(_)));
                 assert!(matches!(unavailable, Resolution::Unknown(_)));
@@ -72,15 +71,23 @@ fn round18_entry_lookup_truth_table() {
                 assert!(matches!(unavailable, Resolution::Absent));
             }
             // Positive role classification survives a truncated prefix.
-            assert_eq!(story_roles(&pkg).get("word/header.xml"), Some(&scan::PartRole::Story));
             let mut acc = Acc::with_limits(Limits::default());
-            let xml = check_xml(&pkg, &mut acc);
-            check_rels(&pkg, &xml, &mut acc);
+            pkg.with_context(&mut acc, |ctx| {
+                assert!(matches!(ctx.lookup_part_legacy("/WORD/header.xml"), Resolution::One(p) if ctx.part_name(p) == "word/Header.XML"));
+                let scope = ctx.transitional_scope().ok().unwrap();
+                let ct = ctx.content_types(scope);
+                assert_eq!(story_roles(ctx, ct).get("word/header.xml"), Some(&scan::PartRole::Story));
+                let xml = check_xml(ctx, scope).ok().unwrap();
+                let _ = check_rels(ctx, scope, &xml);
+            });
             assert!(!acc.finish().findings.iter().any(|f| f.rule == "REL-DANGLING"));
-            pkg.entries.retain(|e| !e.name.eq_ignore_ascii_case("word/Header.XML"));
+            pkg.test_remove_entry("word/Header.XML");
             let mut acc = Acc::with_limits(Limits::default());
-            let xml = check_xml(&pkg, &mut acc);
-            check_rels(&pkg, &xml, &mut acc);
+            pkg.with_context(&mut acc, |ctx| {
+                let scope = ctx.transitional_scope().ok().unwrap();
+                let xml = check_xml(ctx, scope).ok().unwrap();
+                let _ = check_rels(ctx, scope, &xml);
+            });
             assert_eq!(acc.finish().findings.iter().any(|f| f.rule == "REL-DANGLING"), !truncated && !identity);
         }
     }
@@ -90,12 +97,12 @@ fn round18_entry_lookup_truth_table() {
 #[test]
 fn round18_discovery_loss_polarity() {
     for (truncated, identity) in [(false, false), (true, false), (false, true)] {
-        let mut pkg = package::load(&Doc::minimal().build(), &mut Acc::with_limits(Limits::default())).unwrap();
-        pkg.entries_truncated = truncated;
-        pkg.identity_incomplete = identity;
-        assert_eq!(discovery_unavailable(&pkg, None), truncated || identity);
-        assert_eq!(discovery_unavailable(&pkg, Some("word/document.xml")), truncated || identity);
-        assert_eq!(ownership_discovery_complete(&pkg), !truncated && !identity);
+        let mut pkg = SealedPackage::open_and_seal(&Doc::minimal().build(), &mut Acc::with_limits(Limits::default())).unwrap();
+        pkg.test_set_entries_truncated(truncated);
+        pkg.test_set_identity_incomplete(identity);
+        assert_eq!(pkg.discovery_unavailable(None), truncated || identity);
+        assert_eq!(pkg.discovery_unavailable(Some("word/document.xml")), truncated || identity);
+        assert_eq!(pkg.ownership_discovery_complete(), !truncated && !identity);
     }
 }
 
@@ -111,23 +118,17 @@ fn round18_content_availability_sites() {
             if reverse {
                 d.entries.reverse();
             }
-            let mut pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+            let mut pkg = SealedPackage::open_and_seal(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
             match state {
                 "unavailable" => {
-                    let e = pkg.entries.iter_mut().find(|e| e.name == "[Content_Types].xml").unwrap();
-                    e.content_unavailable = true;
-                    e.decoded = None;
-                    pkg.content_types.incomplete = true;
+                    pkg.test_mark_content_types_unavailable();
                 }
                 "absent" | "unknown" => {
-                    pkg.entries.retain(|e| e.name != "[Content_Types].xml");
-                    pkg.content_types_present = false;
-                    pkg.entries_truncated = state == "unknown";
-                    pkg.content_types.incomplete = state == "unknown";
+                    pkg.test_remove_content_types(state == "unknown");
                 }
                 _ => {}
             }
-            let unavailable = package::content_unavailable(&pkg, "[Content_Types].xml");
+            let unavailable = pkg.test_content_unavailable("[Content_Types].xml");
             match state {
                 "readable" => assert!(matches!(unavailable, Resolution::One(false))),
                 "unavailable" => assert!(matches!(unavailable, Resolution::One(true))),
@@ -135,25 +136,41 @@ fn round18_content_availability_sites() {
                 _ => assert!(matches!(unavailable, Resolution::Unknown(_))),
             }
             let skip = matches!(state, "unavailable" | "unknown");
-            assert_eq!(discovery_unavailable(&pkg, None), skip, "2756/{state}");
-            assert_eq!(ownership_discovery_complete(&pkg), !skip, "2780/{state}");
+            assert_eq!(pkg.discovery_unavailable(None), skip, "2756/{state}");
+            assert_eq!(pkg.ownership_discovery_complete(), !skip, "2780/{state}");
             let mut acc = Acc::with_limits(Limits::default());
-            check_content_types(&pkg, &mut acc);
+            let xml = pkg.with_context(&mut acc, |ctx| {
+                let scope = ctx.transitional_scope().ok().unwrap();
+                let _ = check_content_types(ctx, scope);
+                assert_eq!(ctx.limits().facts, Limits::default().facts);
+                check_xml(ctx, scope).ok().unwrap()
+            });
             assert_eq!(acc.checks.contains(&"CT-UNDECLARED"), state == "readable", "905/{state}");
-            let xml = check_xml(&pkg, &mut acc);
             let mut acc = Acc::with_limits(Limits::default());
-            check_typed_image_refs(&pkg, &xml.references(), &mut acc);
+            pkg.with_context(&mut acc, |ctx| {
+                let scope = ctx.transitional_scope().ok().unwrap();
+                let _ = check_typed_image_refs(ctx, scope, &xml.references());
+            });
             assert_eq!(acc.findings.iter().any(|f| f.rule == "REL-TYPED"), !skip, "2034/{state}");
             let mut acc = Acc::with_limits(Limits::default());
-            check_typed_targets(&pkg, &mut acc);
+            pkg.with_context(&mut acc, |ctx| {
+                let scope = ctx.transitional_scope().ok().unwrap();
+                let _ = check_typed_targets(ctx, scope);
+            });
             assert_eq!(acc.findings.iter().any(|f| f.rule == "REL-TYPED"), !skip, "2097/{state}");
             // Site 3650's manifest-driven note belongs to the explicit no-owner fallback.
-            pkg.main = Resolution::Absent;
-            pkg.glossary = Resolution::Absent;
+            pkg.test_set_main(Resolution::Absent);
+            pkg.test_set_glossary(Resolution::Absent);
             let mut acc = Acc::with_limits(Limits::default());
-            let xml = check_xml(&pkg, &mut acc);
+            let xml = pkg.with_context(&mut acc, |ctx| {
+                let scope = ctx.transitional_scope().ok().unwrap();
+                check_xml(ctx, scope).ok().unwrap()
+            });
             let mut acc = Acc::with_limits(Limits::default());
-            check_custom_xml(&pkg, &xml, &mut acc);
+            pkg.with_context(&mut acc, |ctx| {
+                let scope = ctx.transitional_scope().ok().unwrap();
+                let _ = check_custom_xml(ctx, scope, &xml);
+            });
             assert!(!acc.findings.iter().any(|f| f.rule == "CUSTOMXML-SCHEMA"), "3650/{state}");
             assert_eq!(
                 acc.coverage.iter().any(|n| n.contains("custom XML schema references were not checked")),
@@ -178,11 +195,11 @@ fn round18_archive_prefix_permutations() {
         assert_eq!(serde_json::to_vec(&validate_bytes(&d.build())).unwrap(), complete);
         for cap in 0..=entries.len() {
             let mut acc = Acc::with_limits(Limits { entries: cap, ..Limits::default() });
-            let pkg = package::load(&d.build(), &mut acc).unwrap();
+            let pkg = SealedPackage::open_and_seal(&d.build(), &mut acc).unwrap();
             let examined = d.entries.iter().take(cap).any(|(name, _)| name == "word/header.xml");
-            assert_eq!(matches!(canonical_entry(&pkg, "word/header.xml"), Resolution::One(_)), examined);
+            assert_eq!(matches!(pkg.test_canonical_entry("word/header.xml"), Resolution::One(_)), examined);
             if !examined {
-                assert!(matches!(canonical_entry(&pkg, "word/header.xml"), Resolution::Unknown(_)));
+                assert!(matches!(pkg.test_canonical_entry("word/header.xml"), Resolution::Unknown(_)));
             }
             let report = validate_bytes_limited(&d.build(), Limits { entries: cap, ..Limits::default() });
             assert!(!report.findings.iter().any(|f| f.rule == "REL-DANGLING"), "shift={shift}/cap={cap}: {report:?}");
@@ -199,15 +216,21 @@ fn round18_typed_finding_display_polarity() {
         d.set_doc_rels(
             r#"<Relationship Id="c" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="mixed.xml"/>"#,
         );
-        let mut pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+        let mut pkg = SealedPackage::open_and_seal(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
         if state != "found" {
-            pkg.entries.retain(|e| e.name != "word/Mixed.XML");
+            pkg.test_remove_entry("word/Mixed.XML");
         }
-        pkg.entries_truncated = state == "unknown";
+        pkg.test_set_entries_truncated(state == "unknown");
         let mut acc = Acc::with_limits(Limits::default());
-        let xml = check_xml(&pkg, &mut acc);
+        let xml = pkg.with_context(&mut acc, |ctx| {
+            let scope = ctx.transitional_scope().ok().unwrap();
+            check_xml(ctx, scope).ok().unwrap()
+        });
         let mut acc = Acc::with_limits(Limits::default());
-        check_typed_content(&pkg, &xml, &mut acc);
+        pkg.with_context(&mut acc, |ctx| {
+            let scope = ctx.transitional_scope().ok().unwrap();
+            let _ = check_typed_content(ctx, scope, &xml);
+        });
         let report = acc.finish();
         let finding = report.findings.iter().find(|f| f.rule == "CT-MISMATCH").unwrap();
         assert_eq!(finding.part.as_deref(), Some(if state == "found" { "word/Mixed.XML" } else { "word/mixed.xml" }), "{state}");
@@ -244,15 +267,21 @@ fn rel_typed_preserves_proven_mismatches_under_unknown_unreadable() {
   <Relationship Id="rImgNoCt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="img_missing.undeclared"/>
 "#,
     );
-    let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+    let pkg = SealedPackage::open_and_seal(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
     let mut scan_acc = Acc::with_limits(Limits::default());
-    let xml = check_xml(&pkg, &mut scan_acc);
+    let xml = pkg.with_context(&mut scan_acc, |ctx| {
+        let scope = ctx.transitional_scope().ok().unwrap();
+        check_xml(ctx, scope).ok().unwrap()
+    });
 
     let mut acc = Acc::with_limits(Limits::default());
     acc.set_unknown_unreadable();
-    check_typed_targets(&pkg, &mut acc);
-    let image_refs: Vec<(String, Vec<RefFact>)> = xml.parts.values().map(|p| (p.name.clone(), p.references.prefix().to_vec())).collect();
-    check_typed_image_refs(&pkg, &image_refs, &mut acc);
+    pkg.with_context(&mut acc, |ctx| {
+        let scope = ctx.transitional_scope().ok().unwrap();
+        let _ = check_typed_targets(ctx, scope);
+        let image_refs: Vec<(String, Vec<RefFact>)> = xml.parts.values().map(|p| (p.name.clone(), p.references.prefix().to_vec())).collect();
+        let _ = check_typed_image_refs(ctx, scope, &image_refs);
+    });
     let report = acc.finish();
 
     let messages: Vec<&str> = report.findings.iter().filter(|f| f.rule == "REL-TYPED").map(|f| f.message.as_str()).collect();
@@ -326,7 +355,7 @@ fn failed_decompression_counts_partial_bytes_against_total_budget() {
     raw[pos] = b'Z';
 
     let mut acc = Acc::with_limits(Limits { part_bytes: 500, total_bytes: 500, ..Limits::default() });
-    let _ = package::load(&raw, &mut acc);
+    let _ = SealedPackage::open_and_seal(&raw, &mut acc);
     let report = acc.finish();
     assert!(report.coverage_notes.iter().any(|n| n.contains("could not be decompressed")), "expected bad entry decompression note: {report:?}");
     assert!(report.coverage_notes.iter().any(|n| n.contains("total limit")), "expected total budget enforcement after partial read: {report:?}");

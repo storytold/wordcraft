@@ -58,8 +58,8 @@ fn fixture(a: Option<&str>, b: Option<&str>, reverse: bool, second: bool) -> Doc
     d
 }
 
-fn loaded(d: &Doc) -> Package {
-    package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap()
+fn loaded(d: &Doc) -> SealedPackage {
+    SealedPackage::open_and_seal(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap()
 }
 
 fn no_false_joins(report: &Report) {
@@ -95,8 +95,8 @@ fn mb3_two_strict_glossaries_are_ambiguous_in_both_zip_orders() {
         let d = fixture(Some(STRICT), Some(STRICT), reverse, true);
         ambiguous(&validate_bytes(&d.build()));
         let pkg = loaded(&d);
-        assert!(!matches!(pkg.glossary, Resolution::One(_)));
-        assert!(pkg.roots_ambiguous);
+        assert!(!matches!(pkg.glossary_name(), Resolution::One(_)));
+        assert!(pkg.roots_ambiguous());
     }
 }
 
@@ -117,7 +117,7 @@ fn glossary_typed_parts_are_excluded_from_main_traversal_and_fallback() {
         for reverse in [false, true] {
             let mut pkg = loaded(&fixture(Some(OFFICIAL), kind, reverse, true));
             for incomplete in [false, true] {
-                pkg.entries_truncated = incomplete;
+                pkg.test_set_entries_truncated(incomplete);
                 let map = owner_index_map(&pkg);
                 assert_eq!(part_owners(&map, "word/glossary/document.xml"), &[OwnerId(1)]);
                 assert_eq!(part_owners(&map, "word/g2/document.xml"), &[OwnerId(2)], "{map:?}");
@@ -140,8 +140,8 @@ fn single_glossary_fallback_and_official_selection_preserve_m1_m2() {
             assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
             let pkg = loaded(&d);
             assert_eq!(
-                (match &pkg.glossary {
-                    Resolution::One(name) => Some(name.as_str()),
+                (match pkg.glossary_name() {
+                    Resolution::One(name) => Some(name),
                     Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
                 }),
                 Some("word/glossary/document.xml")
@@ -165,10 +165,10 @@ fn no_main_single_glossary_fallback_remains_the_primary_glossary_owner() {
         d.remove("_rels/.rels");
         d.remove("word/document.xml");
         let pkg = loaded(&d);
-        assert!(!matches!(pkg.main, Resolution::One(_)));
+        assert!(!matches!(pkg.main_name(), Resolution::One(_)));
         assert_eq!(
-            (match &pkg.glossary {
-                Resolution::One(name) => Some(name.as_str()),
+            (match pkg.glossary_name() {
+                Resolution::One(name) => Some(name),
                 Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
             }),
             Some("word/glossary/document.xml")
@@ -194,12 +194,12 @@ fn no_main_multiple_fallback_glossaries_have_no_owner_anchor() {
         d.remove("_rels/.rels");
         d.remove("word/document.xml");
         let pkg = loaded(&d);
-        assert!(!matches!(pkg.main, Resolution::One(_)));
-        assert!(!matches!(pkg.glossary, Resolution::One(_)));
-        assert!(pkg.roots_ambiguous);
+        assert!(!matches!(pkg.main_name(), Resolution::One(_)));
+        assert!(!matches!(pkg.glossary_name(), Resolution::One(_)));
+        assert!(pkg.roots_ambiguous());
         let map = owner_index_map(&pkg);
         for part in ["word/glossary/document.xml", "word/g2/document.xml"] {
-            let index = owner_scopes(&pkg).iter().position(|o| o.root() == Some(part)).unwrap();
+            let index = ownership::owner_scopes(&pkg).iter().position(|o| o.root() == Some(part)).unwrap();
             assert_eq!(part_owners(&map, part), &[OwnerId(index)], "{map:?}");
         }
         let report = validate_bytes(&d.build());
