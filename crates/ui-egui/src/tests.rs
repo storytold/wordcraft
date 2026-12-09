@@ -2706,16 +2706,26 @@ fn host_saves_go_back_to_the_opened_file() {
     assert!(got.iter().all(|(_, _, len)| *len > 0));
 }
 
-/// A Markdown file goes back as Markdown, which doesn't keep everything: the document stays
-/// unsaved, as on the desktop.
+/// Save of a file in a format that doesn't keep everything never goes back over the opened
+/// file with a lossy export: it is Save As to a new .docx, which the document then is (#8349).
+/// A .docx still saves in place.
 #[test]
-fn host_save_of_markdown_keeps_its_format_and_stays_unsaved() {
+fn host_save_of_a_lossy_format_is_save_as_to_docx() {
+    for opened in ["notes.md", "notes.txt", "notes.html"] {
+        let (mut a, got) = host_app(false);
+        host_open(&mut a, opened);
+        a.execute("file.save", json!({})).unwrap();
+        a.settle_saves();
+        let (name, save_as) = got.borrow().first().map(|(n, s, _)| (n.clone(), *s)).unwrap();
+        assert!(name != opened && keeps_everything(&name), "{opened}: saved as {name}");
+        assert!(save_as, "{opened}: a new file, not an overwrite");
+        assert!(!a.session.dirty, "{opened}");
+        assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new(&name)), "{opened}");
+    }
     let (mut a, got) = host_app(false);
-    host_open(&mut a, "notes.md");
+    host_open(&mut a, "report.docx");
     a.execute("file.save", json!({})).unwrap();
-    assert_eq!(got.borrow().first().map(|(n, s, _)| (n.as_str(), *s)), Some(("notes.md", false)));
-    assert!(a.session.dirty);
-    assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("notes.md")));
+    assert_eq!(got.borrow().first().map(|(n, s, _)| (n.as_str(), *s)), Some(("report.docx", false)));
 }
 
 /// An import-only Word 97–2003 file is saved as a .docx, never back over itself (#2445). The
