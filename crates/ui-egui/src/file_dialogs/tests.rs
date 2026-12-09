@@ -111,6 +111,8 @@ fn text_from_file_pick_respects_document_identity_and_protection() {
     assert_eq!(a.poll_file_dialog().unwrap().unwrap()["cancelled"], true);
     assert_eq!(a.session.doc, replacement);
     assert!(!a.session.can_undo());
+    let msg = a.status_msg.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+    assert!(msg.contains("document changed"), "the status bar says why nothing was inserted: {msg:?}");
 
     a.run("review.restrict", json!({"mode": "readOnly"})).unwrap();
     assert!(a.run("insert.textFromFile", json!({})).is_err());

@@ -249,6 +249,7 @@ impl WordApp {
             AfterPick::TextFromFile { document } => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 if !self.has_document() || self.session.document_id() != document {
+                    self.status(tl!("The document changed while choosing the file, so its text was not inserted."));
                     return Ok(json!({"cancelled": true}));
                 }
                 self.run("insert.textFromFile", json!({"path": path}))
