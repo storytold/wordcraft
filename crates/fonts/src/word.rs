@@ -895,14 +895,14 @@ pub fn line_metrics(face: &crate::FontFace) -> (f64, f64) {
 mod tests {
     use super::*;
 
-    /// Built with craft-fonts' Latin manifest, the metric-compatible Office substitutes are
-    /// embedded, so a Calibri or Cambria document wraps as in Word without any installed font.
+    /// Built with craft-fonts' Latin manifest, each Office substitute is in the metric-twin table
+    /// and embedded in its four styles, and Calibri and Cambria resolve to Carlito and Caladea
+    /// with no system fonts. It measures no wrapping or line height. `build.rs` sets
+    /// `craft_latin_manifest` when a native build read the manifest, so a family missing from it
+    /// fails here; the test is ignored only in a build without the manifest.
     #[test]
+    #[cfg_attr(not(craft_latin_manifest), ignore = "built without craft-fonts' Latin manifest (set CRAFT_FONTS_DIR to a recent checkout)")]
     fn embedded_office_substitutes_stand_in_without_system_fonts() {
-        if !crate::CRAFT_FONTS.iter().any(|f| f.family == "Carlito") {
-            eprintln!("skipped: built without craft-fonts' Latin manifest (set CRAFT_FONTS_DIR to a recent checkout)");
-            return;
-        }
         let db = FontDb::with_font_dirs(Vec::new());
         db.set_system_fallback(false);
         for (office, open) in [

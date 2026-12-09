@@ -12,6 +12,10 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo::rerun-if-env-changed=CRAFT_FONTS_DIR");
     println!("cargo::rerun-if-env-changed=CRAFT_FONTS_REQUIRED");
+    // Set for a native build that read craft-fonts' Latin manifest: its tests then check every
+    // Office substitute, rather than inferring the manifest from one embedded family.
+    println!("cargo::rustc-check-cfg=cfg(craft_latin_manifest)");
+    let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32");
     let mut src = String::from("pub static CRAFT_FONTS: &[CraftFont] = &[\n");
     if let Some(dir) = std::env::var_os("CRAFT_FONTS_DIR").map(PathBuf::from) {
         match craft_fonts(&dir) {
@@ -19,12 +23,16 @@ fn main() {
                 src.push_str(&entries);
                 // The metric-compatible Office substitutes, from the opt-in Latin manifest.
                 match office_substitutes(&dir) {
-                    Ok(latin) => src.push_str(&latin),
+                    Ok(latin) => {
+                        if !wasm {
+                            println!("cargo::rustc-cfg=craft_latin_manifest");
+                        }
+                        src.push_str(&latin);
+                    }
                     Err(e) => println!("cargo::warning=building without the Office substitute fonts: {e}"),
                 }
                 // Each CJK interface language needs its own face: without the Chinese one, Chinese
                 // menus fall back to the Japanese face and show boxes for simplified hanzi (#241).
-                let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32");
                 if std::env::var_os("CRAFT_FONTS_REQUIRED").is_some() && !wasm {
                     for s in REQUIRED_SCRIPTS.iter().filter(|s| !covered.iter().any(|c| c == *s)) {
                         println!("cargo::error=CRAFT_FONTS_DIR={}: no {s} font in fonts/manifest.txt (craft-fonts too old?)", dir.display());
