@@ -586,6 +586,8 @@ impl<'e> Breaker<'e> {
             && ex.obj_asc + ex.obj_desc > 0.0
             && c1 >= self.n
             && !ends_in_break
+            // An exact line's height is set: a taller mark would only push the picture up in it.
+            && !matches!(rp.line_spacing, LineSpacing::Exactly(_))
             && let Some(st) = pl.styles.get(self.mark_style as usize)
         {
             // The mark's font is a floor for the line, not what multiple spacing adds its share

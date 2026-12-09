@@ -19786,6 +19786,27 @@ fn a_line_of_only_pictures_takes_its_paragraph_marks_height() {
     assert!((h - 18.0).abs() < 0.01 && (base - 18.0).abs() < 0.01, "a smaller mark: line {h}, baseline {base}");
 }
 
+/// With exact spacing the line's height is set, and a paragraph mark taller than the picture
+/// leaves the picture where a small mark does: it isn't pushed up into the line above.
+#[test]
+fn an_exact_line_of_only_pictures_ignores_its_paragraph_marks_height() {
+    use wordcraft_doc::props::LineSpacing;
+    let line_of = |mark: Option<f32>| {
+        let mut d = Document::from_text("");
+        if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(0).map(std::sync::Arc::make_mut) {
+            p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+            p.mark.size = mark;
+            p.insert_object(0, picture(60.0, 18.0, Default::default()), &Default::default()).unwrap();
+        }
+        let l = lay(&d);
+        let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!() };
+        (para.lines[0].height, para.lines[0].baseline - para.lines[0].top)
+    };
+    let (small, big) = (line_of(None), line_of(Some(40.0)));
+    assert!((small.0 - 20.0).abs() < 0.01 && (big.0 - 20.0).abs() < 0.01, "{small:?} {big:?}");
+    assert!((small.1 - big.1).abs() < 0.01, "baseline with a default mark {}, with a 40 pt mark {}", small.1, big.1);
+}
+
 /// A picture followed by a line break at the paragraph's end keeps the picture's height: the
 /// mark takes the line after the break, so a mark taller than the picture is counted once.
 #[test]
