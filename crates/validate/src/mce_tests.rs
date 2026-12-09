@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use quick_xml::{
     Error as XmlError,
-    events::Event,
+    events::{Event, attributes::AttrError},
     name::{Namespace, NamespaceError, QName, ResolveResult},
 };
 
@@ -1944,6 +1944,73 @@ fn projector_rejects_missing_whitespace_between_attributes() {
     );
     assert_eq!(
         project(&control).expect("whitespace-separated attributes control"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Empty(NS_W.to_string(), "ok".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn projector_rejects_duplicate_attributes_by_expanded_name() {
+    // (i) Skipped tag inside a rejected Choice binding p and q to the same URI with both p:id and
+    // q:id must error with InvalidAttr(Duplicated) instead of projecting Fallback + clean EOF,
+    // without leaking local xmlns bindings.
+    let skipped_same_uri = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:outer="urn:outer"><mc:AlternateContent><mc:Choice Requires="mac"><x xmlns:outer="urn:leak" xmlns:p="urn:a" xmlns:q="urn:a" p:id="1" q:id="2"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let mut p_skip = MceProjector::new(&skipped_same_uri);
+    assert!(matches!(p_skip.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(
+        matches!(p_skip.next_event(), Err(XmlError::InvalidAttr(AttrError::Duplicated(_, _)))),
+        "skipped tag with p:id and q:id bound to same URI must reject expanded-name duplicate"
+    );
+    assert!(p_skip.budget_exceeded().is_none());
+    assert_eq!(resolve_element(p_skip.resolver(), QName(b"outer:x")).0, ResolveResult::Bound(Namespace(b"urn:outer")));
+    assert!(matches!(p_skip.next_event().expect("fused eof"), ProjectedEvent::Event(Event::Eof)));
+
+    // Additional same-URI duplicate shapes: 3+ prefixed attrs (HashMap path), trailing xmlns
+    // declarations after the attrs, inherited + local alias binding, and projected (non-skipped) tag.
+    let skipped_third_dup = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><x xmlns:p="urn:a" xmlns:q="urn:a" p:other="0" p:id="1" q:id="2"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let trailing_xmlns = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><x p:id="1" q:id="2" xmlns:p="urn:a" xmlns:q="urn:a"/></mc:Choice></mc:AlternateContent></w:p>"#
+    );
+    let inherited_alias = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="urn:a"><mc:AlternateContent><mc:Choice Requires="mac"><x xmlns:q="urn:a" p:id="1" q:id="2"/></mc:Choice></mc:AlternateContent></w:p>"#
+    );
+    let projected_same_uri = format!(r#"<w:p xmlns:w="{NS_W}" xmlns:p="urn:a" xmlns:q="urn:a" p:id="1" q:id="2"/>"#);
+    for (label, xml) in [
+        ("skipped 3+ attrs", skipped_third_dup),
+        ("trailing xmlns", trailing_xmlns),
+        ("inherited alias", inherited_alias),
+        ("projected tag", projected_same_uri),
+    ] {
+        let mut p = MceProjector::new(&xml);
+        let mut saw_dup = false;
+        loop {
+            match p.next_event() {
+                Err(XmlError::InvalidAttr(AttrError::Duplicated(_, _))) => {
+                    saw_dup = true;
+                    break;
+                }
+                Err(other) => panic!("{label}: expected InvalidAttr(Duplicated), got {other}"),
+                Ok(ProjectedEvent::Event(Event::Eof)) => break,
+                Ok(_) => {}
+            }
+        }
+        assert!(saw_dup, "{label} must reject duplicate ordinary attributes by expanded name");
+    }
+
+    // (ii) Control: equal local names under DIFFERENT URIs, unprefixed + prefixed under matching
+    // default namespace, and same-URI aliases with distinct local names all remain legal.
+    let control = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><x xmlns:p="urn:a" xmlns:q="urn:b" p:id="1" q:id="2"/></mc:Choice><mc:Fallback><w:ok xmlns="urn:a" xmlns:p="urn:a" xmlns:q="urn:b" xmlns:r="urn:a" id="0" p:id="1" q:id="2" r:other="3"/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    assert_eq!(
+        project(&control).expect("distinct-URI and non-duplicate controls"),
         vec![
             Step::Start(NS_W.to_string(), "p".to_string()),
             Step::Empty(NS_W.to_string(), "ok".to_string()),
