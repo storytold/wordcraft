@@ -1,0 +1,1886 @@
+//! The two heading clean-up tools ported from the user's Word VBA template:
+//! `tools.applyHeadingStyles` reads a manual numbering prefix at the start of each paragraph and
+//! puts the document's own heading style on it; `tools.cleanManualNumbering` removes such a prefix
+//! only from paragraphs that are headings or carry automatic numbering. Both are document-wide and
+//! deliberately conservative: tables, fields, TOC paragraphs and ordinary body numbering are left
+//! alone.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Value, json};
+use wordcraft_doc::para::InlineObject;
+use wordcraft_doc::props::ParaProps;
+use wordcraft_doc::{Path, Pos, StoryRef, StyleKind};
+
+use crate::{CmdError, CmdResult, CommandSpec, Session};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Prefix {
+    /// UTF-8 byte length of the prefix, including trailing spaces.
+    bytes: usize,
+    /// `None` means a recognised single-number prefix such as `1、` that is not a heading.
+    level: Option<u8>,
+    /// Index into `FORM_NAMES` for the report.
+    form: u8,
+}
+
+const FORM_NAMES: [&str; 15] = [
+    "",
+    "第X章/第X篇/第X部分",
+    "第X节",
+    "（一）括号中文编号",
+    "（1）括号数字编号",
+    "一、中文数字+顿号",
+    "X.Y（两段数字）",
+    "X.Y.Z（三段数字）",
+    "X.Y.Z.W（四段数字）",
+    "五段数字编号",
+    "六段数字编号",
+    "七段数字编号",
+    "八段数字编号",
+    "九段数字编号",
+    "1、/1.（单段数字）",
+];
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        CommandSpec::new("tools.applyHeadingStyles", "Apply Heading Styles", "View › Macros", apply_heading_styles)
+            .params("{map?: [{styleId, target}]} → {newHeadings, releveled, unchanged, setBody, skipped, forms}"),
+        CommandSpec::new(
+            "tools.previewHeadingStyleMap",
+            "Preview Heading Style Map",
+            "View › Macros",
+            preview_heading_style_map,
+        )
+        .params("{} → {styles: [{id, name, count, suggested, reason, sample}], headingLevels}")
+        .pure(),
+        CommandSpec::new("tools.cleanManualNumbering", "Clean Manual Numbering", "View › Macros", clean_manual_numbering)
+            .params("{} → {cleaned, checked, skipped, forms}"),
+    ]
+}
+
+/// A target in the style-mapping dialog. `keep` is the default so cover/title styles are never
+/// auto-demoted; `body` is only chosen explicitly by the user.
+const TARGET_KEEP: &str = "keep";
+const TARGET_BODY: &str = "body";
+
+fn target_heading(level: u8) -> String {
+    format!("h{level}")
+}
+
+/// Parse a heading level from a style name/id such as `标题 2`, `标题2`, `Heading 3`, `Heading3`.
+/// Uses "contains" semantics like the VBA `InStr`, so `封面标题` is *not* a heading (no number).
+fn heading_level_in_name(name: &str) -> Option<u8> {
+    let lower = name.to_ascii_lowercase();
+    for token in ["标题", "heading"] {
+        let mut start = 0;
+        while let Some(at) = lower[start..].find(token) {
+            let mut i = start + at + token.len();
+            let bytes = lower.as_bytes();
+            while i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+            if i < bytes.len() && (b'1'..=b'9').contains(&bytes[i]) {
+                // Read the whole numeric run. A name like `Custom Heading 10` resolves to an
+                // outline level elsewhere (e.g. 2); the first digit alone would wrongly suggest
+                // h1. A level is only a single digit 1-9; anything with a trailing digit falls
+                // through so the real outline level is used. `Heading 4 Mark` stays valid.
+                let mut end = i;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end == i + 1 {
+                    return Some(bytes[i] - b'0');
+                }
+            }
+            start += at + token.len();
+            if start >= lower.len() {
+                break;
+            }
+        }
+    }
+    None
+}
+
+/// The style a paragraph directly carries, falling back to its resolved style.
+fn paragraph_style_id(s: &Session, p: &wordcraft_doc::Paragraph) -> String {
+    p.props
+        .style
+        .clone()
+        .unwrap_or_else(|| s.doc.styles.resolve_para(&p.props).style.clone())
+}
+
+/// Ids a submitted map may legitimately name: every style in the sheet plus the ids preview can
+/// actually emit for body paragraphs. A valid partial map may omit any of them; a misspelled id
+/// must be rejected instead of silently falling through to prefix-based promotion (#10126 review).
+fn source_style_ids(s: &Session) -> BTreeSet<String> {
+    let mut ids: BTreeSet<String> = s.doc.styles.styles.iter().map(|st| st.id.clone()).collect();
+    ids.insert("Normal".to_string());
+    for path in s.doc.para_paths(StoryRef::Body) {
+        if let Some(p) = s.doc.para(StoryRef::Body, &path) {
+            ids.insert(paragraph_style_id(s, p));
+        }
+    }
+    ids
+}
+
+fn form_counts() -> Value {
+    json!(FORM_NAMES.iter().skip(1).map(|name| (name.to_string(), json!(0))).collect::<serde_json::Map<_, _>>())
+}
+
+fn bump(forms: &mut Value, form: u8) {
+    if let Some(name) = FORM_NAMES.get(form as usize) {
+        if let Some(v) = forms.get_mut(*name) {
+            *v = json!(v.as_u64().unwrap_or(0) + 1);
+        }
+    }
+}
+
+/// Spacing accepted between a manual number and its title. This is deliberately the full Unicode
+/// horizontal-space family (plus the legacy vertical tab) rather than a hand-picked subset: the
+/// title boundary and the value-suffix scan must agree on what counts as spacing, so a suffix can
+/// never hide behind a space the boundary check did not recognise (#10126 round-10 review).
+fn is_prefix_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}' | '\u{000B}' | '\u{0020}' | '\u{00A0}' | '\u{1680}'
+            | '\u{2000}' | '\u{2001}' | '\u{2002}' | '\u{2003}' | '\u{2004}'
+            | '\u{2005}' | '\u{2006}' | '\u{2007}' | '\u{2008}' | '\u{2009}'
+            | '\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+fn is_digit(c: char) -> bool {
+    c.is_ascii_digit() || ('０'..='９').contains(&c)
+}
+
+fn is_chinese_numeral(c: char) -> bool {
+    matches!(c, '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百')
+}
+
+/// A CJK ideograph can begin a heading title right after a manual number (`1.1范围`).
+fn is_cjk_ideograph(c: char) -> bool {
+    ('\u{3400}'..='\u{4DBF}').contains(&c)
+        || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+        || ('\u{F900}'..='\u{FAFF}').contains(&c)
+}
+
+/// Whether a character can follow a dotted heading number and still start a title. Spacing and
+/// a CJK ideograph do; value suffixes such as `%`, Latin letters and further digits do not —
+/// `1.1% growth` is a percentage, not a numbered heading, and stripping `1.1` leaves `% growth`.
+fn is_heading_prefix_boundary(c: char) -> bool {
+    is_prefix_space(c) || is_cjk_ideograph(c)
+}
+
+/// A percent-like character is a value suffix, not a heading title. A Latin letter or a CJK word
+/// after the optional spacing can start a title (`1.1 Scope`, `1.1范围`), but `1.1 % growth` is a
+/// measurement: stripping `1.1 ` would leave a dangling `% growth` (#10126 review).
+fn is_value_suffix(c: char) -> bool {
+    matches!(c, '%' | '％' | '‰' | '‱')
+}
+
+/// First title character after a prefix's optional trailing spacing, or `None` when the number is
+/// followed by a value suffix. Shared by every prefix form, and uses the same spacing rule as the
+/// title-boundary check so no delimiter can be accepted on one side but stop the suffix scan on
+/// the other (#10126 round-10 review).
+fn title_after_prefix_spaces(chars: &[char], at: usize) -> Option<usize> {
+    let at = skip_spaces(chars, at);
+    (!chars.get(at).copied().is_some_and(is_value_suffix)).then_some(at)
+}
+
+fn skip_spaces(chars: &[char], mut i: usize) -> usize {
+    while i < chars.len() && is_prefix_space(chars[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn byte_at(chars: &[char], text: &str, at: usize) -> usize {
+    if at >= chars.len() {
+        text.len()
+    } else {
+        text.char_indices().nth(at).map_or(text.len(), |(b, _)| b)
+    }
+}
+
+/// Recognise the same manual prefixes as the VBA template. A prefix may have leading spaces and
+/// trailing spaces; both are part of what `cleanManualNumbering` removes.
+fn parse_prefix(text: &str) -> Option<Prefix> {
+    let chars: Vec<char> = text.chars().collect();
+    let i = skip_spaces(&chars, 0);
+    if i >= chars.len() {
+        return None;
+    }
+    let make = |end: usize, level: Option<u8>, form: u8| -> Option<Prefix> {
+        let title = title_after_prefix_spaces(&chars, end)?;
+        Some(Prefix { bytes: byte_at(&chars, text, title), level, form })
+    };
+
+    // 第X章 / 第X篇 / 第X部分 → 1；第X节 → 2.
+    if chars[i] == '第' {
+        let mut j = i + 1;
+        while j < chars.len() && (is_digit(chars[j]) || is_chinese_numeral(chars[j])) {
+            j += 1;
+        }
+        if j > i + 1 {
+            if j + 1 < chars.len() && chars[j] == '部' && chars[j + 1] == '分' {
+                return make(j + 2, Some(1), 1);
+            }
+            if j < chars.len() && matches!(chars[j], '章' | '篇') {
+                return make(j + 1, Some(1), 1);
+            }
+            if j < chars.len() && chars[j] == '节' {
+                return make(j + 1, Some(2), 2);
+            }
+        }
+    }
+
+    // （一）→ 2；（1）→ 3. Both half-width and full-width parentheses are accepted.
+    if matches!(chars[i], '（' | '(') && i + 2 < chars.len() {
+        let close = if chars[i] == '（' { '）' } else { ')' };
+        if chars[i + 2] == close {
+            if is_chinese_numeral(chars[i + 1]) {
+                return make(i + 3, Some(2), 3);
+            }
+            if is_digit(chars[i + 1]) {
+                return make(i + 3, Some(3), 4);
+            }
+        }
+    }
+
+    // 一、→ 1. The single Arabic-number form is handled below as "not a heading".
+    if is_chinese_numeral(chars[i]) {
+        let mut j = i;
+        while j < chars.len() && is_chinese_numeral(chars[j]) {
+            j += 1;
+        }
+        if j < chars.len() && chars[j] == '、' {
+            return make(j + 1, Some(1), 5);
+        }
+    }
+
+    // 1.1 → 2, 1.1.1 → 3, … up to nine dot-separated numbers. A single number followed by 、/. is
+    // recognised only so the clean-up macro can remove it; it never becomes a heading.
+    if is_digit(chars[i]) {
+        let mut j = i;
+        let mut segments = 0u8;
+        let mut last_end = j;
+        loop {
+            let start = j;
+            while j < chars.len() && is_digit(chars[j]) {
+                j += 1;
+            }
+            if j == start || j - start > 3 {
+                break;
+            }
+            segments += 1;
+            last_end = j;
+            if j < chars.len() && matches!(chars[j], '.' | '．') {
+                j += 1;
+            } else {
+                break;
+            }
+            if segments >= 9 {
+                break;
+            }
+        }
+        j = last_end;
+        if segments >= 2 {
+            // A component longer than three digits stops the loop above. If the retained
+            // endpoint is still followed by `.` + digits, the prefix is incomplete; accepting
+            // it would delete only `1.1` from `1.1.1000 Scope` and leave `.1000 Scope`.
+            if j < chars.len()
+                && matches!(chars[j], '.' | '．')
+                && chars.get(j + 1).copied().is_some_and(is_digit)
+            {
+                return None;
+            }
+            if j < chars.len()
+                && matches!(chars[j], '.' | '．')
+                && (j + 1 >= chars.len() || !is_digit(chars[j + 1]))
+            {
+                j += 1;
+            }
+            // The number must be followed by a title boundary, not a value suffix. `1.1% growth`
+            // is a decimal value; treating `1.1` as a manual number would delete it and leave
+            // `% growth`. End of text and whitespace/CJK are valid; `%`, letters and digits are not.
+            if j < chars.len() && !is_heading_prefix_boundary(chars[j]) {
+                return None;
+            }
+            let level = segments.min(9);
+            return make(j, Some(level), 4 + level);
+        }
+        if segments == 1 && j < chars.len() {
+            let sep = chars[j];
+            if sep == '、' {
+                return make(j + 1, None, 14);
+            }
+            // A single `1.` is a manual-number prefix only when followed by a title boundary.
+            // `1.txt release notes` is a filename, not `1. txt release notes`; stripping `1.`
+            // there would corrupt the title. End of text and a space/CJK start are valid, while
+            // a Latin letter or digit (a value suffix) is not.
+            if matches!(sep, '.' | '．')
+                && (j + 1 >= chars.len() || !is_digit(chars[j + 1]))
+                && (j + 1 >= chars.len() || is_heading_prefix_boundary(chars[j + 1]))
+            {
+                return make(j + 1, None, 14);
+            }
+        }
+    }
+    None
+}
+
+fn has_field(p: &wordcraft_doc::Paragraph) -> bool {
+    p.objects.iter().any(|o| matches!(o, InlineObject::Field { .. } | InlineObject::FieldStart { .. } | InlineObject::FieldEnd))
+}
+
+fn style_name(s: &Session, id: &str) -> String {
+    s.doc.styles.get(id).map_or_else(|| id.to_string(), |st| st.name.clone())
+}
+
+/// Paragraph paths covered by a range field (its `FieldStart` and `FieldEnd` may sit in
+/// different paragraphs). Computed once per command: the scan walks the whole story.
+fn collect_field_ranges(s: &Session) -> Vec<(wordcraft_doc::Pos, wordcraft_doc::Pos)> {
+    s.doc.field_ranges(StoryRef::Body).iter().map(|r| (r.start.clone(), r.end.clone())).collect()
+}
+
+/// Every body paragraph covered by a range field. Built once per command instead of scanning
+/// the whole range list for every paragraph; the set is ordered, so lookup is logarithmic.
+fn field_path_set(s: &Session) -> BTreeSet<Path> {
+    // Merge the field spans once, then use interval lookup instead of scanning every range for
+    // every paragraph. Endpoints stay inclusive: a paragraph on the field boundary is still
+    // inside the field, including nested and multi-paragraph fields.
+    let mut ranges = collect_field_ranges(s);
+    ranges.sort_by(|a, b| a.0.path.cmp(&b.0.path).then_with(|| a.1.path.cmp(&b.1.path)));
+    let mut spans: Vec<(Path, Path)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = spans.last_mut() {
+            if start.path <= last.1 {
+                if end.path > last.1 {
+                    last.1 = end.path;
+                }
+                continue;
+            }
+        }
+        spans.push((start.path, end.path));
+    }
+    s.doc
+        .para_paths(StoryRef::Body)
+        .into_iter()
+        .filter(|path| {
+            spans
+                .binary_search_by(|(start, end)| {
+                    if *path < *start {
+                        std::cmp::Ordering::Greater
+                    } else if *path > *end {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .is_ok()
+        })
+        .collect()
+}
+
+/// Recognize built-in and localized TOC styles precisely. A bare `toc` prefix is not enough:
+/// a custom style like `TocquevilleQuote`, `Table of Contents Research` or `目录 2026 Notes` is
+/// not a TOC entry and must still be previewed/processed (#10126 round-4 review).
+///
+/// Match only the exact built-in names, or a name whose remaining segment is a *complete*
+/// numeric level (`toc 2`, `Table of Contents 3`, `目录 1`) or the known `toc heading` suffix.
+/// Checking just the first digit of a suffix misclassifies `目录 2026 Notes`; a raw
+/// `starts_with("table of contents")` misclassifies `Table of Contents Research`.
+fn is_toc_style(id: &str, name: &str) -> bool {
+    let lid = id.trim().to_ascii_lowercase();
+    let lname = name.trim().to_ascii_lowercase();
+    // A suffix is a recognized TOC level only when the *whole* trimmed segment is an ASCII
+    // number, so `目录 2026 Notes` and `Table of Contents 2nd Draft` stay custom styles.
+    let numeric_level = |rest: &str| -> bool {
+        let rest = rest.trim();
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+    };
+    // Built-in ids `toc`, `tocheading`, `toc1`..`toc9`.
+    if lid == "toc" || lid == "tocheading" {
+        return true;
+    }
+    if let Some(rest) = lid.strip_prefix("toc") {
+        if numeric_level(rest) {
+            return true;
+        }
+    }
+    // English names: `toc`, `table of contents`, `table of contents N`, `toc N`, `toc heading`.
+    if lname == "toc" || lname == "table of contents" {
+        return true;
+    }
+    if let Some(rest) = lname.strip_prefix("table of contents") {
+        if numeric_level(rest) {
+            return true;
+        }
+    }
+    if let Some(rest) = lname.strip_prefix("toc") {
+        let rest = rest.trim();
+        if rest.eq_ignore_ascii_case("heading") || numeric_level(rest) {
+            return true;
+        }
+    }
+    // Localized names: `目录`, `目录标题`, `目录 N`. The whole trimmed suffix must be a level.
+    let nt = name.trim();
+    if nt == "目录" || nt == "目录标题" {
+        return true;
+    }
+    if let Some(rest) = nt.strip_prefix("目录") {
+        if numeric_level(rest) {
+            return true;
+        }
+    }
+    false
+}
+
+fn skip_para(s: &Session, path: &Path, field_paths: &BTreeSet<Path>) -> bool {
+    if path.cell().is_some() || field_paths.contains(path) {
+        return true;
+    }
+    let Some(p) = s.doc.para(StoryRef::Body, path) else { return true };
+    if has_field(p) {
+        return true;
+    }
+    let resolved = s.doc.styles.resolve_para(&p.props);
+    let name = style_name(s, &resolved.style);
+    is_toc_style(&resolved.style, &name)
+}
+
+/// A prefix from text the reader actually sees: tracked-deleted runs are ignored, and each live
+/// character keeps its original byte offset so cleanup deletes the right span.
+fn live_prefix(p: &wordcraft_doc::Paragraph) -> Option<(Prefix, usize, usize)> {
+    let mut live = String::new();
+    // `ends[live byte offset]` is the original byte offset immediately after that live byte.
+    // A char boundary must keep the value written by the previous char: the next live char may
+    // start later in the original text when tracked-deleted text sits between them.
+    let mut ends = vec![0usize];
+    for (range, props) in p.run_ranges() {
+        if props.del.is_some() {
+            continue;
+        }
+        let start = range.start;
+        for (at, ch) in p.text[range].char_indices() {
+            let byte_start = live.len();
+            live.push(ch);
+            ends.resize(live.len() + 1, 0);
+            for k in 1..ch.len_utf8() {
+                ends[byte_start + k] = start + at + k;
+            }
+            ends[live.len()] = start + at + ch.len_utf8();
+        }
+    }
+    let prefix = parse_prefix(&live)?;
+    let end = ends.get(prefix.bytes).copied().unwrap_or(p.text.len());
+    Some((prefix, end, live.len()))
+}
+
+/// Style id to use for a heading level. Reuse the document's existing (possibly localized)
+/// heading style; the built-in `Heading{n}` id is the fallback.
+fn resolved_level(s: &Session, id: &str) -> Option<u8> {
+    s.doc
+        .styles
+        .resolve_para(&ParaProps { style: Some(id.to_string()), ..Default::default() })
+        .outline_level
+        .filter(|l| *l < 9)
+        .map(|l| l + 1)
+}
+
+fn heading_style_id(s: &Session, level: u8) -> Option<String> {
+    // A style whose name says "Heading 4" but whose resolved outline is empty is not a heading
+    // in this document: applying it would report a new heading the navigation pane cannot show.
+    let eligible = |st: &wordcraft_doc::Style| {
+        // A customized TOC style may carry an outline level, but it is never a valid heading
+        // target: assigning it would make Clean Manual Numbering skip the paragraph (#10126 review).
+        st.kind == StyleKind::Paragraph
+            && !is_toc_style(&st.id, &st.name)
+            && resolved_level(s, &st.id) == Some(level)
+    };
+    let builtin = format!("Heading{level}");
+    if s.doc.styles.get(&builtin).is_some_and(&eligible) {
+        return Some(builtin);
+    }
+    // Exact id / name matches are preferences; a style with the right resolved outline level but
+    // a non-traditional name (e.g. a localized `一级标题`) is still a valid candidate. Run the
+    // cheap name filter first so `eligible` (a linear stylesheet lookup per style) only runs on
+    // likely matches, then fall back to scanning by outline level. Results are cached per command
+    // by `heading_style_cache`, so the fallback scan happens at most nine times per command.
+    let named = s.doc.styles.styles.iter().find(|st| {
+        (heading_level_in_name(&st.id) == Some(level) || heading_level_in_name(&st.name) == Some(level))
+            && eligible(st)
+    });
+    if let Some(st) = named {
+        return Some(st.id.clone());
+    }
+    s.doc.styles.styles.iter().find(|st| eligible(st)).map(|st| st.id.clone())
+}
+
+/// Resolve every heading level once for a command run. `heading_style_id` walks the stylesheet,
+/// so calling it once per paragraph makes a large document quadratic; the stylesheet cannot change
+/// during a command, so the nine results (including misses) stay valid for its whole run.
+type HeadingStyleCache = [Option<String>; 10];
+
+fn heading_style_cache(s: &Session) -> HeadingStyleCache {
+    std::array::from_fn(|level| if level == 0 { None } else { heading_style_id(s, level as u8) })
+}
+
+/// Local equivalent of the formatting-protection check for a style id.
+fn check_locked_style(s: &Session, id: &str) -> Result<(), CmdError> {
+    let locked = s.doc.styles.styles.iter().any(|st| st.locked && (st.id == id || st.name.eq_ignore_ascii_case(id)));
+    if locked {
+        return Err(CmdError::Disabled(format!("para.style: the style {id:?} is locked in this document")));
+    }
+    Ok(())
+}
+
+fn is_heading(s: &Session, p: &wordcraft_doc::Paragraph) -> bool {
+    let resolved = s.doc.styles.resolve_para(&p.props);
+    if resolved.outline_level.is_some_and(|l| l < 9) {
+        return true;
+    }
+    // VBA `IsTitle` uses InStr (contains), not a prefix test: "封面标题" contains "标题" and is
+    // therefore a heading-style paragraph that must be left alone, not demoted to body text.
+    let name = style_name(s, &resolved.style);
+    resolved.style.to_ascii_lowercase().contains("heading")
+        || resolved.style.contains("标题")
+        || name.to_ascii_lowercase().contains("heading")
+        || name.contains("标题")
+}
+
+fn style_has_numbering(s: &Session, id: &str) -> bool {
+    s.doc
+        .styles
+        .resolve_para(&ParaProps { style: Some(id.to_string()), ..Default::default() })
+        .numbering
+        .is_some_and(|n| n.num != 0)
+}
+
+/// Whether applying `id` must clear a direct numbering override. `NumRef { num: 0, level: 0 }`
+/// left by "turn numbering off" suppresses a style-linked number just like a real numPr.
+fn numbering_needs_clear(s: &Session, p: &wordcraft_doc::Paragraph, id: &str) -> bool {
+    if style_has_numbering(s, id) {
+        return p.props.numbering.is_some();
+    }
+    // A style with no numbering of its own but a real heading role (outline level) must still
+    // clear a stale direct list reference: layout renders the label from that reference even
+    // though the target style is unnumbered. Use the resolved role, not an id prefix, so a
+    // localized target such as `FirstSubsection` behaves like `Heading2` (#10126 review).
+    let heading_role = resolved_level(s, id).is_some() || is_cover_or_title_style(id, &style_name(s, id));
+    (id == "Normal" || heading_role)
+        && p.props.numbering.is_some_and(|n| n.num != 0)
+}
+
+/// Effective generated numbering label for a set of paragraph properties. This includes numbering
+/// inherited from the paragraph style; a `num: 0` override or `numFmt="none"` literal label is not
+/// a generated label (#10126 review).
+fn automatic_numbering(s: &Session, props: &ParaProps) -> Option<wordcraft_doc::props::NumRef> {
+    let n = s.doc.styles.resolve_para(props).numbering?;
+    if n.num == 0 {
+        return None;
+    }
+    s.doc
+        .numbering
+        .level(n.num, n.level)
+        .is_some_and(|level| level.format != wordcraft_doc::section::NumFormat::None)
+        .then_some(n)
+}
+
+/// Whether submitting `target` would replace or discard a generated label the paragraph already
+/// has. The direct-override check alone misses a custom body style that supplies the number
+/// through its style chain (#10126 review).
+fn numbering_label_would_change(s: &Session, p: &wordcraft_doc::Paragraph, target: &str) -> bool {
+    let current = automatic_numbering(s, &p.props);
+    if current.is_none() {
+        return false;
+    }
+    let mut props = p.props.clone();
+    props.style = Some(target.to_string());
+    if numbering_needs_clear(s, p, target) {
+        props.numbering = None;
+    }
+    current != automatic_numbering(s, &props)
+}
+
+/// A style is only really applied when no direct outline or numbering override still wins over it.
+fn style_applied(s: &Session, p: &wordcraft_doc::Paragraph, id: &str) -> bool {
+    s.doc.styles.resolve_para(&p.props).style == id
+        && p.props.outline_level.is_none()
+        && !numbering_needs_clear(s, p, id)
+}
+
+/// Validate every target the command would apply before changing any paragraph. Format-only
+/// protection does not run a protected-region post-check, so a locked style would otherwise be
+/// changed silently.
+fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bool) -> Result<(), CmdError> {
+    let cache = heading_style_cache(s);
+    // An explicit level the document cannot supply must fail before any edit; otherwise the
+    // dialog closes with only a silent `skipped` increment.
+    if use_map {
+        for target in map.values() {
+            if let Target::Heading(level) = target
+                && cache[*level as usize].is_none()
+            {
+                return Err(CmdError::Params(format!("no heading style for level {level}")));
+            }
+        }
+    }
+    if !s.doc.settings.protect_formatting {
+        return Ok(());
+    }
+    let mut targets = BTreeSet::new();
+    let field_paths = field_path_set(s);
+    for path in s.doc.para_paths(StoryRef::Body) {
+        if skip_para(s, &path, &field_paths) {
+            continue;
+        }
+        let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+        let mapped = if use_map { map.get(&paragraph_style_id(s, p)).copied() } else { None };
+        // A style absent from the map (including an empty `map: []`) still falls through to the
+        // numbering-prefix path in apply_heading_styles, so validate the derived target too.
+        let derived = mapped.or_else(|| {
+            live_prefix(p)
+                .and_then(|(prefix, _, _)| prefix.level)
+                .filter(|l| (1..=9).contains(l))
+                .map(Target::Heading)
+        });
+        let target_id = match derived {
+            // Apply skips a `body` row when Normal itself supplies an outline level (assigning it
+            // would not demote the paragraph). Preflight must use the same eligibility rule, or a
+            // locked Normal rejects the whole map even though that row would never write (#10126
+            // review). Keep the lock check when Apply would actually write Normal.
+            Some(Target::Body) if resolved_level(s, "Normal").is_none() => Some("Normal".to_string()),
+            Some(Target::Body) => None,
+            Some(Target::Heading(level)) => cache[level as usize].clone(),
+            Some(Target::Keep) | None => None,
+        };
+        // A true no-op writes nothing, so a locked style may stay locked for that paragraph.
+        if let Some(id) = target_id
+            && !style_applied(s, p, &id)
+        {
+            targets.insert(id);
+        }
+    }
+    for id in targets {
+        check_locked_style(s, &id)?;
+    }
+    Ok(())
+}
+
+fn set_style(s: &mut Session, path: &Path, id: &str) {
+    // Preflight, preview suggestions and the actual write must all agree on which direct
+    // numbering override the target style replaces. Compute the decision before taking the
+    // mutable paragraph borrow; an id-prefix rule here would disagree with `style_applied` for
+    // localized/custom heading styles (#10126 round-10 review).
+    let clear_numbering = s
+        .doc
+        .para(StoryRef::Body, path)
+        .is_some_and(|p| numbering_needs_clear(s, p, id));
+    let Ok(p) = s.doc.para_mut(StoryRef::Body, path) else { return };
+    p.props.style = Some(id.to_string());
+    // The target style must decide the outline role; a stale direct override would still show
+    // the old level in navigation after the style changed.
+    p.props.outline_level = None;
+    // A style-linked list owns the number, and a heading/body role must not keep a stale direct
+    // list reference. `numbering_needs_clear` covers both the `num: 0` toggle-off marker and a
+    // real direct number, so the destructive write can no longer drift from the predictions.
+    if clear_numbering {
+        p.props.numbering = None;
+    }
+    p.touch();
+}
+
+/// Parse the target chosen in the preview dialog: `keep`, `body`, or `h1`..`h9`.
+fn parse_target(v: &str) -> Option<Target> {
+    match v {
+        TARGET_KEEP => Some(Target::Keep),
+        TARGET_BODY => Some(Target::Body),
+        other => other.strip_prefix('h').and_then(|n| n.parse::<u8>().ok()).filter(|n| (1..=9).contains(n)).map(Target::Heading),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Keep,
+    Body,
+    Heading(u8),
+}
+
+fn is_cover_or_title_style(id: &str, name: &str) -> bool {
+    let lower_id = id.to_ascii_lowercase();
+    let lower_name = name.to_ascii_lowercase();
+    lower_id.contains("title")
+        || lower_name.contains("title")
+        || lower_id.contains("caption")
+        || lower_name.contains("caption")
+        || id.contains("题注")
+        || name.contains("题注")
+        || id.contains("封面")
+        || name.contains("封面")
+        || name == "标题"
+}
+
+/// Whether a style is locked by formatting protection. Uses the same id-or-name match as
+/// `check_locked_style` (Apply) so preview and Apply agree: a locked heading reachable by name
+/// must not be preselected as a default, otherwise the submitted map is rejected whole. A locked
+/// heading may still be explicitly kept as a no-op, but it is never a safe default.
+fn style_is_locked(s: &Session, id: &str) -> bool {
+    s.doc.styles.styles.iter().any(|st| st.locked && (st.id == id || st.name.eq_ignore_ascii_case(id)))
+}
+
+/// Read-only scan of every paragraph style actually used in the body. Each row gets a suggested
+/// target computed from three signals (style name, resolved outline level, manual prefixes on its
+/// paragraphs), so cover/title/caption styles default to "keep" and are never auto-demoted.
+fn preview_heading_style_map(s: &mut Session, _v: &Value) -> CmdResult {
+    use std::collections::BTreeMap;
+
+    // (name, count, prefix votes, sample, has direct outline override, paragraph paths). Keeping
+    // the paths lets a suggestion evaluate the *proposed target* against every paragraph in the
+    // style group instead of asking whether the current style would clear an override
+    // (#10126 round-10 review).
+    let mut stats: BTreeMap<String, (String, usize, BTreeMap<u8, usize>, String, bool, Vec<Path>)> = BTreeMap::new();
+    let field_paths = field_path_set(s);
+    // Assigning Body text is a no-op when Normal itself carries an outline level. Use exactly the
+    // same rule as Apply: `resolved_level` treats level 9 as body text, so an explicit
+    // `outlineLevel: 9` must not block a valid Body choice (#10126 round-10 review).
+    let body_blocked = resolved_level(s, "Normal").is_some();
+    for path in s.doc.para_paths(StoryRef::Body) {
+        if skip_para(s, &path, &field_paths) {
+            continue;
+        }
+        let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+        let id = paragraph_style_id(s, p);
+        let name = style_name(s, &id);
+        let entry = stats.entry(id.clone()).or_insert_with(|| (name, 0, BTreeMap::new(), String::new(), false, Vec::new()));
+        entry.1 += 1;
+        if entry.3.is_empty() {
+            entry.3 = p.text.chars().take(18).collect();
+        }
+        entry.4 |= p.props.outline_level.is_some();
+        entry.5.push(path.clone());
+        if let Some(level) = live_prefix(p).and_then(|(prefix, _, _)| prefix.level) {
+            *entry.2.entry(level).or_default() += 1;
+        }
+    }
+
+    let mut styles = Vec::new();
+    let cache = heading_style_cache(s);
+    // The picker must not offer levels Apply would reject for the whole map. Keep engine
+    // validation for scripts and for styles edited after the preview was opened (#10126 review).
+    let available_levels: Vec<u8> = (1u8..=9)
+        .filter(|level| cache[*level as usize].as_deref().is_some_and(|id| !style_is_locked(s, id)))
+        .collect();
+    // A preselected target must be one Apply can actually use; otherwise submitting the form's
+    // untouched default would fail the whole map because of one unavailable level.
+    let suggestion = |id: &str, level: u8, reason: &'static str, paths: &[Path]| -> (String, &'static str) {
+        let available = cache[level as usize]
+            .as_deref()
+            .filter(|target| !style_is_locked(s, target));
+        if let Some(target) = available {
+            // A custom style already at this outline level must not be replaced by the built-in
+            // target just because the inferred level matches; Apply would silently discard the
+            // custom style's formatting while reporting a relevel that changes nothing (#10126
+            // round-8 review). An explicit h2 choice can still replace it.
+            if resolved_level(s, id) == Some(level) && target != id {
+                (TARGET_KEEP.to_string(), "keep")
+            } else {
+                // Evaluate the target the form would actually submit. Both a direct list
+                // reference and a label inherited from the current style must survive an
+                // untouched default; the latter is missed by a direct-override-only check
+                // (#10126 round-9/10/11 reviews). Explicit user choices bypass this suggestion
+                // entirely and may still change or clear the numbering.
+                let changes_numbering = paths
+                    .iter()
+                    .filter_map(|path| s.doc.para(StoryRef::Body, path))
+                    .any(|p| {
+                        numbering_needs_clear(s, p, target) || numbering_label_would_change(s, p, target)
+                    });
+                if changes_numbering {
+                    (TARGET_KEEP.to_string(), "keep")
+                } else {
+                    (target_heading(level), reason)
+                }
+            }
+        } else {
+            // A missing or locked style cannot be a safe default: preflight would reject the
+            // whole submitted map for paragraphs that need an edit.
+            (TARGET_KEEP.to_string(), "keep")
+        }
+    };
+    for (id, (name, count, votes, sample, has_override, paths)) in stats {
+        let (suggested, reason) = if is_cover_or_title_style(&id, &name) {
+            // The form promises cover/title/caption styles stay as they are unless the person
+            // changes them; a stray "第一章" there must not preselect a heading mapping.
+            (TARGET_KEEP.to_string(), "keep")
+        } else if has_override {
+            // A paragraph's own direct outline override must survive every inferred suggestion,
+            // not just the resolved-outline branch: name and numbering-prefix votes would likewise
+            // submit a default that Apply then writes, clearing the override without the user
+            // changing the row. Only an explicit user mapping may change it (#10126 review).
+            (TARGET_KEEP.to_string(), "keep")
+        } else if let Some(level) = resolved_level(s, &id) {
+            suggestion(&id, level, "outline", &paths)
+        } else if let Some(level) = heading_level_in_name(&name).or_else(|| heading_level_in_name(&id)) {
+            suggestion(&id, level, "name", &paths)
+        } else if votes.len() == 1 && votes.values().sum::<usize>() == count {
+            // Only a unanimous prefix vote can preselect a heading. Mixed styles such as Normal
+            // stay on "keep" so the dialog never proposes turning ordinary body text into headings.
+            let level = *votes.keys().next().unwrap();
+            suggestion(&id, level, "prefix", &paths)
+        } else {
+            (TARGET_KEEP.to_string(), "keep")
+        };
+        styles.push(json!({
+            "id": id,
+            "name": name,
+            "count": count,
+            "suggested": suggested,
+            "reason": reason,
+            "sample": sample,
+        }));
+    }
+    Ok(json!({
+        "styles": styles,
+        "headingLevels": 9,
+        "availableHeadingLevels": available_levels,
+        "bodyBlocked": body_blocked
+    }))
+}
+
+fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
+    // The CLI forwards JSON arrays unchanged. Without this guard an array of rows looks like an
+    // omitted `map`, so a script that meant "keep everything" would silently get prefix-based
+    // promotion instead (#10126 round-10 review). `{}` and `{"map":[]}` stay valid.
+    if !v.is_object() {
+        return Err(CmdError::Params(
+            "tools.applyHeadingStyles expects a JSON object: wrap rows in `map`".into(),
+        ));
+    }
+    let mut forms = form_counts();
+    let mut new_headings = 0u64;
+    let mut releveled = 0u64;
+    let mut unchanged = 0u64;
+    let mut set_body = 0u64;
+    let mut skipped = 0u64;
+    // Resolve heading styles once per command: large documents can apply hundreds of paragraphs,
+    // and the stylesheet cannot change while the command runs.
+    let cache = heading_style_cache(s);
+
+    // The preview dialog sends `map: [{styleId, target}]` so the person decides which style goes
+    // where. Scripts/agents omit it and get VBA v1.4 behaviour: apply by numbering prefix only,
+    // never demote anything to body text.
+    let use_map = v.get("map").is_some();
+    let map: BTreeMap<String, Target> = if use_map {
+        let rows = v.get("map").and_then(Value::as_array).ok_or_else(|| {
+            CmdError::Params("`map` must be an array of {styleId, target} rows".into())
+        })?;
+        rows.iter()
+            .map(|row| {
+                let id = row.get("styleId").and_then(Value::as_str).ok_or_else(|| {
+                    CmdError::Params("`map` rows need a string `styleId`".into())
+                })?;
+                let target = row.get("target").and_then(Value::as_str).and_then(parse_target).ok_or_else(|| {
+                    CmdError::Params(format!("invalid `target` for style `{id}`"))
+                })?;
+                Ok((id.to_string(), target))
+            })
+            .collect::<Result<BTreeMap<String, Target>, CmdError>>()?
+    } else {
+        BTreeMap::new()
+    };
+    // A typo in a script's `styleId` must not silently drop the row and fall through to prefix
+    // promotion. Valid partial maps still omit styles on purpose and keep inference for them
+    // (#10126 review).
+    if use_map {
+        let known = source_style_ids(s);
+        for id in map.keys() {
+            if !known.contains(id) {
+                return Err(CmdError::Params(format!("unknown `styleId` in map: `{id}`")));
+            }
+        }
+    }
+    check_locked_targets(s, &map, use_map)?;
+
+    let paths = s.doc.para_paths(StoryRef::Body);
+    let field_paths = field_path_set(s);
+    for path in paths {
+        if skip_para(s, &path, &field_paths) {
+            skipped += 1;
+            continue;
+        }
+        let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+        let heading = is_heading(s, p);
+        let prefix = live_prefix(p).map(|(prefix, _, _)| prefix);
+
+        // In map mode the style's chosen target wins over the paragraph's numbering prefix.
+        if use_map {
+            let id = paragraph_style_id(s, p);
+            match map.get(&id).copied() {
+                Some(Target::Keep) => {
+                    unchanged += 1;
+                    continue;
+                }
+                Some(Target::Body) => {
+                    // If Normal itself carries an outline level, assigning it does not produce
+                    // body text — the paragraph would stay in the outline while the report claims
+                    // a successful demotion. Refuse that target instead (#10126 review).
+                    if resolved_level(s, "Normal").is_some() {
+                        skipped += 1;
+                        continue;
+                    }
+                    if style_applied(s, p, "Normal") {
+                        unchanged += 1;
+                    } else {
+                        set_style(s, &path, "Normal");
+                        set_body += 1;
+                    }
+                    continue;
+                }
+                Some(Target::Heading(level)) => {
+                    let Some(style_id) = cache[level as usize].clone() else {
+                        skipped += 1;
+                        continue;
+                    };
+                    if style_applied(s, p, &style_id) {
+                        unchanged += 1;
+                    } else {
+                        set_style(s, &path, &style_id);
+                        if heading { releveled += 1 } else { new_headings += 1 }
+                        // `forms` counts edits in the prefix path too; bump only on a real write
+                        // so an already-correct heading is consistent in both paths (#10126 review).
+                        if let Some(prefix) = prefix {
+                            bump(&mut forms, prefix.form);
+                        }
+                    }
+                    continue;
+                }
+                None => {
+                    // A style absent from the submitted map keeps its numbering-prefix treatment.
+                }
+            }
+        }
+
+        let target_level = prefix.and_then(|x| x.level).filter(|l| (1..=9).contains(l));
+        if let Some(level) = target_level {
+            let Some(id) = cache[level as usize].clone() else {
+                skipped += 1;
+                continue;
+            };
+            if style_applied(s, p, &id) {
+                unchanged += 1;
+            } else {
+                let form = prefix.map(|x| x.form);
+                set_style(s, &path, &id);
+                if heading { releveled += 1 } else { new_headings += 1 }
+                if let Some(form) = form {
+                    bump(&mut forms, form);
+                }
+            }
+        } else {
+            // VBA v1.4: never demote. A paragraph without a recognisable number prefix keeps its
+            // current style whether or not it looks like a heading (protects 封面标题, captions…).
+            unchanged += 1;
+            if let Some(prefix) = prefix {
+                bump(&mut forms, prefix.form);
+            }
+        }
+    }
+
+    s.status = format!("Heading styles applied: {new_headings} new, {releveled} releveled, {set_body} body");
+    Ok(json!({
+        "newHeadings": new_headings,
+        "releveled": releveled,
+        "unchanged": unchanged,
+        "setBody": set_body,
+        "skipped": skipped,
+        "forms": forms,
+    }))
+}
+
+/// A nonzero `NumRef` alone does not mean a paragraph carries automatic numbering: Word can bind
+/// a list level with `numFmt="none"` and a literal label such as `RESPONSE:`. Cleanup must only
+/// spare non-heading body text when the resolved level actually supplies a generated marker
+/// (#10126 round-9 review).
+fn resolved_numbering_is_automatic(s: &Session, p: &wordcraft_doc::Paragraph) -> bool {
+    automatic_numbering(s, &p.props).is_some()
+}
+
+fn clean_manual_numbering(s: &mut Session, _v: &Value) -> CmdResult {
+    let mut forms = form_counts();
+    let mut cleaned = 0u64;
+    let mut checked = 0u64;
+    let mut skipped = 0u64;
+
+    let paths = s.doc.para_paths(StoryRef::Body);
+    let field_paths = field_path_set(s);
+    let mut spans: Vec<(Pos, Pos, u8)> = Vec::new();
+    for path in paths {
+        if skip_para(s, &path, &field_paths) {
+            skipped += 1;
+            continue;
+        }
+        let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+        let auto = resolved_numbering_is_automatic(s, p);
+        if !is_heading(s, p) && !auto {
+            continue;
+        }
+        checked += 1;
+        // Only live text identifies a prefix: tracked-deleted digits were already accepted away.
+        let Some((prefix, end, live_len)) = live_prefix(p) else { continue };
+        // The guard must use the same live projection as the parser: a stored paragraph can be
+        // longer because the remaining text is already tracked-deleted.
+        if end == 0 || end >= live_len {
+            continue;
+        }
+        spans.push((
+            Pos { story: StoryRef::Body, path: path.clone(), off: 0 },
+            Pos { story: StoryRef::Body, path, off: end },
+            prefix.form,
+        ));
+    }
+    // One control scan for the whole batch instead of one per paragraph.
+    crate::cmd::controls::check_deletions(s, StoryRef::Body, spans.iter().map(|(a, b, _)| (a, b)))?;
+    for (from, to, form) in spans {
+        if s.doc.settings.track_changes && !crate::cmd::track_delete_would_change(s, &from, &to) {
+            continue;
+        }
+        if s.doc.settings.track_changes {
+            crate::cmd::track_delete(s, &from, &to)?;
+        } else {
+            s.doc.delete_range(&from, &to)?;
+        }
+        cleaned += 1;
+        bump(&mut forms, form);
+    }
+
+    s.status = format!("Manual numbering cleaned: {cleaned} paragraphs");
+    Ok(json!({"cleaned": cleaned, "checked": checked, "skipped": skipped, "forms": forms}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wordcraft_doc::{ContentControl, ControlKind, ControlLock, Document, Path, RevisionKind, Style, StyleKind};
+
+    fn session(text: &str) -> Session {
+        let mut s = Session::new(Document::new());
+        s.run("document.setText", &json!({"text": text})).unwrap();
+        s
+    }
+
+    fn texts(s: &Session) -> Vec<String> {
+        s.doc
+            .para_paths(StoryRef::Body)
+            .into_iter()
+            .filter_map(|p| s.doc.para(StoryRef::Body, &p).map(|p| p.text.clone()))
+            .collect()
+    }
+
+    fn style(s: &Session, i: usize) -> String {
+        s.doc.styles.resolve_para(&s.doc.para(StoryRef::Body, &Path::top(i)).unwrap().props).style
+    }
+
+    #[test]
+    fn parses_all_document_number_forms() {
+        let cases = [
+            ("第一章 概述", Some(1), 1),
+            ("第一部分 总则", Some(1), 1),
+            ("第三节 范围", Some(2), 2),
+            ("（一）总体要求", Some(2), 3),
+            ("(1) 范围", Some(3), 4),
+            ("十一、总体要求", Some(1), 5),
+            ("1.1 范围", Some(2), 6),
+            ("1.1.1 细节", Some(3), 7),
+            ("1.1.1.1 细节", Some(4), 8),
+            ("1、普通编号", None, 14),
+            ("3. 普通编号", None, 14),
+        ];
+        for (text, level, form) in cases {
+            let p = parse_prefix(text).unwrap_or_else(|| panic!("no prefix in {text:?}"));
+            assert_eq!(p.level, level, "level for {text:?}");
+            assert_eq!(p.form, form, "form for {text:?}");
+            assert!(text.get(p.bytes..).is_some(), "prefix byte length must land on a char boundary: {text:?}");
+        }
+        assert!(parse_prefix("正文内容").is_none());
+        assert!(parse_prefix("2026 年计划").is_none());
+        assert!(parse_prefix("1.1.100 Scope").is_some(), "three-digit components are supported");
+        assert!(parse_prefix("1.1.1000 Scope").is_none(), "an incomplete dotted component must not be trimmed");
+        // A dotted number must end at a title boundary, not inside a decimal value (#10126 review).
+        assert!(parse_prefix("1.1% growth").is_none(), "a percentage is not a manual heading number");
+        assert!(parse_prefix("1.1％ 增长").is_none(), "a full-width percent is not a heading number either");
+        // Optional spacing must not smuggle a value suffix past the title-boundary check; every
+        // prefix form shares the same make() guard (#10126 review).
+        assert!(parse_prefix("1.1 % growth").is_none(), "a spaced percent is a value, not a title");
+        assert!(parse_prefix("1.1 ％ 增长").is_none(), "a spaced full-width percent is a value too");
+        assert!(parse_prefix("1.1 \u{202f}% growth").is_none(), "narrow no-break space still precedes a value");
+        assert!(parse_prefix("1.1\u{202f}% growth").is_none(), "a bare narrow no-break space is spacing too");
+        assert!(parse_prefix("1.1 \u{202f}Scope").is_some(), "narrow no-break space before a title is still a heading");
+        assert!(parse_prefix("1.1 ‰ growth").is_none(), "a per-mille value is not a heading number");
+        assert!(parse_prefix("1. % growth").is_none(), "the single-number form has the same guard");
+        assert!(parse_prefix("第1章 % 概述").is_none(), "chapter prefixes share the guard as well");
+        assert!(parse_prefix("1.1Scope").is_none(), "a Latin letter is not a title boundary");
+        assert!(parse_prefix("1.1 Scope").is_some(), "a Latin word after a space still starts a title");
+        assert!(parse_prefix("1.1 范围").is_some(), "whitespace still starts a titled heading");
+        assert!(parse_prefix("1.1范围").is_some(), "a CJK ideograph still starts a titled heading");
+        // A single `1.` also needs a title boundary: `1.txt release notes` is a filename, not a
+        // numbered heading, and stripping `1.` would corrupt the title (#10126 review).
+        assert!(parse_prefix("1.txt release notes").is_none(), "a filename is not a numbered heading");
+        assert!(parse_prefix("1. Release notes").is_some(), "a space still starts a single-number heading");
+        assert!(parse_prefix("1、普通编号").is_some(), "the 、 form stays valid");
+    }
+
+    #[test]
+    fn applies_heading_styles_by_manual_number() {
+        let mut s = session("第一章 概述\n1.1 范围\n1.1.1 细节\n正文内容\n1、普通编号");
+        let r = s.run("tools.applyHeadingStyles", &json!({})).unwrap();
+        assert_eq!(r["newHeadings"], json!(3), "{r}");
+        // VBA v1.4: no paragraph is ever demoted to body text any more.
+        assert_eq!(r["setBody"], json!(0), "{r}");
+        assert_eq!([style(&s, 0), style(&s, 1), style(&s, 2)], ["Heading1", "Heading2", "Heading3"]);
+        assert_eq!(style(&s, 3), "Normal");
+        assert_eq!(style(&s, 4), "Normal");
+
+        let again = s.run("tools.applyHeadingStyles", &json!({})).unwrap();
+        assert_eq!(again["unchanged"], json!(5), "{again}");
+        assert_eq!(again["setBody"], json!(0), "{again}");
+        assert_eq!(again["newHeadings"], json!(0), "{again}");
+    }
+
+    #[test]
+    fn corrects_an_existing_heading_level_and_uses_existing_styles() {
+        let mut s = session("第一章 概述\n1.1 范围\n正文内容");
+        s.run("select.range", &json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 0}})).unwrap();
+        s.run("para.heading1", &json!({})).unwrap();
+        let before: Vec<String> = s.doc.styles.styles.iter().map(|st| st.id.clone()).collect();
+
+        let r = s.run("tools.applyHeadingStyles", &json!({})).unwrap();
+        assert_eq!(r["releveled"], json!(1), "{r}");
+        assert_eq!(style(&s, 1), "Heading2");
+        let after: Vec<String> = s.doc.styles.styles.iter().map(|st| st.id.clone()).collect();
+        assert_eq!(before, after, "no style was created");
+    }
+
+    #[test]
+    fn tracked_prefix_removal_keeps_the_text_until_accepted() {
+        let mut s = session("1.1 Scope");
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        s.run("para.heading2", &json!({})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+
+        let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
+        assert_eq!(r["cleaned"], json!(1), "{r}");
+        assert_eq!(texts(&s), ["1.1 Scope"], "a tracked deletion keeps the prefix visible");
+        assert!(s.doc.revisions.iter().any(|r| r.kind == RevisionKind::Delete), "the prefix must be a deletion revision");
+        s.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(texts(&s), ["Scope"], "accepting removes the prefix");
+    }
+
+    #[test]
+    fn cleaning_keeps_a_spaced_percentage_value() {
+        // The exact false positive from #10126: old code accepted `1.1 ` because the space passed
+        // the title-boundary check, then removed it and left `% growth` behind.
+        let mut s = session("1.1 % growth\n1.1 Scope\n1.1 \u{202f}% growth");
+        for i in 0..3 {
+            s.run("select.range", &json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 0}})).unwrap();
+            s.run("para.heading2", &json!({})).unwrap();
+        }
+        let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
+        assert_eq!(r["cleaned"], json!(1), "{r}");
+        assert_eq!(texts(&s), ["1.1 % growth", "Scope", "1.1 \u{202f}% growth"], "only the real manual number is removed");
+    }
+
+    #[test]
+    fn prefix_removal_respects_a_control_started_in_the_previous_paragraph() {
+        let mut s = session("before\n1.1 Scope");
+        s.run("select.range", &json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 0}})).unwrap();
+        s.run("para.heading2", &json!({})).unwrap();
+        let mut control = ContentControl::new(ControlKind::RichText);
+        control.lock = ControlLock::SdtContentLocked;
+        let plain = wordcraft_doc::props::CharProps::default();
+        let start = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        let at = start.len();
+        start.insert_object(at, InlineObject::ControlStart { control: Box::new(control) }, &plain).unwrap();
+        let end_para = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        let at = end_para.len();
+        end_para.insert_object(at, InlineObject::ControlEnd, &plain).unwrap();
+
+        let err = s.run("tools.cleanManualNumbering", &json!({})).unwrap_err().to_string();
+        assert!(err.contains("content control") || err.contains("locked"), "{err}");
+        assert!(texts(&s)[1].contains("1.1 Scope"), "the locked prefix was not removed");
+    }
+
+    #[test]
+    fn cleans_manual_numbers_only_from_headings_and_numbered_paragraphs() {
+        let mut s = session("第一章 概述\n第一章 已有标题\n普通 1、正文\n第三节 范围\n正文结尾");
+        s.run("select.range", &json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 0}})).unwrap();
+        s.run("para.heading1", &json!({})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 3, "off": 0}, "focus": {"block": 3, "off": 0}})).unwrap();
+        s.run("para.heading2", &json!({})).unwrap();
+        s.run("para.numbering", &json!({"kind": "outline"})).unwrap();
+
+        let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
+        assert_eq!(r["checked"], json!(2), "{r}");
+        assert_eq!(r["cleaned"], json!(2), "{r}");
+        assert_eq!(
+            texts(&s),
+            ["第一章 概述", "已有标题", "普通 1、正文", "范围", "正文结尾"],
+            "body numbering and non-heading text must be left alone"
+        );
+        assert_eq!(style(&s, 1), "Heading1");
+        assert_eq!(style(&s, 3), "Heading2");
+    }
+
+    #[test]
+    fn skips_tables_fields_and_toc_paragraphs() {
+        let mut s = session("第一章 正文\n第一章 目录\n");
+        s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.style = Some("TOC1".into());
+        let r = s.run("tools.applyHeadingStyles", &json!({})).unwrap();
+        assert_eq!(r["skipped"], json!(1), "{r}");
+        assert_eq!(style(&s, 0), "Heading1");
+        assert_eq!(style(&s, 1), "TOC1");
+        assert!(super::skip_para(&s, &Path::top(1), &BTreeSet::new()));
+    }
+
+    fn cover_style_session() -> Session {
+        let mut s = session("目录\n第一章 概述\n封面副标题\n正文内容");
+        // A custom "封面标题" style on the first paragraph, no outline level, no number prefix.
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(Style {
+            id: "CoverTitle".into(),
+            name: "封面标题".into(),
+            kind: StyleKind::Paragraph,
+            ..Default::default()
+        });
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("CoverTitle".into());
+        s
+    }
+
+    #[test]
+    fn cover_title_style_is_never_demoted_to_body() {
+        let mut s = cover_style_session();
+        let r = s.run("tools.applyHeadingStyles", &json!({})).unwrap();
+        assert_eq!(r["setBody"], json!(0), "{r}");
+        assert_eq!(style(&s, 0), "CoverTitle", "封面标题 must keep its style");
+        assert_eq!(style(&s, 1), "Heading1", "numbered chapter still gets a heading");
+        assert_eq!(style(&s, 2), "Normal");
+        // "封面标题" contains 标题: VBA InStr says it is a heading-style paragraph, so it is left alone.
+        assert!(super::is_heading(&s, s.doc.para(StoryRef::Body, &Path::top(0)).unwrap()));
+    }
+
+    #[test]
+    fn preview_lists_used_styles_with_suggestions_and_can_force_a_mapping() {
+        let mut s = cover_style_session();
+        let styles_before = s.doc.styles.styles.len();
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let rows = r["styles"].as_array().unwrap();
+        let find = |id: &str| rows.iter().find(|x| x["id"] == id).cloned().expect("style row");
+        assert_eq!(find("CoverTitle")["suggested"], json!("keep"), "{r}");
+        assert_eq!(find("CoverTitle")["reason"], json!("keep"), "{r}");
+        // Normal is a mixed style (only 1 of 3 paragraphs numbered) so it stays on "keep".
+        assert_eq!(find("Normal")["count"], json!(3), "{r}");
+        assert_eq!(find("Normal")["suggested"], json!("keep"), "{r}");
+        assert_eq!(s.doc.styles.styles.len(), styles_before, "preview must not add styles");
+
+        // User forces 封面标题 → 标题1 only for that style; the Normal row keeps its previewed
+        // `keep` treatment so a numbered Chinese body paragraph is not silently promoted.
+        let map = json!({"map": [
+            {"styleId": "CoverTitle", "target": "h1"},
+            {"styleId": "Normal", "target": "keep"}
+        ]});
+        let applied = s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(style(&s, 0), "Heading1", "explicit mapping wins");
+        assert_eq!(style(&s, 1), "Normal", "an explicit keep row keeps the numbered Normal paragraph");
+        assert_eq!(style(&s, 2), "Normal", "other styles are untouched");
+    }
+
+    #[test]
+    fn preview_does_not_preselect_a_heading_for_mixed_normal_text() {
+        let mut s = session("第一章 Overview\n第二章 Methods\nOrdinary body text");
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let row = r["styles"].as_array().unwrap().iter().find(|x| x["id"] == "Normal").cloned().expect("Normal row");
+        assert_eq!(row["count"], json!(3), "{r}");
+        assert_eq!(row["suggested"], json!("keep"), "an unnumbered body paragraph must block the default mapping");
+    }
+
+    #[test]
+    fn explicit_body_target_is_the_only_way_to_demote() {
+        let mut s = cover_style_session();
+        let map = json!({"map": [{"styleId": "CoverTitle", "target": "body"}]});
+        let r = s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(r["setBody"], json!(1), "{r}");
+        assert_eq!(style(&s, 0), "Normal", "only an explicit body choice demotes");
+    }
+
+    #[test]
+    fn heading_level_is_found_by_contains_not_prefix() {
+        assert_eq!(super::heading_level_in_name("标题 2"), Some(2));
+        assert_eq!(super::heading_level_in_name("Heading3"), Some(3));
+        assert_eq!(super::heading_level_in_name("封面标题"), None, "no number after 标题");
+        assert_eq!(super::heading_level_in_name("Custom Heading 4 Mark"), Some(4));
+        // A two-digit run is not a heading level; `Custom Heading 10` must fall through to the
+        // style's real outline level instead of suggesting h1 (#10126 review).
+        assert_eq!(super::heading_level_in_name("Custom Heading 10"), None, "10 is not a level");
+        assert_eq!(super::heading_level_in_name("标题 10"), None, "a two-digit 标题 run is not a level");
+    }
+
+    #[test]
+    fn preview_keeps_a_heading_name_when_no_target_level_is_available() {
+        let mut s = session("Custom heading text");
+        let unavailable: Vec<String> = s
+            .doc
+            .styles
+            .styles
+            .iter()
+            .filter(|st| super::resolved_level(&s, &st.id) == Some(4))
+            .map(|st| st.id.clone())
+            .collect();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.styles.retain(|st| !unavailable.contains(&st.id));
+            styles.styles.push(Style {
+                id: "FakeHeading4".into(),
+                name: "heading 4".into(),
+                kind: StyleKind::Paragraph,
+                ..Default::default()
+            });
+        }
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("FakeHeading4".into());
+
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let row = r["styles"].as_array().unwrap().iter().find(|x| x["id"] == "FakeHeading4").cloned().expect("style row");
+        assert_eq!(row["suggested"], json!("keep"), "an unavailable h4 must not be preselected");
+    }
+
+    #[test]
+    fn toc_detection_does_not_match_unrelated_names() {
+        // Built-in and localized TOC styles are excluded, but a custom name that merely starts
+        // with "toc" is not a TOC entry (#10126 review).
+        for (id, name, want) in [
+            // Exact built-in names and complete numeric level suffixes stay TOC.
+            ("TOC1", "目录 1", true),
+            ("TOC3", "目录 3", true),
+            ("toc", "Table of Contents", true),
+            ("Custom", "Table of Contents 2", true),
+            ("Custom", "Table of Contents 9", true),
+            ("TOCHeading", "目录标题", true),
+            ("TOCHeading", "TOC Heading", true),
+            ("Custom", "目录 2", true),
+            // A custom name that merely starts with a TOC prefix is not a TOC entry. The whole
+            // suffix must be a recognized level (#10126 round-4 review).
+            ("Custom", "Table of Contents Research", false),
+            ("Custom", "Table of Contents 2nd Draft", false),
+            ("Custom", "目录 2026 Notes", false),
+            ("Custom", "目录 Notes", false),
+            ("Custom", "TOC Training", false),
+            ("Custom", "Table of Contents Research Notes", false),
+            ("TocquevilleQuote", "Tocqueville quote", false),
+            ("Quote", "产品目录", false),
+            ("Body", "Ordinary body", false),
+        ] {
+            assert_eq!(super::is_toc_style(id, name), want, "({id}, {name})");
+        }
+    }
+
+    #[test]
+    fn heading_style_id_falls_back_to_resolved_outline_level() {
+        // A localized style with the right outline level but no digits in its id/name is still a
+        // valid heading target (#10126 review).
+        let mut s = session("Level one");
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.styles.retain(|st| st.id != "Heading1");
+            styles.styles.push(Style {
+                id: "FirstLevel".into(), name: "一级标题".into(),
+                kind: StyleKind::Paragraph,
+                para: ParaProps { outline_level: Some(0), ..Default::default() },
+                ..Default::default()
+            });
+        }
+        assert_eq!(super::heading_style_id(&s, 1).as_deref(), Some("FirstLevel"));
+    }
+
+    #[test]
+    fn toc_style_is_never_a_heading_target() {
+        // A customized TOC1 with outline level 2 must not be chosen as the h2 target; a plain
+        // localized style with the same level remains eligible (#10126 review).
+        let mut s = session("1.1 Scope");
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.styles.retain(|st| st.id != "Heading2");
+            styles.styles.push(Style {
+                id: "TOC1".into(), name: "目录 1".into(),
+                kind: StyleKind::Paragraph,
+                para: ParaProps { outline_level: Some(1), ..Default::default() },
+                ..Default::default()
+            });
+            styles.styles.push(Style {
+                id: "SecondLevel".into(), name: "二级标题".into(),
+                kind: StyleKind::Paragraph,
+                para: ParaProps { outline_level: Some(1), ..Default::default() },
+                ..Default::default()
+            });
+        }
+        assert_eq!(super::heading_style_id(&s, 2).as_deref(), Some("SecondLevel"));
+    }
+
+    #[test]
+    fn body_target_with_outlined_normal_is_reported_as_skipped() {
+        // If Normal itself supplies an outline level, assigning it is not a body conversion
+        // (#10126 review).
+        let mut s = session("Heading text");
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            if let Some(normal) = styles.styles.iter_mut().find(|st| st.id == "Normal") {
+                normal.para.outline_level = Some(0);
+            }
+        }
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+        let r = s.run("tools.applyHeadingStyles", &json!({"map":[{"styleId":"Heading1","target":"body"}]})).unwrap();
+        assert_eq!(r["setBody"], json!(0), "{r}");
+        assert_eq!(r["skipped"], json!(1), "{r}");
+    }
+
+    #[test]
+    fn heading_style_id_ignores_character_twins() {
+        let mut s = session("1.1 Scope");
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.styles.retain(|st| st.id != "Heading2");
+            styles.styles.push(Style {
+                id: "Heading2Char".into(), name: "Heading 2 字符".into(),
+                kind: StyleKind::Character, ..Default::default()
+            });
+            styles.styles.push(Style {
+                id: "CNHeading2".into(), name: "heading 2".into(),
+                kind: StyleKind::Paragraph,
+                para: ParaProps { outline_level: Some(1), ..Default::default() },
+                ..Default::default()
+            });
+        }
+        assert_eq!(super::heading_style_id(&s, 2).as_deref(), Some("CNHeading2"));
+    }
+
+    #[test]
+    fn locked_target_is_refused_before_any_paragraph_changes() {
+        let mut s = session("1.1 Scope");
+        std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Heading2").unwrap().locked = true;
+        s.doc.settings.protect_formatting = true;
+        let err = s.run("tools.applyHeadingStyles", &json!({})).unwrap_err().to_string();
+        assert!(err.contains("locked"), "{err}");
+        assert_eq!(texts(&s), ["1.1 Scope"], "the paragraph must not be partially changed");
+    }
+
+    #[test]
+    fn locked_prefix_target_is_refused_with_an_empty_map() {
+        let mut s = session("1.1 Scope\n第一章 概述");
+        std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Heading2").unwrap().locked = true;
+        s.doc.settings.protect_formatting = true;
+        // An empty map still applies heading styles by numbering prefix; the preflight must
+        // validate those derived targets before touching the first paragraph.
+        let err = s.run("tools.applyHeadingStyles", &json!({"map": []})).unwrap_err().to_string();
+        assert!(err.contains("locked"), "{err}");
+        assert_eq!(texts(&s), ["1.1 Scope", "第一章 概述"]);
+        assert_eq!([style(&s, 0), style(&s, 1)], ["Normal", "Normal"], "no paragraph changed");
+    }
+
+    #[test]
+    fn preview_does_not_replace_the_repeat_command() {
+        let mut s = session("1.1 Scope");
+        assert!(!s.registry.get("tools.previewHeadingStyleMap").unwrap().mutates, "preview is read-only");
+        let map = json!({"map": [{"styleId": "Normal", "target": "h2"}]});
+        s.run("tools.applyHeadingStyles", &map).unwrap();
+        let last = s.last_command.clone();
+        assert_eq!(last.as_ref().map(|(id, _)| id.as_str()), Some("tools.applyHeadingStyles"));
+
+        s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        assert_eq!(s.last_command, last, "opening/cancelling preview must not change Repeat");
+        assert_eq!(style(&s, 0), "Heading2", "preview must not change styles");
+
+        s.doc.settings.protection = Some("readOnly".into());
+        s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        assert_eq!(s.last_command, last, "a read-only document must still allow the preview");
+    }
+
+    #[test]
+    fn applying_a_target_clears_a_direct_outline_override() {
+        let mut s = session("1.1 Scope");
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.outline_level = Some(0);
+        s.run("tools.applyHeadingStyles", &json!({})).unwrap();
+        let p = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        assert_eq!(style(&s, 0), "Heading2");
+        assert_eq!(p.props.outline_level, None, "the target style must own the outline level");
+    }
+
+    #[test]
+    fn caption_styles_default_to_keep_even_with_a_unanimous_number_prefix() {
+        let mut s = session("1.1 Front view\n1.2 Side view");
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(Style {
+            id: "Caption".into(),
+            name: "题注".into(),
+            kind: StyleKind::Paragraph,
+            ..Default::default()
+        });
+        for i in 0..2 {
+            s.doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.style = Some("Caption".into());
+        }
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let row = r["styles"].as_array().unwrap().iter().find(|x| x["id"] == "Caption").cloned().expect("caption row");
+        assert_eq!(row["suggested"], json!("keep"), "captions must not be auto-promoted to headings (#10126 review)");
+    }
+
+    #[test]
+    fn preview_does_not_preselect_a_locked_heading_style() {
+        let mut s = session("1.1 Scope");
+        std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Heading2").unwrap().locked = true;
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let row = r["styles"].as_array().unwrap().iter().find(|x| x["id"] == "Normal").cloned().expect("normal row");
+        assert_eq!(row["suggested"], json!("keep"), "a locked target cannot be a safe default (#10126 review)");
+    }
+
+    #[test]
+    fn preview_and_apply_share_the_same_lock_predicate() {
+        // An unlocked Heading2 id plus a different style whose *name* is `Heading2` and is locked.
+        // Apply refuses it via name; preview must not preselect h2 from the unlocked id (#10126 review).
+        let mut s = session("1.1 Scope");
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.get_mut("Heading2").unwrap().locked = false;
+            styles.styles.push(Style {
+                id: "LockedTwin".into(),
+                name: "Heading2".into(),
+                kind: StyleKind::Paragraph,
+                locked: true,
+                ..Default::default()
+            });
+        }
+        assert!(super::style_is_locked(&s, "Heading2"), "the name-locked twin must count as locked");
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let row = r["styles"].as_array().unwrap().iter().find(|x| x["id"] == "Normal").cloned().expect("normal row");
+        assert_eq!(row["suggested"], json!("keep"), "preview must agree with Apply's lock check");
+    }
+
+    #[test]
+    fn preview_keeps_direct_outline_override_in_prefix_and_name_branches() {
+        // A Normal paragraph with a direct outline override and a `1.1 ` prefix votes for h2 via
+        // the prefix branch; submitting that default would clear the override on Apply. Every
+        // inferred branch (outline/name/prefix) must defer to a direct override (#10126 review).
+        let mut s = session("1.1 Scope");
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.outline_level = Some(0);
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let row = r["styles"].as_array().unwrap().iter().find(|x| x["id"] == "Normal").cloned().expect("normal row");
+        assert_eq!(row["suggested"], json!("keep"), "a direct outline override must survive prefix scoring");
+
+        // A custom style whose *name* says Heading 2, with a direct override, must also keep.
+        let mut s2 = session("Body text");
+        {
+            let styles = std::sync::Arc::make_mut(&mut s2.doc.styles);
+            styles.styles.push(Style {
+                id: "NamedH2".into(), name: "Heading 2".into(), kind: StyleKind::Paragraph,
+                ..Default::default()
+            });
+        }
+        s2.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("NamedH2".into());
+        s2.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.outline_level = Some(0);
+        let r2 = s2.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let row2 = r2["styles"].as_array().unwrap().iter().find(|x| x["id"] == "NamedH2").cloned().expect("named row");
+        assert_eq!(row2["suggested"], json!("keep"), "a direct outline override must survive name scoring");
+    }
+
+    #[test]
+    fn preview_keeps_a_custom_style_already_at_the_suggested_level() {
+        // A custom style based on Heading2 must not default to `h2`: Apply would replace it with
+        // the built-in style, lose its formatting and report a relevel with no outline change.
+        let mut s = session("Report subsection");
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.styles.push(Style {
+                id: "ReportSubsection".into(), name: "Report Subsection".into(), kind: StyleKind::Paragraph,
+                para: ParaProps { outline_level: Some(1), ..Default::default() },
+                ..Default::default()
+            });
+        }
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("ReportSubsection".into());
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let row = r["styles"].as_array().unwrap().iter().find(|x| x["id"] == "ReportSubsection").cloned().expect("custom row");
+        assert_eq!(row["suggested"], json!("keep"), "{row}");
+    }
+
+    #[test]
+    fn preflight_skips_body_lock_check_when_apply_would_skip_it() {
+        // A Heading1 paragraph mapped to `body` would actually be written by Apply. When Normal
+        // carries an outline level Apply skips that row, so a locked Normal must not make preflight
+        // reject the whole map (#10126 review).
+        let map = json!({"map": [{"styleId": "Heading1", "target": "body"}]});
+        let mut s = session("Plain body text");
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.get_mut("Normal").unwrap().locked = true;
+            styles.get_mut("Normal").unwrap().para.outline_level = Some(0);
+        }
+        s.doc.settings.protect_formatting = true;
+        let r = s.run("tools.applyHeadingStyles", &map);
+        assert!(r.is_ok(), "preflight must skip a body row that Apply also skips: {r:?}");
+
+        // With no outline on Normal, Apply would write it; a locked Normal must still be rejected.
+        let mut s2 = session("Plain body text");
+        s2.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+        {
+            let styles = std::sync::Arc::make_mut(&mut s2.doc.styles);
+            styles.get_mut("Normal").unwrap().locked = true;
+            styles.get_mut("Normal").unwrap().para.outline_level = None;
+        }
+        s2.doc.settings.protect_formatting = true;
+        let r2 = s2.run("tools.applyHeadingStyles", &map);
+        assert!(r2.is_err(), "a body row Apply would write must still fail preflight on a locked style");
+    }
+
+    #[test]
+    fn a_narrow_no_break_space_can_be_the_only_heading_separator() {
+        assert!(parse_prefix("1.1\u{202f}Scope").is_some(), "U+202F is a title boundary");
+        assert!(parse_prefix("1.1\u{202f}% growth").is_none(), "the suffix guard still wins");
+    }
+
+    #[test]
+    fn preview_keeps_a_heading_with_a_direct_numbering_override() {
+        // The reported scenario applies the numbered-headings preset first, so Heading2 itself
+        // carries a list number; turning numbering off then leaves a `num: 0` direct override.
+        // Applying the untouched `h2` default would clear that override through
+        // `numbering_needs_clear`, resurrecting the number the user switched off (#10126 round-9 review).
+        let mut s = session("Report subsection");
+        let h2_id = super::heading_style_id(&s, 2).unwrap();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.get_mut(&h2_id).unwrap().para.numbering =
+                Some(wordcraft_doc::props::NumRef { num: 7, level: 0 });
+        }
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        s.run("para.heading2", &json!({})).unwrap();
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering =
+            Some(wordcraft_doc::props::NumRef { num: 0, level: 0 });
+
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let row = r["styles"].as_array().unwrap().iter().find(|x| x["id"] == "Heading2").cloned().expect("heading row");
+        assert_eq!(row["suggested"], json!("keep"), "{row}");
+
+        // An explicit h2 choice can still restore the style's numbering: it clears the override.
+        s.run("tools.applyHeadingStyles", &json!({"map": [
+            {"styleId": h2_id, "target": "h2"}
+        ]})).unwrap();
+        assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props.numbering.is_none(),
+            "an explicit h2 must clear the stale zero override");
+    }
+
+    #[test]
+    fn cleanup_leaves_literal_list_labels_alone() {
+        let mut s = session("1.1 Scope");
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        s.run("para.numbering", &json!({"kind": "outline"})).unwrap();
+        let num = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props.numbering.unwrap();
+        let mut level_def = s.doc.numbering.level(num.num, num.level).unwrap().clone();
+        level_def.format = wordcraft_doc::section::NumFormat::None;
+        level_def.text = "RESPONSE:".into();
+        std::sync::Arc::make_mut(&mut s.doc.numbering)
+            .nums.iter_mut().find(|n| n.id == num.num).unwrap()
+            .level_overrides.push((num.level, level_def));
+        s.touch();
+
+        let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
+        assert_eq!(r["cleaned"], json!(0), "{r}");
+        assert_eq!(texts(&s), ["1.1 Scope"], "a literal label is the paragraph's only number");
+    }
+
+    #[test]
+    fn one_spacing_rule_governs_boundaries_and_value_suffixes() {
+        // The whole Unicode horizontal-space family must behave the same in the title-boundary
+        // check and in the value-suffix scan. A suffix must never hide behind a separator that
+        // one of the two rules skips (#10126 round-10 review).
+        let spacings = [
+            ' ', '\u{0009}', '\u{000B}', '\u{00A0}', '\u{1680}',
+            '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+            '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}',
+            '\u{200A}', '\u{202F}', '\u{205F}', '\u{3000}',
+        ];
+        for sp in spacings {
+            let titled = format!("1.1{sp}Scope");
+            assert!(parse_prefix(&titled).is_some(), "a spacing title must stay valid: {titled:?}");
+            let cjk = format!("1.1{sp}范围");
+            assert!(parse_prefix(&cjk).is_some(), "a CJK title must stay valid: {cjk:?}");
+            for suffix in ['%', '％', '‰', '‱'] {
+                let value = format!("1.1{sp}{suffix} growth");
+                assert!(parse_prefix(&value).is_none(), "a spaced value is not a heading: {value:?}");
+                let chapter = format!("第1章{sp}{suffix} 概述");
+                assert!(parse_prefix(&chapter).is_none(), "chapter prefixes share the guard: {chapter:?}");
+                let single = format!("1.{sp}{suffix} growth");
+                assert!(parse_prefix(&single).is_none(), "single-number prefixes share the guard: {single:?}");
+            }
+        }
+        assert!(parse_prefix("1.1 \u{2009}\u{202F}Scope").is_some(), "mixed spacing still starts a title");
+        assert!(parse_prefix("1.1 \u{2009}\u{202F}% growth").is_none(), "mixed spacing cannot hide a suffix");
+    }
+
+    #[test]
+    fn preview_allows_body_when_normal_explicitly_uses_level_nine() {
+        // Level 9 is the stored marker for body text; preview must use the same resolved rule as
+        // Apply instead of treating the mere presence of an outlineLevel as a block.
+        let mut s = session("Heading text");
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.get_mut("Normal").unwrap().para.outline_level = Some(9);
+        }
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        assert_eq!(r["bodyBlocked"], json!(false), "{r}");
+
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.get_mut("Normal").unwrap().para.outline_level = Some(1);
+        }
+        let r2 = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        assert_eq!(r2["bodyBlocked"], json!(true), "{r2}");
+    }
+
+    #[test]
+    fn preview_keeps_direct_numbering_when_target_is_a_different_style() {
+        // A directly numbered Normal paragraph votes for h2, but the proposed h2 write would clear
+        // that direct number. The untouched default must keep the row so the user's list survives.
+        let mut s = session("1.1 Scope");
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering =
+            Some(wordcraft_doc::props::NumRef { num: 7, level: 0 });
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let row = r["styles"].as_array().unwrap().iter().find(|x| x["id"] == "Normal").cloned().expect("normal row");
+        assert_eq!(row["suggested"], json!("keep"), "{row}");
+
+        s.run("tools.applyHeadingStyles", &json!({"map": [
+            {"styleId": "Normal", "target": "h2"}
+        ]})).unwrap();
+        let p = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        assert_eq!(style(&s, 0), "Heading2");
+        assert!(p.props.numbering.is_none(), "an explicit h2 choice must still clear the override");
+    }
+
+    #[test]
+    fn custom_heading_target_writes_the_same_numbering_rule_preflight_uses() {
+        // A localized/custom heading style must not be treated differently from `Heading2`: the
+        // preflight predicate and the actual write must agree so a second Apply is a true no-op.
+        let mut s = session("1.1 Scope");
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.styles.retain(|st| st.id != "Heading2");
+            styles.styles.push(Style {
+                id: "SectionLevel".into(),
+                name: "Section".into(),
+                kind: StyleKind::Paragraph,
+                para: ParaProps { outline_level: Some(1), ..Default::default() },
+                ..Default::default()
+            });
+        }
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering =
+            Some(wordcraft_doc::props::NumRef { num: 7, level: 0 });
+        let map = json!({"map": [{"styleId": "Normal", "target": "h2"}]});
+        s.run("tools.applyHeadingStyles", &map).unwrap();
+        let p = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        assert_eq!(style(&s, 0), "SectionLevel");
+        assert!(p.props.numbering.is_none(), "the custom heading role also owns the number");
+        let again = s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(again["unchanged"], json!(1), "preflight and write must agree: {again}");
+    }
+
+    #[test]
+    fn apply_rejects_non_object_params_before_editing() {
+        // A bare array of rows must not be mistaken for an omitted `map` by the CLI path.
+        let mut s = session("1.1 Scope");
+        let err = s
+            .run("tools.applyHeadingStyles", &json!([
+                {"styleId": "Normal", "target": "keep"}
+            ]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("object"), "{err}");
+        assert_eq!(style(&s, 0), "Normal", "nothing was written before rejecting the params");
+        assert_eq!(texts(&s), ["1.1 Scope"]);
+
+        let ok = s.run("tools.applyHeadingStyles", &json!({})).unwrap();
+        assert_eq!(ok["newHeadings"], json!(1), "an empty object still uses prefix-based Apply: {ok}");
+        assert_eq!(style(&s, 0), "Heading2");
+    }
+
+    #[test]
+    fn preview_keeps_an_inherited_generated_list_label() {
+        // A custom body style can supply the list number without a direct NumRef. The default
+        // suggestion must not replace it with an unnumbered Heading2 (#10126 round-11 review).
+        let mut s = session("1.1 Scope");
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        s.run("para.numbering", &json!({"kind": "outline"})).unwrap();
+        let num = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props.numbering.unwrap();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.styles.push(Style {
+                id: "NumberedBody".into(),
+                name: "Numbered body".into(),
+                kind: StyleKind::Paragraph,
+                para: ParaProps { numbering: Some(num), ..Default::default() },
+                ..Default::default()
+            });
+        }
+        let p = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.style = Some("NumberedBody".into());
+        p.props.numbering = None;
+
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let row = r["styles"].as_array().unwrap().iter().find(|x| x["id"] == "NumberedBody").cloned().expect("body row");
+        assert_eq!(row["suggested"], json!("keep"), "{row}");
+
+        s.run("tools.applyHeadingStyles", &json!({"map": [
+            {"styleId": "NumberedBody", "target": "h2"}
+        ]})).unwrap();
+        assert_eq!(style(&s, 0), "Heading2", "an explicit h2 is still allowed");
+        assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props.numbering.is_none());
+    }
+
+    #[test]
+    fn apply_rejects_unknown_source_style_ids_without_editing() {
+        // A typo must not drop the row and let prefix inference promote the paragraph anyway.
+        let mut s = session("1.1 Scope");
+        let err = s
+            .run("tools.applyHeadingStyles", &json!({"map": [
+                {"styleId": "Nromal", "target": "keep"}
+            ]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown"), "{err}");
+        assert_eq!(style(&s, 0), "Normal");
+        assert_eq!(texts(&s), ["1.1 Scope"]);
+
+        // A valid partial map still leaves unlisted styles to prefix inference.
+        let ok = s
+            .run("tools.applyHeadingStyles", &json!({"map": [
+                {"styleId": "Heading1", "target": "keep"}
+            ]}))
+            .unwrap();
+        assert_eq!(ok["newHeadings"], json!(1), "prefix inference survives a valid partial map: {ok}");
+        assert_eq!(style(&s, 0), "Heading2");
+    }
+
+    #[test]
+    fn preview_reports_only_usable_heading_levels() {
+        let mut s = session("1.1 Scope");
+        let missing: Vec<String> = s
+            .doc
+            .styles
+            .styles
+            .iter()
+            .filter(|st| super::resolved_level(&s, &st.id) == Some(9))
+            .map(|st| st.id.clone())
+            .collect();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.styles.retain(|st| !missing.contains(&st.id));
+        }
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let levels = r["availableHeadingLevels"].as_array().unwrap();
+        assert!(!levels.iter().any(|v| v == &json!(9)), "no h9 target: {r}");
+        assert!(levels.iter().any(|v| v == &json!(2)), "h2 remains available: {r}");
+    }
+}
