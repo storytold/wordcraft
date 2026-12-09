@@ -781,14 +781,16 @@ mod picture_dispatch_tests {
         files.answer(Picked::Contents(vec![("picked.png".into(), png)]));
         app.session.view.format_background_pane = false;
         crate::format_background::forget(&mut app);
-        // The control request to reopen is queued behind the answer in this frame.
-        app.session.view.format_background_pane = true;
+        // The answer is polled while the pane is closed; the reopen request is handled later in
+        // the frame (app.rs polls answers before control requests).
         let before = app.background.fill.clone();
         let visit = app.background.visit;
         let result = app.poll_file_dialog().expect("the answer is handled");
         assert!(result.is_ok(), "a closed-pane pick is finished cleanly: {result:?}");
-        assert_eq!(app.background.fill, before, "the stale pick did not become the reopened pane's draft");
-        assert_eq!(app.background.visit, visit, "reopening has not happened yet");
+        assert_eq!(app.background.fill, before, "the answer was dropped while the pane was closed");
+        app.session.view.format_background_pane = true;
+        assert_eq!(app.background.fill, before, "the reopened pane keeps the document's fill");
+        assert_eq!(app.background.visit, visit, "reopening has not reinitialized the draft yet");
     }
 
     /// The pane's picture draft with these settings.
