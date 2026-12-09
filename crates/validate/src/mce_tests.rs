@@ -1905,3 +1905,49 @@ fn projector_process_content_interns_namespace_uris_and_matches_aliases_by_uri_b
     assert!(matches!(proj.next_event().expect("end body"), ProjectedEvent::Event(Event::End(_))));
     assert!(matches!(proj.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
 }
+
+#[test]
+fn projector_rejects_missing_whitespace_between_attributes() {
+    // Rejected Choice containing adjacent attributes with no separating whitespace must error
+    // instead of yielding the later Fallback and clean EOF, without leaking local xmlns bindings.
+    let rejected_choice = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="urn:outer"><mc:AlternateContent><mc:Choice Requires="mac"><x xmlns:p="urn:leak" a="1"b="2"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let mut p_rej = MceProjector::new(&rejected_choice);
+    assert!(matches!(p_rej.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(p_rej.next_event().is_err(), "malformed skipped tag <x a=\"1\"b=\"2\"/> must error projection");
+    assert!(p_rej.budget_exceeded().is_none());
+    assert_eq!(resolve_element(p_rej.resolver(), QName(b"p:x")).0, ResolveResult::Bound(Namespace(b"urn:outer")));
+    assert!(matches!(p_rej.next_event().expect("fused eof"), ProjectedEvent::Event(Event::Eof)));
+
+    // Single quotes, empty attribute values, projected tags, and xmlns-followed-by-attr must all error.
+    let single_quoted = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><x a='1'b='2'/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let empty_val_adjacent = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><x a=""b="2"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let projected_adjacent = format!(r#"<w:p xmlns:w="{NS_W}" a="1"b="2"/>"#);
+    let xmlns_adjacent = format!(r#"<w:p xmlns:w="{NS_W}"xmlns:p="urn:a"/>"#);
+    for (label, xml) in [
+        ("single quoted skipped", single_quoted),
+        ("empty value skipped", empty_val_adjacent),
+        ("projected tag", projected_adjacent),
+        ("xmlns adjacent", xmlns_adjacent),
+    ] {
+        assert!(project(&xml).is_err(), "{label} must reject missing whitespace between attributes");
+    }
+
+    // Controls: XML 1.0 whitespace (SP, HTAB, LF, CR), empty values, and tight closing tags stay valid.
+    let control = format!(
+        "<w:p xmlns:w=\"{NS_W}\" xmlns:mc=\"{NS_MC}\" xmlns:mac=\"{NS_MAC11}\"><mc:AlternateContent><mc:Choice Requires=\"mac\"><x a=\"1\" b='2'\tc=\"\"\nd=\"4\"\re=\"5\"/><y a=\"1\" ></y></mc:Choice><mc:Fallback><w:ok a=\"1\" b=\"2\"/></mc:Fallback></mc:AlternateContent></w:p>"
+    );
+    assert_eq!(
+        project(&control).expect("whitespace-separated attributes control"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Empty(NS_W.to_string(), "ok".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+}
