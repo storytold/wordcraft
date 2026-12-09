@@ -613,9 +613,11 @@ pub fn install_row(app: &mut WordApp, ui: &mut Ui) {
                     let current: Vec<wordcraft_plugin::requires::Conflict> = wordcraft_plugin::conflicts(&fetched.manifest);
                     let new = newly_blocked(&current, &confirmed);
                     if new.is_empty() {
-                        let dir = fetched.unpack(&root)?;
-                        let replaced = replaced_backup(&dir).is_some();
-                        Ok(Done::Unpacked { dir, confirmed, fetched: Some(Box::new(fetched)), replaced })
+                        spawn(app, move || {
+                            let dir = fetched.unpack(&root)?;
+                            let replaced = replaced_backup(&dir).is_some();
+                            Ok(Done::Unpacked { dir, confirmed, fetched: Some(Box::new(fetched)), replaced })
+                        });
                     } else {
                         let name = format!("{} {}", fetched.manifest.name, fetched.manifest.version);
                         let why: Vec<String> = new.iter().map(|c| c.message.clone()).collect();
