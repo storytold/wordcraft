@@ -79,6 +79,31 @@ fn then(base: &Value, extra: Value) -> Value {
     p.extend(extra.as_array().cloned().unwrap());
     Value::Array(p)
 }
+#[test]
+fn result_ids_name_the_objects_after_later_inserts_in_the_same_batch() {
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000002", "ReadWriteDocument");
+    let mut s = session("Original");
+    let r = ok(
+        &mut s,
+        &a,
+        json!([
+            {"op": "call", "path": body(), "method": "insertParagraph", "args": ["X", "Start"]},
+            {"op": "call", "path": body(), "method": "insertParagraph", "args": ["Y", "Start"]},
+        ]),
+    );
+    let (x, y) = (r[0]["id"].clone(), r[1]["id"].clone());
+    assert_ne!(x, y, "the two inserted paragraphs have distinct ids");
+    let check = ok(
+        &mut s,
+        &a,
+        json!([
+            {"op": "load", "path": by_id(&x), "props": ["text"]},
+            {"op": "load", "path": by_id(&y), "props": ["text"]},
+        ]),
+    );
+    assert_eq!(check[0]["text"], "X", "the first reply id still names X after Y was inserted at the start");
+    assert_eq!(check[1]["text"], "Y");
+}
 
 #[test]
 fn paragraphs_are_added_formatted_read_and_deleted() {

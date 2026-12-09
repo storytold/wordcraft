@@ -217,6 +217,17 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
             }
         }
     }
+    // Later actions may have shifted the objects earlier actions created. Return ids that still
+    // name those objects in the committed document, so a client caching them writes to the right
+    // object on its next sync (#8297).
+    for (i, v) in results.iter_mut().enumerate() {
+        if let Some(id) = v.get("id").and_then(Value::as_str) {
+            let current = current_id(id, i);
+            if current != id {
+                v["id"] = json!(current);
+            }
+        }
+    }
     Ok(results)
 }
 

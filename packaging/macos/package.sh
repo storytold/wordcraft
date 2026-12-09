@@ -59,6 +59,8 @@ if [[ "$SKIP_BUILD" = 0 ]]; then
   args=()
   for t in "${TARGETS[@]}"; do args+=(--target "$t"); done
   (cd "$ROOT" && cargo build --release --locked -p wordcraft -p wordcraft-cli "${args[@]}")
+  # Task panes load the Office.js bridge from Resources/office-js; it is part of the app.
+  (cd "$ROOT" && cargo xtask office-js)
 fi
 
 rm -rf "$WORK"
@@ -121,10 +123,20 @@ cp "$WORK/bin/wordcraft" "$APP/Contents/MacOS/WordCraft"
 # finds `wordcraft-cli` beside the app's executable, and `wordcraft-cli mcp` opens the app from
 # there (`open -a`). The CLI zip below still ships it on its own.
 cp "$WORK/bin/wordcraft-cli" "$APP/Contents/MacOS/wordcraft-cli"
-# Office add-ins' library for task panes (`cargo xtask office-js`), when it was built.
-if [ -f "$CARGO_TARGET_DIR/office-js/office_js_bg.wasm" ]; then
-  cp -R "$CARGO_TARGET_DIR/office-js" "$APP/Contents/Resources/office-js"
-fi
+# Office add-ins' library for task panes: the glue, wasm and bootstrap are all required.
+OFFICE_JS="$CARGO_TARGET_DIR/office-js"
+for f in office_js.js office_js_bg.wasm bootstrap.js; do
+  if [ ! -f "$OFFICE_JS/$f" ]; then
+    echo "error: missing Office.js bridge file: $OFFICE_JS/$f" >&2
+    if [ "$SKIP_BUILD" = 1 ]; then
+      echo "prepare it with: cargo xtask office-js (then rerun without --skip-build)" >&2
+    else
+      echo "the bridge build did not produce it; check the cargo xtask office-js output" >&2
+    fi
+    exit 1
+  fi
+done
+cp -R "$OFFICE_JS" "$APP/Contents/Resources/office-js"
 cp "$ROOT/assets/app-icon/wordcraft.icns" "$APP/Contents/Resources/WordCraft.icns"
 # Licences of the embedded craft-fonts fonts (only when built with CRAFT_FONTS_DIR).
 copy_docs "$APP/Contents/Resources"
