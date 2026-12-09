@@ -2201,6 +2201,30 @@ fn indic_and_khmer_backspace_removes_one_character() {
     assert_eq!(paras(&s)[0].0, "a");
 }
 
+/// #6766: a haraka typed after a letter of right-to-left text that came from a file (its runs
+/// marked right to left, as a reopened DOCX has them) goes into the letter's run, so the font
+/// places it on the letter. Typed text takes its direction from its own letters (#1543), but a
+/// combining mark has none: it took no direction, landed in a run of its own, and was shaped
+/// apart from its letter, drawn beside it instead of on it.
+#[test]
+fn a_typed_haraka_joins_the_run_of_its_letter() {
+    let mut s = typed("\u{0628}\u{064E}");
+    let path = s.sel.focus.path.clone();
+    for r in &mut s.doc.para_mut(StoryRef::Body, &path).unwrap().runs {
+        r.props.rtl = Some(true);
+    }
+    typ(&mut s, "\u{8}");
+    typ(&mut s, "\u{0650}");
+    let p = s.doc.para(StoryRef::Body, &path).unwrap();
+    assert_eq!(p.text, "\u{0628}\u{0650}");
+    assert_eq!(p.runs.len(), 1, "the mark is in its letter's run: {:?}", p.runs);
+    assert_eq!(p.props_of_char("\u{0628}".len()).rtl, Some(true));
+    // Typed letters still take their direction from themselves (#1543): Latin isn't right to left.
+    typ(&mut s, "a");
+    let p = s.doc.para(StoryRef::Body, &path).unwrap();
+    assert_eq!(p.props_of_char(p.text.len() - 1).rtl, None, "a typed Latin letter");
+}
+
 /// Arabic vowel and Quranic marks are individually editable without retyping their base (#4757).
 #[test]
 fn arabic_backspace_removes_one_mark_and_keeps_the_base() {
@@ -4922,8 +4946,9 @@ fn label_and_text_x(s: &mut Session) -> (f32, f32) {
         .expect("a list label")
 }
 
-/// #4287: changing a list item's level (Change List Level, Tab, Shift+Tab) puts it at the new level's
-/// indent, also when it carried a direct indent (a ruler drag, a pasted block, a Word file's `w:ind`).
+/// #4287: changing a list item's level (Change List Level, Tab, Shift+Tab, Promote, Demote) puts it
+/// at the new level's indent, also when it carried a direct indent (a ruler drag, a pasted block, a
+/// Word file's `w:ind`).
 #[test]
 fn changing_a_list_level_drops_a_direct_indent() {
     // The reference: a fresh list item moved to level 2 with no direct indent in the way.
@@ -4943,7 +4968,7 @@ fn changing_a_list_level_drops_a_direct_indent() {
         run(&mut s, command, params);
         label_and_text_x(&mut s)
     };
-    for (command, params) in [("para.listLevel", json!({"level": 1})), ("para.indent", json!({}))] {
+    for (command, params) in [("para.listLevel", json!({"level": 1})), ("para.indent", json!({})), ("para.demote", json!({}))] {
         assert_eq!(dragged(command, params.clone()), fresh(command, params), "{command}");
     }
     // Tab at the start of the item takes it down a level the same way.
@@ -4972,8 +4997,8 @@ fn changing_a_list_level_drops_a_direct_indent() {
         label_and_text_x(&mut s)
     };
     assert_eq!(backtabbed(true), backtabbed(false), "text.backTab");
-    // Back out (Shift+Tab) from level 2 to 1 as well.
-    let back = |drag: bool| {
+    // Back out (Shift+Tab, Promote, #8905) from level 2 to 1 as well.
+    let back = |command: &str, drag: bool| {
         let mut s = s();
         typ(&mut s, "Item");
         run(&mut s, "para.numbering", json!({"kind": "upperLetter"}));
@@ -4981,10 +5006,12 @@ fn changing_a_list_level_drops_a_direct_indent() {
         if drag {
             run(&mut s, "para.indents", json!({"left": 200.0, "firstLine": -30.0}));
         }
-        run(&mut s, "para.outdent", json!({}));
+        run(&mut s, command, json!({}));
         label_and_text_x(&mut s)
     };
-    assert_eq!(back(true), back(false), "para.outdent");
+    for command in ["para.outdent", "para.promote"] {
+        assert_eq!(back(command, true), back(command, false), "{command}");
+    }
     // A ruler drag with no level change sticks.
     let mut s = s();
     typ(&mut s, "Item");

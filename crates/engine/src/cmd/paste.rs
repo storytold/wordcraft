@@ -12,9 +12,10 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
+use wordcraft_doc::para::OBJ;
 use wordcraft_doc::resolve::ResolvedChar;
 use wordcraft_doc::styles::{StyleKind, StyleSheet};
-use wordcraft_doc::{Block, CharProps, Document, Paragraph};
+use wordcraft_doc::{Block, CharProps, Document, InlineObject, Paragraph};
 
 use super::{delete_selection, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -400,13 +401,19 @@ fn merge_formatting_from(s: &Session, frag: &mut Fragment, source_styles: &Style
             let (_, source_para) = source_styles.para_style_props(p.props.style.as_deref().unwrap_or("Normal"));
             p.props = para.clone();
             let mut start: usize = 0;
+            let mut objects = p.objects.as_slice();
             for run in &mut p.runs {
                 let end = start.saturating_add(run.len);
                 let text = p.text.get(start..end).unwrap_or_default();
                 start = end;
+                // Objects are ordered by their placeholders. Split once per run instead of
+                // searching the paragraph again for each field.
+                let count = if objects.is_empty() { 0 } else { text.matches(OBJ).count().min(objects.len()) };
+                let (run_objects, rest) = objects.split_at(count);
+                objects = rest;
                 let src = std::mem::replace(&mut run.props, base.clone());
                 let e = emphasis_of(source_styles, &src);
-                let (bold, italic) = shown_emphasis(text, &e, &source_para);
+                let (bold, italic) = shown_emphasis(text, run_objects, &e, &source_para);
                 // Apply visible emphasis to both scripts, as the Bold and Italic buttons do.
                 if bold {
                     run.props.bold = Some(true);
@@ -446,9 +453,10 @@ fn emphasis_of(styles: &StyleSheet, src: &CharProps) -> CharProps {
     e
 }
 
-/// Which of the run's own bold and italic its source text shows. Paragraph properties can
-/// choose the complex-script channel or provide its own toggle, which prevents borrowing Latin.
-fn shown_emphasis(text: &str, run: &CharProps, para: &CharProps) -> (bool, bool) {
+/// Which of the run's own bold and italic its source text and stored field results show.
+/// Paragraph properties can choose the complex-script channel or provide its own toggle,
+/// which prevents borrowing Latin.
+fn shown_emphasis(text: &str, objects: &[InlineObject], run: &CharProps, para: &CharProps) -> (bool, bool) {
     let shown = ResolvedChar::from(&CharProps {
         cs: run.cs.or(para.cs),
         rtl: run.rtl.or(para.rtl),
@@ -459,7 +467,8 @@ fn shown_emphasis(text: &str, run: &CharProps, para: &CharProps) -> (bool, bool)
         ..Default::default()
     });
     let (mut bold, mut italic) = (false, false);
-    for ch in text.chars().filter(|c| wordcraft_layout::para::draws_something(*c)) {
+    let field_chars = objects.iter().filter_map(stored_field_text).flat_map(str::chars);
+    for ch in text.chars().chain(field_chars).filter(|c| wordcraft_layout::para::draws_something(*c)) {
         if shown.uses_complex(ch) {
             bold |= shown.bold_cs;
             italic |= shown.italic_cs;
@@ -472,6 +481,19 @@ fn shown_emphasis(text: &str, run: &CharProps, para: &CharProps) -> (bool, bool)
         }
     }
     (bold, italic)
+}
+
+/// A field whose text comes from its stored result. The fragment cannot reproduce the source's
+/// pagination, field-code view, or generated labels.
+fn stored_field_text(object: &InlineObject) -> Option<&str> {
+    let InlineObject::Field { instr, result, code: false, form, .. } = object else { return None };
+    if result.is_empty() || !form.is_empty() {
+        return None;
+    }
+    match wordcraft_layout::fields::field_name(instr).as_str() {
+        "ASK" | "SET" | "PAGE" | "NUMPAGES" | "SECTION" | "SECTIONPAGES" | "PAGEREF" | "STYLEREF" | "EQ" => None,
+        _ => Some(result),
+    }
 }
 
 /// Paste `frag` at the selection. A copied table pasted with the caret in a table cell goes the way
@@ -514,6 +536,19 @@ pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError>
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
     let end = s.doc.insert_fragment(&at, &frag)?;
+    // The first of several pasted paragraphs brings its paragraph mark and formatting.
+    if frag.blocks.len() > 1
+        && let Some(Block::Para(first)) = frag.blocks.first()
+    {
+        let p = s.doc.para_mut(at.story, &at.path)?;
+        p.props = first.props.clone();
+        if let Some(before) = &before_props {
+            // Tracked: the destination's own revisions stay, and the change below records the rest.
+            p.props.fmt_change = before.fmt_change.clone();
+            p.props.num_change = before.num_change.clone();
+        }
+        p.touch();
+    }
     if track && let Some(before) = before_props {
         crate::cmd::fmt_revisions::record_para_props(s, at.story, &at.path, &before)?;
     }
