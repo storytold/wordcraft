@@ -324,9 +324,13 @@ fn first_cell_left_margin_in(t: &Table, def: [f32; 4]) -> f32 {
 /// past its indent. With an explicit indent (`w:tblInd`, even 0) Word lines the first cell's text
 /// up with the text around the table, so the distance is the first cell's own left margin
 /// (`w:tcMar`, else the table's default). Without one Word doesn't move the table out at all: its
-/// edge stays on the margin and the text is in by the cell's margin (#3407).
-fn legacy_outdent(t: &Table, def: [f32; 4]) -> f32 {
-    if t.props.indent.is_some() { first_cell_left_margin_in(t, def) } else { 0.0 }
+/// edge stays on the margin and the text is in by the cell's margin (#3407). The indent can also
+/// come from the table's style (older-mode files often leave it to the default table style), and
+/// the model doesn't keep a style's indent, so a table with a style can't be told from one with
+/// an indent: it moves out as before. Only a table with no style, and no indent of its own, is
+/// known to have none.
+fn legacy_outdent(t: &Table, style: Option<&TableStyleProps>, def: [f32; 4]) -> f32 {
+    if t.props.indent.is_some() || style.is_some() { first_cell_left_margin_in(t, def) } else { 0.0 }
 }
 
 /// What a table style gives the cells in one set of parts: shading, vertical alignment and each
@@ -480,7 +484,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, style: Option
         let border = first_cell.and_then(|c| c.props.borders.and_then(|b| b.left)).or(tborders.left);
         indent + border.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0) / 2.0)
     } else {
-        indent - legacy_outdent(t, margins_def)
+        indent - legacy_outdent(t, style, margins_def)
     };
     let x = match (t.props.align, rtl) {
         (Some(Align::Center), _) => (avail - total) / 2.0,

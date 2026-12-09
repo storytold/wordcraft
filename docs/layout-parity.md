@@ -191,7 +191,12 @@ and a first-cell `w:tcMar` of 40, puts the text at 72.0 pt; without `w:tblInd` t
 give 79.2 and 73.8 pt. The reporter's file measures x = 63.9 pt (page margin plus the cell's
 7.2 pt) in Word's PDF; WordCraft gave 56.7 pt. Mode 15 doesn't outdent and is unchanged. Tests:
 `legacy_table_outdent_ignores_the_first_cells_own_margin` and
-`legacy_table_outdent_depends_on_an_explicit_indent`. Per-cell
+`legacy_table_outdent_depends_on_an_explicit_indent` and
+`legacy_table_outdent_stays_for_a_table_with_a_style`. Older files often leave `w:tblInd` to the
+default table style, and the document model doesn't keep a style's indent, so a table with a
+style and no indent of its own can't be told from one with an indent and still moves out (only a
+table with no style is known to have none; reading the style's indent needs craft-libs 041bafa25).
+Per-cell
 margins themselves (`w:tcMar`, full and partial) were already read, written and laid out; row
 table exceptions for cell margins (`w:tblPrEx`) remain unsupported.
 

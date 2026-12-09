@@ -354,6 +354,41 @@ fn legacy_table_outdent_depends_on_an_explicit_indent() {
     }
 }
 
+/// #3407: older-mode files often leave `w:tblInd` off the table and put it (0) in the default
+/// table style, which the model doesn't keep. A table with a style and no indent of its own can't
+/// be told from one whose style gives it an indent, so it moves out by the first cell's margin and
+/// its text sits on the body text; a table with no style is known to have no indent and stays put.
+#[test]
+fn legacy_table_outdent_stays_for_a_table_with_a_style() {
+    let text_x = |mode: u32, style: Option<&str>| {
+        let mut d = Document::new();
+        d.settings.compat_mode = mode;
+        let mut table = Table::new(1, 2, 400.0);
+        table.props.style = style.map(Into::into);
+        table.props.indent = None;
+        table.props.cell_margins = Some([0.0, 5.4, 0.0, 5.4]);
+        for c in &mut table.rows[0].cells {
+            c.props.margins = None;
+            c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Alpha", Default::default()))];
+        }
+        d.body = vec![Arc::new(Block::Table(table))];
+        let l = lay(&d);
+        let x = l.pages[0].items.iter().find_map(|i| match i {
+            Placed::Lines { para, x, .. } => Some(x + para.lines[0].cl_left(para.lines[0].c0).unwrap_or(0.0)),
+            _ => None,
+        });
+        x.unwrap() - d.last_section.margin_left
+    };
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    let x = text_x(12, Some("TableGrid"));
+    assert!(near(x, 0.0), "older mode, styled table: {x}");
+    let x = text_x(12, None);
+    assert!(near(x, 5.4), "older mode, no style, no indent: {x}");
+    let x = text_x(15, Some("TableGrid"));
+    // Word 2013 mode never moves the table out; its border (0.5pt) is half outside the edge.
+    assert!(near(x, 5.65), "Word 2013 mode: {x}");
+}
+
 #[test]
 fn legacy_table_contextual_spacing_flag_keeps_after_space() {
     crate::test_fonts();
