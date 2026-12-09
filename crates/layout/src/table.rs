@@ -1195,6 +1195,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 row: ri,
                 cell: ci,
                 story,
+                upright: false,
                 // A fixed table's cell too narrow for any text (its lines are laid out 4 pt wide)
                 // clips them, as Word does, rather than letting them run past its edges.
                 clip: (exact && c.h > span_h + 0.01) || (t.props.fixed && c.w - c.margins[1] - c.margins[3] < 4.0),
@@ -1470,10 +1471,18 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                     a.extend(above.map(|rect| Placed::Fill { rect, color: *color }));
                     b.extend(below.map(|rect| Placed::Fill { rect, color: *color }));
                 }
-                Placed::Cell { rect, covered, table, row: r, cell, story, clip } => {
+                Placed::Cell { rect, covered, table, row: r, cell, story, clip, upright } => {
                     let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
-                    let cell_at =
-                        |rect| Placed::Cell { rect, covered: *covered, table: table.clone(), row: *r, cell: *cell, story: *story, clip: *clip };
+                    let cell_at = |rect| Placed::Cell {
+                        rect,
+                        covered: *covered,
+                        table: table.clone(),
+                        row: *r,
+                        cell: *cell,
+                        story: *story,
+                        clip: *clip,
+                        upright: *upright,
+                    };
                     a.extend(above.map(cell_at));
                     b.extend(below.map(cell_at));
                 }

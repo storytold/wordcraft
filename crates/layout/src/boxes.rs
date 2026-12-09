@@ -453,15 +453,10 @@ pub(crate) fn layout_box_with_upright_tables(ctx: &mut Ctx, input: BoxInput<'_>,
                     && depth <= 8
                 {
                     let layout = table::layout_table(ctx, story, t, &path, width, depth + 1);
-                    if reserve_space {
-                        // Convert the upright table's horizontal shift into the cell's flow
-                        // direction. An offset towards earlier content cannot run over it.
-                        let shift = if turn == TextDirection::Up { layout.x } else { -layout.x };
-                        let leading = if items.len() > behind || !upright_tables.is_empty() { shift.max(0.0) } else { shift };
-                        let offset = y + leading;
-                        y = y.max(offset + layout.width);
-                        upright_tables.push(UprightTable::from_layout(layout, offset, items.len() - behind));
-                    }
+                    let preceding = items.len() - behind;
+                    let has_previous_table = !upright_tables.is_empty();
+                    let placed = reserve_space.then(|| UprightTable::from_layout(layout, &path, turn, &mut y, has_previous_table, preceding));
+                    upright_tables.extend(placed);
                     prev_after = 0.0;
                     prev_style = None;
                     continue;
@@ -491,9 +486,7 @@ pub(crate) fn layout_box_with_upright_tables(ctx: &mut Ctx, input: BoxInput<'_>,
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     ctx.joined = outer_joined;
-    for table in &mut upright_tables {
-        table.preceding_items += behind;
-    }
+    upright_tables.iter_mut().for_each(|table| table.preceding_items += behind);
     BoxLayout { items, upright_tables, height: y.max(0.0), floats_bottom, last_top: last_top.max(0.0), table_areas, page_table_wraps }
 }
 
@@ -555,11 +548,29 @@ pub(crate) struct UprightTable {
 }
 
 impl UprightTable {
-    fn from_layout(layout: table::TableLayout, offset: f32, preceding_items: usize) -> Self {
+    fn from_layout(
+        layout: table::TableLayout,
+        path: &[u32],
+        turn: TextDirection,
+        y: &mut f32,
+        has_previous_table: bool,
+        preceding_items: usize,
+    ) -> Self {
+        // Convert the table's horizontal shift into the cell's flow direction.
+        // A table that follows other content cannot move back over it.
+        let shift = if turn == TextDirection::Up { layout.x } else { -layout.x };
+        let follows_content = preceding_items > 0 || has_previous_table;
+        let offset = *y + if follows_content { shift.max(0.0) } else { shift };
+        *y = y.max(offset + layout.width);
         let mut height = 0.0;
         let mut items = Vec::new();
         for row in layout.rows {
             items.extend(row.items.into_iter().map(|mut item| {
+                if let Placed::Cell { table, upright, .. } = &mut item
+                    && table.0 == path
+                {
+                    *upright = true;
+                }
                 item.translate(0.0, height);
                 item
             }));
