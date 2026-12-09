@@ -165,6 +165,8 @@ Ranked, to beta (detail and remaining milestones in [docs/roadmap.md](docs/roadm
 
 ## Progress log
 
+- 2026-11-21: Applying a linked style to part of one paragraph uses its character style on the selected text (#7259).
+
 - 2026-11-17: Typing: a haraka (or a Hebrew point, an accent) typed after a letter of reopened right-to-left text joins the letter's run, so the font places it on the letter instead of beside it (#6766). Readiness unchanged.
 
 - 2026-12-08: New documents use Inter, not Aptos, for body text and headings (#10115). Inter is bundled in every build (Regular, Medium, SemiBold, plus the new Bold, Italic and Bold Italic, all Inter 4.001 from rsms/inter), so a new document shows no missing-font warning and bold and italic text use the real faces. Sizes and spacing are unchanged. A document that names Aptos is not rewritten: where Aptos is missing it is drawn in Inter and still reported missing, since Inter is not a metric twin; before, it was drawn in Carlito, which is narrower, so such documents now wrap differently. Readiness estimates unchanged. See `docs/adr/0002-inter-default-font.md`.
