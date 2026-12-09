@@ -1,5 +1,9 @@
 # Where WordCraft falls short of Word
 
+> **Picture Layout update:** 2026-11-21 · Selected pictures offer Layout Options and Behind Text pictures can be selected again on an uncovered area (#6064); readiness estimates unchanged.
+
+Framework update (2026-11-21, #6064): Layout Options uses the shared TaskBar and Menu, anchored beside the picture's top edge so it leaves transform handles clear. Its bound menu closes when the picture or canvas stops showing, including a trip through Read Mode. All 840 UI tests and the WASM, asset and layering checks passed with `craft/ui-testing`; removing the Behind Text selection fix fails its regression, and removing preview painting fails the strengthened texture test. Full CI remains blocked by existing engine `nonminimal_bool` lint failures. No new native Word comparison was made.
+
 > **Equation preservation update:** 2026-10-28 · The equation editor refuses newly excessive nesting before save (#3618), including typed build-up and build-up on caret movement. Empty and hidden arguments count toward a reader-safe budget, with room for native matrix/list containers and enclosing table cells. Existing deeper trees can be reduced. This does not change table/content-control import limits or readiness estimates.
 
 > **CLI path update:** 2026-11-04 · Options before a non-Unicode input filename no longer make the CLI reject that filename; text option values still require Unicode; `run --file` and `run --script` retain native paths. No ranked gap or readiness estimate changes.
@@ -99,6 +103,8 @@ Table Sort refuses a table containing vertically merged cells before reordering 
 Tracked table edits (gap 5): pasted cell formatting history retains the source author of a tracked merge, and a merge whose revision is missing is discarded (#9867).
 
 Rich paste (#3303): the first of several pasted paragraphs now keeps its source paragraph formatting instead of the destination's. Synthetic HTML command tests cover Paste, Paste Special and Undo/Redo. Other source-formatting and clipboard fidelity gaps remain; no readiness estimate changes.
+
+Picture wrapping access (gap 10): A selected picture offers a Layout Options button beside its visible rotated bounds (#6064). It reuses the seven Wrap Text choices and Move with Text / Fix Position on Page commands, keeps the picture selected, follows zoom and scrolling, and closes when the selection leaves the picture. Crop mode, Read Mode, modal dialogs and offscreen pictures suppress the button. After selecting Behind Text, clicking an uncovered area of the picture restores its frame and Layout Options; clicking text above it still edits the text. UI regression tests cover all seven wrapping choices, undo/redo, mouse selection, popup dismissal, visibility and positioning; no new native Word comparison or readiness estimate.
 
 ## Ranked
 
@@ -204,6 +210,8 @@ Table rows and cells inside `mc:AlternateContent` use the same selected-branch p
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
 ## Revision history
+
+> 2026-11-10 · Gap 10: selected pictures offer Layout Options and Behind Text pictures can be selected again on an uncovered area (#6064); ranked gaps and readiness unchanged.
 
 > 2026-11-10 · Gap 1: the opt-in `cargo xtask docx-corpus` runner opens, renders, saves and reopens a local `.docx` directory and reports text and page-count differences; no corpus is checked in and no Word comparison exists, so the gap stays open and readiness is unchanged.
 
