@@ -1,7 +1,7 @@
 //! The app's side of the framework command runtime: the catalog of commands and their default
 //! chords, the per-frame state (enabled, checked, hint) and the running of what the runtime fired.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use craft::keymap::Overrides;
@@ -12,6 +12,21 @@ use craft::ui::runtime::commands::{
 use craft::ui::runtime::frame::FrameOutput;
 
 use super::{Value, WordApp, json};
+
+/// A pointer release on the ribbon's Format Painter button, noted by the ribbon pass that drew it.
+/// The button's command stays constant, so the originating window travels here, in release order,
+/// and the app queue pairs each pointer-fired Format Painter command with the next one.
+#[derive(Clone, Copy)]
+pub(crate) struct RibbonPainterRelease {
+    window: u64,
+    double: bool,
+}
+
+impl RibbonPainterRelease {
+    fn pending_key() -> egui::Id {
+        egui::Id::unique("wc_ribbon_painter_releases")
+    }
+}
 
 /// Whether command `id` can run now, and the engine's reason when it can't.
 ///
@@ -54,17 +69,19 @@ const GATED_UI_COMMANDS: &[(&str, &str)] = &[
 ];
 
 /// Word feature catalog entries whose command is not yet registered in `registry`: each gets a
-/// catalog entry without a chord (preventing unregistered-command warnings) and a disabled state
-/// until an engine command takes its id.
-fn unimplemented_catalog_commands(registry: &wordcraft_engine::Registry) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+/// catalog entry with its ribbon path and no default chord, plus a disabled state until an engine
+/// command takes its id.
+fn unimplemented_catalog_commands(
+    registry: &wordcraft_engine::Registry,
+) -> impl Iterator<Item = (&'static str, &'static str, [&'static str; 2])> + '_ {
     let mut seen = HashSet::new();
     wordcraft_engine::catalog::CATALOG.lines().filter_map(move |line| {
         let mut parts = line.split('|');
-        let _tab = parts.next()?;
-        let _group = parts.next()?;
+        let tab = parts.next()?;
+        let group = parts.next()?;
         let feature = parts.next()?;
         let id = parts.next()?;
-        (registry.get(id).is_none() && seen.insert(id)).then_some((id, feature))
+        (registry.get(id).is_none() && seen.insert(id)).then_some((id, feature, [tab, group]))
     })
 }
 
@@ -116,7 +133,7 @@ impl CommandStatesCache {
             .chain(GATED_UI_COMMANDS.iter().map(|(id, _)| *id))
             .map(|id| (id, CommandRef::new(id), None))
             .collect();
-        let unimplemented = unimplemented_catalog_commands(&registry).map(|(id, _)| (id, CommandRef::new(id), None)).collect();
+        let unimplemented = unimplemented_catalog_commands(&registry).map(|(id, ..)| (id, CommandRef::new(id), None)).collect();
         let commands_dialog = (CommandRef::with_params("ui.dialog", json!({"name": "commands"})), None);
         let unavailable_hint = crate::widgets::command_hint("", "", Some("")).map(Arc::from);
         CommandStatesCache { registry, lang, registered, ui_commands, unimplemented, commands_dialog, unavailable_hint, hints: HashMap::new() }
@@ -146,6 +163,34 @@ const LINKED_EDIT: [craft::ui::runtime::commands::EditCommands; 5] = {
     use craft::ui::runtime::commands::EditCommands::{Copy, Cut, Paste, Redo, Undo};
     [Cut, Copy, Paste, Undo, Redo]
 };
+
+/// Customize Keyboard's path fallback for commands defined by the framework, looking up `id` in `registry`.
+pub(crate) fn linked_command_tab_in(id: &str, registry: &wordcraft_engine::Registry) -> Option<&'static str> {
+    LINKED_EDIT
+        .iter()
+        .any(|command| command.id() == id)
+        .then(|| registry.get(id).and_then(|spec| location_path(spec.location)).and_then(|path| path.first().copied()))
+        .flatten()
+}
+
+/// Customize Keyboard's path fallback for commands defined by the framework. Its category
+/// filters are function pointers, so keep only the built-in registry's linked tab names.
+pub(crate) fn linked_command_tab(id: &str) -> Option<&'static str> {
+    static TABS: std::sync::LazyLock<[(&'static str, Option<&'static str>); LINKED_EDIT.len()]> = std::sync::LazyLock::new(|| {
+        let registry = wordcraft_engine::cmd::registry();
+        LINKED_EDIT.map(|command| {
+            let id = command.id();
+            (id, linked_command_tab_in(id, &registry))
+        })
+    });
+    TABS.iter().find(|(linked, _)| *linked == id).and_then(|(_, tab)| *tab)
+}
+
+/// The English parts of a registry `location` (`Home › Font`, split as `i18n::location` does); `None` for no place.
+pub(crate) fn location_path(location: &str) -> Option<Vec<&str>> {
+    let path: Vec<&str> = location.split(" › ").filter(|part| !part.is_empty()).collect();
+    (!path.is_empty()).then_some(path)
+}
 
 impl WordApp {
     /// The app's commands as the keymap knows them: every engine command with its default
@@ -183,6 +228,11 @@ impl WordApp {
             // warned about), so their chords go in as the set's replaced defaults (the `LINKED_EDIT` fold below).
             for spec in registry.all().iter().filter(|spec| seen.insert(spec.id) && !LINKED_EDIT.iter().any(|c| c.id() == spec.id)) {
                 let mut def = CommandDef::new(CommandRef::new(spec.id), tl!(spec.label), Scope::app());
+                // Its ribbon place is its menu path, in English: Customize Keyboard files it under the tab by name,
+                // and the framework translates each segment where it shows it.
+                if let Some(path) = location_path(spec.location) {
+                    def = def.with_path(path.into_iter().map(str::to_owned).collect());
+                }
                 for binding in default_bindings(spec.shortcut) {
                     def = def.with_default(binding);
                 }
@@ -206,9 +256,9 @@ impl WordApp {
             for (id, label) in GATED_UI_COMMANDS {
                 defs.push(CommandDef::new(CommandRef::new(*id), tl!(*label), Scope::app()));
             }
-            for (id, feature) in unimplemented_catalog_commands(&registry) {
+            for (id, feature, path) in unimplemented_catalog_commands(&registry) {
                 if seen.insert(id) {
-                    defs.push(CommandDef::new(CommandRef::new(id), tl!(feature), Scope::app()));
+                    defs.push(CommandDef::new(CommandRef::new(id), tl!(feature), Scope::app()).with_path(path.map(str::to_owned).into()));
                 }
             }
             // Word's Alt chords (Alt+Q, Alt+F7, Ctrl+Alt+1â€¦) fire while the person types in the page:
@@ -324,20 +374,41 @@ impl WordApp {
         input.states(&self.command_states)
     }
 
-    /// Run what the runtime fired this frame, in order, in the window that is active. Automation
+    /// Note a pointer release on the ribbon's Format Painter button, `double` for the second
+    /// release of a double-click. The queued command is the button's constant one.
+    pub(crate) fn note_format_painter_release(&self, ctx: &egui::Context, double: bool) {
+        let release = RibbonPainterRelease { window: self.windows.shown(), double };
+        ctx.data_mut(|data| data.get_temp_mut_or_default::<VecDeque<RibbonPainterRelease>>(RibbonPainterRelease::pending_key()).push_back(release));
+    }
+
+    /// Run what the runtime fired this frame, in order. Ribbon painter releases run in their
+    /// originating window. Other app commands use the active window. Automation
     /// goes through [`WordApp::execute`] (never asks), every other source through
     /// [`WordApp::run`]. A command fired from anything but a key hands focus back to the page,
     /// except the interface commands, which have their own target.
     pub(crate) fn run_fired(&mut self, ctx: &egui::Context, output: &FrameOutput) {
+        let mut releases =
+            ctx.data_mut(|data| data.remove_temp::<VecDeque<RibbonPainterRelease>>(RibbonPainterRelease::pending_key())).unwrap_or_default();
         for fired in &output.fired {
-            if let Some(window) = self.windows.active() {
+            let painter_release =
+                if fired.source == FireSource::Pointer && fired.command.id == "edit.formatPainter" { releases.pop_front() } else { None };
+            if let Some(release) = painter_release {
+                if !self.enter_window(release.window) {
+                    continue;
+                }
+            } else if let Some(window) = self.windows.active() {
                 self.enter_window(window);
             }
             let id = fired.command.id.as_str();
             let params = if fired.command.params.is_null() { json!({}) } else { fired.command.params.clone() };
             let from_key = fired.source == FireSource::Key;
+            let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
 
-            let (id, params) = if id == "edit.pasteFormat" && from_key { self.paste_format_command(ctx, params) } else { (id, params) };
+            let (id, params) = if id == "edit.pasteFormat" && from_key { self.paste_format_command(ctx, fired.mods, params) } else { (id, params) };
+            if from_key && id != "edit.pasteFormat" {
+                self.canvas.ignore_next_paste = false;
+                self.canvas.paste_wait_since = None;
+            }
             // An Undo or Redo that is not a focused field's own edit (S-L187 sends that one to the
             // field) first takes back the gesture under way and every running one (S-L364).
             if matches!(id, "edit.undo" | "edit.redo") {
@@ -346,36 +417,61 @@ impl WordApp {
                 self.edits = host;
                 self.edits_gesture = None;
             }
-            let result = if fired.source == FireSource::Automation { self.execute(id, params) } else { self.run(id, params) };
+            let result = if painter_release.is_some_and(|release| release.double) {
+                // The first release can already have armed the ordinary toggle.
+                if self.session.painter.is_some() {
+                    let _ = self.run(id, json!({}));
+                }
+                self.run(id, json!({"sticky": true}))
+            } else if fired.source == FireSource::Automation {
+                self.execute(id, params)
+            } else {
+                self.run(id, params)
+            };
             if from_key && result.is_ok() {
                 crate::announce::after_shortcut(self, id, ctx);
             }
+            let took_comment_focus = empty_comment && result.is_ok();
             if let Err(error) = result {
                 log::debug!("command {id}: {error}");
             }
-            if !from_key && !id.starts_with("ui.") {
+            if !from_key && !id.starts_with("ui.") && !took_comment_focus {
                 self.canvas.focus_page(ctx);
             }
+            if painter_release.is_some()
+                && let Some(active) = self.windows.active()
+            {
+                self.enter_window(active);
+            }
         }
+        self.canvas.paste_event_consumed_same_frame = false;
     }
 
     /// Paste Formatting from its key. Mod+Shift+V pastes the formatting Mod+Shift+C (or the Format
     /// Painter) picked up; with none picked up it pastes the clipboard as text only, as Word for
     /// Windows does (#1537, #4943). Another key bound to Paste Formatting only pastes formatting.
-    /// The framework fires one command per chord, so nothing waits for a browser paste event.
-    fn paste_format_command(&self, ctx: &egui::Context, params: Value) -> (&'static str, Value) {
+    /// On platforms where a browser paste event follows Mod+Shift+V, pasting formatting arms
+    /// `ignore_next_paste` so that paired paste event is dropped.
+    fn paste_format_command(&mut self, ctx: &egui::Context, fired_mods: craft::keymap::Mods, params: Value) -> (&'static str, Value) {
         let formatting = self.session.painter.is_some() || self.session.copied_format.is_some();
-        // The command runs a pass after its press, when a quick tap's modifiers are already up: with none held the fire
-        // is Mod+Shift+V's while that chord is still the command's.
-        let mods = ctx.input(|i| i.modifiers);
-        let chord = if mods.any() {
-            mods.command && mods.shift && !mods.alt
+        // `fired.mods` carries the chord's modifiers across every OS window, even after a quick
+        // tap releases the physical keys before `run_fired` runs.
+        let platform = if craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac {
+            craft::keymap::Platform::Mac
         } else {
-            let default = Binding::parse("Mod+Shift+V").ok().map(|binding| binding.trigger.chord);
-            craft::ui::runtime::commands::bindings(ctx, &CommandRef::new("edit.pasteFormat"))
-                .iter()
-                .any(|binding| Some(binding.trigger.chord) == default)
+            craft::keymap::Platform::Windows
         };
+        let eff = fired_mods.effective(platform);
+        let mod_shift = eff.cmd && eff.shift && !eff.alt && !eff.ctrl;
+        let default = Binding::parse("Mod+Shift+V").ok().map(|binding| binding.trigger.chord);
+        let chord = mod_shift
+            && craft::ui::runtime::commands::bindings(ctx, &CommandRef::new("edit.pasteFormat"))
+                .iter()
+                .any(|binding| Some(binding.trigger.chord.effective(platform)) == default);
+        if formatting && chord && self.canvas.paste_event_follows_chord && !std::mem::take(&mut self.canvas.paste_event_consumed_same_frame) {
+            self.canvas.ignore_next_paste = true;
+            self.canvas.paste_wait_since = Some(ctx.input(|i| i.time));
+        }
         if !formatting && chord { ("edit.pasteText", json!({})) } else { ("edit.pasteFormat", params) }
     }
 }
