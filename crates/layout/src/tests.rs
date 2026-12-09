@@ -14382,6 +14382,208 @@ fn an_odf_section_says_whether_its_columns_are_balanced() {
     assert_eq!((nl, nr), (10, 0));
 }
 
+/// Issue #8605: a paragraph that opens with a column or page break moves once, by its break, as Word
+/// lays it out, whatever keeps it carries. Keep with next (or keep lines together) used to move it to
+/// the next column first and the break then moved it again: a column skipped (the FCFCOA kit's
+/// "Relevant legislation" heading on a page of its own), or a blank page. For every fill of the
+/// column before it, the heading and the line before it land where they do with no keeps at all:
+/// with keep with next, with a bookmark before the break (a heading in a table of contents), with
+/// keep lines together, and with keep with next on the paragraph before it as well as on the heading
+/// (Word's heading styles keep with next, so a heading after a heading has both). The paragraph kept
+/// with the heading starts in the heading's column. The fills are ones near the column's bottom
+/// where a keep used to move it (every keep fails at one of them without the fix).
+#[test]
+fn a_paragraph_opening_with_a_break_moves_once_whatever_it_keeps() {
+    #[derive(Clone, Copy, Debug)]
+    enum Keep {
+        None,
+        Next,
+        NextWithBookmark,
+        Lines,
+        NextHereAndOnTheLineBefore,
+    }
+    let layout = |brk: char, cols: u32, filler: usize, keep: Keep| {
+        let mut lines: Vec<String> = (0..filler).map(|i| format!("Filler line {i}")).collect();
+        lines.push(format!("{brk}Heading"));
+        lines.push("Kept with the heading. ".repeat(40));
+        let mut d = Document::from_text(&lines.join("\n"));
+        d.last_section.columns.count = cols;
+        d.para_mut(StoryRef::Body, &Path::top(filler + 1)).unwrap().props.keep_lines = Some(true);
+        match keep {
+            Keep::None => d.para_mut(StoryRef::Body, &Path::top(filler + 1)).unwrap().props.keep_lines = None,
+            Keep::Next => d.para_mut(StoryRef::Body, &Path::top(filler)).unwrap().props.keep_next = Some(true),
+            Keep::NextWithBookmark => {
+                d.para_mut(StoryRef::Body, &Path::top(filler)).unwrap().props.keep_next = Some(true);
+                d.insert_object(&Pos::body(filler, 0), InlineObject::BookmarkStart { name: "_Toc1".into() }, &Default::default()).unwrap();
+            }
+            Keep::Lines => d.para_mut(StoryRef::Body, &Path::top(filler)).unwrap().props.keep_lines = Some(true),
+            Keep::NextHereAndOnTheLineBefore => {
+                d.para_mut(StoryRef::Body, &Path::top(filler - 1)).unwrap().props.keep_next = Some(true);
+                d.para_mut(StoryRef::Body, &Path::top(filler)).unwrap().props.keep_next = Some(true);
+            }
+        }
+        let l = lay(&d);
+        let mid = l.pages[0].w / 2.0;
+        // The column a paragraph's text ends in (the heading's: after its break; the line holding
+        // only the break stays behind in the column it ends) and the one the kept paragraph starts in.
+        let column = |c: crate::hit::Caret| c.page * cols as usize + usize::from(cols == 2 && c.x > mid);
+        let end = |b: usize| column(l.caret(&Pos::body(b, d.para(StoryRef::Body, &Path::top(b)).unwrap().text.len())).unwrap());
+        (end(filler - 1), end(filler), column(l.caret(&Pos::body(filler + 1, 0)).unwrap()))
+    };
+    for (brk, cols, fills) in
+        [(wordcraft_doc::para::COLUMN_BREAK, 2u32, [34, 41, 48, 51, 52]), (wordcraft_doc::para::PAGE_BREAK, 1, [43, 46, 48, 51, 52])]
+    {
+        for filler in fills {
+            let (before, heading, _) = layout(brk, cols, filler, Keep::None);
+            assert_eq!(heading, before + 1, "{cols} column(s), {filler} filler lines, no keeps: the break moves once");
+            for keep in [Keep::Next, Keep::NextWithBookmark, Keep::Lines, Keep::NextHereAndOnTheLineBefore] {
+                let (b, h, kept) = layout(brk, cols, filler, keep);
+                assert_eq!((b, h), (before, heading), "{cols} column(s), {filler} filler lines, {keep:?}: moved more than once");
+                assert_eq!(kept, h, "{cols} column(s), {filler} filler lines, {keep:?}: the kept paragraph left the heading");
+            }
+        }
+    }
+}
+
+/// Issue #8605: a paragraph holding only a page break is an ordinary line (see `stays_at_bottom`),
+/// so a heading kept with it still needs room for that line. Where the heading fits at the bottom
+/// of a full page and the break line doesn't, the heading goes over with it: the break then starts
+/// the page after, and no page holds the break alone. A paragraph holding only a column break
+/// stays at the bottom of its column instead, so the heading stays there with it.
+#[test]
+fn keep_with_next_before_a_break_only_paragraph_goes_over_with_it() {
+    for (brk, cols) in [(wordcraft_doc::para::PAGE_BREAK, 1u32), (wordcraft_doc::para::COLUMN_BREAK, 2)] {
+        // 48 lines leave the heading the last whole line on the second page, its space before
+        // moving its end down to the page's bottom.
+        for before in (0..=24).step_by(2) {
+            let mut lines: Vec<String> = (0..48).map(|i| format!("Filler line {i}")).collect();
+            lines.push("Heading".into());
+            lines.push(brk.to_string());
+            lines.push("After the break".into());
+            let mut d = Document::from_text(&lines.join("\n"));
+            d.last_section.columns.count = cols;
+            let heading = &mut d.para_mut(StoryRef::Body, &Path::top(48)).unwrap().props;
+            heading.keep_next = Some(true);
+            heading.space_before = Some(before as f32);
+            heading.space_after = Some(0.0);
+            let l = lay(&d);
+            let mid = l.pages[0].w / 2.0;
+            let column = |b: usize| {
+                let c = l.caret(&Pos::body(b, 0)).unwrap();
+                c.page * cols as usize + usize::from(cols == 2 && c.x > mid)
+            };
+            let (heading, brk, after) = (column(48), column(49), column(50));
+            assert_eq!(heading, brk, "{cols} column(s), {before} pt before: the heading left the break-only paragraph");
+            assert_eq!(after, brk + 1, "{cols} column(s), {before} pt before: the break moves once");
+        }
+    }
+}
+
+/// Issue #8605, with main's fit by the last line's text: a paragraph kept with one that opens with
+/// a break needs no room for it, so it fits where its own text does, its last line's leading
+/// running into the bottom margin. Moved instead, it went over alone and the break then moved the
+/// next one again, leaving a page or column holding only it.
+#[test]
+fn a_paragraph_kept_with_an_opening_break_fits_where_its_text_does() {
+    use wordcraft_doc::props::LineSpacing;
+    let fill = 52;
+    for (brk, cols) in [(wordcraft_doc::para::PAGE_BREAK, 1u32), (wordcraft_doc::para::COLUMN_BREAK, 2)] {
+        for push in [0.0f32, 4.0, 8.0] {
+            let column = |keep: bool| {
+                let mut d = Document::from_text(&format!("{}Caption\n{brk}After the break", "filler\n".repeat(fill)));
+                d.last_section.columns.count = cols;
+                let styles = Arc::make_mut(&mut d.styles);
+                styles.default_chr.font = Some(WRAP_TEST_FONT.into());
+                styles.default_chr.size = Some(12.0);
+                for i in 0..=fill + 1 {
+                    let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+                    p.props.line_spacing = Some(if i == fill { LineSpacing::Multiple(2.0) } else { LineSpacing::Exactly(12.0) });
+                    p.props.space_before = Some(if i == fill { push } else { 0.0 });
+                    p.props.space_after = Some(0.0);
+                    p.props.keep_next = Some(i == fill && keep);
+                }
+                let l = lay(&d);
+                let mid = l.pages[0].w / 2.0;
+                let at = |b: usize, off: usize| {
+                    let c = l.caret(&Pos::body(b, off)).unwrap();
+                    c.page * cols as usize + usize::from(cols == 2 && c.x > mid)
+                };
+                // The caption, and the text after the break.
+                (at(fill, 0), at(fill + 1, brk.len_utf8()))
+            };
+            let (alone, _) = column(false);
+            let (kept, after) = column(true);
+            assert_eq!(kept, alone, "{cols} column(s), {push} pt before: the kept paragraph moved for nothing");
+            assert_eq!(after, kept + 1, "{cols} column(s), {push} pt before: the break moves once");
+        }
+    }
+}
+
+/// Issue #8605: only a next paragraph that opens with a break lets a kept paragraph fit where its
+/// own text does. One needing no room for another reason, an empty paragraph with a hidden mark,
+/// changes nothing: the kept caption goes where it goes without that paragraph.
+#[test]
+fn only_an_opening_break_lets_a_kept_paragraph_fit_by_its_text() {
+    use wordcraft_doc::props::LineSpacing;
+    let fill = 52;
+    for push in [0.0f32, 4.0, 8.0] {
+        let caption = |hidden: bool| {
+            let mut d = Document::from_text(&format!("{}Caption\n{}After", "filler\n".repeat(fill), if hidden { "\n" } else { "" }));
+            let styles = Arc::make_mut(&mut d.styles);
+            styles.default_chr.font = Some(WRAP_TEST_FONT.into());
+            styles.default_chr.size = Some(12.0);
+            for i in 0..d.body.len() {
+                let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+                p.props.line_spacing = Some(if i == fill { LineSpacing::Multiple(2.0) } else { LineSpacing::Exactly(12.0) });
+                p.props.space_before = Some(if i == fill { push } else { 0.0 });
+                p.props.space_after = Some(0.0);
+                p.props.keep_next = Some(i == fill);
+                if hidden && i == fill + 1 {
+                    p.mark.hidden = Some(true);
+                }
+            }
+            lay(&d).caret(&Pos::body(fill, 0)).unwrap().page
+        };
+        assert_eq!(caption(true), caption(false), "{push} pt before: a hidden empty paragraph let the kept caption stay");
+    }
+}
+
+/// Issue #8605: a bookmark before an opening break (a heading in a table of contents) changes
+/// nothing about where the heading's text starts after the break. A heading opening with a page
+/// break starts on the new page below its space before, bookmarked or not, with keep with next or
+/// without; one opening with a column break starts at the top of the next column either way.
+#[test]
+fn a_bookmarked_opening_break_keeps_its_space_before() {
+    let start = |brk: char, cols: u32, before: f32, keep_next: bool, bookmark: bool| {
+        let mut d = Document::from_text(&format!("Before the heading\n{brk}Heading\nAfter the heading"));
+        d.last_section.columns.count = cols;
+        let heading = d.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        heading.props.space_before = Some(before);
+        heading.props.keep_next = Some(keep_next);
+        if bookmark {
+            d.insert_object(&Pos::body(1, 0), InlineObject::BookmarkStart { name: "_Toc1".into() }, &Default::default()).unwrap();
+        }
+        let l = lay(&d);
+        let c = l.caret(&Pos::body(1, d.para(StoryRef::Body, &Path::top(1)).unwrap().text.len())).unwrap();
+        (c.page, c.x, c.top)
+    };
+    let (page, _, flush) = start(wordcraft_doc::para::PAGE_BREAK, 1, 0.0, false, false);
+    let (_, _, spaced) = start(wordcraft_doc::para::PAGE_BREAK, 1, 24.0, false, false);
+    assert_eq!(page, 1, "the heading's text starts on the new page");
+    assert!((spaced - flush - 24.0).abs() < 0.05, "its space before on the new page: {spaced} vs {}", flush + 24.0);
+    for (brk, cols) in [(wordcraft_doc::para::PAGE_BREAK, 1u32), (wordcraft_doc::para::COLUMN_BREAK, 2)] {
+        for keep_next in [false, true] {
+            let plain = start(brk, cols, 24.0, keep_next, false);
+            let marked = start(brk, cols, 24.0, keep_next, true);
+            assert_eq!(plain.0, marked.0, "{cols} column(s), keep with next {keep_next}: the same page");
+            assert!(
+                (plain.1 - marked.1).abs() < 0.05 && (plain.2 - marked.2).abs() < 0.05,
+                "{cols} column(s), keep with next {keep_next}: the bookmarked heading starts at {marked:?}, the plain one at {plain:?}"
+            );
+        }
+    }
+}
+
 /// The glyphs of each note reference mark in the body, by note id.
 fn note_marks(l: &DocLayout) -> HashMap<u32, Vec<u32>> {
     let mut marks = HashMap::new();
