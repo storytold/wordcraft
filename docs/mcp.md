@@ -1,6 +1,6 @@
 # MCP server
 
-> **Last updated:** 2026-12-07 · `mcp` without the flag needs both roots also for the window, and goes to the window only when they are its agent folders (shared rule 18, RFC-0015 §6). Earlier: two setups with the CLI alone: agents in the open window (File › Options › Agents › Let AI agents use this window, then `wordcraft-cli mcp`), or headless (`wordcraft-cli mcp --headless` with both roots). Earlier: agents in the open window (#8415); `--connect` is deprecated. Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: a `tools/call` with an extra top-level argument the tool's schema does not list still runs, while declared arguments are checked as before (#6972). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
+> **Last updated:** 2026-12-07 · `mcp` without the flag needs both roots also for the window, and goes to the window only when they are its agent folders (shared rule 18, RFC-0015 §6). Earlier: two setups with the CLI alone: agents in the open window (File › Options › Agents › Let AI agents use this window, then `wordcraft-cli mcp`), or headless (`wordcraft-cli mcp --headless` with both roots). Earlier: command `format.set`/`para.set`/`styles.modify`/table-style `para` params refuse unknown field names, and a `null` keeps the current value (#8350). Earlier: agents in the open window (#8415); `--connect` is deprecated. Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: a `tools/call` with an extra top-level argument the tool's schema does not list still runs, while declared arguments are checked as before (#6972). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
 
 WordCraft speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so
 Claude and other agents can write and edit documents.
@@ -312,11 +312,13 @@ The acceptance test `crates/mcp/src/tests.rs` writes a formatted document using 
 `format.set {"props": CharProps}`, `para.set {"props": ParaProps}`,
 `styles.modify {"style": …, "chr"?: CharProps, "para"?: ParaProps}` and the `para` of
 `table.newStyle` / `table.modifyStyle` take these two objects. Every field is optional: a field
-left out keeps what the style chain gives. `styles.modify` refuses unknown keys in `chr` and `para`
-— both top-level and inside nested objects such as borders, a border, the frame, tab stops, line
-spacing, and text-effects fill — with a `Params` error (#9203, #9301); in `format.set`, `para.set`
-and `table.newStyle` / `table.modifyStyle`, a field name the object doesn't know is ignored, not
-refused, so check the spelling. Lengths are points. A colour is a hex string `"RRGGBB"` or
+left out keeps what the style chain gives. A field name the object doesn't know is refused, with
+an error naming it; `styles.modify` also refuses unknown keys inside nested objects such as borders, a
+border, the frame, tab stops, line spacing, and text-effects fill (#9203, #9301). A field set to
+`null` supplies no direct update; it does not clear the field, though the command's own fallback rules
+can still change a related field (for example `format.set` fills `sizeCs` from `size` when `sizeCs` is
+omitted or null). (An unknown name set to `null` is still ignored, except by `styles.modify`, which
+refuses it.) Lengths are points. A colour is a hex string `"RRGGBB"` or
 `"#RRGGBB"`, or `[r, g, b]` (three numbers 0–255); it reads back as `[r, g, b]` (#865).
 
 ```json
@@ -356,7 +358,7 @@ refused, so check the spelling. Lengths are points. A colour is a hex string `"R
 | `ins`, `del`, `fmtChange` | | Track Changes bookkeeping (revision indexes) |
 
 `format.set` also applies `size`, `bold` and `italic` to `sizeCs`, `boldCs` and `italicCs` when
-those aren't given; `styles.modify` sets only what it is given.
+those are omitted or null; `styles.modify` sets only what it is given.
 
 A **Border** is `{"style": …, "width": pt, "color": colour | null, "space": pt}` (`space` is
 the distance from the text). Missing fields are `none`, 0, no colour and 0, so a border needs a
