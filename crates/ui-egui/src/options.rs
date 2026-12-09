@@ -786,8 +786,9 @@ impl PreferencesModel for OptionsModel<'_> {
         if page != "agents" {
             return false;
         }
-        // The launcher's switch, the link's state, the port, the agent folders and the closed-app
-        // choice: the framework's Agents page, as in every Craft app.
+        // Without the suite's AI-MCP flag, Let AI agents use this window and where the link stands;
+        // then the framework's Agents page, as in every Craft app (with the flag also the
+        // launcher's switch, the agent folders and the closed-app choice).
         #[cfg(not(target_arch = "wasm32"))]
         return crate::agents::page(self.app, ui);
         #[cfg(target_arch = "wasm32")]
