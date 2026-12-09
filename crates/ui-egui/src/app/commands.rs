@@ -86,10 +86,17 @@ impl WordApp {
             system_clipboard::PasteFill::BitmapIfEmpty => true,
             system_clipboard::PasteFill::Handled(result) => return result,
         };
+        let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
         let applied = applied_font(id, &params);
         let previous = std::mem::replace(&mut self.user_origin, true);
         let r = if bitmap_if_empty { self.execute_command(id, params, true) } else { self.execute_user(id, params) };
         self.user_origin = previous;
+        if empty_comment
+            && let Ok(v) = &r
+            && let Some(comment_id) = v.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
+        {
+            self.focus_new_comment(comment_id);
+        }
         // A save error already on the status line is the reason to see; the refusal shows otherwise.
         if let (Some(e), true) = (refused, r.is_ok()) {
             self.status(e);
@@ -117,6 +124,39 @@ impl WordApp {
             let _ = dialogs::merge_dialogs::report(self, id, v);
         }
         r
+    }
+
+    /// Reveals and focuses a newly created empty comment so immediate typing enters the comment box
+    /// rather than overwriting the selected document text (#10027).
+    fn focus_new_comment(&mut self, id: u32) {
+        self.canvas.cancel_focus_page();
+        if let Some(ctx) = self.ctx.clone()
+            && let Some(page) = self.canvas.shown.canvas
+        {
+            ctx.memory_mut(|m| m.surrender_focus(page));
+        }
+        if self.session.view.comments_pane {
+            self.canvas.pending_comment_focus = Some((self.session.document_id(), id));
+            return;
+        }
+        if !command_enabled(self, "review.editComment") || panes::resolved_comment_draft(self).is_some() {
+            return;
+        }
+        if let Some(prev) = self.canvas.comment_draft_id.filter(|&prev| prev != id)
+            && panes::commit_comment(self, prev).is_err()
+        {
+            return;
+        }
+        // Revealing changes the lead thread, which clears the reply draft: post what was typed in the
+        // selected balloon first, and keep the draft (with its reason on the status line) if refused.
+        if let Some(selected) = self.canvas.selected_balloon()
+            && selected != id
+            && panes::commit_reply(self, selected).is_err()
+        {
+            return;
+        }
+        self.canvas.comments.reveal(craft::review::ThreadId(u64::from(id)));
+        panes::set_comment_draft(self, id, String::new());
     }
 
     /// File › Export's `copy` (#6131) writes a copy and never the document's own file. A host

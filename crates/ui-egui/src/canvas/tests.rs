@@ -858,6 +858,37 @@ fn double_clicking_a_word_with_the_format_painter_paints_it() {
     assert!(s.painter.is_none(), "the painter is used up");
 }
 
+/// #9876: Tab in the page types a tab and leaves the keyboard on the page.
+#[test]
+fn tab_in_the_page_types_a_tab_and_keeps_the_focus() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    h.key_press(egui::Key::Tab);
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.focused(&ctx), "Tab leaves the keyboard on the page");
+    assert!(h.state().session.doc.plain_text(StoryRef::Body).ends_with('\t'), "Tab typed a tab");
+    h.key_press(egui::Key::F6);
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert!(!h.state().canvas.focused(&ctx), "F6 still takes the keyboard out of the page: Tab is no trap");
+}
+
 /// A typed character is laid out and painted in the frame that delivers the key, not the next
 /// one: the pages that frame drew are the layout with the typed character.
 #[test]

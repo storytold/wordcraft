@@ -111,9 +111,13 @@ pub struct FindState {
     /// Matches from the last search: (start, end).
     #[serde(skip)]
     pub results: Vec<(Pos, Pos)>,
-    /// Generation counter bumped every time `results` changes.
+    /// Generation counter bumped every time `results` come from a different search: another
+    /// query, option, story or scope. The same search run again keeps it, whatever it finds.
     #[serde(skip)]
     pub results_gen: u64,
+    /// The search `results` came from.
+    #[serde(skip)]
+    results_from: Option<SearchKey>,
     pub current: usize,
     /// Reading Highlight: mark every match of `query` in the body.
     pub highlight: bool,
@@ -122,18 +126,48 @@ pub struct FindState {
     pub highlights: Option<(u64, Vec<(Pos, Pos)>)>,
 }
 
+/// What a search looked for and where: two searches with equal keys are the same search.
+#[derive(Clone, Debug, PartialEq)]
+struct SearchKey {
+    query: String,
+    options: [bool; 9],
+    story: StoryRef,
+    /// Only the matches inside a selection were kept.
+    in_selection: bool,
+}
+
 impl FindState {
-    /// Replaces `results`, bumping `results_gen` only when they differ, so a repeated search that
-    /// finds the same matches (Find Next after a Navigation pane search) keeps the generation.
-    pub fn set_results(&mut self, results: Vec<(Pos, Pos)>) {
-        if self.results != results {
-            self.results = results;
+    /// Replaces `results` with those of a search of `story` with the current query and options
+    /// (`in_selection`: only the matches inside a selection). `results_gen` is bumped only when
+    /// that is a different search from the one before, so the same search run again (Find Next
+    /// after a Navigation pane search) keeps the generation, also when an edit in between has
+    /// moved or removed matches (#9929).
+    pub fn set_results(&mut self, results: Vec<(Pos, Pos)>, story: StoryRef, in_selection: bool) {
+        let key = SearchKey {
+            query: self.query.clone(),
+            options: [
+                self.match_case,
+                self.whole_word,
+                self.regex,
+                self.wildcards,
+                self.literal,
+                self.match_prefix,
+                self.match_suffix,
+                self.ignore_punct,
+                self.ignore_space,
+            ],
+            story,
+            in_selection,
+        };
+        if self.results_from.as_ref() != Some(&key) {
+            self.results_from = Some(key);
             self.results_gen = self.results_gen.wrapping_add(1);
         }
+        self.results = results;
     }
 
     pub fn clear_results(&mut self) {
-        if !self.results.is_empty() {
+        if self.results_from.take().is_some() || !self.results.is_empty() {
             self.results.clear();
             self.results_gen = self.results_gen.wrapping_add(1);
         }
