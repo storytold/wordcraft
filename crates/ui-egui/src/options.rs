@@ -118,6 +118,7 @@ fn page_of<'a>(id: &'a str, title: &'a str, groups: Vec<GroupSpec<'a>>) -> PageS
 struct Strings {
     /// Interface size's Auto entry label (`"Auto (200%)"`).
     auto_size: String,
+    auto_percent: u16,
     languages: Vec<(String, String)>,
     units: Vec<(String, String)>,
     unit_id: String,
@@ -186,6 +187,7 @@ impl Strings {
         };
         Strings {
             auto_size,
+            auto_percent: drawn,
             languages,
             units,
             unit_id,
@@ -796,6 +798,9 @@ impl OptionsModel<'_> {
         ];
         presets.extend(InterfaceSize::PRESETS.iter().map(|&p| Entry::new(NumberPick::Number(f64::from(p)), format!("{p}%"))));
 
+        let is_auto = self.app.ui.interface_size.is_auto();
+        let auto_pct = f64::from(self.strings.auto_percent);
+
         let out = craft::ui::runtime::env::with_env(
             ui,
             |o| {
@@ -806,6 +811,10 @@ impl OptionsModel<'_> {
                 NumberField::named(tl!("Interface size:"), Bind::given(current))
                     .range(f64::from(InterfaceSize::MIN)..=f64::from(InterfaceSize::MAX))
                     .step(1.0)
+                    .stepper(move |from, notches, scale| {
+                        let base = if is_auto { auto_pct } else { from };
+                        base + f64::from(notches) * scale
+                    })
                     .unit_kind(UnitKind::Percent)
                     .presets(&presets)
                     .show(ui)
