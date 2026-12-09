@@ -27,6 +27,7 @@ mod paste_special;
 mod phonetic;
 pub(crate) mod prompts;
 mod search_commands;
+pub(crate) mod set_default;
 mod simple_forms;
 pub(crate) mod style_forms;
 mod styles;
@@ -38,13 +39,6 @@ pub(crate) use host::close_all;
 #[cfg(test)]
 pub(crate) use mailings::{FilterRow, RecipientDraft, RecipientFilter, RecipientListDialog, hold_rows, merge_order, visible_recipients};
 pub(crate) use page_setup::PAPER_LABELS;
-
-/// `max_rows` for a `TileGrid` that shows `rows` rows of `columns` tiles. The collection counts the cap in
-/// items (the tile `rows` in, not the grid row it is in), so a cap of `rows` shows one row; a cap past the item
-/// count adds blank rows, so it stops at `len`. lean: upstream fix in craft-libs `rows_height`, then drop this.
-pub(crate) fn tile_rows_cap(len: usize, columns: usize, rows: usize) -> u16 {
-    u16::try_from(len.min(columns * rows)).unwrap_or(u16::MAX)
-}
 
 /// Opens the dialog `name` for a script, a button or a command, with `params`; the module of the name reads what it
 /// needs of them. Returns the dialog's id, or `None` when no dialog opened (an unknown name, nothing to show, or a
@@ -100,6 +94,7 @@ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>
         "commands" => search_commands::open(app, name, params, parent),
         "find" | "replace" | "goto" => find_replace::open(app, name, params, parent),
         "password" | "encryptPassword" | "discardRecovery" => prompts::open(app, name, params, parent),
+        "designSetDefault" | "resetDefaults" => set_default::open(app, name, params, parent),
         "newStyle" | "modifyStyle" => style_forms::open(app, name, params, parent),
         "manageStyles" => styles::open(app, name, params, parent),
         "templates" | "organizer" => dialogs_templates::open(app, name, params, parent),

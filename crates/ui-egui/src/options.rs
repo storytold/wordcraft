@@ -6,12 +6,14 @@
 //! outside the engine are written directly by [`OptionsModel::set`].
 
 use craft::behavior::{EditEvent, MotionMode, keyed};
+use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Entry, Props as _, Show, ShowCollection, ShowContainer};
+use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show, ShowCollection, ShowContainer};
 use craft::ui::display::{Elide, Shade, Text};
-use craft::ui::form::{SliderField, SliderFieldLayout};
-use craft::ui::layout_components::Row;
+use craft::ui::form::{FieldDecimals, SliderField, SliderFieldLayout};
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow};
+use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::preferences::{GroupSpec, PageSpec, PrefValue, PreferencesModel, PreferencesPage, RowKind, RowSpec};
 use craft::ui::runtime::env::{LengthUnits, UnitKind, Units};
 use craft::ui::runtime::memory::Remember;
@@ -125,6 +127,8 @@ struct Strings {
     region_id: String,
     paper: Vec<(String, String)>,
     paper_id: String,
+    smoothing: Vec<(String, String)>,
+    smoothing_id: String,
     numerals: Vec<(String, String)>,
     numeral_id: String,
     proofing_language: String,
@@ -171,6 +175,8 @@ impl Strings {
 
         let paper = PaperColor::ALL.iter().map(|c| (id_of(c), tl!(c.label()).to_string())).collect();
         let paper_id = id_of(&app.session.prefs.paper_color);
+        let smoothing = wordcraft_engine::cmd::view::TextSmoothing::ALL.iter().map(|c| (id_of(c), tl!(c.label()).to_string())).collect();
+        let smoothing_id = id_of(&app.session.prefs.text_smoothing);
         let numerals = [NumeralMode::Arabic, NumeralMode::Hindi, NumeralMode::Context, NumeralMode::System]
             .iter()
             .map(|m| (id_of(m), tl!(m.label()).to_string()))
@@ -197,6 +203,8 @@ impl Strings {
             region_id,
             paper,
             paper_id,
+            smoothing,
+            smoothing_id,
             numerals,
             numeral_id,
             proofing_language,
@@ -211,8 +219,7 @@ impl Strings {
 pub(crate) struct OptionsModel<'a> {
     app: &'a mut WordApp,
     strings: Strings,
-    /// Whether the runtime's resolved motion runs animations in full: what "Use system setting"
-    /// comes to while the app's choice is System.
+    /// Whether the runtime runs animations in full after applying the app's motion policy.
     motion_full: bool,
 }
 
@@ -247,6 +254,7 @@ impl<'a> OptionsModel<'a> {
                 ("general.theme", Choice(ui.theme.code().to_string())),
                 ("general.interfaceSize", Choice(size)),
                 ("general.paperColor", Choice(id_of(&prefs.paper_color))),
+                ("general.textSmoothing", Choice(id_of(&prefs.text_smoothing))),
                 ("general.miniToolbar", Bool(ui.mini_toolbar)),
                 ("general.darkPage", Bool(view.dark_mode)),
                 ("general.showCommunity", Bool(ui.show_discord)),
@@ -274,7 +282,11 @@ impl<'a> OptionsModel<'a> {
                 ("proofing.markGrammar", Bool(prefs.mark_grammar)),
                 ("proofing.customDictionaryFile", Text(String::new())),
             ],
-            "save" => vec![("save.removePersonalInfo", Bool(false)), ("save.removeDateTime", Bool(false))],
+            "save" => vec![
+                ("save.removePersonalInfo", Bool(false)),
+                ("save.removeDateTime", Bool(false)),
+                ("save.defaultFileLocation", Text(String::new())),
+            ],
             "language" => vec![("language.interface", Choice(crate::i18n::AUTO.to_string())), ("language.dictionariesFolder", Text(String::new()))],
             "accessibility" => vec![
                 ("accessibility.animations", Choice(ui.animations.code().to_string())),
@@ -338,6 +350,9 @@ impl PreferencesModel for OptionsModel<'_> {
                         RowSpec::new("general.paperColor", tl!("Screen paper color:"), RowKind::choice(&s.paper_id, owned(&s.paper))).help(tl!(
                             "Screen only. Document backgrounds, printing and exports keep their colours. Dark page and explicit Read Mode colours take precedence."
                         )),
+                        RowSpec::new("general.textSmoothing", tl!("Screen text smoothing:"), RowKind::choice(&s.smoothing_id, owned(&s.smoothing))).help(tl!(
+                            "Screen only. Subpixel smoothing makes the edges of page text finer sideways, with faint colour in them, and takes longer to draw. Printing and exports are unchanged."
+                        )),
                         b("general.miniToolbar", tl!("Show the mini toolbar when text is selected"), app.ui.mini_toolbar),
                         b("general.darkPage", tl!("Dark page (white text on black)"), app.session.view.dark_mode)
                             .help(tl!("Show documents with their colours inverted, like View › Switch Modes. Saving, printing and PDFs are unchanged.")),
@@ -347,7 +362,9 @@ impl PreferencesModel for OptionsModel<'_> {
                             tl!("Tell me when a document's missing fonts can be downloaded"),
                             app.ui.font_download_notice,
                         ),
-                        custom("general.defaultApp", tl!("Make WordCraft the default for Word documents…")).visible(can_default),
+                        RowSpec::new("general.defaultApp", "", RowKind::CustomRows)
+                            .keywords(tl!("Make WordCraft the default for Word documents…"))
+                            .visible(can_default),
                     ],
                 ),
                 GroupSpec::new(
@@ -441,13 +458,12 @@ impl PreferencesModel for OptionsModel<'_> {
             ],
         );
 
-        let save = page_of(
-            "save",
-            tl!("Save"),
-            vec![
+        let save = page_of("save", tl!("Save"), {
+            let mut groups = vec![
                 GroupSpec::new(Some(tl!("Save documents")), {
                     // The browser can't write to the user's files, so AutoSave can't be turned on there (#176).
-                    let row = b("save.autosave", tl!("AutoSave documents you have saved in WordCraft"), app.autosave && !browser).enabled(!browser);
+                    let autosaving = !browser && app.autosave && app.autosave_choice != Some(false);
+                    let row = b("save.autosave", tl!("AutoSave documents you have saved in WordCraft"), autosaving).enabled(!browser);
                     vec![row.help(if browser {
                         &s.autosave_reason
                     } else {
@@ -471,8 +487,18 @@ impl PreferencesModel for OptionsModel<'_> {
                         .help(tl!("The document you are editing keeps the names and dates; only the saved file leaves them out.")),
                     ],
                 ),
-            ],
-        );
+            ];
+            if !cfg!(target_arch = "wasm32") {
+                groups.push(GroupSpec::new(
+                    Some(tl!("File locations")),
+                    vec![
+                        RowSpec::new("save.defaultFileLocation", tl!("Default local file location:"), RowKind::Custom)
+                            .help(tl!("Open, and Save As for a document you have not saved yet, start in this folder.")),
+                    ],
+                ));
+            }
+            groups
+        });
 
         let language = page_of(
             "language",
@@ -502,10 +528,12 @@ impl PreferencesModel for OptionsModel<'_> {
         );
 
         let animations_help = if app.ui.animations == Animations::System {
-            Some(if self.motion_full {
-                tl!("Your system has animation effects turned on.")
-            } else {
+            Some(if !app.system_animations() {
                 tl!("Your system has animation effects turned off.")
+            } else if app.software_drawing && !self.motion_full {
+                tl!("Animation effects are turned off because the window is drawn using software rendering.")
+            } else {
+                tl!("Your system has animation effects turned on.")
             })
         } else {
             None
@@ -590,6 +618,12 @@ impl PreferencesModel for OptionsModel<'_> {
             ));
         }
 
+        // The Normal template (#4237): Set As Default for all new documents saves into it.
+        groups.push(GroupSpec::new(
+            Some(tl!("Default formatting")),
+            vec![custom("advanced.resetDefaults", tl!("Formatting saved for new documents:"))],
+        ));
+
         let mut scrolling = vec![RowSpec::new(
             "advanced.scrollSpeed",
             tl!("Mouse wheel scroll speed:"),
@@ -630,6 +664,7 @@ impl PreferencesModel for OptionsModel<'_> {
                 Err(_) => self.run("ui.interfaceSize", json!({"value": "auto"})),
             },
             ("general.paperColor", Choice(c)) => self.run("view.paperColor", json!({"value": c})),
+            ("general.textSmoothing", Choice(c)) => self.run("view.textSmoothing", json!({"value": c})),
             ("general.miniToolbar", Bool(v)) => self.app.ui.mini_toolbar = v,
             ("general.showCommunity", Bool(v)) => self.app.ui.show_discord = v,
             ("general.fontDownloadNotice", Bool(v)) => self.app.ui.font_download_notice = v,
@@ -663,10 +698,16 @@ impl PreferencesModel for OptionsModel<'_> {
                 if self.app.autosave_block() != Some(crate::AutoSaveBlock::Browser) {
                     self.app.autosave = v;
                     self.app.session.autosave = v;
+                    // The Options row clears a document opt-out so ticking it re-enables saved
+                    // documents; an opened-only file's switch approval (`Some(true)`) is kept.
+                    if v && self.app.autosave_choice == Some(false) {
+                        self.app.autosave_choice = None;
+                    }
                 }
             }
             ("save.removePersonalInfo", Bool(v)) => self.run("file.privacyOptions", json!({"removePersonalInfo": v})),
             ("save.removeDateTime", Bool(v)) => self.run("file.privacyOptions", json!({"removeDateTime": v})),
+            ("save.defaultFileLocation", Text(t)) => self.options(json!({"defaultFileLocation": t.trim()})),
             ("language.interface", Choice(c)) => self.run("ui.language", json!({"value": c})),
             ("proofing.customDictionaryFile", Text(t)) => {
                 let t = t.trim();
@@ -704,6 +745,7 @@ impl PreferencesModel for OptionsModel<'_> {
             "general.defaultApp" => default_app_row(self.app, ui),
             "proofing.autoCorrect" => self.command_button(ui, tl!("AutoCorrect Options"), "tools.autocorrect"),
             "proofing.customDictionaryFile" => self.custom_dictionary_file(ui),
+            "save.defaultFileLocation" => self.default_file_location(ui),
             "language.dictionariesFolder" => {
                 let saved = self.app.session.prefs.dictionaries_folder.clone().unwrap_or_default();
                 self.folder_row(ui, key, tl!("Dictionaries folder:"), saved, tl!("Not set: the system's usual places").to_string())
@@ -728,6 +770,13 @@ impl PreferencesModel for OptionsModel<'_> {
                 false
             }
             "accessibility.readAloudSpeed" => self.read_aloud_speed(ui),
+            "advanced.resetDefaults" => {
+                let clicked = Button::new(tl!("Reset…")).enabled(self.app.session.normal_store.is_some()).show(ui).clicked();
+                if clicked {
+                    crate::dialogs::open(self.app, "resetDefaults", &json!({}));
+                }
+                clicked
+            }
             "advanced.customizeKeyboard" => self.command_button(ui, tl!("Customize…"), "tools.customizeKeyboard"),
             "advanced.customizeRibbon" => self.command_button(ui, tl!("Customize…"), "tools.customizeRibbon"),
             _ => false,
@@ -735,11 +784,19 @@ impl PreferencesModel for OptionsModel<'_> {
     }
 
     fn custom_page(&mut self, ui: &mut Ui, page: &str) -> bool {
-        if page == "agents" {
+        if page != "agents" {
+            return false;
+        }
+        // The launcher's switch, the link's state, the port, the agent folders and the closed-app
+        // choice: the framework's Agents page, as in every Craft app.
+        #[cfg(not(target_arch = "wasm32"))]
+        return crate::agents::page(self.app, ui);
+        #[cfg(target_arch = "wasm32")]
+        {
             Text::new(tl!("Every command is available to scripts and AI agents: run `wordcraft-cli mcp` for an MCP server, or start the app with `--control <port>` for the JSON control channel."))
                 .show(ui);
+            false
         }
-        false
     }
 
     fn reset_page(&mut self, page: &str) {
@@ -757,7 +814,67 @@ const CUSTOM_WORDS_SHOWN: u16 = 8;
 #[derive(Clone, Default)]
 struct NewWord(String);
 
+#[derive(Clone, Default)]
+struct DefaultFileLocation {
+    saved: String,
+    draft: String,
+    /// The rejected draft and its validation message, shown while that draft is unchanged.
+    rejected: Option<(String, String)>,
+}
+
 impl OptionsModel<'_> {
+    /// The default local file location field; whether the setting changed.
+    fn default_file_location(&mut self, ui: &mut Ui) -> bool {
+        let mut applied = false;
+        Stack::new().show(ui, |ui, cx| {
+            let location = &mut *cx.keep::<DefaultFileLocation>();
+            let saved = self.app.session.prefs.default_file_location.clone().unwrap_or_default();
+            if location.saved != saved {
+                location.draft.clone_from(&saved);
+                location.saved = saved;
+                location.rejected = None;
+            }
+            Row::new().show(ui, |ui, _| {
+                let field = TextField::new(tl!("Default local file location:"), Bind::bound(&mut location.draft))
+                    .limit(None)
+                    .placeholder(tl!("Not set: the system's choice"))
+                    .submits()
+                    .show(ui);
+                if location.rejected.as_ref().is_some_and(|(draft, _)| *draft != location.draft) {
+                    location.rejected = None;
+                }
+                let changed = location.draft.trim() != location.saved;
+                let apply = Button::new(tl!("Apply")).enabled(changed).show(ui).clicked();
+                let clear = Button::new(tl!("Clear")).enabled(!location.saved.is_empty()).show(ui).clicked();
+                let value = if clear {
+                    Some("")
+                } else if changed && (apply || field.submitted) {
+                    Some(location.draft.trim())
+                } else {
+                    None
+                };
+                if let Some(value) = value {
+                    match self.app.run("file.options", json!({"defaultFileLocation": value})) {
+                        Ok(_) => {
+                            location.saved = self.app.session.prefs.default_file_location.clone().unwrap_or_default();
+                            location.draft.clone_from(&location.saved);
+                            location.rejected = None;
+                            applied = true;
+                        }
+                        Err(error) => {
+                            self.app.status(error.clone());
+                            location.rejected = Some((location.draft.clone(), error));
+                        }
+                    }
+                }
+            });
+            if let Some((_, error)) = &location.rejected {
+                Notice::new(Tone::Bad, error.clone()).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
+            }
+        });
+        applied
+    }
+
     /// The Dictionary file field. A text row reports every typed draft, and each would bind (and
     /// later write to) whatever file the half-typed path names, so the path is committed only on
     /// Enter or focus loss. The field is given the saved path and never writes it: the framework
@@ -778,6 +895,7 @@ impl OptionsModel<'_> {
         let rate = f64::from(self.app.session.read_aloud.rate());
         let out = SliderField::new(tl!("Speed"), Bind::given(rate), f64::from(MIN_RATE)..=f64::from(MAX_RATE))
             .step(0.05)
+            .field_decimals(FieldDecimals::Fixed(2))
             .layout(SliderFieldLayout::Inline)
             .short(true)
             .unit(tl!("×"))
@@ -963,8 +1081,6 @@ pub fn page(app: &mut WordApp, ui: &mut Ui) {
     Text::new(tl!("Options")).role(TypeRole::Display).show(ui);
     let current = if PANES.contains(&app.ui.options_pane.as_str()) { app.ui.options_pane.clone() } else { "general".to_string() };
     let native = ui.ctx().native_pixels_per_point().unwrap_or(1.0);
-    // The page says what the system answered, so it reads the resolved choice: the env's own
-    // motion still holds `System` while that is followed.
     let motion_full = app.resolved_root().motion == MotionMode::Full;
     // The page list is the state's; a command that set `options_pane` since the last pass wins.
     // PLAN: assumed field `options_state: PreferencesState` on WordApp (app-hub)

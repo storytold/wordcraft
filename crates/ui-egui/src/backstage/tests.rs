@@ -566,6 +566,92 @@ fn save_as_saves_in_wordcraft_when_the_system_dialog_never_shows() {
     assert!(back.plain_text(wordcraft_doc::StoryRef::Body).contains("Saved past a silent portal"));
 }
 
+/// Browse always opens a separate document, even if an Insert Object picker is waiting.
+#[test]
+#[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
+fn open_page_browse_opens_a_document_instead_of_inserting_it() {
+    use wordcraft_doc::{Document, StoryRef};
+
+    let dir = std::env::temp_dir().join(format!("wordcraft-open-pending-object-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let original = dir.join("original.docx");
+    let picked = dir.join("picked.docx");
+    let saved = wordcraft_engine::io::save_bytes("original.docx", &Document::from_text("Original file")).unwrap();
+    let new_bytes = wordcraft_engine::io::save_bytes("picked.docx", &Document::from_text("Separate document")).unwrap();
+    std::fs::write(&original, &saved).unwrap();
+    std::fs::write(&picked, &new_bytes).unwrap();
+
+    for (pending_object, cancel) in [(true, false), (true, true), (false, false)] {
+        let files = Arc::new(ScriptedFiles::held());
+        let mut app = app_with_files(&files);
+        app.open_file(original.to_str().unwrap(), None).unwrap();
+        app.run("text.insert", json!({"text": "Unsaved "})).unwrap();
+        let original_id = app.session.document_id();
+        let draft = app.session.doc.clone();
+        let caret = app.session.sel.clone();
+        if pending_object {
+            app.run("insert.object", json!({})).unwrap();
+        }
+        let mut h = file_page(app, "open");
+        h.get_by_label("Browse in WordCraft…").click();
+        h.run_steps(4);
+        let requests = files.requests();
+        assert_eq!(requests.len(), if pending_object { 2 } else { 1 });
+        let browse = requests.last().unwrap();
+        assert_eq!(browse.purpose, "document");
+        assert!(browse.fallback);
+        assert!(h.query_by_label("Continue Insert Object…").is_none());
+
+        let answer = if cancel { Picked::Cancelled } else { Picked::Paths(vec![picked.clone()]) };
+        assert!(files.answer(answer).is_some());
+        h.run_steps(4);
+        let app = h.state_mut();
+        assert!(!app.file_dialog_open());
+        assert!(files.answer(Picked::Cancelled).is_none(), "the abandoned system picker was forgotten");
+        if cancel {
+            assert!(app.ui.backstage);
+            assert_eq!(app.session.document_id(), original_id);
+        } else {
+            assert_ne!(app.session.document_id(), original_id);
+            assert_eq!(app.session.path.as_deref(), Some(picked.as_path()));
+            assert_eq!(app.session.doc.plain_text(StoryRef::Body), "Separate document");
+            app.show_document(original_id).unwrap();
+        }
+        assert_eq!(app.session.doc, draft);
+        assert_eq!(app.session.sel, caret);
+        assert!(app.session.dirty);
+        assert_eq!(std::fs::read(&original).unwrap(), saved);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The named recovery action still continues the original insertion in the same document.
+#[test]
+#[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
+fn open_page_can_continue_the_pending_object_picker() {
+    let file = std::env::temp_dir().join(format!("wordcraft-recover-object-{}.txt", std::process::id()));
+    std::fs::write(&file, "Recovered insertion").unwrap();
+    let files = Arc::new(ScriptedFiles::held());
+    let mut app = app_with_files(&files);
+    let document = app.session.document_id();
+    app.run("insert.object", json!({})).unwrap();
+    let mut h = file_page(app, "open");
+    h.get_by_label("Continue Insert Object…").click();
+    h.run_steps(4);
+    let requests = files.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].purpose, "object");
+    assert!(requests[1].fallback);
+    assert!(files.answer(Picked::Paths(vec![file.clone()])).is_some());
+    h.run_steps(4);
+    assert!(!h.state().file_dialog_open());
+    assert_eq!(h.state().session.document_id(), document);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Recovered insertion");
+    assert!(h.state().session.dirty);
+    assert!(files.answer(Picked::Cancelled).is_none());
+    std::fs::remove_file(file).unwrap();
+}
+
 /// #3535: File › Export offers WordCraft's own chooser as well, for its formats: the request
 /// asks for the fallback with the PDF type.
 #[test]
@@ -940,4 +1026,22 @@ fn clicking_beside_the_back_arrow_does_not_close_the_file_page() {
     h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
     h.run_steps(4);
     assert!(h.state().ui.backstage, "clicking beside the arrow leaves the File page open");
+}
+
+/// #7171: in a window too short for the settings column its scroll bar shows, and the buttons stop where the bar's lane
+/// starts instead of running under it. The column also ends short of the preview.
+#[test]
+fn print_settings_buttons_stay_clear_of_the_bar_and_the_preview() {
+    let mut a = new_app();
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    a.run("ui.backstage", json!({"value": true, "page": "print"})).unwrap();
+    let mut h = harness(a, egui::vec2(700.0, 500.0));
+    h.run_steps(6);
+    let column = h.query_all_by_label("Print").map(|n| n.rect()).max_by(|a, b| a.height().total_cmp(&b.height())).expect("the settings column");
+    let pane = h.query_all_by_label("Sheet 1 of 1").map(|n| n.rect()).max_by(|a, b| a.height().total_cmp(&b.height())).expect("the preview");
+    assert!(pane.min.x >= column.max.x + 8.0, "a gap between the column and the preview: {column:?} {pane:?}");
+    for name in ["Save these pages as PDF…", "PDF document (*.pdf)"] {
+        let button = h.get_by_label(name).rect();
+        assert!(button.min.x >= column.min.x && button.max.x <= column.max.x - 4.0, "{name} leaves the bar's lane: {button:?} {column:?}");
+    }
 }

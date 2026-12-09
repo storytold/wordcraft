@@ -14,7 +14,7 @@ use super::placed::Placed;
 use super::table_flow::place_table;
 use super::{
     Arc, Block, Counters, DocLayout, Document, FieldCtx, HashMap, InlineObject, LayoutOptions, Page, Paragraph, Path, SectionProps, SectionStart,
-    StoryRef, TextDirection, ViewMode, balloons, para, vertical,
+    StoryRef, TextDirection, ViewMode, balloons, para, textbox, vertical,
 };
 use wordcraft_doc::legacy_form::LegacyForm;
 
@@ -54,7 +54,7 @@ struct Sec<'p> {
 
 /// Forget cached layouts made for another environment, and what the last pass used.
 fn reset_cache(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) {
-    let env = env_hash(doc, opts);
+    let env = env_hash(doc, cache, opts);
     if env != cache.env {
         cache.paras.clear();
         cache.measures.clear();
@@ -188,6 +188,27 @@ fn reflow_sect(first: &SectionProps, opts: &LayoutOptions) -> SectionProps {
     s
 }
 
+/// What a share of `from` is a share of, across or down, for a floating object drawn on `page` and
+/// anchored in section `si` (`None`: a header's or footer's, laid out upright on the page with its section's own frame), in a layout
+/// made with `opts`: as layout sized it, on the page frame it placed that section's objects with
+/// there ([`Page::sect_frames`]: as wide as the window in the continuous views, on its side in a
+/// turned section). Ungrouping a share-sized group works its members' shares out from it (#9830).
+pub fn share_base_on(doc: &Document, page: &Page, si: Option<usize>, opts: &LayoutOptions, from: wordcraft_doc::para::SizeFrom, across: bool) -> f32 {
+    let sections = doc.sections();
+    let sect: &SectionProps = match si {
+        // Headers and footers are laid out upright on the page, with its section's own frame.
+        None => match sections.get(page.section) {
+            Some((_, s)) => s,
+            None => return 0.0,
+        },
+        Some(si) => match page.sect_frames.iter().rev().find(|(s, _)| *s <= si).or_else(|| page.sect_frames.first()) {
+            Some((_, s)) => s,
+            None => return 0.0,
+        },
+    };
+    let mirror = doc.settings.mirror_margins && !Mode::of(opts.view).reflow;
+    crate::floats::share_base(&crate::page::PageFrame { sect, margin_area: None, origin: (0.0, 0.0), number: page.number, mirror }, from, across)
+}
 fn new_page_builder<'p>(
     sect: &'p SectionProps,
     page_format: wordcraft_doc::section::NumFormat,
@@ -234,8 +255,10 @@ fn new_page_builder<'p>(
         sect_beneath: false,
         beneath: false,
         foot_top: f32::MAX,
+        leading_floor: 0.0,
         early,
         seeded: 0,
+        framed: Vec::new(),
         settle,
         column_lines: None,
     }
@@ -289,7 +312,7 @@ fn section_tops(ctx: &mut Ctx, hf: &HfLinks, (si, sect): (usize, &SectionProps),
     let (heads, feet) = (hf.heads.set(si), hf.feet.set(si));
     let hb = |i: Option<u32>| hf.defining_width(false, si, i);
     let fb = |i: Option<u32>| hf.defining_width(true, si, i);
-    let body = if fixed { sect.margin_top } else { with_pct_base(ctx, hb(heads.default), |c| body_top_for(c, sect, heads.default)) };
+    let body = if fixed { sect.margin_top.abs() } else { with_pct_base(ctx, hb(heads.default), |c| body_top_for(c, sect, heads.default)) };
     let first = if fixed || !sect.title_page { body } else { with_pct_base(ctx, hb(heads.first), |c| body_top_for(c, sect, heads.first)) };
     let foot = if fixed { f32::MAX } else { with_pct_base(ctx, fb(feet.default), |c| foot_top_for(c, sect, feet.default)) };
     let first_foot = if fixed || !sect.title_page { foot } else { with_pct_base(ctx, fb(feet.first), |c| foot_top_for(c, sect, feet.first)) };
@@ -328,8 +351,11 @@ fn apply_section_grid(ctx: &mut Ctx, pb: &mut PageBuilder<'_>, sect: &SectionPro
     }
 }
 
-/// The blank page that puts a section on the right side ends the previous section.
-fn end_previous_section<'p>(ctx: &mut Ctx, pb: &mut PageBuilder<'p>, hf: &HfLinks<'p>, si: usize, block: usize) {
+/// The blank page that puts a section on the right side ends the previous section. It is
+/// finished here, with the footnotes continued onto it, under that section's margins and
+/// footnote separators: the page is the previous section's, and the new section's state is
+/// already in place for the page that follows (#5620, as #5291 for the page before the break).
+fn end_previous_section<'p>(ctx: &mut Ctx, pb: &mut PageBuilder<'p>, hf: &HfLinks<'p>, si: usize, block: usize, totals: &Totals) {
     let Some((_, prev)) = si.checked_sub(1).and_then(|k| hf.sections.get(k)) else { return };
     pb.sect = prev;
     pb.page_format = prev.page_num_format;
@@ -338,11 +364,36 @@ fn end_previous_section<'p>(ctx: &mut Ctx, pb: &mut PageBuilder<'p>, hf: &HfLink
     let (ph, pf) = (hf.heads.set(si - 1), hf.feet.set(si - 1));
     let top = body_top_for(ctx, prev, ph.default);
     pb.foot_top = foot_top_for(ctx, prev, pf.default);
+    // `begin_section_state` has laid the separators out for the new section's text width.
+    let doc = ctx.doc;
+    let seps = if doc.footnote_separators.is_empty() {
+        None
+    } else {
+        // The temporary separators are the ending section's, so any SECTION or
+        // SECTIONPAGES field in them counts that section — not the following one,
+        // whose field context `begin_section_state` has already installed.
+        let saved = (ctx.fields.section, ctx.fields.section_pages);
+        ctx.fields.section = u32::try_from(si - 1).unwrap_or(u32::MAX).saturating_add(1);
+        ctx.fields.section_pages = totals.section(si - 1);
+        let built = NoteSeps::new(ctx, &doc.footnote_separators, prev.text_width());
+        ctx.fields.section = saved.0;
+        ctx.fields.section_pages = saved.1;
+        Some(std::mem::replace(&mut pb.seps, built))
+    };
+    // The filler is the previous section's page for footnote placement too: a note
+    // continued onto it sits where that section puts its footnotes, not where the new
+    // section (whose state is already in place) puts its own.
+    let beneath = std::mem::replace(&mut pb.sect_beneath, doc.note_options(prev, false).pos == wordcraft_doc::section::NotePos::BeneathText);
     pb.new_page(block, top);
+    pb.finish_page();
+    pb.sect_beneath = beneath;
+    if let Some(seps) = seps {
+        pb.seps = seps;
+    }
 }
 
 /// Start the section on a new page, after the blank one that puts it on the right side if any.
-fn start_section_page<'p>(ctx: &mut Ctx, pb: &mut PageBuilder<'p>, hf: &HfLinks<'p>, sec: &Sec<'p>, (mode, block): (Mode, usize)) {
+fn start_section_page<'p>(ctx: &mut Ctx, pb: &mut PageBuilder<'p>, hf: &HfLinks<'p>, sec: &Sec<'p>, (mode, block): (Mode, usize), totals: &Totals) {
     // A page holds text running one way: a section turning the other way starts a page.
     if !mode.web {
         pb.take_back_break_page();
@@ -350,7 +401,7 @@ fn start_section_page<'p>(ctx: &mut Ctx, pb: &mut PageBuilder<'p>, hf: &HfLinks<
     let s = &ctx.doc.settings;
     let (filler, restart) = section_side(sec.start, sec.sect.page_num_start, pb.number, pb.pages.len(), s.even_odd_headers, s.mirror_margins);
     if filler && !mode.web {
-        end_previous_section(ctx, pb, hf, sec.si, block);
+        end_previous_section(ctx, pb, hf, sec.si, block, totals);
         pb.sect = sec.sect;
         pb.page_format = sec.page_format;
         ctx.fields.page_format = sec.page_format;
@@ -365,6 +416,11 @@ fn start_section_page<'p>(ctx: &mut Ctx, pb: &mut PageBuilder<'p>, hf: &HfLinks<
 
 /// Continuous: new column layout below the current text (its tallest column).
 fn continue_page(pb: &mut PageBuilder, sect: &SectionProps, block: usize) {
+    // Its objects are placed with its own section frame from here down.
+    let frame = (pb.sect_idx, Arc::new(sect.clone()));
+    if let Some(page) = pb.pages.last_mut() {
+        page.sect_frames.push(frame);
+    }
     pb.close_column_lines();
     pb.cols = sect.column_boxes();
     pb.col = 0;
@@ -399,6 +455,17 @@ fn place_block(ctx: &mut Ctx, pb: &mut PageBuilder, outline: &Option<OutlinePass
         (Block::Table(_), Some(o)) if o.hidden.get(block).copied().unwrap_or(false) => {}
         (Block::Para(p), None) => place_para(ctx, pb, p, block, body_top),
         (Block::Table(t), _) => place_table(ctx, pb, t, block, body_top),
+    }
+    after_block(ctx, block);
+}
+
+/// After body block `block` is placed: where it ends a section, the lists that start over after
+/// a section break do (#7382). Every pass that places blocks in order calls it.
+fn after_block(ctx: &mut Ctx, block: usize) {
+    if let Some(Block::Para(p)) = ctx.doc.body.get(block).map(|b| &**b)
+        && p.section.is_some()
+    {
+        ctx.counters.section_break(&ctx.doc.numbering);
     }
 }
 
@@ -445,9 +512,10 @@ fn section_endnotes(ctx: &mut Ctx, pb: &mut PageBuilder, endnotes: &mut VecDeque
 /// the turned pages of vertical sections.
 fn finish_pages(pb: PageBuilder, doc: &Document, sections: &[(usize, &SectionProps)], web: bool) -> Vec<Page> {
     let mut pb = pb;
-    pb.close_column_lines();
-    pb.apply_valign();
-    pb.flush_notes();
+    // Each page is aligned once, before its notes go on it: `finish_page` leaves the page
+    // top-aligned after, so a page of continued notes isn't moved down again past the bottom
+    // margin when the next one starts.
+    pb.finish_page();
     let last_block = doc.body.len().saturating_sub(1);
     for _ in 0..MAX_NOTE_PAGES {
         if pb.carry.is_empty() {
@@ -455,7 +523,7 @@ fn finish_pages(pb: PageBuilder, doc: &Document, sections: &[(usize, &SectionPro
         }
         let top = pb.top;
         pb.new_page(last_block, top);
-        pb.flush_notes();
+        pb.finish_page();
     }
     pb.carry.clear();
     pb.raise_front();
@@ -521,12 +589,18 @@ fn fill_headers_footers(
     None
 }
 
-/// Evict paragraph layouts that weren't used this pass if the cache grew large.
+/// Evict paragraph layouts that weren't used this pass if the cache accumulated too many stale entries.
 fn evict_unused(cache: &mut LayoutCache) {
-    if cache.paras.len() + cache.measures.len() > 4 * cache.used.len().max(1024) {
+    if cache.paras.len() + cache.measures.len() > cache.used.len() + cache.used.len().clamp(512, 1024) {
         let used = std::mem::take(&mut cache.used);
         cache.paras.retain(|k, _| used.contains(k));
         cache.measures.retain(|k, _| used.contains(k));
+        if cache.paras.capacity() > cache.paras.len().max(512) * 4 {
+            cache.paras.shrink_to(cache.paras.len() * 2);
+        }
+        if cache.measures.capacity() > cache.measures.len().max(256) * 4 {
+            cache.measures.shrink_to(cache.measures.len() * 2);
+        }
         cache.used = used;
     }
 }
@@ -544,21 +618,23 @@ fn index_lines(pages: &[Page]) -> HashMap<(StoryRef, Path), Vec<(usize, usize)>>
 }
 
 /// One layout pass, numbering footnotes restarted on each page by `note_pages` ([`note_info`]),
-/// with `totals` assumed for the page totals in the body and `marks` for the pages its `PAGEREF`s
-/// show. With `may_repeat`, a pass whose body shows totals that turn out different asks to be
+/// with `totals` assumed for the page totals in the body, `marks` for the pages its `PAGEREF`s
+/// show and `chain_even` for the share-sized linked boxes on even pages
+/// ([`textbox::chain_pages`]). With `may_repeat`, a pass whose body shows totals that turn out different asks to be
 /// done again. Pages start with the wrap areas of the `early` floats; with `may_rewrap`, a pass
 /// that finds others asks to be done again.
 pub(crate) fn layout_pass(
     doc: &Document,
     cache: &mut LayoutCache,
     opts: &LayoutOptions,
-    (note_pages, marks): (&HashMap<u32, usize>, Option<&Arc<BookmarkPages>>),
+    (note_pages, marks, chain_even): (&HashMap<u32, usize>, Option<&Arc<BookmarkPages>>, &Arc<std::collections::BTreeSet<u32>>),
     totals: &Totals,
     may_repeat: bool,
     (early, may_rewrap): (&EarlyFloats, bool),
 ) -> Pass {
     reset_cache(doc, cache, opts);
     let mut ctx = new_ctx(doc, cache, opts, (note_pages, marks, totals));
+    ctx.chains = textbox::Chains::with_even(Arc::clone(chain_even));
     let hf = Arc::clone(&ctx.hf);
     let sections = &hf.sections;
     let mode = Mode::of(opts.view);
@@ -603,7 +679,7 @@ pub(crate) fn layout_pass(
         if mode.web && si > 0 {
             // one long page
         } else if pb.pages.is_empty() || start != SectionStart::Continuous || turn != prev_turn {
-            start_section_page(&mut ctx, &mut pb, &hf, &sec, (mode, block));
+            start_section_page(&mut ctx, &mut pb, &hf, &sec, (mode, block), totals);
         } else {
             continue_page(&mut pb, sect, block);
         }
@@ -616,7 +692,7 @@ pub(crate) fn layout_pass(
         section_endnotes(&mut ctx, &mut pb, &mut endnotes, (sect, si, block));
     }
     if pb.pages.is_empty() {
-        pb.new_page(0, sect_ref.margin_top);
+        pb.new_page(0, sect_ref.margin_top.abs());
     }
     // The rest of the endnotes after the last paragraph.
     let rest: Vec<u32> = endnotes.into_iter().map(|(id, _)| id).collect();
@@ -729,6 +805,7 @@ fn balance_pass<'a>(
             Some(Block::Table(t)) => place_table(ctx, pb, t, block, body_top),
             None => break,
         }
+        after_block(ctx, block);
         // Spilled onto another page: too short (and no need to lay out the rest).
         if pb.pages.len() > page + 1 {
             break;
