@@ -466,7 +466,8 @@ fn caret_after_toc(s: &mut Session) -> Result<(), CmdError> {
     if let Some((_, end)) = toc_range(s) {
         let after = end + 1;
         let next = s.doc.body.get(after);
-        let starts_list = next.and_then(|b| b.as_para()).is_some_and(crate::cmd::citations::starts_generated_list);
+        let starts_list = next.and_then(|b| b.as_para()).is_some_and(crate::cmd::citations::starts_generated_list)
+            || crate::cmd::citations::wrapped_list(s, after).is_some();
         if starts_list || !next.is_some_and(|b| b.as_para().is_some()) {
             s.doc.insert_block(StoryRef::Body, &Path::top(after), Block::Para(Paragraph::new()))?;
             // Rebuilt as they now are (their leader and tabs), only the page numbers can change.
