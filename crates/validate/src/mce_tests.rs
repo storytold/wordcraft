@@ -1583,3 +1583,46 @@ fn projector_from_reader_pending_pop_err_does_not_leak_partial_binding() {
     assert!(matches!(proj_root.next_event().expect("end root"), ProjectedEvent::Event(Event::End(_))));
     assert_invalid_xml_prefix_bind_unwinds_and_fuses(&mut proj_root, 0, None);
 }
+
+fn assert_adopted_depth_budget(xml: &str, max_depth: usize) {
+    let mut full = MceProjector::with_limits(xml, 64, max_depth);
+    assert!(matches!(full.next_event().expect("full root"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(matches!(full.next_event().expect("full depth budget"), ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
+
+    let mut reader = XmlReader::new(xml);
+    assert!(matches!(reader.read_event().expect("reader root"), Event::Start(_)));
+    let mut adopted = MceProjector::from_reader(reader, 64, max_depth);
+    assert_eq!(adopted.depth(), 1, "adopted projector must include pre-opened ancestor in depth()");
+    assert!(matches!(adopted.next_event().expect("adopted depth budget"), ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
+    assert!(adopted.budget_exceeded() == Some(BudgetLimit::Depth));
+}
+
+#[test]
+fn projector_from_reader_depth_budget_counts_pre_adoption_ancestors() {
+    // Adopted reader positioned inside <root> (raw depth 1) with max_depth = 1 must stop at
+    // <child> with BudgetExceeded(Depth), matching a full-text projector with max_depth = 1.
+    assert_adopted_depth_budget("<root><child></child></root>", 1);
+
+    // Pending pop from an already-closed <empty/> before from_reader must not inflate depth;
+    // closing pre-adoption </root> decrements depth() back to 0.
+    let xml_with_empty = "<root><empty/><child></child></root>";
+    let mut reader_empty = XmlReader::new(xml_with_empty);
+    assert!(matches!(reader_empty.read_event().expect("root"), Event::Start(_)));
+    assert!(matches!(reader_empty.read_event().expect("empty"), Event::Empty(_)));
+    let mut proj_empty = MceProjector::from_reader(reader_empty, 64, 2);
+    assert_eq!(proj_empty.depth(), 1);
+    assert!(matches!(proj_empty.next_event().expect("child start"), ProjectedEvent::Event(Event::Start(_))));
+    assert_eq!(proj_empty.depth(), 2);
+    assert!(matches!(proj_empty.next_event().expect("child end"), ProjectedEvent::Event(Event::End(_))));
+    assert_eq!(proj_empty.depth(), 1);
+    assert!(matches!(proj_empty.next_event().expect("root end"), ProjectedEvent::Event(Event::End(_))));
+    assert_eq!(proj_empty.depth(), 0);
+    assert!(matches!(proj_empty.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
+
+    // Fallback lookahead depth bound must also count pre-adoption ancestors:
+    // <w:body> (1) -> <mc:AlternateContent> (2) -> <mc:Fallback> (3) -> <inner> (4 > max_depth 3).
+    let fb_xml = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Fallback><inner></inner></mc:Fallback></mc:AlternateContent></w:body>"#
+    );
+    assert_adopted_depth_budget(&fb_xml, 3);
+}
