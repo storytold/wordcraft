@@ -52,7 +52,7 @@ pub(super) fn page_content_key(page: &Page) -> u64 {
                 Placed::Lines { para, l0, l1, x, y, turn, .. } => {
                     (std::sync::Arc::as_ptr(para) as usize, l0, l1, x.to_bits(), y.to_bits(), turn).hash(&mut h);
                 }
-                Placed::Fill { rect, color } => {
+                Placed::Fill { rect, color, .. } => {
                     (rect.x.to_bits(), rect.y.to_bits(), rect.w.to_bits(), rect.h.to_bits(), color.0, color.1, color.2).hash(&mut h);
                 }
                 Placed::Rule { x0, y0, x1, y1, border } => {

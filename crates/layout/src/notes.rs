@@ -291,9 +291,9 @@ impl NoteBox {
                         tail.push(Placed::Lines { story, path, para, l0: k, l1, x, y: ky, turn });
                     }
                 }
-                Placed::Fill { rect, color } => {
-                    head.push(Placed::Fill { rect: Rect::new(rect.x, rect.y, rect.w, cut - rect.y), color });
-                    tail.push(Placed::Fill { rect: Rect::new(rect.x, cut, rect.w, rect.y + rect.h - cut), color });
+                Placed::Fill { rect, color, story } => {
+                    head.push(Placed::Fill { rect: Rect::new(rect.x, rect.y, rect.w, cut - rect.y), color, story });
+                    tail.push(Placed::Fill { rect: Rect::new(rect.x, cut, rect.w, rect.y + rect.h - cut), color, story });
                 }
                 Placed::Rule { x0, y0, x1, y1, border } => {
                     head.push(Placed::Rule { x0, y0: y0.min(cut), x1, y1: y1.min(cut), border });

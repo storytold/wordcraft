@@ -56,6 +56,8 @@ struct Card {
     items: Vec<Placed>,
     h: f32,
     color: Rgb,
+    /// The story of the thread's first comment, which the card's fills are drawn behind.
+    story: StoryRef,
 }
 
 /// The thread a comment belongs to: the comment at the top of its parent chain.
@@ -166,7 +168,8 @@ pub(crate) fn add(ctx: &mut Ctx, lay: &mut DocLayout) {
                 y += height;
             }
         }
-        cards.push(Card { page: caret.page, ax: caret.x, ay: caret.top + caret.height, items, h: y + PAD, color });
+        let story = thread.first().and_then(|cid| doc.comments.get(cid)).map_or(StoryRef::Body, |cm| StoryRef::Part(cm.part));
+        cards.push(Card { page: caret.page, ax: caret.x, ay: caret.top + caret.height, items, h: y + PAD, color, story });
     }
     // Every page gets the markup area, so the pages keep one size.
     let widths: Vec<f32> = lay.pages.iter().map(|p| p.w).collect();
@@ -216,8 +219,8 @@ pub(crate) fn add(ctx: &mut Ctx, lay: &mut DocLayout) {
             page.items.push(Placed::Rule { x0: pw, y0: c.ay, x1: x0, y1: top + 8.0, border: line(BorderStyle::Single, 0.5) });
             // The card: white, outlined and striped in the author's colour.
             let card = Rect::new(x0, top, card_w, h);
-            page.items.push(Placed::Fill { rect: card, color: Rgb(0xFF, 0xFF, 0xFF) });
-            page.items.push(Placed::Fill { rect: Rect::new(x0, top, STRIPE, h), color: c.color });
+            page.items.push(Placed::Fill { rect: card, color: Rgb(0xFF, 0xFF, 0xFF), story: c.story });
+            page.items.push(Placed::Fill { rect: Rect::new(x0, top, STRIPE, h), color: c.color, story: c.story });
             let (l, r, b) = (card.x, card.right(), card.bottom());
             for (ax, ay, bx, by) in [(l, top, r, top), (r, top, r, b), (l, b, r, b), (l, top, l, b)] {
                 page.items.push(Placed::Rule { x0: ax, y0: ay, x1: bx, y1: by, border: line(BorderStyle::Single, 0.5) });

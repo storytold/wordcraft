@@ -1,5 +1,5 @@
 use super::glyphs::{Authors, upright_east_asian};
-use super::lines::{LineRender, lines};
+use super::lines::{Backdrop, LineRender, lines};
 use super::objects::{ShapeLook, effects_in, graphic_draws, object_draws, shape_draws, spun};
 use super::options::{DisplayOptions, Hidden, MarkupOptions};
 use super::paint::Stroke;
@@ -52,6 +52,8 @@ pub struct ItemDisplay<'a> {
     turned: Vec<(u32, Rect, Spin)>,
     /// The stories of the page's warped text boxes (see [`warped_boxes`]).
     warped: Vec<u32>,
+    /// The page's text boxes and their own fills (see [`box_fills`]).
+    boxes: Vec<BoxFill>,
 }
 
 impl<'a> ItemDisplay<'a> {
@@ -61,7 +63,8 @@ impl<'a> ItemDisplay<'a> {
         let lists = [&page.items, &page.header, &page.footer];
         let turned = lists.into_iter().flat_map(|items| text_frames(items)).collect();
         let warped = lists.into_iter().flat_map(|items| warped_boxes(doc, items)).map(|(id, ..)| id).collect();
-        ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), turned, warped }
+        let boxes = lists.into_iter().flat_map(|items| box_fills(items)).collect();
+        ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), turned, warped, boxes }
     }
 
     /// The draw items of `it` alone, as [`page_display`] gives them for a page holding just it
@@ -71,16 +74,17 @@ impl<'a> ItemDisplay<'a> {
     }
 
     /// [`ItemDisplay::draws`] over `behind`: the backgrounds its list draws before it (each
-    /// [`ground`] so far), which its automatic text is drawn against (#3585). A line of a turned
-    /// or warped text box is drawn with its box, not over them, as [`page_display`] draws it.
-    pub fn draws_over(&self, it: &Placed, opts: &DisplayOptions, behind: &[(Rect, Option<Rgb>)]) -> Vec<Draw> {
+    /// [`ground`] so far), which its automatic text is drawn against (#3585), as is a text box's
+    /// own fill. A line of a turned or warped text box is drawn with its box, against neither, as
+    /// [`page_display`] draws it.
+    pub fn draws_over(&self, it: &Placed, opts: &DisplayOptions, behind: &[Ground]) -> Vec<Draw> {
         let with_box =
             turned_frame(&self.turned, it).is_some() || matches!(it, Placed::Lines { story: StoryRef::Part(id), .. } if self.warped.contains(id));
-        let behind = if with_box { &[] } else { behind };
+        let (behind, boxes) = if with_box { (&[][..], &[][..]) } else { (behind, &self.boxes[..]) };
         let mut out = Vec::new();
         let items = std::slice::from_ref(it);
         let (_, ba) = dimming(opts);
-        stories_display(self.doc, &[items], Some(Shared { clips: &self.clips, behind }), opts, &self.authors, ba, &mut out);
+        stories_display(self.doc, &[items], Some(Shared { clips: &self.clips, behind, boxes }), opts, &self.authors, ba, &mut out);
         // A line of a turned text box turns with it (as `stories_display` turns them on a page).
         if let Some((_, rect, spin)) = turned_frame(&self.turned, it).and_then(|k| self.turned.get(k)) {
             let mut turned = Vec::new();
@@ -117,17 +121,18 @@ fn body_change_bars(doc: &Document, page: &Page, items: &[Placed], opts: &Displa
     }
 }
 
-/// What an [`ItemDisplay`] gives [`stories_display`] for one item: the page's clipped cells,
-/// worked out once, and the fills its list drew before the item (#3585).
+/// What an [`ItemDisplay`] gives [`stories_display`] for one item: the page's clipped cells and
+/// text boxes, worked out once, and the fills its list drew before the item (#3585).
 #[derive(Clone, Copy)]
 struct Shared<'a> {
     clips: &'a Clips,
-    behind: &'a [(Rect, Option<Rgb>)],
+    behind: &'a [Ground],
+    boxes: &'a [BoxFill],
 }
 
 /// Draw items for the placed items of `stories`, faded by `a`.
-/// `shared` gives the page's clipped cells when the caller worked them out already, and the fills
-/// drawn before the items.
+/// `shared` gives the page's clipped cells and text boxes when the caller worked them out
+/// already, and the fills drawn before the items.
 fn stories_display(
     doc: &Document,
     stories: &[&[Placed]],
@@ -151,10 +156,19 @@ fn stories_display(
             }
         };
         let mut done: Vec<u32> = Vec::new();
-        // The cell and paragraph fills drawn so far, newest last: the background under later lines.
-        // Those drawn before the list come first, borrowed rather than copied for each item.
+        // The cell and paragraph fills drawn so far, newest last: the background under later lines
+        // of their story. Those drawn before the list come first, borrowed rather than copied for
+        // each item.
         let before = shared.map_or(&[][..], |s| s.behind);
-        let mut fills: Vec<(Rect, Option<Rgb>)> = Vec::new();
+        let mut fills: Vec<Ground> = Vec::new();
+        let own_boxes;
+        let boxes = match shared {
+            Some(s) => s.boxes,
+            None => {
+                own_boxes = box_fills(items);
+                &own_boxes[..]
+            }
+        };
         for it in items.iter() {
             // The object being dragged is drawn by its preview instead: leave it out here.
             if hidden.as_ref().is_some_and(|h| h.hides(it)) {
@@ -180,7 +194,7 @@ fn stories_display(
                     authors,
                     alpha: a,
                     down: false,
-                    behind: [before, &fills],
+                    behind: Backdrop { fills: [before, &fills], boxes },
                 };
                 lines(render, &mut inner);
                 match cell_clip(clips, *story, &path.0) {
@@ -273,42 +287,83 @@ fn turned_frame(frames: &[(u32, Rect, Spin)], it: &Placed) -> Option<usize> {
     frames.get(k).is_some_and(|(.., spin)| !spin.is_identity()).then_some(k)
 }
 
-/// The background `it` paints for the text drawn over it: a cell or paragraph fill, or the mostly
-/// opaque fill (transparency, in percent, under 50) of an unturned rectangle or text box, whose frame
-/// is the area it paints, so a white text box over a dark cell keeps its automatic text black. A
-/// gradient counts as its average colour over the shape ([`gradient_average`]). Any other shape
-/// with a mostly opaque fill (turned, round, freeform) doesn't paint its whole frame, so its colour
-/// is `None` over the box it covers: automatic text there keeps the colour it has without a
-/// background (as before #3585), rather than taking the shading under the shape. Shapes without
-/// a fill leave what is under them.
-pub fn ground(it: &Placed) -> Option<(Rect, Option<Rgb>)> {
-    use wordcraft_doc::para::ShapeKind;
+/// A fill drawn before later text, which that text's automatic colour is drawn against (#3585): a
+/// paragraph's or a cell's shading, and the story whose text it shades.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ground {
+    pub story: StoryRef,
+    pub rect: Rect,
+    pub color: Rgb,
+}
+
+/// The background `it` paints for its own story's text drawn over it: a paragraph's or a cell's
+/// fill. Shapes paint none for other text: Word leaves automatic text over a shape behind it as
+/// it is. A text box's own fill is the background of its own text only ([`box_fills`]).
+pub fn ground(it: &Placed) -> Option<Ground> {
     match it {
-        Placed::Fill { rect, color } => Some((*rect, Some(*color))),
-        Placed::Shape { rect, fill: Some(fill), kind, spin, freeform, .. } => {
-            let color = match fill {
-                wordcraft_doc::fill::Fill::Solid { color, transparency } => (*transparency < 50.0).then_some(*color),
-                wordcraft_doc::fill::Fill::Gradient(g) => gradient_average(&g.stops),
-            }?;
-            let whole =
-                matches!(kind, ShapeKind::Rectangle | ShapeKind::RoundedRectangle | ShapeKind::TextBox) && freeform.is_none() && spin.is_identity();
-            Some(if whole { (*rect, Some(color)) } else { (spin.bounds(*rect), None) })
-        }
+        Placed::Fill { rect, color, story } => Some(Ground { story: *story, rect: *rect, color: *color }),
         _ => None,
     }
 }
 
-/// A gradient's average colour along its length: its mostly opaque stops (positions in percent),
-/// each colour weighted by how much of the gradient it covers, the colour before the first stop and
-/// after the last held flat. `None` when no stop is mostly opaque.
+/// A text box on the page: the story it shows, its frame, and the colour of its own fill, which
+/// is what its automatic text is drawn against (`None` without a fill: its text takes nothing from
+/// what is beneath the box, as in Word).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BoxFill {
+    pub story: u32,
+    pub frame: Rect,
+    pub color: Option<Rgb>,
+}
+
+/// The text boxes among `items` (a group's included) and their own fills: the fill of the shape
+/// drawing each, found by the object it draws and its frame.
+pub(super) fn box_fills(items: &[Placed]) -> Vec<BoxFill> {
+    fn shapes<'a>(items: &'a [Placed], out: &mut Vec<(&'a wordcraft_doc::Pos, Rect, Option<&'a wordcraft_doc::fill::Fill>)>) {
+        for it in items {
+            match it {
+                Placed::Shape { rect, fill, object: Some(pos), .. } => out.push((pos, *rect, fill.as_ref())),
+                Placed::Clip { items, .. } => shapes(items, out),
+                _ => {}
+            }
+        }
+    }
+    let mut drawn = Vec::new();
+    shapes(items, &mut drawn);
+    let same = |a: Rect, b: Rect| (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01 && (a.w - b.w).abs() < 0.01 && (a.h - b.h).abs() < 0.01;
+    let mut out = Vec::new();
+    for it in items {
+        let Placed::Object { rect, story, path, off, text_box, group_boxes, .. } = it else { continue };
+        let members = group_boxes.iter().map(|(r, id)| (*id, Rect::new(rect.x + r.x, rect.y + r.y, r.w, r.h)));
+        for (id, frame) in text_box.map(|id| (id, *rect)).into_iter().chain(members) {
+            let fill = drawn.iter().rev().find(|(pos, r, _)| pos.story == *story && pos.path == *path && pos.off == *off && same(*r, frame));
+            out.push(BoxFill { story: id, frame, color: fill.and_then(|(.., f)| f.and_then(fill_color)) });
+        }
+    }
+    out
+}
+
+/// The colour a shape's fill counts as for its own automatic text: a solid fill's colour,
+/// whatever its transparency (as in Word), or a gradient's average colour over the shape
+/// ([`gradient_average`]).
+fn fill_color(fill: &wordcraft_doc::fill::Fill) -> Option<Rgb> {
+    match fill {
+        wordcraft_doc::fill::Fill::Solid { color, .. } => Some(*color),
+        wordcraft_doc::fill::Fill::Gradient(g) => gradient_average(&g.stops),
+    }
+}
+
+/// A gradient's average colour along its length: its stops (positions in percent), each colour
+/// weighted by how much of the gradient it covers, the colour before the first stop and after the
+/// last held flat. Transparency is left out, as for a solid fill. `None` without stops.
 fn gradient_average(stops: &[wordcraft_doc::wordart::GradStop]) -> Option<Rgb> {
-    let mut opaque: Vec<(f32, Rgb)> = stops.iter().filter(|s| s.transparency < 50.0).map(|s| (s.pos.clamp(0.0, 100.0), s.color)).collect();
-    opaque.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (first, last) = (*opaque.first()?, *opaque.last()?);
+    let mut stops: Vec<(f32, Rgb)> = stops.iter().map(|s| (s.pos.clamp(0.0, 100.0), s.color)).collect();
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (first, last) = (*stops.first()?, *stops.last()?);
     let channel = |f: fn(&Rgb) -> u8| {
         let v = |c: &Rgb| f32::from(f(c));
         let mut area = first.0 * v(&first.1) + (100.0 - last.0) * v(&last.1);
-        for w in opaque.windows(2) {
+        for w in stops.windows(2) {
             if let [(p0, c0), (p1, c1)] = w {
                 area += (p1 - p0) * (v(c0) + v(c1)) / 2.0;
             }
@@ -553,7 +608,7 @@ fn item(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors, a
 /// effects follow all the turns it is drawn inside.
 fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors, alpha: f32, outer: Spin, out: &mut Vec<Draw>) {
     match it {
-        Placed::Fill { rect, color } => out.push(Draw::Fill { rect: *rect, color: *color, alpha, text_bg: false }),
+        Placed::Fill { rect, color, .. } => out.push(Draw::Fill { rect: *rect, color: *color, alpha, text_bg: false }),
         Placed::Rule { x0, y0, x1, y1, border } => out.push(rule(*x0, *y0, *x1, *y1, border, alpha)),
         Placed::Image { rect, media, crop, spin, fx, .. } => {
             let alpha = alpha * fx.opacity();
@@ -615,7 +670,7 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
                     authors,
                     alpha,
                     down: *turn == TextDirection::Down,
-                    behind: [&[], &[]],
+                    behind: Backdrop::default(),
                 },
                 &mut items,
             );
@@ -642,7 +697,7 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
                 authors,
                 alpha,
                 down: false,
-                behind: [&[], &[]],
+                behind: Backdrop::default(),
             },
             out,
         ),

@@ -404,7 +404,7 @@ fn balloons_are_in_their_authors_colours() {
         .items
         .iter()
         .filter_map(|it| match it {
-            Placed::Fill { rect, color } if rect.w == 3.0 => Some((rect.y, *color)),
+            Placed::Fill { rect, color, .. } if rect.w == 3.0 => Some((rect.y, *color)),
             _ => None,
         })
         .collect();

@@ -28,11 +28,22 @@ pub(super) struct LineRender<'a, 'authors, 'author_doc> {
     pub authors: &'authors Authors<'author_doc>,
     pub alpha: f32,
     pub down: bool,
-    /// The fills drawn before these lines, newest last: what automatic text is drawn against
-    /// (`None`: a shape whose colour there isn't known, see [`super::ground`]). Two slices, so the
-    /// fills a caller drew before the list (PDF export draws each item alone) aren't copied for
-    /// each item: those first, then the list's own so far.
-    pub behind: [&'a [(Rect, Option<Rgb>)]; 2],
+    /// What automatic text is drawn against (see [`Backdrop`]).
+    pub behind: Backdrop<'a>,
+}
+
+/// What the automatic text of a line is drawn against (#3585): the shading of its own story drawn
+/// before it (a paragraph's or a cell's), and, in a text box, the box's own fill. Shapes are not
+/// backgrounds for other text: body text over a dark shape behind it keeps its colour, as does the
+/// text of a box without a fill over dark shading (Word).
+#[derive(Clone, Copy, Default)]
+pub(super) struct Backdrop<'a> {
+    /// The fills drawn before the lines, oldest first, in two slices so the fills a caller drew
+    /// before the list (PDF export draws each item alone) aren't copied for each item: those
+    /// first, then the list's own so far.
+    pub fills: [&'a [super::Ground]; 2],
+    /// The page's text boxes and their own fills (see [`super::page::box_fills`]).
+    pub boxes: &'a [super::page::BoxFill],
 }
 
 struct LineContext<'a, 'authors, 'author_doc> {
@@ -52,7 +63,8 @@ struct LineContext<'a, 'authors, 'author_doc> {
     alpha: f32,
     down: bool,
     auto: Option<Rgb>,
-    /// The cell or paragraph shading behind the line: what automatic text is drawn against when
+    /// The cell or paragraph shading behind the line, or its text box's own fill: what automatic
+    /// text is drawn against when
     /// the run has no shading or highlight of its own, and what the marks drawn in the text's
     /// colour (list number, hyphen, check box, tab leader, enclosure) are drawn against (#3585).
     under: Option<Rgb>,
@@ -67,10 +79,15 @@ impl LineContext<'_, '_, '_> {
     }
 }
 
-/// The colour of the newest fill in `fills` (oldest slice first) that covers `p`, if any and if
-/// known.
-fn fill_at(fills: [&[(Rect, Option<Rgb>)]; 2], p: Point) -> Option<Rgb> {
-    fills.iter().rev().flat_map(|f| f.iter().rev()).find(|(r, _)| r.contains(p)).and_then(|(_, c)| *c)
+/// The colour `story`'s automatic text at `p` is drawn against: the newest of its own story's
+/// fills that covers `p`, or else, in a text box, the box's own fill (`None` without one).
+fn fill_at(behind: Backdrop<'_>, story: StoryRef, p: Point) -> Option<Rgb> {
+    let own = behind.fills.iter().rev().flat_map(|f| f.iter().rev()).find(|g| g.story == story && g.rect.contains(p));
+    match (own, story) {
+        (Some(g), _) => Some(g.color),
+        (None, StoryRef::Part(id)) => behind.boxes.iter().rev().find(|b| b.story == id && b.frame.contains(p)).and_then(|b| b.color),
+        (None, StoryRef::Body) => None,
+    }
 }
 
 pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
@@ -87,7 +104,7 @@ pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
         let Some(line) = pl.lines.get(li) else { continue };
         let top = y + (line.top - first.top);
         let mid = line.xs.first().zip(line.xs.last()).map_or(0.0, |(a, b)| (a + b) / 2.0);
-        let under = fill_at(behind, Point::new(x + mid, top + line.height / 2.0));
+        let under = fill_at(behind, story, Point::new(x + mid, top + line.height / 2.0));
         let base = top + (line.baseline - line.top);
         let bottom = top + line.height;
         let ctx = LineContext { doc, story, path, pl, para, line, li, x, top, base, bottom, opts, authors, alpha, down, auto, under };
