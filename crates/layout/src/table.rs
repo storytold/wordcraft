@@ -1076,7 +1076,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             if c.vmerge != VMerge::Continue
                 && let Some(f) = c.fill
             {
-                items.push(Placed::Fill { rect, color: f });
+                items.push(Placed::Fill { rect, color: f, story });
             }
             // Its background picture, over the shading and under the text, cut off at its edges.
             if c.vmerge != VMerge::Continue {
@@ -1189,7 +1189,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 let left = cont_height(&cont, &heights, ri, c.g, rh);
                 let cont_rect = Rect::new(c.x, 0.0, c.w, left);
                 if let Some(color) = merge_fill.get(&c.g) {
-                    merge.top.push(Placed::Fill { rect: cont_rect, color: *color });
+                    merge.top.push(Placed::Fill { rect: cont_rect, color: *color, story });
                 }
                 push_cell_picture(&mut merge.top, merge_picture.get(&c.g).copied(), cont_rect, story, path);
                 if let Some(e) = b.top.filter(Border::is_visible) {
@@ -1479,10 +1479,10 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 }
                 // Shading and cell areas: the part above the cut stays, the rest moves up with the
                 // continuation (a nested table's cell below the cut moves whole).
-                Placed::Fill { rect, color } => {
+                Placed::Fill { rect, color, story } => {
                     let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
-                    a.extend(above.map(|rect| Placed::Fill { rect, color: *color }));
-                    b.extend(below.map(|rect| Placed::Fill { rect, color: *color }));
+                    a.extend(above.map(|rect| Placed::Fill { rect, color: *color, story: *story }));
+                    b.extend(below.map(|rect| Placed::Fill { rect, color: *color, story: *story }));
                 }
                 Placed::Cell { rect, covered, table, row: r, cell, story, clip } => {
                     let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
@@ -1574,7 +1574,7 @@ fn shorter(items: &[Placed], by: f32) -> Vec<Placed> {
     items
         .iter()
         .map(|it| match it {
-            Placed::Fill { rect, color } => Placed::Fill { rect: shorten(rect), color: *color },
+            Placed::Fill { rect, color, story } => Placed::Fill { rect: shorten(rect), color: *color, story: *story },
             Placed::Clip { rect, spin, items } => {
                 let orig = *rect;
                 let rect = shorten(rect);

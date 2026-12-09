@@ -16,9 +16,13 @@ pub enum Placed {
         y: f32,
         turn: TextDirection,
     },
+    /// A paragraph's or a cell's shading, or another flat fill (a comment card). `story` is the
+    /// story whose text it shades: automatic text is drawn against its own story's fills only
+    /// (#3585).
     Fill {
         rect: Rect,
         color: Rgb,
+        story: StoryRef,
     },
     Rule {
         x0: f32,

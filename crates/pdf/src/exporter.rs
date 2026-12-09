@@ -8,7 +8,7 @@ use super::{
     Annotation, Arc, Artifact, ArtifactType, ClKind, ContentTag, DocLayout, DocPath, Document, Draw, FaceRef, Fill, FillRule, Font, HashMap, HashSet,
     Identifier, Image, InlineObject, ItemDisplay, KrillaGlyph, LineCap, LineEnd, LineJoin, LineStyle, LinkAnnotation, Node, NonZeroU16, Outline,
     OutlineNode, Page, PathBuilder, Placed, Point, Rect, Rgb, ShapeKind, Size, SpanTag, StoryRef, Stroke, StrokeDash, Surface, Tag, TagGroup,
-    TagKind, TagTree, Target, Transform, WriteError, XyzDestination, krilla, rgb, write,
+    TagKind, TagTree, Target, Transform, WriteError, XyzDestination, ground, krilla, rgb, write,
 };
 use wordcraft_doc::picfx::PicFx;
 
@@ -334,8 +334,12 @@ impl Exporter<'_> {
         let shown = ItemDisplay::new(self.doc, page);
         let page_bounds = kurbo::Rect::new(0.0, 0.0, f64::from(page.w), f64::from(page.h));
         self.at.1 = 0;
+        // The backgrounds drawn so far in each list (header, footer, body), for automatic text
+        // drawn over them (#3585): kept as the items go, not looked up for each.
+        let mut behind = Vec::new();
         for it in &page.header {
-            let draws = shown.draws(it, &dopts);
+            let draws = shown.draws_over(it, &dopts, &behind);
+            behind.extend(ground(it));
             self.picture_links(&draws, page_bounds);
             self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| {
                 for d in &draws {
@@ -344,8 +348,10 @@ impl Exporter<'_> {
             });
         }
         self.at.1 = usize::MAX;
+        let mut behind = Vec::new();
         for it in &page.footer {
-            let draws = shown.draws(it, &dopts);
+            let draws = shown.draws_over(it, &dopts, &behind);
+            behind.extend(ground(it));
             self.picture_links(&draws, page_bounds);
             self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| {
                 for d in &draws {
@@ -353,9 +359,11 @@ impl Exporter<'_> {
                 }
             });
         }
+        let mut behind = Vec::new();
         for (i, it) in page.items.iter().enumerate() {
             self.at.1 = page.reading.get(i).copied().unwrap_or(i).saturating_add(1).min(usize::MAX - 1);
-            let draws = shown.draws(it, &dopts);
+            let draws = shown.draws_over(it, &dopts, &behind);
+            behind.extend(ground(it));
             self.picture_links(&draws, page_bounds);
             match it {
                 Placed::Lines { story, path, para, l0, l1, .. } => {

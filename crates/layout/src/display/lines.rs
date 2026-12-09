@@ -11,6 +11,7 @@ use crate::display::Paint;
 use wordcraft_doc::Paragraph;
 use wordcraft_doc::graphic::PathSeg;
 use wordcraft_doc::para::ShapeKind;
+use wordcraft_geom::Point;
 
 /// Append display items for the half-open line range `l0..l1` of a laid-out paragraph.
 /// `(x, y)` positions the paragraph's left origin and the first selected line's top; later lines
@@ -27,6 +28,22 @@ pub(super) struct LineRender<'a, 'authors, 'author_doc> {
     pub authors: &'authors Authors<'author_doc>,
     pub alpha: f32,
     pub down: bool,
+    /// What automatic text is drawn against (see [`Backdrop`]).
+    pub behind: Backdrop<'a>,
+}
+
+/// What the automatic text of a line is drawn against (#3585): the shading of its own story drawn
+/// before it (a paragraph's or a cell's), and, in a text box, the box's own fill. Shapes are not
+/// backgrounds for other text: body text over a dark shape behind it keeps its colour, as does the
+/// text of a box without a fill over dark shading (Word).
+#[derive(Clone, Copy, Default)]
+pub(super) struct Backdrop<'a> {
+    /// The fills drawn before the lines, oldest first, in two slices so the fills a caller drew
+    /// before the list (PDF export draws each item alone) aren't copied for each item: those
+    /// first, then the list's own so far.
+    pub fills: [&'a [super::Ground]; 2],
+    /// The page's text boxes and their own fills (see [`super::page::box_fills`]).
+    pub boxes: &'a [super::page::BoxFill],
 }
 
 struct LineContext<'a, 'authors, 'author_doc> {
@@ -46,6 +63,11 @@ struct LineContext<'a, 'authors, 'author_doc> {
     alpha: f32,
     down: bool,
     auto: Option<Rgb>,
+    /// The cell or paragraph shading behind the line, or its text box's own fill: what automatic
+    /// text is drawn against when
+    /// the run has no shading or highlight of its own, and what the marks drawn in the text's
+    /// colour (list number, hyphen, check box, tab leader, enclosure) are drawn against (#3585).
+    under: Option<Rgb>,
 }
 
 impl LineContext<'_, '_, '_> {
@@ -57,8 +79,19 @@ impl LineContext<'_, '_, '_> {
     }
 }
 
+/// The colour `story`'s automatic text at `p` is drawn against: the newest of its own story's
+/// fills that covers `p`, or else, in a text box, the box's own fill (`None` without one).
+fn fill_at(behind: Backdrop<'_>, story: StoryRef, p: Point) -> Option<Rgb> {
+    let own = behind.fills.iter().rev().flat_map(|f| f.iter().rev()).find(|g| g.story == story && g.rect.contains(p));
+    match (own, story) {
+        (Some(g), _) => Some(g.color),
+        (None, StoryRef::Part(id)) => behind.boxes.iter().rev().find(|b| b.story == id && b.frame.contains(p)).and_then(|b| b.color),
+        (None, StoryRef::Body) => None,
+    }
+}
+
 pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
-    let LineRender { doc, story, path, pl, range, origin: (x, y), opts, authors, alpha, down } = input;
+    let LineRender { doc, story, path, pl, range, origin: (x, y), opts, authors, alpha, down, behind } = input;
     let (l0, l1) = (range.start, range.end);
     let Some(first) = pl.lines.get(l0) else { return };
     let para = doc.para(story, path);
@@ -70,9 +103,11 @@ pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
     for li in l0..l1 {
         let Some(line) = pl.lines.get(li) else { continue };
         let top = y + (line.top - first.top);
+        let mid = line.xs.first().zip(line.xs.last()).map_or(0.0, |(a, b)| (a + b) / 2.0);
+        let under = fill_at(behind, story, Point::new(x + mid, top + line.height / 2.0));
         let base = top + (line.baseline - line.top);
         let bottom = top + line.height;
-        let ctx = LineContext { doc, story, path, pl, para, line, li, x, top, base, bottom, opts, authors, alpha, down, auto };
+        let ctx = LineContext { doc, story, path, pl, para, line, li, x, top, base, bottom, opts, authors, alpha, down, auto, under };
         comment_backgrounds(&ctx, out);
         character_backgrounds(&ctx, out);
         draw_label_and_hyphen(&ctx, out);
@@ -221,12 +256,12 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         // Moved text marked (none) is plain text, its colour setting aside (Word for Mac).
         let plain_move = (moved_from && m.move_from_mark == DeleteMark::None) || (moved_to && m.move_to_mark == InsertMark::None);
         let color = match (ins, del) {
-            _ if plain_move => text_color(&rc.color, rc.shading.or(rc.highlight)),
+            _ if plain_move => text_color(&rc.color, rc.shading.or(rc.highlight).or(ctx.under)),
             (_, Some(r)) if moved_from => m.move_from_color.unwrap_or_else(|| author(r)),
             (Some(r), _) if moved_to => m.move_to_color.unwrap_or_else(|| author(r)),
             (Some(r), _) => m.insert_color.unwrap_or_else(|| author(r)),
             (None, Some(r)) => m.delete_color.unwrap_or_else(|| author(r)),
-            _ => ctx.ink(&rc.color, rc.shading.or(rc.highlight)),
+            _ => ctx.ink(&rc.color, rc.shading.or(rc.highlight).or(ctx.under)),
         };
         // The highlight or shading drawn under this run (as filled in the backgrounds pass).
         let text_bg = rc.highlight.or(rc.shading);
@@ -528,7 +563,7 @@ fn draw_label_and_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         }
         for run in &label.runs {
             let Some(style) = ctx.pl.styles.get(run.style as usize) else { continue };
-            let color = del_color.unwrap_or_else(|| ctx.ink(&style.rc.color, None));
+            let color = del_color.unwrap_or_else(|| ctx.ink(&style.rc.color, ctx.under));
             // Each deleted character shows as #.
             let hash = (del_mark == Some(DeleteMark::Hash)).then(|| style.face.glyph_for('#'));
             out.push(Draw::Glyphs {
@@ -581,7 +616,7 @@ fn draw_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             face: style.face,
             size: style.size,
             glyphs: vec![(glyph, hx, ctx.base - style.shift)],
-            color: ctx.ink(&style.rc.color, None),
+            color: ctx.ink(&style.rc.color, ctx.under),
             alpha: ctx.alpha,
             synth_bold: style.synth_bold,
             synth_italic: style.synth_italic,
@@ -683,7 +718,7 @@ fn draw_rubies(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 face: st.face,
                 size: st.size,
                 glyphs: run.iter().map(|(_, g)| (g.gid, cx + g.dx, y - g.dy)).collect(),
-                color: ctx.ink(&st.rc.color, st.rc.shading.or(st.rc.highlight)),
+                color: ctx.ink(&st.rc.color, st.rc.shading.or(st.rc.highlight).or(ctx.under)),
                 alpha,
                 synth_bold: st.synth_bold,
                 synth_italic: st.synth_italic,
@@ -742,7 +777,7 @@ fn inline_objects(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             }
             Some(o @ InlineObject::Field { .. }) => {
                 if let Some(wordcraft_doc::legacy_form::LegacyForm::CheckBox { checked, .. }) = o.legacy_form() {
-                    let color = pl.styles.get(c.style as usize).map_or(Rgb::BLACK, |st| text_color(&st.rc.color, None));
+                    let color = pl.styles.get(c.style as usize).map_or(Rgb::BLACK, |st| text_color(&st.rc.color, ctx.under));
                     let frame = Rect::new(cx, base - c.obj_h.max(0.0), c.adv, c.obj_h + c.obj_d);
                     check_box(frame, checked, color, alpha, out);
                 }
@@ -793,7 +828,7 @@ fn tab_leaders(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             face: style.face,
             size: style.size,
             glyphs,
-            color: ctx.ink(&style.rc.color, None),
+            color: ctx.ink(&style.rc.color, ctx.under),
             alpha: ctx.alpha,
             synth_bold: false,
             synth_italic: false,
@@ -855,7 +890,7 @@ fn enclosures(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             rect,
             kind: enclosure.kind,
             fill: None,
-            stroke: Some(ctx.ink(&style.rc.color, None)),
+            stroke: Some(ctx.ink(&style.rc.color, ctx.under)),
             stroke_width: enclosure.stroke,
             effects: Default::default(),
             corner: None,

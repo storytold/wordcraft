@@ -443,9 +443,9 @@ fn from_y(items: Vec<Placed>, top: f32) -> Vec<Placed> {
                 let ky = para.lines.get(k).map_or(y, |l| y + l.top - first.top);
                 out.push(Placed::Lines { story, path, para, l0: k, l1, x, y: ky, turn });
             }
-            Placed::Fill { rect, color } if rect.bottom() > lim => {
+            Placed::Fill { rect, color, story } if rect.bottom() > lim => {
                 let y0 = rect.y.max(top);
-                out.push(Placed::Fill { rect: Rect::new(rect.x, y0, rect.w, rect.bottom() - y0), color });
+                out.push(Placed::Fill { rect: Rect::new(rect.x, y0, rect.w, rect.bottom() - y0), color, story });
             }
             Placed::Rule { y0, y1, .. } if y0.max(y1) >= lim => out.push(it),
             Placed::Image { rect, .. }
