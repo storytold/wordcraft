@@ -352,8 +352,8 @@ fn normalize_table(doc: &Document, t: &mut Table, enclosing_bg: Option<Rgb>, sto
 }
 
 /// Normalize unreadable text colours in an externally imported fragment before it is inserted at
-/// post-deletion position `at`. Mirrors `Document::insert_fragment`'s shading inheritance on the
-/// first block.
+/// post-deletion position `at`. Mirrors [`super::paste::insert_as_is`] and
+/// [`Document::insert_fragment`]'s formatting rules on the first block.
 pub(super) fn normalize_fragment(doc: &Document, at: &Pos, frag: &mut Fragment) {
     wordcraft_doc::edit::fit_fragment_tables(at, frag);
     let story_bg = story_background(doc, at.story);
@@ -364,24 +364,19 @@ pub(super) fn normalize_fragment(doc: &Document, at: &Pos, frag: &mut Fragment) 
     let dest_para = doc.para_at(at);
     let dest_para_shading = dest_para.and_then(|p| doc.styles.resolve_para_in(&p.props, table_para.as_ref()).shading);
     let is_dest_empty = dest_para.is_some_and(Paragraph::is_empty);
-    let dest_props_empty = dest_para.is_some_and(|p| p.props.is_empty());
     let dest_style = dest_para.and_then(|p| p.props.style.clone());
     let frag_len = frag.blocks.len();
 
     for (idx, block) in frag.blocks.iter_mut().enumerate() {
         match block {
-            Block::Para(p) if idx == 0 && dest_para.is_some() => {
+            // Single-paragraph inline paste keeps the destination paragraph's properties and only
+            // adopts source shading into an empty, unshaded destination. Multi-block paste adopts
+            // the first paragraph's properties (`paste::insert_as_is`), matching the fallback arm.
+            Block::Para(p) if idx == 0 && frag_len == 1 && dest_para.is_some() => {
                 let src_shading = doc.styles.resolve_para(&p.props).shading;
-                let keep_src_shading = if frag_len == 1 {
-                    is_dest_empty && dest_para_shading.is_none()
-                } else {
-                    dest_para_shading.is_none() && (dest_props_empty || is_dest_empty)
-                };
-                let effective_shading = if keep_src_shading { src_shading } else { dest_para_shading };
+                let effective_shading = if is_dest_empty && dest_para_shading.is_none() { src_shading } else { dest_para_shading };
                 let para_bg = effective_shading.or(dest_enclosing_bg);
-                let owned_style = p.props.style.clone();
-                let effective_style = if frag_len == 1 || !dest_props_empty { dest_style.as_deref() } else { owned_style.as_deref() };
-                normalize_para(&doc.styles, p, effective_style, table_chr.as_ref(), para_bg, story_auto);
+                normalize_para(&doc.styles, p, dest_style.as_deref(), table_chr.as_ref(), para_bg, story_auto);
             }
             Block::Para(p) => {
                 let p_shading = doc.styles.resolve_para_in(&p.props, table_para.as_ref()).shading;

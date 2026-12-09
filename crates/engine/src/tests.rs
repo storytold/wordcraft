@@ -2917,8 +2917,8 @@ fn paste_preserves_intentional_colors_and_checks_effective_destination_backgroun
     assert_eq!(p.props_of_char(16).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb(0x80, 0x80, 0x80))));
 
     // Multi-block dark container pasted into an existing non-empty unshaded paragraph with its
-    // own properties (so the first paragraph keeps its unshaded destination formatting):
-    // the first paragraph clears white text, while the second paragraph keeps dark shading and white text.
+    // own properties: multi-paragraph paste adopts the first paragraph's formatting (#3319), so
+    // both paragraphs keep the dark shading and white text.
     let mut s = self::s();
     run(&mut s, "document.setText", json!({"text": "Prefix "}));
     run(&mut s, "para.align", json!({"value": "left"}));
@@ -2934,8 +2934,8 @@ fn paste_preserves_intentional_colors_and_checks_effective_destination_backgroun
     assert_eq!(text(&s), "Prefix one\ntwo");
     let first = s.doc.body[0].as_para().unwrap();
     let second = s.doc.body[1].as_para().unwrap();
-    assert_eq!(first.props.shading, None);
-    assert_eq!(first.props_of_char(7).color, None, "white text landing on unshaded destination is cleared");
+    assert_eq!(first.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)));
+    assert_eq!(first.props_of_char(7).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
     assert_eq!(second.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)));
     assert_eq!(second.props_of_char(0).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
 
