@@ -517,7 +517,14 @@ fn projector_leading_or_non_final_fallback_is_withheld_as_unresolved() {
         r#"<w:sectPr xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Fallback><w:headerReference r:id="rId1"/></mc:Fallback>"#
     );
     let mut unclosed_proj = MceProjector::new(&unclosed);
-    assert!(matches!(unclosed_proj.next_event().expect("unclosed sectPr"), ProjectedEvent::Event(Event::Start(_))));
+    match unclosed_proj.next_event().expect("unclosed sectPr") {
+        ProjectedEvent::Event(Event::Start(e)) => {
+            let (ns, local) = resolve_element(unclosed_proj.resolver(), e.name());
+            assert_eq!(ns, ResolveResult::Bound(Namespace(NS_W.as_bytes())));
+            assert_eq!(local.as_ref(), b"sectPr");
+        }
+        _ => panic!("expected Start(w:sectPr)"),
+    }
     assert!(matches!(unclosed_proj.next_event().expect("unclosed fallback order"), ProjectedEvent::Unresolved(UnresolvedReason::FallbackOrder)));
     assert!(unclosed_proj.saw_unresolved());
     assert!(unclosed_proj.next_event().is_err(), "replayed EOF with unclosed elements must return Err");
