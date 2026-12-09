@@ -11570,6 +11570,24 @@ fn markup_png_takes_the_track_changes_option_colours() {
     assert_ne!(hidden_png, coloured_png, "hidden deletions must affect PNG pixels/layout");
 }
 
+/// #10212: a reply is anchored over the range of the comment it answers, so the saved .docx has
+/// its range and reference markers in document.xml and Word shows the reply in its thread.
+#[test]
+fn a_reply_is_anchored_with_the_comment_it_answers() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("The quarterly figures look strong."));
+    s.run("select.text", &json!({"text": "figures"})).unwrap();
+    let root = s.run("review.newComment", &json!({"text": "Check the totals"})).unwrap()["id"].as_u64().unwrap();
+    let reply = s.run("review.reply", &json!({"id": root, "text": "Totals checked"})).unwrap()["id"].as_u64().unwrap();
+    let bytes = crate::io::save_bytes("x.docx", &s.doc).unwrap();
+    let reopened = crate::io::open_bytes("x.docx", &bytes).unwrap();
+    let t = Session::new(reopened);
+    let list = cmd::review::comment_list(&t);
+    let anchor = |id: u64| list.iter().find(|(x, _)| u64::from(*x) == id).and_then(|(_, p)| p.clone());
+    let (a, b) = (anchor(root), anchor(reply));
+    assert!(a.is_some() && b.is_some(), "the reply keeps an anchor through a save: {list:?}");
+    assert_eq!(a.map(|p| p.path), b.map(|p| p.path), "the reply is anchored in the same paragraph as its comment");
+}
+
 /// Print Markup (#589): `file.printMarkup` or a command's `markup` puts the comments into PDFs
 /// (balloons beside the scaled page) and at the end of HTML, Markdown and text copies.
 #[test]

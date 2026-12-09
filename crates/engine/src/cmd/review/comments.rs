@@ -78,7 +78,42 @@ pub(super) fn reply(s: &mut Session, v: &Value) -> CmdResult {
             ..Default::default()
         },
     );
+    anchor_reply(s, parent, id)?;
     Ok(json!({"id": id}))
+}
+
+/// Anchors a reply over the range of the comment that started its thread, as Word writes it: the
+/// reply's start marker just after the parent's start, its end marker just after the parent's end
+/// (#10212). Word does not show a reply whose anchor is missing from the story.
+fn anchor_reply(s: &mut Session, parent: u32, id: u32) -> Result<(), CmdError> {
+    let props = Default::default();
+    let width = wordcraft_doc::para::OBJ.len_utf8();
+    let stories: Vec<StoryRef> = s.doc.shown_stories();
+    for story in stories {
+        for path in s.doc.para_paths(story) {
+            let Some(para) = s.doc.para(story, &path) else { continue };
+            let mut start = None;
+            let mut end = None;
+            for o in para.object_offsets() {
+                match para.object_at(o) {
+                    Some(InlineObject::CommentStart { id: x }) if *x == parent && start.is_none() => start = Some(o),
+                    Some(InlineObject::CommentEnd { id: x }) if *x == parent && end.is_none() => end = Some(o),
+                    _ => {}
+                }
+            }
+            // The end first: inserting it can't move a start marker that sits before it.
+            if let Some(o) = end {
+                s.doc.insert_object(&Pos { story, path: path.clone(), off: o + width }, InlineObject::CommentEnd { id }, &props)?;
+            }
+            if let Some(o) = start {
+                s.doc.insert_object(&Pos { story, path: path.clone(), off: o + width }, InlineObject::CommentStart { id }, &props)?;
+            }
+            if start.is_some() || end.is_some() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// An id no comment has: one past the largest, or the lowest free one once a file used `u32::MAX`.

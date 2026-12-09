@@ -1064,7 +1064,7 @@ fn deleting_a_comment_deletes_replies_to_replies() {
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc.comments.keys().map(|k| u64::from(*k)).collect::<Vec<_>>(), vec![root, reply, nested]);
     assert_eq!(parts(&s), before);
-    assert_eq!(anchors(&s).len(), 2);
+    assert_eq!(anchors(&s).len(), 6, "a reply is anchored with the comment it answers");
 }
 
 /// Resolving from the root, the caret or a nested reply changes the whole discussion in one
@@ -1190,7 +1190,7 @@ fn delete_all_resolved_comments_keeps_the_open_ones() {
 
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc.comments.len(), 4);
-    assert_eq!(anchors(&s).len(), 6);
+    assert_eq!(anchors(&s).len(), 8);
 }
 
 /// #7818: with nothing resolved, Delete All Resolved Comments leaves every comment.
@@ -1201,7 +1201,7 @@ fn delete_all_resolved_comments_without_resolved_ones_keeps_all() {
     let out = s.run("review.deleteComment", &json!({"resolved": true})).unwrap();
     assert_eq!(out["deleted"], json!([]));
     assert_eq!(s.doc.comments.len(), 4);
-    assert_eq!(anchors(&s).len(), 6);
+    assert_eq!(anchors(&s).len(), 8);
 }
 
 /// #7818: Review › Delete › Delete All Comments in Document deletes every comment, reply and
