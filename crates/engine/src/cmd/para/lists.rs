@@ -100,12 +100,17 @@ pub(super) fn restart_numbering(s: &mut Session, _: &Value) -> CmdResult {
     sel_result(s)
 }
 
-/// Manage Styles' list: paragraph, character, linked and table styles (a linked pair once, as
-/// its paragraph half), sorted as recommended (priority, then name) or alphabetically.
-pub fn manage_list(s: &Session, alphabetical: bool) -> Value {
-    let sheet = &s.doc.styles;
+/// Where a style comes in the recommended order: by priority (one without a priority counts as
+/// 99), then by name.
+pub(super) fn recommended_key(st: &Style) -> (u32, String) {
+    (st.priority.unwrap_or(99), st.name.to_lowercase())
+}
+
+/// The styles Manage Styles lists, in the sheet's order: no numbering styles, and a linked pair
+/// once, as its paragraph half.
+pub(super) fn managed_styles(sheet: &wordcraft_doc::StyleSheet) -> Vec<&Style> {
     let links_back = |a: &Style, b: &str| sheet.get(b).is_some_and(|x| x.linked.as_deref() == Some(a.id.as_str()));
-    let mut list: Vec<&Style> = sheet
+    sheet
         .styles
         .iter()
         .filter(|st| match st.kind {
@@ -116,11 +121,19 @@ pub fn manage_list(s: &Session, alphabetical: bool) -> Value {
             }
             _ => true,
         })
-        .collect();
+        .collect()
+}
+
+/// Manage Styles' list: paragraph, character, linked and table styles (a linked pair once, as
+/// its paragraph half), sorted as recommended (priority, then name) or alphabetically.
+pub fn manage_list(s: &Session, alphabetical: bool) -> Value {
+    let sheet = &s.doc.styles;
+    let links_back = |a: &Style, b: &str| sheet.get(b).is_some_and(|x| x.linked.as_deref() == Some(a.id.as_str()));
+    let mut list = managed_styles(sheet);
     if alphabetical {
         list.sort_by_cached_key(|st| st.name.to_lowercase());
     } else {
-        list.sort_by_cached_key(|st| (st.priority.unwrap_or(99), st.name.to_lowercase()));
+        list.sort_by_cached_key(|st| recommended_key(st));
     }
     Value::Array(
         list.into_iter()

@@ -62,6 +62,8 @@ enum Request {
         hidden: Option<bool>,
     },
     Delete(String),
+    /// `styles.setPriority`: the style one place up (`true`) or down the recommended order.
+    Move(String, bool),
     Modify(String),
     /// New Style, based on the style of this name.
     New(String),
@@ -70,7 +72,7 @@ enum Request {
 /// Manage Styles on the dialog stack.
 pub(crate) struct ManageStylesDialog {
     id: DialogId,
-    alphabetical: bool,
+    pub(super) alphabetical: bool,
     /// The selected style's id.
     selected: String,
     /// The `styles.manage` list in the dialog's order, refreshed by `prepare`.
@@ -203,6 +205,16 @@ impl ManageStylesDialog {
         if let Some(on) = Checkbox::new(Bind::given(hidden)).label(label(tl!("Hide from style lists"))).id_salt("hidden").show(ui).value().copied() {
             self.requests.push(Request::Visibility { style: style.clone(), gallery: None, hidden: Some(on) });
         }
+        // Its place in the recommended order (#9454). The list shows that order only when sorted by it.
+        let at = self.styles.iter().position(|st| text_of(st, "id") == style);
+        let by_name = self.alphabetical.then(|| label(tl!("Sort the list as recommended to move a style.")));
+        let (first, last) = (at == Some(0), at.is_some_and(|k| k + 1 == self.styles.len()));
+        if action(ui, "up", label(tl!("Move Up")), !self.alphabetical && !first, by_name.clone().or(Some(label(tl!("This style is first."))))) {
+            self.requests.push(Request::Move(style.clone(), true));
+        }
+        if action(ui, "down", label(tl!("Move Down")), !self.alphabetical && !last, by_name.or(Some(label(tl!("This style is last."))))) {
+            self.requests.push(Request::Move(style.clone(), false));
+        }
         let builtin = flag(&cur, "builtIn", true);
         let table = ty == "table";
         if action(ui, "modify", label(tl!("Modify…")), !table, Some(label(tl!("Table styles are edited from Table Design.")))) {
@@ -275,6 +287,25 @@ fn settle(app: &mut WordApp, ctx: &Context, id: DialogId) -> Settle {
                 let _ = app.run("styles.delete", json!({"style": style}));
                 if let Some(d) = app.dialog_host.get_mut_by_id::<ManageStylesDialog>(id) {
                     d.selected.clear();
+                }
+            }
+            Request::Move(style, up) => {
+                let moved = app.run("styles.setPriority", json!({"style": style, "move": if up { "up" } else { "down" }}));
+                if moved.is_ok_and(|out| out["changed"].as_array().is_some_and(|c| !c.is_empty())) {
+                    // The row moved away from the button that has the focus: the list follows it, and a screen
+                    // reader hears where the style now is (rule 21).
+                    let list = wordcraft_engine::cmd::para::manage_list(&app.session, false);
+                    let rows = list.as_array().map(Vec::as_slice).unwrap_or_default();
+                    if let Some(at) = rows.iter().position(|x| text_of(x, "id") == style) {
+                        let said = crate::i18n::fmt_plain(
+                            tl!("{style}: place {n} of {count} in the recommended order."),
+                            &[("style", &text_of(&rows[at], "name")), ("n", &(at + 1).to_string()), ("count", &rows.len().to_string())],
+                        );
+                        craft::ui::contract::announce(ctx, said, craft::ui::contract::Politeness::Polite);
+                    }
+                    if let Some(d) = app.dialog_host.get_mut_by_id::<ManageStylesDialog>(id) {
+                        d.revealed.clear();
+                    }
                 }
             }
             Request::Modify(style) => {
