@@ -213,7 +213,7 @@ fn lazy_nested_equation() -> (Session, Pos, Arg) {
 }
 
 #[test]
-fn nested_equation_lazy_materialization_allows_display_changes() {
+fn nested_equation_lazy_materialization_allows_display_changes_and_navigation() {
     let (mut s, at, materialized) = lazy_nested_equation();
     let before = s.doc.clone();
     let caret = s.math.clone();
@@ -224,9 +224,25 @@ fn nested_equation_lazy_materialization_allows_display_changes() {
     assert_eq!(s.undo_labels(), history);
     // Materializing the cached text deepens nothing: property changes keep the same tree.
     s.run("equation.display", &json!({"value": false})).unwrap();
-    assert_eq!(nodes_of(&s, &at).unwrap(), materialized);
-    let Some(InlineObject::Equation { display, .. }) = s.doc.para_at(&at).unwrap().object_at(at.off) else { panic!() };
+    let Some(InlineObject::Equation { display, math, .. }) = s.doc.para_at(&at).unwrap().object_at(at.off) else { panic!() };
     assert!(!display);
+    assert_eq!(math.nodes, materialized);
+
+    let start = MathPos::default();
+    let end = MathPos::new(Vec::new(), me::units(&materialized));
+    assert_ne!(start, end);
+    s.run("equation.edit", &json!({"pos": start})).unwrap();
+    assert_eq!(s.math.as_ref().unwrap().pos, start);
+    let doc = s.doc.clone();
+    let rev = s.rev();
+    let history = s.undo_labels();
+    s.run("equation.move", &json!({"dir": "end"})).unwrap();
+    assert_eq!(s.math.as_ref().unwrap().pos, end);
+    s.run("equation.move", &json!({"dir": "home"})).unwrap();
+    assert_eq!(s.math.as_ref().unwrap().pos, start);
+    assert_eq!(s.doc, doc);
+    assert_eq!(s.rev(), rev);
+    assert_eq!(s.undo_labels(), history);
 }
 
 #[test]
@@ -242,12 +258,6 @@ fn nested_equation_lazy_edits_allow_strictly_reducing_depth() {
     let original = s.doc.clone();
     let rev = s.rev();
     let history = s.undo_labels();
-    s.math.as_mut().unwrap().pos = MathPos::default();
-    s.run("equation.move", &json!({"dir": "end"})).unwrap();
-    assert_eq!(s.math.as_ref().unwrap().pos, me::home_end(&materialized, &MathPos::default(), true));
-    assert_eq!(s.doc, original);
-    assert_eq!(s.rev(), rev);
-    assert_eq!(s.undo_labels(), history);
 
     let deep_caret = MathPos::new(path, 0);
     let structure = json!({"id": "frac.stacked"});
