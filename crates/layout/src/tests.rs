@@ -628,6 +628,56 @@ fn a_paragraph_left_out_whole_takes_no_part_in_cell_spacing() {
     assert!((gap - 12.0).abs() < 0.01, "one merged gap, not two: {boxes:?}");
 }
 
+/// An omitted paragraph takes no gap and leaves the previous one alone even when it shares the
+/// previous visible paragraph's style: without the bypass, its spacing calculation would
+/// subtract the previous after-space from `y` and clear it.
+#[test]
+fn an_omitted_paragraph_leaves_the_previous_gap_alone() {
+    crate::test_fonts();
+    let mut d = Document::from_text("Ana\n\n\nDora");
+    d.revisions.push(wordcraft_doc::Revision {
+        kind: wordcraft_doc::RevisionKind::Delete,
+        author: "Ana".into(),
+        date: String::new(),
+        move_name: None,
+        date_utc: None,
+    });
+    let a = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    a.props.style = Some("S".into());
+    a.props.contextual_spacing = Some(true);
+    a.props.space_after = Some(12.0);
+    let b = d.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    b.props.style = Some("T".into());
+    b.mark.del = Some(0);
+    let c = d.para_mut(StoryRef::Body, &Path::top(2)).unwrap();
+    c.props.style = Some("S".into());
+    c.mark.del = Some(0);
+    let last = d.para_mut(StoryRef::Body, &Path::top(3)).unwrap();
+    last.props.style = Some("T".into());
+    last.props.space_before = Some(0.0);
+    let mut table = Table::new(1, 1, 400.0);
+    table.props.style = None;
+    table.props.cell_margins = Some([0.0; 4]);
+    table.rows[0].cells[0].blocks = std::mem::take(&mut d.body);
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(table))];
+    let fin = LayoutOptions { hide_deleted: true, ..Default::default() };
+    let l = layout(&d, &mut LayoutCache::new(), &fin);
+    let mut boxes: Vec<(f32, f32)> = Vec::new();
+    for it in &l.pages[0].items {
+        if let Placed::Lines { para, l0, l1, y, .. } = it
+            && let Some(bottom) = item_bottom(*y, para, *l0, *l1)
+        {
+            let top = *y + para.lines[*l0..*l1].iter().map(|li| li.top).fold(f32::INFINITY, f32::min);
+            if bottom - top > 0.01 {
+                boxes.push((top, bottom));
+            }
+        }
+    }
+    assert_eq!(boxes.len(), 2, "only the visible paragraphs draw: {boxes:?}");
+    let gap = boxes[1].0 - boxes[0].1;
+    assert!((gap - 12.0).abs() < 0.01, "the previous gap survives the omitted paragraphs: {boxes:?}");
+}
+
 fn lines_of(l: &DocLayout) -> usize {
     l.pages.iter().flat_map(|p| p.items.iter()).map(|it| if let Placed::Lines { l0, l1, .. } = it { l1 - l0 } else { 0 }).sum()
 }

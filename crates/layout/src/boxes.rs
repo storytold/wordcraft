@@ -52,6 +52,7 @@ struct ParagraphSpacing<'a> {
     contextual: bool,
     before_auto: bool,
     space_before: f32,
+    gone: bool,
     allow_same_style_space: bool,
     previous_style: Option<&'a (String, bool)>,
     previous_listed: bool,
@@ -113,6 +114,7 @@ fn paragraph_spacing(input: ParagraphSpacing<'_>) -> (bool, f32) {
         contextual,
         before_auto,
         space_before,
+        gone,
         allow_same_style_space,
         previous_style,
         previous_listed,
@@ -121,6 +123,11 @@ fn paragraph_spacing(input: ParagraphSpacing<'_>) -> (bool, f32) {
         y,
         sum_paragraph_spacing,
     } = input;
+    // An omitted paragraph takes no gap and leaves the previous one alone: a same-style one
+    // would otherwise subtract it from `y` and clear it.
+    if gone {
+        return (false, 0.0);
+    }
     let contextual = contextual && !allow_same_style_space;
     let mut before = space_before;
     if let Some((previous, previous_contextual)) = previous_style
@@ -332,6 +339,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     contextual: pl.rp.contextual_spacing,
                     before_auto: pl.rp.before_auto,
                     space_before: pl.rp.space_before,
+                    gone: pl.gone,
                     allow_same_style_space,
                     previous_style: prev_style.as_ref(),
                     previous_listed: prev_listed,
