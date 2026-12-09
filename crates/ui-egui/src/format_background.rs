@@ -740,8 +740,8 @@ fn paint_gradient(p: &egui::Painter, rect: Rect, stops: &[GradStop], (dx, dy): (
     }
     for k in 0..samples.len().saturating_sub(1) {
         let (a, b, d, e) = (k * 2, k * 2 + 1, k * 2 + 2, k * 2 + 3);
-        mesh.add_triangle(a, b, d);
-        mesh.add_triangle(b, d, e);
+        mesh.add_triangle(a as u32, b as u32, d as u32);
+        mesh.add_triangle(b as u32, d as u32, e as u32);
     }
     p.with_clip_rect(rect.intersect(p.clip_rect())).add(egui::Shape::mesh(mesh));
 }

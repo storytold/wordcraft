@@ -174,7 +174,7 @@ impl WordApp {
         let id = self.file_dialog.as_ref()?.id;
         let picked = self.host.files().take_answer(id)?;
         let d = self.file_dialog.take()?;
-        let background = d.background;
+        let background = d.background.clone();
         if matches!(d.after, AfterPick::Recipients) {
             self.recipient_list_pending = false;
         }
