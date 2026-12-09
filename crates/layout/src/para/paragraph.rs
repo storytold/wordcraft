@@ -1,7 +1,7 @@
 use super::bidi::{Dir, bidi_levels, visual_order};
 use super::builder::{Builder, left_out, overstrike};
 use super::chars::caps_char;
-use super::grid::{auto_space, snap_chars};
+use super::grid::{auto_space, compress_punct, snap_chars};
 use super::justify::hyphenation_points;
 use super::lines::break_lines;
 use super::model::{ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, ParaEnv, RubyLayout, undrawable_bullet};
@@ -731,7 +731,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     }
     // Text snapping to every cell of a character grid (`snapToChars`) keeps to its cells. On a
     // `linesAndChars` grid Word keeps the automatic space, as on a line grid (#6584).
-    let auto_space = if rp.snap_to_grid && env.grid.snap_all && env.grid.chars.is_some() {
+    let mut auto_space = if rp.snap_to_grid && env.grid.snap_all && env.grid.chars.is_some() {
         Vec::new()
     } else {
         let ea = installed_east_asian_fonts(&cx, rp.auto_space_de || rp.auto_space_dn);
@@ -740,6 +740,37 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
             ea.get(ea.partition_point(|(end, _)| *end <= at)).and_then(|(_, face)| *face).is_some_and(|f: wordcraft_fonts::FaceRef| !f.covers(c))
         };
         auto_space(&mut sh.b, &p.text, rp.auto_space_de, rp.auto_space_dn, ea_lacks)
+    };
+    // Compatibility mode 15 squeezes justified lines only, and only they get a closing mark's
+    // blank half free at the line end; older modes do both on every line (WPS).
+    let justified = matches!(rp.align, wordcraft_doc::props::Align::Justify | wordcraft_doc::props::Align::Distribute);
+    let squeeze_rule =
+        if doc.settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT { super::SqueezeRule::Justified } else { super::SqueezeRule::HalfEm };
+    let compresses = doc.settings.char_spacing.compresses_punctuation() && (justified || squeeze_rule == super::SqueezeRule::HalfEm);
+    let mut end_marks = Vec::new();
+    let squeeze = if compresses {
+        let (mut squeeze, end_blank) = compress_punct(&sh.b, &p.text);
+        // Mode 14 and older squeeze an automatic space by up to half on an overflowing line, in
+        // the same pool as the marks, measured in the Asian text's size (WPS, F13).
+        if squeeze_rule == super::SqueezeRule::HalfEm {
+            for &(k, gap) in &auto_space {
+                if gap > 0.0 {
+                    let em = asian_size(&sh.b, &p.text, k).unwrap_or(gap * 4.0);
+                    squeeze.push(super::Squeeze { k, room: gap / 2.0, left: false, em, gap: true });
+                }
+            }
+            squeeze.sort_by_key(|s| s.k);
+        }
+        end_marks = end_blank.iter().map(|e| e.0).collect();
+        for (k, room) in end_blank {
+            match auto_space.binary_search_by_key(&k, |a| a.0) {
+                Ok(i) => auto_space.get_mut(i).into_iter().for_each(|a| a.1 += room),
+                Err(i) => auto_space.insert(i, (k, room)),
+            }
+        }
+        squeeze
+    } else {
+        Vec::new()
     };
     let mut skip = sh.left.clone();
     skip.extend(sh.bare.iter().cloned());
@@ -793,6 +824,9 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         left_out: Vec::new(),
         enclosures,
         auto_space,
+        squeeze,
+        squeeze_rule,
+        end_marks,
         joined: env.joined,
         row_est: 0.0,
     };
@@ -976,12 +1010,49 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara) -> Vec
         found.sort_unstable();
         found.dedup();
     }
+    // Unicode 15.1 (LB19a) lets a line break before an opening curly quote and after a closing
+    // one between East Asian characters ("确保|“双减”|工作"); unicode-linebreak follows 15.0, which
+    // never breaks beside them, so a Chinese line ending before “ lost its last character.
+    let quote_breaks = curly_quote_breaks(text);
+    if !quote_breaks.is_empty() {
+        found.extend(quote_breaks);
+        found.sort_unstable();
+        found.dedup();
+    }
     // UAX #14 breaks between a full stop and an opening parenthesis; Word keeps
     // "2023.(Example" whole and wraps it at the space before.
     found.retain(|&i| !(text.get(..i).is_some_and(|t| t.ends_with('.')) && text.get(i..).is_some_and(|t| t.starts_with('('))));
     // Asian typography: kinsoku and breaking Latin words anywhere.
     crate::kinsoku::apply(text, &mut found, rp.kinsoku, rp.word_wrap);
     found
+}
+
+/// LB19a's break opportunities beside curly quotes with East Asian characters on both sides:
+/// before an opening quote (“ ‘) and after a closing one (” ’). Kinsoku then removes those a line
+/// may not take (a closing mark starting the next line).
+fn curly_quote_breaks(text: &str) -> Vec<usize> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let east_asian = |k: Option<&(usize, char)>| k.is_some_and(|(_, c)| super::grid::is_east_asian(*c));
+    let mut out = Vec::new();
+    for (k, &(i, c)) in chars.iter().enumerate() {
+        let (before, after) = (k.checked_sub(1).and_then(|j| chars.get(j)), chars.get(k + 1));
+        match c {
+            '“' | '‘' if k > 0 && east_asian(before) && east_asian(after) => out.push(i),
+            '”' | '’' if east_asian(before) && east_asian(after) => out.push(i + c.len_utf8()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The font size of the East Asian text beside the automatic space after cluster `k`: `k`'s own
+/// when it is East Asian, else the next cluster's.
+fn asian_size(b: &Builder, text: &str, k: usize) -> Option<f32> {
+    [k, k + 1].into_iter().find_map(|i| {
+        let c = b.clusters.get(i)?;
+        let ch = text.get(c.start..)?.chars().next()?;
+        super::grid::is_east_asian(ch).then(|| b.styles.get(c.style as usize).map(|st| st.size)).flatten()
+    })
 }
 
 #[cfg(test)]

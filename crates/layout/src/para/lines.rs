@@ -121,6 +121,9 @@ struct Scan {
     decimal: Option<DecimalScan>,
     /// The width of the spaces so far on this line, after its last tab.
     space_w: f32,
+    /// The first cluster whose marks may give up room for the line to fit: the one after the
+    /// line's last tab so far, else its first.
+    marks_from: usize,
     /// Whether spaces after the last tab so far may shrink (true initially and after left/default
     /// tabs; false after right, center, or decimal tabs whose anchors use unshrunk widths).
     shrink_tab: bool,
@@ -378,6 +381,7 @@ impl<'e> Breaker<'e> {
             pending_tab: None,
             decimal: None,
             space_w: 0.0,
+            marks_from: self.i,
             shrink_tab: true,
             non_left_tabs: Vec::new(),
             skip: false,
@@ -686,11 +690,14 @@ impl<'e> Breaker<'e> {
     fn align(&mut self, pl: &mut ParaLayout, sc: &mut Scan, c1: usize) {
         let rp = &self.rp;
         let c0 = sc.c0;
+        let last_tab = (c0..c1).rev().find(|k| pl.clusters.get(*k).is_some_and(|c| c.kind == ClKind::Tab));
+        let display = pl.displays.iter().find(|(ci, _)| *ci >= c0 && *ci < c1).map(|d| d.1);
+        let align_from = last_tab.map(|k| k + 1).unwrap_or(c0);
+        if display.is_none() {
+            squeeze_line(pl, sc, align_from, c1);
+        }
         let content_end = content_end(pl, sc, c1);
         let slack = sc.right_edge - content_end;
-        let last_tab = (c0..c1).rev().find(|k| pl.clusters.get(*k).is_some_and(|c| c.kind == ClKind::Tab));
-        let align_from = last_tab.map(|k| k + 1).unwrap_or(c0);
-        let display = pl.displays.iter().find(|(ci, _)| *ci >= c0 && *ci < c1).map(|d| d.1);
         // The line a paragraph shares with the one before, whose mark is hidden, starts in that
         // one, and takes its place right after that one's text (Word, #3986).
         let align = if self.joined && self.lines.is_empty() { Align::Left } else { rp.align };
@@ -862,6 +869,40 @@ struct Measure {
     leading: f32,
 }
 
+/// Punctuation compression: a line that overflows (it fitted only by counting its marks' squeeze
+/// room) takes the overflow out of its compressible marks, each in proportion to its blank half
+/// (the same share at one size), never more than the line's room, so it ends at the margin as
+/// WPS lays it out. An opening mark moves left itself; after a closing mark the rest of the line
+/// does. Only the marks from `from` on (after the line's last tab) give up room, as when the
+/// line was fitted.
+fn squeeze_line(pl: &ParaLayout, sc: &mut Scan, from: usize, c1: usize) {
+    let c0 = sc.c0;
+    let over = content_end(pl, sc, c1) - sc.right_edge;
+    let room = pl.squeeze_room(c0, from, c1);
+    let marks = pl.squeeze_marks(from.max(c0), c1);
+    let halves: f32 = marks.iter().map(|s| s.room).sum();
+    if over <= 0.0 || room <= 0.0 || halves <= 0.0 {
+        return;
+    }
+    let f = (over.min(room) / halves).min(1.0);
+    let (mut shift, mut m) = (0.0, 0);
+    for k in c0..=c1 {
+        let mut after = 0.0;
+        while let Some(s) = marks.get(m).filter(|s| s.k == k) {
+            if s.left {
+                shift += f * s.room;
+            } else {
+                after += f * s.room;
+            }
+            m += 1;
+        }
+        if let Some(x) = sc.xs.get_mut(k - c0) {
+            *x -= shift;
+        }
+        shift += after;
+    }
+}
+
 /// Where the line's content ends: trailing spaces and markers hang.
 fn content_end(pl: &ParaLayout, sc: &Scan, c1: usize) -> f32 {
     let mut content_end = sc.xs.last().copied().unwrap_or(sc.line_start_x);
@@ -960,6 +1001,7 @@ impl Scan {
         let j = self.j;
         // Only the spaces after a line's last tab shrink (measured in Word for Mac).
         self.space_w = 0.0;
+        self.marks_from = j + 1;
         resolve_tab(pl, &mut self.pending_tab, &mut self.xs, self.c0, self.x, &mut self.x);
         let rp = &bk.rp;
         let ptab = pl.ptabs.iter().find(|t| t.0 == j).map(|&(_, a, b, l)| ptab_stop(a, b, l, bk.width, (rp.indent_left, rp.indent_right)));
@@ -1096,8 +1138,11 @@ impl Scan {
         } else {
             0.0
         };
+        // Punctuation compression: the marks so far (after the last tab) may give up room for this
+        // cluster. A display equation's line is never squeezed.
+        let squeeze = if is_display { 0.0 } else { pl.squeeze_room(c0, self.marks_from, j + 1) };
         let fits = absorbs
-            || self.x + advance - pl.auto_space_after(j) - line_end_kern(pl, j) <= self.right_edge + shrink + 0.01
+            || self.x + advance - pl.auto_space_after(j) - line_end_kern(pl, j) <= self.right_edge + shrink + squeeze + 0.01
             || c.kind == ClKind::Space
             || c.kind == ClKind::Marker;
         if !fits && pl.is_edit_boundary(c.start) && (c0..j).any(|k| pl.clusters.get(k).is_some_and(takes_room)) {
@@ -1119,7 +1164,7 @@ impl Scan {
             return true;
         }
         if c.break_after {
-            self.note_break(bk, pl, c, shrink);
+            self.note_break(bk, pl, c, shrink + squeeze);
         }
         self.j += 1;
         false
