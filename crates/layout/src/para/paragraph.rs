@@ -564,14 +564,24 @@ fn mark_break_opportunities(clusters: &mut [Cluster], bt: &BreakText, rp: &Resol
 /// Word keeps a footnote or endnote reference mark on the line of the text it follows: there is
 /// no break before the mark unless a space, a tab, or an inline object comes first (U+FFFC alone,
 /// class CB, would allow one). An object anchor is not text the mark sticks to: a float's anchor
-/// followed by a reference still breaks between them (#4250).
+/// followed by a reference still breaks between them (#4250). The break text leaves bookmarks,
+/// comment anchors and hidden runs out, so the break before the mark maps to the end of the word
+/// before them: the glue reaches across those markers to that visible boundary.
 fn glue_note_refs(clusters: &mut [Cluster], notes: &[(usize, u32)]) {
-    for &(ci, _) in notes {
-        let Some(start) = clusters.get(ci).map(|c| c.start) else { continue };
-        for c in clusters.iter_mut() {
-            if c.end == start && !matches!(c.kind, ClKind::Space | ClKind::Tab | ClKind::Object(_)) {
-                c.break_after = false;
-            }
+    let starts: std::collections::HashSet<usize> = notes.iter().filter_map(|&(ci, _)| clusters.get(ci).map(|c| c.start)).collect();
+    if starts.is_empty() {
+        return;
+    }
+    for i in 0..clusters.len() {
+        if !starts.contains(&clusters[i].end) {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 && clusters[j].kind == ClKind::Marker {
+            j -= 1;
+        }
+        if !matches!(clusters[j].kind, ClKind::Space | ClKind::Tab | ClKind::Object(_)) {
+            clusters[j].break_after = false;
         }
     }
 }
