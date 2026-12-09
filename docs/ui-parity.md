@@ -103,7 +103,7 @@ options `screen_paper_color_options_round_trip_and_work_without_a_document` test
 
 Paragraph Sort refuses selected cross-paragraph content-control boundaries before mutation (#5578), preserving the form, selection and Undo/Redo. It still sorts complete single-paragraph controls and selected interior paragraphs when their enclosing control boundaries stay outside the sorted range.
 
-Paragraph Sort refuses a selection containing a section break before moving its page setup. Select paragraphs without section breaks to sort. A selection ending at the next paragraph's start leaves that paragraph outside the sort, in either direction. Refusal preserves the document, selection and Undo/Redo. Sorting within one section remains available. Native Word and desktop comparison remain untested.
+Paragraph Sort refuses a selection containing a section break before its last paragraph, before moving its page setup. A break on the last selected paragraph, as when a list ends its section, stays on whichever paragraph is sorted last. A selection ending at the next paragraph's start leaves that paragraph outside the sort, in either direction. Refusal preserves the document, selection and Undo/Redo. Sorting within one section remains available. Native Word and desktop comparison remain untested.
 
 ## Find and Replace: regular expressions (#4177)
 

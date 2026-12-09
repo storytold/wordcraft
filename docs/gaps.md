@@ -77,7 +77,7 @@ Text context menus now include the existing formatting mini toolbar (#2959), inc
 
 Paragraph Sort also refuses selected cross-paragraph content-control boundaries before their markers can move apart and the form disappears on DOCX save (#5578). Complete single-paragraph controls and selected interior paragraphs of a larger control remain sortable. This narrows command-side content-control preservation under gap #5; readiness estimates are unchanged.
 
-Paragraph Sort refuses selected section breaks before moving their page setup and excludes an unselected offset-zero endpoint (#5572). Sorting within one section remains available. Native Word and desktop comparison remain untested; readiness estimates are unchanged.
+Paragraph Sort refuses selected section breaks before moving their page setup and excludes an unselected offset-zero endpoint (#5572). Sorting within one section remains available; a break on the last selected paragraph stays on the paragraph sorted last. Native Word and desktop comparison remain untested; readiness estimates are unchanged.
 
 Page drawing indexes text-box warp lookups by paragraph and story for the current call (#3614). Ordinary text boxes no longer rescan every preceding marker to find that they have no warp. Only requested offsets are retained; traversal stops after the last requested character. Original Linux display and save/reopen checks cover the correction; other drawing and command scans remain open. Gap and readiness estimates are unchanged.
 

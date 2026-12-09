@@ -41,6 +41,30 @@ fn paragraph_sort_refuses_section_breaks_without_changing_history() {
     }
 }
 
+/// A list that ends its section sorts as a whole; the page setup stays on the last paragraph.
+#[test]
+fn paragraph_sort_keeps_a_closing_section_break_on_the_last_paragraph() {
+    for descending in [false, true] {
+        let mut doc = Document::from_text("Zulu\nAlpha\nMike\nTail");
+        let setup = SectionProps { start: SectionStart::Continuous, page_w: 432.0, page_h: 648.0, ..Default::default() };
+        doc.para_mut(StoryRef::Body, &Path::top(2)).unwrap().section = Some(Box::new(setup.clone()));
+        let original = serde_json::to_value(&doc).unwrap();
+        let mut s = Session::new(doc);
+        let a = json!({"story": "body", "path": [0], "off": 0});
+        let b = json!({"story": "body", "path": [2], "off": 4});
+        run(&mut s, "select.range", json!({"anchor": a, "focus": b}));
+        run(&mut s, "para.sort", json!({"descending": descending}));
+        let sorted = if descending { "Zulu\nMike\nAlpha\nTail" } else { "Alpha\nMike\nZulu\nTail" };
+        assert_eq!(text(&s), sorted);
+        let sections: Vec<_> = (0..4).map(|i| s.doc.para(StoryRef::Body, &Path::top(i)).unwrap().section.clone()).collect();
+        assert_eq!(sections, [None, None, Some(Box::new(setup)), None]);
+        assert!(s.undo());
+        assert_eq!(serde_json::to_value(&s.doc).unwrap(), original);
+        assert!(s.redo());
+        assert_eq!(text(&s), sorted);
+    }
+}
+
 /// A selection ends before the paragraph at offset zero, including any section break on it.
 #[test]
 fn paragraph_sort_excludes_an_unselected_endpoint_in_both_directions() {

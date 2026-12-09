@@ -164,7 +164,8 @@ pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
     sel_result(s)
 }
 
-/// Sort the selected paragraphs in one container, without moving section breaks.
+/// Sort the selected paragraphs in one container, without moving section breaks: a break on the
+/// last selected paragraph stays at the end of the range, and one before it refuses the sort.
 pub(super) fn sort(s: &mut Session, v: &Value) -> CmdResult {
     let desc = p::bool(v, "descending").unwrap_or(false);
     let (a, b) = s.sel.ordered();
@@ -181,8 +182,10 @@ pub(super) fn sort(s: &mut Session, v: &Value) -> CmdResult {
     if slice.iter().any(|b| !matches!(**b, Block::Para(_))) {
         return Err(CmdError::Failed("sorting tables isn't supported here; use Table › Sort".into()));
     }
-    // A section's page setup belongs to its boundary, not to the paragraph's sort key.
-    if slice.iter().any(|b| b.as_para().is_some_and(|p| p.section.is_some())) {
+    // A section's page setup belongs to its boundary, not to the paragraph's sort key. A break
+    // on the last paragraph ends the sorted range and stays on whichever paragraph ends up last.
+    let last = slice.len() - 1;
+    if slice[..last].iter().any(|b| b.as_para().is_some_and(|p| p.section.is_some())) {
         return Err(CmdError::Failed("select paragraphs without section breaks to sort".into()));
     }
     // A control's markers must travel together. Local pairs and paragraphs inside a larger
@@ -203,6 +206,17 @@ pub(super) fn sort(s: &mut Session, v: &Value) -> CmdResult {
     }) {
         return Err(CmdError::Failed("select paragraphs without cross-paragraph content control boundaries to sort".into()));
     }
+    let section = if slice[last].as_para().is_some_and(|p| p.section.is_some()) {
+        match Arc::make_mut(&mut slice[last]) {
+            Block::Para(p) => {
+                p.touch();
+                p.section.take()
+            }
+            Block::Table(_) => None,
+        }
+    } else {
+        None
+    };
     let mut keyed: Vec<_> =
         slice.iter().map(|b| (natural_key(&b.as_para().map(|p| p.plain_text()).unwrap_or_default(), lang.as_deref()), b.clone())).collect();
     keyed.sort_by(|(x, _), (y, _)| {
@@ -211,6 +225,12 @@ pub(super) fn sort(s: &mut Session, v: &Value) -> CmdResult {
     });
     for (dst, (_, blk)) in slice.iter_mut().zip(keyed) {
         *dst = blk;
+    }
+    if section.is_some()
+        && let Block::Para(p) = Arc::make_mut(&mut slice[last])
+    {
+        p.section = section;
+        p.touch();
     }
     s.sel = crate::Selection { anchor: Pos { off: 0, ..a }, focus: b };
     sel_result(s)
