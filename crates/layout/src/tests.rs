@@ -5118,6 +5118,35 @@ fn sections_land_on_the_side_their_break_and_numbering_ask_for() {
 }
 
 #[test]
+fn next_page_restarts_use_the_previous_displayed_page_number_for_parity() {
+    crate::test_fonts();
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+
+    let pages = |cover, restart, start, even_odd| -> Vec<(usize, u32, bool)> {
+        let mut d = Document::from_text("Cover\nContents");
+        let first = SectionProps { page_num_start: Some(cover), ..Default::default() };
+        d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(first));
+        d.last_section.start = start;
+        d.last_section.page_num_start = Some(restart);
+        d.settings.even_odd_headers = even_odd;
+        lay(&d).pages.iter().map(|p| (p.section, p.number, p.items.is_empty())).collect()
+    };
+
+    // A zero-numbered cover is even even though it is the first physical page.
+    assert_eq!(pages(0, 1, SectionStart::NextPage, true), [(0, 0, false), (1, 1, false)]);
+    assert_eq!(pages(0, 3, SectionStart::NextPage, true), [(0, 0, false), (1, 3, false)]);
+    assert_eq!(pages(0, 2, SectionStart::NextPage, true), [(0, 0, false), (0, 1, true), (1, 2, false)]);
+    assert_eq!(pages(0, 2, SectionStart::NextPage, false), [(0, 0, false), (1, 2, false)]);
+    assert_eq!(pages(1, 3, SectionStart::NextPage, true), [(0, 1, false), (0, 2, true), (1, 3, false)]);
+    assert_eq!(pages(1, 3, SectionStart::NextPage, false), [(0, 1, false), (1, 3, false)]);
+
+    // Explicit odd and even breaks still select their requested parity, including when the
+    // supplied restart number has to be corrected.
+    assert_eq!(pages(0, 2, SectionStart::OddPage, true), [(0, 0, false), (1, 3, false)]);
+    assert_eq!(pages(0, 1, SectionStart::EvenPage, true), [(0, 0, false), (0, 1, true), (1, 2, false)]);
+}
+
+#[test]
 fn a_section_starting_a_page_flushes_the_page_before_with_its_own_margins() {
     use wordcraft_doc::section::{SectionProps, SectionStart};
     // Section one ends its last page with a footnote pending; section two starts a new page
