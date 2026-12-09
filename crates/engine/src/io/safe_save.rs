@@ -463,12 +463,19 @@ fn verify_backup_unchanged(path: &Path, expected: FileFingerprint) -> io::Result
     options.read(true);
     #[cfg(unix)]
     options.write(true);
+    #[cfg(unix)]
+    let (mut file, require_lock) = match options.open(path) {
+        Ok(file) => (file, false),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => (File::open(path)?, true),
+        Err(e) => return Err(e),
+    };
+    #[cfg(not(unix))]
     let mut file = options.open(path)?;
     #[cfg(unix)]
     match file.try_lock() {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => return Ok(false),
-        Err(fs::TryLockError::Error(e)) if not_supported(&e) => {}
+        Err(fs::TryLockError::Error(e)) if !require_lock && not_supported(&e) => {}
         Err(fs::TryLockError::Error(e)) => return Err(e),
     }
     Ok(fingerprint_open_file(&mut file)? == expected)
@@ -852,7 +859,7 @@ impl Temporary {
         if policy == FallbackPolicy::AtomicOnly || !replacing || !should_fallback_replace(&err) || !eligible_existing_regular_file(destination) {
             return Err(self.discard_reporting(err, ops));
         }
-        match self.try_backup_rename(destination, check, ops) {
+        match self.try_backup_rename(destination, conditional, check, ops) {
             BackupRename::Committed => Ok(meta),
             BackupRename::Failed(e) => Err(self.discard_reporting(e, ops)),
             BackupRename::DestinationUntouched { leftover_dir } => {
@@ -887,6 +894,7 @@ impl Temporary {
     fn try_backup_rename(
         &mut self,
         destination: &Path,
+        conditional: bool,
         check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
         ops: &impl SaveOps,
     ) -> BackupRename {
@@ -912,6 +920,15 @@ impl Temporary {
         let bak_fingerprint = match fingerprint_file(holder.path()) {
             Ok(fp) if fp.len == bak_meta.len() && fp.modified == bak_meta.modified().ok() => Some(fp),
             Ok(_) => {
+                if conditional {
+                    let fresh_meta = match fs::symlink_metadata(holder.path()) {
+                        Ok(meta) => meta,
+                        Err(meta_err) => return BackupRename::Failed(self.rollback_backup_rename(holder, destination, meta_err, ops)),
+                    };
+                    if let Err(check_err) = check(Some(&fresh_meta)) {
+                        return BackupRename::Failed(self.rollback_backup_rename(holder, destination, check_err, ops));
+                    }
+                }
                 log::warn!("backup {} changed before fingerprinting; it will be kept after replacement", holder.path().display());
                 None
             }
@@ -962,7 +979,7 @@ impl Temporary {
     }
 
     fn move_destination_aside(
-        &self,
+        &mut self,
         destination: &Path,
         check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
         ops: &impl SaveOps,
@@ -1034,7 +1051,18 @@ impl Temporary {
                     ))),
                     (false, false) => {
                         let leftover = if ops.remove_dir(&dir).is_err() { Some(dir) } else { None };
-                        Err(MoveAside::Failed(attach_leftover_dir(err, leftover.as_deref())))
+                        let mut failed = attach_leftover_dir(err, leftover.as_deref());
+                        failed = attach_cleanup_error(
+                            failed,
+                            &format!(
+                                "neither {} nor {} exists; a complete copy was kept at {}",
+                                destination.display(),
+                                file.display(),
+                                self.path.display()
+                            ),
+                        );
+                        self.committed = true;
+                        Err(MoveAside::Failed(failed))
                     }
                 }
             }
@@ -1975,15 +2003,28 @@ mod tests {
         }
 
         let d = Scratch::new();
+        let probe_src = d.0.join("dir-noreplace-src");
+        let probe_dst = d.0.join("dir-noreplace-dst");
+        fs::create_dir(&probe_src).unwrap();
+        let dir_noreplace_supported = matches!(RealOps.os_noreplace_rename(&probe_src, &probe_dst), Some(Ok(())));
+        let _ = fs::remove_dir(&probe_src);
+        let _ = fs::remove_dir(&probe_dst);
+
         let path = d.target();
         fs::write(&path, b"Original.").unwrap();
         let mut ops = SwapNonEmptyDirAtMoveOps { destination: path.clone() };
         let err = prepared(&path, b"Replacement.").commit_with_ops(&path, FallbackPolicy::ReplaceOnly, true, &mut |_| Ok(()), &mut ops).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(path.is_dir(), "moved directory must be restored to destination");
-        assert_eq!(fs::read(path.join("inner.txt")).unwrap(), b"keep me");
         let leftover_dirs: Vec<_> = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).filter(|p| p != &path && p.is_dir()).collect();
-        assert!(leftover_dirs.is_empty(), "backup dir should be cleaned up: {leftover_dirs:?}");
+        if dir_noreplace_supported {
+            assert!(path.is_dir(), "moved directory must be restored to destination");
+            assert_eq!(fs::read(path.join("inner.txt")).unwrap(), b"keep me");
+            assert!(leftover_dirs.is_empty(), "backup dir should be cleaned up: {leftover_dirs:?}");
+        } else {
+            assert!(!path.exists(), "destination should remain vacant when directory restore is unsupported");
+            assert_eq!(leftover_dirs.len(), 1, "backup dir should remain when directory restore is unsupported: {leftover_dirs:?}");
+            assert_eq!(fs::read(leftover_dirs[0].join("backup.orig").join("inner.txt")).unwrap(), b"keep me");
+        }
     }
 
     #[test]
@@ -1999,7 +2040,8 @@ mod tests {
                 }
                 if from == self.destination {
                     if self.leave_both {
-                        fs::copy(from, to)?;
+                        fs::rename(from, to)?;
+                        fs::write(from, b"Concurrent 2.")?;
                     } else {
                         fs::rename(from, to)?;
                     }
@@ -2042,10 +2084,132 @@ mod tests {
         let mut ops2 = FailAfterMovingOps { destination: path2.clone(), leave_both: true };
         let err2 = prepared(&path2, b"New 2.").commit_with_ops(&path2, FallbackPolicy::ReplaceOnly, false, &mut |_| Ok(()), &mut ops2).unwrap_err();
         assert_eq!(err2.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(fs::read(&path2).unwrap(), b"Original 2.");
+        assert_eq!(fs::read(&path2).unwrap(), b"Concurrent 2.");
         let backup_dir = fs::read_dir(&d2.0).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).expect("backup dir should be preserved");
         assert_eq!(fs::read(backup_dir.join("backup.orig")).unwrap(), b"Original 2.");
         let msg = err2.to_string();
         assert!(msg.contains(&path2.display().to_string()) && msg.contains("backup.orig"), "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_backup_unchanged_falls_back_to_readonly_open_for_readonly_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Readonly original.").unwrap();
+        let fp = fingerprint_file(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(verify_backup_unchanged(&path, fp).unwrap());
+    }
+
+    #[test]
+    fn move_aside_preserves_staged_copy_when_neither_destination_nor_backup_exists() {
+        struct VanishOnMoveOps {
+            destination: PathBuf,
+        }
+        impl SaveOps for VanishOnMoveOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.destination && to.exists() {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                if from == self.destination {
+                    let _ = fs::remove_file(from);
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                RealOps.rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+        }
+
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original.").unwrap();
+        let mut ops = VanishOnMoveOps { destination: path.clone() };
+        let err = prepared(&path, b"Staged replacement.")
+            .commit_with_ops(&path, FallbackPolicy::ReplaceOnly, false, &mut |_| Ok(()), &mut ops)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let msg = err.to_string();
+        assert!(msg.contains("a complete copy was kept at"), "{msg}");
+        let staged: Vec<_> = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()).collect();
+        assert_eq!(staged.len(), 1, "staged copy should be preserved: {staged:?}");
+        assert_eq!(fs::read(&staged[0]).unwrap(), b"Staged replacement.");
+        assert!(msg.contains(&staged[0].display().to_string()), "{msg}");
+    }
+
+    #[test]
+    fn move_aside_conditional_save_rolls_back_when_backup_changes_before_fingerprinting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct MutateAfterMoveOps {
+            destination: PathBuf,
+        }
+        impl SaveOps for MutateAfterMoveOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.destination && to.exists() {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                RealOps.rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+        }
+
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original.").unwrap();
+        let mutated = AtomicBool::new(false);
+        let mut ops = MutateAfterMoveOps { destination: path.clone() };
+        let err = prepared(&path, b"Conditional new.")
+            .commit_with_ops(
+                &path,
+                FallbackPolicy::ReplaceOnly,
+                true,
+                &mut |meta| {
+                    if let Some(m) = meta {
+                        if !mutated.swap(true, Ordering::SeqCst) {
+                            let backup = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap().join("backup.orig");
+                            fs::write(&backup, b"Changed concurrently!").unwrap();
+                            return Ok(());
+                        }
+                        if m.len() != b"Original.".len() as u64 {
+                            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                        }
+                    }
+                    Ok(())
+                },
+                &mut ops,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"Changed concurrently!");
     }
 }
