@@ -333,6 +333,20 @@ pub struct CharProps {
     /// `majorEastAsia`…), taking precedence over `font_ea` when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_ea_theme: Option<ThemeFont>,
+    /// The theme font slot of the complex-script font (`w:rFonts/@w:cstheme`: `minorBidi`…), kept
+    /// so saving writes it back, like `font_ea_theme`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_cs_theme: Option<ThemeFont>,
+    /// Beside the other slots, not `font`, so the fields before them keep their places in the
+    /// positional form of the properties.
+    /// The theme font slots `font` came from (`w:rFonts/@w:asciiTheme`, `@w:hAnsiTheme`:
+    /// `minorHAnsi`, `majorAscii`…), kept so saving writes them back and the text keeps following
+    /// the theme's fonts in Word. Layout reads `font` only. Saving writes a slot only while it
+    /// still names `font` in the document's theme, so a font chosen later is never hidden by it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_ascii_theme: Option<ThemeFont>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_hansi_theme: Option<ThemeFont>,
     /// Complex-script size, points (`w:szCs`). `None` leaves the inherited value unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_cs: Option<f32>,
@@ -552,11 +566,28 @@ impl CharProps {
     /// The fields of `self` that differ from `base` (equal ones unset): what `self` adds when
     /// overlaid on `base`.
     pub fn minus(mut self, base: &CharProps) -> CharProps {
+        let font = self.font.clone();
         self.minus_text_style(base);
+        self.minus_latin_theme(base, font);
         self.minus_run_visibility(base);
         self.minus_script_style(base);
         self.minus_document_marks(base);
         self
+    }
+
+    fn minus_latin_theme(&mut self, base: &CharProps, font: Option<String>) {
+        // A slot stays with a font that stays: overlaid alone, the font would clear the base's
+        // slots (`overlay_latin_theme`), so dropping a slot equal to the base's would lose it.
+        let keep = (self.font_ascii_theme, self.font_hansi_theme);
+        drop_same_fields!(self, base; font_ascii_theme, font_hansi_theme);
+        // And a font equal to the base's stays when its slots differ (a chosen font clears
+        // them): without it the patch's `None` slots would inherit the base's again.
+        if self.font.is_none() && font.is_some() && keep != (base.font_ascii_theme, base.font_hansi_theme) {
+            self.font = font;
+        }
+        if self.font.is_some() {
+            (self.font_ascii_theme, self.font_hansi_theme) = keep;
+        }
     }
 
     fn minus_text_style(&mut self, base: &CharProps) {
@@ -569,15 +600,22 @@ impl CharProps {
     }
 
     fn minus_script_style(&mut self, base: &CharProps) {
-        // A theme slot stays while its named font does; a same font stays when its slot differs.
-        let keep = self.font_ea_theme;
-        let ea = self.font_ea.clone();
-        drop_same_fields!(self, base; cs, font_cs, font_ea, font_ea_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
-        if self.font_ea.is_none() && keep != base.font_ea_theme {
+        // As for the Latin slots: a slot stays while its named font does.
+        let keep = (self.font_ea_theme, self.font_cs_theme);
+        let (ea, cs) = (self.font_ea.clone(), self.font_cs.clone());
+        drop_same_fields!(self, base; cs, font_cs, font_ea, font_ea_theme, font_cs_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
+        // A font equal to the base's stays when its slot differs, as for the Latin slots.
+        if self.font_ea.is_none() && keep.0 != base.font_ea_theme {
             self.font_ea = ea;
         }
+        if self.font_cs.is_none() && keep.1 != base.font_cs_theme {
+            self.font_cs = cs;
+        }
         if self.font_ea.is_some() {
-            self.font_ea_theme = keep;
+            self.font_ea_theme = keep.0;
+        }
+        if self.font_cs.is_some() {
+            self.font_cs_theme = keep.1;
         }
     }
 
@@ -591,11 +629,22 @@ impl CharProps {
     /// format both scripts must set both values explicitly.
     pub fn overlay(&mut self, patch: &CharProps) {
         self.overlay_text_style(patch);
+        self.overlay_latin_theme(patch);
         self.overlay_run_visibility(patch);
         self.overlay_script_style(patch);
         self.overlay_document_marks(patch);
         if let Some(p) = &patch.text_effects {
             self.text_effects.get_or_insert_with(Default::default).overlay(p);
+        }
+    }
+
+    fn overlay_latin_theme(&mut self, patch: &CharProps) {
+        // A font set replaces both slots with its own, `None` included (as for `font_ea_theme`):
+        // a slot left from the base would name another font, and Word reads it over `font`.
+        if patch.font.is_some() {
+            (self.font_ascii_theme, self.font_hansi_theme) = (patch.font_ascii_theme, patch.font_hansi_theme);
+        } else {
+            overlay_fields!(self, patch; font_ascii_theme, font_hansi_theme);
         }
     }
 
@@ -609,12 +658,15 @@ impl CharProps {
     }
 
     fn overlay_script_style(&mut self, patch: &CharProps) {
-        // A named East Asian font without a theme slot replaces the slot too: Word gives the slot
-        // precedence over the named font, so keeping it would hide the font just chosen.
+        // A font set without a theme slot replaces the slot too: in Word the slot wins over the
+        // named font, so keeping it would hide the font just chosen.
         if patch.font_ea.is_some() && patch.font_ea_theme.is_none() {
             self.font_ea_theme = None;
         }
-        overlay_fields!(self, patch; cs, font_cs, font_ea, font_ea_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
+        if patch.font_cs.is_some() && patch.font_cs_theme.is_none() {
+            self.font_cs_theme = None;
+        }
+        overlay_fields!(self, patch; cs, font_cs, font_ea, font_ea_theme, font_cs_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
     }
 
     fn overlay_document_marks(&mut self, patch: &CharProps) {
