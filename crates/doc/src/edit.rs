@@ -517,6 +517,119 @@ fn restyle_block(b: &mut Block, from: &str, to: &Option<String>, depth: usize) -
     }
 }
 
+/// What an adoption is for: a paste (or insert) of another document, its styles kept or not, or
+/// Compare's relinking of another version of this document ([`Document::relink_compared`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Adopt {
+    Paste { keep_styles: bool },
+    Compare,
+}
+
+/// For Compare: the ids of `src`'s styles that come along under a new id. A style we have by id
+/// looks the same unless its other version formats differently (its gallery settings, name and
+/// default flag aside), or is based on (or linked to) one that does. Only styles its content uses
+/// (directly, by their lists or through the styles those are based on, linked to or followed by)
+/// come along: the rest would be unused copies.
+fn compare_renames(
+    ours: &crate::styles::StyleSheet,
+    our_numbering: &crate::numbering::Numbering,
+    src: &Document,
+) -> std::collections::HashSet<String> {
+    use std::collections::HashSet;
+    let looks_same = |a: &crate::styles::Style, b: &crate::styles::Style| {
+        a.kind == b.kind && a.based_on == b.based_on && a.linked == b.linked && a.para == b.para && a.chr == b.chr && a.table == b.table
+    };
+    // A style's numbering reference alone compares equal when both documents number it by the
+    // same id; the definition behind that id is part of how the style looks, so resolve it in
+    // each document's own numbering before calling the styles the same.
+    fn resolved<'a>(
+        n: &'a crate::numbering::Numbering,
+        r: &crate::props::NumRef,
+    ) -> Option<(&'a crate::numbering::Num, &'a crate::numbering::AbstractNum)> {
+        let num = n.nums.iter().find(|x| x.id == r.num)?;
+        let abs = n.abstracts.iter().find(|x| x.id == num.abstract_id)?;
+        Some((num, abs))
+    }
+    let mut differ: HashSet<String> = src
+        .styles
+        .styles
+        .iter()
+        .filter(|st| {
+            ours.get(&st.id).is_some_and(|o| {
+                !looks_same(o, st)
+                    || match (&o.para.numbering, &st.para.numbering) {
+                        (Some(a), Some(b)) => resolved(our_numbering, a) != resolved(&src.numbering, b),
+                        _ => false,
+                    }
+            })
+        })
+        .map(|st| st.id.clone())
+        .collect();
+    if differ.is_empty() {
+        return differ;
+    }
+    let limit = src.styles.styles.len();
+    // Based on one that looks different: looks different too (each round adds one or stops).
+    for _ in 0..limit {
+        let more: Vec<String> = src
+            .styles
+            .styles
+            .iter()
+            .filter(|st| !differ.contains(&st.id) && ours.get(&st.id).is_some())
+            .filter(|st| [&st.based_on, &st.linked].into_iter().flatten().any(|b| differ.contains(b)))
+            .map(|st| st.id.clone())
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        differ.extend(more);
+    }
+    // The styles its content names, then the ones those name.
+    let mut used: HashSet<String> = HashSet::new();
+    let mut add = |s: &Option<String>| {
+        if let Some(s) = s {
+            used.insert(s.clone());
+        }
+    };
+    let mut todo: Vec<&Block> = src.body.iter().chain(src.parts.values().flat_map(|p| p.blocks.iter())).map(|b| &**b).collect();
+    while let Some(b) = todo.pop() {
+        match b {
+            Block::Para(p) => {
+                add(&p.props.style);
+                add(&p.mark.style);
+                p.runs.iter().for_each(|r| add(&r.props.style));
+                if let Some(f) = &p.props.fmt_change {
+                    add(&f.old.style);
+                }
+            }
+            Block::Table(t) => {
+                add(&t.props.style);
+                todo.extend(t.rows.iter().flat_map(|r| r.cells.iter()).flat_map(|c| c.blocks.iter()).map(|b| &**b));
+            }
+        }
+    }
+    for l in src.numbering.abstracts.iter().flat_map(|a| a.levels.iter()) {
+        add(&l.style);
+    }
+    for _ in 0..limit {
+        let more: Vec<String> = src
+            .styles
+            .styles
+            .iter()
+            .filter(|st| used.contains(&st.id))
+            .flat_map(|st| [&st.based_on, &st.linked, &st.next].into_iter().flatten())
+            .filter(|s| !used.contains(*s))
+            .cloned()
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        used.extend(more);
+    }
+    differ.retain(|id| used.contains(id));
+    differ
+}
+
 /// What [`Document::adopt_with`] renumbers in another document's content: media keys, lists,
 /// note and comment stories, comment ids, text boxes (one it doesn't bring is dropped), revisions
 /// (after ours, at `rev`; an id past the `revs` it brings is dropped) and styles (those kept under new ids; unstyled paragraphs take
@@ -533,6 +646,8 @@ struct Relink<'a> {
     revs: u32,
     styles: &'a BTreeMap<String, String>,
     default_style: Option<&'a str>,
+    /// Note references keep the ids they have (Compare pairs the notes itself).
+    keep_notes: bool,
 }
 
 impl Relink<'_> {
@@ -660,7 +775,7 @@ impl Relink<'_> {
                 }
             }
             InlineObject::Group { children, .. } if depth < MAX_BOX_DEPTH => children.iter_mut().for_each(|c| self.object(&mut c.obj, depth + 1)),
-            InlineObject::NoteRef { id, .. } => map(self.notes, id),
+            InlineObject::NoteRef { id, .. } if !self.keep_notes => map(self.notes, id),
             InlineObject::CommentStart { id } | InlineObject::CommentEnd { id } => map(self.comments, id),
             InlineObject::PermStart { id, .. } | InlineObject::PermEnd { id } => *id = id.saturating_add(self.perms),
             _ => {}
@@ -1297,38 +1412,70 @@ impl Document {
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
         let mut budget = BoxBudget::new();
-        let mut frag = self.adopt_in_with(src, keep_styles, &mut 0, &mut budget, add_part);
+        let mut frag = self.adopt_in_with(src, Adopt::Paste { keep_styles }, &mut 0, &mut budget, add_part);
         // Only the report goes with the fragment. Its body still gets its own copy budget.
         frag.box_alloc = DeferredBoxAlloc::new(budget.alloc);
         frag
     }
 
+    /// Another version of this document, relinked in place for Compare, whose own adoption
+    /// brings the media, notes and text box stories of its body across: `revised`'s body and
+    /// text box stories come back referring to this document's styles, lists, comments and
+    /// revisions, so the comparison and its result see one document's ids. Two versions share
+    /// most of their definitions, so what both define alike stays one: a style whose id we
+    /// have keeps it unless the other version defines it differently (then it comes along
+    /// under a new id, if its content uses it), and a list defined alike under the same id is
+    /// the same list. Its comments (and their stories) are adopted under new ids, and its
+    /// revisions follow ours, its tracked changes renumbered to match. Media keys and note
+    /// references are left as they are, and so are its note stories (relinked by the caller).
+    pub fn relink_compared(&mut self, revised: &mut Document) {
+        let mut budget = BoxBudget::new();
+        let mut frag =
+            self.adopt_in_with(revised.clone(), Adopt::Compare, &mut 0, &mut budget, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks));
+        frag.box_alloc = DeferredBoxAlloc::new(budget.alloc);
+        revised.body = frag.blocks.into_iter().map(Arc::new).collect();
+        for (id, part) in frag.parts {
+            revised.parts.insert(id, part);
+        }
+    }
+
     /// [`Self::adopt_with`], its permission range ids from at least `perms` on (and past ours);
     /// `perms` moves past them.
-    fn adopt_in_with<F>(&mut self, mut src: Document, keep_styles: bool, perms: &mut u32, budget: &mut BoxBudget, add_part: &mut F) -> Fragment
+    fn adopt_in_with<F>(&mut self, mut src: Document, mode: Adopt, perms: &mut u32, budget: &mut BoxBudget, add_part: &mut F) -> Fragment
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
+        let keep_styles = matches!(mode, Adopt::Paste { keep_styles: true });
+        let compare = mode == Adopt::Compare;
         let mut renamed = BTreeMap::new();
         let mut default_style = None;
-        if keep_styles {
-            if src.styles.get("Normal").is_none() {
-                Arc::make_mut(&mut src.styles).upsert(crate::styles::Style { id: "Normal".into(), name: "Normal".into(), ..Default::default() });
-            }
+        if keep_styles && src.styles.get("Normal").is_none() {
+            Arc::make_mut(&mut src.styles).upsert(crate::styles::Style { id: "Normal".into(), name: "Normal".into(), ..Default::default() });
+        }
+        // The styles that come along under a new id: with `keep_styles` every one whose id we
+        // have; for Compare the ones defined differently (see `Self::relink_compared`).
+        let rename: std::collections::HashSet<String> = if keep_styles {
+            src.styles.styles.iter().filter(|st| self.styles.get(&st.id).is_some()).map(|st| st.id.clone()).collect()
+        } else if compare {
+            compare_renames(&self.styles, &self.numbering, &src)
+        } else {
+            Default::default()
+        };
+        if !rename.is_empty() {
             // Ids given out here are taken too: two styles never get the same new one.
             let mut given = std::collections::HashSet::new();
             let room = src.styles.styles.len().saturating_mul(2).saturating_add(self.styles.styles.len()).saturating_add(1);
-            for st in &src.styles.styles {
-                if self.styles.get(&st.id).is_some() {
-                    let fresh = (1..=room)
-                        .map(|n| format!("{}{n}", st.id))
-                        .find(|id| self.styles.get(id).is_none() && src.styles.get(id).is_none() && !given.contains(id));
-                    if let Some(fresh) = fresh {
-                        given.insert(fresh.clone());
-                        renamed.insert(st.id.clone(), fresh);
-                    }
+            for st in src.styles.styles.iter().filter(|st| rename.contains(&st.id)) {
+                let fresh = (1..=room)
+                    .map(|n| format!("{}{n}", st.id))
+                    .find(|id| self.styles.get(id).is_none() && src.styles.get(id).is_none() && !given.contains(id));
+                if let Some(fresh) = fresh {
+                    given.insert(fresh.clone());
+                    renamed.insert(st.id.clone(), fresh);
                 }
             }
+        }
+        if keep_styles {
             default_style = Some(renamed.get("Normal").cloned().unwrap_or_else(|| "Normal".into()));
         }
         let restyle = |id: &mut Option<String>| {
@@ -1337,28 +1484,40 @@ impl Document {
             }
         };
         let mut media = BTreeMap::new();
-        for (key, data) in &src.media {
-            let ext = key.rsplit_once('.').map(|(_, e)| e).unwrap_or("png");
-            media.insert(key.clone(), self.add_media(data.to_vec(), ext));
+        // Compare brings no media: its own adoption imports what the result references.
+        if !compare {
+            for (key, data) in &src.media {
+                let ext = key.rsplit_once('.').map(|(_, e)| e).unwrap_or("png");
+                media.insert(key.clone(), self.add_media(data.to_vec(), ext));
+            }
         }
         let next_abs = self.numbering.abstracts.iter().map(|a| a.id.saturating_add(1)).max().unwrap_or(0);
         let mut abs_map = BTreeMap::new();
         for (i, a) in src.numbering.abstracts.iter().enumerate() {
+            let mut a = a.clone();
+            a.levels.iter_mut().for_each(|l| restyle(&mut l.style));
+            // Compare: a list defined alike under the same id is the same list.
+            if compare && self.numbering.abstracts.contains(&a) {
+                abs_map.insert(a.id, a.id);
+                continue;
+            }
             let id = next_abs.saturating_add(i as u32);
             abs_map.insert(a.id, id);
-            let mut a = crate::numbering::AbstractNum { id, ..a.clone() };
-            a.levels.iter_mut().for_each(|l| restyle(&mut l.style));
-            Arc::make_mut(&mut self.numbering).abstracts.push(a);
+            Arc::make_mut(&mut self.numbering).abstracts.push(crate::numbering::AbstractNum { id, ..a });
         }
         let next_num = self.numbering.nums.iter().map(|n| n.id.saturating_add(1)).max().unwrap_or(1).max(1);
         let mut nums = BTreeMap::new();
         for (i, n) in src.numbering.nums.iter().enumerate() {
+            let abstract_id = abs_map.get(&n.abstract_id).copied().unwrap_or(n.abstract_id);
+            let mut n = crate::numbering::Num { abstract_id, ..n.clone() };
+            n.level_overrides.iter_mut().for_each(|(_, l)| restyle(&mut l.style));
+            if compare && self.numbering.nums.contains(&n) {
+                nums.insert(n.id, n.id);
+                continue;
+            }
             let id = next_num.saturating_add(i as u32);
             nums.insert(n.id, id);
-            let abstract_id = abs_map.get(&n.abstract_id).copied().unwrap_or(n.abstract_id);
-            let mut n = crate::numbering::Num { id, abstract_id, ..n.clone() };
-            n.level_overrides.iter_mut().for_each(|(_, l)| restyle(&mut l.style));
-            Arc::make_mut(&mut self.numbering).nums.push(n);
+            Arc::make_mut(&mut self.numbering).nums.push(crate::numbering::Num { id, ..n });
         }
         let renumber = |n: &mut Option<crate::props::NumRef>| {
             if let Some(n) = n.as_mut()
@@ -1377,14 +1536,19 @@ impl Document {
             let mut st = st.clone();
             // Our defaults stay ours.
             st.default = false;
-            if keep_styles {
-                if let Some(new) = renamed.get(&st.id) {
-                    st.name = format!("{} ({new})", st.name);
-                    st.id = new.clone();
-                }
-                restyle(&mut st.based_on);
-                restyle(&mut st.next);
-                restyle(&mut st.linked);
+            // Renamed (only ever with `keep_styles`, or for Compare): it and the styles naming it
+            // come along under its new id.
+            let was_renamed = if let Some(new) = renamed.get(&st.id) {
+                st.name = format!("{} ({new})", st.name);
+                st.id = new.clone();
+                true
+            } else {
+                false
+            };
+            restyle(&mut st.based_on);
+            restyle(&mut st.next);
+            restyle(&mut st.linked);
+            if keep_styles || was_renamed {
                 // A character style's runs get the defaults through their paragraph's style.
                 if st.based_on.is_none() && st.kind != crate::styles::StyleKind::Character {
                     let mut chr = src.styles.default_chr.clone();
@@ -1405,7 +1569,7 @@ impl Document {
         // Notes and comments get stories (and comments ids) of their own here; their text is
         // relinked below, once every new id is known.
         let mut notes = BTreeMap::new();
-        for (id, part) in src.parts.iter().filter(|(_, p)| matches!(p.kind, PartKind::Footnote | PartKind::Endnote)) {
+        for (id, part) in src.parts.iter().filter(|(_, p)| !compare && matches!(p.kind, PartKind::Footnote | PartKind::Endnote)) {
             notes.insert(*id, self.add_part(part.kind, Vec::new()));
         }
         let mut comments = BTreeMap::new();
@@ -1432,6 +1596,7 @@ impl Document {
             revs: u32::try_from(src.revisions.len()).unwrap_or(u32::MAX),
             styles: &renamed,
             default_style: default_style.as_deref(),
+            keep_notes: compare,
         };
         let mut parts = boxes.clone();
         for part in parts.values_mut() {
@@ -1472,7 +1637,7 @@ impl Document {
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
         let mut budget = BoxBudget::new();
-        let Fragment { mut blocks, parts, .. } = self.adopt_in_with(src, keep_styles, perms, &mut budget, add_part);
+        let Fragment { mut blocks, parts, .. } = self.adopt_in_with(src, Adopt::Paste { keep_styles }, perms, &mut budget, add_part);
         self.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, add_part);
         budget.alloc.warn();
         blocks
