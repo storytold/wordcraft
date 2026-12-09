@@ -10,13 +10,15 @@
 //! With a cell selection, Paste overwrites from its top-left, including when the copy is wider
 //! than the selection.
 //!
-//! Pasted cells take the destination's cell formatting (Word's default keeps the source's; not
-//! done yet). What this does not cover falls back to the old behaviour, a nested table (see
+//! Pasted cells keep the source's cell formatting (shading, borders, margins, vertical alignment,
+//! text direction, wrapping), as Word's default Paste does (#10266). Their widths stay the
+//! destination's, so they fit its columns, and the table's and rows' formatting stay the
+//! destination's. What this does not cover falls back to the old behaviour, a nested table (see
 //! [`paste_cells`]).
 
 use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::para::Wrap;
-use wordcraft_doc::props::VMerge;
+use wordcraft_doc::props::{CellProps, VMerge};
 use wordcraft_doc::table::{MAX_COLS, MAX_ROWS};
 use wordcraft_doc::{Block, Cell, InlineObject, Path, Pos, Row, StoryRef, Table};
 
@@ -223,7 +225,23 @@ fn apply_plan(s: &mut Session, frag: &Fragment, story: StoryRef, tp: &Path, row0
     Ok(())
 }
 
-/// Insert the rows of `src` above row `at` of `t` (same column count), formatted as that row.
+/// Give the destination cell's properties `dest` the formatting of the copied cell's `src`. The
+/// width stays the destination's so the cell fits its column; the merge and the tracked-change
+/// records stay the destination cell's own.
+fn take_source_format(dest: &mut CellProps, src: &CellProps) {
+    dest.shading = src.shading;
+    dest.borders = src.borders;
+    dest.valign = src.valign;
+    dest.margins = src.margins;
+    dest.partial_margins = src.partial_margins;
+    dest.text_direction = src.text_direction;
+    dest.text_direction_set = src.text_direction_set;
+    dest.no_wrap = src.no_wrap;
+    dest.hide_mark = src.hide_mark;
+}
+
+/// Insert the rows of `src` above row `at` of `t` (same column count), with that row's row
+/// formatting and cell widths and the copied cells' other formatting.
 /// Returns the (row, cell) of the first pasted cell.
 fn insert_source_rows(t: &mut Table, src: &Table, at: usize) -> (usize, usize) {
     let Some(template) = t.rows.get(at) else { return (at, 0) };
@@ -240,6 +258,7 @@ fn insert_source_rows(t: &mut Table, src: &Table, at: usize) -> (usize, usize) {
                 .map(|(dc, sc)| {
                     let mut c = Cell::empty();
                     c.props = dc.props.clone();
+                    take_source_format(&mut c.props, &sc.props);
                     c.blocks = sc.blocks.clone();
                     c
                 })
@@ -252,7 +271,7 @@ fn insert_source_rows(t: &mut Table, src: &Table, at: usize) -> (usize, usize) {
 }
 
 /// Lay the cells of `src` over those of `t` from (`row0`, column `col0`), adding the rows and
-/// columns they need. Returns the (row, cell) of the first pasted cell.
+/// columns they need; the cells take the copied cells' formatting. Returns the (row, cell) of the first pasted cell.
 fn overwrite_cells(t: &mut Table, src: &Table, row0: usize, col0: usize) -> (usize, usize) {
     let src_cols = src.rows.first().map_or(0, |r| r.cells.len());
     while t.grid.len() < col0.saturating_add(src_cols) && t.grid.len() < MAX_COLS {
@@ -267,6 +286,7 @@ fn overwrite_cells(t: &mut Table, src: &Table, row0: usize, col0: usize) -> (usi
         for (j, sc) in sr.cells.iter().enumerate() {
             if let Some(dc) = row.cells.get_mut(col0 + j) {
                 dc.blocks = sc.blocks.clone();
+                take_source_format(&mut dc.props, &sc.props);
             }
         }
     }
