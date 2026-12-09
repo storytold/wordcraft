@@ -19,8 +19,8 @@
 //!
 //! Tables are indexed by code − 0x20; 0 = no Unicode equivalent.
 
-/// The symbol fonts this module knows, by lowercase family name.
-fn table(family: &str) -> Option<&'static [u32; 224]> {
+/// The symbol table for a single family name, by lowercase family name.
+fn single_table(family: &str) -> Option<&'static [u32; 224]> {
     let f = family.trim();
     if f.eq_ignore_ascii_case("symbol") || f.eq_ignore_ascii_case("symbol (pcl6)") {
         Some(&SYMBOL)
@@ -35,6 +35,11 @@ fn table(family: &str) -> Option<&'static [u32; 224]> {
     } else {
         None
     }
+}
+
+/// The symbol fonts this module knows, by lowercase family name.
+fn table(family: &str) -> Option<&'static [u32; 224]> {
+    if family.contains(';') { family.split(';').map(str::trim).filter(|s| !s.is_empty()).find_map(single_table) } else { single_table(family) }
 }
 
 /// Whether `family` is one of Word's symbol fonts (Symbol, Wingdings, Wingdings 2, Wingdings 3,
@@ -241,6 +246,23 @@ mod tests {
                 assert_eq!(symbol_char(f, pua), symbol_char(f, plain), "{f} {code:#X}");
             }
         }
+    }
+
+    #[test]
+    fn symbol_font_chars_map_to_unicode() {
+        assert_eq!(symbol_char("Symbol", '\u{F0B7}'), Some('\u{2022}'));
+        assert_eq!(symbol_char("symbol", '\u{F0B7}'), Some('\u{2022}'));
+        assert_eq!(symbol_char("Wingdings", '\u{F0A7}'), Some('\u{25AA}'));
+        // The same code stored bare, as Microsoft's own specification documents do.
+        assert_eq!(symbol_char("Wingdings", '\u{A7}'), Some('\u{25AA}'));
+        assert_eq!(symbol_char("Symbol", '\u{B7}'), Some('\u{2022}'));
+        assert_eq!(symbol_char("Calibri", '\u{A7}'), None, "only symbol fonts");
+        assert_eq!(symbol_char("Wingdings", '\u{100}'), None);
+        assert_eq!(symbol_char("Wingdings", '\u{F0D8}'), Some('\u{2B9A}'));
+        // Same code, other font; unknown codes; ordinary characters.
+        assert_eq!(symbol_char("Arial", '\u{F0B7}'), None);
+        assert_eq!(symbol_char("Symbol", '\u{F041}'), Some('\u{391}'));
+        assert_eq!(symbol_char("Symbol", '\u{10FFFF}'), None);
     }
 
     #[test]
