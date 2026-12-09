@@ -165,6 +165,17 @@ wordcraft-cli run --template sample \
 wordcraft-cli run --script job.json                 # the same from a file: commands, then save to docx and pdf
 ```
 
+To start every Heading 1 on a new page, pass camelCase paragraph properties to `styles.modify`.
+Spacing is in points, and omitted properties keep their existing values.
+
+```sh
+wordcraft-cli run --file book.docx \
+  --cmd 'styles.modify={"style":"Heading1","para":{"spaceBefore":12,"pageBreakBefore":true}}' \
+  --save out.docx
+```
+
+See [character and paragraph properties](docs/mcp.md#character-and-paragraph-properties) for the supported field names.
+
 `convert --strict` (a `.pdf` or `.png` output only) and `render --strict` (a PNG of one page) refuse a silently incomplete render: they exit 3
 and write nothing if the output would draw a character no font has (an empty box) or leave out a
 picture. Exit codes are 0 (written), 1 (unreadable input, usage error, or `--strict` with another
