@@ -228,6 +228,13 @@ fn phantom_merge_split(row: &table::RowLayout, cut: f32, row_top: f32, heads: &[
     if own > cut + 0.01 {
         return None;
     }
+    // Word only splits for a short own block: with 188pt of own text it still splits, with
+    // 196pt it moves the row on whole. Between those the verdict is unprobed; 192 is the
+    // midpoint. (Relative candidates all failed: own/room 0.81 splits, own/growth 1.7
+    // splits, part1 295 splits; only absolute own fits.)
+    if own > 192.0 {
+        return None;
+    }
     let mut part1 = own.max(4.0);
     let mut found = false;
     for &(sx, sw) in &row.merge.ends {

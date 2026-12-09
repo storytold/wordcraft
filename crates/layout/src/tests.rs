@@ -3940,6 +3940,35 @@ fn a_grown_merge_end_row_splits_at_the_last_line_above_the_bottom() {
     assert!(l.pages[1].items.iter().all(|i| !matches!(i, Placed::Cell { row: 2, .. })), "the end row split instead of moving on whole");
 }
 
+/// A grown merge-end row with a tall block of its own text still moves on whole, as in Word:
+/// the phantom split only fires for short own blocks (Word splits at 188pt of own text and
+/// moves whole at 196pt; 192 is the midpoint).
+#[test]
+fn a_merge_end_row_with_a_tall_own_block_moves_on_whole() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{LineSpacing, VMerge};
+    let mut d = Document::new();
+    let mut t = Table::new(3, 2, 468.0);
+    let mut p = Paragraph::with_text(&["line"; 40].join("\n"), Default::default());
+    p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.cells[0].props.vmerge = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+    }
+    // Tall own text in the end row's unmerged column: 14 lines of 14pt = 196pt.
+    let mut own = Paragraph::with_text(&["own"; 14].join("\n"), Default::default());
+    own.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+    own.props.space_after = Some(0.0);
+    t.rows[2].cells[1].blocks = vec![wordcraft_doc::para_block(own)];
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the grown end row reaches past the first page");
+    // The mirror of the split: nothing of the end row stays on page 1 ...
+    assert!(l.pages[0].items.iter().all(|i| !matches!(i, Placed::Cell { row: 2, .. })), "the tall end row moves on whole");
+    // ... it starts page 2 whole instead.
+    assert!(l.pages[1].items.iter().any(|i| matches!(i, Placed::Cell { row: 2, .. })), "the tall end row starts page 2 whole");
+}
+
 #[test]
 fn a_vertical_merge_aligns_its_text_with_the_first_page() {
     crate::test_fonts();
