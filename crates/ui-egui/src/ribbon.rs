@@ -215,7 +215,11 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
     // one pass, and the press has already switched the tab by the second), and the target state is
     // applied idempotently; when the framework's own minimise toggle fired this pass (a double
     // click), this branch stays out of it.
-    let press = ui.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten());
+    // Only a press that reaches the ribbon's own layer counts: not one on a menu or dialog over a tab, or beside a
+    // modal dialog.
+    let press = ui
+        .input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten())
+        .filter(|pos| ui.ctx().layer_id_at(*pos) == Some(ui.layer_id()));
     if let (Some(pos), Some(controls)) = (press, out.controls.as_ref()) {
         let ctx = ui.ctx().clone();
         let layer = ui.layer_id();
