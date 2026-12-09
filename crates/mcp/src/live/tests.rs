@@ -1,0 +1,206 @@
+//! Plain `wordcraft-cli mcp` (`live.rs`): calls reach the open window through its connection file
+//! with the challenge handshake, and otherwise run headless, never unconfined. The lookup itself
+//! (closed-app choice, launch, stale files) has its own tests in craft-control.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use craft::automation::agents::{Connection, TOKEN_FILE, write_connection};
+use craft::automation::security::{AuthStep, CHALLENGE_METHOD, ServerHandshake};
+use serde_json::{Value, json};
+
+use super::*;
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// A fresh folder, removed when dropped.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("wordcraft-live-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn sub(&self, name: &str) -> PathBuf {
+        let dir = self.0.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A config for the settings folder `dir`, the person letting agents in or not, an agent folder in
+/// `dir`, and nothing to start.
+fn config(dir: &Folder, allowed: fn() -> bool) -> LiveConfig {
+    let mut cfg = LiveConfig::new(dir.sub("settings"));
+    cfg.allowed = allowed;
+    cfg.default_folder = Some(dir.0.join("Agents").join("WordCraft"));
+    cfg.when_closed = Some(WhenAppClosed::Error);
+    cfg
+}
+
+/// The window's control server as the app's agent link runs it: the shared handshake with `TOKEN`
+/// on loopback, its connection file in `settings` and the token in an owner-only file. Answers
+/// every request with its method; sends the first frame of each connection on `first`.
+fn serve_window(settings: &std::path::Path) -> mpsc::Receiver<Value> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token_file = settings.join(TOKEN_FILE);
+    std::fs::write(&token_file, TOKEN).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    write_connection(settings, &Connection::new(port, token_file, "WordCraft test")).unwrap();
+    let (first, frames) = mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let first = first.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut out = stream;
+                let mut handshake = ServerHandshake::new();
+                let mut authenticated = false;
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                    let reply = if authenticated {
+                        json!({"id": request["id"], "ok": true, "result": {"window": request["method"]}})
+                    } else {
+                        if request["id"] == json!(0) || request["method"] == "auth" && request["id"] == json!(1) {
+                            let _ = first.send(request.clone());
+                        }
+                        let (reply, step) = handshake.reply(&line, TOKEN);
+                        authenticated = step == AuthStep::Authenticated;
+                        if step == AuthStep::Rejected {
+                            let _ = out.write_all(format!("{reply}\n").as_bytes());
+                            return;
+                        }
+                        reply
+                    };
+                    let _ = out.write_all(format!("{reply}\n").as_bytes());
+                    line.clear();
+                }
+            });
+        }
+    });
+    frames
+}
+
+/// While agents may use the app and its window publishes a connection, calls go to the window,
+/// signed in with the challenge handshake: the token never crosses the wire.
+#[test]
+fn a_call_reaches_the_open_window_with_the_challenge_handshake() {
+    let dir = Folder::new("window");
+    let cfg = config(&dir, || true);
+    let frames = serve_window(&cfg.config_dir);
+    let mut live = Live::new(cfg);
+    let reply = live.call("document.inspect", json!({})).unwrap();
+    assert_eq!(reply["window"], "document.inspect");
+    assert!(live.has_ui());
+    let challenge = frames.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(challenge["method"], CHALLENGE_METHOD, "the first frame is the challenge");
+    let proof = frames.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(proof["params"].get("token").is_none() && !proof.to_string().contains(TOKEN), "{proof}");
+}
+
+/// Without the launcher's switch (the app then publishes no window) a call runs headless in the
+/// folders given to the command; with no folders at all it is refused rather than run unconfined.
+#[test]
+fn without_the_switch_calls_run_headless_and_never_unconfined() {
+    let dir = Folder::new("off");
+    let mut live = Live::new(config(&dir, || false));
+    let refused = live.call("document.inspect", json!({})).unwrap_err();
+    assert!(refused.contains("--automation-read-root"), "{refused}");
+
+    let work = dir.sub("work");
+    let mut cfg = config(&dir, || false);
+    cfg.read_root = Some(work.clone());
+    cfg.write_root = Some(work.clone());
+    let mut live = Live::new(cfg);
+    assert!(live.call("document.inspect", json!({})).is_ok());
+    assert!(!live.has_ui(), "headless, not the window");
+    let outside = dir.0.join("outside.docx");
+    assert!(live.call("engine.execute", json!({"command": "file.save", "params": {"path": outside}})).is_err());
+    assert!(!outside.exists());
+    let folders = live.agent_folders().unwrap();
+    assert!(folders["write_folder"].as_str().is_some_and(|f| f.ends_with("work")), "{folders}");
+}
+
+/// With agents allowed and the app closed, "work without a window" uses the agent folder: files go
+/// there and nowhere else.
+#[test]
+fn a_closed_app_works_without_a_window_in_the_agent_folder() {
+    let dir = Folder::new("closed");
+    let mut cfg = config(&dir, || true);
+    cfg.when_closed = Some(WhenAppClosed::Headless);
+    let agent_folder = cfg.default_folder.clone().unwrap();
+    let mut live = Live::new(cfg);
+    let inside = agent_folder.join("made.docx");
+    live.call("engine.execute", json!({"command": "file.save", "params": {"path": inside}})).unwrap();
+    assert!(inside.is_file());
+    let outside = dir.0.join("outside.docx");
+    assert!(live.call("engine.execute", json!({"command": "file.save", "params": {"path": outside}})).is_err());
+    assert!(!outside.exists());
+}
+
+/// The agent settings come from the app's `config.toml` as its store reads them: a value that
+/// doesn't fit resets only itself, and a missing or broken file gives the defaults.
+#[test]
+fn the_agent_settings_come_from_the_apps_config_file() {
+    let dir = Folder::new("prefs");
+    let settings = dir.sub("settings");
+    assert_eq!(read_agent_settings(&settings), AgentSettings::default());
+    std::fs::write(settings.join("config.toml"), "not toml [").unwrap();
+    assert_eq!(read_agent_settings(&settings), AgentSettings::default());
+    std::fs::write(
+        settings.join("config.toml"),
+        "schema_version = 1\ntab = \"home\"\n[integrations]\nwhenAppClosed = \"headless\"\nreadRoot = \"/in\"\ncontrolPort = \"x\"\n",
+    )
+    .unwrap();
+    let read = read_agent_settings(&settings);
+    assert_eq!(read.when_app_closed, WhenAppClosed::Headless);
+    assert_eq!(read.read_folder(), Some(PathBuf::from("/in")));
+    assert_eq!(read.control_port, AgentSettings::default().control_port, "the bad port alone takes its default");
+
+    // The window's folders, as `agent_folders` reports them before any call: the saved ones, the
+    // default agent folder for an empty one.
+    let mut live = Live::new(config(&dir, || true));
+    let folders = live.agent_folders().unwrap();
+    assert_eq!(folders["read_folder"], json!("/in"));
+    assert!(folders["write_folder"].as_str().is_some_and(|f| f.ends_with("WordCraft")), "{folders}");
+}
+
+/// Before the first call, `agent_folders` names the folders the next call will work in: with the
+/// app closed and "work without a window", the folders given to `mcp` win over the agent folder.
+#[test]
+fn agent_folders_before_the_first_call_follow_the_given_roots() {
+    let dir = Folder::new("folders-first");
+    let work = dir.sub("work");
+    let mut cfg = config(&dir, || true);
+    cfg.when_closed = Some(WhenAppClosed::Headless);
+    cfg.read_root = Some(work.clone());
+    cfg.write_root = Some(work.clone());
+    let mut live = Live::new(cfg);
+    let before = live.agent_folders().unwrap();
+    live.call("document.inspect", json!({})).unwrap();
+    let after = live.agent_folders().unwrap();
+    assert!(before["write_folder"].as_str().is_some_and(|f| f.ends_with("work")), "{before}");
+    assert!(after["write_folder"].as_str().is_some_and(|f| f.ends_with("work")), "{after}");
+}
