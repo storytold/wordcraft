@@ -18,7 +18,7 @@ mod inline_kinds;
 mod inline_object;
 mod run;
 
-pub use float::{AltText, Anchor, Float, FloatAlign, MAX_ALT_TEXT, Wrap, WrapText, cap_alt};
+pub use float::{AltText, Anchor, Float, FloatAlign, MAX_ALT_TEXT, MAX_SHARE_LEN, RelSize, SizeFrom, Wrap, WrapText, cap_alt};
 pub use inline_kinds::{NoteKind, PTabAlign, PTabBase, RubyAlign, ShapeKind, ruby_offset, ruby_raise};
 pub use inline_object::{CanvasStyle, GroupChild, InlineObject, MAX_GROUP_CHILDREN};
 pub use run::{COLUMN_BREAK, LINE_BREAK, NB_HYPHEN, NBSP, OBJ, PAGE_BREAK, Run, SOFT_HYPHEN, next_rev};
@@ -231,7 +231,7 @@ impl Paragraph {
 
     /// Number of objects in `text[..off]`.
     fn objects_before(&self, off: usize) -> usize {
-        self.text.get(..off).map(|t| t.chars().filter(|c| *c == OBJ).count()).unwrap_or(0)
+        self.text.get(..off).map(|t| t.chars().inspect(|_| crate::work::steps(1)).filter(|c| *c == OBJ).count()).unwrap_or(0)
     }
 
     /// The object at byte `off` (which must hold U+FFFC).
@@ -250,13 +250,13 @@ impl Paragraph {
     }
     /// Byte offsets of all objects, in order.
     pub fn object_offsets(&self) -> Vec<usize> {
-        self.text.char_indices().filter(|(_, c)| *c == OBJ).map(|(i, _)| i).collect()
+        self.text.char_indices().inspect(|_| crate::work::steps(1)).filter(|(_, c)| *c == OBJ).map(|(i, _)| i).collect()
     }
     /// (byte offset, object) for every object, in text order, in one pass. Prefer it to
     /// [`Paragraph::object_offsets`] + [`Paragraph::object_at`], which counts the objects before
     /// each offset again, so a loop over a paragraph's objects is quadratic (#3614).
     pub fn objects_with_offsets(&self) -> impl Iterator<Item = (usize, &InlineObject)> + '_ {
-        self.text.char_indices().filter(|(_, c)| *c == OBJ).map(|(i, _)| i).zip(self.objects.iter())
+        self.text.char_indices().inspect(|_| crate::work::steps(1)).filter(|(_, c)| *c == OBJ).map(|(i, _)| i).zip(self.objects.iter())
     }
 
     /// Insert plain text (U+FFFC is dropped) at `off` with `props`. Returns the inserted length.
@@ -338,6 +338,72 @@ impl Paragraph {
             }
         }
         self.runs = out;
+    }
+
+    /// Make the objects match the U+FFFC markers one to one (files lie): drop surplus objects,
+    /// and remove markers past the last object. Runs must already cover the text.
+    ///
+    /// One scan finds the unmatched markers, one pass removes them and the runs and objects are
+    /// fixed up once, so the cost is linear in the paragraph however many markers are unmatched.
+    /// There is no cap on the markers: stopping early would leave markers without objects.
+    pub fn reconcile_objects(&mut self) {
+        let keep = self.objects.len();
+        // Byte offsets of the unmatched markers (every marker after the first `keep`), ascending.
+        let mut seen = 0usize;
+        let mut drop: Vec<usize> = Vec::new();
+        for (i, _) in self.text.match_indices(OBJ) {
+            crate::work::steps(1);
+            if seen >= keep {
+                drop.push(i);
+            }
+            seen += 1;
+        }
+        if self.objects.len() > seen {
+            self.objects.truncate(seen);
+            self.touch();
+        }
+        if drop.is_empty() {
+            return;
+        }
+        let w = OBJ.len_utf8();
+        if self.text.len() == drop.len() * w {
+            // Emptying: the mark keeps the formatting of what was deleted (as `delete` does).
+            let revisions = (self.mark.ins, self.mark.del, self.mark.fmt_change.clone());
+            let mut mark = self.props_of_char(0).clone();
+            (mark.ins, mark.del, mark.fmt_change) = revisions;
+            self.mark = mark;
+        }
+        // Shrink the runs: each removed marker takes `w` bytes off the run that holds it.
+        let mut d = 0usize;
+        let mut start = 0usize;
+        for r in &mut self.runs {
+            crate::work::steps(1);
+            let re = start + r.len;
+            let mut cut = 0usize;
+            while let Some(&off) = drop.get(d) {
+                crate::work::steps(1);
+                if off >= re {
+                    break;
+                }
+                if off >= start {
+                    cut += w;
+                }
+                d += 1;
+            }
+            start = re;
+            r.len -= cut.min(r.len);
+        }
+        let mut out = String::with_capacity(self.text.len() - drop.len() * w);
+        // The pieces between markers; marker `k` sits before piece `k + 1` and stays if matched.
+        for (k, piece) in self.text.split(OBJ).enumerate() {
+            if k > 0 && k <= keep {
+                out.push(OBJ);
+            }
+            out.push_str(piece);
+        }
+        self.text = out;
+        self.normalize();
+        self.touch();
     }
 
     /// Delete `a..b` (bytes). Objects inside are removed.
@@ -501,9 +567,8 @@ impl Paragraph {
     pub fn next_boundary(&self, off: usize) -> usize {
         crate::cluster::next_cluster(&self.text, self.clamp(off))
     }
-    /// Where Backspace at `off` deletes from: the previous character in the Brahmic scripts
-    /// (Myanmar, Khmer, Devanagari, Thai…), where it removes one vowel sign or stacked consonant
-    /// at a time, otherwise the previous caret stop.
+    /// Where Backspace at `off` deletes from: one Arabic combining mark or one character in the
+    /// Brahmic scripts (Myanmar, Khmer, Devanagari, Thai…), otherwise the previous caret stop.
     pub fn backspace_from(&self, off: usize) -> usize {
         let off = self.clamp(off);
         match self.text.get(..off).and_then(|t| t.char_indices().next_back()) {
@@ -554,7 +619,8 @@ impl Paragraph {
     /// The word around `off` (double-click): (start, end) without trailing space.
     pub fn word_at(&self, off: usize) -> (usize, usize) {
         let off = self.clamp(off);
-        let is_w = |c: char| crate::bidi::is_word_char(c);
+        // Word's word unit takes a typographic apostrophe (’) like `'`, at either end too (#6517).
+        let is_w = |c: char| crate::bidi::is_word_char(c) || c == '’';
         let mut a = off;
         for (i, c) in self.text.get(..off).unwrap_or("").char_indices().rev() {
             if !is_w(c) {
@@ -785,6 +851,21 @@ mod tests {
         assert_eq!(p.sentence_at(3), (0, 21));
         assert_eq!(p.next_boundary(0), 1);
         assert_eq!(p.prev_boundary(0), 0);
+    }
+
+    #[test]
+    fn word_at_takes_a_typographic_apostrophe_like_a_straight_one() {
+        // Byte offsets: `’` is three bytes. Word: `don’t ` (#6517).
+        let p = Paragraph::with_text("don’t stop", CharProps::default());
+        assert_eq!(p.word_at(1), (0, 8));
+        assert_eq!(p.word_at(2), (0, 8));
+        let p = Paragraph::with_text("the dogs’ bone", CharProps::default());
+        assert_eq!(p.word_at(5), (4, 12));
+        let p = Paragraph::with_text("’tis here", CharProps::default());
+        assert_eq!(p.word_at(3), (0, 7));
+        assert_eq!(p.word_at(4), (0, 7));
+        let p = Paragraph::with_text("well-known", CharProps::default());
+        assert_eq!(p.word_at(1), (0, 4));
     }
 
     proptest::proptest! {

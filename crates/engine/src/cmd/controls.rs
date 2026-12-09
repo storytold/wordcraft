@@ -7,6 +7,7 @@
 //! typing and deleting commands.
 
 use serde_json::{Value, json};
+use std::sync::Arc;
 use wordcraft_doc::control::{ContentControl, ControlKind, ControlLock, ControlRange, ListItem, MAX_CONTROL_TEXT, MAX_LIST_ITEMS};
 use wordcraft_doc::para::OBJ;
 use wordcraft_doc::props::{CharProps, Rgb, TextColor};
@@ -172,7 +173,7 @@ fn placeholder_style_id(doc: &wordcraft_doc::Document) -> String {
 /// The placeholder style, added to the document when it hasn't one.
 fn ensure_placeholder_style(s: &mut Session) {
     if s.doc.styles.get(&placeholder_style_id(&s.doc)).is_none() {
-        s.doc.styles.styles.push(Style {
+        Arc::make_mut(&mut s.doc.styles).styles.push(Style {
             id: PLACEHOLDER_STYLE.into(),
             name: PLACEHOLDER_STYLE_NAME.into(),
             kind: StyleKind::Character,
@@ -278,6 +279,22 @@ fn content_base(s: &Session, r: &ControlRange) -> CharProps {
     content_props(&s.doc, &props)
 }
 
+/// The formatting of what replaces a control's content: typed text, a list entry, a date or a
+/// check box's mark. In place of the placeholder, that is the control's own run properties
+/// (ECMA-376 §17.5.2.27), else the content's formatting without the placeholder style: the
+/// showing placeholder's own character style is that style, whatever a producer called it (Word
+/// localizes only the id; another program may localize the name too). In place of a value, it is
+/// that value's formatting.
+fn replacement_props(s: &Session, r: &ControlRange) -> CharProps {
+    if !r.control.showing_placeholder {
+        return content_base(s, r);
+    }
+    match &r.control.run_props {
+        Some(rp) => content_props(&s.doc, rp),
+        None => CharProps { style: None, ..content_base(s, r) },
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Rules for typing and deleting
 
@@ -326,14 +343,8 @@ pub fn prepare_edit(s: &mut Session) -> Result<Option<CharProps>, CmdError> {
     if !r.control.showing_placeholder || !r.contains(&b) {
         return Ok(None);
     }
-    // Text typed in place of the placeholder takes the control's own run properties (Word, and
-    // ECMA-376 §17.5.2.27), else the content's formatting without the placeholder style. The
-    // showing placeholder's own character style is that style, whatever a producer called it
-    // (Word localizes only the id; another program may localize the name too).
-    let props = match &r.control.run_props {
-        Some(rp) => content_props(&s.doc, rp),
-        None => CharProps { style: None, ..content_base(s, &r) },
-    };
+    // Text typed in place of the placeholder takes the control's own run properties, as in Word.
+    let props = replacement_props(s, &r);
     s.sel = Selection { anchor: r.content_start(), focus: r.end.clone() };
     if let Some(c) = s.doc.control_mut(&r.start) {
         c.showing_placeholder = false;
@@ -665,7 +676,7 @@ fn toggle_check_box(s: &mut Session, v: &Value) -> CmdResult {
     }
     let now = p::bool(v, "value").unwrap_or(!checked);
     let (ch, font) = if now { (*checked_char, checked_font) } else { (*unchecked_char, unchecked_font) };
-    let mut props = content_base(s, &r);
+    let mut props = replacement_props(s, &r);
     if !font.is_empty() {
         props.font = Some(font.clone());
     }
@@ -695,7 +706,7 @@ fn choose_item(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params("give index, value or text".into()));
     };
     let Some(item) = item.cloned() else { return Err(CmdError::Params("no such entry".into())) };
-    let props = content_base(s, &r);
+    let props = replacement_props(s, &r);
     let end = set_content(s, &r, &item.display, &props)?;
     if let Some(c) = s.doc.control_mut(&r.start) {
         if let ControlKind::ComboBox { last_value, .. } | ControlKind::DropDown { last_value, .. } = &mut c.kind {
@@ -715,7 +726,7 @@ fn set_date(s: &mut Session, v: &Value) -> CmdResult {
     }
     let (y, m, d) = p::str(v, "date").and_then(parse_date).ok_or_else(|| CmdError::Params("date: YYYY-MM-DD".into()))?;
     let text = format_date_value(format, y, m, d);
-    let props = content_base(s, &r);
+    let props = replacement_props(s, &r);
     let end = set_content(s, &r, &text, &props)?;
     if let Some(c) = s.doc.control_mut(&r.start) {
         if let ControlKind::Date { full_date, .. } = &mut c.kind {
@@ -799,6 +810,8 @@ mod tests {
 
 #[cfg(test)]
 mod editing_tests {
+    use std::sync::Arc;
+
     use serde_json::json;
     use wordcraft_doc::StoryRef;
     use wordcraft_doc::control::ControlKind;
@@ -829,8 +842,8 @@ mod editing_tests {
         let typed_style = |run_props: Option<CharProps>| {
             let mut s = Session::new(wordcraft_doc::Document::new());
             let grey = CharProps { color: Some(TextColor::Rgb(Rgb(0x80, 0x80, 0x80))), ..Default::default() };
-            s.doc.styles.styles.push(style("Platzhaltertext", "Placeholder Text", grey));
-            s.doc.styles.styles.push(style("Eingabe", "Eingabe", CharProps { bold: Some(true), ..Default::default() }));
+            Arc::make_mut(&mut s.doc.styles).styles.push(style("Platzhaltertext", "Placeholder Text", grey));
+            Arc::make_mut(&mut s.doc.styles).styles.push(style("Eingabe", "Eingabe", CharProps { bold: Some(true), ..Default::default() }));
             run(&mut s, "text.insert", json!({"text": "Name: "}));
             run(&mut s, "developer.plainText", json!({"tag": "name"}));
             let start = s.doc.control_at(&s.sel.focus).unwrap().start;
@@ -852,7 +865,7 @@ mod editing_tests {
         // style goes all the same.
         let mut s = Session::new(wordcraft_doc::Document::new());
         let grey = CharProps { color: Some(TextColor::Rgb(Rgb(0x80, 0x80, 0x80))), ..Default::default() };
-        s.doc.styles.styles.push(style("TexteEspaceReserve", "Texte de l'espace réservé", grey));
+        Arc::make_mut(&mut s.doc.styles).styles.push(style("TexteEspaceReserve", "Texte de l'espace réservé", grey));
         run(&mut s, "text.insert", json!({"text": "Nom : "}));
         run(&mut s, "developer.plainText", json!({"tag": "nom"}));
         let r = s.doc.control_at(&s.sel.focus).unwrap();
@@ -880,6 +893,25 @@ mod editing_tests {
             assert_eq!(s.doc.body.len(), paragraphs, "multi-line control: {multi_line}");
             let r = s.doc.control_at(&s.sel.focus).unwrap();
             assert_eq!(r.control.tag, "name", "still inside the control");
+        }
+    }
+
+    /// #9943 review: Shift+Enter (`text.lineBreak`) in a one-line control adds no line, and in a
+    /// multi-line one it breaks the line.
+    #[test]
+    fn a_line_break_does_nothing_in_a_one_line_control() {
+        for (multi_line, breaks) in [(false, 0), (true, 1)] {
+            let mut s = Session::new(wordcraft_doc::Document::new());
+            run(&mut s, "text.insert", json!({"text": "Name: "}));
+            run(&mut s, "developer.plainText", json!({"title": "Name", "tag": "name"}));
+            run(&mut s, "developer.properties", json!({"control": "name", "multiLine": multi_line}));
+            run(&mut s, "caret.right", json!({}));
+            run(&mut s, "text.insert", json!({"text": "Ada"}));
+            run(&mut s, "text.lineBreak", json!({}));
+            run(&mut s, "text.insert", json!({"text": "Lovelace"}));
+            let text = s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().plain_text();
+            assert_eq!(text.matches('\n').count(), breaks, "multi-line control: {multi_line}: {text:?}");
+            assert!(text.contains("Ada") && text.contains("Lovelace"));
         }
     }
 
