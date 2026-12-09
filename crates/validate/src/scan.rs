@@ -1297,11 +1297,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 } else {
                     None
                 };
-                if handle_general_ref_event(part, outside_err, &mut entity_notes, &mut state, &mut out, acc, |acc| {
-                    match scan_general_ref(part, e.as_ref(), complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc) {
-                        GeneralRefOutcome::UncheckedReplacement if rels_content_modelled => GeneralRefOutcome::Ok,
-                        outcome => outcome,
-                    }
+                if handle_general_ref_event(part, outside_err, rels_content_modelled, &mut entity_notes, &mut state, &mut out, acc, |acc| {
+                    scan_general_ref(part, e.as_ref(), complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
                 }) {
                     break;
                 }
@@ -1369,6 +1366,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
 fn handle_general_ref_event(
     part: &str,
     outside_err: Option<&'static str>,
+    rels_content_modelled: bool,
     entity_notes: &mut (bool, bool),
     state: &mut State,
     out: &mut PartScan,
@@ -1379,7 +1377,15 @@ fn handle_general_ref_event(
         out.malformed = Some(msg.to_string());
         return true;
     }
-    match resolve(acc) {
+    let mut outcome = resolve(acc);
+    if rels_content_modelled && matches!(outcome, GeneralRefOutcome::UncheckedReplacement) {
+        // A relationships part reads the entity's expansion for coverage, but its walk does not
+        // evaluate mc: branch selection, so the unexamined replacement still leaves the enclosing
+        // AlternateContent block's selection unresolved.
+        mark_alt_selection_unresolved_for_entity(state);
+        outcome = GeneralRefOutcome::Ok;
+    }
+    match outcome {
         GeneralRefOutcome::Ok => false,
         GeneralRefOutcome::Malformed(msg) => {
             out.malformed = Some(msg);

@@ -7920,6 +7920,44 @@ fn dml_coordinate_unresolved_alternate_content_withholds_error() {
 }
 
 #[test]
+fn dml_coordinate_leading_fallback_then_entity_choice_in_rels_part_is_not_selected() {
+    // A relationships part expands entities for coverage but never evaluates mc: branch selection,
+    // so a leading Fallback followed by an entity that expands to an mc:Choice must stay a
+    // Warning, as the same Choice written inline does.
+    let bad = r#"<a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="407.5" hR="407.5" stAng="0" swAng="cd4"/></a:path></a:pathLst></a:custGeom>"#;
+    let run_rels = |entity: &str| {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE Relationships [
+  <!ENTITY choice '<mc:Choice Requires="wps"/>'>
+]>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"
+               xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+               xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+               xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+  <mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback>{entity}</mc:AlternateContent>
+</Relationships>"#
+        );
+        let mut doc = Doc::minimal();
+        doc.set("word/_rels/footnotes.xml.rels", xml);
+        validate(&doc)
+    };
+    let dml_grades =
+        |report: &Report| report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").map(|f| (f.severity, f.evidence)).collect::<Vec<_>>();
+    let with_entity = dml_grades(&run_rels("&choice;"));
+    let inline = dml_grades(&run_rels(r#"<mc:Choice Requires="wps"/>"#));
+    assert!(!with_entity.is_empty(), "the entity case must reach the DML scanner");
+    assert!(
+        with_entity.iter().all(|&(severity, evidence)| severity == Severity::Warning && evidence == Evidence::MsDocumented),
+        "an entity-expanded Choice must keep the leading Fallback unproven: {with_entity:?}"
+    );
+    assert_eq!(with_entity, inline, "an entity-expanded Choice must grade like the same Choice written inline");
+    // Control: with no entity the same leading Fallback closes alone and reaches Error.
+    let plain = dml_grades(&run_rels(""));
+    assert!(!plain.is_empty() && plain.iter().all(|&(severity, _)| severity == Severity::Error), "control: {plain:?}");
+}
+
+#[test]
 fn dml_coordinate_alternate_content_entity_scope_and_nesting() {
     let shape = |radius: &str| {
         format!(
