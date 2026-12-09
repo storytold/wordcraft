@@ -195,6 +195,27 @@ Ordinary overlapping before/after space and one-sided contextual spacing remain 
 work in #108 and #568. Nested tables, rotated cells, other fonts and Word for Windows
 were not reference-tested here. This closes one compatibility-option gap, not table parity.
 
+## Legacy table outdent
+
+Below compatibility mode 15 (and in a .docx without `settings.xml`), a start-aligned table with
+an explicit `w:tblInd` (even 0) moves out past its indent by the first cell's own left margin
+(`w:tcMar`, else the table's default), so its text lines up with the surrounding text whatever the
+table's default margin. A table without `w:tblInd` doesn't move out at all: its edge stays on the
+margin and its text is in by the cell's margin (#3407). Measured in Word for Windows (mode 12,
+72 pt margins): `w:tblInd` 0 with `w:tblCellMar` 0 and `w:tcMar` 144 twips, or `w:tblCellMar` 200
+and a first-cell `w:tcMar` of 40, puts the text at 72.0 pt; without `w:tblInd` the same tables
+give 79.2 and 73.8 pt. The reporter's file measures x = 63.9 pt (page margin plus the cell's
+7.2 pt) in Word's PDF; WordCraft gave 56.7 pt. Mode 15 doesn't outdent and is unchanged. Tests:
+`legacy_table_outdent_ignores_the_first_cells_own_margin` and
+`legacy_table_outdent_depends_on_an_explicit_indent` and
+`legacy_table_outdent_stays_for_a_table_with_a_style`. Older files often leave `w:tblInd` to the
+default table style, and the document model doesn't keep a style's indent, so a table with a
+style and no indent of its own can't be told from one with an indent and still moves out (only a
+table with no style is known to have none; reading the style's indent needs craft-libs 041bafa25).
+Per-cell
+margins themselves (`w:tcMar`, full and partial) were already read, written and laid out; row
+table exceptions for cell margins (`w:tblPrEx`) remain unsupported.
+
 ## Contextual paragraph spacing
 
 **Observed, 2026-10-11:** original synthetic DOCX probes in Word for Mac 16.113.3
@@ -598,6 +619,7 @@ The front-of-text opt-out is retained from the earlier implementation; this patc
 | 2026-10-10 | major | First version: layout and pagination checklist with evidence from `crates/layout`, PRs and issues |
 | 2026-10-16 | trivial | OpenType ligatures follow `w14:ligatures` (none, standard, contextual, historical, discretional and their combinations); without it WordCraft's default stays |
 | 2026-10-21 | trivial | Superscript and subscript lines: Word for Mac sizes them at the full font size and leaves out the raise or drop (an 11pt subscript beside 11pt Arial keeps the 12.675pt line; a line of 24pt subscript is as tall as plain 24pt text); a `w:position` raise or lowering still grows the line. WordCraft added the drop to the line and sized the run at its shrunk size. On a private corpus of 181 Word documents, 26 change: 52 more paragraphs start on Word's page (9 documents better, 4 worse by 1–2 paragraphs, all with substituted fonts or already a page off), page counts unchanged. `layout::tests::superscript_and_subscript_lines_are_as_tall_as_full_size_text` |
+| 2026-10-22 | trivial | An older-mode table moves out by the first cell's own margin only with an explicit `w:tblInd`; without one it doesn't move out, as Word does (#3407). |
 | 2026-11-04 | trivial | ODT documents: a line holding only in-line pictures keeps its font's height, as in Word documents; the setting that made it as tall as the pictures is gone ([odf-interpretation.md](odf-interpretation.md)). `Settings::odf` still applies the standard's padding and a file's `TabsRelativeToIndent` |
 | 2026-11-02 | trivial | ODT documents (`Settings::odf`, an `OdfLayout`): a paragraph's padding without a border takes room in every ODT document (XSL's box model, which the standard refers to); a line holding only in-line pictures is as tall as they are only when the ODF interpretation profile says so (LibreOffice's; WordCraft's own keeps the font's height; see [odf-interpretation.md](odf-interpretation.md)). |
 | 2026-11-02 | trivial | For ODT documents (`Settings::odf_layout`), LibreOffice's layout: a paragraph's padding on a side without a border takes room (added to its spacing above or below, or its indent), as measured in LibreOffice; Word drops it, so other documents are unchanged (`ResolvedPara::padding`, `tests::padding_without_a_border_takes_room_in_odt_documents`) |
