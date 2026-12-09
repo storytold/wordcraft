@@ -396,14 +396,44 @@ pub fn check_deletions<'a>(s: &mut Session, story: StoryRef, deletions: impl Int
 /// refuse when it touches the content of a control that can't be edited. Unlike a deletion,
 /// the control itself stays, so a control locked only against deletion takes the edit.
 pub fn check_edit(s: &mut Session, a: &Pos, b: &Pos) -> Result<(), CmdError> {
-    if a.story != b.story {
+    check_edits(s, a.story, std::iter::once((a, b)))
+}
+
+/// Check a batch of in-place edits in one story, reading that story's control ranges once.
+/// Document-wide operations can match thousands of paragraphs; a full control scan per match
+/// is needlessly quadratic when the story has no controls.
+pub fn check_edits<'a>(s: &mut Session, story: StoryRef, edits: impl IntoIterator<Item = (&'a Pos, &'a Pos)>) -> Result<(), CmdError> {
+    let locked_ranges: Vec<(Pos, Pos)> = s.doc.control_ranges(story).into_iter()
+        .filter(|r| !r.control.lock.can_edit())
+        .map(|r| (r.content_start(), r.end.clone()))
+        .collect();
+    check_edits_locked(s, story, edits, &locked_ranges)
+}
+
+/// Same check as [`check_edits`] for a caller that already collected the story's locked
+/// `(content_start, end)` pairs, so a document-wide command can reuse them for several guards
+/// (#10123 round-5 review).
+pub fn check_edits_locked<'a>(
+    s: &mut Session,
+    story: StoryRef,
+    edits: impl IntoIterator<Item = (&'a Pos, &'a Pos)>,
+    locked_ranges: &[(Pos, Pos)],
+) -> Result<(), CmdError> {
+    if locked_ranges.is_empty() {
         return Ok(());
     }
-    let refused = s.doc.control_ranges(a.story).into_iter().any(|r| {
-        let cs = r.content_start();
-        !r.control.lock.can_edit() && (&a.path, a.off) < (&r.end.path, r.end.off) && (&b.path, b.off) > (&cs.path, cs.off)
-    });
-    if refused { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
+    for (a, b) in edits {
+        if a.story != story || b.story != story {
+            continue;
+        }
+        let refused = locked_ranges.iter().any(|(cs, end)| {
+            (&a.path, a.off) < (&end.path, end.off) && (&b.path, b.off) > (&cs.path, cs.off)
+        });
+        if refused {
+            return Err(locked(s, CANT_EDIT));
+        }
+    }
+    Ok(())
 }
 
 /// After the user deleted something: a control left empty shows its placeholder again.

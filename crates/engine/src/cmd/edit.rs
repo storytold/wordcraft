@@ -42,9 +42,24 @@ fn has_text_sel(s: &Session) -> Option<&'static str> {
     if s.sel.is_collapsed() { Some("nothing is selected") } else { None }
 }
 
-/// Something to cut: text, an object, or whole table cells (an empty cell's selection has no length, #1744).
+/// Something to cut: text, an object, whole table cells (an empty cell's selection has no length,
+/// #1744), or a disjoint instance selection whose anchor happens to sit on an empty paragraph.
+/// `styles.selectAll` leaves `sel` on the first instance; for `"\nBody"` that first paragraph is
+/// empty while the column still holds `Body`, so Copy/Cut must stay enabled.
 fn has_sel(s: &Session) -> Option<&'static str> {
-    if s.sel.is_collapsed() && s.cell_range().is_none() { Some("nothing is selected") } else { None }
+    if s.sel.is_collapsed() && s.cell_range().is_none() {
+        let column_has_text = s.column_segments().is_some_and(|segs| {
+            segs.iter().any(|(a, b)| {
+                a.story == b.story
+                    && a.path == b.path
+                    && s.doc.para(a.story, &a.path).is_some_and(|p| p.clamp(a.off) < p.clamp(b.off))
+            })
+        });
+        if !column_has_text {
+            return Some("nothing is selected");
+        }
+    }
+    None
 }
 
 pub fn specs() -> Vec<CommandSpec> {
