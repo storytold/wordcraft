@@ -9,11 +9,12 @@
 //! an unreadable colour), while preserving intentional colours and light text over preserved dark
 //! backgrounds.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::fill::Fill;
-use wordcraft_doc::para::{InlineObject, ShapeKind};
+use wordcraft_doc::para::{InlineObject, ShapeKind, Wrap};
 use wordcraft_doc::props::{CharProps, ParaProps, Rgb, TextColor};
 use wordcraft_doc::{Block, Document, Paragraph, PartKind, Path, Pos, StoryRef, Table};
 
@@ -68,58 +69,57 @@ fn page_background(doc: &Document) -> Option<Rgb> {
     Some(doc.settings.page_color.unwrap_or(Rgb::WHITE))
 }
 
-/// Background behind `shape` (`Some(Some(rgb))` for a solid/transparent fill, `Some(None)` for a
-/// gradient fill whose colour varies across the box).
+/// Background behind `shape` (`Some(rgb)` for a solid/transparent fill over `backdrop`,
+/// `None` for a gradient fill or unknown backdrop).
 fn shape_background(
     fill: Option<&Fill>,
     kind: ShapeKind,
     has_soft_edge: bool,
     has_freeform: bool,
-    page: Option<Rgb>,
+    backdrop: Option<Rgb>,
     auto_color: Option<Rgb>,
 ) -> Option<Rgb> {
     if has_soft_edge || has_freeform || !matches!(kind, ShapeKind::TextBox | ShapeKind::Rectangle) {
         return None;
     }
-    match fill {
+    match fill.and_then(Fill::sanitized) {
         None => {
             if auto_color.is_some() {
                 None
             } else {
-                page
+                backdrop
             }
         }
         Some(Fill::Solid { color, transparency }) => {
-            if *transparency >= 100.0 {
-                if auto_color.is_some() { None } else { page }
-            } else if *transparency <= 0.0 {
-                Some(*color)
+            if transparency >= 100.0 {
+                if auto_color.is_some() { None } else { backdrop }
+            } else if transparency <= 0.0 {
+                Some(color)
             } else {
                 let alpha = (1.0 - transparency / 100.0).clamp(0.0, 1.0);
-                page.map(|bg| blend_over(*color, bg, alpha))
+                backdrop.map(|bg| blend_over(color, bg, alpha))
             }
         }
         Some(Fill::Gradient(_)) => None,
     }
 }
 
-/// Find the uniform background of text box `target_id` inside `doc`, if every visible anchor agrees.
-fn find_text_box_in_object(object: &InlineObject, target_id: u32, page: Option<Rgb>, auto_color: Option<Rgb>, found: &mut Option<Option<Rgb>>) {
-    let mut root = Some(object);
-    let mut pending = Vec::new();
-    while let Some(obj) = root.take().or_else(|| pending.pop()) {
-        if obj.frame().is_some_and(|(_, _, float)| float.hidden) {
-            continue;
-        }
-        if let InlineObject::Group { children, .. } = obj {
-            pending.extend(children.iter().rev().map(|child| &child.obj));
-            continue;
-        }
-        let InlineObject::Shape { story: Some(id), kind, fill, effects, freeform, .. } = obj else { continue };
-        if *id != target_id {
-            continue;
-        }
-        let bg = shape_background(fill.as_ref(), *kind, effects.soft_edge.is_some(), freeform.is_some(), page, auto_color);
+struct BoxTargets {
+    /// Requested text box part id -> `(auto_color, found_bg)`:
+    /// - `None`: no visible anchor seen yet
+    /// - `Some(Some(rgb))`: every visible anchor seen so far agrees on `rgb`
+    /// - `Some(None)`: anchors disagreed or an anchor had an unknown/non-uniform background
+    entries: HashMap<u32, (Option<Rgb>, Option<Option<Rgb>>)>,
+}
+
+impl BoxTargets {
+    fn new(ids: impl IntoIterator<Item = (u32, Option<Rgb>)>) -> Self {
+        Self { entries: ids.into_iter().map(|(id, auto)| (id, (auto, None))).collect() }
+    }
+
+    fn record(&mut self, id: u32, bg_fn: impl FnOnce(Option<Rgb>) -> Option<Rgb>) {
+        let Some((auto_color, found)) = self.entries.get_mut(&id) else { return };
+        let bg = bg_fn(*auto_color);
         match found {
             None => *found = Some(bg),
             Some(prev) if *prev != bg => *found = Some(None),
@@ -128,47 +128,212 @@ fn find_text_box_in_object(object: &InlineObject, target_id: u32, page: Option<R
     }
 }
 
-fn find_text_box_in_blocks(
+fn object_has_target(obj: &InlineObject, skip_id: Option<u32>, targets: &BoxTargets) -> bool {
+    let mut root = Some(obj);
+    let mut pending = Vec::new();
+    while let Some(o) = root.take().or_else(|| pending.pop()) {
+        if o.frame().is_some_and(|(_, _, float)| float.hidden) {
+            continue;
+        }
+        match o {
+            InlineObject::Group { children, .. } => pending.extend(children.iter().rev().map(|c| &c.obj)),
+            InlineObject::Shape { story: Some(id), .. } if skip_id != Some(*id) && targets.entries.contains_key(id) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn blocks_have_target(blocks: &[Arc<Block>], skip_id: Option<u32>, targets: &BoxTargets, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    for b in blocks {
+        let hit = match &**b {
+            Block::Para(p) => p.objects.iter().any(|o| object_has_target(o, skip_id, targets)),
+            Block::Table(t) => t.rows.iter().any(|r| r.cells.iter().any(|c| blocks_have_target(&c.blocks, skip_id, targets, depth + 1))),
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+struct Backdrop {
+    inline: Option<Rgb>,
+    float: Option<Rgb>,
+}
+
+impl Backdrop {
+    fn same(bg: Option<Rgb>) -> Self {
+        Self { inline: bg, float: bg }
+    }
+}
+
+fn object_backdrop(obj: &InlineObject, bg: Backdrop) -> Option<Rgb> {
+    match obj.frame() {
+        Some((_, _, float)) if float.wrap != Wrap::Inline => bg.float,
+        _ => bg.inline,
+    }
+}
+
+/// Resolve backgrounds for requested text box targets inside `object`, propagating uniform
+/// Drawing Canvas fills to members while preserving each member's own opaque fill.
+fn find_text_boxes_in_object(object: &InlineObject, bg: Backdrop, skip_id: Option<u32>, targets: &mut BoxTargets) {
+    let root_bg = object_backdrop(object, bg);
+    let mut root = Some((object, root_bg));
+    let mut pending = Vec::new();
+    while let Some((obj, backdrop)) = root.take().or_else(|| pending.pop()) {
+        if obj.frame().is_some_and(|(_, _, float)| float.hidden) {
+            continue;
+        }
+        if let InlineObject::Group { children, canvas, .. } = obj {
+            let member_bg = match canvas {
+                Some(c) => shape_background(c.fill.as_ref(), ShapeKind::Rectangle, false, false, backdrop, None),
+                None => backdrop,
+            };
+            pending.extend(children.iter().rev().map(|child| (&child.obj, member_bg)));
+            continue;
+        }
+        let InlineObject::Shape { story: Some(id), kind, fill, effects, freeform, .. } = obj else { continue };
+        if skip_id == Some(*id) || !targets.entries.contains_key(id) {
+            continue;
+        }
+        targets
+            .record(*id, |auto_color| shape_background(fill.as_ref(), *kind, effects.soft_edge.is_some(), freeform.is_some(), backdrop, auto_color));
+    }
+}
+
+fn find_text_boxes_in_block(
     doc: &Document,
-    blocks: &[Arc<Block>],
-    target_id: u32,
-    page: Option<Rgb>,
-    auto_color: Option<Rgb>,
+    block: &Block,
+    bg: Backdrop,
+    table_para: Option<&ParaProps>,
+    skip_id: Option<u32>,
     depth: usize,
-    found: &mut Option<Option<Rgb>>,
+    targets: &mut BoxTargets,
 ) {
     if depth > MAX_DEPTH {
         return;
     }
-    for b in blocks {
-        match &**b {
-            Block::Para(p) => {
-                for obj in &p.objects {
-                    find_text_box_in_object(obj, target_id, page, auto_color, found);
-                }
+    match block {
+        Block::Para(p) => {
+            if p.objects.is_empty() {
+                return;
             }
-            Block::Table(t) => {
-                let look = wordcraft_layout::CellLook::new(doc, t);
-                for (ri, row) in t.rows.iter().enumerate() {
-                    for (ci, cell) in row.cells.iter().enumerate() {
-                        let cell_bg = if cell.props.picture.is_some() { None } else { look.fill(ri, ci).or(page) };
-                        find_text_box_in_blocks(doc, &cell.blocks, target_id, cell_bg, auto_color, depth + 1, found);
+            let para_bg = doc.styles.resolve_para_in(&p.props, table_para).shading.or(bg.inline);
+            let para_backdrop = Backdrop { inline: para_bg, float: bg.float };
+            for obj in &p.objects {
+                find_text_boxes_in_object(obj, para_backdrop, skip_id, targets);
+            }
+        }
+        Block::Table(t) => {
+            let mut look = None;
+            for (ri, row) in t.rows.iter().enumerate() {
+                for (ci, cell) in row.cells.iter().enumerate() {
+                    if !blocks_have_target(&cell.blocks, skip_id, targets, depth + 1) {
+                        continue;
                     }
+                    let look = look.get_or_insert_with(|| wordcraft_layout::CellLook::new(doc, t));
+                    let cell_bg = if cell.props.picture.is_some() { None } else { look.fill(ri, ci).or(bg.inline) };
+                    let t_para = look.para();
+                    find_text_boxes_in_blocks(doc, &cell.blocks, Backdrop::same(cell_bg), t_para, skip_id, depth + 1, targets);
                 }
             }
         }
     }
 }
 
-fn find_text_box_bg(doc: &Document, id: u32, page: Option<Rgb>, auto_color: Option<Rgb>) -> Option<Option<Rgb>> {
-    let mut found = None;
-    find_text_box_in_blocks(doc, &doc.body, id, page, auto_color, 0, &mut found);
-    for (pid, p) in &doc.parts {
-        if *pid != id {
-            find_text_box_in_blocks(doc, &p.blocks, id, page, auto_color, 0, &mut found);
-        }
+fn find_text_boxes_in_blocks(
+    doc: &Document,
+    blocks: &[Arc<Block>],
+    bg: Backdrop,
+    table_para: Option<&ParaProps>,
+    skip_id: Option<u32>,
+    depth: usize,
+    targets: &mut BoxTargets,
+) {
+    if depth > MAX_DEPTH {
+        return;
     }
-    found
+    for b in blocks {
+        find_text_boxes_in_block(doc, b, bg, table_para, skip_id, depth, targets);
+    }
+}
+
+/// Resolve the background of text box `id` (or its linked chain from `id` onward) in one document
+/// scan, resolving enclosing `PartKind::TextBox` parent backdrops with cycle detection.
+/// Returns `(found, hit_cycle)` where `found` is `None` if no visible anchor was found.
+fn resolve_doc_text_box(
+    doc: &Document,
+    id: u32,
+    page: Option<Rgb>,
+    visiting: &mut HashSet<u32>,
+    cache: &mut HashMap<u32, Option<Rgb>>,
+) -> (Option<Option<Rgb>>, bool) {
+    if let Some(&cached) = cache.get(&id) {
+        return (Some(cached), false);
+    }
+    if !visiting.insert(id) {
+        return (Some(None), true);
+    }
+    let chain = doc.text_box_chain(id);
+    let ids: Vec<u32> = match &chain {
+        Some(c) => {
+            let start = c.iter().position(|&b| b == id).unwrap_or(0);
+            c[start..].to_vec()
+        }
+        None => vec![id],
+    };
+    let mut targets = BoxTargets::new(ids.iter().map(|&bid| (bid, doc.parts.get(&bid).and_then(|p| p.body.auto_color))));
+    find_text_boxes_in_blocks(doc, &doc.body, Backdrop::same(page), None, None, 0, &mut targets);
+    let mut hit_cycle = false;
+    for (pid, p) in &doc.parts {
+        if !blocks_have_target(&p.blocks, Some(*pid), &targets, 0) {
+            continue;
+        }
+        let bg = match p.kind {
+            PartKind::TextBox => {
+                let (parent_res, cycled) = resolve_doc_text_box(doc, *pid, page, visiting, cache);
+                hit_cycle |= cycled;
+                let parent_bg = parent_res.flatten();
+                Backdrop { inline: parent_bg, float: if parent_bg == page { page } else { None } }
+            }
+            PartKind::Comment => Backdrop::same(Some(Rgb::WHITE)),
+            _ => Backdrop::same(page),
+        };
+        find_text_boxes_in_blocks(doc, &p.blocks, bg, None, Some(*pid), 0, &mut targets);
+    }
+    visiting.remove(&id);
+
+    let result = if chain.is_some() {
+        let mut agreed: Option<Rgb> = None;
+        let mut ok = true;
+        for &bid in &ids {
+            let Some(bg) = targets.entries.get(&bid).and_then(|(_, f)| *f).flatten() else {
+                ok = false;
+                break;
+            };
+            match agreed {
+                None => agreed = Some(bg),
+                Some(prev) if prev != bg => {
+                    ok = false;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Some(if ok { agreed } else { None })
+    } else {
+        targets.entries.get(&id).and_then(|(_, f)| *f)
+    };
+
+    if !hit_cycle && let Some(bg) = result {
+        cache.insert(id, bg);
+    }
+    (result, hit_cycle)
 }
 
 /// Effective background of `story` (`None` when the background is non-uniform or unknown).
@@ -179,21 +344,9 @@ fn story_background(doc: &Document, story: StoryRef) -> Option<Rgb> {
     if part.kind != PartKind::TextBox {
         return page;
     }
-    if let Some(chain) = doc.text_box_chain(id) {
-        let start = chain.iter().position(|&b| b == id).unwrap_or(0);
-        let mut agreed: Option<Rgb> = None;
-        for &bid in &chain[start..] {
-            let auto_color = doc.parts.get(&bid).and_then(|p| p.body.auto_color);
-            let bg = find_text_box_bg(doc, bid, page, auto_color).flatten()?;
-            match agreed {
-                None => agreed = Some(bg),
-                Some(prev) if prev != bg => return None,
-                _ => {}
-            }
-        }
-        return agreed;
-    }
-    find_text_box_bg(doc, id, page, part.body.auto_color).unwrap_or(page)
+    let mut visiting = HashSet::new();
+    let mut cache = HashMap::new();
+    resolve_doc_text_box(doc, id, page, &mut visiting, &mut cache).0.unwrap_or(page)
 }
 
 /// Effective background enclosing `path` in `story` (cell/table shading walking outward, else story).
@@ -351,12 +504,69 @@ fn normalize_table(doc: &Document, t: &mut Table, enclosing_bg: Option<Rgb>, sto
     }
 }
 
+struct FragPartScan<'a> {
+    doc: &'a Document,
+    frag: &'a Fragment,
+    first_para_bg: Option<Rgb>,
+    dest_enclosing_bg: Option<Rgb>,
+    table_para: Option<&'a ParaProps>,
+    use_first_para_override: bool,
+}
+
+fn scan_frag_blocks_for_parts(ctx: &FragPartScan<'_>, targets: &mut BoxTargets) {
+    let first_bg = Backdrop { inline: ctx.first_para_bg, float: ctx.dest_enclosing_bg };
+    let enclosing = Backdrop::same(ctx.dest_enclosing_bg);
+    for (idx, block) in ctx.frag.blocks.iter().enumerate() {
+        match block {
+            Block::Para(p) if idx == 0 && ctx.use_first_para_override => {
+                for obj in &p.objects {
+                    find_text_boxes_in_object(obj, first_bg, None, targets);
+                }
+            }
+            _ => find_text_boxes_in_block(ctx.doc, block, enclosing, ctx.table_para, None, 1, targets),
+        }
+    }
+}
+
+fn resolve_frag_part_bg(
+    ctx: &FragPartScan<'_>,
+    id: u32,
+    visiting: &mut HashSet<u32>,
+    cache: &mut HashMap<u32, Option<Rgb>>,
+) -> (Option<Option<Rgb>>, bool) {
+    if let Some(&cached) = cache.get(&id) {
+        return (Some(cached), false);
+    }
+    if !visiting.insert(id) {
+        return (Some(None), true);
+    }
+    let auto_color = ctx.frag.parts.get(&id).and_then(|p| p.body.auto_color);
+    let mut targets = BoxTargets::new([(id, auto_color)]);
+    scan_frag_blocks_for_parts(ctx, &mut targets);
+    let mut hit_cycle = false;
+    for (pid, p) in &ctx.frag.parts {
+        if !blocks_have_target(&p.blocks, Some(*pid), &targets, 0) {
+            continue;
+        }
+        let (parent_res, cycled) = resolve_frag_part_bg(ctx, *pid, visiting, cache);
+        hit_cycle |= cycled;
+        let parent_bg = parent_res.flatten();
+        let bg = Backdrop { inline: parent_bg, float: if parent_bg == ctx.dest_enclosing_bg { ctx.dest_enclosing_bg } else { None } };
+        find_text_boxes_in_blocks(ctx.doc, &p.blocks, bg, None, Some(*pid), 0, &mut targets);
+    }
+    visiting.remove(&id);
+    let result = targets.entries.get(&id).and_then(|(_, f)| *f);
+    if !hit_cycle && let Some(bg) = result {
+        cache.insert(id, bg);
+    }
+    (result, hit_cycle)
+}
+
 /// Normalize unreadable text colours in an externally imported fragment before it is inserted at
 /// post-deletion position `at`. Mirrors [`super::paste::insert_as_is`] and
 /// [`Document::insert_fragment`]'s formatting rules on the first block.
 pub(super) fn normalize_fragment(doc: &Document, at: &Pos, frag: &mut Fragment) {
     wordcraft_doc::edit::fit_fragment_tables(at, frag);
-    let story_bg = story_background(doc, at.story);
     let story_auto = story_auto_color(doc, at.story);
     let dest_enclosing_bg = enclosing_background(doc, at.story, &at.path);
     let table_para = table_style_para(doc, at);
@@ -366,16 +576,19 @@ pub(super) fn normalize_fragment(doc: &Document, at: &Pos, frag: &mut Fragment) 
     let is_dest_empty = dest_para.is_some_and(Paragraph::is_empty);
     let dest_style = dest_para.and_then(|p| p.props.style.clone());
     let frag_len = frag.blocks.len();
+    let use_first_para_override = frag_len == 1 && dest_para.is_some();
+    let mut first_para_bg = None;
 
     for (idx, block) in frag.blocks.iter_mut().enumerate() {
         match block {
             // Single-paragraph inline paste keeps the destination paragraph's properties and only
             // adopts source shading into an empty, unshaded destination. Multi-block paste adopts
             // the first paragraph's properties (`paste::insert_as_is`), matching the fallback arm.
-            Block::Para(p) if idx == 0 && frag_len == 1 && dest_para.is_some() => {
+            Block::Para(p) if idx == 0 && use_first_para_override => {
                 let src_shading = doc.styles.resolve_para(&p.props).shading;
                 let effective_shading = if is_dest_empty && dest_para_shading.is_none() { src_shading } else { dest_para_shading };
                 let para_bg = effective_shading.or(dest_enclosing_bg);
+                first_para_bg = para_bg;
                 normalize_para(&doc.styles, p, dest_style.as_deref(), table_chr.as_ref(), para_bg, story_auto);
             }
             Block::Para(p) => {
@@ -389,35 +602,31 @@ pub(super) fn normalize_fragment(doc: &Document, at: &Pos, frag: &mut Fragment) 
     }
 
     if !frag.parts.is_empty() {
-        let page = page_background(doc);
-        let ids: Vec<u32> = frag.parts.keys().copied().collect();
-        for id in ids {
-            let auto_color = frag.parts.get(&id).and_then(|p| p.body.auto_color);
-            let mut found = None;
-            for block in &frag.blocks {
-                match block {
-                    Block::Para(p) => {
-                        for obj in &p.objects {
-                            find_text_box_in_object(obj, id, page, auto_color, &mut found);
-                        }
-                    }
-                    Block::Table(t) => {
-                        let look = wordcraft_layout::CellLook::new(doc, t);
-                        for (ri, row) in t.rows.iter().enumerate() {
-                            for (ci, cell) in row.cells.iter().enumerate() {
-                                let cell_bg = if cell.props.picture.is_some() { None } else { look.fill(ri, ci).or(page) };
-                                find_text_box_in_blocks(doc, &cell.blocks, id, cell_bg, auto_color, 1, &mut found);
-                            }
-                        }
-                    }
+        let scan_ctx = FragPartScan { doc, frag, first_para_bg, dest_enclosing_bg, table_para: table_para.as_ref(), use_first_para_override };
+        let mut targets = BoxTargets::new(frag.parts.iter().map(|(&id, p)| (id, p.body.auto_color)));
+        scan_frag_blocks_for_parts(&scan_ctx, &mut targets);
+        let nested_sources: Vec<u32> =
+            frag.parts.iter().filter(|(pid, p)| blocks_have_target(&p.blocks, Some(**pid), &targets, 0)).map(|(pid, _)| *pid).collect();
+        if !nested_sources.is_empty() {
+            let mut visiting = HashSet::new();
+            let mut cache = HashMap::new();
+            for pid in nested_sources {
+                let (parent_res, _) = resolve_frag_part_bg(&scan_ctx, pid, &mut visiting, &mut cache);
+                let parent_bg = parent_res.flatten();
+                let bg = Backdrop { inline: parent_bg, float: if parent_bg == dest_enclosing_bg { dest_enclosing_bg } else { None } };
+                if let Some(part) = frag.parts.get(&pid) {
+                    find_text_boxes_in_blocks(doc, &part.blocks, bg, None, Some(pid), 0, &mut targets);
                 }
             }
-            let part_bg = found.unwrap_or(story_bg);
+        }
+        let ids: Vec<u32> = frag.parts.keys().copied().collect();
+        for id in ids {
+            let part_bg = targets.entries.get(&id).and_then(|(_, f)| *f).unwrap_or(dest_enclosing_bg);
             let Some(part) = frag.parts.get(&id) else { continue };
-            let mut blocks = part.blocks.clone();
-            let mut unwrapped: Vec<Block> = blocks.iter().map(|b| (**b).clone()).collect();
+            let auto_color = part.body.auto_color;
+            let mut unwrapped: Vec<Block> = part.blocks.iter().map(|b| (**b).clone()).collect();
             normalize_blocks(doc, &mut unwrapped, part_bg, None, None, auto_color, 0);
-            blocks = unwrapped.into_iter().map(Arc::new).collect();
+            let blocks: Vec<Arc<Block>> = unwrapped.into_iter().map(Arc::new).collect();
             if let Some(part) = frag.parts.get_mut(&id) {
                 part.blocks = blocks;
             }
@@ -469,5 +678,54 @@ pub(super) fn normalize_table_cells(doc: &mut Document, story: StoryRef, tp: &Pa
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wordcraft_doc::para::{OBJ, ShapeKind};
+    use wordcraft_doc::{Part, Table, para_block};
+
+    #[test]
+    fn fragment_no_fill_textbox_uses_destination_cell_shading_and_keeps_solid_fill() {
+        let make_frag = |box_fill: Option<Fill>| {
+            let mut p = Paragraph::with_text(&OBJ.to_string(), CharProps::default());
+            p.objects.push(InlineObject::Shape {
+                kind: ShapeKind::TextBox,
+                w: 120.0,
+                h: 40.0,
+                fill: box_fill,
+                stroke: None,
+                stroke_width: 0.0,
+                float: Default::default(),
+                story: Some(10),
+                freeform: None,
+                effects: Default::default(),
+                extra: Default::default(),
+            });
+            let mut box_p = Paragraph::with_text("FragBox", CharProps { color: Some(TextColor::Rgb(Rgb::WHITE)), ..Default::default() });
+            box_p.mark.color = Some(TextColor::Rgb(Rgb::WHITE));
+            let mut frag = Fragment::default();
+            frag.blocks = vec![Block::Para(p)];
+            frag.parts.insert(10, Part { kind: PartKind::TextBox, blocks: vec![para_block(box_p)], body: Default::default() });
+            frag
+        };
+
+        let mut doc = Document::default();
+        let mut t = Table::new(1, 1, 400.0);
+        t.rows[0].cells[0].props.shading = Some(Rgb::BLACK);
+        doc.body = vec![Arc::new(Block::Table(t))];
+        let at = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+
+        let mut no_fill_frag = make_frag(None);
+        normalize_fragment(&doc, &at, &mut no_fill_frag);
+        let no_fill_p = no_fill_frag.parts.get(&10).unwrap().blocks[0].as_para().unwrap();
+        assert_eq!(no_fill_p.props_of_char(0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+
+        let mut white_fill_frag = make_frag(Some(Fill::solid(Rgb::WHITE)));
+        normalize_fragment(&doc, &at, &mut white_fill_frag);
+        let white_fill_p = white_fill_frag.parts.get(&10).unwrap().blocks[0].as_para().unwrap();
+        assert_eq!(white_fill_p.props_of_char(0).color, None);
     }
 }

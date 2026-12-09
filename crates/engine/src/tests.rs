@@ -3067,6 +3067,34 @@ fn rtf_paste_special_dark_destinations_and_internal_copy_contrast() {
     let tb_para = s.doc.para(wordcraft_doc::StoryRef::Part(tb), &wordcraft_doc::Path::top(0)).unwrap();
     assert_eq!(tb_para.props_of_char(0).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
 
+    // Solid-white text box clears white text so the inserted glyphs draw black.
+    let mut s = self::s();
+    let tb_white = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    let obj = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().objects.last_mut().unwrap();
+    let wordcraft_doc::para::InlineObject::Shape { fill, .. } = obj else { panic!("expected shape") };
+    *fill = Some(wordcraft_doc::fill::Fill::solid(wordcraft_doc::Rgb::WHITE));
+    run(&mut s, "caret.set", json!({"pos": {"story": {"part": tb_white}, "path": [0], "off": 0}}));
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "Box",
+            "html": r#"<span style="color:#ffffff">Box</span>"#,
+        }),
+    );
+    let tb_para = s.doc.para(wordcraft_doc::StoryRef::Part(tb_white), &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(tb_para.props_of_char(0).color, None);
+    let layout = s.layout();
+    let draws = wordcraft_layout::display::page_display(&s.doc, &layout.pages[0], &Default::default());
+    let box_colors: Vec<wordcraft_doc::Rgb> = draws
+        .iter()
+        .filter_map(|d| match d {
+            wordcraft_layout::display::Draw::Glyphs { text, color, .. } if text.contains("Box") => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(box_colors, vec![wordcraft_doc::Rgb::BLACK]);
+
     // Pasting a dark HTML table into an unshaded WordCraft table replaces cell shading with the
     // destination cell's unshaded background and clears white text; Paste as Nested Table keeps both.
     for (cmd, want_color) in [("edit.paste", None), ("edit.pasteNestedTable", Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)))] {
@@ -3280,6 +3308,106 @@ fn paste_contrast_edge_cases_match_layout_and_selection_deletion() {
     }
     let flat_p = leaf.rows[0].cells[0].blocks[0].as_para().unwrap();
     assert_eq!(flat_p.props_of_char(0).color, None, "flattened cell text on white page clears white color");
+}
+
+/// Drawing Canvas fills propagate to no-fill members, inline nested text boxes inherit their
+/// parent box's backdrop, and cyclic text box anchors skip color normalization (#8207).
+#[test]
+fn paste_contrast_canvas_and_nested_text_boxes() {
+    use wordcraft_doc::fill::{Fill, Gradient, GradientKind};
+    use wordcraft_doc::para::{CanvasStyle, GroupChild, InlineObject, Wrap};
+    use wordcraft_doc::props::{CharProps, Rgb, TextColor};
+    use wordcraft_doc::wordart::GradStop;
+
+    // 1. Drawing Canvas passes a uniform fill to no-fill members, treats gradient canvas as unknown,
+    // and still respects each member's own opaque fill.
+    let make_canvas_case = |canvas_fill: Option<Fill>, member_fill: Option<Fill>| {
+        let mut s = self::s();
+        let tb = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+        let p = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let mut member = p.objects.pop().unwrap();
+        if let InlineObject::Shape { fill, .. } = &mut member {
+            *fill = member_fill;
+        }
+        p.objects.push(InlineObject::Group {
+            w: 200.0,
+            h: 120.0,
+            float: Default::default(),
+            ch_w: 200.0,
+            ch_h: 120.0,
+            children: vec![GroupChild { x: 10.0, y: 10.0, obj: member }],
+            canvas: Some(CanvasStyle { fill: canvas_fill, ..Default::default() }),
+        });
+        run(&mut s, "caret.set", json!({"pos": {"story": {"part": tb}, "path": [0], "off": 0}}));
+        run(&mut s, "edit.paste", json!({"text": "Canvas", "html": r#"<span style="color:#ffffff">Canvas</span>"#}));
+        s.doc.para(wordcraft_doc::StoryRef::Part(tb), &wordcraft_doc::Path::top(0)).unwrap().props_of_char(0).color
+    };
+
+    assert_eq!(make_canvas_case(Some(Fill::solid(Rgb::BLACK)), None), Some(TextColor::Rgb(Rgb::WHITE)));
+    assert_eq!(make_canvas_case(Some(Fill::solid(Rgb::BLACK)), Some(Fill::solid(Rgb::WHITE))), None);
+    let grad = Fill::Gradient(std::sync::Arc::new(Gradient {
+        stops: vec![GradStop { pos: 0.0, color: Rgb::BLACK, transparency: 0.0 }, GradStop { pos: 100.0, color: Rgb::WHITE, transparency: 0.0 }],
+        kind: GradientKind::Linear { angle: 0.0, scaled: false },
+        tile: None,
+        rot_with_shape: false,
+        flip: Default::default(),
+    }));
+    assert_eq!(make_canvas_case(Some(grad), None), Some(TextColor::Rgb(Rgb::WHITE)));
+
+    // 2. Inline no-fill text box inside a black parent text box inherits parent backdrop.
+    let mut s = self::s();
+    let outer = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    s.doc.body.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("", CharProps::default())));
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1], "off": 0}}));
+    let inner = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    let mut inner_obj = s.doc.body.pop().unwrap().as_para().unwrap().objects[0].clone();
+    let body_p = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    if let InlineObject::Shape { fill, .. } = &mut body_p.objects[0] {
+        *fill = Some(Fill::solid(Rgb::BLACK));
+    }
+    if let InlineObject::Shape { fill, float, .. } = &mut inner_obj {
+        *fill = None;
+        float.wrap = Wrap::Inline;
+    }
+    let outer_end = s.doc.end_of(wordcraft_doc::StoryRef::Part(outer));
+    s.doc.insert_object(&outer_end, inner_obj, &CharProps::default()).unwrap();
+    run(&mut s, "caret.set", json!({"pos": {"story": {"part": inner}, "path": [0], "off": 0}}));
+    run(&mut s, "edit.paste", json!({"text": "Inner", "html": r#"<span style="color:#ffffff">Inner</span>"#}));
+    let inner_p = s.doc.para(wordcraft_doc::StoryRef::Part(inner), &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(inner_p.props_of_char(0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+
+    // 3. Cyclic pair of no-fill text boxes (`cyc_a` inside white `outer` and `cyc_b`, `cyc_b` inside `cyc_a`)
+    // cannot establish a backdrop and skips clearing white without infinite recursion.
+    let mut s = self::s();
+    let outer = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    s.doc.body.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("", CharProps::default())));
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1], "off": 0}}));
+    let cyc_a = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    s.doc.body.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("", CharProps::default())));
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [2], "off": 0}}));
+    let cyc_b = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    let mut obj_b = s.doc.body.pop().unwrap().as_para().unwrap().objects[0].clone();
+    let mut obj_a = s.doc.body.pop().unwrap().as_para().unwrap().objects[0].clone();
+    let body_p = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    if let InlineObject::Shape { fill, .. } = &mut body_p.objects[0] {
+        *fill = Some(Fill::solid(Rgb::WHITE));
+    }
+    for obj in [&mut obj_a, &mut obj_b] {
+        if let InlineObject::Shape { fill, float, .. } = obj {
+            *fill = None;
+            float.wrap = Wrap::Inline;
+        }
+    }
+    let end_outer = s.doc.end_of(wordcraft_doc::StoryRef::Part(outer));
+    s.doc.insert_object(&end_outer, obj_a.clone(), &CharProps::default()).unwrap();
+    let end_a = s.doc.end_of(wordcraft_doc::StoryRef::Part(cyc_a));
+    s.doc.insert_object(&end_a, obj_b, &CharProps::default()).unwrap();
+    let end_b = s.doc.end_of(wordcraft_doc::StoryRef::Part(cyc_b));
+    s.doc.insert_object(&end_b, obj_a, &CharProps::default()).unwrap();
+    run(&mut s, "caret.set", json!({"pos": {"story": {"part": cyc_b}, "path": [0], "off": 0}}));
+    run(&mut s, "edit.paste", json!({"text": "Cycle", "html": r#"<span style="color:#ffffff">Cycle</span>"#}));
+    let cyc_p = s.doc.para(wordcraft_doc::StoryRef::Part(cyc_b), &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(cyc_p.props_of_char(0).color, Some(TextColor::Rgb(Rgb::WHITE)));
 }
 
 /// A CF_HTML ("HTML Format") clipboard payload around `html`, with the byte offsets Windows writes.
