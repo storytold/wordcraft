@@ -218,7 +218,7 @@ fn with_eq<R>(s: &mut Session, at: &Pos, f: impl FnOnce(&mut Math, &mut bool) ->
     let r = f(&mut candidate, &mut next_display);
     // Materializing cached linear text alone deepens nothing: check only a changed tree.
     if candidate.nodes != *nodes_before {
-        check_nesting(&math.nodes, &candidate.nodes, at)?;
+        check_nesting(nodes_before, &candidate.nodes, at)?;
     }
     let new_linear = if candidate.linear { plain(&candidate.nodes) } else { to_linear(&candidate.nodes) };
     let content_changed = candidate.nodes != *nodes_before || candidate.linear != linear_mode_before;
@@ -527,10 +527,7 @@ fn move_caret(s: &mut Session, v: &Value) -> CmdResult {
         }
         pos = candidate_pos;
         if changed && candidate != before {
-            let Some(InlineObject::Equation { math, .. }) = s.doc.para_at(&m.at).and_then(|p| p.object_at(m.at.off)) else {
-                return Err(CmdError::Failed("no equation there".into()));
-            };
-            check_nesting(&math.nodes, &candidate, &m.at)?;
+            check_nesting(&before, &candidate, &m.at)?;
             // `equation.move` is a pure command, so record the edit here.
             s.checkpoint("Build Up");
             let (_, effect) = with_eq(s, &m.at, |math, _| math.nodes = candidate.clone())?;
