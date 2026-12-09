@@ -141,7 +141,8 @@ fn all_objects(page: &Page, index: usize) -> impl Iterator<Item = ObjectHit> + '
 }
 
 fn objects_in(items: &[Placed], index: usize) -> impl Iterator<Item = ObjectHit> + '_ {
-    // Count each item inspected, including pages a lookup searches without finding its object.
+    // Use the document counter so engine tests can see these inspections. Count every item,
+    // including non-objects and items on pages where the lookup misses.
     items.iter().rev().inspect(|_| wordcraft_doc::work::steps(1)).filter_map(move |it| match it {
         Placed::Object { rect, spin, story, path, off, text_box, wrap, origin, .. } => Some(ObjectHit {
             page: index,
@@ -1215,13 +1216,8 @@ fn score(l: &LineHit, x: f32, y: f32) -> f32 {
 mod object_index_tests {
     use super::*;
 
-    /// Compare with the ordinary lookup, including repeated rows/parts and within-page ties.
-    #[test]
-    fn indexed_objects_keep_page_hints_and_first_match_order() {
-        let body = Pos::body(0, 3);
-        let header = Pos::new(StoryRef::Part(7), Path(vec![0, 0, 0, 1]), 6);
-        let footer = Pos::new(StoryRef::Part(8), Path(vec![0]), 0);
-        let object = |pos: &Pos, x| Placed::Object {
+    fn object(pos: &Pos, x: f32) -> Placed {
+        Placed::Object {
             rect: Rect::new(x, 20.0, 40.0, 30.0),
             spin: wordcraft_geom::Spin::default(),
             story: pos.story,
@@ -1231,7 +1227,39 @@ mod object_index_tests {
             wrap: Wrap::InFrontOfText,
             origin: Point::new(5.0, 6.0),
             group_boxes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn object_lookup_counts_inspected_items_in_document_work() {
+        let pos = Pos::body(0, 3);
+        let non_object = || Placed::Fill { rect: Rect::new(0.0, 0.0, 1.0, 1.0), color: wordcraft_doc::props::Rgb(0, 0, 0) };
+        let layout = DocLayout {
+            pages: vec![
+                Page { items: vec![object(&pos, 10.0), non_object()], ..Default::default() },
+                Page { items: vec![non_object()], ..Default::default() },
+            ],
+            ..Default::default()
         };
+        for (target, expected_page, expected_steps) in [(pos, Some(0), 2), (Pos::body(99, 3), None, 3)] {
+            let mut document_steps = 0;
+            let layout_steps = crate::work::count(|| {
+                document_steps = wordcraft_doc::work::count(|| {
+                    assert_eq!(layout.object(&target, 0).map(|hit| hit.page), expected_page);
+                });
+            });
+            assert_eq!(document_steps, expected_steps);
+            assert_eq!(layout_steps, 0);
+        }
+    }
+
+    /// Compare with the ordinary lookup, including repeated rows/parts and within-page ties.
+    #[test]
+    fn indexed_objects_keep_page_hints_and_first_match_order() {
+        let body = Pos::body(0, 3);
+        let header = Pos::new(StoryRef::Part(7), Path(vec![0, 0, 0, 1]), 6);
+        let footer = Pos::new(StoryRef::Part(8), Path(vec![0]), 0);
+
         let layout = DocLayout {
             pages: vec![
                 Page { items: vec![object(&body, 10.0), object(&body, 11.0)], header: vec![object(&header, 12.0)], ..Default::default() },
