@@ -641,6 +641,55 @@ fn a_linked_box_in_a_header_sized_by_a_share_splits_the_text_at_its_drawn_size()
     assert_eq!(drawn, own, "the first box takes the text that fits the width it is drawn at in the header");
 }
 
+/// #9786 review: a linked box in a section's first-page header, sized as a share of the inside
+/// margin, takes its part of the text at its size on that page when the section's numbers start
+/// at 2: the inside margin is then the left one, 36 pt (108 pt on an odd page).
+#[test]
+fn a_linked_box_in_a_first_page_header_numbered_even_splits_the_text_at_its_size_there() {
+    use wordcraft_doc::para::{Float, RelSize, SizeFrom};
+    crate::test_fonts();
+    let text = "Words that run on well past the first little box. ".repeat(12);
+    let chain = |rel: bool| {
+        let mut d = Document::from_text("one\ntwo");
+        d.last_section.margin_left = 36.0;
+        d.last_section.margin_right = 108.0;
+        d.last_section.title_page = true;
+        d.last_section.page_num_start = Some(2);
+        let w = if rel { 72.0 } else { 36.0 };
+        let rel_w = rel.then_some(RelSize { from: SizeFrom::InsideMargin, pct: 100_000 });
+        let a = text_box_with(&mut d, 0, &text, w, 60.0, TextBody::default(), Float { rel_w, ..super::page_float(0.0, 72.0) });
+        let b = text_box_with(&mut d, 1, "", 144.0, 400.0, TextBody::default(), super::page_float(200.0, 300.0));
+        d.parts.get_mut(&a).unwrap().body.next = Some(b);
+        let blocks = std::mem::replace(&mut d.body, Document::from_text("body").body);
+        let hid = d.add_part(PartKind::Header, blocks);
+        d.last_section.headers.first = Some(hid);
+        let l = lay(&d);
+        let header = &l.pages[0].header;
+        let w = header
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Object { rect, text_box: Some(s), .. } if *s == a => Some(*rect),
+                _ => None,
+            })
+            .min_by(|p, q| (p.y, p.x).partial_cmp(&(q.y, q.x)).unwrap())
+            .unwrap()
+            .w;
+        let shown: usize = header
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Lines { story: StoryRef::Part(s), l0, l1, .. } if *s == a => Some(l1 - l0),
+                _ => None,
+            })
+            .sum();
+        (w, shown)
+    };
+    let (drawn_w, drawn) = chain(true);
+    let (own_w, own) = chain(false);
+    assert!((drawn_w - own_w).abs() < 0.01, "{drawn_w} {own_w}");
+    assert!(drawn > 0);
+    assert_eq!(drawn, own, "the first box takes the text that fits the width it is drawn at on page 2");
+}
+
 /// #6770 review: a text box that fits its text keeps the height of its text whatever share of a
 /// height it holds (Word for Windows: five lines 120.95 pt high where half the margin is 346.9 pt).
 #[test]

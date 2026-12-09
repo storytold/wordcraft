@@ -227,7 +227,8 @@ fn shared_box<'d>(o: &'d InlineObject, ids: Option<&BTreeSet<u32>>) -> Option<(u
 /// boxes are placed, so a body box's page is the one the pass before drew it on ([`chain_pages`]),
 /// at first an odd one: only inside and outside margins, and left and right ones with mirror
 /// margins, tell the two apart. A header's or footer's box takes the first section naming its
-/// part, on an even page when that is the even pages' part (#9786).
+/// part, on an even page when that is the even pages' part, or the first page's part of a section
+/// whose numbers restart at an even one (#9786).
 fn chain_sizes(ctx: &Ctx, ids: &BTreeSet<u32>) -> std::collections::BTreeMap<u32, (f32, f32)> {
     let mut sizes = ctx.doc.text_box_sizes(ids);
     let sections = ctx.doc.sections();
@@ -243,7 +244,9 @@ fn chain_sizes(ctx: &Ctx, ids: &BTreeSet<u32>) -> std::collections::BTreeMap<u32
     let mut named = BTreeSet::new();
     for (_, sect) in &sections {
         for set in [sect.headers, sect.footers] {
-            for (part, even) in [(set.first, false), (set.default, false), (set.even, true)] {
+            // The first page's part is drawn on an even page when the section restarts its numbers there.
+            let first_even = sect.page_num_start.is_some_and(|n| n.is_multiple_of(2));
+            for (part, even) in [(set.first, first_even), (set.default, false), (set.even, true)] {
                 let Some(part) = part.filter(|p| named.insert(*p)).and_then(|p| ctx.doc.parts.get(&p)) else { continue };
                 for b in &part.blocks {
                     let Block::Para(p) = &**b else { continue };
