@@ -1,4 +1,5 @@
 use super::*;
+use crate::media::fit_cache;
 use wordcraft_layout::display::page_display;
 use wordcraft_layout::{LayoutCache, LayoutOptions, layout};
 
@@ -264,7 +265,7 @@ fn stem_darkening_follows_the_macos_curve() {
     assert_eq!(stem_darkening(f64::NAN), 0.0);
     assert_eq!(stem_darkening(-5.0), 0.0);
     // Small text grows in proportion to its pixel size...
-    assert!((stem_darkening(10.0) - 10.0 * 0.0121 * 2.25 / 2.0).abs() < 1e-9);
+    assert!((stem_darkening(10.0) - 10.0 * 0.0121).abs() < 1e-9);
     // ...body text on a Retina screen hits the 0.3 px cap...
     assert_eq!(stem_darkening(30.0), 0.3);
     assert_eq!(stem_darkening(72.0), 0.3);
@@ -282,20 +283,408 @@ fn text_darkening_adds_ink_on_screen_only() {
     let d = Document::from_text("Marketing analytics lead with twelve years of measurement work.");
     let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
     let plain = render_page(&d, &l.pages[0], 2.0, &RenderOptions::default());
-    let dark = render_page(&d, &l.pages[0], 2.0, &RenderOptions { text_darkening: true, ..Default::default() });
+    let dark = render_page(&d, &l.pages[0], 2.0, &RenderOptions { text_darkening: 1.0, ..Default::default() });
     let (a, b) = (ink(&plain), ink(&dark));
     // About 0.3 px more on every edge of an 11 pt line at 2x: clearly more ink, not bold.
     assert!(b as f64 > a as f64 * 1.08 && (b as f64) < a as f64 * 1.6, "plain {a}, darkened {b}");
     // Off by default: exports and thumbnails are untouched.
-    assert!(!RenderOptions::default().text_darkening);
+    assert_eq!(RenderOptions::default().text_darkening, 0.0);
+}
+
+#[test]
+fn text_darkening_is_a_strength() {
+    let d = Document::from_text("Marketing analytics lead with twelve years of measurement work.");
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let at = |strength: f32| ink(&render_page(&d, &l.pages[0], 2.0, &RenderOptions { text_darkening: strength, ..Default::default() }));
+    // The system's lighter, default and stronger steps each add ink.
+    let (none, light, default, strong) = (at(0.0), at(0.5), at(1.0), at(1.5));
+    assert!(none < light && light < default && default < strong, "{none} {light} {default} {strong}");
+    assert_eq!(none, ink(&render_page(&d, &l.pages[0], 2.0, &RenderOptions::default())));
+    // No more than twice the default, and junk is no darkening at all.
+    assert_eq!(at(2.0), at(50.0));
+    assert_eq!(at(2.0), at(f32::INFINITY.min(f32::MAX)));
+    for junk in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+        assert_eq!(at(junk), none, "{junk}");
+    }
+}
+
+/// Inked pixels that are only partly covered (grey): an edge between two pixel rows.
+fn grey(img: &Rendered) -> usize {
+    img.pixels.as_chunks::<4>().0.iter().filter(|p| (40..215).contains(&p[0])).count()
+}
+
+/// The first and last pixel columns with any ink.
+fn ink_columns(img: &Rendered) -> (usize, usize) {
+    let w = img.width as usize;
+    let inked: Vec<usize> = img.pixels.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[0] < 250).map(|(i, _)| i % w.max(1)).collect();
+    (inked.iter().copied().min().unwrap_or(0), inked.iter().copied().max().unwrap_or(0))
+}
+
+/// The first and last pixel rows with any ink.
+fn ink_row_span(img: &Rendered) -> (usize, usize) {
+    let w = img.width as usize;
+    let inked: Vec<usize> = img.pixels.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[0] < 250).map(|(i, _)| i / w.max(1)).collect();
+    (inked.iter().copied().min().unwrap_or(0), inked.iter().copied().max().unwrap_or(0))
+}
+
+/// One line of flat-footed capitals in a bundled face: no letter dips under the baseline.
+fn flat_capitals() -> (Document, wordcraft_layout::DocLayout) {
+    let mut d = Document::from_text("THE FELT HILT FILE LIFT HEFT TILT");
+    let styles = std::sync::Arc::make_mut(&mut d.styles);
+    styles.default_chr.font = Some("Source Sans 3".into());
+    styles.default_chr.size = Some(12.0);
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    (d, l)
+}
+
+#[test]
+fn a_snapped_baseline_ends_the_letters_on_a_whole_pixel_row() {
+    let (d, l) = flat_capitals();
+    let snap = RenderOptions { baseline_snap: true, ..Default::default() };
+    // Scales that put the baseline at different places between two pixel rows.
+    let mut sharper = 0;
+    for scale in [1.0, 1.25, 1.45, 96.0 / 72.0 * 1.45, 2.0, 2.3] {
+        let plain = render_page(&d, &l.pages[0], scale, &RenderOptions::default());
+        let snapped = render_page(&d, &l.pages[0], scale, &snap);
+        // The row under the letters' feet: all of it white once the baseline is on a pixel
+        // boundary, where the unsnapped feet leave a grey row or end a row early.
+        let (_, foot) = ink_row_span(&snapped);
+        let w = snapped.width as usize;
+        let foot_row = &snapped.pixels[foot * w * 4..(foot + 1) * w * 4];
+        let darkest = foot_row.as_chunks::<4>().0.iter().map(|p| p[0]).min().unwrap_or(255);
+        assert!(darkest < 16, "scale {scale}: the feet fill their last row (darkest pixel {darkest})");
+        let (g0, g1) = (grey(&plain), grey(&snapped));
+        assert!(g1 <= g0, "scale {scale}: grey pixels: plain {g0}, snapped {g1}");
+        sharper += usize::from(g1 < g0);
+        // The same weight, and nothing moves sideways.
+        let (a, b) = (ink(&plain), ink(&snapped));
+        assert!((b as f64 - a as f64).abs() < a as f64 * 0.02, "scale {scale}: ink: plain {a}, snapped {b}");
+        assert_eq!(ink_columns(&plain), ink_columns(&snapped), "scale {scale}");
+        // No more than half a pixel up or down.
+        let ((t0, b0), (t1, b1)) = (ink_row_span(&plain), ink_row_span(&snapped));
+        assert!(t0.abs_diff(t1) <= 1 && b0.abs_diff(b1) <= 1, "scale {scale}: plain {t0}..{b0}, snapped {t1}..{b1}");
+    }
+    assert!(sharper >= 3, "snapping sharpened {sharper} of 6 scales");
+    // Off by default: exports and thumbnails are untouched.
+    assert!(!RenderOptions::default().baseline_snap);
+}
+
+#[test]
+fn rotated_views_keep_their_baselines() {
+    let (d, l) = flat_capitals();
+    let snap = RenderOptions { baseline_snap: true, ..Default::default() };
+    let view = Affine::translate((300.0, -50.0)) * Affine::rotate(0.3) * Affine::scale(1.9);
+    let plain = render_region(&d, &l.pages[0], 600, 300, view, &RenderOptions::default());
+    assert!(ink(&plain) > 0);
+    assert_eq!(plain.pixels, render_region(&d, &l.pages[0], 600, 300, view, &snap).pixels);
+}
+
+#[test]
+fn darkening_thickens_stems_and_leaves_the_tops_and_feet_of_letters_alone() {
+    let (d, l) = flat_capitals();
+    let snap = RenderOptions { baseline_snap: true, ..Default::default() };
+    let dark = RenderOptions { text_darkening: 1.0, ..snap.clone() };
+    for scale in [1.0, 1.45, 2.0] {
+        let plain = render_page(&d, &l.pages[0], scale, &snap);
+        let darkened = render_page(&d, &l.pages[0], scale, &dark);
+        // More ink, in the same pixel rows: nothing is added above the letters or under them
+        // (the stroke this replaces put a third of a pixel of grey on both).
+        assert!(ink(&darkened) as f64 > ink(&plain) as f64 * 1.05, "scale {scale}");
+        assert_eq!(ink_row_span(&plain), ink_row_span(&darkened), "scale {scale}");
+        // Sideways, less than a pixel each way.
+        let ((l0, r0), (l1, r1)) = (ink_columns(&plain), ink_columns(&darkened));
+        assert!(l1 <= l0 && l0 - l1 <= 1 && r1 >= r0 && r1 - r0 <= 1, "scale {scale}: plain {l0}..{r0}, darkened {l1}..{r1}");
+    }
+}
+
+#[test]
+fn widening_moves_edges_sideways_away_from_the_ink() {
+    // A 10 x 10 square with a 4 x 4 hole, the hole running the other way round.
+    let mut ring = kurbo::Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1);
+    ring.move_to((3.0, 3.0));
+    for p in [(3.0, 7.0), (7.0, 7.0), (7.0, 3.0)] {
+        ring.line_to(p);
+    }
+    ring.close_path();
+    for path in [ring.clone(), ring.reverse_subpaths()] {
+        let wide = widened(&path, 0.5);
+        // The square is 1 wider and the hole 1 narrower; neither is any taller.
+        let b = wide.bounding_box();
+        assert_eq!((b.x0, b.x1, b.y0, b.y1), (-0.5, 10.5, 0.0, 10.0));
+        assert!((wide.area().abs() - (11.0 * 10.0 - 3.0 * 4.0)).abs() < 1e-9, "{}", wide.area());
+        assert_eq!(wide.elements().len(), path.elements().len());
+    }
+    // A round shape: wider, no taller, and its top and bottom points stay put.
+    let disc = kurbo::Circle::new((0.0, 0.0), 5.0).to_path(1e-3);
+    let b = widened(&disc, 0.25).bounding_box();
+    assert!((b.width() - 10.5).abs() < 0.02 && (b.height() - 10.0).abs() < 0.02, "{b:?}");
+    // Nothing to widen, or nothing to widen by: the path comes back as it was.
+    let line = BezPath::from_vec(vec![kurbo::PathEl::MoveTo((0.0, 0.0).into()), kurbo::PathEl::LineTo((5.0, 5.0).into())]);
+    for (path, d) in [(&line, 0.5), (&ring, 0.0), (&ring, -1.0), (&ring, f64::NAN), (&ring, f64::INFINITY), (&BezPath::new(), 0.5)] {
+        assert_eq!(widened(path, d).elements(), path.elements(), "{d}");
+    }
+    // Hostile outlines don't panic: points that aren't numbers, and one point repeated.
+    let mut odd = BezPath::new();
+    odd.move_to((f64::NAN, 0.0));
+    odd.line_to((1.0, f64::INFINITY));
+    odd.quad_to((2.0, 2.0), (0.0, 0.0));
+    let _ = widened(&odd, 0.5);
+    let mut same = BezPath::new();
+    same.move_to((1.0, 1.0));
+    for _ in 0..50 {
+        same.line_to((1.0, 1.0));
+    }
+    same.line_to((4.0, 1.0));
+    same.line_to((4.0, 5.0));
+    same.close_path();
+    assert_eq!(widened(&same, 0.5).elements().len(), same.elements().len());
+}
+
+/// The sum of one colour channel's distance from white.
+fn channel_ink(img: &Rendered, channel: usize) -> u64 {
+    img.pixels.as_chunks::<4>().0.iter().map(|p| 255 - p[channel] as u64).sum()
+}
+
+#[test]
+fn lcd_text_takes_each_channel_from_around_its_own_stripe() {
+    let d = Document::from_text("Nobody has assembled this board yet. Italic and round strokes gain the most.");
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let (w, h) = (700, 200);
+    let view = Affine::scale(1.25);
+    let lcd = |order| RenderOptions { lcd: Some(order), ..Default::default() };
+    let grey = render_region(&d, &l.pages[0], w, h, view, &RenderOptions::default());
+    let rgb = render_region(&d, &l.pages[0], w, h, view, &lcd(LcdOrder::Rgb));
+    let bgr = render_region(&d, &l.pages[0], w, h, view, &lcd(LcdOrder::Bgr));
+    assert!(ink(&grey) > 0);
+    // The page a third of a pixel to the right and to the left, in greyscale.
+    let moved = |dx: f64| render_region(&d, &l.pages[0], w, h, Affine::translate((dx, 0.0)) * view, &RenderOptions::default());
+    let (right, left) = (moved(1.0 / 3.0), moved(-1.0 / 3.0));
+    let mut coloured = 0;
+    let rasters = [&grey, &rgb, &bgr, &right, &left].map(|r| r.pixels.as_chunks::<4>().0);
+    for i in 0..rasters[0].len() {
+        let [g, c, m, r, l] = rasters.map(|px| px[i]);
+        // Green sits in the middle of the pixel: it and the alpha are the greyscale raster's.
+        assert_eq!((c[1], c[3]), (g[1], g[3]));
+        // Red is what a pixel a third to the left would see, blue a third to the right.
+        assert_eq!((c[0], c[2]), (r[0], l[2]), "pixel {i}");
+        // BGR stripes are the mirror image.
+        assert_eq!((m[0], m[1], m[2], m[3]), (c[2], c[1], c[0], c[3]));
+        coloured += usize::from(c[0] != c[2]);
+    }
+    assert!(coloured > 200, "{coloured} pixels have red and blue apart");
+    // No colour cast: each channel carries the same ink, to within a hundredth.
+    let [r, g, b] = [0, 1, 2].map(|c| channel_ink(&rgb, c) as f64);
+    assert!((r - g).abs() < g * 0.01 && (b - g).abs() < g * 0.01, "{r} {g} {b}");
+    // Off by default: exports and thumbnails are untouched.
+    assert_eq!(RenderOptions::default().lcd, None);
+}
+
+#[test]
+fn lcd_changes_nothing_but_text() {
+    let lcd = RenderOptions { lcd: Some(LcdOrder::Rgb), ..Default::default() };
+    // A page with no text: the same raster, from one pass.
+    let mut blank = Document::from_text("");
+    blank.settings.page_color = Some(Rgb(0x20, 0x60, 0xA0));
+    let l = layout(&blank, &mut LayoutCache::new(), &LayoutOptions::default());
+    assert_eq!(render_page(&blank, &l.pages[0], 0.5, &lcd).pixels, render_page(&blank, &l.pages[0], 0.5, &RenderOptions::default()).pixels);
+    // A page with text on a page colour: pixels differ only where the text is.
+    let mut d = Document::from_text("Coloured paper under one line of text.");
+    d.settings.page_color = Some(Rgb(0xFF, 0xF0, 0xC0));
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let (grey, sub) = (render_page(&d, &l.pages[0], 1.25, &RenderOptions::default()), render_page(&d, &l.pages[0], 1.25, &lcd));
+    let w = grey.width as usize;
+    let paper = grey.pixels[..4].to_vec();
+    let inked: Vec<usize> = grey.pixels.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[..] != paper[..]).map(|(i, _)| i).collect();
+    let (top, bottom) = (inked.iter().map(|i| i / w).min().unwrap(), inked.iter().map(|i| i / w).max().unwrap());
+    let (first, last) = (inked.iter().map(|i| i % w).min().unwrap(), inked.iter().map(|i| i % w).max().unwrap());
+    let mut changed = 0;
+    for (i, (a, b)) in grey.pixels.as_chunks::<4>().0.iter().zip(sub.pixels.as_chunks::<4>().0).enumerate() {
+        if a != b {
+            changed += 1;
+            let (x, y) = (i % w, i / w);
+            assert!((top..=bottom).contains(&y) && x + 1 >= first && x <= last + 1, "pixel {x},{y} is outside the text");
+        }
+    }
+    assert!(changed > 50, "{changed}");
+}
+
+#[test]
+fn lcd_channels_never_exceed_the_alpha() {
+    // Premultiplied pixels: a colour above its alpha would be brighter than white.
+    let mut px = vec![10, 20, 30, 40, 200, 200, 200, 255];
+    take_lcd_channels(&mut px, &[90, 0, 0, 255, 7, 0, 0, 255], &[0, 0, 80, 255, 0, 0, 9, 255]);
+    assert_eq!(px, [40, 20, 40, 40, 7, 200, 9, 255]);
+    // Rasters of other sizes leave the rest alone and don't panic.
+    let mut px = vec![1, 2, 3, 255, 4, 5, 6, 255, 9];
+    take_lcd_channels(&mut px, &[50, 0, 0, 255], &[]);
+    assert_eq!(px, [1, 2, 3, 255, 4, 5, 6, 255, 9]);
+}
+
+/// The glyph runs of `text` in a bundled face at 12 pt, as the page draws them, each changed by
+/// `change`; and the area they are in.
+fn glyph_runs(text: &str, change: impl Fn(&mut Draw)) -> (Document, Vec<Draw>, wordcraft_geom::Rect) {
+    let mut d = Document::from_text(text);
+    let styles = std::sync::Arc::make_mut(&mut d.styles);
+    styles.default_chr.font = Some("Source Sans 3".into());
+    styles.default_chr.size = Some(12.0);
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &l.pages[0];
+    let mut runs: Vec<Draw> = page_layers(&d, page, &DisplayOptions::default())
+        .into_iter()
+        .flat_map(|(_, items)| items)
+        .filter(|it| matches!(it, Draw::Glyphs { .. }))
+        .collect();
+    assert!(!runs.is_empty());
+    runs.iter_mut().for_each(change);
+    (d, runs, wordcraft_geom::Rect::new(0.0, 0.0, page.w, 200.0))
+}
+
+/// How much is drawn on nothing: the sum of the pixels' opacity.
+fn opacity(img: &Rendered) -> u64 {
+    img.pixels.as_chunks::<4>().0.iter().map(|p| p[3] as u64).sum()
+}
+
+#[test]
+fn synthetic_bold_is_darkened_too() {
+    // A face with no bold of its own is made bold by stroking its outlines. The stroke reaches
+    // further than the darkening does, so it has to stroke the darkened outline: the darkening
+    // then moves the bold text's edges as far as the regular text's, and adds about as much ink.
+    let added = |bold: bool, scale: f32| {
+        let (d, runs, area) = glyph_runs("Bold made by stroking the outline", |run| {
+            if let Draw::Glyphs { synth_bold, .. } = run {
+                *synth_bold = bold;
+            }
+        });
+        let dark = RenderOptions { text_darkening: 1.0, ..Default::default() };
+        let (plain, darkened) =
+            (opacity(&render_items(&d, &runs, area, scale, &RenderOptions::default())), opacity(&render_items(&d, &runs, area, scale, &dark)));
+        assert!(plain > 0 && darkened > plain, "bold {bold}: plain {plain}, darkened {darkened}");
+        (darkened - plain) as f64
+    };
+    for scale in [1.0, 2.0] {
+        let (regular, bold) = (added(false, scale), added(true, scale));
+        assert!(bold > regular * 0.75, "scale {scale}: ink added: {regular} regular, {bold} bold");
+    }
+}
+
+#[test]
+fn stretched_hinted_text_is_darkened_as_far_as_unstretched() {
+    // One letter, hinted, at its own width and scaled to 400 % (`w:w`): the darkening moves each
+    // edge the same distance on screen, so it adds about the same ink to both.
+    let added = |stretch: f32| {
+        let (d, runs, area) = glyph_runs("H", |run| {
+            if let Draw::Glyphs { x_scale, .. } = run {
+                *x_scale = stretch;
+            }
+        });
+        let hint = RenderOptions { hinting: true, ..Default::default() };
+        let dark = RenderOptions { text_darkening: 1.0, ..hint.clone() };
+        let (plain, darkened) = (opacity(&render_items(&d, &runs, area, 2.0, &hint)), opacity(&render_items(&d, &runs, area, 2.0, &dark)));
+        assert!(darkened > plain, "stretch {stretch}: plain {plain}, darkened {darkened}");
+        (darkened - plain) as f64
+    };
+    let (own, stretched) = (added(1.0), added(4.0));
+    assert!(stretched < own * 1.5 && stretched > own * 0.6, "ink added: {own} unstretched, {stretched} stretched");
+    // The conversion itself: a widening of `px` device pixels, in outline units, is `px` again
+    // once the outline is on screen.
+    for (hinted, font_px, stretch) in [(true, 0.02, 1.0), (true, 0.02, 4.0), (false, 0.02, 1.0), (false, 0.02, 4.0)] {
+        let on_screen = if hinted { stretch } else { font_px * stretch };
+        assert!((0.25 / widen_unit(hinted, font_px, stretch) * on_screen - 0.25).abs() < 1e-12, "{hinted} {stretch}");
+    }
+}
+
+#[test]
+fn an_area_rendered_to_a_pixel_size_fills_it_and_keeps_its_text_on_the_grid() {
+    let (d, l) = flat_capitals();
+    let page = &l.pages[0];
+    let area = wordcraft_geom::Rect::new(0.0, 0.0, page.w, page.h);
+    let snap = RenderOptions { baseline_snap: true, ..Default::default() };
+    // A page 1746.155 × 2469.544 pixels at its scale, made 1746 × 2470: a pixel in two thousand off each way.
+    let scale = 1746.155 / page.w;
+    let (w, h) = (1746, (page.h * scale).round() as u32 + 1);
+    let exact = render_area_to(&d, page, area, w, h, &snap);
+    assert_eq!((exact.width, exact.height), (w, h));
+    // One scale gives the next whole pixel up each way: not the size asked for.
+    let up = render_area(&d, page, area, scale, &snap);
+    assert_eq!(up.width, 1747);
+    // The text is as it is at the page's own scale, feet on a whole pixel row: scaled that little differently
+    // across and down, the page is still upright.
+    let foot_is_dark = |img: &Rendered| {
+        let (_, foot) = ink_row_span(img);
+        let w = img.width as usize;
+        img.pixels[foot * w * 4..(foot + 1) * w * 4].as_chunks::<4>().0.iter().map(|p| p[0]).min().unwrap_or(255) < 16
+    };
+    assert!(foot_is_dark(&exact) && foot_is_dark(&up));
+    assert!(is_upright(Affine::scale_non_uniform(2.0, 2.002)) && is_upright(Affine::scale_non_uniform(2.933, 2.9334)));
+    assert!(!is_upright(Affine::scale_non_uniform(2.0, 2.01)));
+    // Hostile sizes and areas: clamped, never a panic.
+    for (area, w, h) in [
+        (wordcraft_geom::Rect::new(0.0, 0.0, 0.0, 0.0), 10, 10),
+        (wordcraft_geom::Rect::new(f32::NAN, f32::INFINITY, f32::NAN, -5.0), 10, 10),
+        (area, 0, 0),
+        (area, u32::MAX, 3),
+    ] {
+        let img = render_area_to(&d, page, area, w, h, &snap);
+        assert!(img.width >= 1 && img.height >= 1 && img.pixels.len() == img.width as usize * img.height as usize * 4);
+    }
+}
+
+#[test]
+fn hinting_sharpens_screen_text_without_making_it_bolder_or_moving_it() {
+    let mut d =
+        Document::from_text("Every Thursday evening the old print shop fills with people who make things. Painters set up by the north windows.");
+    // A bundled face at a fixed size, so the pixel thresholds below do not follow the machine's
+    // default-font substitution.
+    let styles = std::sync::Arc::make_mut(&mut d.styles);
+    styles.default_chr.font = Some("Source Sans 3".into());
+    styles.default_chr.size = Some(12.0);
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    // 100 % zoom on a 145 % desktop: glyph edges land between pixels.
+    let scale = 96.0 / 72.0 * 1.45;
+    let plain = render_page(&d, &l.pages[0], scale, &RenderOptions::default());
+    let hinted = render_page(&d, &l.pages[0], scale, &RenderOptions { hinting: true, ..Default::default() });
+    // Fewer grey pixels: the baseline, x-height and cap height fill whole pixel rows. Only
+    // horizontal edges snap (the vertical stems stay put), so on the bundled face the drop is
+    // 4 to 5 %: asked for at least 3 %.
+    let (g0, g1) = (grey(&plain), grey(&hinted));
+    assert!((g1 as f64) < g0 as f64 * 0.97, "grey pixels: plain {g0}, hinted {g1}");
+    // The same weight, as FreeType's light hinting draws it: no darker than a few percent.
+    let (a, b) = (ink(&plain), ink(&hinted));
+    assert!(b as f64 > a as f64 * 0.95 && (b as f64) < a as f64 * 1.12, "ink: plain {a}, hinted {b}");
+    // Nothing moves sideways: the text starts and ends in the same pixel columns.
+    let ((l0, r0), (l1, r1)) = (ink_columns(&plain), ink_columns(&hinted));
+    assert!(l0.abs_diff(l1) <= 1 && r0.abs_diff(r1) <= 1, "plain {l0}..{r0}, hinted {l1}..{r1}");
+    // Off by default: exports and thumbnails are untouched.
+    assert!(!RenderOptions::default().hinting);
+}
+
+#[test]
+fn rotated_or_mirrored_views_are_not_hinted() {
+    let d = Document::from_text("Rotated text stays as the font draws it.");
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let hint = RenderOptions { hinting: true, ..Default::default() };
+    for view in [
+        Affine::translate((300.0, -50.0)) * Affine::rotate(0.3) * Affine::scale(1.9),
+        Affine::translate((600.0, 0.0)) * Affine::scale_non_uniform(-1.9, 1.9),
+        Affine::scale_non_uniform(1.9, 2.4),
+    ] {
+        let plain = render_region(&d, &l.pages[0], 600, 300, view, &RenderOptions::default());
+        let hinted = render_region(&d, &l.pages[0], 600, 300, view, &hint);
+        assert!(ink(&plain) > 0, "{view:?}");
+        assert_eq!(plain.pixels, hinted.pixels, "{view:?}");
+    }
+    assert!(is_upright(Affine::translate((3.5, 7.25)) * Affine::scale(1.93)));
+    assert!(!is_upright(Affine::scale(f64::NAN)));
+    assert!(!is_upright(Affine::scale(0.0)));
 }
 
 #[test]
 fn page_picture_is_painted_behind_the_text() {
-    let mut png = Vec::new();
-    image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 200, 30, 255]))
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .unwrap();
+    let png = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::from(image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 200, 30, 255])).clone()),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
     let mut d = Document::new();
     d.media.insert("bg.png".into(), Arc::new(png));
     for kind in ["tile", "frame"] {
@@ -305,6 +694,16 @@ fn page_picture_is_painted_behind_the_text() {
         let i = ((300 * img.width + 300) * 4) as usize;
         assert_eq!(&img.pixels[i..i + 3], &[10, 200, 30], "{kind}");
     }
+    // Centred once at its own size (8 px = 6 pt), the rest of the page paper.
+    d.settings.page_picture = Some(wordcraft_doc::PagePicture { media: "bg.png".into(), fill_type: "center".into(), title: String::new() });
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let img = render_page(&d, &l.pages[0], 1.0, &RenderOptions::default());
+    let px = |x: u32, y: u32| {
+        let i = ((y * img.width + x) * 4) as usize;
+        [img.pixels[i], img.pixels[i + 1], img.pixels[i + 2]]
+    };
+    assert_eq!(px(img.width / 2, img.height / 2), [10, 200, 30], "centred");
+    assert_eq!(px(5, 5), [255, 255, 255], "only in the middle");
     // An undecodable picture leaves the paper alone.
     d.media.insert("bg.png".into(), Arc::new(b"junk".to_vec()));
     let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
@@ -316,10 +715,11 @@ fn page_picture_is_painted_behind_the_text() {
 /// picture on screen, in the raster and under the caret; the text keeps its color on Sepia.
 #[test]
 fn read_paper_replaces_the_page_background() {
-    let mut png = Vec::new();
-    image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 200, 30, 255]))
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .unwrap();
+    let png = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::from(image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 200, 30, 255])).clone()),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
     let mut d = Document::from_text("Hello WordCraft");
     d.media.insert("bg.png".into(), Arc::new(png));
     d.settings.page_color = Some(Rgb(0x10, 0x10, 0x40));
@@ -350,6 +750,26 @@ fn read_paper_replaces_the_page_background() {
     assert!(darkest(&plain) < 0x40 && darkest(&on_sepia) <= darkest(&plain) + 8, "{} {}", darkest(&plain), darkest(&on_sepia));
 }
 
+/// The paper the canvas draws under a page before its raster: white, the reading paper, or
+/// the dark paper grey on a dark page, never the document's page color.
+#[test]
+fn blank_paper_is_the_reading_paper_or_white_on_screen() {
+    let mut d = Document::from_text("Hello");
+    d.settings.page_color = Some(Rgb(0x10, 0x10, 0x40));
+    let grey = Rgb(DARK_PAPER, DARK_PAPER, DARK_PAPER);
+    for (opts, paper) in [
+        (RenderOptions::default(), Rgb::WHITE),
+        (RenderOptions { read_paper: Some(SEPIA_PAPER), ..Default::default() }, SEPIA_PAPER),
+        (RenderOptions { read_paper: Some(Rgb::WHITE), dark: true, ..Default::default() }, grey),
+        (RenderOptions { dark: true, ..Default::default() }, grey),
+    ] {
+        assert_eq!(opts.blank_paper(), paper);
+        if opts.read_paper.is_some() {
+            assert_eq!(opts.paper_of(&d), paper, "the reading paper hides the page color");
+        }
+    }
+}
+
 /// A PNG signature, an IHDR declaring `w`×`h` 8-bit RGBA and a short IDAT (all CRCs valid, so
 /// the header parses), with no real pixel data.
 fn ihdr_only_png(w: u32, h: u32) -> Vec<u8> {
@@ -378,18 +798,16 @@ fn ihdr_only_png(w: u32, h: u32) -> Vec<u8> {
 
 #[test]
 fn decode_budget_is_checked_from_the_header() {
-    let mut buf = Vec::new();
     let img = image::RgbaImage::from_fn(16, 8, |x, y| image::Rgba([x as u8, y as u8, 9, 255]));
-    img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png).unwrap();
+    let buf = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(img.clone()), image::ImageFormat::Png).unwrap();
     // Decode, the RGBA conversion and the premultiplied copy are charged: two buffers at peak.
-    assert!(decode_pixmap_within(&buf, 1024).is_some());
-    assert!(decode_pixmap_within(&buf, 1023).is_none());
+    assert!(decode_pixmap_within(&buf, wordcraft_doc::picfx::PicFx::default(), 1024).is_some());
+    assert!(decode_pixmap_within(&buf, wordcraft_doc::picfx::PicFx::default(), 1023).is_none());
     // 16-bit RGBA decodes to 8 bytes a pixel, alive with its RGBA8 copy: 12 bytes a pixel.
-    let mut wide = Vec::new();
     let img16 = image::ImageBuffer::<image::Rgba<u16>, _>::from_fn(16, 8, |x, y| image::Rgba([x as u16 * 999, y as u16, 9, 65535]));
-    image::DynamicImage::ImageRgba16(img16).write_to(&mut std::io::Cursor::new(&mut wide), image::ImageFormat::Png).unwrap();
-    assert!(decode_pixmap_within(&wide, 1024).is_none(), "two RGBA8 buffers' worth is not enough for RGBA16");
-    assert!(decode_pixmap_within(&wide, 1536).is_some());
+    let wide = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba16(img16).clone(), image::ImageFormat::Png).unwrap();
+    assert!(decode_pixmap_within(&wide, wordcraft_doc::picfx::PicFx::default(), 1024).is_none(), "two RGBA8 buffers' worth is not enough for RGBA16");
+    assert!(decode_pixmap_within(&wide, wordcraft_doc::picfx::PicFx::default(), 1536).is_some());
     // A header (valid CRC) claiming 60000x60000 with no pixel data reads fine, then the budget refuses it.
     let hdr = ihdr_only_png(60_000, 60_000);
     assert_eq!(image_size(&hdr), Some((60_000, 60_000)));
@@ -441,8 +859,8 @@ fn hostile_scale_is_clamped() {
 /// A JPEG whose headers say progressive (SOF2, a DC-only first scan) and `w` × `h`, its three
 /// components unsubsampled, with no pixel data that size.
 fn progressive_jpeg_header(w: u16, h: u16) -> Vec<u8> {
-    let mut jpeg = Vec::new();
-    image::RgbImage::new(16, 16).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+    let mut jpeg =
+        wordcraft_geom::picture::encode_format(&image::DynamicImage::from(image::RgbImage::new(16, 16).clone()), image::ImageFormat::Jpeg).unwrap();
     let sof = jpeg.windows(2).position(|m| m == [0xFF, 0xC0]).unwrap();
     jpeg[sof + 1] = 0xC2;
     jpeg[sof + 5..sof + 7].copy_from_slice(&h.to_be_bytes());
@@ -463,8 +881,8 @@ fn progressive_jpeg_coefficients_count_toward_the_decode_budget() {
     let jpeg = progressive_jpeg_header(7900, 7900);
     assert!(wordcraft_geom::decode_fits(7900, 7900, wordcraft_geom::MAX_DECODED_BYTES));
     assert!(decode_pixmap(&jpeg).is_none());
-    let mut baseline = Vec::new();
-    image::RgbImage::new(64, 64).write_to(&mut std::io::Cursor::new(&mut baseline), image::ImageFormat::Jpeg).unwrap();
+    let baseline =
+        wordcraft_geom::picture::encode_format(&image::DynamicImage::from(image::RgbImage::new(64, 64).clone()), image::ImageFormat::Jpeg).unwrap();
     assert!(decode_pixmap(&baseline).is_some(), "other JPEGs still draw");
 }
 
@@ -480,7 +898,7 @@ fn pictures_too_large_for_the_cache_are_kept_smaller() {
     assert!(bytes <= CACHE_BYTES / 2, "{} x {}", small.width(), small.height());
     assert!(small.width() >= 3000 && small.width() == small.height(), "aspect kept");
     assert!(small.data().iter().all(|p| (p.r, p.g, p.b, p.a) == (40, 80, 120, 200)), "flat stays flat");
-    let mut cache = MediaCache { map: HashMap::new(), bytes: 0 };
+    let mut cache = MediaCache::default();
     // A source file larger than the whole cache (an uncompressed BMP, say) doesn't count against it.
     let src = Arc::new(vec![0u8; CACHE_BYTES + 1]);
     cache.insert("big", &src, Some(Arc::new(small)), bytes);
@@ -502,8 +920,11 @@ fn shrinking_averages_premultiplied_pixels() {
 #[test]
 fn dimmed_header_image_renders() {
     let mut d = Document::from_text("body");
-    let mut png = Vec::new();
-    image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 0, 0, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let png = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::from(image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 0, 0, 255])).clone()),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
     let media = d.add_media(png, "png");
     let mut hp = wordcraft_doc::Paragraph::new();
     let obj = wordcraft_doc::para::InlineObject::Image {
@@ -513,6 +934,7 @@ fn dimmed_header_image_renders() {
         alt: String::new(),
         float: Default::default(),
         crop: [0.0; 4],
+        fx: Default::default(),
         ole: None,
     };
     hp.insert_object(0, obj, &Default::default()).unwrap();
@@ -523,6 +945,146 @@ fn dimmed_header_image_renders() {
     assert!(opts.display.dim_header);
     let img = render_page(&d, &l.pages[0], 1.0, &opts);
     assert!(!img.to_png().is_empty());
+}
+
+/// A grey picture with brightness and contrast (#1766) is drawn lighter, inline and floating
+/// behind text; one with transparency is faded (and both, the same picture, side by side).
+#[test]
+fn picture_brightness_contrast_transparency() {
+    use wordcraft_doc::para::{Anchor, Float, InlineObject, Wrap};
+    use wordcraft_doc::picfx::PicFx;
+    let mut d = Document::from_text("");
+    let png = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::from(image::RgbaImage::from_pixel(4, 4, image::Rgba([100, 100, 100, 255])).clone()),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let media = d.add_media(png, "png");
+    let pic = |fx: PicFx, x: f32| InlineObject::Image {
+        media: media.clone(),
+        w: 40.0,
+        h: 40.0,
+        alt: String::new(),
+        float: Float { wrap: Wrap::BehindText, h_rel: Anchor::Page, v_rel: Anchor::Page, x, y: 400.0, ..Default::default() },
+        crop: [0.0; 4],
+        fx,
+        ole: None,
+    };
+    let mut p = wordcraft_doc::Paragraph::new();
+    p.insert_object(0, pic(PicFx::default(), 100.0), &Default::default()).unwrap();
+    p.insert_object(0, pic(PicFx::new(80_000, -80_000, 0), 200.0), &Default::default()).unwrap();
+    p.insert_object(0, pic(PicFx::new(0, 0, 50_000), 300.0), &Default::default()).unwrap();
+    // The same picture inline, lightened.
+    let mut inline = pic(PicFx::new(80_000, -80_000, 0), 0.0);
+    if let InlineObject::Image { float, .. } = &mut inline {
+        *float = Float::default();
+    }
+    p.insert_object(0, inline, &Default::default()).unwrap();
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let img = render_page(&d, &l.pages[0], 1.0, &RenderOptions::default());
+    let grey = |x: u32| img.pixel(x, 420);
+    assert_eq!(grey(120), [100, 100, 100, 255]);
+    // Word: 100 → 0.2 · 100 + 224.4 = 244.
+    let light = grey(220);
+    assert!(light[..3].iter().all(|c| c.abs_diff(244) <= 2), "{light:?}");
+    // Half transparent on white paper.
+    let faded = grey(320);
+    assert!(faded[..3].iter().all(|c| c.abs_diff(177) <= 3), "{faded:?}");
+    // Inline at the top margin: lightened, no full-strength grey anywhere up there.
+    let top: Vec<[u8; 4]> = (60..140).flat_map(|y| (60..140).map(move |x| (x, y))).map(|(x, y)| img.pixel(x, y)).collect();
+    assert!(top.iter().filter(|p| p[0].abs_diff(244) <= 2 && p[0] == p[2]).count() > 1000);
+    assert!(!top.iter().any(|p| p[0] == 100));
+}
+
+/// A letterhead's page frame (a `frame` shape in the header) is drawn as a border with a hole,
+/// not a filled box over the whole page.
+#[test]
+fn header_frame_shape_has_a_hole() {
+    use wordcraft_doc::fill::Fill;
+    use wordcraft_doc::para::{Float, InlineObject, Wrap};
+    let mut d = Document::from_text("body");
+    let mut hp = wordcraft_doc::Paragraph::new();
+    let frame = InlineObject::Shape {
+        kind: ShapeKind::Frame,
+        w: 200.0,
+        h: 100.0,
+        fill: Some(Fill::solid(Rgb::BLACK)),
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float { wrap: Wrap::BehindText, ..Default::default() },
+        story: None,
+        freeform: None,
+        effects: Default::default(),
+        // A border a tenth of the shorter side: 10 pt.
+        extra: wordcraft_doc::connector::ShapeExtra { corner: Some(10_000), ..Default::default() },
+    };
+    hp.insert_object(0, frame, &Default::default()).unwrap();
+    let id = d.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp)]);
+    d.last_section.headers.default = Some(id);
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &l.pages[0];
+    let rect = page
+        .header
+        .iter()
+        .find_map(|it| if let wordcraft_layout::Placed::Shape { rect, .. } = it { Some(*rect) } else { None })
+        .expect("the frame is placed");
+    // Undimmed, as while the header is edited, so the border's own colour is read.
+    let mut opts = RenderOptions::default();
+    opts.display.dim_header = false;
+    let img = render_page(&d, page, 1.0, &opts);
+    let px = |x: f32, y: f32| img.pixel(x as u32, y as u32)[0];
+    let mid_y = rect.y + rect.h / 2.0;
+    assert_eq!(px(rect.x + 5.0, mid_y), 0, "the border is drawn");
+    assert_eq!(px(rect.x + rect.w - 5.0, mid_y), 0, "both sides of it");
+    assert_eq!(px(rect.x + rect.w / 2.0, mid_y), 255, "the middle is a hole");
+    assert_eq!(px(rect.x + rect.w / 2.0, rect.y + 15.0), 255, "the hole starts past the border");
+}
+
+/// A header's pictures are drawn in their place among its text, not before it: a shape in front
+/// of a shaded header paragraph stays in front of the shading, whether the header is dimmed or
+/// not. Dimmed, the black square fades to a grey, with none of the red shading under it.
+#[test]
+fn header_shape_in_front_of_shaded_paragraph_stays_in_front() {
+    use wordcraft_doc::fill::Fill;
+    use wordcraft_doc::para::{Float, InlineObject, Wrap};
+    let mut d = Document::from_text("body");
+    let mut hp = wordcraft_doc::Paragraph::with_text("Letterhead", Default::default());
+    hp.props.shading = Some(Rgb(0xFF, 0x00, 0x00));
+    let square = InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w: 40.0,
+        h: 40.0,
+        fill: Some(Fill::solid(Rgb::BLACK)),
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float { wrap: Wrap::InFrontOfText, ..Default::default() },
+        story: None,
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    hp.insert_object(0, square, &Default::default()).unwrap();
+    let id = d.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp)]);
+    d.last_section.headers.default = Some(id);
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &l.pages[0];
+    let rect = page
+        .header
+        .iter()
+        .find_map(|it| if let wordcraft_layout::Placed::Shape { rect, .. } = it { Some(*rect) } else { None })
+        .expect("the square is placed");
+    for dim_header in [false, true] {
+        let mut opts = RenderOptions::default();
+        opts.display.dim_header = dim_header;
+        let img = render_page(&d, page, 1.0, &opts);
+        // Just inside the square's top edge, where the paragraph's shading lies too.
+        let p = img.pixel((rect.x + rect.w / 2.0) as u32, (rect.y + 3.0) as u32);
+        assert!(p[0] == p[1] && p[1] == p[2], "the square covers the shading (dimmed header: {dim_header}): {p:?}");
+        if !dim_header {
+            assert_eq!(&p[..3], &[0, 0, 0], "undimmed, the square is black");
+        }
+    }
 }
 
 /// #2892: a rule is stroked with flat ends, as the PDF export and Word draw them. Round caps
@@ -874,6 +1436,7 @@ fn metafile_picture_is_drawn_as_vectors() {
         alt: String::new(),
         float: Default::default(),
         crop: [0.0; 4],
+        fx: Default::default(),
         ole: None,
     };
     p.insert_object(0, obj, &Default::default()).unwrap();
@@ -895,23 +1458,416 @@ fn metafile_picture_is_drawn_as_vectors() {
     assert!(left[..3].iter().all(|c| *c > 200), "left half should be paper, not the grey box: {left:?}");
 }
 
+/// An EMF whose only record is one `w` x `h` 1 bpp black and white bitmap over the whole picture.
+fn emf_with_1bpp_bitmap(w: i32, h: i32) -> Vec<u8> {
+    let mut hdr = vec![0u8; 88];
+    hdr[0..4].copy_from_slice(&1u32.to_le_bytes());
+    hdr[4..8].copy_from_slice(&88u32.to_le_bytes());
+    hdr[8..24].copy_from_slice(&le32(&[0, 0, 100, 100]));
+    hdr[24..40].copy_from_slice(&le32(&[0, 0, 2500, 2500]));
+    hdr[40..44].copy_from_slice(&0x464D_4520u32.to_le_bytes());
+    hdr[72..88].copy_from_slice(&le32(&[1000, 1000, 250, 250]));
+    let stride = (w as usize).div_ceil(32) * 4;
+    let mut payload = vec![0u8; 16];
+    payload.extend(le32(&[0, 0, 0, 0, w, h, 80, 48, 128, (stride * h as usize) as i32, 0, 0x00CC_0020, 100, 100]));
+    payload.extend(le32(&[40, w, h, 1 | (1 << 16), 0, 0, 0, 0, 0, 0]));
+    payload.extend([0, 0, 0, 0, 255, 255, 255, 0]);
+    payload.extend((0..stride * h as usize).map(|i| (i * 31) as u8));
+    [hdr, emf_rec(81, &payload), emf_rec(14, &[0; 12])].concat()
+}
+
+/// #5482: a metafile whose bitmaps are past the whole cache budget was parsed and decoded again on
+/// every repaint, because the cache refused it. It is now kept (its bitmaps at a smaller size).
+#[test]
+fn a_metafile_with_a_huge_bitmap_is_parsed_once() {
+    // 8000 x 5000 is 160 MB of RGBA, past the 128 MB cache, from a 5 MB file.
+    let mut d = Document::new();
+    // A key of its own: the vector cache is global and tests running in threads share `image1.emf`.
+    let key = "huge-parsed-once.emf";
+    d.media.insert(key.to_string(), Arc::new(emf_with_1bpp_bitmap(8000, 5000)));
+    let first = vector_for(&d, key).expect("the metafile reads");
+    let again = vector_for(&d, key).expect("the metafile reads");
+    assert!(Arc::ptr_eq(&first, &again), "the second repaint reuses the parsed picture");
+    assert!(first.bytes() <= CACHE_BYTES / 8, "{} bytes", first.bytes());
+}
+
+/// Several huge metafiles on screen together (zoomed-out pages, thumbnails) sit side by side in the
+/// cache instead of clearing it, so a small metafile drawn with them stays a hit.
+#[test]
+fn huge_metafiles_do_not_push_a_small_one_out_of_the_cache() {
+    let mut d = Document::new();
+    let small = "evict-small.emf";
+    d.media.insert(small.to_string(), Arc::new(emf_with_1bpp_bitmap(64, 64)));
+    let huge: Vec<String> = (0..4).map(|n| format!("evict-huge-{n}.emf")).collect();
+    for (n, k) in huge.iter().enumerate() {
+        // Distinct bytes per file (the width differs; 8000 x 5000 is the most pixels a metafile decodes), so each is its own cache entry.
+        d.media.insert(k.clone(), Arc::new(emf_with_1bpp_bitmap(8000 - n as i32, 5000)));
+    }
+    let small_first = vector_for(&d, small).expect("the small metafile reads");
+    for round in 0..2 {
+        for k in &huge {
+            assert!(vector_for(&d, k).is_some(), "round {round}");
+        }
+    }
+    let kept: Vec<_> = huge.iter().map(|k| vector_for(&d, k).unwrap()).collect();
+    let again: Vec<_> = huge.iter().map(|k| vector_for(&d, k).unwrap()).collect();
+    for (a, b) in kept.iter().zip(&again) {
+        assert!(Arc::ptr_eq(a, b), "a huge metafile is parsed once while four are drawn together");
+    }
+    assert!(Arc::ptr_eq(&small_first, &vector_for(&d, small).unwrap()), "the small metafile is still cached");
+}
+
+/// Time of three repaints of a picture with a 160 MB bitmap:
+/// `cargo test -p wordcraft-render --release -- --ignored --nocapture huge_metafile_repaint_time`.
+#[test]
+#[ignore = "timing only"]
+fn huge_metafile_repaint_time() {
+    let mut d = Document::new();
+    let key = d.add_media(emf_with_1bpp_bitmap(8000, 5000), "emf");
+    for n in 1..=4 {
+        let t = std::time::Instant::now();
+        assert!(vector_for(&d, &key).is_some());
+        eprintln!("repaint {n}: vector_for {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+}
+
+#[test]
+fn bitmaps_are_shrunk_in_proportion_only_when_the_picture_is_past_the_cache() {
+    let px = vello_cpu::color::PremulRgba8 { r: 1, g: 2, b: 3, a: 255 };
+    let pm = |w: u16, h: u16| Some(Pixmap::from_parts(vec![px; usize::from(w) * usize::from(h)], w, h));
+    let bytes = |v: &[Option<Pixmap>]| v.iter().flatten().map(|p| usize::from(p.width()) * usize::from(p.height()) * 4).sum::<usize>();
+    // Within the budget: untouched.
+    let kept = fit_cache(vec![pm(1000, 1000), None, pm(2000, 2000)], 1_000_000);
+    assert_eq!(kept.iter().flatten().map(|p| (p.width(), p.height())).collect::<Vec<_>>(), [(1000, 1000), (2000, 2000)]);
+    assert!(kept[1].is_none(), "a path item keeps its place in the list");
+    // A 144 MB and a 36 MB bitmap: both shrink by the same factor.
+    let fit = fit_cache(vec![pm(6000, 6000), pm(3000, 3000)], 4_000_000);
+    assert!(bytes(&fit) + 4_000_000 <= CACHE_BYTES / 8, "{} bytes", bytes(&fit));
+    let (a, b) = (fit[0].as_ref().unwrap(), fit[1].as_ref().unwrap());
+    assert_eq!((a.width(), b.width()), (1500, 750), "each bitmap keeps its share of the pixels that fit");
+    assert!(a.data().iter().all(|p| (p.r, p.g, p.b, p.a) == (1, 2, 3, 255)), "flat stays flat");
+}
+
+/// Geometry of an eighth of the budget or more leaves the bitmaps a positive allowance, so the
+/// picture is still kept (and reused) when it fits the whole budget after shrinking; one whose
+/// geometry alone fills the budget stays uncached.
+#[test]
+fn heavy_geometry_still_leaves_the_bitmaps_a_cacheable_size() {
+    let px = vello_cpu::color::PremulRgba8 { r: 1, g: 2, b: 3, a: 255 };
+    let pm = |w: u16, h: u16| Some(Pixmap::from_parts(vec![px; usize::from(w) * usize::from(h)], w, h));
+    let bytes = |v: &[Option<Pixmap>]| v.iter().flatten().map(|p| usize::from(p.width()) * usize::from(p.height()) * 4).sum::<usize>();
+    let geometry = CACHE_BYTES / 8 + 4_000_000;
+    let fit = fit_cache(vec![pm(6000, 6000)], geometry);
+    let size = bytes(&fit);
+    assert!(size > 0 && size < 6000 * 6000 * 4, "shrunk, not dropped: {size} bytes");
+    assert!(size + geometry <= CACHE_BYTES, "{size} bytes");
+    // The shrunk picture is accepted by the cache and hit again.
+    let src = Arc::new(vec![0u8; 1]);
+    let mut c: MediaCache<u8> = MediaCache::default();
+    c.insert("heavy", &src, 7, size + geometry);
+    assert_eq!(c.get("heavy", &src), Some(7));
+    // Just under and just over the eighth: both shrink the bitmap to a positive size, none to nothing.
+    for g in [CACHE_BYTES / 8 - 1, CACHE_BYTES / 8, CACHE_BYTES / 8 + 1] {
+        let size = bytes(&fit_cache(vec![pm(6000, 6000)], g));
+        assert!(size > 0 && size < 6000 * 6000 * 4 && size + g <= CACHE_BYTES / 4, "geometry {g}: {size} bytes");
+    }
+    // Geometry that takes the whole budget leaves nothing to shrink to: the bitmap stays as it is.
+    let full = fit_cache(vec![pm(6000, 6000)], CACHE_BYTES);
+    assert_eq!(bytes(&full), 6000 * 6000 * 4);
+}
+
+/// #6636: an EMF+ only file (no plain EMF drawing records) whose EmfPlusDrawImage draws a
+/// 32bppPARGB bitmap over the right half: the bitmap's pixels are drawn.
+#[test]
+fn emf_plus_only_bitmap_is_drawn() {
+    // EmfPlusObject 0, an image (type 5): a 2 × 1 bitmap in PixelFormat32bppPARGB, opaque red
+    // and then red at half opacity (premultiplied BGRA 0, 0, 128, 128).
+    let mut image = le32(&[0xDBC0_1002_u32 as i32, 1, 2, 1, 8, 0x000E_200B, 0]);
+    image.extend([0u8, 0, 255, 255, 0, 0, 128, 128]);
+    let object = plus_rec(0x4008, 0x0500, &image);
+    // EmfPlusDrawImage of image 0: the whole bitmap (pixel units) into x 50..100, y 0..100.
+    let mut draw = le32(&[-1, 2]);
+    draw.extend([0.0f32, 0.0, 2.0, 1.0, 50.0, 0.0, 50.0, 100.0].iter().flat_map(|v| v.to_le_bytes()));
+    let emf = emf_plus_file(&[object, plus_rec(0x401A, 0, &draw)]);
+
+    let (img, rect) = emf_on_page(emf, [0.0; 4], 1.0);
+    let at = |fx: f32| img.pixel((rect.x + rect.w * fx) as u32, (rect.y + rect.h * 0.5) as u32);
+    let (opaque, half, left) = (at(0.6), at(0.9), at(0.25));
+    assert!(is_red(opaque), "the bitmap's opaque red is drawn on the right half: {opaque:?}");
+    // Premultiplied half-opacity red over white paper is (255, 127, 127); read as straight
+    // color it would be about (191, 127, 127).
+    assert!(half[0] > 235 && (110..145).contains(&half[1]) && (110..145).contains(&half[2]), "half-opacity red: {half:?}");
+    assert!(is_paper(left), "left half should be paper: {left:?}");
+}
+
+/// #6636: EmfPlusDrawImage draws a bitmap in PixelFormat32bppARGB, 24bppRGB and 32bppRGB, and a
+/// compressed PNG or JPEG bitmap, in an EMF+ only file.
+#[test]
+fn emf_plus_only_bitmap_formats_are_drawn() {
+    let encoded = |png: bool| {
+        let red = [255u8, 0, 0].repeat(64);
+        if png {
+            let img = image::RgbImage::from_raw(8, 8, red).unwrap();
+            wordcraft_geom::picture::encode_png(&image::DynamicImage::from(img)).unwrap()
+        } else {
+            wordcraft_geom::picture::encode_jpeg(&red, 8, 8, 100).unwrap()
+        }
+    };
+    // Name, width, height, stride, pixel format, bitmap type (0 pixels, 1 compressed) and data.
+    let cases: [(&str, i32, i32, i32, u32, i32, Vec<u8>); 5] = [
+        ("32bppARGB", 2, 1, 8, 0x0026_200A, 0, [0u8, 0, 255, 255].repeat(2)),
+        ("24bppRGB", 2, 1, 8, 0x0002_1808, 0, vec![0, 0, 255, 0, 0, 255, 0, 0]),
+        ("32bppRGB", 2, 1, 8, 0x0002_2009, 0, [0u8, 0, 255, 0].repeat(2)),
+        ("PNG", 8, 8, 0, 0, 1, encoded(true)),
+        ("JPEG", 8, 8, 0, 0, 1, encoded(false)),
+    ];
+    for (name, w, h, stride, format, kind, data) in cases {
+        let mut image = le32(&[0xDBC0_1002_u32 as i32, 1, w, h, stride, format as i32, kind]);
+        image.extend(data);
+        // Records are a multiple of 4 bytes long.
+        image.resize(image.len().next_multiple_of(4), 0);
+        let mut draw = le32(&[-1, 2]);
+        draw.extend([0.0f32, 0.0, w as f32, h as f32, 50.0, 0.0, 50.0, 100.0].iter().flat_map(|v| v.to_le_bytes()));
+        let emf = emf_plus_file(&[plus_rec(0x4008, 0x0500, &image), plus_rec(0x401A, 0, &draw)]);
+
+        let (img, rect) = emf_on_page(emf, [0.0; 4], 1.0);
+        let at = |fx: f32| img.pixel((rect.x + rect.w * fx) as u32, (rect.y + rect.h * 0.5) as u32);
+        let (right, left) = (at(0.75), at(0.25));
+        assert!(is_red(right), "{name}: the red bitmap is drawn on the right half: {right:?}");
+        assert!(is_paper(left), "{name}: left half should be paper: {left:?}");
+    }
+}
+
+/// An EMF+ record for [`emf_plus_file`]: type, flags and data.
+fn plus_rec(typ: u16, flags: u16, data: &[u8]) -> Vec<u8> {
+    let mut v = typ.to_le_bytes().to_vec();
+    v.extend(flags.to_le_bytes());
+    v.extend(((12 + data.len()) as u32).to_le_bytes());
+    v.extend((data.len() as u32).to_le_bytes());
+    v.extend(data);
+    v
+}
+
+/// An EMF+ only file with the frame of [`red_right_half_emf`]: an EmfPlusHeader (96 dpi), then
+/// `records`, then EmfPlusEndOfFile, in one comment record.
+fn emf_plus_file(records: &[Vec<u8>]) -> Vec<u8> {
+    let mut comment = 0x2B46_4D45u32.to_le_bytes().to_vec();
+    comment.extend(plus_rec(0x4001, 0, &le32(&[0xDBC0_1002_u32 as i32, 1, 96, 96])));
+    comment.extend(records.concat());
+    comment.extend(plus_rec(0x4002, 0, &[]));
+    let mut payload = (comment.len() as u32).to_le_bytes().to_vec();
+    payload.extend(comment);
+    let mut emf = red_right_half_emf()[..88].to_vec();
+    emf.extend([emf_rec(70, &payload), emf_rec(14, &[0; 12])].concat());
+    emf
+}
+
+/// Renders a document holding one 70 pt metafile picture with `crop` at `scale`: the page and the
+/// picture's frame (points).
+fn emf_on_page(emf: Vec<u8>, crop: [f32; 4], scale: f32) -> (Rendered, wordcraft_geom::Rect) {
+    emf_on_page_sized(emf, (70.0, 70.0), crop, scale)
+}
+
+/// [`emf_on_page`] with the picture `size` (points).
+fn emf_on_page_sized(emf: Vec<u8>, size: (f32, f32), crop: [f32; 4], scale: f32) -> (Rendered, wordcraft_geom::Rect) {
+    let mut d = Document::new();
+    let media = d.add_media(emf, "emf");
+    let mut p = wordcraft_doc::Paragraph::new();
+    let obj = wordcraft_doc::para::InlineObject::Image {
+        media,
+        w: size.0,
+        h: size.1,
+        alt: String::new(),
+        float: Default::default(),
+        crop,
+        fx: Default::default(),
+        ole: None,
+    };
+    p.insert_object(0, obj, &Default::default()).unwrap();
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let opts = RenderOptions::default();
+    let rect = page_display(&d, &l.pages[0], &opts.display)
+        .iter()
+        .find_map(|i| match i {
+            Draw::Image { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .expect("a picture on the page");
+    (render_page(&d, &l.pages[0], scale, &opts), rect)
+}
+
+/// Whether a pixel is close to pure red.
+fn is_red(p: [u8; 4]) -> bool {
+    p[0] > 200 && p[1] < 60 && p[2] < 60
+}
+
+/// Whether a pixel is paper.
+fn is_paper(p: [u8; 4]) -> bool {
+    p[..3].iter().all(|c| *c > 200)
+}
+
+/// A clip region (INTERSECTCLIPRECT to the left half) keeps a red rectangle over the whole
+/// picture to that half; once RESTOREDC drops it, a second rectangle across the bottom shows on
+/// both halves.
+#[test]
+fn metafile_clip_region_clips_and_ends() {
+    let mut emf = red_right_half_emf()[..88].to_vec();
+    let brush = emf_rec(39, &le32(&[1, 0, 0x0000_00FF, 0]));
+    let recs = [
+        brush,
+        emf_rec(37, &le32(&[1])),
+        emf_rec(33, &[]),
+        emf_rec(30, &le32(&[0, 0, 50, 100])),
+        emf_rec(43, &le32(&[0, 0, 100, 60])),
+        emf_rec(34, &le32(&[-1])),
+        emf_rec(43, &le32(&[0, 80, 100, 100])),
+        emf_rec(14, &[0; 12]),
+    ];
+    emf.extend(recs.concat());
+    let (img, rect) = emf_on_page(emf, [0.0; 4], 1.0);
+    let at = |fx: f32, fy: f32| img.pixel((rect.x + rect.w * fx) as u32, (rect.y + rect.h * fy) as u32);
+    assert!(is_red(at(0.25, 0.3)), "inside the clip: {:?}", at(0.25, 0.3));
+    assert!(is_paper(at(0.75, 0.3)), "outside the clip: {:?}", at(0.75, 0.3));
+    assert!(is_red(at(0.75, 0.9)), "after the clip is restored away: {:?}", at(0.75, 0.9));
+}
+
+/// The vector cache counts each item's copy of the clip region: 100 rectangles drawn inside a
+/// clip region hold 100 copies of its rectangle more than without it.
+#[test]
+fn metafile_cache_counts_clip_regions() {
+    let bytes = |clip: bool| {
+        let mut emf = red_right_half_emf()[..88].to_vec();
+        if clip {
+            emf.extend(emf_rec(30, &le32(&[0, 0, 50, 100])));
+        }
+        for i in 0..100 {
+            emf.extend(emf_rec(43, &le32(&[i % 50, 0, i % 50 + 10, 10])));
+        }
+        emf.extend(emf_rec(14, &[0; 12]));
+        media::build_vector(&emf).map(|v| v.bytes())
+    };
+    let (with, without) = (bytes(true).expect("a picture"), bytes(false).expect("a picture"));
+    assert!(with >= without + 100 * 16, "{with} and {without}");
+}
+
+/// A hatch tile squeezed to well under a pixel tall but several pixels wide (the picture is 70 pt
+/// wide and 2 pt tall) keeps its vertical lines: the row crosses red lines and the background
+/// between them, not one blended color.
+#[test]
+fn metafile_narrow_hatch_tile_keeps_its_lines() {
+    let mut emf = red_right_half_emf()[..88].to_vec();
+    let brush = emf_rec(39, &le32(&[1, 2, 0x0000_00FF, 1]));
+    // The stock NULL_PEN leaves the rectangle without an outline.
+    let no_pen = emf_rec(37, &le32(&[0x8000_0008_u32 as i32]));
+    emf.extend([brush, emf_rec(37, &le32(&[1])), no_pen, emf_rec(43, &le32(&[0, 0, 100, 100])), emf_rec(14, &[0; 12])].concat());
+    let (img, rect) = emf_on_page_sized(emf, (70.0, 2.0), [0.0; 4], 1.0);
+    let y = (rect.y + rect.h / 2.0) as u32;
+    let row: Vec<u8> = ((rect.x + 2.0) as u32..(rect.x + rect.w - 2.0) as u32).map(|x| img.pixel(x, y)[1]).collect();
+    assert!(row.iter().any(|g| *g < 160) && row.iter().any(|g| *g > 240), "red lines and background: {row:?}");
+}
+
+/// A clip path (a rectangle path over the left half, SELECTCLIPPATH with RGN_COPY) keeps a red
+/// rectangle over the whole picture to that half.
+#[test]
+fn metafile_clip_path_clips() {
+    let mut emf = red_right_half_emf()[..88].to_vec();
+    let brush = emf_rec(39, &le32(&[1, 0, 0x0000_00FF, 0]));
+    let recs = [
+        brush,
+        emf_rec(37, &le32(&[1])),
+        emf_rec(59, &[]),
+        emf_rec(43, &le32(&[0, 0, 50, 100])),
+        emf_rec(60, &[]),
+        emf_rec(67, &le32(&[5])),
+        emf_rec(43, &le32(&[0, 0, 100, 100])),
+        emf_rec(14, &[0; 12]),
+    ];
+    emf.extend(recs.concat());
+    let (img, rect) = emf_on_page(emf, [0.0; 4], 1.0);
+    let at = |fx: f32| img.pixel((rect.x + rect.w * fx) as u32, (rect.y + rect.h * 0.5) as u32);
+    assert!(is_red(at(0.25)), "inside the clip path: {:?}", at(0.25));
+    assert!(is_paper(at(0.75)), "outside the clip path: {:?}", at(0.75));
+}
+
+/// A bitmap under a world transform that turns it a quarter turn clockwise about the picture's
+/// center (EmfPlusSetWorldTransform): its left pixel (red) is drawn at the top and its right pixel
+/// (blue) at the bottom.
+#[test]
+fn emf_plus_turned_bitmap_is_drawn_turned() {
+    let mut image = le32(&[0xDBC0_1002_u32 as i32, 1, 2, 1, 8, 0x000E_200B, 0]);
+    // BGRA: red, then blue.
+    image.extend([0u8, 0, 255, 255, 255, 0, 0, 255]);
+    let turn = plus_rec(0x402A, 0, &[0.0f32, 1.0, -1.0, 0.0, 100.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let mut draw = le32(&[-1, 2]);
+    draw.extend([0.0f32, 0.0, 2.0, 1.0, 25.0, 25.0, 50.0, 50.0].iter().flat_map(|v| v.to_le_bytes()));
+    let emf = emf_plus_file(&[plus_rec(0x4008, 0x0500, &image), turn, plus_rec(0x401A, 0, &draw)]);
+    let (img, rect) = emf_on_page(emf, [0.0; 4], 1.0);
+    let at = |fx: f32, fy: f32| img.pixel((rect.x + rect.w * fx) as u32, (rect.y + rect.h * fy) as u32);
+    let (top_right, bottom_left) = (at(0.65, 0.37), at(0.35, 0.62));
+    assert!(is_red(top_right), "red at the top: {top_right:?}");
+    assert!(bottom_left[2] > 200 && bottom_left[0] < 60, "blue at the bottom: {bottom_left:?}");
+}
+
+/// A geometric PS_USERSTYLE pen whose dashes and gaps are far below a pixel draws its line solid
+/// instead of splitting it into dashes too small to see.
+#[test]
+fn metafile_sub_pixel_dashes_draw_solid() {
+    let mut emf = red_right_half_emf()[..88].to_vec();
+    // 10,000 device pixels over 250 mm: a device unit is 0.025 mm. The picture is 1000 units wide.
+    emf[8..24].copy_from_slice(&le32(&[0, 0, 1000, 1000]));
+    emf[72..80].copy_from_slice(&le32(&[10_000, 10_000]));
+    // EXTCREATEPEN 1: PS_GEOMETRIC | PS_ENDCAP_FLAT | PS_USERSTYLE, 80 units wide, black, two
+    // entries of 1 unit.
+    let pen = emf_rec(95, &le32(&[1, 0, 0, 0, 0, 0x0001_0207, 80, 0, 0, 0, 2, 1, 1]));
+    let recs = [pen, emf_rec(37, &le32(&[1])), emf_rec(27, &le32(&[0, 500])), emf_rec(54, &le32(&[1000, 500])), emf_rec(14, &[0; 12])];
+    emf.extend(recs.concat());
+    let (img, rect) = emf_on_page(emf, [0.0; 4], 1.0);
+    let y = (rect.y + rect.h * 0.5) as u32;
+    let (x0, x1) = ((rect.x + 5.0) as u32, (rect.x + rect.w - 5.0) as u32);
+    let dark = (x0..x1).filter(|&x| img.pixel(x, y)[..3].iter().all(|c| *c < 60)).count();
+    assert_eq!(dark, (x1 - x0) as usize, "the line is solid black");
+}
+
+/// A hatched brush (CREATEBRUSHINDIRECT, BS_HATCHED, HS_VERTICAL) fills with its red lines over
+/// the background, not with a solid red.
+#[test]
+fn metafile_hatch_brush_draws_its_lines() {
+    let mut emf = red_right_half_emf()[..88].to_vec();
+    let brush = emf_rec(39, &le32(&[1, 2, 0x0000_00FF, 1]));
+    emf.extend([brush, emf_rec(37, &le32(&[1])), emf_rec(43, &le32(&[0, 0, 100, 100])), emf_rec(14, &[0; 12])].concat());
+    let scale = 4.0;
+    let (img, rect) = emf_on_page(emf, [0.0; 4], scale);
+    let y = ((rect.y + rect.h / 2.0) * scale) as u32;
+    let (x0, x1) = (((rect.x + 2.0) * scale) as u32, ((rect.x + rect.w - 2.0) * scale) as u32);
+    let red = (x0..x1).filter(|&x| img.pixel(x, y)[1] < 128).count();
+    let n = (x1 - x0) as usize;
+    assert!(red > 0 && red < n * 3 / 4, "the row crosses red lines and the background between them: {red} of {n} red");
+}
+
 /// #1899: a crop that keeps a sliver of the picture (3% here; a header's bar can be 2.7% of a
 /// page-sized metafile) stretches that sliver over the frame, as the file says, for vector and
 /// bitmap pictures alike. Both pictures are paper on the left half and red on the right.
 #[test]
 fn a_crop_keeping_a_sliver_fills_the_frame_with_it() {
-    let mut png = Vec::new();
-    image::RgbaImage::from_fn(100, 100, |x, _| image::Rgba(if x >= 50 { [255, 0, 0, 255] } else { [255; 4] }))
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .unwrap();
+    let img = image::RgbaImage::from_fn(100, 100, |x, _| image::Rgba(if x >= 50 { [255, 0, 0, 255] } else { [255; 4] }));
+    let png = wordcraft_geom::picture::encode_png(&image::DynamicImage::from(img)).unwrap();
     for (bytes, ext) in [(red_right_half_emf(), "emf"), (png, "png")] {
         // (crop, where in the frame, red?): 47–50% of the source is all paper; 50–53% all red.
         for (crop, at, red) in [([0.47, 0.47, 0.5, 0.5], 0.7, false), ([0.5, 0.47, 0.47, 0.5], 0.3, true)] {
             let mut d = Document::new();
             let media = d.add_media(bytes.clone(), ext);
             let mut p = wordcraft_doc::Paragraph::new();
-            let obj =
-                wordcraft_doc::para::InlineObject::Image { media, w: 70.0, h: 70.0, alt: String::new(), float: Default::default(), crop, ole: None };
+            let obj = wordcraft_doc::para::InlineObject::Image {
+                media,
+                w: 70.0,
+                h: 70.0,
+                alt: String::new(),
+                float: Default::default(),
+                crop,
+                fx: Default::default(),
+                ole: None,
+            };
             p.insert_object(0, obj, &Default::default()).unwrap();
             d.body = vec![wordcraft_doc::para_block(p)];
             let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
@@ -932,6 +1888,43 @@ fn a_crop_keeping_a_sliver_fills_the_frame_with_it() {
     }
 }
 
+/// A negative crop side draws as no crop on that side, for vector and bitmap pictures alike: a
+/// left side of -0.5 does not pad the source, so the frame at 55% shows the source at 55% (red).
+#[test]
+fn a_negative_crop_side_draws_uncropped() {
+    let img = image::RgbaImage::from_fn(100, 100, |x, _| image::Rgba(if x >= 50 { [255, 0, 0, 255] } else { [255; 4] }));
+    let png = wordcraft_geom::picture::encode_png(&image::DynamicImage::from(img)).unwrap();
+    for (bytes, ext) in [(red_right_half_emf(), "emf"), (png, "png")] {
+        let mut d = Document::new();
+        let media = d.add_media(bytes, ext);
+        let mut p = wordcraft_doc::Paragraph::new();
+        let obj = wordcraft_doc::para::InlineObject::Image {
+            media,
+            w: 70.0,
+            h: 70.0,
+            alt: String::new(),
+            float: Default::default(),
+            crop: [-0.5, 0.0, 0.0, 0.0],
+            fx: Default::default(),
+            ole: None,
+        };
+        p.insert_object(0, obj, &Default::default()).unwrap();
+        d.body = vec![wordcraft_doc::para_block(p)];
+        let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+        let opts = RenderOptions::default();
+        let rect = page_display(&d, &l.pages[0], &opts.display)
+            .iter()
+            .find_map(|i| match i {
+                Draw::Image { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("a picture on the page");
+        let img = render_page(&d, &l.pages[0], 1.0, &opts);
+        let px = img.pixel((rect.x + rect.w * 0.55) as u32, (rect.y + rect.h * 0.5) as u32);
+        assert!(is_red(px), "{ext}: {px:?}");
+    }
+}
+
 #[test]
 fn cosmetic_metafile_pen_is_one_device_pixel_wide() {
     // MOVETO (0, 50), LINETO (100, 50) with the default cosmetic black pen: a hairline across the middle.
@@ -947,6 +1940,7 @@ fn cosmetic_metafile_pen_is_one_device_pixel_wide() {
         alt: String::new(),
         float: Default::default(),
         crop: [0.0; 4],
+        fx: Default::default(),
         ole: None,
     };
     p.insert_object(0, obj, &Default::default()).unwrap();
@@ -993,6 +1987,7 @@ fn metafile_text_records_are_painted() {
         alt: String::new(),
         float: Default::default(),
         crop: [0.0; 4],
+        fx: Default::default(),
         ole: None,
     };
     p.insert_object(0, obj, &Default::default()).unwrap();
@@ -1012,6 +2007,29 @@ fn metafile_text_records_are_painted() {
     let (x1, y1) = (((rect.x + rect.w) * scale) as u32, ((rect.y + rect.h) * scale) as u32);
     let dark = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| img.pixel(x, y)[0] < 100).count();
     assert!(dark > 50, "the text is painted inside the picture: {dark} dark pixels");
+}
+
+/// With the opaque background mode (the default) and a red background color (SETBKCOLOR), a text
+/// run's character cells are filled red behind the black text.
+#[test]
+fn metafile_text_fills_its_opaque_background() {
+    let mut font = emf_rec(82, &le32(&[1, -20, 0, 0, 0, 400, 0, 0]));
+    let mut name: Vec<u8> = "Arial".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    name.resize(64, 0);
+    font.extend(name);
+    font[4..8].copy_from_slice(&104u32.to_le_bytes());
+    let mut text = emf_rec(84, &le32(&[0, 0, 100, 100, 1, 0, 0, 5, 40, 4, 76, 0, 0, 0, 0, 0, 0]));
+    text.extend("WWWW".encode_utf16().flat_map(|u| u.to_le_bytes()));
+    text[4..8].copy_from_slice(&84u32.to_le_bytes());
+    let mut emf = red_right_half_emf()[..88].to_vec();
+    let bk = emf_rec(25, &le32(&[0x0000_00FF]));
+    emf.extend([bk, font, emf_rec(37, &le32(&[1])), emf_rec(24, &le32(&[0])), text, emf_rec(14, &[0; 12])].concat());
+    let scale = 2.0;
+    let (img, rect) = emf_on_page(emf, [0.0; 4], scale);
+    let (x0, y0) = ((rect.x * scale) as u32, (rect.y * scale) as u32);
+    let (x1, y1) = (((rect.x + rect.w) * scale) as u32, ((rect.y + rect.h) * scale) as u32);
+    let red = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| is_red(img.pixel(x, y))).count();
+    assert!(red > 50, "the character cells are filled red: {red} red pixels");
 }
 
 /// An EMF text run whose anchor sits inside the picture but whose font is billions of units
@@ -1039,6 +2057,7 @@ fn metafile_text_with_a_huge_font_is_left_out() {
         alt: String::new(),
         float: Default::default(),
         crop: [0.0; 4],
+        fx: Default::default(),
         ole: None,
     };
     p.insert_object(0, obj, &Default::default()).unwrap();
@@ -1077,6 +2096,7 @@ fn unreadable_metafile_keeps_the_grey_box() {
         alt: String::new(),
         float: Default::default(),
         crop: [0.0; 4],
+        fx: Default::default(),
         ole: None,
     };
     p.insert_object(0, obj, &Default::default()).unwrap();
@@ -1317,4 +2337,290 @@ fn rounded_rectangle_corners_follow_their_radius() {
 fn a_line_runs_from_top_left_to_bottom_right() {
     let p = shape_path(ShapeKind::Line, kurbo::Rect::new(10.0, 20.0, 30.0, 60.0), None);
     assert_eq!(p.elements(), &[kurbo::PathEl::MoveTo((10.0, 20.0).into()), kurbo::PathEl::LineTo((30.0, 60.0).into())]);
+}
+
+#[test]
+fn paths_far_past_every_canvas_are_not_flattened() {
+    let line = |x: f64| {
+        let mut p = kurbo::BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.curve_to((x, 0.0), (x, x), (0.0, x));
+        p
+    };
+    assert!(path_extent_ok(Affine::IDENTITY, &line(500.0)));
+    assert!(path_extent_ok(Affine::scale(4.0), &line(200_000.0)), "a large page at a high zoom");
+    assert!(!path_extent_ok(Affine::IDENTITY, &line(1e15)));
+    assert!(!path_extent_ok(Affine::scale(1e12), &line(10.0)));
+    assert!(!path_extent_ok(Affine::IDENTITY, &line(f64::NAN)));
+}
+
+#[test]
+fn rules_of_one_width_cover_the_same_whole_pixels_at_every_zoom() {
+    for zoom in [0.5, 0.6, 0.75] {
+        for ppp in [1.0, 1.25] {
+            let k = zoom * ppp * 96.0 / 72.0;
+            let view = Affine::new([k, 0.0, 0.0, k, 37.3, 12.9]);
+            let mut widths = Vec::new();
+            for i in 0..20 {
+                let pos = 10.0 + f64::from(i) * 17.37;
+                let (w_h, (_, oy)) = snap_rule(view, (5.0, pos, 400.0, pos), 0.5).unwrap();
+                let (w_v, (ox, _)) = snap_rule(view, (pos, 5.0, pos, 400.0), 0.5).unwrap();
+                widths.push(w_h);
+                widths.push(w_v);
+                for (w, centre) in [(w_h, (pos + oy) * k + 12.9), (w_v, (pos + ox) * k + 37.3)] {
+                    let edge = centre - w / 2.0;
+                    assert!((edge - edge.round()).abs() < 1e-9, "zoom {zoom} ppp {ppp}: edge {edge} is off the pixel grid");
+                }
+            }
+            assert!(widths.iter().all(|w| *w == widths[0] && *w >= 1.0 && w.fract() == 0.0), "zoom {zoom} ppp {ppp}: {widths:?}");
+        }
+    }
+    assert!(snap_rule(Affine::rotate(0.3), (0.0, 0.0, 9.0, 0.0), 0.5).is_none());
+    assert!(snap_rule(Affine::scale(2.0), (0.0, 0.0, 9.0, 4.0), 0.5).is_none());
+}
+
+#[test]
+fn rules_snap_by_the_scale_across_them_on_a_page_scaled_a_little_differently_each_way() {
+    // A page raster made to fill a whole number of pixels is scaled a pixel in a thousand or two
+    // differently across and down. A level rule lies where the scale down the page puts it, and
+    // an upright one where the scale across does.
+    for (kx, ky) in [(2.0, 2.002), (2.002, 2.0), (2.933, 2.9334), (1.3333, 1.3329)] {
+        let view = Affine::new([kx, 0.0, 0.0, ky, 37.3, 12.9]);
+        assert!(is_upright(view));
+        for i in 0..40 {
+            let pos = 10.0 + f64::from(i) * 17.37;
+            let (w_h, (_, oy)) = snap_rule(view, (5.0, pos, 400.0, pos), 0.5).unwrap();
+            let (w_v, (ox, _)) = snap_rule(view, (pos, 5.0, pos, 400.0), 0.5).unwrap();
+            for (w, centre, lies) in [(w_h, (pos + oy) * ky + 12.9, pos * ky + 12.9), (w_v, (pos + ox) * kx + 37.3, pos * kx + 37.3)] {
+                let edge = centre - w / 2.0;
+                assert!((edge - edge.round()).abs() < 1e-9, "scales {kx} {ky}: edge {edge} is off the pixel grid");
+                // Snapped onto the grid from where it lies: never further than its own width and half a pixel.
+                assert!((centre - lies).abs() <= w / 2.0 + 0.5 + 1e-9, "scales {kx} {ky}: moved {} px", centre - lies);
+            }
+        }
+    }
+    // The case from review: a level rule at 250 pt, half a point wide, at 2.0 across and 2.002 down, is a pixel
+    // wide and centred on 500.5 already. It stays there.
+    let view = Affine::scale_non_uniform(2.0, 2.002);
+    let (w, (_, oy)) = snap_rule(view, (5.0, 250.0, 400.0, 250.0), 0.5).unwrap();
+    assert_eq!(w, 1.0);
+    assert!(((250.0 + oy) * 2.002 - 500.5).abs() < 1e-9, "centre {}", (250.0 + oy) * 2.002);
+    assert_eq!((rule_scale(view, true), rule_scale(view, false)), (2.002, 2.0));
+}
+
+/// The same three pictures that don't draw as in the PDF test: each stays a grey box, and the page's
+/// pixels are what they were before strict export existed (#6005).
+#[test]
+fn undecodable_pictures_keep_their_grey_box_pixels() {
+    let mut whole = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::from(image::RgbaImage::from_fn(16, 8, |x, y| image::Rgba([(x * 15) as u8, (y * 30) as u8, 200, 255])).clone()),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let cut = whole.len() - 24;
+    whole.truncate(cut);
+    let mut d = Document::new();
+    let mut p = wordcraft_doc::Paragraph::new();
+    for (bytes, ext) in [(b"this is not a picture at all".to_vec(), "bin"), (whole, "png"), (vec![1, 0, 0, 0, 88, 0, 0, 0], "emf")] {
+        let media = d.add_media(bytes, ext);
+        let n = p.len();
+        let obj = wordcraft_doc::para::InlineObject::Image {
+            media,
+            w: 60.0,
+            h: 40.0,
+            alt: String::new(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        };
+        p.insert_object(n, obj, &Default::default()).unwrap();
+    }
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let opts = RenderOptions::default();
+    let img = render_page(&d, &l.pages[0], 1.0, &opts);
+    let boxes = page_display(&d, &l.pages[0], &opts.display).iter().filter(|i| matches!(i, Draw::Image { .. })).count();
+    assert_eq!(boxes, 3);
+    // FNV-1a of the pixels, recorded before the shared decode check existed.
+    let h = img.pixels.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
+    assert_eq!(h, 0x79f9f1d3602a9925, "{h:#x}");
+}
+
+/// The cache charge for a metafile's geometry covers what its items keep after their pixels move
+/// out: a pattern's path and tile, and the clip rectangles and clip paths of every kind of item.
+/// A tile or clip path shared by several items is charged once.
+#[test]
+fn geometry_bytes_counts_pattern_tiles_and_clips_once() {
+    use craft_metafile::{ClipPath, Tile};
+    let segs = |n: usize| vec![Seg::Line(0.0, 0.0); n];
+    let pic = |items: Vec<Item>| Picture { width: 10.0, height: 10.0, items, ..Default::default() };
+    let base = crate::media::geometry_bytes(&pic(vec![]));
+    let tile = Arc::new(Tile { width: 1000, height: 1000, rgba: vec![0; 4_000_000], cell: [1.0, 1.0], origin: [0.0, 0.0] });
+    let pattern = |tile: &Arc<Tile>| Item::Pattern { segs: segs(1000), even_odd: false, tile: tile.clone(), region: None, clips: vec![] };
+    let one = crate::media::geometry_bytes(&pic(vec![pattern(&tile)]));
+    assert!(one - base >= 4_000_000 + 1000 * std::mem::size_of::<Seg>(), "{} bytes", one - base);
+    // Two fills of the same brush keep one tile.
+    let two = crate::media::geometry_bytes(&pic(vec![pattern(&tile), pattern(&tile)]));
+    assert!(two - one < 1_000_000, "the shared tile is charged once: {} bytes more", two - one);
+    // A clip path shared by two bitmaps is charged once; a clip region is charged per item.
+    let clip = Arc::new(ClipPath { segs: segs(100_000), even_odd: false });
+    let bitmap = |clips: Vec<Arc<ClipPath>>, region: Option<Vec<[f32; 4]>>| Item::Bitmap {
+        rect: [0.0; 4],
+        transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        width: 0,
+        height: 0,
+        rgba: vec![],
+        region,
+        clips,
+    };
+    let plain = crate::media::geometry_bytes(&pic(vec![bitmap(vec![], None)]));
+    let clipped = crate::media::geometry_bytes(&pic(vec![bitmap(vec![clip.clone()], None), bitmap(vec![clip.clone()], None)]));
+    let clip_bytes = 100_000 * std::mem::size_of::<Seg>();
+    assert!(clipped - 2 * plain >= clip_bytes && clipped - 2 * plain < 2 * clip_bytes, "{} bytes", clipped - 2 * plain);
+    let region = crate::media::geometry_bytes(&pic(vec![bitmap(vec![], Some(vec![[0.0; 4]; 1000]))]));
+    assert!(region - plain >= 1000 * 16, "{} bytes", region - plain);
+}
+
+/// The parser collects segments and dashes without shrinking them, so the charge follows the
+/// capacity a vector keeps, not only its length.
+#[test]
+fn geometry_bytes_charges_the_capacity_of_segment_and_dash_vectors() {
+    use craft_metafile::LineStyle;
+    let pic = |items: Vec<Item>| Picture { width: 10.0, height: 10.0, items, ..Default::default() };
+    let path = |segs: Vec<Seg>, dash: Vec<f32>| Item::Path {
+        segs,
+        fill: None,
+        stroke: Some(([0, 0, 0, 255], 1.0)),
+        line: LineStyle { dash, ..LineStyle::default() },
+        even_odd: false,
+        region: None,
+        clips: vec![],
+    };
+    let tight = crate::media::geometry_bytes(&pic(vec![path(vec![Seg::Line(0.0, 0.0); 2], vec![1.0; 2])]));
+    let mut segs = Vec::with_capacity(10_000);
+    segs.extend([Seg::Line(0.0, 0.0); 2]);
+    let mut dash = Vec::with_capacity(1_000);
+    dash.extend([1.0f32; 2]);
+    let slack = crate::media::geometry_bytes(&pic(vec![path(segs, dash)]));
+    assert!(slack - tight >= 9_000 * std::mem::size_of::<Seg>(), "{} bytes more", slack - tight);
+}
+
+/// A stroked path keeps its dash array on the heap, and a text item keeps its boxed record and font
+/// name; the cache charge counts both, so many dashed paths or text records are not under-counted.
+#[test]
+fn geometry_bytes_counts_dash_arrays_and_text_records() {
+    use craft_metafile::{Font, HAlign, LineStyle, Text, VAlign};
+    let pic = |items: Vec<Item>| Picture { width: 10.0, height: 10.0, items, ..Default::default() };
+    let path = |dash: usize| Item::Path {
+        segs: vec![Seg::Line(0.0, 0.0); 2],
+        fill: None,
+        stroke: Some(([0, 0, 0, 255], 1.0)),
+        line: LineStyle { dash: vec![1.0; dash], ..LineStyle::default() },
+        even_odd: false,
+        region: None,
+        clips: vec![],
+    };
+    let solid = crate::media::geometry_bytes(&pic(vec![path(0)]));
+    let dashed = crate::media::geometry_bytes(&pic(vec![path(16)]));
+    assert_eq!(dashed - solid, 16 * std::mem::size_of::<f32>());
+    let text = |family: &str| {
+        Item::Text(Box::new(Text {
+            transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            text: "ab".into(),
+            dx: vec![1.0; 2],
+            font: Font { family: family.into(), ..Font::default() },
+            color: [0, 0, 0, 255],
+            background: None,
+            h_align: HAlign::default(),
+            v_align: VAlign::default(),
+            clip: None,
+            region: None,
+            clips: vec![],
+        }))
+    };
+    let bare = crate::media::geometry_bytes(&pic(vec![text("")]));
+    let named = crate::media::geometry_bytes(&pic(vec![text("Some Long Face Name")]));
+    assert_eq!(named - bare, "Some Long Face Name".len());
+    let empty = crate::media::geometry_bytes(&pic(vec![]));
+    assert!(bare - empty >= std::mem::size_of::<Text>(), "the boxed Text struct is charged: {} bytes", bare - empty);
+}
+
+/// The placeholder for a picture `bytes` shown 200 × 150 pt, one row per pixel row: `Some(true)`
+/// for dark (text) pixels, `Some(false)` for the grey fill, `None` for anything else.
+fn placeholder_pixels(bytes: Vec<u8>) -> Vec<Vec<Option<bool>>> {
+    let mut d = Document::new();
+    let media = d.add_media(bytes, "png");
+    let mut p = wordcraft_doc::Paragraph::new();
+    let obj = wordcraft_doc::para::InlineObject::Image {
+        media,
+        w: 200.0,
+        h: 150.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    p.insert_object(0, obj, &Default::default()).unwrap();
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let opts = RenderOptions::default();
+    let rect = page_display(&d, &l.pages[0], &opts.display)
+        .iter()
+        .find_map(|i| match i {
+            Draw::Image { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .expect("a picture on the page");
+    let img = render_page(&d, &l.pages[0], 1.0, &opts);
+    ((rect.y.ceil() as u32)..((rect.y + rect.h).floor() as u32))
+        .map(|y| {
+            ((rect.x.ceil() as u32)..((rect.x + rect.w).floor() as u32))
+                .map(|x| {
+                    let px = img.pixel(x, y);
+                    if px[..3] == [0xD0; 3] {
+                        Some(false)
+                    } else if px[..3].iter().all(|c| *c < 0x90) {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// #5637: a picture too large to decode is not just a grey box: the box says why, in three
+/// upright lines centred in it.
+#[test]
+fn a_picture_too_large_to_decode_says_so_in_its_box() {
+    let huge = ihdr_only_png(8333, 8333);
+    assert!(decode_pixmap(&huge).is_none(), "the decode budget refuses it");
+    let grid = placeholder_pixels(huge);
+    let (h, w) = (grid.len() as f64, grid[0].len() as f64);
+    assert!(grid.iter().flatten().any(|p| *p == Some(false)), "the grey placeholder is drawn");
+    let inked: Vec<bool> = grid.iter().map(|row| row.contains(&Some(true))).collect();
+    let rows: Vec<usize> = (0..inked.len()).filter(|y| inked[*y]).collect();
+    assert!(!rows.is_empty(), "the placeholder carries a message, not a plain grey box");
+    // Three lines of text: three bands of inked rows with blank rows between them.
+    let bands = (0..inked.len()).filter(|y| inked[*y] && (*y == 0 || !inked[*y - 1])).count();
+    assert_eq!(bands, 3, "three lines of text, inked rows {rows:?}");
+    // Centred both ways; glyphs flipped about their baselines would sit several pixels low.
+    let (top, bottom) = (rows[0] as f64, *rows.last().unwrap() as f64);
+    assert!(((top + bottom) / 2.0 - h / 2.0).abs() < 3.0, "centred vertically: rows {top}..{bottom} of {h}");
+    let cols: Vec<usize> = (0..grid[0].len()).filter(|x| grid.iter().any(|row| row[*x] == Some(true))).collect();
+    let (left, right) = (cols[0] as f64, *cols.last().unwrap() as f64);
+    assert!(((left + right) / 2.0 - w / 2.0).abs() < 3.0, "centred horizontally: columns {left}..{right} of {w}");
+    // The first line starts with the stem of an upright "P": its leftmost inked column runs at
+    // least 5 px down from the line's top.
+    let first = rows[0]..rows.iter().zip(&rows[1..]).find(|(a, b)| **b != **a + 1).map_or(rows.len(), |(a, _)| *a + 1);
+    let lead = (0..grid[0].len()).find(|x| grid[first.clone()].iter().any(|row| row[*x] == Some(true))).unwrap();
+    let stem = grid[first.clone()].iter().filter(|row| row[lead] == Some(true) || row.get(lead + 1) == Some(&Some(true))).count();
+    assert!(stem >= 5, "the first line starts with an upright P stem ({stem} px)");
+    // A damaged picture still gets its plain grey placeholder.
+    let grid = placeholder_pixels(b"\x89PNG\r\n\x1a\njunk".to_vec());
+    assert!(grid.iter().flatten().any(|p| *p == Some(false)), "a damaged picture keeps its grey placeholder");
+    assert!(!grid.iter().flatten().any(|p| *p == Some(true)), "with no size message");
 }
