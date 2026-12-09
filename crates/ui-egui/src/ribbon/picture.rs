@@ -97,7 +97,8 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         });
     });
     row.group(RibbonGroup::new("picture.styles", tl!("Picture Styles"), IconId::new("wordcraft.more").into()), |ui| {
-        let styles = Button::new(tl!("Styles")).icon(IconId::new("styles")).tooltip(tl!("Frames and effects")).arrangement(Arrangement::Stacked);
+        let styles =
+            Button::new(tl!("Styles")).icon(crate::icons::spec("styles")).tooltip(tl!("Frames and effects")).arrangement(Arrangement::Stacked);
         menu_button(ui, styles, tl!("Styles"), Some("picture.style"), |ui, _| {
             for (l, s) in [
                 ("Simple Frame", "simpleFrame"),
