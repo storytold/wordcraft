@@ -114,8 +114,9 @@ pub struct Prefs {
     /// The font pickers' stars and Recently Used Fonts (the section at the top of the font list,
     /// #2068), shared by every font box.
     pub font_picker: craft::font_manager::picker::FontPickerSettings,
-    /// The Interface theme older builds saved (light, dark or system, #115): read once and copied into the app's own
-    /// suite choice ([`crate::WordApp::apply_prefs`]), then dropped from the file by the next save.
+    /// The Interface theme older builds saved (light, dark or system, #115): kept until the suite on disk holds
+    /// WordCraft's adoption, which pins it as the app's own choice ([`crate::WordApp::start_suite`]); the next save
+    /// then drops it.
     #[serde(rename = "theme", skip_serializing_if = "Option::is_none")]
     pub(crate) legacy_theme: Option<LegacyMode>,
     /// Interface size (#475, #822): Auto (the display scale the system reports) or an absolute
@@ -126,8 +127,7 @@ pub struct Prefs {
     /// migrate ([`theme::legacy_interface_percent`]), never written. A valid `uiScale` wins.
     #[serde(rename = "interfaceSize", skip_serializing)]
     pub(crate) legacy_interface_size: Option<Value>,
-    /// The Animation effects older builds saved (on, off or system): read once and copied into the app's own suite
-    /// choice, like [`Prefs::legacy_theme`].
+    /// The Animation effects older builds saved (on, off or system): pinned and dropped like [`Prefs::legacy_theme`].
     #[serde(rename = "animations", skip_serializing_if = "Option::is_none")]
     pub(crate) legacy_animations: Option<LegacyMotion>,
     /// The dark-mode switch `ui.json` held before `theme` (#115): read once to migrate, never written.
