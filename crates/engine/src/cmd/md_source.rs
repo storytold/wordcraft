@@ -73,6 +73,9 @@ pub struct FileText {
     saved: Option<String>,
     latest: Option<String>,
     cached_exact: RefCell<Option<(u64, Option<String>)>>,
+    /// The text a save wrote by writing the document out again ([`rewrite`]): it no longer
+    /// stands for the document, but still holds the front matter and comments to carry.
+    rewritten: Option<String>,
 }
 
 impl FileText {
@@ -81,12 +84,17 @@ impl FileText {
     pub fn from_bytes(bytes: &[u8]) -> Self {
         let keep = !bytes.is_empty() && bytes.len() <= MAX_SOURCE_BYTES;
         let saved = keep.then(|| std::str::from_utf8(bytes).ok()).flatten().map(str::to_string);
-        Self { saved, latest: None, cached_exact: RefCell::new(None) }
+        Self { saved, ..Self::default() }
     }
 
     /// The text just written to the file, which is the file's own text now.
     pub fn saved(text: Option<String>) -> Self {
-        Self { saved: text, latest: None, cached_exact: RefCell::new(None) }
+        Self { saved: text, ..Self::default() }
+    }
+
+    /// The text just written to the file by writing the document out again ([`rewrite`]).
+    pub(crate) fn rewritten(text: String) -> Self {
+        Self { rewritten: Some(text), ..Self::default() }
     }
 
     /// No text is kept.
@@ -116,6 +124,150 @@ pub(crate) fn text_to_save(s: &Session, path: &std::path::Path, markup: bool) ->
         return None;
     }
     exact_text(s)
+}
+
+/// `doc` written out as Markdown for the Markdown file `path`, with what the file's kept text
+/// holds that the document has no place for put back as it was: its YAML front matter, first,
+/// and each comment standing alone between blocks, beside the blocks it stood between (once
+/// those are edited, where they were). `None` when the kept text has neither, or there is none.
+/// Comments inside a paragraph, a list item or a quote are not carried.
+pub(crate) fn rewrite(s: &Session, doc: &Document, path: &std::path::Path) -> Option<Result<String, String>> {
+    if !is_markdown_file(path) {
+        return None;
+    }
+    let kept = [&s.md_file.latest, &s.md_file.saved, &s.md_file.rewritten].into_iter().find_map(Option::as_deref)?;
+    let (front, body) = wordcraft_formats::markdown::split_front_matter(kept);
+    let comments = block_comments(body);
+    if front.is_empty() && comments.is_empty() {
+        return None;
+    }
+    Some(rewrite_with(s, doc, front, body, &comments))
+}
+
+/// [`rewrite`] once the kept text is split.
+fn rewrite_with(s: &Session, doc: &Document, front: &str, body: &str, comments: &[(usize, usize)]) -> Result<String, String> {
+    let export = |blocks: &[Arc<wordcraft_doc::Block>]| {
+        let mut part = doc.clone();
+        part.body = blocks.to_vec();
+        wordcraft_formats::markdown::export(&part)
+    };
+    let mut out = String::from(front);
+    if comments.is_empty() {
+        out.push_str(&export(&doc.body)?);
+        return Ok(out);
+    }
+    // How many of the kept text's top-level blocks come before each comment: a comment ends any
+    // block before it, so the text between two comments reads as blocks of its own.
+    let mut before = Vec::with_capacity(comments.len());
+    let (mut count, mut from) = (0usize, 0usize);
+    for &(start, end) in comments {
+        count += block_count(&body[from..start])?;
+        before.push(count);
+        from = end;
+    }
+    // Where those blocks are in `doc`: the blocks before and after an edit are as they were.
+    let kept_doc = parse(&s.doc, body).map_err(|e| e.to_string())?;
+    let (old, new) = (&kept_doc.body, &doc.body);
+    let same = |a: &Arc<wordcraft_doc::Block>, b: &Arc<wordcraft_doc::Block>| a == b;
+    let head = old.iter().zip(new.iter()).take_while(|(a, b)| same(a, b)).count();
+    let tail = old.iter().rev().zip(new.iter().rev()).take(old.len().min(new.len()) - head).take_while(|(a, b)| same(a, b)).count();
+    let at = |k: usize| {
+        let k = k.min(old.len());
+        if k <= head {
+            k
+        } else if k >= old.len() - tail {
+            k + new.len() - old.len()
+        } else {
+            k.clamp(head, new.len() - tail)
+        }
+    };
+    let mut done = 0usize;
+    for (&(start, end), &k) in comments.iter().zip(&before) {
+        let to = at(k).max(done);
+        if to > done {
+            push_part(&mut out, front.len(), &export(&new[done..to])?);
+            done = to;
+        }
+        push_part(&mut out, front.len(), &body[start..end]);
+    }
+    if done < new.len() {
+        push_part(&mut out, front.len(), &export(&new[done..])?);
+    }
+    Ok(out)
+}
+
+/// Adds `part` to `out`, a blank line after what is there past its first `start` bytes.
+fn push_part(out: &mut String, start: usize, part: &str) {
+    if part.trim().is_empty() {
+        return;
+    }
+    if out.len() > start {
+        while !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+    }
+    out.push_str(part);
+}
+
+/// How many top-level blocks `text` reads as: none for blank text.
+fn block_count(text: &str) -> Result<usize, String> {
+    if text.trim().is_empty() {
+        return Ok(0);
+    }
+    // A leading line break, so a `---` there is not taken for front matter.
+    let doc = wordcraft_formats::markdown::import(&format!("\n{text}"))?;
+    let empty = doc.body.len() == 1 && doc.body[0].as_para().is_some_and(|p| p.text.is_empty());
+    Ok(if empty { 0 } else { doc.body.len() })
+}
+
+/// The comments in Markdown `text` that stand alone between top-level blocks, as byte ranges of
+/// whole lines: a line starting `<!--` (outside fenced code) through the line where `-->` ends
+/// it, with nothing after that. One without its end is not taken.
+fn block_comments(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut fence: Option<(u8, usize)> = None;
+    let mut lines = text.split_inclusive('\n').scan(0usize, |at, line| {
+        let start = *at;
+        *at += line.len();
+        Some((start, line))
+    });
+    while let Some((start, line)) = lines.next() {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let rest = &line[indent..];
+        let run = |c: u8| rest.bytes().take_while(|&b| b == c).count();
+        if let Some((c, n)) = fence {
+            if indent <= 3 && run(c) >= n && rest.trim_start_matches(char::from(c)).trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if indent <= 3 && (run(b'`') >= 3 || run(b'~') >= 3) {
+            let c = if run(b'`') >= 3 { b'`' } else { b'~' };
+            fence = Some((c, run(c)));
+            continue;
+        }
+        if !line.starts_with("<!--") {
+            continue;
+        }
+        // The end may be on the first line, but not inside its `<!--`.
+        let mut end_line = (start, line, 2usize);
+        let closed = loop {
+            let (s, l, from) = end_line;
+            if let Some(i) = l[from..].find("-->") {
+                break Some((s + l.len(), l[from + i + 3..].trim().is_empty()));
+            }
+            match lines.next() {
+                Some((s, l)) => end_line = (s, l, 0),
+                None => break None,
+            }
+        };
+        if let Some((end, alone)) = closed
+            && alone
+        {
+            out.push((start, end));
+        }
+    }
+    out
 }
 
 /// Command specifications for Markdown Source view toggling and text inspection.
@@ -220,7 +372,10 @@ fn enter(s: &mut Session) -> Result<(), CmdError> {
             (text, false, lines)
         }
         None => {
-            let text = wordcraft_formats::markdown::export(&s.doc)
+            // With the file's front matter and comments, as Save would write it.
+            let path = s.path.clone().unwrap_or_default();
+            let text = rewrite(s, &s.doc, &path)
+                .unwrap_or_else(|| wordcraft_formats::markdown::export(&s.doc))
                 .map_err(|e| CmdError::Failed(format!("the document cannot be written as Markdown: {e}")))?;
             if text.len() > MAX_SOURCE_BYTES {
                 return Err(CmdError::Failed(too_long()));
@@ -799,7 +954,8 @@ mod tests {
         assert_eq!(save(&mut s)["rewritten"], true);
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(written.contains("New "), "{written}");
-        assert!(!written.contains("<!-- a comment -->"), "written out again: {written}");
+        // Written out again, it still has the file's front matter and comment (#9455).
+        assert!(written.starts_with("---\ntitle: Notes\n---\n") && written.contains("<!-- a comment -->"), "{written}");
         s.run("text.insert", &json!({"text": "Again "})).unwrap();
         assert_eq!(save(&mut s)["rewritten"], false, "warned once: the file holds the document's own text now");
         done(&path);
