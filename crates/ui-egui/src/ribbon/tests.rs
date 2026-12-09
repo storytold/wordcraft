@@ -90,16 +90,93 @@ fn drop_cap_menu_keeps_the_options() {
     assert_eq!((state.position, state.lines, state.distance, state.font.as_deref()), ("margin", 5, 7.0, Some("Liberation Mono")));
 }
 
-/// Two clicks arm and disarm the painter; the double-click handling then leaves it sticky (#2785).
+/// #10140: drive both releases through the ribbon and command queue before painting in the canvas.
 #[test]
 fn double_click_on_format_painter_makes_it_sticky() {
-    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
-    app.run("edit.formatPainter", json!({})).unwrap();
-    assert!(matches!(app.session.painter, Some((_, _, false))), "one click arms it for one use");
-    app.run("edit.formatPainter", json!({})).unwrap();
-    assert!(app.session.painter.is_none(), "the second click of a double-click turns it off");
-    super::home::painter_double_click(&mut app);
-    assert!(matches!(app.session.painter, Some((_, _, true))), "the double-click leaves it sticky");
+    use crate::test_harness::frames;
+    use wordcraft_doc::Pos;
+
+    let text = "Source once skip first second";
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text(text)), crate::Services::default());
+    app.run("select.text", json!({"text": "Source"})).unwrap();
+    app.run("format.bold", json!({})).unwrap();
+    app.ui.language = "en".into();
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(vec2(2560.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    frames(&mut h, 4);
+    let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Format").rect().center();
+    let offset = |word| text.find(word).unwrap() + 1;
+    let paint = |h: &mut Harness, word| {
+        let caret = h.state_mut().session.layout().caret(&Pos::body(0, offset(word))).expect("target caret");
+        let at = crate::canvas::page_to_screen(h.state_mut(), caret.page, caret.x, caret.top + caret.height / 2.0).expect("target on screen");
+        pointer_click(h, at);
+    };
+    let bold = |h: &Harness, word| h.state().session.doc.para_at(&Pos::body(0, 0)).unwrap().props_of_char(offset(word)).bold == Some(true);
+
+    pointer_click(&mut h, button);
+    assert!(matches!(h.state().session.painter, Some((_, _, false))), "one release arms one use");
+    paint(&mut h, "once");
+    paint(&mut h, "skip");
+    assert!(bold(&h, "once"), "one-use painter applies to the first target");
+    assert!(!bold(&h, "skip"), "one-use painter leaves the second target plain");
+    assert!(h.state().session.painter.is_none());
+
+    // Let the previous pointer click expire before starting a new two-click run.
+    frames(&mut h, 20);
+    h.state_mut().run("select.text", json!({"text": "Source"})).unwrap();
+    pointer_click(&mut h, button);
+    pointer_click(&mut h, button);
+    assert!(matches!(h.state().session.painter, Some((_, _, true))), "sticky survives the queue drain");
+    paint(&mut h, "first");
+    assert!(matches!(h.state().session.painter, Some((_, _, true))));
+    paint(&mut h, "second");
+    assert!(bold(&h, "first") && bold(&h, "second"), "both sticky applications paint");
+    assert!(matches!(h.state().session.painter, Some((_, _, true))));
+    h.key_press(egui::Key::Escape);
+    frames(&mut h, 3);
+    assert!(h.state().session.painter.is_none(), "Escape disarms sticky mode");
+
+    frames(&mut h, 20);
+    pointer_click(&mut h, button);
+    pointer_click(&mut h, button);
+    assert!(matches!(h.state().session.painter, Some((_, _, true))));
+    frames(&mut h, 20);
+    pointer_click(&mut h, button);
+    assert!(h.state().session.painter.is_none(), "a separate click disarms sticky mode");
+}
+
+fn pointer_click(h: &mut Harness, at: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE });
+        crate::test_harness::frame(h);
+    }
+    crate::test_harness::frames(h, 2);
+}
+
+#[test]
+fn change_case_still_opens_and_dismisses_its_menu() {
+    use crate::test_harness::frames;
+
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("hELLO world")), crate::Services::default());
+    let mut h = tab_harness(app, "Home");
+    h.state_mut().run("select.text", json!({"text": "hELLO world"})).unwrap();
+    let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Change Case").rect().center();
+    pointer_click(&mut h, button);
+    assert!(h.query_all(menu_row("Sentence case")).next().is_some());
+    h.key_press(egui::Key::Escape);
+    frames(&mut h, 3);
+    assert!(h.query_all(menu_row("Sentence case")).next().is_none());
+    pointer_click(&mut h, button);
+    click_row(&mut h, "Sentence case.");
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Hello world");
 }
 
 /// A 1440 pt window shows the Home tab's Paragraph group whole, not collapsed into one button: its font box and

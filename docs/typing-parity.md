@@ -605,8 +605,10 @@ address are checked (`address_after_a_wide_space_is_an_internet_token`, in craft
   start after the first non-Latin character. Later letters then go in before what was typed
   since the field was last cleared, so `hello` then `мир` gives `риhelloм`. The text is no
   longer repeated, but the cause of the caret jump hasn't been found and isn't worked around.
-- Word's body font Aptos isn't installed outside Office; our substitute (Carlito, else Helvetica
-  Neue) is wider, so lines wrap earlier than in Word. Needs a metric-matched open substitute.
+- Word's body font Aptos isn't installed outside Office; where it is missing we draw it in Inter,
+  which we bundle and which is wider, so lines wrap earlier than in Word. Needs a metric-matched
+  open substitute. New documents name Inter itself, so they need no substitute, but the same text
+  still wraps differently than it would in Word's Aptos.
 - Moving paragraphs with Track Changes on isn't recorded as a tracked move; whole table rows
   don't move yet (a selection across cells is refused). Go Back's places aren't mapped through
   later edits (they are clamped to the document).
