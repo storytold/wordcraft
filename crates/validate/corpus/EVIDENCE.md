@@ -732,6 +732,11 @@ and unit-qualified coordinate measures are preserved.
 
 ### `dcterms:modified` — measured REFUSES (231 campaign rows: 45 `[T]` + 57 post-trial + 74 `[G]`/`RESULTS2` + 20 `[H]`/`RESULTS3` + 15 `RESULTS4` + 14 `RESULTS5` + 6 `RESULTS6` [boundary-probes campaign record `RESULTS6.md`, two fresh Windows-oracle sessions]; 227 distinct literal inputs — four cross-campaign exact-string duplicates: `RESULTS2` `G34` repeats `[A]` 2-space newline wrapper, `RESULTS3` `H01` repeats `[B]` 10-digit `Z`, `RESULTS3` `H02` repeats `RESULTS2` `G47` 11-digit `Z`, `RESULTS5` `G15` repeats `RESULTS4` `F05` `2024-01-15T10:30:00.1+25:00`)
 
+The full literal input string is the unit of the distinct count, so a repeated suffix on a different
+base datetime (such as `.1+25:00` across `RESULTS2` `G43`, `RESULTS4` `F05`, and `RESULTS6` `H09`,
+or `.1+12:61` across `RESULTS5` `G01` and `RESULTS6` `H08`) counts as a distinct full input rather
+than a duplicate.
+
 | Reason leaf | Measured cells, probed support, and explicit extrapolations | Sources |
 |---|---|---|
 | `empty` | `""` (empty or self-closing element) | `[T]` |

@@ -868,8 +868,10 @@ mod tests {
             "2026-12-02T15:04:05.1-15:00",
             // Outer-region checks: .1+24:59 (+1499) is directly measured in RESULTS4 (F06); .1-24:59 (-1499)
             // is interpolation; .1+24:60 and .1-24:60 are unsampled spellings of the measured totals ±1500;
-            // remaining entries are RESULTS4 discrete outer samples (+1500, +1501, +1561, +1599, +1600,
-            // +6039; -1500, -1501, -1599, -6039; ±99:99 = ±6039).
+            // .1234+25:00 (G44) and .1234567+25:00 ([A/B]) come from earlier evidence ([A/B, G44]);
+            // .1234-25:00 is a 4-digit length extrapolation at -25:00 (-1500); the other entries are RESULTS4
+            // discrete outer samples (+25:00 at fraction lengths 1, 2, 3, 5, 8, plus 1-digit samples at
+            // +1501, +1561, +1599, +1600, +6039, -1500, -1501, -1599, -6039; ±99:99 = ±6039).
             "2026-12-02T15:04:05.1+24:59",
             "2026-12-02T15:04:05.1-24:59",
             "2026-12-02T15:04:05.1+24:60",
