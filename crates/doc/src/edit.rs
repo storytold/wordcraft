@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::para::{InlineObject, OBJ, Run};
-use crate::props::{CharProps, ParaProps};
+use crate::props::{CellMergeChange, CellProps, CharProps, ParaProps};
 use crate::{Block, Blocks, DocError, Document, Paragraph, Part, PartKind, Path, Pos, Result, para_block};
 use crate::{Table, table::MAX_TABLE_DEPTH};
 
@@ -551,9 +551,7 @@ impl Relink<'_> {
                     for row in t.rows.iter_mut() {
                         self.shift_change(&mut row.props.fmt_change);
                         for cell in row.cells.iter_mut() {
-                            self.shift_change(&mut cell.props.fmt_change);
-                            let merge = cell.props.merge_change.take();
-                            cell.props.merge_change = merge.and_then(|m| Some(crate::props::CellMergeChange { rev: self.rev_id(m.rev)?, ..m }));
+                            self.shift_cell_changes(&mut cell.props);
                             todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                         }
                     }
@@ -593,6 +591,16 @@ impl Relink<'_> {
         match (c.as_ref().and_then(|c| self.rev_id(c.rev)), c.as_mut()) {
             (Some(v), Some(x)) => x.rev = v,
             _ => *c = None,
+        }
+    }
+
+    /// Earlier formatting can also carry a tracked cell merge from the source document.
+    fn shift_cell_changes(&self, mut props: &mut CellProps) {
+        loop {
+            props.merge_change = props.merge_change.and_then(|merge| self.rev_id(merge.rev).map(|rev| CellMergeChange { rev, ..merge }));
+            self.shift_change(&mut props.fmt_change);
+            let Some(change) = props.fmt_change.as_deref_mut() else { break };
+            props = &mut change.old;
         }
     }
 
