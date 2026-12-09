@@ -1481,12 +1481,12 @@ fn projector_fallback_order_notice_preserves_fix2_observable_state() {
     assert_fallback_order_notice_case(&empty_fb, 2, IgnorableScopeStatus::Kept);
 
     // Non-empty <mc:Fallback>...</mc:Fallback> followed by <mc:Choice/>: at the notice,
-    // Fallback's frame is active on the skip stack so level is 3 (p="urn:fb") and
-    // ignorable_scope_status("urn:strip") remains Stripped until </mc:Fallback> closes.
+    // Fallback's frame is active on the skip stack so level is 3 (p="urn:fb", z="urn:strip"),
+    // while its MCE scope is not installed because skipped/withheld branches do not install scope.
     let non_empty_fb = format!(
         r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:outer"><mc:AlternateContent><mc:Fallback xmlns:p="urn:fb" mc:Ignorable="z" xmlns:z="urn:strip"><inner/></mc:Fallback><mc:Choice Requires="w"><w:p/></mc:Choice></mc:AlternateContent><p:sibling/></w:body>"#
     );
-    assert_fallback_order_notice_case(&non_empty_fb, 3, IgnorableScopeStatus::Stripped);
+    assert_fallback_order_notice_case(&non_empty_fb, 3, IgnorableScopeStatus::Kept);
 }
 
 #[test]
@@ -1747,4 +1747,98 @@ fn projector_skipped_descendants_reject_malformed_and_duplicate_attributes() {
         }
         assert!(saw_invalid_attr, "{label} must reject malformed/duplicate attributes");
     }
+}
+
+#[test]
+fn projector_skipped_branches_do_not_charge_scope_budget() {
+    let oversized_pc: String = (0..4_100).map(|i| format!("zz:e{i}")).collect::<Vec<_>>().join(" ");
+
+    // 1) Skipped mc:Fallback after selected mc:Choice with >4,096 ProcessContent tokens must NOT
+    //    abort with BudgetExceeded(Scope); selected Choice and following sibling project cleanly.
+    let skipped_fb = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:zz"><mc:AlternateContent><mc:Choice Requires="w"><w:fromChoice/></mc:Choice><mc:Fallback mc:ProcessContent="{oversized_pc}"><w:dropped/></mc:Fallback></mc:AlternateContent><w:after/></w:body>"#
+    );
+    let mut p_fb = MceProjector::new(&skipped_fb);
+    let steps_fb = project_with_ref(&mut p_fb).expect("skipped fallback with oversized scope");
+    assert!(p_fb.budget_exceeded().is_none());
+    assert!(!p_fb.saw_unresolved());
+    assert_eq!(
+        steps_fb,
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Empty(NS_W.to_string(), "fromChoice".to_string()),
+            Step::Empty(NS_W.to_string(), "after".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+
+    // 2) Unsupported (skipped) mc:Choice with >4,096 ProcessContent tokens must NOT abort;
+    //    final mc:Fallback and following sibling project cleanly.
+    let skipped_choice = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:zz="urn:example:zz"><mc:AlternateContent><mc:Choice Requires="mac" mc:ProcessContent="{oversized_pc}"><w:dropped/></mc:Choice><mc:Fallback><w:fromFallback/></mc:Fallback></mc:AlternateContent><w:after/></w:body>"#
+    );
+    let mut p_ch = MceProjector::new(&skipped_choice);
+    let steps_ch = project_with_ref(&mut p_ch).expect("skipped choice with oversized scope");
+    assert!(p_ch.budget_exceeded().is_none());
+    assert!(!p_ch.saw_unresolved());
+    assert_eq!(
+        steps_ch,
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Empty(NS_W.to_string(), "fromFallback".to_string()),
+            Step::Empty(NS_W.to_string(), "after".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+
+    // 3) Selected branch still installs its mc:Ignorable / mc:ProcessContent scope cleanly.
+    let selected_scope = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:zz"><mc:AlternateContent><mc:Choice Requires="w" mc:Ignorable="zz" mc:ProcessContent="zz:wrap"><zz:wrap><w:kept/></zz:wrap><zz:gone/></mc:Choice></mc:AlternateContent><zz:afterScope/></w:body>"#
+    );
+    assert_eq!(
+        project(&selected_scope).expect("selected branch scope"),
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Empty(NS_W.to_string(), "kept".to_string()),
+            Step::Empty("urn:example:zz".to_string(), "afterScope".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+
+    // 4) Selected mc:Fallback with >4,096 ProcessContent tokens still enforces BudgetExceeded(Scope).
+    let selected_fb_oversized = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:zz="urn:example:zz"><mc:AlternateContent><mc:Choice Requires="mac"/><mc:Fallback mc:ProcessContent="{oversized_pc}"><w:inner/></mc:Fallback></mc:AlternateContent></w:body>"#
+    );
+    let mut p_sel_fb = MceProjector::new(&selected_fb_oversized);
+    let steps_sel_fb = project_with_ref(&mut p_sel_fb).expect("selected oversized fallback");
+    assert!(p_sel_fb.budget_exceeded() == Some(BudgetLimit::Scope));
+    assert_eq!(steps_sel_fb, vec![Step::Start(NS_W.to_string(), "body".to_string()), Step::Budget("Scope")]);
+
+    // 5) Skipped branch with duplicate attributes still returns a read error.
+    let skipped_fb_dup_attr = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice Requires="w"><w:ok/></mc:Choice><mc:Fallback a="1" a="2"><w:drop/></mc:Fallback></mc:AlternateContent></w:body>"#
+    );
+    let mut p_dup = MceProjector::new(&skipped_fb_dup_attr);
+    assert!(matches!(p_dup.next_event().expect("body"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(matches!(p_dup.next_event().expect("ok"), ProjectedEvent::Event(Event::Empty(_))));
+    assert!(matches!(p_dup.next_event(), Err(XmlError::InvalidAttr(_))), "skipped Fallback tag must still reject duplicate attributes");
+
+    // 6) Withheld/ambiguous leading mc:Fallback with >4,096 ProcessContent tokens yields
+    //    Unresolved(FallbackOrder) and continues to <w:after/> rather than BudgetExceeded(Scope).
+    let ambig_fb_oversized = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:zz"><mc:AlternateContent><mc:Fallback mc:ProcessContent="{oversized_pc}"><w:drop/></mc:Fallback><mc:Choice Requires="w"><w:drop2/></mc:Choice></mc:AlternateContent><w:after/></w:body>"#
+    );
+    let mut p_ambig = MceProjector::new(&ambig_fb_oversized);
+    let steps_ambig = project_with_ref(&mut p_ambig).expect("ambiguous fallback with oversized scope");
+    assert!(p_ambig.budget_exceeded().is_none());
+    assert!(p_ambig.saw_unresolved());
+    assert_eq!(
+        steps_ambig,
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Unresolved("FallbackOrder"),
+            Step::Empty(NS_W.to_string(), "after".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
 }
