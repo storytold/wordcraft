@@ -19,7 +19,6 @@ fn main() {
         serve();
         return;
     }
-    load();
     let tests: [(&str, fn()); 5] = [
         ("initialize_announces_protocol_2_2_and_only_what_applies", initialize_announces_protocol_2_2_and_only_what_applies),
         ("documents_carry_an_id_in_context_and_events", documents_carry_an_id_in_context_and_events),
@@ -28,27 +27,39 @@ fn main() {
         ("invalidate_is_an_unknown_host_method", invalidate_is_an_unknown_host_method),
     ];
     // nextest lists a harness-free binary's tests and runs one by name; `cargo test` runs them all.
-    // A runner option's value (`--test-threads 1`) is an option's, never a test's name (#8297).
+    // A runner option's value (`--test-threads 1`) is an option's, never a test's name, and the
+    // value after `--skip` is a filter to apply rather than one to swallow (#8297).
     let mut want: Option<String> = None;
-    let mut takes_value = false;
+    let mut option: Option<String> = None;
+    let mut skips: Vec<String> = Vec::new();
     for a in std::env::args().skip(1) {
-        if takes_value {
-            takes_value = false;
+        if let Some(opt) = option.take() {
+            if opt == "--skip" {
+                skips.push(a);
+            }
         } else if a.starts_with('-') {
-            takes_value = matches!(a.as_str(), "--test-threads" | "--skip" | "--format" | "--color" | "--logfile");
+            if matches!(a.as_str(), "--test-threads" | "--skip" | "--format" | "--color" | "--logfile") {
+                option = Some(a);
+            }
         } else {
             want = Some(a);
             break;
         }
     }
+    // Discovery, not a run: nextest's `--list --ignored` asks which tests are ignored, and none of
+    // these are, so that listing answers empty instead of marking them all skipped (#8297).
     if std::env::args().any(|a| a == "--list") {
-        for (name, _) in tests {
-            println!("{name}: test");
+        if !std::env::args().any(|a| a == "--ignored") {
+            for (name, _) in tests {
+                println!("{name}: test");
+            }
         }
         return;
     }
+    // The fixture is made for the run itself; discovery above never needs it.
+    load();
     for (name, t) in tests {
-        if want.as_deref().is_some_and(|w| w != name) {
+        if want.as_deref().is_some_and(|w| w != name) || skips.iter().any(|s| s == name) {
             continue;
         }
         t();

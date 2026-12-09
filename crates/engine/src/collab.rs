@@ -481,8 +481,12 @@ fn unseal(r: &mut Room, method: &str, text: &str) -> Result<Vec<u8>, CollabError
     match &r.key {
         Some(k) => match crypto::decrypt(k, &r.room, method, &data) {
             Ok(bytes) => {
-                // A run of bad messages, then the right key: the room is working again.
+                // A run of bad messages, then the right key: the room is working again, and its
+                // warning has no meaning left (an unrelated transport message stays).
                 r.decrypt_failures = 0;
+                if r.message.as_deref() == Some("Wrong room key?") {
+                    r.message = None;
+                }
                 Ok(bytes)
             }
             Err(e) => {
@@ -576,17 +580,23 @@ fn status(s: &mut Session, _p: &Json) -> CmdResult {
 }
 
 fn set_user(s: &mut Session, prm: &Json) -> CmdResult {
-    if let Some(n) = p::str(prm, "name") {
-        let n = n.trim();
-        if n.is_empty() || n.chars().count() > 128 {
-            return Err(bad("`name` needs 1–128 characters"));
-        }
-        s.author = n.to_string();
+    let name = p::str(prm, "name").map(str::trim).map(str::to_string);
+    if let Some(n) = &name
+        && (n.is_empty() || n.chars().count() > 128)
+    {
+        return Err(bad("`name` needs 1\u{2013}128 characters"));
     }
-    if let Some(c) = p::str(prm, "color") {
-        if !valid_color(c) {
-            return Err(bad("`color` is #RRGGBB"));
-        }
+    let color = p::str(prm, "color").map(str::to_string);
+    if let Some(c) = &color
+        && !valid_color(c)
+    {
+        return Err(bad("`color` is #RRGGBB"));
+    }
+    // Both fields validated before either changes: a refused colour leaves the name alone too.
+    if let Some(n) = name {
+        s.author = n;
+    }
+    if let Some(c) = color {
         s.prefs.collab_color = c.to_ascii_uppercase();
     }
     let user = user_from_prefs(s);
@@ -621,12 +631,26 @@ pub(crate) fn intercept(s: &mut Session, id: &str, prm: &Json) -> Option<CmdResu
         "edit.redo" => false,
         _ => return None,
     };
+    // `edit.undoTo`'s own contract, checked before the room or the document changes: a refused
+    // `count` undoes nothing and reaches neither peers nor the undo stack (#8297).
+    let steps = if id == "edit.undoTo" {
+        let params = |m: &str| Some(Err(CmdError::Params(m.to_string())));
+        match prm.get("count") {
+            None => return params("`count` (whole number, 1 or more) is required"),
+            Some(v) => match v.as_u64() {
+                Some(0) => return params("`count` must be 1 or more"),
+                Some(n) => n.clamp(1, 100),
+                None => return params("`count` (whole number, 1 or more) is required"),
+            },
+        }
+    } else {
+        prm.get("count").or_else(|| prm.get("steps")).and_then(Json::as_u64).unwrap_or(1).clamp(1, 100)
+    };
     let mut r = s.collab.room.take()?;
     if let Some(why) = read_only_room(&r) {
         s.collab.room = Some(r);
         return Some(Err(CmdError::Disabled(format!("{id}: {why}"))));
     }
-    let steps = prm.get("count").or_else(|| prm.get("steps")).and_then(Json::as_u64).unwrap_or(1).clamp(1, 100);
     // Anything not yet sent goes first (it becomes the step being undone); the selection is
     // kept as relative positions before the shared document changes.
     flush(s, &mut r, false);

@@ -2,6 +2,27 @@ use serde_json::json;
 
 use crate::{ButtonSize, Manifest, MenuKind, parse_reply};
 
+/// A uniquely named folder under the system temp directory, removed when the test ends: an
+/// assertion that fails first must not leave the folder, and no other test's files are in it (#8297).
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        Scratch(std::env::temp_dir().join(format!("wordcraft-{tag}-{}-{nanos}", std::process::id())))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn manifests_are_validated() {
     let m = Manifest::parse(r#"{"id": "t.plugin", "name": "T", "run": {"command": "true"}, "commands": [{"id": "go", "label": "Go"}]}"#).unwrap();
@@ -94,16 +115,17 @@ fn command_replies_are_checked() {
 
 #[test]
 fn discover_finds_plugin_folders() {
-    let root = std::env::temp_dir().join(format!("wordcraft-discover-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let scratch = Scratch::new("discover");
+    let root = scratch.path().to_path_buf();
     for name in ["b", "a"] {
         std::fs::create_dir_all(root.join(name)).unwrap();
         std::fs::write(root.join(name).join("plugin.json"), "{}").unwrap();
     }
     std::fs::create_dir_all(root.join("not-a-plugin")).unwrap();
-    assert_eq!(crate::discover(std::slice::from_ref(&root)), vec![root.join("a"), root.join("b")]);
-    assert_eq!(crate::discover(&[root.join("a")]), vec![root.join("a")]);
-    std::fs::remove_dir_all(&root).unwrap();
+    // Discovery of the roots given outright, with no configured WORDCRAFT_PLUGIN_PATH able to put
+    // a developer's own plugin into the expectations (#8297).
+    assert_eq!(crate::discover_folders(&[], std::slice::from_ref(&root)), vec![root.join("a"), root.join("b")]);
+    assert_eq!(crate::discover_folders(&[], &[root.join("a")]), vec![root.join("a")]);
 }
 
 #[test]
@@ -199,8 +221,8 @@ mod install {
 
     #[test]
     fn a_source_zip_unpacks_into_a_folder_named_after_the_plugin() {
-        let root = std::env::temp_dir().join(format!("wordcraft-unpack-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let scratch = Scratch::new("unpack");
+        let root = scratch.path().to_path_buf();
         let m = manifest("acme.fin");
         let bytes = zip(&[
             ("acme-fin-1a2b3c/README.md", b"readme", 0o644),
@@ -233,13 +255,12 @@ mod install {
         let names: Vec<String> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(names.len(), 2, "the new copy and the one it replaced: {names:?}");
         assert!(names.iter().any(|n| n.starts_with(".replaced-acme.fin-")), "{names:?}");
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn unsafe_or_foreign_zips_are_refused() {
-        let root = std::env::temp_dir().join(format!("wordcraft-unpack-bad-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let scratch = Scratch::new("unpack-bad");
+        let root = scratch.path().to_path_buf();
         assert!(unpack(b"not a zip", &root).unwrap_err().contains("not a zip"));
         assert!(unpack(&zip(&[("README.md", b"hi", 0o644)]), &root).unwrap_err().contains("plugin.json"));
         assert!(unpack(&zip(&[("plugin.json", &manifest(".."), 0o644)]), &root).is_err(), "an id can't climb out of the folder");
@@ -247,9 +268,10 @@ mod install {
         // Paths escaping the plugin folder are skipped, not written.
         let m = manifest("acme.safe");
         let dir = unpack(&zip(&[("plugin.json", &m, 0o644), ("../escaped.txt", b"x", 0o644), ("/abs.txt", b"x", 0o644)]), &root).unwrap();
-        assert!(!root.join("escaped.txt").exists() && !std::env::temp_dir().join("escaped.txt").exists());
+        // Only destinations inside this workspace count: a stray file in the shared system temp
+        // directory says nothing about where this extraction wrote (#8297).
+        assert!(!root.join("escaped.txt").exists());
         assert!(dir.join("plugin.json").is_file());
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 

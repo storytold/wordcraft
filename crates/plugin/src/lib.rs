@@ -1083,7 +1083,14 @@ fn remove(id: &str) -> bool {
 /// Plugin folders to load at startup: each folder in [`PATH_ENV`], then `extra`. A folder holding
 /// `plugin.json` is one plugin; otherwise each of its subfolders holding one is.
 pub fn discover(extra: &[PathBuf]) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = std::env::var_os(PATH_ENV).map(|v| std::env::split_paths(&v).collect()).unwrap_or_default();
+    let env: Vec<PathBuf> = std::env::var_os(PATH_ENV).map(|v| std::env::split_paths(&v).collect()).unwrap_or_default();
+    discover_folders(&env, extra)
+}
+
+/// [`discover`] from the environment folders given outright, without reading [`PATH_ENV`]: a
+/// test of discovery itself can then say exactly what discovery sees (#8297).
+pub fn discover_folders(env: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = env.to_vec();
     roots.extend(extra.iter().cloned());
     let mut out = Vec::new();
     let is_plugin = |p: &Path| p.join(MANIFEST).is_file() || p.join(office::MANIFEST_FILE).is_file();
@@ -1093,7 +1100,18 @@ pub fn discover(extra: &[PathBuf]) -> Vec<PathBuf> {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&root) else { continue };
-        let mut dirs: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| is_plugin(p)).collect();
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| is_plugin(p))
+            // An install interrupted between staging and its swap leaves `.installing-…` or
+            // `.replaced-…` beside the plugins; they are not for normal autoload to register.
+            .filter(|p| {
+                !p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".installing-") || n.starts_with(".replaced-"))
+            })
+            .collect();
         dirs.sort();
         out.extend(dirs);
     }

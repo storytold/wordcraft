@@ -66,7 +66,9 @@ pub fn groups(tab: &str) -> Vec<(String, Vec<Item>)> {
     let mut out = Vec::new();
     for p in active_plugins() {
         let m = &p.manifest;
-        for g in m.ui().ribbon.iter().filter(|g| g.tab == tab) {
+        // The same identity the ribbon deduplicates add-in tabs by: a manifest's `home` is the
+        // visible `Home` tab (#8297).
+        for g in m.ui().ribbon.iter().filter(|g| g.tab.eq_ignore_ascii_case(tab)) {
             let buttons = g
                 .buttons
                 .iter()
@@ -345,7 +347,10 @@ pub fn can_install_missing(id: &str) -> bool {
 
 /// Loads an add-in unpacked by a download thread (its version was checked, or the user agreed).
 fn load_unpacked(app: &mut WordApp, dir: &std::path::Path) -> Result<Value, String> {
-    app.run("plugins.load", json!({"path": dir, "force": true}))
+    // No `force`: the engine's conflict check runs, so an update that would block a dependent the
+    // user turned on during the install fails the load and `settle_update` restores the version
+    // it replaced (#8297).
+    app.run("plugins.load", json!({"path": dir}))
 }
 
 /// After an add-in command the user ran (a ribbon button, a menu item, a dialog's OK): opens the
@@ -648,7 +653,8 @@ fn names(ids: &[String]) -> Vec<String> {
     ids.iter().map(|d| wordcraft_plugin::get(d).map(|p| p.manifest.name.clone()).unwrap_or_else(|| d.clone())).collect()
 }
 
-/// Loads an add-in from its `plugin.json`, picked in a file dialog (desktop only).
+/// Loads an add-in from its `plugin.json` or Office `manifest.xml`, picked in a file dialog
+/// (desktop only).
 fn load_from_file(app: &mut WordApp) {
     if cfg!(target_arch = "wasm32") {
         app.plugin_install.outcome = Some(Err(tl!("Add-ins need the desktop app.").to_string()));
@@ -771,7 +777,7 @@ pub fn page(app: &mut WordApp, ui: &mut Ui, commands: bool) {
     ui.add_space(8.0);
     install_row(app, ui);
     ui.add_space(4.0);
-    if ui.button(tl!("Load Add-in…")).on_hover_text(tl!("Pick the add-in's plugin.json")).clicked() {
+    if ui.button(tl!("Load Add-in…")).on_hover_text(tl!("Pick the add-in's plugin.json or manifest.xml")).clicked() {
         load_from_file(app);
     }
 }

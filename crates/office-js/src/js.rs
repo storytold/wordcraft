@@ -353,10 +353,23 @@ impl P {
     /// object.
     fn set_all(&self, props: &Json, depth: usize) -> Result<(), JsValue> {
         let Json::Object(props) = props else { return Err(js_error(&OfficeError::invalid("set() takes an object of properties"))) };
+        // Validate the whole nested object before mutating the queue or cache (#8297).
+        fn validate(kind: &'static Kind, props: &Json, depth: usize) -> Result<(), JsValue> {
+            let Json::Object(props) = props else { return Err(js_error(&OfficeError::invalid("set() takes an object of properties"))) };
+            for (k, v) in props {
+                match (kind.child(k), v) {
+                    (Some(child), Json::Object(_)) if depth < 8 => validate(child, v, depth + 1)?,
+                    (_, Json::Object(_) | Json::Array(_)) => return Err(js_error(&OfficeError::invalid(format!("`{k}` can't be set to an object")))),
+                    (None, _) => return Err(js_error(&OfficeError::invalid(format!("`{k}` is not a property")))),
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        validate(self.kind, props, depth)?;
         for (k, v) in props {
             match (self.kind.child(k), v) {
                 (Some(kind), Json::Object(_)) if depth < 8 => self.to(prop(k), kind).set_all(v, depth + 1)?,
-                (_, Json::Object(_) | Json::Array(_)) => return Err(js_error(&OfficeError::invalid(format!("`{k}` can't be set to an object")))),
                 _ => self.ctx.borrow_mut().set(&self.path, k, v.clone()),
             }
         }
@@ -782,18 +795,38 @@ rw!(Font, superscript, set_superscript, "superscript");
 /// queued; resolves with the batch's value.
 fn word_run(a: JsValue, b: JsValue) -> Promise {
     let batch = a.clone().dyn_into::<Function>().or_else(|_| b.dyn_into::<Function>());
-    // `Word.run(object, batch)` runs on the object's own context, so the callback's edits and its
-    // sync reach the same one; `Word.run(batch)` starts fresh (#8297).
-    let rc = if a.is_function() {
-        RequestContext::new()
-    } else {
-        // The object's `context` is one of our exported `RequestContext` classes; the conversion
-        // wasm-bindgen generates for an exported struct hands back the Rust value sharing its
-        // `Ctx` (an exported struct doesn't implement `JsCast`). Anything else starts fresh.
-        Reflect::get(&a, &"context".into()).ok().and_then(|c| RequestContext::try_from_js_value(c).ok()).unwrap_or_default()
+    // The object's `context` is one of our exported `RequestContext` classes; the conversion
+    // wasm-bindgen generates for an exported struct hands back the Rust value sharing its `Ctx`
+    // (an exported struct doesn't implement `JsCast`).
+    let context_of = |v: &JsValue| -> Option<RequestContext> {
+        Reflect::get(v, &"context".into()).ok().and_then(|c| RequestContext::try_from_js_value(c).ok())
     };
     future_to_promise(async move {
         let batch = batch.map_err(|_| js_error(&OfficeError::invalid("Word.run needs a function")))?;
+        // `Word.run(object, batch)` and `Word.run([objects], batch)` run on the objects' own
+        // context, so the callback's edits and its sync reach it; `Word.run(batch)` starts fresh.
+        // An array is rejected unless every element carries the same context: falling back to a
+        // fresh one would let queued edits resolve without their request (#8297).
+        let rc = if a.is_function() {
+            RequestContext::new()
+        } else if let Ok(items) = a.clone().dyn_into::<js_sys::Array>() {
+            let mut shared: Option<RequestContext> = None;
+            for item in items.iter() {
+                let rc = context_of(&item).ok_or_else(|| js_error(&OfficeError::invalid("Word.run's objects carry no context")))?;
+                match &shared {
+                    None => shared = Some(rc),
+                    Some(have) if Rc::ptr_eq(&have.p.ctx, &rc.p.ctx) => {}
+                    Some(_) => return Err(js_error(&OfficeError::invalid("Word.run's objects do not share one context"))),
+                }
+            }
+            match shared {
+                Some(rc) => rc,
+                None => return Err(js_error(&OfficeError::invalid("Word.run([]) needs at least one object"))),
+            }
+        } else {
+            // A single object keeps its behavior: without a context of its own, it starts fresh.
+            context_of(&a).unwrap_or_default()
+        };
         let ctx = rc.p.ctx.clone();
         let mut value = batch.call1(&JsValue::UNDEFINED, &JsValue::from(rc))?;
         if let Ok(p) = value.clone().dyn_into::<Promise>() {
@@ -1006,13 +1039,15 @@ fn settings() -> Object {
     obj(&[("get", get.into_js_value()), ("set", set.into_js_value()), ("remove", remove.into_js_value()), ("saveAsync", save.into_js_value())])
 }
 
-/// Reads the add-in's saved settings from the host (at start).
-async fn load_settings() {
-    if let Ok(answer) = send(vec![json!({"op": "load", "path": [prop("settings")], "props": []})]).await
-        && let Some(Json::Object(saved)) = answer.get("results").and_then(|r| r.get(0)).cloned()
-    {
+/// Reads the add-in's saved settings from the host (at start). A failed or timed-out request is
+/// an error to the readiness path, not an empty store to report ready over (#8297); a successful
+/// reply, even an empty object, is a load.
+async fn load_settings() -> Result<(), JsValue> {
+    let answer = send(vec![json!({"op": "load", "path": [prop("settings")], "props": []})]).await?;
+    if let Some(Json::Object(saved)) = answer.get("results").and_then(|r| r.get(0)).cloned() {
         SETTINGS.with(|s| *s.borrow_mut() = saved);
     }
+    Ok(())
 }
 
 /// An enum object: `{Key: "Value"}` for each value.
@@ -1495,7 +1530,9 @@ fn install_globals() {
     READY_DONE.with(|d| d.set(false));
     SELECTION_HANDLERS.with(|h| h.borrow_mut().clear());
     let ready = future_to_promise(async {
-        load_settings().await;
+        // The host's settings first: `Office.onReady` and the ready event wait on them, so an
+        // add-in never reads `null` for a setting the host still holds.
+        load_settings().await?;
         READY_DONE.with(|d| d.set(true));
         // A page that set `Office.initialize` gets it called, as Office does.
         call_initialize();

@@ -1120,7 +1120,9 @@ fn paint_live_session(app: &WordApp, painter: &egui::Painter, layout: &DocLayout
     if app.session.active_room().is_none() {
         return;
     }
-    let rects = app.canvas.laid_page_rects();
+    // The current pass's page placement, not the last frame's: scrolling, zoom or reflow must not
+    // leave a remote caret painted where its page used to be (#8297).
+    let rects: Vec<Rect> = body.pages.iter().map(|p| p.rect).collect();
     let scale = |pi: usize, pr: Rect| layout.pages.get(pi).map_or(1.0, |page| pages::page_screen_scale(pr, page, 1.0));
     crate::collab_ui::paint_remote(app, painter, layout, rects, &scale);
 }

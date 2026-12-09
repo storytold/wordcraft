@@ -253,6 +253,11 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         && let Some(id) = s.find_open(std::path::Path::new(path))
     {
         s.activate(id)?;
+        // A supplied label still names where the window came from (File › Info shows it); no
+        // label, or a blank one, leaves the one the document has.
+        if let Some(label) = location_label(v) {
+            s.location_label = Some(label);
+        }
         return Ok(
             json!({"path": s.path, "paragraphs": s.doc.paragraph_count(), "words": s.doc.word_count(), "encrypted": s.password.is_some(), "alreadyOpen": true, "id": id}),
         );
@@ -279,8 +284,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     if super::md_source::is_markdown_file(std::path::Path::new(path)) {
         s.md_file = markdown_file_text(path, v);
     }
-    s.location_label =
-        p::str(v, "label").map(|l| wordcraft_plugin::dialog::cut(l.trim(), wordcraft_plugin::dialog::MAX_TITLE)).filter(|l| !l.is_empty());
+    s.location_label = location_label(v);
     // Add-ins hear that this document opened from its file.
     if p::str(v, "data").is_none() {
         super::plugins::notify(wordcraft_plugin::DocumentEvent::Opened, std::path::Path::new(path), &s.plugin_document_id());
@@ -292,6 +296,12 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     Ok(
         json!({"path": path, "paragraphs": s.doc.paragraph_count(), "words": s.doc.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id()}),
     )
+}
+
+/// Where `file.open` says the document came from: the caller's label trimmed and cut to a
+/// window title's length; `None` for no label or a blank one.
+fn location_label(v: &Value) -> Option<String> {
+    p::str(v, "label").map(|l| wordcraft_plugin::dialog::cut(l.trim(), wordcraft_plugin::dialog::MAX_TITLE)).filter(|l| !l.is_empty())
 }
 
 /// A Markdown file's own text as `file.open` finds it: the bytes the caller hands over (base64 in

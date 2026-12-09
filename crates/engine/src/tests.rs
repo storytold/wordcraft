@@ -16867,12 +16867,15 @@ fn paste_reports_or_falls_back_when_html_import_fails() {
 
     let fallback = wordcraft_formats::with_shared_conversion_error_after(0, "html import failed", || {
         cmd::paste::rich_fragment(&mut s, &json!({"html": "<p>from html</p>", "rtf": "{\\rtf1 from rtf}"}))
-    });
-    assert_eq!(fallback.as_ref().map(|f| f.plain_text()), Some("from rtf".to_string()));
+    })
+    .unwrap()
+    .expect("the RTF is there when the HTML fails");
+    assert_eq!(fallback.plain_text(), "from rtf");
 
     let none = wordcraft_formats::with_shared_conversion_error("html import failed", || {
         cmd::paste::rich_fragment(&mut s, &json!({"html": "<p>from html</p>"}))
-    });
+    })
+    .unwrap();
     assert!(none.is_none());
 }
 

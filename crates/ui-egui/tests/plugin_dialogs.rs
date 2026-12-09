@@ -26,15 +26,23 @@ fn main() {
         ("forms_send_their_fields_and_failures_keep_the_dialog", forms_send_their_fields_and_failures_keep_the_dialog),
         ("a_multiline_code_field_keeps_its_lines", a_multiline_code_field_keeps_its_lines),
     ];
-    // nextest lists a harness-free binary's tests and runs one by name; `cargo test` runs them all.
-    // A runner option's value (`--test-threads 1`) is an option's, never a test's name (#8297).
+    // A filter matches a substring of the test's name, as `cargo test` does; `--exact` keeps
+    // equality, which is how nextest names one whole test (#8297).
     let mut want: Option<String> = None;
-    let mut takes_value = false;
+    let mut option: Option<String> = None;
+    let mut skips: Vec<String> = Vec::new();
+    let mut exact = false;
     for a in std::env::args().skip(1) {
-        if takes_value {
-            takes_value = false;
+        if let Some(opt) = option.take() {
+            if opt == "--skip" {
+                skips.push(a);
+            }
+        } else if a == "--exact" {
+            exact = true;
         } else if a.starts_with('-') {
-            takes_value = matches!(a.as_str(), "--test-threads" | "--skip" | "--format" | "--color" | "--logfile");
+            if matches!(a.as_str(), "--test-threads" | "--skip" | "--format" | "--color" | "--logfile") {
+                option = Some(a);
+            }
         } else {
             want = Some(a);
             break;
@@ -47,7 +55,8 @@ fn main() {
         return;
     }
     for (name, t) in tests {
-        if want.as_deref().is_some_and(|w| w != name) {
+        let selected = want.as_deref().is_none_or(|w| if exact { w == name } else { name.contains(w) });
+        if !selected || skips.iter().any(|s| s == name) {
             continue;
         }
         t();

@@ -139,15 +139,16 @@ fn foreign_meta(update: &[u8]) -> Result<(), CollabError> {
     let txn = scratch.transact();
     let Some(meta) = txn.get_map("meta") else { return Ok(()) };
     let app = out_str(meta.get(&txn, "app"));
+    // The schema compared exactly: `1.5` is not schema 1 (`as u64` would truncate it to 1).
     let schema = match meta.get(&txn, "schema") {
-        Some(Out::Any(Any::Number(n))) => n.as_f64().map(|f| f as u64),
+        Some(Out::Any(Any::Number(n))) => n.as_f64(),
         _ => None,
     };
     match (app, schema) {
-        (Some(a), s) if &*a != APP || s.is_some_and(|s| s != u64::from(SCHEMA)) => {
-            Err(CollabError::Mismatch { app: a.to_string(), schema: s.unwrap_or(0) })
+        (Some(a), s) if &*a != APP || s.is_some_and(|s| s != f64::from(SCHEMA)) => {
+            Err(CollabError::Mismatch { app: a.to_string(), schema: s.map_or(0, |s| s as u64) })
         }
-        (None, Some(s)) if s != u64::from(SCHEMA) => Err(CollabError::Mismatch { app: APP.into(), schema: s }),
+        (None, Some(s)) if s != f64::from(SCHEMA) => Err(CollabError::Mismatch { app: APP.into(), schema: s as u64 }),
         _ => Ok(()),
     }
 }
@@ -447,14 +448,18 @@ impl Replica {
         let txn = self.doc.transact();
         let Some(meta) = txn.get_map("meta") else { return Ok(false) };
         let app = out_str(meta.get(&txn, "app"));
+        // The same exact parse as the preflight check: `1.5` is not schema 1.
         let schema = match meta.get(&txn, "schema") {
-            Some(Out::Any(Any::Number(n))) => n.as_f64().map(|f| f as u64),
+            Some(Out::Any(Any::Number(n))) => n.as_f64(),
             _ => None,
         };
         match (app, schema) {
             (None, None) => Ok(false),
-            (Some(a), Some(s)) if &*a == APP && s == u64::from(SCHEMA) => Ok(true),
-            (a, s) => Err(CollabError::Mismatch { app: a.map(|a| a.to_string()).unwrap_or_else(|| "another app".into()), schema: s.unwrap_or(0) }),
+            (Some(a), Some(s)) if &*a == APP && s == f64::from(SCHEMA) => Ok(true),
+            (a, s) => Err(CollabError::Mismatch {
+                app: a.map(|a| a.to_string()).unwrap_or_else(|| "another app".into()),
+                schema: s.map_or(0, |s| s as u64),
+            }),
         }
     }
 
@@ -1138,7 +1143,9 @@ fn write_doc(txn: &mut TransactionMut, base: Option<&Document>, cur: &Document) 
     for (k, v) in now {
         if before.as_ref().is_none_or(|b| b.get(k) != Some(&v)) {
             if v.is_null() {
-                settings.remove(txn, k);
+                // An explicit cleared value, not a deleted key: the reader can then tell the
+                // room's clear from a key it was never given (which leaves the old value).
+                settings.insert(txn, k, Any::Null);
             } else {
                 settings.insert(txn, k, to_any(&v));
             }

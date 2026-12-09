@@ -30,7 +30,7 @@ pub fn open_filters(purpose: &str) -> &'static [(&'static str, &'static [&'stati
         "picture" => &[("Pictures", PICTURES)],
         "font" => &[("Fonts", wordcraft_fonts::FONT_FILE_EXTS)],
         "sources" => &[("Word sources", &["xml"]), ("All files", &["*"])],
-        "addin" => &[("Add-in manifest", &["json"])],
+        "addin" => &[("Add-in manifest", &["json", "xml"])],
         "recipients" => &[("Recipient lists", wordcraft_engine::cmd::mailings::RECIPIENT_EXTENSIONS), ("All files", &["*"])],
         _ => &[("Documents", DOCUMENTS), ("Word document", &["docx"]), ("All files", &["*"])],
     }
@@ -552,7 +552,8 @@ impl WordApp {
         }
     }
 
-    /// Pick an add-in's `plugin.json` to load (the desktop app; the web can't run add-ins).
+    /// Pick an add-in's `plugin.json` or `manifest.xml` to load (the desktop app; the web can't
+    /// run add-ins).
     pub(crate) fn pick_addin(&mut self) {
         let _ = self.ask_file(with_open_filters(PickRequest::open("addin"), "addin"), AfterPick::AddIn);
     }

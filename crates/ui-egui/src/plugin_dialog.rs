@@ -165,8 +165,14 @@ impl PluginDialog {
             let v = match (f.kind, e) {
                 (FieldKind::Number, Edit::Text(t)) if t.trim().is_empty() => Value::Null,
                 (FieldKind::Number, Edit::Text(t)) => {
-                    match t.trim().replace(',', ".").parse::<f64>().ok().filter(|x| x.is_finite()).and_then(serde_json::Number::from_f64) {
-                        Some(n) => Value::Number(n),
+                    let t = t.trim().replace(',', ".");
+                    // Integers exactly first (an f64 round beyond 2^53 changes the value the field
+                    // showed), then the decimal form for the rest (#8297).
+                    let n = t.parse::<i64>().map(Value::from).or_else(|_| {
+                        t.parse::<f64>().ok().filter(|x| x.is_finite()).and_then(serde_json::Number::from_f64).map(Value::Number)
+                    });
+                    match n {
+                        Some(n) => n,
                         None => return Err(if f.label.trim().is_empty() { f.id.clone() } else { f.label.clone() }),
                     }
                 }
@@ -226,6 +232,11 @@ impl PluginDialog {
 
 /// Runs what OK does in the open add-in dialog (tests and agents): false when nothing ran.
 pub fn press_ok(app: &mut WordApp) -> bool {
+    // Peek first: taking a non-plugin dialog (Add-ins' neighbour, Share) would drop it even though
+    // nothing ran (#8297).
+    if !matches!(app.dialog, Some(crate::office_dialog::OfficeDialog::Plugin(_))) {
+        return false;
+    }
     let Some(crate::office_dialog::OfficeDialog::Plugin(mut d)) = app.dialog.take() else { return false };
     // The same rule as `show`: the command runs against the active document, so a dialog whose
     // document is no longer the shown one must not reach `finish` (#8297).
@@ -443,10 +454,9 @@ fn list(ui: &mut Ui, d: &mut PluginDialog, t: &Tokens) -> Option<Action> {
         d.error.clear();
     }
     if let Some(i) = double {
-        // A double-click runs OK on that one item.
-        if !d.dialog.multi {
-            d.selected.clear();
-        }
+        // A double-click runs OK on the clicked item alone: in a multi-select list the selection
+        // made before it is not part of that run (#8297). Ordinary OK still sends the selection.
+        d.selected.clear();
         d.selected.insert(i);
         return Some(d.ok());
     }

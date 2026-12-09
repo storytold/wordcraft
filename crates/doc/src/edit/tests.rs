@@ -639,9 +639,10 @@ fn cross_document_paste_combines_note_and_body_alloc_warnings_into_one() {
     // adopt_blocks: note + body failures combine into one summary warning.
     let mut d = doc(&["x"]);
     let mut perms = 1;
-    let (_, warned) = crate::test_log::warnings(|| {
+    let (blocks, warned) = crate::test_log::warnings(|| {
         d.adopt_blocks_with(make_src(), false, &mut perms, &mut |_, _| Err(DocError::Invalid("no free part id".into())))
     });
+    assert!(blocks.is_ok(), "only the text-box allocation fails, and as a warning: {blocks:?}");
     assert_eq!(warned.len(), 1, "adopt_blocks must log once across notes and body: {warned:?}");
     assert!(warned[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{warned:?}");
 
@@ -649,6 +650,7 @@ fn cross_document_paste_combines_note_and_body_alloc_warnings_into_one() {
     let mut d = doc(&["x"]);
     let (frag, during_adopt) =
         crate::test_log::warnings(|| d.adopt_with_allocator(make_src(), false, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    let frag = frag.unwrap();
     assert!(during_adopt.is_empty(), "adopt_with must defer note alloc warnings to paste: {during_adopt:?}");
     let (_, during_insert) = crate::test_log::warnings(|| {
         d.insert_fragment_with(&Pos::body(0, 1), &frag, &mut |_, _| Err(DocError::Invalid("no free part id".into()))).unwrap()
@@ -660,6 +662,7 @@ fn cross_document_paste_combines_note_and_body_alloc_warnings_into_one() {
     let mut d = doc(&["x"]);
     let (frag, during_adopt) =
         crate::test_log::warnings(|| d.adopt_with_allocator(make_src(), false, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    let frag = frag.unwrap();
     assert!(during_adopt.is_empty(), "{during_adopt:?}");
     let (_, during_frag) = crate::test_log::warnings(|| d.adopt_fragment_with(&frag, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
     assert_eq!(during_frag.len(), 1, "adopt_fragment must log one combined warning: {during_frag:?}");
@@ -1010,7 +1013,7 @@ fn adopting_a_document_renumbers_what_it_refers_to() {
     p.insert_object(0, InlineObject::NoteRef { kind: NoteKind::Footnote, id: note, custom: String::new() }, &props).unwrap();
     p.insert_object(0, InlineObject::CommentStart { id: 0 }, &props).unwrap();
 
-    let frag = ours.adopt(theirs);
+    let frag = ours.adopt(theirs).unwrap();
     let Some(Block::Para(p)) = frag.blocks.first() else { panic!() };
     let new_list = p.props.numbering.unwrap().num;
     assert_ne!(new_list, our_list);
@@ -1053,7 +1056,7 @@ fn a_kept_character_style_leaves_what_it_doesnt_set_to_the_paragraph_style() {
     p.props.style = Some("Big".into());
     p.runs[0].props.style = Some("Link".into());
 
-    let frag = ours.adopt_with(theirs, true);
+    let frag = ours.adopt_with(theirs, true).unwrap();
     let Some(Block::Para(p)) = frag.blocks.first() else { panic!() };
     assert_eq!(ours.styles.resolve_char(p.props.style.as_deref(), &p.runs[0].props).size, 20.0);
 }
@@ -1073,7 +1076,7 @@ fn kept_styles_renamed_on_adoption_are_renamed_in_list_levels_too() {
     Arc::make_mut(&mut theirs.numbering).nums.iter_mut().find(|n| n.id == list).unwrap().level_overrides.push((1, level));
 
     let before = ours.numbering.abstracts.len();
-    ours.adopt_with(theirs, true);
+    ours.adopt_with(theirs, true).unwrap();
     let copied = &ours.numbering.abstracts[before..];
     let styles: Vec<_> = copied
         .iter()
@@ -1098,7 +1101,7 @@ fn an_adopted_section_breaks_tracked_change_names_its_revision() {
     let p = theirs.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
     p.section = Some(Box::new(SectionProps { fmt_change: crate::props::PropChange::boxed(0, SectionProps::default()), ..SectionProps::default() }));
 
-    let frag = ours.adopt(theirs);
+    let frag = ours.adopt(theirs).unwrap();
     let Some(Block::Para(p)) = frag.blocks.first() else { panic!() };
     let rev = p.section.as_ref().and_then(|s| s.fmt_change.as_ref()).map(|c| c.rev);
     assert_eq!(rev.and_then(|r| ours.revisions.get(r as usize)).map(|r| r.kind), Some(RevisionKind::Format));
@@ -1124,7 +1127,7 @@ fn an_adopted_tracked_format_change_keeps_its_old_styles_and_list() {
         p.runs[0].props.style = Some("Strong".into());
         p.runs[0].props.fmt_change = PropChange::boxed(0, CharProps { style: Some("Strong".into()), ..CharProps::default() });
 
-        let frag = ours.adopt_with(theirs, keep);
+        let frag = ours.adopt_with(theirs, keep).unwrap();
         let Some(Block::Para(p)) = frag.blocks.first() else { panic!() };
         let old = &p.props.fmt_change.as_ref().unwrap().old;
         assert_eq!((&old.style, old.numbering), (&p.props.style, p.props.numbering), "keep_styles {keep}");
@@ -1143,7 +1146,7 @@ fn adopted_styles_never_become_our_defaults() {
         // A localized default character style, and one whose id we have too.
         Arc::make_mut(&mut theirs.styles).upsert(Style { id: "Absatz".into(), kind: StyleKind::Character, default: true, ..Default::default() });
         Arc::make_mut(&mut theirs.styles).upsert(Style { id: "Strong".into(), kind: StyleKind::Character, default: true, ..Default::default() });
-        ours.adopt_with(theirs, keep);
+        ours.adopt_with(theirs, keep).unwrap();
         assert!(ours.styles.styles.iter().all(|s| !s.default), "keep_styles {keep}");
     }
 }
@@ -1160,7 +1163,7 @@ fn adopted_permission_ranges_keep_ids_of_their_own() {
     theirs.insert_object(&Pos::body(0, 6), InlineObject::PermEnd { id: 0 }, &CharProps::default()).unwrap();
     theirs.insert_object(&Pos::body(0, 0), perm(0, "them"), &CharProps::default()).unwrap();
 
-    let frag = ours.adopt(theirs);
+    let frag = ours.adopt(theirs).unwrap();
     let Some(Block::Para(p)) = frag.blocks.first() else { panic!() };
     let ids: Vec<u32> = p
         .objects
@@ -1194,7 +1197,7 @@ fn an_adopted_notes_text_box_gets_a_story_of_its_own() {
         .insert_object(&Pos::body(0, 0), InlineObject::NoteRef { kind: NoteKind::Footnote, id: note, custom: String::new() }, &CharProps::default())
         .unwrap();
 
-    let blocks = ours.adopt(theirs).blocks;
+    let blocks = ours.adopt(theirs).unwrap().blocks;
     let Some(Block::Para(p)) = blocks.first() else { panic!() };
     let new_note = p.objects.iter().find_map(|o| if let InlineObject::NoteRef { id, .. } = o { Some(*id) } else { None }).unwrap();
     let story = ours.parts[&new_note]

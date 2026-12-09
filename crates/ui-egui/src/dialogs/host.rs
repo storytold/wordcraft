@@ -109,10 +109,13 @@ pub(crate) fn settle(app: &mut WordApp, ctx: &Context) {
 /// More Colors targets, so none outlives its dialog.
 pub(crate) fn close_all(app: &mut WordApp, ctx: &Context) {
     let ids: Vec<DialogId> = app.dialog_host.open_dialogs().into_iter().rev().map(|dialog| dialog.id).collect();
-    let had_dialogs = !ids.is_empty();
+    let had_dialogs = !ids.is_empty() || app.dialog.is_some();
     for id in ids {
         app.dialog_host.cancel_by_id(ctx, id);
     }
+    // The standalone window `ui.dialog` puts in `app.dialog` is not a hosted dialog: close it
+    // too, so `ui.closeDialog` and the audit's between-sample cleanup really close everything.
+    app.dialog = None;
     settle(app, ctx);
     // PLAN: assumed `WordApp::more_colors` with `clear()` (ribbon-w11, rb.A4's target map)
     app.more_colors.clear();

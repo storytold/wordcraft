@@ -325,6 +325,11 @@ mod native {
             let mut deadline = Instant::now() + timeout;
             loop {
                 let left = deadline.saturating_duration_since(Instant::now());
+                // A hard deadline is absolute: `recv_timeout(0)` would still take a reply that
+                // sat queued while the request ran past it, reporting success after the timeout.
+                if hard && left.is_zero() {
+                    return Err(RequestError::fatal(format!("{method} took longer than {} ms", timeout.as_millis())));
+                }
                 let msg = match self.from_plugin.recv_timeout(left) {
                     Ok(Ok(msg)) => msg,
                     Ok(Err(e)) => return Err(RequestError::fatal(self.with_stderr(e))),

@@ -388,7 +388,9 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
     for i in gone.into_iter().rev() {
         close(app, i);
     }
-    let covered = app.ui.backstage || app.dialog.is_some();
+    // Backstage, the app's own dialogs and the framework's modals alike: the native page must not
+    // show through any of them (#8297).
+    let covered = app.ui.backstage || app.modal_open();
     let Some(pane) = app.office.open.get(app.office.current).cloned() else {
         hide_shown(app);
         return;
@@ -411,7 +413,9 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
                     ui.label(egui::RichText::new(&pane.title).strong());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if crate::widgets::icon_button(ui, "close", crate::tl!("Close")).clicked() {
+                    let closing = crate::widgets::icon_button(ui, "close", crate::tl!("Close"));
+                    closing.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::tl!("Close")));
+                    if closing.clicked() {
                         let i = app.office.current;
                         close(app, i);
                     }

@@ -481,8 +481,9 @@ impl Document {
         true
     }
 
-    /// Allocate a new part id and insert the part. Part ids run out only past `u32::MAX` parts, more
-    /// than memory holds; then nothing is added and the id is 0, which [`free_id`] never gives a part.
+    /// Allocate a new part id and insert the part. Part ids run out only past `u32::MAX` parts,
+    /// more than memory holds (or, in a live room, when the copy's 65,536-id block is full); then
+    /// nothing is added and the id is 0, which [`free_id`] never gives a part.
     pub fn add_part(&mut self, kind: PartKind, blocks: Blocks) -> u32 {
         self.try_add_part(kind, blocks).unwrap_or_else(|e| {
             log::error!("add_part: {e}");
@@ -492,7 +493,14 @@ impl Document {
 
     /// [`Document::add_part`], or an error, adding nothing, when every part id is taken.
     pub fn try_add_part(&mut self, kind: PartKind, blocks: Blocks) -> Result<u32> {
-        let id = self.id_space.next(self.parts.keys().copied(), 1).ok_or_else(|| DocError::Invalid("no free part id".into()))?;
+        // Outside a room the largest key is the next id — an ordered-map lookup, not a scan of
+        // every part (importing many notes would otherwise rescan the ones it just added).
+        let id = if self.id_space.start == 0 {
+            free_id(self.parts.keys().next_back().copied(), self.parts.keys().copied(), 1)
+        } else {
+            self.id_space.next(self.parts.keys().copied(), 1)
+        }
+        .ok_or_else(|| DocError::Invalid("no free part id".into()))?;
         self.id_space.take(id);
         let mut part = Part { kind, blocks, body: TextBody::default() };
         if part.blocks.is_empty() {

@@ -52,14 +52,26 @@ fn my_name(app: &WordApp) -> String {
     app.session.active_room().map(|r| r.user.name.clone()).unwrap_or_else(|| app.session.author.clone())
 }
 
+/// Whether the `@` at byte `i` begins a word — the one boundary a mention and its rendering
+/// share: `@Name` at a word start, never inside an address (#8297).
+fn at_word(text: &str, i: usize) -> bool {
+    i == 0 || text.get(..i).and_then(|b| b.chars().next_back()).is_some_and(char::is_whitespace)
+}
+
 /// Whether `text` mentions `name` (`@Name`, any case).
 pub fn mentions(text: &str, name: &str) -> bool {
     let name = name.trim();
     if name.is_empty() {
         return false;
     }
-    let lower = text.to_lowercase();
-    lower.match_indices('@').any(|(i, _)| lower.get(i + 1..).is_some_and(|rest| rest.starts_with(&name.to_lowercase())))
+    text.match_indices('@')
+        .any(|(i, _)| at_word(text, i) && text.get(i + 1..).is_some_and(|rest| starts_with_ignore_case(rest, name)))
+}
+
+/// Whether `s` starts with `prefix`, letter for letter, any case: matched on the original bytes
+/// so the byte range a match covers is the original text's (#8297).
+fn starts_with_ignore_case(s: &str, prefix: &str) -> bool {
+    s.chars().zip(prefix.chars()).all(|(a, b)| a.to_lowercase().eq(b.to_lowercase())) && s.chars().count() >= prefix.chars().count()
 }
 
 /// Counts unread messages and mentions (call every frame), and ends "typing…" after a pause.
@@ -200,23 +212,30 @@ pub fn pieces<'a>(line: &'a str, names: &[String]) -> Vec<Piece<'a>> {
     let mut out = Vec::new();
     let mut plain_from = 0;
     let mut i = 0;
-    let lower = line.to_lowercase();
-    let same_len = lower.len() == line.len();
     while i < line.len() {
         let rest = line.get(i..).unwrap_or("");
-        let at_word = i == 0 || line.get(..i).and_then(|b| b.chars().next_back()).is_some_and(char::is_whitespace);
+        let at_word = at_word(line, i);
         let mut take: Option<(usize, bool)> = None;
         if at_word && (rest.starts_with("http://") || rest.starts_with("https://")) {
             let mut end = rest.find(char::is_whitespace).unwrap_or(rest.len());
             while end > 0 && rest.get(..end).and_then(|s| s.chars().next_back()).is_some_and(|c| ".,;:!?)]}'\"".contains(c)) {
                 end -= rest.get(..end).and_then(|s| s.chars().next_back()).map_or(1, char::len_utf8);
             }
-            if end > "https://".len() {
+            // Text after the scheme that matched: `http://a` is a link, a bare `http://` is not.
+            let scheme_len = if rest.starts_with("https://") { "https://".len() } else { "http://".len() };
+            if end > scheme_len {
                 take = Some((end, true));
             }
-        } else if at_word && rest.starts_with('@') && same_len {
-            let low = lower.get(i + 1..).unwrap_or("");
-            let best = names.iter().filter(|n| !n.is_empty() && low.starts_with(&n.to_lowercase())).map(|n| n.len()).max();
+        } else if at_word && rest.starts_with('@') {
+            // Matched on the original bytes: lowercasing can move character boundaries, and a
+            // name's length in the lowercased text is not where the original text is sliced (#8297).
+            let after = rest.get(1..).unwrap_or("");
+            let best = names
+                .iter()
+                .filter(|n| !n.is_empty())
+                .filter(|n| after.get(..n.len()).is_some_and(|head| starts_with_ignore_case(head, n)))
+                .map(|n| n.len())
+                .max();
             if let Some(n) = best {
                 take = Some((1 + n, false));
             }
@@ -382,13 +401,17 @@ fn message(ui: &mut Ui, cx: &Ctx, m: &Message) -> Option<Act> {
 /// The chat panel's contents.
 pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
-    let now = crate::now_ms();
+    // Message dates against the messages' own clock (epoch milliseconds, as `chat.send` stamps
+    // them); typing and the mention flash keep the monotonic UI clock in `track` (#8297).
+    let now = wordcraft_engine::cmd::now_ms() as f64;
     // The header: the title, the menu, close.
     let mut close = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new(tl!("Chat")).font(semibold(15.0)));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if crate::widgets::icon_button(ui, "close", tl!("Close")).clicked() {
+            let closing = crate::widgets::icon_button(ui, "close", tl!("Close"));
+            closing.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Close")));
+            if closing.clicked() {
                 close = true;
             }
             let more = crate::widgets::icon_button(ui, "more", tl!("Chat options"));
@@ -468,7 +491,11 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     match act {
         Some(Act::Reply(id)) => {
             app.collab.chat.reply_to = Some(id);
-            app.collab.chat.editing = None;
+            // An edit's text is the edit's, not a reply's: starting one lets a half-finished edit
+            // go, as cancelling it does, instead of sending its text as a new message (#8297).
+            if app.collab.chat.editing.take().is_some() {
+                app.collab.chat.draft.clear();
+            }
             app.collab.chat.focus_input = true;
         }
         Some(Act::Edit(id, text)) => {
@@ -509,7 +536,9 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new(b).font(medium(11.0)).color(t.text_dim));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if crate::widgets::icon_button(ui, "close", tl!("Cancel")).clicked() {
+                let cancelling = crate::widgets::icon_button(ui, "close", tl!("Cancel"));
+                cancelling.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Cancel")));
+                if cancelling.clicked() {
                     if app.collab.chat.editing.take().is_some() {
                         app.collab.chat.draft.clear();
                     }

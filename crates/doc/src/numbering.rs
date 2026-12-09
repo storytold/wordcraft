@@ -292,8 +292,9 @@ impl Numbering {
         }
         self.abstract_of(num)?.levels.get(level as usize)
     }
-    /// Create a new list of `kind`; returns the `num` id. List ids run out only past `u32::MAX`
-    /// lists, more than memory holds; then nothing is added and the id is 0, "no list".
+    /// Create a new list of `kind`; returns the `num` id. Outside a room list ids run out only
+    /// past `u32::MAX` lists, more than memory holds; a live room's id block (65,536 ids) can run
+    /// out first. Then nothing is added and the id is 0, "no list".
     pub fn add_list(&mut self, kind: ListKind) -> u32 {
         self.try_add_list(kind).unwrap_or_else(|e| {
             log::error!("add_list: {e}");
@@ -305,12 +306,20 @@ impl Numbering {
         self.try_add_levels(None, levels_for(kind))
     }
     /// A new list definition (`name`, `levels`) and a `num` for it; returns the `num` id. Both ids
-    /// are [`free_id`]s, so the largest ids a file can hold don't make them collide with its lists;
-    /// an error, adding nothing, when they are all taken.
+    /// come from the [`IdSpace`](crate::IdSpace) allocator — `free_id`'s local one outside a room,
+    /// the copy's own 65,536-id block in a live one, which refuses an id once that block is full —
+    /// so the largest ids a file can hold don't make them collide with its lists; an error,
+    /// adding nothing, when no id is free.
     pub fn try_add_levels(&mut self, name: Option<String>, levels: Vec<Level>) -> crate::Result<u32> {
-        let aid = self.id_space.next(self.abstracts.iter().map(|a| a.id), 0);
-        let (Some(aid), Some(nid)) = (aid, self.free_num_id()) else { return Err(DocError::Invalid("no free list id".into())) };
+        // Both lookups before either id is reserved: a taken abstract id must not spend a num id.
+        let Some(aid) = self.id_space.next(self.abstracts.iter().map(|a| a.id), 0) else {
+            return Err(DocError::Invalid("no free list id".into()));
+        };
+        let Some(nid) = self.id_space.next(self.nums.iter().map(|n| n.id), 1) else {
+            return Err(DocError::Invalid("no free list id".into()));
+        };
         self.id_space.take(aid);
+        self.id_space.take(nid);
         self.abstracts.push(AbstractNum { id: aid, name, levels, ..Default::default() });
         self.nums.push(Num { id: nid, abstract_id: aid, ..Default::default() });
         Ok(nid)

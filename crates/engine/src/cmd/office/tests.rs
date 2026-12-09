@@ -317,8 +317,12 @@ fn breaks_go_before_or_after() {
 fn document_save_writes_the_document_to_its_file() {
     let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000014", "ReadWriteDocument");
     let mut s = session("Saved by an add-in");
-    let path = std::env::temp_dir().join(format!("wordcraft-office-save-{}.docx", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    // Its own folder under the system temp directory, removed when the test ends however it
+    // ends: a predictable shared path would outlive a failed assertion (#8297).
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("wordcraft-office-save-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("saved.docx");
     s.path = Some(path.clone());
     let undo = s.undo_depth();
     assert_eq!(ok(&mut s, &a, json!([{"op": "call", "path": [{"p": "document"}], "method": "save"}]))[0], Value::Null);
@@ -326,5 +330,5 @@ fn document_save_writes_the_document_to_its_file() {
     assert!(!bytes.is_empty());
     assert!(!s.document_dirty(s.document_id()), "a save leaves the document clean");
     assert_eq!(s.undo_depth(), undo, "saving is not an undo step");
-    let _ = std::fs::remove_file(&path);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

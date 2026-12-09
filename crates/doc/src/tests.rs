@@ -591,7 +591,7 @@ fn adopting_relinks_lists_in_deeply_nested_tables() {
     p.props.numbering = Some(props::NumRef { num: list, level: 0 });
     theirs.body = nested_tables(20, vec![para_block(p)]);
     let mut nums = Vec::new();
-    for b in &ours.adopt(theirs).blocks {
+    for b in &ours.adopt(theirs).unwrap().blocks {
         edit::each_para(b, 0, &mut |p| nums.extend(p.props.numbering.map(|n| n.num)));
     }
     assert_eq!(nums.len(), 1);

@@ -187,8 +187,8 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             return Ok(r);
         }
         "formatted" => s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?,
-        "html" => adopt(s, import_html(&src).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?),
-        _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
+        "html" => adopt(s, import_html(&src).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?)?,
+        _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?)?,
     };
     insert(s, frag)?;
     let mut r = sel_result(s)?;
@@ -292,17 +292,18 @@ fn has_content(d: &Document) -> bool {
 /// Another program's formatted copy, from the system clipboard's HTML, else its RTF (#687), as a
 /// fragment of this document. `None` when neither is given, either is larger than
 /// [`MAX_PASTE_BYTES`], or it holds nothing to paste (the caller pastes the text then).
-pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
+pub fn rich_fragment(s: &mut Session, v: &Value) -> Result<Option<Fragment>, CmdError> {
     let fits = |k: &str| p::str(v, k).filter(|t| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES);
     let doc = fits("html").and_then(|html| import_html(html).ok());
     let doc = match doc.filter(has_content) {
         Some(d) => d,
         None => {
-            let rtf = fits("rtf").filter(|t| looks_like_rtf(t))?;
-            wordcraft_formats::rtf::import(rtf.as_bytes()).ok().filter(has_content)?
+            let Some(rtf) = fits("rtf").filter(|t| looks_like_rtf(t)) else { return Ok(None) };
+            let Some(d) = wordcraft_formats::rtf::import(rtf.as_bytes()).ok().filter(has_content) else { return Ok(None) };
+            d
         }
     };
-    Some(adopt(s, doc))
+    Ok(Some(adopt(s, doc)?))
 }
 
 /// What a Paste brings in.
@@ -331,7 +332,7 @@ fn clipboard_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
     {
         return Ok(Pasted::Fragment(f.clone()));
     }
-    if let Some(f) = rich_fragment(s, v) {
+    if let Some(f) = rich_fragment(s, v)? {
         return Ok(Pasted::Fragment(f));
     }
     let text = p::str(v, "text").map(|t| t.replace("\r\n", "\n"));
@@ -526,8 +527,8 @@ pub(crate) fn unlink_sections(blocks: &mut [Block]) {
 
 /// Turn an imported document into a fragment of the session's document: bring over the media,
 /// lists and styles it refers to (renumbered so they can't collide with ours).
-fn adopt(s: &mut Session, src: Document) -> Fragment {
-    let mut frag = s.doc.adopt(src);
+fn adopt(s: &mut Session, src: Document) -> Result<Fragment, CmdError> {
+    let mut frag = s.doc.adopt(src)?;
     // Pasted pictures fit the room where they go, like Insert › Pictures: the table cell, the
     // column, its own section (#5428; layout keeps their size). Measured (a layout) only when
     // the fragment holds an inline picture.
@@ -547,5 +548,5 @@ fn adopt(s: &mut Session, src: Document) -> Fragment {
         }
     }
     unlink_sections(&mut frag.blocks);
-    frag
+    Ok(frag)
 }

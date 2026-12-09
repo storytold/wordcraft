@@ -62,7 +62,7 @@ fn dialog_top_key() -> Id {
 /// as the pivot, so a taller or shorter one only moves its bottom edge.
 pub(crate) fn place_dialog<'a>(ctx: &Context, id: Id, w: egui::Window<'a>) -> egui::Window<'a> {
     let w = w.pivot(egui::Align2::CENTER_TOP);
-    match ctx.data(|d| d.get_temp::<(Id, u8)>(dialog_top_key())) {
+    match ctx.data(|d| d.get_temp::<Option<(Id, u8)>>(dialog_top_key())).flatten() {
         Some((open, frames)) if open == id && frames >= DIALOG_CENTRED_FRAMES => w,
         _ => w.anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -40.0)),
     }

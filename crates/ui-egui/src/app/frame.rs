@@ -234,9 +234,14 @@ impl WordApp {
         // The dialogs that keep their own window (the Developer ones, Add-ins, an add-in's
         // dialog, Share).
         crate::office_dialog::show(self, ctx);
-        // The add-in's task panes hide while the Backstage, an empty window or a screen mode
-        // (Focus, Full Screen) covers the page: their web views would sit over it.
-        if self.ui.backstage || !self.has_document() || self.screen_mode() != craft::ui::shell::ScreenMode::Standard {
+        // The add-in's task panes hide while the Backstage, an empty window, a screen mode
+        // (Focus, Full Screen) or any modal dialog covers the page — rechecked after the dialogs
+        // drew, so one opened this pass hides it too: their web views would sit over it.
+        if self.ui.backstage
+            || !self.has_document()
+            || self.screen_mode() != craft::ui::shell::ScreenMode::Standard
+            || self.modal_open()
+        {
             crate::office_pane::covered(self);
         }
         if had_dialogs && self.dialog_host.is_empty() && !self.file_dialog_open() && !self.ui.backstage {

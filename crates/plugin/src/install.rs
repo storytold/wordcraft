@@ -141,6 +141,11 @@ pub fn pick_asset(names: &[String], os: &str, arch: &str) -> Option<usize> {
         let names_os = ALL_OS.iter().any(|o| has(os_tokens(o)));
         let names_arch = ALL_ARCH.iter().any(|a| has(arch_tokens(a)));
         let score = if !names_os {
+            // No OS in the name: still this build's generic asset only when it claims no other
+            // architecture (an arm64 build on x86_64 must not win the generic slot).
+            if names_arch && !has(arch_tokens(arch)) {
+                continue;
+            }
             1
         } else if !has(os_tokens(os)) {
             continue;
@@ -177,11 +182,16 @@ fn open_zip(zip_bytes: &[u8]) -> Result<(zip::ZipArchive<std::io::Cursor<&[u8]>>
     let (index, manifest_path) = manifest_at.ok_or_else(|| format!("no {MANIFEST} in the download: is this a plugin?"))?;
     let prefix = manifest_path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut text = String::new();
+    // One byte past the limit: a manifest exactly at it reads whole, an oversized one shows
+    // itself here, before unpacking writes anything (a valid prefix would parse truncated).
     zip.by_index(index)
         .map_err(|e| e.to_string())?
-        .take(crate::MAX_MANIFEST_BYTES)
+        .take(crate::MAX_MANIFEST_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(|e| format!("{MANIFEST}: {e}"))?;
+    if text.len() as u64 > crate::MAX_MANIFEST_BYTES {
+        return Err(format!("{MANIFEST}: larger than {} bytes", crate::MAX_MANIFEST_BYTES));
+    }
     let manifest = Manifest::parse(&text)?;
     Ok((zip, manifest, prefix))
 }
@@ -302,11 +312,31 @@ pub fn fetch(url: &str, want: Option<&Range>) -> Result<Fetched, String> {
         .build();
     let release = match (&repo.version, want.filter(|r| !r.is_any())) {
         (Version::Latest, Some(range)) => {
-            // One page of the newest 100 releases.
-            let list = get_json(&agent, &format!("{api}/releases?per_page=100"))?.unwrap_or(Json::Null);
-            let list = list.as_array().cloned().unwrap_or_default();
-            let (i, _) = crate::requires::pick_release(&list, range)
-                .ok_or_else(|| format!("{}/{} has no release whose tag is a version in {range}", repo.owner, repo.name))?;
+            // Follow the pages until one comes back short (a matching release past the first
+            // hundred must not read as no such release), stopping at five pages of newest first.
+            let mut list: Vec<Json> = Vec::new();
+            let mut capped = false;
+            for page in 1..=5u32 {
+                let batch = get_json(&agent, &format!("{api}/releases?per_page=100&page={page}"))?.unwrap_or(Json::Null);
+                let batch = batch.as_array().cloned().unwrap_or_default();
+                capped = batch.len() == 100;
+                list.extend(batch);
+                if !capped {
+                    break;
+                }
+            }
+            let (i, _) = crate::requires::pick_release(&list, range).ok_or_else(|| {
+                if capped {
+                    format!(
+                        "{}/{} has no release whose tag is a version in {range} among the newest {} releases (the search stops there)",
+                        repo.owner,
+                        repo.name,
+                        list.len()
+                    )
+                } else {
+                    format!("{}/{} has no release whose tag is a version in {range}", repo.owner, repo.name)
+                }
+            })?;
             list.get(i).cloned()
         }
         (Version::Latest, None) => get_json(&agent, &format!("{api}/releases/latest"))?,

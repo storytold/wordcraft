@@ -2234,7 +2234,7 @@ fn an_adopted_tracked_cell_merge_names_its_revision() {
     // One naming a revision theirs doesn't have is dropped.
     t.rows[0].cells[0].props.merge_change = Some(CellMergeChange { rev: 7, ..CellMergeChange::default() });
     theirs.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
-    let frag = ours.adopt(theirs);
+    let frag = ours.adopt(theirs).unwrap();
     let Some(Block::Table(t)) = frag.blocks.first() else { panic!("{:?}", frag.blocks) };
     assert_eq!(t.rows[0].cells[0].props.merge_change, None);
     let m = t.rows[1].cells[0].props.merge_change.expect("kept");

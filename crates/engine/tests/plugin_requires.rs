@@ -25,27 +25,37 @@ fn main() {
         ("installing_out_of_a_dependents_range_needs_force", installing_out_of_a_dependents_range_needs_force),
     ];
     // nextest lists a harness-free binary's tests and runs one by name; `cargo test` runs them all.
-    // A runner option's value (`--test-threads 1`) is an option's, never a test's name (#8297).
+    // A runner option's value (`--test-threads 1`) is an option's, never a test's name, and the
+    // value after `--skip` is a filter to apply rather than one to swallow (#8297).
     let mut want: Option<String> = None;
-    let mut takes_value = false;
+    let mut option: Option<String> = None;
+    let mut skips: Vec<String> = Vec::new();
     for a in std::env::args().skip(1) {
-        if takes_value {
-            takes_value = false;
+        if let Some(opt) = option.take() {
+            if opt == "--skip" {
+                skips.push(a);
+            }
         } else if a.starts_with('-') {
-            takes_value = matches!(a.as_str(), "--test-threads" | "--skip" | "--format" | "--color" | "--logfile");
+            if matches!(a.as_str(), "--test-threads" | "--skip" | "--format" | "--color" | "--logfile") {
+                option = Some(a);
+            }
         } else {
             want = Some(a);
             break;
         }
     }
+    // Discovery, not a run: nextest's `--list --ignored` asks which tests are ignored, and none of
+    // these are, so that listing answers empty instead of marking them all skipped (#8297).
     if std::env::args().any(|a| a == "--list") {
-        for (name, _) in tests {
-            println!("{name}: test");
+        if !std::env::args().any(|a| a == "--ignored") {
+            for (name, _) in tests {
+                println!("{name}: test");
+            }
         }
         return;
     }
     for (name, t) in tests {
-        if want.as_deref().is_some_and(|w| w != name) {
+        if want.as_deref().is_some_and(|w| w != name) || skips.iter().any(|s| s == name) {
             continue;
         }
         t();

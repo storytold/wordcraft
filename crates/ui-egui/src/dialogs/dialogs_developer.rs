@@ -33,6 +33,9 @@ pub enum DevDialog {
 /// Developer › Ribbon Buttons: the document's buttons, and the form adding one.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ButtonsForm {
+    /// The document the form was opened for: its macro, label and tab are that document's, and
+    /// Add must not write them into another one (#8297).
+    pub document: Option<u64>,
     /// The document's macros, to pick one from.
     pub macros: Vec<String>,
     pub macro_name: String,
@@ -119,7 +122,13 @@ pub fn open(name: &str, app: &mut WordApp) -> Option<DevDialog> {
 
 /// Developer › Ribbon Buttons, with `macro_name` filled in (the first macro when `None`).
 pub fn buttons_dialog(app: &mut WordApp, macro_name: Option<&str>) -> DevDialog {
-    let mut f = ButtonsForm { tab: "Macros".into(), group: "Macros".into(), image: "MacroPlay".into(), ..Default::default() };
+    let mut f = ButtonsForm {
+        document: Some(app.session.document_id()),
+        tab: "Macros".into(),
+        group: "Macros".into(),
+        image: "MacroPlay".into(),
+        ..Default::default()
+    };
     if visible()
         && let Ok(r) = app.session.run("developer.macros", &json!({}))
     {
@@ -254,8 +263,15 @@ pub fn book_ribbon_groups(app: &mut WordApp, ui: &mut Ui, tab: &str) {
 }
 
 fn editor(app: &mut WordApp, module: Option<&str>) -> Editor {
+    editor_of(app, module, None)
+}
+
+/// The Visual Basic editor over `plugin`'s modules with `module` selected (`None`: the default
+/// macro add-in's modules).
+fn editor_of(app: &mut WordApp, module: Option<&str>, plugin: Option<&str>) -> Editor {
     let mut e = Editor::default();
-    match app.session.run("developer.modules", &json!({})) {
+    let params = plugin.map_or_else(|| json!({}), |p| json!({"plugin": p}));
+    match app.session.run("developer.modules", &params) {
         Ok(r) => {
             e.modules = r
                 .get("modules")
@@ -283,8 +299,8 @@ pub fn body(app: &mut WordApp, ui: &mut Ui, d: &mut DevDialog) -> bool {
     match d {
         DevDialog::Macros(f) => {
             let (close, edit, to_ribbon) = macros(app, ui, f);
-            if let Some(module) = edit {
-                *d = DevDialog::VisualBasic(editor(app, Some(&module)));
+            if let Some((module, plugin)) = edit {
+                *d = DevDialog::VisualBasic(editor_of(app, Some(&module), plugin.as_deref()));
                 return false;
             }
             if let Some(name) = to_ribbon {
@@ -388,14 +404,26 @@ fn buttons(app: &mut WordApp, ui: &mut Ui, f: &mut ButtonsForm) -> bool {
     });
     ui.horizontal(|ui| {
         if ui.add_enabled(!f.macro_name.trim().is_empty(), egui::Button::new(tl!("Add"))).clicked() {
-            let params =
-                json!({"macro": f.macro_name.trim(), "label": f.label.trim(), "tab": f.tab.trim(), "group": f.group.trim(), "image": f.image, "large": !f.small});
-            match app.run("developer.addRibbonButton", params) {
-                Ok(_) => {
-                    f.error = None;
-                    f.label.clear();
+            if f.document != Some(app.session.document_id()) {
+                // Another document is open than the one this form was filled for: close rather
+                // than write those choices into it (#8297).
+                close = true;
+            } else {
+                let params = json!({
+                    "macro": f.macro_name.trim(),
+                    "label": f.label.trim(),
+                    "tab": f.tab.trim(),
+                    "group": f.group.trim(),
+                    "image": f.image,
+                    "large": !f.small
+                });
+                match app.run("developer.addRibbonButton", params) {
+                    Ok(_) => {
+                        f.error = None;
+                        f.label.clear();
+                    }
+                    Err(e) => f.error = Some(e),
                 }
-                Err(e) => f.error = Some(e),
             }
         }
         if ui.button(tl!("Close")).clicked() {
@@ -431,7 +459,7 @@ fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<S
     }
     let enabled = wordcraft_engine::cmd::developer_vba::macros_allowed(&app.session);
     let mut close = false;
-    let mut edit = None;
+    let mut edit: Option<(String, Option<String>)> = None;
     let mut to_ribbon = None;
     if !enabled {
         ui.label(RichText::new(tl!("Macros are disabled for this document. Enable Content in the message bar, or change Macro Security.")).weak());
@@ -460,7 +488,13 @@ fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<S
         if ui.add_enabled(enabled && chosen.is_some(), egui::Button::new(tl!("Run"))).clicked()
             && let Some(name) = &chosen
         {
-            match app.run("developer.runMacro", json!({"name": name})) {
+            // The selected row's own add-in: two providers can list the same procedure name,
+            // and the first one loaded must not take the run (#8297).
+            let mut params = json!({"name": name});
+            if let Some(plugin) = f.list.get(f.selected).and_then(|m| m.get("plugin")).and_then(Value::as_str) {
+                params["plugin"] = json!(plugin);
+            }
+            match app.run("developer.runMacro", params) {
                 Ok(_) => close = true,
                 Err(e) => f.error = Some(e),
             }
@@ -468,7 +502,12 @@ fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<S
         if ui.add_enabled(chosen.is_some(), egui::Button::new(tl!("Edit"))).clicked()
             && let Some(m) = f.list.get(f.selected)
         {
-            edit = m.get("module").and_then(Value::as_str).map(str::to_string);
+            // The module with the provider it belongs to: the editor must list that add-in's
+            // modules, not the default provider's (#8297).
+            edit = m
+                .get("module")
+                .and_then(Value::as_str)
+                .map(|module| (module.to_string(), m.get("plugin").and_then(Value::as_str).map(str::to_string)));
         }
         if ui
             .add_enabled(chosen.is_some(), egui::Button::new(tl!("Add to Ribbon…")))
@@ -484,7 +523,7 @@ fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<S
         if ui.add_enabled(valid && !exists, egui::Button::new(tl!("Create"))).clicked()
             && let Some(module) = create_macro(app, &name, &mut f.error)
         {
-            edit = Some(module);
+            edit = Some((module, None));
         }
         if ui.button(tl!("Close")).clicked() {
             close = true;
