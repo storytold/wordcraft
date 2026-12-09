@@ -9028,14 +9028,19 @@ fn regular_file_read_within_a_limit_refuses_a_larger_file() {
 fn html_picture_size_limit_holds_whatever_length_the_file_reports() {
     use crate::io::LocalImages;
     let dir = scratch_dir("html-img-limit");
-    std::fs::write(dir.join("ten.bin"), [7u8; 10]).unwrap();
-    std::fs::write(dir.join("eleven.bin"), [7u8; 11]).unwrap();
-    let images = LocalImages::with_limits(&dir, 10, 1000);
-    let ten = images.load("ten.bin").map(|d| d.len());
-    let eleven = images.load("eleven.bin");
+    // Picture bytes, so the size limit is what decides; a trailing byte keeps the second a PNG.
+    let png = tiny_png();
+    let n = png.len() as u64;
+    let mut longer = png.clone();
+    longer.push(0);
+    std::fs::write(dir.join("at-limit.png"), &png).unwrap();
+    std::fs::write(dir.join("over-limit.png"), &longer).unwrap();
+    let images = LocalImages::with_limits(&dir, n, 1000 * n);
+    let at_limit = images.load("at-limit.png").map(|d| d.len() as u64);
+    let over_limit = images.load("over-limit.png");
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(ten, Some(10));
-    assert!(eleven.is_none());
+    assert_eq!(at_limit, Some(n));
+    assert!(over_limit.is_none());
     #[cfg(unix)]
     {
         // A device reports a length of 0 and never ends: it is not a regular file, and the read is
@@ -9065,12 +9070,14 @@ fn html_pictures_share_one_read_and_a_per_document_budget() {
     assert!(images.load("a.png").is_some());
     assert!(images.load("a.png").is_none(), "budget spent");
     // Files over the per-picture limit still cost what was read.
-    std::fs::write(dir.join("big.bin"), vec![1u8; 100]).unwrap();
-    std::fs::write(dir.join("small.bin"), [1u8; 5]).unwrap();
-    let images = LocalImages::with_limits(&dir, 10, 25);
-    assert!(images.load("big.bin").is_none());
-    assert!(images.load("big.bin").is_none());
-    let small = images.load("small.bin");
+    let mut big = png.clone();
+    big.resize(2 * png.len(), 0);
+    std::fs::write(dir.join("big.png"), &big).unwrap();
+    std::fs::write(dir.join("small.png"), &png).unwrap();
+    let images = LocalImages::with_limits(&dir, n, 3 * n);
+    assert!(images.load("big.png").is_none());
+    assert!(images.load("big.png").is_none());
+    let small = images.load("small.png");
     let _ = std::fs::remove_dir_all(&dir);
     assert!(small.is_none(), "two oversized reads used up the budget");
 }
