@@ -1,5 +1,9 @@
 # Where WordCraft falls short of Word
 
+> **Text Boundaries update:** 2026-11-21 · **Last updated:** 2026-11-21 · **Change:** minor (#6202: optional screen-only text-area guides; readiness estimates unchanged).
+
+Framework update (2026-11-21, #6202): the View checkbox uses the shared ribbon and the screen-only guide is a canvas-control component over the shared PageView geometry. Both UI regressions and all 836 UI tests passed with `craft/ui-testing`; WASM, asset and layering checks passed. Removing the guide call makes the regression fail. Full CI remains blocked by existing engine `nonminimal_bool` lint failures; no new native Word comparison was made.
+
 > **Equation preservation update:** 2026-10-28 · The equation editor refuses newly excessive nesting before save (#3618), including typed build-up and build-up on caret movement. Empty and hidden arguments count toward a reader-safe budget, with room for native matrix/list containers and enclosing table cells. Existing deeper trees can be reduced. This does not change table/content-control import limits or readiness estimates.
 
 > **CLI path update:** 2026-11-04 · Options before a non-Unicode input filename no longer make the CLI reject that filename; text option values still require Unicode; `run --file` and `run --script` retain native paths. No ranked gap or readiness estimate changes.
@@ -203,6 +207,8 @@ Table rows and cells inside `mc:AlternateContent` use the same selected-branch p
 
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
+View › Show › Text Boundaries (#6202) adds an optional screen-only outline of each page's text area in Print Layout. It defaults to off, follows page margins and zoom, and leaves document content, undo history, printing and exports unchanged. Continuous views and Read Mode hide the guides; returning to Print Layout restores them. No ranked gap or readiness estimate changes.
+
 ## Revision history
 
 > 2026-11-10 · Gap 1: the opt-in `cargo xtask docx-corpus` runner opens, renders, saves and reopens a local `.docx` directory and reports text and page-count differences; no corpus is checked in and no Word comparison exists, so the gap stays open and readiness is unchanged.
@@ -266,6 +272,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-30 | trivial | #5: a list item deleted whole under Track Changes shows its number as deleted text, in the deletion's colour and mark, and hides it where deletions are hidden (#4828); estimate unchanged |
 | 2026-11-17 | trivial | Justified lines (compatibility mode 15): a word after a run of spaces may overrun the line by 0.355 of its width with the whole run before it, not one space; a bookmark in the run doesn't end it. Measured in Word for Windows with runs of 1, 3, 6 and 12 spaces, Latin and Thai. `layout::tests::a_word_after_a_run_of_spaces_overruns_with_the_whole_run`; no ranked gap changed; readiness estimates unchanged |
 | 2026-11-03 | trivial | A picture inserted or pasted in a table cell fits the cell (a nested cell too), in text columns the column, in another section that section, instead of the first section's text width (#5428); a fix, so no ranked gap changed; readiness estimates unchanged |
+| 2026-11-15 | minor | View › Show › Text Boundaries: optional screen-only page text-area outlines in Print Layout (#6202); no ranked gap or readiness estimate changes |
 | 2026-10-26 | trivial | Dialog sections improve readability across 13 dialogs; conditional scrolling keeps tall dialogs usable. Ranked gaps and estimates unchanged (#4035, #4038) |
 | 2026-11-12 | trivial | PDF exports and print jobs mark tracked changes in the Track Changes Options colours and marks, and deletions marked Hidden take no space; print jobs without Print Markup lay out the final text. The print preview pages as the job prints, and the preview and downloaded PNGs draw headers at full strength (#5232, #6267). MCP/control-screenshot rendering (#6266), STYLEREF of hidden deletions (#6263) and the preview cache's numeral key (#6265) remain; no ranked gap changed. |
 | 2026-11-12 | trivial | Clipboard: a copied picture is published to the system clipboard as PNG, with HTML where the host writes it, and WordCraft's own paste keeps the original fragment; a copy of only shapes stays in WordCraft (#6205). Native external-app paste remains untested. |
