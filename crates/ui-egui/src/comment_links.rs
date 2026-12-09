@@ -141,16 +141,7 @@ impl CommentText {
         let mut detected = Vec::new();
         for token in self.text.split_inclusive(char::is_whitespace) {
             let address = token.trim().trim_start_matches(['(', '[', '{', '<', '"', '\'', '«', '“']);
-            let mut address = address.trim_end_matches(['.', ',', '!', '?', ';', ':', '،', '؛', '>', '"', '\'', '»', '”']);
-            // A URL may contain balanced parentheses; surrounding prose punctuation isn't part
-            // of its target. Count once, so a long run of closing brackets stays linear.
-            for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
-                let mut extra = address.chars().filter(|c| *c == close).count().saturating_sub(address.chars().filter(|c| *c == open).count());
-                while extra > 0 && address.ends_with(close) {
-                    address = address.strip_suffix(close).unwrap_or(address);
-                    extra -= 1;
-                }
-            }
+            let address = trim_address_end(address);
             // `address` is a subslice, but no pointer arithmetic is needed for its byte offset.
             let start = offset + token.find(address).unwrap_or(0);
             let range = start..start + address.len();
@@ -216,6 +207,24 @@ impl CommentText {
         }
         None
     }
+}
+
+/// Removes trailing prose punctuation while preserving balanced URL brackets.
+fn trim_address_end(mut address: &str) -> &str {
+    // Count once: removing mixed suffixes must remain linear in the token length.
+    let pairs = [('(', ')'), ('[', ']'), ('{', '}')];
+    let mut extra = pairs.map(|(open, close)| address.matches(close).count().saturating_sub(address.matches(open).count()));
+    while let Some((at, c)) = address.char_indices().next_back() {
+        if ['.', ',', '!', '?', ';', ':', '،', '؛', '>', '"', '\'', '»', '”'].contains(&c) {
+            address = &address[..at];
+        } else if let Some((pair, _)) = pairs.iter().enumerate().find(|(i, (_, close))| *close == c && extra[*i] > 0) {
+            extra[pair] -= 1;
+            address = &address[..at];
+        } else {
+            break;
+        }
+    }
+    address
 }
 
 /// The same discoverable modifier-click as hyperlinks in the document body. Plain clicks
@@ -340,5 +349,25 @@ mod tests {
         assert_eq!(content.text, doc.plain_text(StoryRef::Body));
         let link = &content.links[0];
         assert_eq!(content.text.get(link.range.clone()), Some("Label"));
+    }
+    #[test]
+    fn detected_addresses_discard_mixed_prose_suffixes_and_preserve_balanced_brackets() {
+        for suffix in [")]", ".)", "].)", ")].،", "}])”؛"] {
+            let target = "https://example.com/path";
+            let content = CommentText::plain(format!("{target}{suffix}"));
+            assert_eq!(content.links.len(), 1, "{suffix}");
+            let link = &content.links[0];
+            assert_eq!(link.target, target, "{suffix}");
+            assert_eq!(content.text.get(link.range.clone()), Some(target), "prose suffixes are not clickable");
+        }
+        for target in ["https://example.com/a_(b)", "https://example.com/[b]", "https://example.com/{b}", "https://example.com/a_(b.c)"] {
+            for suffix in ["", ").،"] {
+                let content = CommentText::plain(format!("{target}{suffix}"));
+                assert_eq!(content.links.len(), 1);
+                let link = &content.links[0];
+                assert_eq!(link.target, target);
+                assert_eq!(content.text.get(link.range.clone()), Some(target));
+            }
+        }
     }
 }
