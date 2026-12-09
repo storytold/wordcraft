@@ -13,14 +13,14 @@ pub fn open() -> (SharedSettings<Prefs>, craft::settings::LoadReport) {
     use std::time::Duration;
 
     use craft::settings::{LegacyFile, LocalStorageFiles, Location, OpenOptions, SettingsStore};
-    use wordcraft_ui_egui::prefs::legacy_ui_json;
+    use wordcraft_ui_egui::prefs::legacy_ui_json_slots;
 
     /// Largest stored value read back (`localStorage` holds about 5 MB per site).
     const MAX_STORED: usize = 4 << 20;
     let options = OpenOptions::new(Location::Dir("wordcraft".into()))
         .files(Arc::new(LocalStorageFiles::new(MAX_STORED)))
         .debounce(Duration::ZERO)
-        .legacy(vec![LegacyFile { path: "wordcraft.ui".into(), parse: legacy_ui_json }]);
+        .legacy(vec![LegacyFile { paths: vec!["wordcraft.ui".into()], parse: legacy_ui_json_slots }]);
     let (store, report) = SettingsStore::open_with(options);
     (SharedSettings::new(store), report)
 }
