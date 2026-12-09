@@ -471,6 +471,36 @@ fn a_new_table_takes_the_width_of_the_caret_s_section_and_column() {
     assert!(close(new_table_width(&s), 468.0), "{}", new_table_width(&s));
 }
 
+/// #6303 review: Draft, Web and Outline views lay the text out in one column, but the table
+/// still takes the width of the column the caret is in on the printed page, in a left-to-right
+/// and in a right-to-left section.
+#[test]
+fn a_new_table_takes_the_caret_s_column_in_every_view() {
+    use wordcraft_layout::ViewMode;
+    let close = |a: f32, b: f32| (a - b).abs() < 0.5;
+    for mode in [ViewMode::Print, ViewMode::Draft, ViewMode::Web, ViewMode::Outline] {
+        for rtl in [false, true] {
+            // The first column is 144 pt wide, the second 288, at either side.
+            let (first, second) = (144.0, 288.0);
+            for in_second in [false, true] {
+                let mut s = Session::new(wordcraft_doc::Document::new());
+                s.run("layout.columns", &json!({"widths": [[144.0, 36.0], [288.0, 0.0]]})).unwrap();
+                if rtl {
+                    s.run("layout.sectionRtl", &json!({"value": true})).unwrap();
+                }
+                if in_second {
+                    s.run("text.insert", &json!({"text": "First"})).unwrap();
+                    s.run("layout.break", &json!({"kind": "column"})).unwrap();
+                }
+                s.view.mode = mode;
+                s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+                let want = if in_second { second } else { first };
+                assert!(close(new_table_width(&s), want), "{mode:?} rtl={rtl} second={in_second}: {}", new_table_width(&s));
+            }
+        }
+    }
+}
+
 /// #6303 review: unequal columns with no space between them share an edge, where the caret
 /// stands at the start of the second column. The table takes the second column's width.
 #[test]

@@ -39,7 +39,9 @@ fn table_width_at_caret(s: &mut Session) -> f32 {
     // caret's lines start at their column's left edge whatever their direction; the caret's own x
     // can't tell touching columns apart, as the start of one column is the end of the other.
     let focus = s.sel.focus.clone();
-    let l = s.layout();
+    // Draft, Web, Outline and Read views lay the text out in one column, so the columns are read
+    // from a print-view layout of the document, whatever the view.
+    let l = if !s.view.read_mode && s.view.mode == wordcraft_layout::ViewMode::Print { s.layout() } else { s.output_layout_of(&s.doc, false, false) };
     let Some((caret, page)) = l.caret(&focus).and_then(|c| Some((c, l.pages.get(c.page)?))) else { return first };
     let lines_x = page.items.iter().find_map(|it| match it {
         wordcraft_layout::Placed::Lines { story: StoryRef::Body, path, para, l0, l1, x, .. }
