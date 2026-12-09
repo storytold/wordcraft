@@ -519,7 +519,7 @@ impl<'e> Breaker<'e> {
     /// tallest picture on it (which sits on the baseline).
     fn extents(&self, pl: &ParaLayout, (c0, c1): (usize, usize)) -> Extents {
         let rp = &self.rp;
-        let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0 };
+        let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0, own: None };
         let mut any = false;
         let dropped = pl.drop_cap.map_or(0, |d| d.0);
         for (k, c) in pl.clusters.get(c0..c1).into_iter().flatten().enumerate() {
@@ -588,6 +588,9 @@ impl<'e> Breaker<'e> {
             && !ends_in_break
             && let Some(st) = pl.styles.get(self.mark_style as usize)
         {
+            // The mark's font is a floor for the line, not what multiple spacing adds its share
+            // of: that stays the pictures' own font (`picture_auto_spacing_leading`).
+            ex.own = Some(ex.asc + ex.desc);
             ex.asc = ex.asc.max(st.ascent);
             ex.desc = ex.desc.max(st.descent);
         }
@@ -603,7 +606,7 @@ impl<'e> Breaker<'e> {
     /// The line's height, baseline and text extent.
     fn measure(&self, pl: &ParaLayout, range: (usize, usize)) -> Measure {
         let rp = &self.rp;
-        let Extents { mut asc, mut desc, obj_asc, obj_desc, text, single } = self.extents(pl, range);
+        let Extents { mut asc, mut desc, obj_asc, obj_desc, text, single, own } = self.extents(pl, range);
         let mut text_natural = asc + desc;
         let font_desc = desc;
         desc = desc.max(obj_desc);
@@ -631,7 +634,7 @@ impl<'e> Breaker<'e> {
         // Word for Mac 16.93: a list label's font, set in the level or taken from the paragraph
         // mark, adds nothing below a picture alone on its line (144 pt at 1.25 spacing with a 24 pt
         // label: 3.6 pt below it, as without a label).
-        let font_natural = text_natural;
+        let font_natural = own.filter(|o| *o > 0.0).unwrap_or(text_natural);
         let mut label_extra = 0.0;
         if self.first
             && let Some(lab) = &pl.label
@@ -854,6 +857,9 @@ struct Extents {
     text: bool,
     /// The tallest of its runs' own heights (ascent plus descent): the multiple's leading.
     single: f32,
+    /// The font height (ascent plus descent) of a line of only pictures before its paragraph
+    /// mark's font raised `asc` and `desc`; `None` where the mark raised nothing.
+    own: Option<f32>,
 }
 
 /// A line's height and baseline, and the extent of its text.
