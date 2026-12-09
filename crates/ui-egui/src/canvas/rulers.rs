@@ -3,7 +3,7 @@
 //! into commands. Margins, indents and column gaps run on every step of a drag, joined into one undo step; tab stops
 //! and table borders run once, on the commit. A cancelled drag takes back what it ran.
 
-use craft::behavior::{EditEvents, GestureId, GesturePhase};
+use craft::behavior::{CancelReason, EditEvent, EditEvents, GestureId, GesturePhase};
 use craft::pages::Margins;
 use craft::pages::ui::{PageEdges, PageRulers};
 use craft::text::ui::DocUnit;
@@ -20,9 +20,6 @@ use crate::table_resize::ruler_params;
 /// The id a column gap drag runs under: the gap drag reports a phase and no gesture id, and one pointer drives one
 /// drag at a time, so a single id keeps its steps in one undo step.
 const GAP_GESTURE: GestureId = GestureId::new(u64::MAX);
-
-/// The snap step of indents, points: 1/16 inch.
-const INDENT_SNAP: f32 = 4.5;
 
 /// The narrowest text column an indent drag leaves, points.
 const MIN_INDENT_ROOM: f32 = 18.0;
@@ -202,14 +199,20 @@ fn table_drag(app: &mut WordApp, layout: &DocLayout, page: usize, drag: BorderDr
     }
 }
 
-/// Plays the events of a ruler's edit: a begin or cancel settles the drag (a cancel takes back what ran), any other
+/// Plays the events of a ruler's edit: a begin or cancel settles the drag (an Escape takes back what ran), any other
 /// event is a step with its value and gesture, and `last` marks the one that ends the gesture (a commit or a single
 /// set).
 fn drive<T>(app: &mut WordApp, events: &EditEvents<T>, mut step: impl FnMut(&mut WordApp, Option<GestureId>, &T, bool)) {
     for ev in events.iter() {
         match ev.phase() {
             Some(GesturePhase::Begin) => settle(app, false),
-            Some(GesturePhase::Cancel) => settle(app, true),
+            // Escape and a refused commit take the drag back. The window losing focus, or the ruler missing from a pass,
+            // ends the press with the drag already applied, and an undo or host change has moved the document under
+            // it: undoing there made the marker snap back (or took back an unrelated step).
+            Some(GesturePhase::Cancel) => {
+                let keep = matches!(ev, EditEvent::Cancel { reason, .. } if reason.document_moved() || matches!(reason, CancelReason::Blur | CancelReason::Removed));
+                settle(app, !keep);
+            }
             phase => {
                 let Some(v) = ev.value() else { continue };
                 let last = phase != Some(GesturePhase::Update);
@@ -251,21 +254,22 @@ fn side_padding(doc: &wordcraft_doc::Document, rp: &wordcraft_doc::resolve::Reso
     if rp.bidi { (right, left) } else { (left, right) }
 }
 
-/// `para.indents` params for the indents `v` moved from `shown`, snapped to 1/16 inch; the left indent stays within
-/// the column and leaves room for text. `padding` is what the shown start and end indents hold besides the indent.
+/// `para.indents` params for the indents `v` moved from `shown`, as the ruler snapped them (in the document's unit, Alt
+/// free): snapping them again here to another grid made the stored value differ from the ruler's, which ends the drag as
+/// changed by the host. The left indent stays within the column and leaves room for text. `padding` is what the shown
+/// start and end indents hold besides the indent.
 fn indent_params(shown: &RulerValues, v: &RulerValues, col_x: f32, w: f32, padding: (f32, f32)) -> Option<Value> {
     let moved = |a: f32, b: f32| (a - b).abs() > 1e-3;
-    let snap = |x: f32| (x / INDENT_SNAP).round() * INDENT_SNAP;
     let mut p = Map::new();
     if moved(shown.left_indent, v.left_indent) {
         let most = (w - MIN_INDENT_ROOM).max(-col_x);
-        p.insert("left".into(), Value::from(snap(v.left_indent.min(most).max(-col_x)) - padding.0));
+        p.insert("left".into(), Value::from(v.left_indent.min(most).max(-col_x) - padding.0));
     }
     if moved(shown.first_line_indent, v.first_line_indent) {
-        p.insert("firstLine".into(), Value::from(snap(v.first_line_indent)));
+        p.insert("firstLine".into(), Value::from(v.first_line_indent));
     }
     if moved(shown.right_indent, v.right_indent) {
-        p.insert("right".into(), Value::from(snap(v.right_indent) - padding.1));
+        p.insert("right".into(), Value::from(v.right_indent - padding.1));
     }
     (!p.is_empty()).then_some(Value::Object(p))
 }

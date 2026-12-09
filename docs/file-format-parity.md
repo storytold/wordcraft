@@ -1,5 +1,7 @@
 # File-format parity with Microsoft Word
 
+> **2026-12-06 tracked changes update:** WordCraft JSON documents retain the author of tracked cell merges in earlier formatting when their tables are pasted into another document (#9867).
+
 > **2026-11-08:** `wordcraft-cli convert --strict` refuses a PDF or PNG that would draw an empty box for a character or leave out a picture, including those a DOCX names outside the file or not at all (#6005); never fetched.
 > **2026-11-05:** A Word template opened from the file manager starts a new document based on it, and is never saved over (#3433).
 > **2026-11-05:** Strict Open XML documents open with their shapes, text boxes, groups and canvases (#3548).
@@ -333,6 +335,8 @@ cover this part of #3614. PDF layout, saved content and format-readiness estimat
 
 ## Revision history
 
+> 2026-11-11 · Hardening of import and export on hostile or oversized input, merged: DOC import attaches sections and table-cell overrides through indexes (#5373, #5374); DOCX import looks relationships up by id and refuses parts named like WordCraft's bookkeeping, and DOCX save collects embedded-object relationship ids in a set (#5410, #5411, #5414); LaTeX import parses at most the column cap of a tabular row (#5415); spreadsheet import counts cell characters as they are added and indexes worksheet relationships (#5421, #5424); WOFF2 collections with huge rebuilt directories or a repeated table are refused and font names are cut to 128 characters (#5332, #5333); a TIFF naming its compression twice is refused and PNGs are measured from their chunk headers (#5337, #5459); export refuses links holding characters the writers drop (#5426); PDF export leaves the document's creator out of the author when personal information is removed, while an author set through `PdfOptions.author` is still written (#5452). Apart from that PDF author and font names over 128 characters, valid files open and save as before; readiness unchanged.
+
 > 2026-11-08 · `convert --strict` for PDF and PNG output, and the pictures a DOCX open leaves out are recorded (#6005); recorded in the progress log, readiness unchanged.
 
 > 2026-11-07 · VML text boxes: `mso-layout-flow-alt:bottom-to-top` reads as `vert270` with any `layout-flow`, and `layout-flow:vertical` or `vertical-ideographic` otherwise as `vert`, so a compatibility-mode header's turned text box is drawn turned (#5193, `it::text_boxes::vml_text_boxes_keep_their_inset_fit_and_anchor`).
@@ -348,6 +352,7 @@ cover this part of #3614. PDF layout, saved content and format-readiness estimat
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-06 | trivial | Pasting tables remaps tracked cell merges held in earlier cell formatting to the destination revision table (#9867). |
 | 2026-11-20 | trivial | Pictures: TIFF is supported for the compression the image decoder handles; native, fallback and web picture choosers, platform file intake and pasted picture paths recognize both `.tif` and `.tiff` (#6704). Ported routing regressions to framework file services and retained the complete upstream revision history in one continuous table. |
 | 2026-11-18 | trivial | DOCX validation reports undeclared binary tombstones in coverage notes when relationship discovery establishes that no relationship targets the part. |
 | 2026-11-18 | trivial | DOCX validation excludes the content-type manifest from main-part cardinality and reports untargeted ordinary document parts in coverage when one ordinary main is established. |

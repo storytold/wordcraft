@@ -206,40 +206,86 @@ fn into_tag_group(doc: &Document, node: StructNode, copy: bool, parts: &mut Part
             let later = !parts.seen.insert(key.clone());
             let next = if copy { None } else { parts.starts.get_mut(&key).and_then(VecDeque::pop_front) };
             let until = next.map(|first| t.rows.last().map_or(first, |r| first.max(r.index.saturating_add(1))));
+            let mut covered = HashMap::new();
             let row_nodes = t
                 .rows
                 .into_iter()
                 .map(|r| {
-                    let doc_row = doc_table.and_then(|dt| dt.rows.get(r.index));
                     let is_header = r.index < header_rows;
                     let room = until.map_or(u32::MAX, |u| u32::try_from(u.saturating_sub(r.index).max(1)).unwrap_or(u32::MAX));
-                    let copy = copy || (later && is_header);
-                    let cell_nodes = r
-                        .cells
-                        .into_iter()
-                        .map(|c| {
-                            let doc_cell = doc_row.and_then(|dr| dr.cells.get(c.index));
-                            let col_span = doc_cell.and_then(|dc| NonZeroU32::new(dc.span() as u32)).filter(|n| n.get() > 1);
-                            let row_span = doc_table
-                                .and_then(|dt| cell_row_span(dt, r.index, c.index))
-                                .map(|n| n.min(room))
-                                .and_then(NonZeroU32::new)
-                                .filter(|n| n.get() > 1);
-                            let tag: TagKind = if is_header {
-                                Tag::TH(TableHeaderScope::Column).with_col_span(col_span).with_row_span(row_span).into()
-                            } else {
-                                Tag::TD.with_col_span(col_span).with_row_span(row_span).into()
-                            };
-                            let children = c.children.into_iter().map(|ch| Node::Group(into_tag_group(doc, ch, copy, parts))).collect();
-                            Node::Group(TagGroup::with_children(tag, children))
-                        })
-                        .collect();
+                    let cx = RowContext { doc, table: doc_table, index: r.index, is_header, room, copy: copy || (later && is_header) };
+                    let cell_nodes = build_row_cells(&cx, r, parts, &mut covered);
                     Node::Group(TagGroup::with_children(Tag::TR, cell_nodes))
                 })
                 .collect();
             TagGroup::with_children(Tag::Table, row_nodes)
         }
     }
+}
+
+struct RowContext<'a> {
+    doc: &'a Document,
+    table: Option<&'a wordcraft_doc::Table>,
+    index: usize,
+    is_header: bool,
+    room: u32,
+    copy: bool,
+}
+
+/// Build a row's `TH`/`TD` cells, filling empty cells for columns absent from this table part (such
+/// as cells that stayed on an earlier page when a row breaks across pages) so later cells keep
+/// their column positions.
+fn build_row_cells(cx: &RowContext<'_>, r: RowNode, parts: &mut Parts, covered: &mut HashMap<usize, usize>) -> Vec<Node> {
+    let Some(dr) = cx.table.and_then(|dt| dt.rows.get(cx.index)) else {
+        return r.cells.into_iter().map(|c| build_cell_node(cx, c.index, None, c.children, None, parts, covered)).collect();
+    };
+    let mut present = r.cells.into_iter().peekable();
+    let mut cell_nodes = Vec::with_capacity(dr.cells.len());
+    let mut grid_col = dr.first_grid();
+    for (ci, dc) in dr.cells.iter().enumerate() {
+        let span = dc.span();
+        if let Some(c) = present.next_if(|c| c.index == ci) {
+            cell_nodes.push(build_cell_node(cx, ci, Some(dc), c.children, Some(grid_col), parts, covered));
+        } else {
+            let is_covered = dc.props.vmerge == wordcraft_doc::props::VMerge::Continue
+                && (grid_col..grid_col.saturating_add(span)).all(|g| covered.get(&g).is_some_and(|&end| cx.index < end));
+            if !is_covered {
+                cell_nodes.push(build_cell_node(cx, ci, Some(dc), Vec::new(), Some(grid_col), parts, covered));
+            }
+        }
+        grid_col = grid_col.saturating_add(span);
+    }
+    for c in present {
+        cell_nodes.push(build_cell_node(cx, c.index, None, c.children, None, parts, covered));
+    }
+    cell_nodes
+}
+
+fn build_cell_node(
+    cx: &RowContext<'_>,
+    ci: usize,
+    doc_cell: Option<&wordcraft_doc::Cell>,
+    children: Vec<StructNode>,
+    grid_col: Option<usize>,
+    parts: &mut Parts,
+    covered: &mut HashMap<usize, usize>,
+) -> Node {
+    let span = doc_cell.map_or(1, wordcraft_doc::Cell::span);
+    let col_span = doc_cell.and_then(|_| NonZeroU32::new(span as u32)).filter(|n| n.get() > 1);
+    let row_span = cx.table.and_then(|dt| cell_row_span(dt, cx.index, ci)).map(|n| n.min(cx.room)).and_then(NonZeroU32::new).filter(|n| n.get() > 1);
+    if let (Some(g0), Some(rs)) = (grid_col, row_span) {
+        let end = cx.index.saturating_add(rs.get() as usize);
+        for g in g0..g0.saturating_add(span) {
+            covered.entry(g).and_modify(|e| *e = (*e).max(end)).or_insert(end);
+        }
+    }
+    let tag: TagKind = if cx.is_header {
+        Tag::TH(TableHeaderScope::Column).with_col_span(col_span).with_row_span(row_span).into()
+    } else {
+        Tag::TD.with_col_span(col_span).with_row_span(row_span).into()
+    };
+    let children = children.into_iter().map(|ch| Node::Group(into_tag_group(cx.doc, ch, cx.copy, parts))).collect();
+    Node::Group(TagGroup::with_children(tag, children))
 }
 
 fn cell_row_span(table: &wordcraft_doc::Table, row_idx: usize, cell_idx: usize) -> Option<u32> {

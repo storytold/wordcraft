@@ -697,6 +697,42 @@ fn a_toc_replaced_right_before_a_table_still_lands_the_caret_in_a_paragraph() {
     assert!(matches!(&*s.doc.body[new_end + 1], Block::Para(_)));
 }
 
+/// #8301: a TOC whose next block is another generated list's title/field paragraph must put a
+/// fresh paragraph between them, not put the caret at the start of that list's title.
+#[test]
+fn a_toc_before_another_generated_list_leaves_the_caret_in_a_fresh_paragraph() {
+    for (command, params) in [
+        ("references.bibliography", json!({})),
+        ("references.index", json!({})),
+        ("references.tableOfAuthorities", json!({})),
+        ("references.tableOfFigures", json!({})),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run(command, &params).unwrap_or_else(|e| panic!("{command}: {e:?}"));
+        // Put the TOC at the very start of the list's title paragraph.
+        s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(0), off: 0 });
+        s.run("references.toc", &json!({"levels": 2})).unwrap();
+
+        let (_, end) = toc_range(&s).unwrap();
+        let after = s.doc.body.get(end + 1).and_then(|b| b.as_para()).expect("a fresh paragraph right after the TOC");
+        assert!(after.is_empty(), "{command}: the caret's paragraph is fresh, got {:?}", after.plain_text());
+        assert_eq!(s.sel.focus.path, Path::top(end + 1), "{command}: the caret is after the TOC, not in the list title");
+
+        let title = s.doc.body.get(end + 2).and_then(|b| b.as_para()).expect("the generated list's title paragraph");
+        let before = title.plain_text();
+        s.run("text.insert", &json!({"text": "Intro"})).unwrap();
+        let after = s.doc.body.get(end + 1).and_then(|b| b.as_para()).expect("the fresh paragraph");
+        assert_eq!(after.plain_text(), "Intro", "{command}: the typed text is in the fresh paragraph");
+        let title = s.doc.body.get(end + 2).and_then(|b| b.as_para()).unwrap();
+        assert_eq!(title.plain_text(), before, "{command}: typing after the TOC does not enter the list's title");
+
+        // Two undos: the typed text, then the whole TOC command (table + inserted paragraph).
+        s.run("edit.undo", &json!({})).unwrap();
+        s.run("edit.undo", &json!({})).unwrap();
+        assert!(toc_range(&s).is_none(), "{command}: one undo removes the table and the paragraph it added");
+    }
+}
+
 /// Inserting a table of contents in the middle of a document places the caret in the paragraph
 /// right after the table and leaves the text above and below it unchanged.
 #[test]

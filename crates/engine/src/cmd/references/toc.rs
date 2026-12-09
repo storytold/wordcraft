@@ -460,12 +460,14 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Like Word, the caret lands in the paragraph right after the table, ready to keep typing — not
 /// inside the table's own title or entries, where typing (or Enter) would corrupt them. When a
-/// table (or nothing) follows, a paragraph is added there first, and the entries are rebuilt so
-/// their page numbers count it.
+/// table (or nothing) follows, or another generated list's title/field paragraph starts there, a
+/// paragraph is added first, and the entries are rebuilt so their page numbers count it.
 fn caret_after_toc(s: &mut Session) -> Result<(), CmdError> {
     if let Some((_, end)) = toc_range(s) {
         let after = end + 1;
-        if !s.doc.body.get(after).is_some_and(|b| b.as_para().is_some()) {
+        let next = s.doc.body.get(after);
+        let starts_list = next.and_then(|b| b.as_para()).is_some_and(crate::cmd::citations::starts_generated_list);
+        if starts_list || !next.is_some_and(|b| b.as_para().is_some()) {
             s.doc.insert_block(StoryRef::Body, &Path::top(after), Block::Para(Paragraph::new()))?;
             // Rebuilt as they now are (their leader and tabs), only the page numbers can change.
             let tabs = cached_toc_tabs(s);
