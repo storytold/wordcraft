@@ -144,17 +144,34 @@ pub fn sel_result(s: &Session) -> CmdResult {
     Ok(json!({"anchor": pos_json(&s.sel.anchor), "focus": pos_json(&s.sel.focus)}))
 }
 
-/// The paragraphs the selection covers: those between its ends (not the next one when it ends at
-/// that one's start, #418) or, for whole table cells that aren't one run of the text (part of a
-/// column), just the cells' own.
+/// The paths the selection covers, without their stories. Only for read-only checks that do not
+/// resolve a paragraph: a disjoint column can span stories, so editing consumers must use
+/// [`selected_positions`] and resolve each paragraph with its own story.
 pub fn selected_paths(s: &Session) -> Vec<wordcraft_doc::Path> {
-    if s.cell_range().is_some()
-        && let Some(segs) = s.column_segments()
-    {
-        return segs.iter().map(|(a, _)| a.path.clone()).collect();
+    selected_positions(s).into_iter().map(|p| p.path).collect()
+}
+
+/// The paragraphs the selection covers, with the story each one belongs to. A disjoint column can
+/// span stories (a body table and a header table at the same cell coordinates), so callers that
+/// edit paragraphs must not resolve every path in the focus story.
+pub fn selected_positions(s: &Session) -> Vec<Pos> {
+    // WordCraft-Nav: a style "Select All Instances" is a disjoint column of paragraphs, not a
+    // table cell range. Honour its segments whatever produced them, so formatting applies only to
+    // the matching paragraphs and not to everything between the first and last instance.
+    if let Some(segs) = s.column_segments() {
+        // Select All on a widely used style can produce thousands of segments. Keep a set of the
+        // already emitted paragraph keys instead of rescanning `out` for every segment.
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<Pos> = Vec::new();
+        for (a, _) in segs {
+            if seen.insert((a.story, a.path.clone())) {
+                out.push(Pos { story: a.story, path: a.path.clone(), off: 0 });
+            }
+        }
+        return out;
     }
     let (a, b) = s.sel.ordered();
-    s.doc.para_paths_in(&a, &b)
+    s.doc.para_paths_in(&a, &b).into_iter().map(|path| Pos { story: a.story, path, off: 0 }).collect()
 }
 
 /// What one selection deletion actually did, for IME outcome classification.
@@ -256,11 +273,26 @@ pub fn join_next_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Pa
 /// `false`, changing nothing, otherwise.
 pub fn remove_empty_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<bool, CmdError> {
     let empty = s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none());
-    if !empty || !has_next_para(s, story, path) {
+    if !empty {
         return Ok(false);
     }
-    s.doc.remove_block(story, path)?;
-    Ok(true)
+    if has_next_para(s, story, path) {
+        s.doc.remove_block(story, path)?;
+        return Ok(true);
+    }
+    // A complete heading pasted at the end of a paragraph immediately before a table is
+    // inserted between them. Reject All removes its text and leaves an empty heading whose next
+    // block is a table, so `join_next_para` cannot help. Removing it is safe only when a paragraph
+    // precedes it: removing one between two tables would make the tables adjacent.
+    let idx = path.last();
+    let before_is_para = idx > 0
+        && matches!(s.doc.block(story, &path.with_last(idx - 1)), Some(wordcraft_doc::Block::Para(_)));
+    let after_is_table = matches!(s.doc.block(story, &path.with_last(idx + 1)), Some(wordcraft_doc::Block::Table(_)));
+    if before_is_para && after_is_table {
+        s.doc.remove_block(story, path)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Whether a tracked deletion of `a..b` would change anything: any non-deleted run intersects
