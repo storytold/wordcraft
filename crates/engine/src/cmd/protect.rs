@@ -308,9 +308,10 @@ pub(crate) fn greyed_out(s: &Session, id: &str, facts: impl FnOnce() -> Facts) -
     let tracked = matches!(id, "review.accept" | "review.reject" | "review.acceptAll" | "review.rejectAll" | "review.trackChanges");
     match mode {
         "readOnly" => (!facts().exceptions).then_some("the document is protected (read only)"),
-        // A form of legacy form fields alone (#3603) takes filling them in and nothing else, so
-        // what the after-check doesn't compare (page colour, settings, lists) stays locked too.
-        // The fields are walked only for that one command, so other commands cost no more.
+        // A form of legacy form fields alone (#3603) takes filling them in and nothing else: every
+        // other command stays greyed out, as it was before, rather than running only to be rolled
+        // back by the after-check. The fields are walked only for that one command, so other
+        // commands cost no more.
         "forms" => (facts().fillable == 0 && !(id == "developer.fillFormField" && crate::cmd::form_fields::any_fillable(&s.doc)))
             .then_some("the document is protected (read only)"),
         "comments" if !comment_ok => (!facts().exceptions).then_some("only comments are allowed in this document"),
@@ -521,8 +522,9 @@ fn outside(doc: &Document, mode: &HoleMode) -> Vec<Piece> {
         // In forms mode, only markers that pair open and close holes (orphans stay content).
         let paired = if matches!(mode, HoleMode::Controls) { paired_control_markers(doc, story) } else { HashSet::new() };
         // Controls kept on a table, row or cell aren't markers in the text, so the walk asks where
-        // they are, but only in a story that has them (#3603).
-        let wraps = matches!(mode, HoleMode::Controls) && doc.story_has_wraps(story);
+        // they are, but only in a story that has them (#3603). They are found once for the story,
+        // so each paragraph and field asks in logarithmic time, not with a pass over its list.
+        let wraps = (matches!(mode, HoleMode::Controls) && doc.story_has_wraps(story)).then(|| doc.controls_index(story));
         // The perm range or fillable control the walk is inside, innermost last.
         let in_hole = |open: &[u32], fillable: &[bool]| match mode {
             HoleMode::Perms(_) => !open.is_empty(),
@@ -537,7 +539,7 @@ fn outside(doc: &Document, mode: &HoleMode) -> Vec<Piece> {
             // A paragraph whose nearest control is a locked one kept on its table, row or cell is
             // protected like one in a locked control's markers, up to any control opening in it.
             let base = fillable.len();
-            let wrapped = wraps && doc.controls_around(&Pos::new(story, path.clone(), 0)).last().is_some_and(|(c, kept)| *kept && !c.lock.can_edit());
+            let wrapped = wraps.as_ref().is_some_and(|ix| ix.innermost(&path, 0).is_some_and(|(c, kept)| kept && !c.lock.can_edit()));
             if wrapped {
                 fillable.push(false);
             }
@@ -588,10 +590,9 @@ fn outside(doc: &Document, mode: &HoleMode) -> Vec<Piece> {
                             // a table, row or cell around it, which this walk's markers don't show.
                             let fill = matches!(mode, HoleMode::Controls)
                                 && obj.is_some_and(crate::cmd::form_fields::fillable_field)
-                                && if wraps {
-                                    crate::cmd::form_fields::open_to_filling(doc, &Pos::new(story, path.clone(), r.start + i))
-                                } else {
-                                    fillable.last() != Some(&false)
+                                && match &wraps {
+                                    Some(ix) => crate::cmd::form_fields::open_to_filling(ix, &path, r.start + i),
+                                    None => fillable.last() != Some(&false),
                                 };
                             out.push(Piece::Object(Box::new((obj.map(|o| fixed_part(o, fill)), props.clone()))));
                         }
@@ -664,13 +665,14 @@ fn structure(blocks: &Blocks, prefix: &mut Vec<u32>, protected: &HashSet<Vec<u32
 /// What filling in forms may not change about an object: all of it, except, where `fill`, a
 /// fillable legacy form field's value (a text field's result, a check box's state, a drop-down's
 /// choice). Its kind, name, definition and formatting stay protected, and deleting it is still a
-/// change.
+/// change. The value compares as unfilled, never as empty: a text field with no result isn't
+/// fillable, so giving it one is a change.
 fn fixed_part(o: &InlineObject, fill: bool) -> InlineObject {
     match o {
         InlineObject::Field { form, .. } if fill && crate::cmd::form_fields::fillable_field(o) => {
             let mut fixed = o.clone();
             if let InlineObject::Field { result, form: f, dirty, .. } = &mut fixed {
-                result.clear();
+                crate::cmd::form_fields::BLANK.clone_into(result);
                 *f = wordcraft_doc::legacy_form::definition(form);
                 *dirty = false;
             }

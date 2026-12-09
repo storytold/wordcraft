@@ -241,8 +241,10 @@ fn enforced_ui(app: &mut WordApp, ui: &mut Ui, st: &mut RestrictPane, mode: &str
     };
     Text::new(tl!(what)).show(ui);
     let regions = app.session.doc.perm_ranges().iter().filter(|r| r.everyone() || r.editor.eq_ignore_ascii_case(&app.session.author)).count();
-    let fields = app.session.doc.fillable_controls() as u64;
-    if (regions > 0 || fields > 0) && Button::new(tl!("Find Next Editable Region")).show(ui).clicked() {
+    // Fillable content controls, or legacy form fields (#3603), which Find Next Region steps
+    // through too; the fields are looked for only when nothing else is editable.
+    let fields = || app.session.doc.fillable_controls() > 0 || wordcraft_engine::cmd::form_fields::any_fillable(&app.session.doc);
+    if (regions > 0 || fields()) && Button::new(tl!("Find Next Editable Region")).show(ui).clicked() {
         let from = app.session.sel.ordered().1;
         if let Some((a, b)) = wordcraft_engine::cmd::protect::next_region(&app.session, &from) {
             app.session.set_selection(wordcraft_engine::Selection { anchor: a, focus: b });

@@ -11,11 +11,14 @@
 //! does. A field whose `w:enabled` is off can't be filled in, nor can one Word computes (a
 //! calculated, current date or current time text field), nor one inside a content control that
 //! locks its contents. Filling a field in isn't tracked, so it's refused while Track Changes is on.
+//! A text field with no result at all isn't filled in either: Word writes at least the five en
+//! spaces, and the reader leaves the result empty when it held a paragraph mark, keeping the old
+//! text after the field as ordinary text, which filling the field in wouldn't replace.
 
 use serde_json::{Value, json};
 use wordcraft_doc::legacy_form::{self, LegacyForm};
 use wordcraft_doc::para::{InlineObject, OBJ};
-use wordcraft_doc::{Document, Pos, StoryRef};
+use wordcraft_doc::{ControlsIndex, Document, Path, Pos, StoryRef};
 
 use super::{fields, parse_pos, pos_json};
 use crate::{CmdError, CmdResult, CommandSpec, Session, p};
@@ -49,11 +52,20 @@ struct FormField {
 }
 
 impl FormField {
-    fn json(&self, doc: &Document) -> Value {
+    fn spilled(&self) -> bool {
+        spilled(&self.form, &self.result)
+    }
+
+    /// Can it be filled in, with `index` the controls of its story ([`fillable_at`])?
+    fn fillable(&self, index: &ControlsIndex) -> bool {
+        !self.spilled() && fillable_at(index, &self.at, &self.ff_data)
+    }
+
+    fn json(&self, fillable: bool) -> Value {
         let mut v = json!({
             "pos": pos_json(&self.at),
             "name": self.form.name(),
-            "fillable": fillable_at(doc, &self.at, &self.ff_data),
+            "fillable": fillable,
         });
         match &self.form {
             LegacyForm::Text { max_len, .. } => {
@@ -95,33 +107,46 @@ fn story_fields(doc: &Document, story: StoryRef) -> Vec<FormField> {
     out
 }
 
-/// Does `o`'s own definition let it be filled in: a legacy form field, enabled, and not one Word
-/// computes? Where it sits matters too (`fillable_at`, `open_to_filling`).
+/// A text field with no result: its old result ran past a paragraph mark, so the reader kept
+/// that text after the field as ordinary text (see the module notes).
+fn spilled(form: &LegacyForm, result: &str) -> bool {
+    matches!(form, LegacyForm::Text { .. }) && result.is_empty()
+}
+
+/// Does `o`'s own definition let it be filled in: a legacy form field, enabled, not one Word
+/// computes, and not a text field whose result the reader couldn't keep in it (no result)? Where
+/// it sits matters too (`fillable_at`, `open_to_filling`).
 pub fn fillable_field(o: &InlineObject) -> bool {
-    matches!(o, InlineObject::Field { form, .. } if legacy_form::fillable(form)) && o.legacy_form().is_some()
+    let InlineObject::Field { form, result, .. } = o else { return false };
+    legacy_form::fillable(form) && o.legacy_form().is_some_and(|f| !spilled(&f, result))
 }
 
 /// Can the legacy form field at `at` be filled in: its definition allows it, and where it sits
-/// lets it ([`open_to_filling`])?
-fn fillable_at(doc: &Document, at: &Pos, ff_data: &str) -> bool {
-    legacy_form::fillable(ff_data) && open_to_filling(doc, at)
+/// lets it ([`open_to_filling`]); `index` holds the controls of its story.
+fn fillable_at(index: &ControlsIndex, at: &Pos, ff_data: &str) -> bool {
+    legacy_form::fillable(ff_data) && open_to_filling(index, &at.path, at.off)
 }
 
-/// Does the content control nearest `at` let its contents be edited (or is there none)? That's
-/// the innermost of every control around it, including those kept on a table, row or cell
-/// around it, which [`Document::control_at`] doesn't see.
-pub(crate) fn open_to_filling(doc: &Document, at: &Pos) -> bool {
-    doc.controls_around(at).last().is_none_or(|(c, _)| c.lock.can_edit())
+/// Does the content control nearest byte `off` of the paragraph at `path` let its contents be
+/// edited (or is there none)? That's the innermost of every control around it, including those
+/// kept on a table, row or cell around it, which [`Document::control_at`] doesn't see; `index`
+/// holds the controls of the paragraph's story.
+pub(crate) fn open_to_filling(index: &ControlsIndex, path: &Path, off: usize) -> bool {
+    index.innermost(path, off).is_none_or(|(c, _)| c.lock.can_edit())
 }
 
-/// Does the document hold a legacy form field that can be filled in? Stops at the first.
+/// Does the document hold a legacy form field that can be filled in? Stops at the first; a
+/// story's controls are looked up only once it has a field that could be.
 pub fn any_fillable(doc: &Document) -> bool {
     doc.control_stories().into_iter().any(|st| {
+        let mut index = None;
         doc.para_paths(st).into_iter().any(|path| {
-            doc.para(st, &path).is_some_and(|p| {
-                p.object_offsets()
-                    .into_iter()
-                    .any(|off| p.object_at(off).is_some_and(|o| fillable_field(o) && open_to_filling(doc, &Pos::new(st, path.clone(), off))))
+            let Some(p) = doc.para(st, &path) else { return false };
+            if !p.objects.iter().any(fillable_field) {
+                return false;
+            }
+            p.object_offsets().into_iter().any(|off| {
+                p.object_at(off).is_some_and(fillable_field) && open_to_filling(index.get_or_insert_with(|| doc.controls_index(st)), &path, off)
             })
         })
     })
@@ -132,8 +157,14 @@ pub fn any_fillable(doc: &Document) -> bool {
 pub fn fillable_spans(doc: &Document) -> Vec<(Pos, Pos)> {
     doc.control_stories()
         .into_iter()
-        .flat_map(|st| story_fields(doc, st))
-        .filter(|f| fillable_at(doc, &f.at, &f.ff_data))
+        .flat_map(|st| {
+            let fields = story_fields(doc, st);
+            if fields.is_empty() {
+                return Vec::new();
+            }
+            let index = doc.controls_index(st);
+            fields.into_iter().filter(|f| f.fillable(&index)).collect()
+        })
         .map(|f| {
             let mut end = f.at.clone();
             end.off += OBJ.len_utf8();
@@ -146,6 +177,10 @@ pub fn fillable_spans(doc: &Document) -> Vec<(Pos, Pos)> {
 /// by `at`, or the one at the selection.
 fn target(s: &Session, v: &Value) -> Result<FormField, CmdError> {
     if let Some(name) = p::str(v, "field") {
+        // An unnamed field has no name to give; it is named by `at` or the selection.
+        if name.is_empty() {
+            return Err(CmdError::Params("`field` is a form field's name; an unnamed field is found by `at` or the selection".into()));
+        }
         let story = s.sel.focus.story;
         let order = std::iter::once(story).chain(s.doc.control_stories().into_iter().filter(|st| *st != story));
         for st in order {
@@ -173,7 +208,20 @@ fn not_on_field() -> CmdError {
 }
 
 fn list(s: &mut Session, _: &Value) -> CmdResult {
-    Ok(Value::Array(s.doc.control_stories().into_iter().flat_map(|st| story_fields(&s.doc, st)).map(|f| f.json(&s.doc)).collect()))
+    let doc = &s.doc;
+    Ok(Value::Array(
+        doc.control_stories()
+            .into_iter()
+            .flat_map(|st| {
+                let fields = story_fields(doc, st);
+                if fields.is_empty() {
+                    return Vec::new();
+                }
+                let index = doc.controls_index(st);
+                fields.iter().map(|f| f.json(f.fillable(&index))).collect()
+            })
+            .collect(),
+    ))
 }
 
 /// The text a text field takes: one line (line and paragraph breaks become spaces), no control
@@ -198,11 +246,19 @@ fn fill(s: &mut Session, v: &Value) -> CmdResult {
     if legacy_form::computed(&f.ff_data) {
         return Err(CmdError::Disabled(format!("the form field {name:?} is calculated or dated by Word, not typed")));
     }
-    if !fillable_at(&s.doc, &f.at, &f.ff_data) {
+    if f.spilled() {
+        return Err(CmdError::Disabled(format!(
+            "the form field {name:?} can't be filled in: its old text runs past the end of a paragraph, and filling it in would leave that text beside the new"
+        )));
+    }
+    if !open_to_filling(&s.doc.controls_index(f.at.story), &f.at.path, f.at.off) {
         return Err(CmdError::Disabled(format!("the form field {name:?} is in a content control whose contents are locked")));
     }
     if s.doc.settings.track_changes {
-        return Err(CmdError::Disabled("filling in a legacy form field isn't tracked yet: turn off Track Changes first".into()));
+        // Under protection Track Changes can't be turned off, so say what will unlock it.
+        let first =
+            if s.doc.settings.protection.is_some() { "stop protection and turn off Track Changes first" } else { "turn off Track Changes first" };
+        return Err(CmdError::Disabled(format!("filling in a legacy form field isn't tracked yet: {first}")));
     }
     let (ff_data, result) = match &f.form {
         LegacyForm::Text { max_len, .. } => {
@@ -226,10 +282,12 @@ fn fill(s: &mut Session, v: &Value) -> CmdResult {
             };
             let Some(index) = index else { return Err(CmdError::Params(format!("no such entry; the list has {}", entries.len()))) };
             let picked = entries.get(index).cloned().unwrap_or_default();
-            (
-                legacy_form::with_selected(&f.ff_data, index).ok_or_else(|| CmdError::Failed("the drop-down's definition can't be read".into()))?,
-                picked,
-            )
+            let Some(ff_data) = legacy_form::with_selected(&f.ff_data, index) else {
+                return Err(CmdError::Failed(format!(
+                    "the drop-down {name:?} has an entry whose text can't be read, so the entry it would show can't be told; it isn't changed"
+                )));
+            };
+            (ff_data, picked)
         }
     };
     let para = s.doc.para_mut(f.at.story, &f.at.path)?;
@@ -239,10 +297,11 @@ fn fill(s: &mut Session, v: &Value) -> CmdResult {
         *dirty = false;
     }
     para.touch();
+    let index = s.doc.controls_index(f.at.story);
     story_fields(&s.doc, f.at.story)
         .into_iter()
         .find(|x| x.at == f.at)
-        .map(|x| x.json(&s.doc))
+        .map(|x| x.json(x.fillable(&index)))
         .ok_or_else(|| CmdError::Failed("the field went missing".into()))
 }
 
@@ -395,6 +454,79 @@ pub(crate) mod tests {
         // And it can be filled in again after reopening.
         t.run("developer.fillFormField", &json!({"field": "Agree"})).unwrap();
         assert_eq!(t.run("developer.formFields", &json!({})).unwrap()[1]["value"], false);
+    }
+
+    /// A DOCX package whose body is `body`.
+    fn docx(body: &str) -> Vec<u8> {
+        const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        const RELS: &str = r#"xmlns="http://schemas.openxmlformats.org/package/2006/relationships""#;
+        let mut zip = craft_zip::Writer::new();
+        for (name, value) in [
+            ("word/document.xml", format!(r#"<w:document {W}><w:body>{body}</w:body></w:document>"#)),
+            (
+                "_rels/.rels",
+                format!(
+                    r#"<Relationships {RELS}><Relationship Id="main" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#
+                ),
+            ),
+        ] {
+            zip.add(name, value.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+        }
+        zip.finish().unwrap()
+    }
+
+    /// A text field whose old result holds a paragraph mark: the reader keeps the field with no
+    /// result and the old text after it as ordinary text. Filling it in would leave that text
+    /// beside the new, protected under forms protection, so it is refused and not counted, and
+    /// giving it a result behind the command's back is still a change to protected content.
+    #[test]
+    fn a_text_field_whose_old_result_spans_a_paragraph_is_not_filled_in() {
+        let field = |name: &str, result: &str| {
+            format!(
+                r#"<w:r><w:fldChar w:fldCharType="begin"><w:ffData><w:name w:val="{name}"/><w:enabled/><w:calcOnExit w:val="0"/><w:textInput/></w:ffData></w:fldChar></w:r><w:r><w:instrText xml:space="preserve"> FORMTEXT </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>{result}"#
+            )
+        };
+        let end = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+        let body = format!(
+            r#"<w:p><w:r><w:t xml:space="preserve">Name: </w:t></w:r>{}</w:p><w:p><w:r><w:t>Second old line</w:t></w:r>{end}</w:p><w:p><w:r><w:t xml:space="preserve">Other: </w:t></w:r>{}{end}</w:p>"#,
+            field("Name", "<w:r><w:t>First old line</w:t></w:r>"),
+            field("Other", "<w:r><w:t>Old</w:t></w:r>"),
+        );
+        let mut s = Session::new(crate::io::open_bytes("f.docx", &docx(&body)).unwrap());
+        let all = s.run("developer.formFields", &json!({})).unwrap();
+        assert_eq!((all[0]["name"].clone(), all[0]["fillable"].clone()), (json!("Name"), json!(false)));
+        assert_eq!((all[1]["name"].clone(), all[1]["fillable"].clone()), (json!("Other"), json!(true)));
+        let before = s.doc.clone();
+        let e = s.run("developer.fillFormField", &json!({"field": "Name", "text": "Ada"})).unwrap_err().to_string();
+        assert!(e.contains("paragraph"), "{e}");
+        assert_eq!(s.doc, before);
+        assert!(s.doc.shown_text(StoryRef::Body).contains("First old line\nSecond old line"));
+        s.run("developer.fillFormField", &json!({"field": "Other", "text": "Bo"})).unwrap();
+
+        s.run("review.restrict", &json!({"mode": "forms"})).unwrap();
+        assert_eq!(fillable_spans(&s.doc).len(), 1, "only Other");
+        assert!(s.run("developer.fillFormField", &json!({"field": "Name", "text": "Ada"})).is_err());
+        let at = story_fields(&s.doc, StoryRef::Body).remove(0).at;
+        let mut after = s.doc.clone();
+        if let Some(InlineObject::Field { result, .. }) = after.para_mut(at.story, &at.path).unwrap().object_at_mut(at.off) {
+            *result = "Ada".into();
+        }
+        assert!(!crate::cmd::protect::outside_unchanged(&s.doc, &after, ""));
+    }
+
+    /// An unnamed field (`w:name` empty or absent) is found by `at` or the selection; an empty
+    /// `field` names none of them.
+    #[test]
+    fn an_empty_name_names_no_field() {
+        let mut s = form_session();
+        let f = story_fields(&s.doc, StoryRef::Body).remove(0);
+        if let Some(InlineObject::Field { form, .. }) = s.doc.para_mut(StoryRef::Body, &f.at.path).unwrap().object_at_mut(f.at.off) {
+            *form = form.replace(r#"<w:name w:val="Name"/>"#, "");
+        }
+        let before = s.doc.clone();
+        assert!(s.run("developer.fillFormField", &json!({"field": "", "text": "Ada"})).is_err());
+        assert_eq!(s.doc, before);
+        assert_eq!(s.run("developer.fillFormField", &json!({"at": pos_json(&f.at), "text": "Ada"})).unwrap()["value"], "Ada");
     }
 
     #[test]

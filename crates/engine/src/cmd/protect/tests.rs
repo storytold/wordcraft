@@ -770,6 +770,31 @@ fn forms_mode_keeps_a_legacy_field_in_a_locked_table_row_or_cell() {
     assert!(outside_unchanged(&s.doc, &typed, ""));
 }
 
+/// In a form with a fillable content control as well as legacy fields, every command runs and
+/// the after-check decides. Formatting a legacy field, or deleting it, is a change to protected
+/// content even though its value may change: the field is compared with its run's formatting.
+#[test]
+fn forms_mode_with_a_control_keeps_a_legacy_field_s_formatting() {
+    use crate::cmd::form_fields::tests::form_session;
+    let mut s = form_session();
+    select(&mut s, "Locked end.");
+    s.run("developer.richText", &json!({"tag": "end"})).unwrap();
+    s.run("review.restrict", &json!({"mode": "forms"})).unwrap();
+    assert_eq!(s.why_disabled("format.bold"), None, "commands run; the after-check decides");
+    let before = s.doc.clone();
+    for (n, at) in crate::cmd::form_fields::fillable_spans(&s.doc).into_iter().enumerate() {
+        s.sel = Selection { anchor: at.0.clone(), focus: at.1.clone() };
+        for (id, params) in [("format.bold", json!({})), ("format.color", json!({"color": "FF0000"})), ("text.delete", json!({}))] {
+            assert!(s.run(id, &params).is_err(), "field {n}: {id}");
+            assert_eq!(s.doc, before, "field {n}: {id}");
+        }
+    }
+    // Filling in still works, and so does typing in the control.
+    s.run("developer.fillFormField", &json!({"field": "Name", "text": "Ada"})).unwrap();
+    select(&mut s, "Locked end.");
+    s.run("text.insert", &json!({"text": "Open end."})).unwrap();
+}
+
 /// Find Next Region I Can Edit (and Tab, later) walks legacy form fields with content
 /// controls, in document order; a disabled legacy field is skipped, and alone it unlocks nothing.
 #[test]

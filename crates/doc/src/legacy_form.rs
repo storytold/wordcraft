@@ -64,7 +64,9 @@ impl LegacyForm {
 }
 
 /// Can the field be filled in? `w:enabled` off disables it; absent, it is enabled (ECMA-376
-/// Part 1 §17.16.13). It matters only while forms protection is enforced.
+/// Part 1 §17.16.13). The engine's Fill In Legacy Form Field command goes by it whether or not
+/// the document is protected, as it does by [`computed`]: it fills a field in as the form's user
+/// would, and a disabled field isn't one they fill in.
 pub fn enabled(ff_data: &str) -> bool {
     match tag(ff_data, "w:enabled") {
         Some(t) => attr_in(t).is_none_or(|v| on(&v)),
@@ -93,8 +95,14 @@ pub fn with_checked(ff_data: &str, checked: bool) -> Option<String> {
 }
 
 /// `ff_data` with drop-down entry `index` selected: its `w:ddList/w:result` replaced, written
-/// first as the schema orders it (§17.16.9). `None` when it holds no drop-down list.
+/// first as the schema orders it (§17.16.9). `None` when it holds no drop-down list, or when
+/// an entry has no value [`LegacyForm::parse`] can read: parsing leaves that entry out, so
+/// `index` counts the entries after it differently from the file's `w:result`.
 pub fn with_selected(ff_data: &str, index: usize) -> Option<String> {
+    let list = element(ff_data, "w:ddList")?;
+    if tags(list, "w:listEntry").any(|t| attr_in(t).is_none()) {
+        return None;
+    }
     replace_child(ff_data, "w:ddList", "w:result", &format!(r#"<w:result w:val="{index}"/>"#), true)
 }
 
@@ -297,5 +305,10 @@ mod tests {
             with_selected("<w:ffData><w:ddList/></w:ffData>", 0).as_deref(),
             Some(r#"<w:ffData><w:ddList><w:result w:val="0"/></w:ddList></w:ffData>"#)
         );
+        // An entry with no value parsing can read is left out of the parsed list, so a parsed
+        // index names a different entry in the file's `w:result`: refused, not guessed.
+        let gap = r#"<w:ffData><w:ddList><w:listEntry w:val="A"/><w:listEntry/><w:listEntry w:val="C"/></w:ddList></w:ffData>"#;
+        assert!(matches!(LegacyForm::parse(gap), Some(LegacyForm::DropDown { entries, .. }) if entries == ["A", "C"]));
+        assert_eq!(with_selected(gap, 1), None);
     }
 }
