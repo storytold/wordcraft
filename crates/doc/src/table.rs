@@ -211,13 +211,11 @@ impl Table {
         if self.rows.len() >= MAX_ROWS {
             return;
         }
-        let mut row = Row { props: src.props.clone(), cells: Vec::with_capacity(src.cells.len()), controls: ControlWrap::default() };
+        let mut row = Row { props: src.props.without_revisions(), cells: Vec::with_capacity(src.cells.len()), controls: ControlWrap::default() };
         row.props.header = false;
         for c in &src.cells {
             let mut nc = Cell::empty();
-            nc.props = c.props.clone();
-            // A tracked merge or split is the source cell's own: the new one has none.
-            nc.props.merge_change = None;
+            nc.props = c.props.without_revisions();
             if nc.props.vmerge == VMerge::Restart {
                 nc.props.vmerge = VMerge::None;
             }
@@ -259,6 +257,36 @@ impl Table {
             }
         }
         self.rows.remove(r);
+    }
+
+    /// Delete one cell, shifting its row's following cells left. Vertical merges cannot
+    /// follow the shifted cells: keep the portions on either side in their original columns.
+    pub fn delete_cell(&mut self, r: usize, c: usize) {
+        let Some(row) = self.rows.get(r).filter(|row| c < row.cells.len()) else { return };
+        let len = row.cells.len();
+        if len == 1 {
+            self.delete_row(r);
+            return;
+        }
+        let continuation = |t: &Self, r, g, span| {
+            let i = t.cell_at_grid(r, g)?;
+            let cell = &t.rows[r].cells[i];
+            (cell.props.vmerge == VMerge::Continue && cell.span() == span && t.grid_col(r, i) == g).then_some(i)
+        };
+        let mut g = self.grid_col(r, c);
+        for i in c..len {
+            let cell = &self.rows[r].cells[i];
+            let span = cell.span();
+            if cell.props.vmerge != VMerge::None {
+                if let Some(below) = continuation(self, r + 1, g, span) {
+                    let more = continuation(self, r + 2, g, span).is_some();
+                    self.rows[r + 1].cells[below].props.vmerge = if more { VMerge::Restart } else { VMerge::None };
+                }
+                self.rows[r].cells[i].props.vmerge = VMerge::None;
+            }
+            g += span;
+        }
+        self.rows[r].cells.remove(c);
     }
 
     /// Split the table before row `at`: the rows from `at` on move to the returned table, which
@@ -593,12 +621,11 @@ impl Table {
             }
         } else if k == 1 && rows > 1 {
             let Some(src) = self.rows.get_mut(top) else { return false };
-            let mut like = Row { props: src.props.clone(), cells: Vec::with_capacity(src.cells.len()), controls: ControlWrap::default() };
+            let mut like = Row { props: src.props.without_revisions(), cells: Vec::with_capacity(src.cells.len()), controls: ControlWrap::default() };
             like.props.header = false;
             for (i, cell) in src.cells.iter_mut().enumerate() {
                 let mut nc = Cell::empty();
-                nc.props = cell.props.clone();
-                nc.props.merge_change = None;
+                nc.props = cell.props.without_revisions();
                 if i == ci {
                     cell.props.vmerge = VMerge::None;
                     nc.props.vmerge = VMerge::None;

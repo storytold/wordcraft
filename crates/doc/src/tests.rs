@@ -1278,3 +1278,62 @@ fn next_shape_id_accounts_for_shapes_in_note_separators() {
     }
     assert_eq!(allocated, 3);
 }
+
+#[test]
+fn adopted_table_revisions_keep_their_authors_and_discard_unknown_ids() {
+    use crate::props::{PropChange, TableProps};
+
+    let mut ours = Document::from_text("before");
+    ours.revisions.push(Revision::new(RevisionKind::Insert, "Existing", ""));
+    let mut theirs = Document::new();
+    theirs.revisions = vec![
+        Revision::new(RevisionKind::Insert, "Row author", ""),
+        Revision::new(RevisionKind::Delete, "Cell author", ""),
+        Revision::new(RevisionKind::Format, "Formatting author", ""),
+    ];
+    let mut table = Table::new(1, 1, 200.0);
+    let row = &mut table.rows[0];
+    row.props.ins = Some(0);
+    row.props.del = Some(99);
+    row.cells[0].props.ins = Some(99);
+    row.cells[0].props.del = Some(1);
+    row.props.exceptions = Some(Box::new(TableProps { fmt_change: PropChange::boxed(2, TableProps::default()), ..Default::default() }));
+    theirs.body = vec![Arc::new(Block::Table(table))];
+
+    let fragment = ours.adopt(theirs);
+    let row = &fragment.blocks[0].as_table().unwrap().rows[0];
+    let author = |index: u32| ours.revisions[index as usize].author.as_str();
+    assert_eq!(author(row.props.ins.unwrap()), "Row author");
+    assert_eq!(author(row.cells[0].props.del.unwrap()), "Cell author");
+    assert_eq!(author(row.props.exceptions.as_ref().unwrap().fmt_change.as_ref().unwrap().rev), "Formatting author");
+    assert_eq!((row.props.del, row.cells[0].props.ins), (None, None));
+}
+
+#[test]
+fn added_and_split_rows_inherit_formatting_but_not_history() {
+    use crate::props::{CellProps, HeightRule, PropChange, RowProps, TableProps};
+
+    let mut t = Table::new(2, 2, 200.0);
+    let source = &mut t.rows[0];
+    source.props.ins = Some(0);
+    source.props.del = Some(1);
+    source.props.height = Some(20.0);
+    source.props.height_rule = HeightRule::Exact;
+    source.props.fmt_change = PropChange::boxed(2, RowProps::default());
+    source.props.exceptions =
+        Some(Box::new(TableProps { width: Some(150.0), fmt_change: PropChange::boxed(2, TableProps::default()), ..Default::default() }));
+    source.cells[0].props.del = Some(1);
+    source.cells[0].props.fmt_change = PropChange::boxed(2, CellProps::default());
+
+    let mut inserted = t.clone();
+    inserted.insert_row(1, 0);
+    assert!(t.split_cell_grid(0, 0, 1, 2));
+    for table in [&inserted, &t] {
+        let row = &table.rows[1];
+        let ex = row.props.exceptions.as_ref().unwrap();
+        assert_eq!((row.props.height, row.props.height_rule, ex.width), (Some(20.0), HeightRule::Exact, Some(150.0)));
+        assert!(row.props.ins.is_none() && row.props.del.is_none() && row.props.fmt_change.is_none() && ex.fmt_change.is_none());
+        assert!(row.cells[0].props.del.is_none() && row.cells[0].props.fmt_change.is_none());
+        assert_eq!(table.rows[0].props.ins, Some(0), "the source row still owns its history");
+    }
+}
