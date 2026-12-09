@@ -2405,6 +2405,13 @@ mod width_tests {
         table.props.width = Some(300.0);
         assert_eq!(stale_grid_widths(&table, &table.grid).as_deref(), Some(cell_widths.as_slice()));
 
+        // Skip the first grid column but keep all three cells. Counted from column 0, as
+        // `stale_grid_widths` counts, this row's edges match row one and fill the grid, so only
+        // the gridBefore refusal keeps the grid.
+        let mut overfilled = table.clone();
+        overfilled.rows[1].props.grid_before = 1;
+        assert_eq!(stale_grid_widths(&overfilled, &overfilled.grid), None, "overfilled gridBefore row");
+
         // Omit the first grid column. The cells still end at the same two edges as row one.
         let row = &mut table.rows[1];
         row.cells.remove(0);
