@@ -343,6 +343,7 @@ enum AltState {
 #[derive(Clone, Copy)]
 struct ScopeSnapshot {
     ignorable_len: usize,
+    process_content_uri_len: usize,
     process_content_len: usize,
     unresolved_ignorable_depth: usize,
     unresolved_process_content_depth: usize,
@@ -359,7 +360,7 @@ enum ProcessContentTarget {
 }
 
 struct ProcessContentRule {
-    namespace_uri: Vec<u8>,
+    uri_index: usize,
     target: ProcessContentTarget,
 }
 
@@ -442,6 +443,7 @@ pub(crate) struct MceProjector<'a> {
     frames: Vec<Frame>,
     alt_stack: Vec<AltState>,
     ignorable_strip_uris: Vec<Vec<u8>>,
+    process_content_uris: Vec<Vec<u8>>,
     process_content_rules: Vec<ProcessContentRule>,
     unresolved_ignorable_depth: usize,
     unresolved_process_content_depth: usize,
@@ -467,7 +469,7 @@ impl<'a> MceProjector<'a> {
     pub(crate) fn from_reader(mut reader: XmlReader<'a>, max_events: usize, max_depth: usize) -> Self {
         observation_contract! {
             rules: "-";
-            collections: "type.Vec*4";
+            collections: "type.Vec*5";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
@@ -490,6 +492,7 @@ impl<'a> MceProjector<'a> {
             frames: Vec::new(),
             alt_stack: Vec::new(),
             ignorable_strip_uris: Vec::new(),
+            process_content_uris: Vec::new(),
             process_content_rules: Vec::new(),
             unresolved_ignorable_depth: 0,
             unresolved_process_content_depth: 0,
@@ -525,6 +528,24 @@ impl<'a> MceProjector<'a> {
     /// The first resource bound hit by this projector, if streaming stopped early due to a limit.
     pub(crate) fn budget_exceeded(&self) -> Option<BudgetLimit> {
         self.budget_limit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn process_content_retained_uri_bytes(&self) -> usize {
+        observation_contract! {
+            rules: "-";
+            collections: "field.process_content_uris*1";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        let mut total = 0usize;
+        for uri in &self.process_content_uris {
+            total += uri.len();
+        }
+        total
     }
 
     /// Query the active `mc:Ignorable` strip status of a resolved namespace URI `ns`
@@ -711,7 +732,7 @@ impl<'a> MceProjector<'a> {
     fn snapshot(&self) -> ScopeSnapshot {
         observation_contract! {
             rules: "-";
-            collections: "field.ignorable_strip_uris*1,field.process_content_rules*1";
+            collections: "field.ignorable_strip_uris*1,field.process_content_rules*1,field.process_content_uris*1";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
@@ -720,6 +741,7 @@ impl<'a> MceProjector<'a> {
 
         ScopeSnapshot {
             ignorable_len: self.ignorable_strip_uris.len(),
+            process_content_uri_len: self.process_content_uris.len(),
             process_content_len: self.process_content_rules.len(),
             unresolved_ignorable_depth: self.unresolved_ignorable_depth,
             unresolved_process_content_depth: self.unresolved_process_content_depth,
@@ -729,7 +751,7 @@ impl<'a> MceProjector<'a> {
     fn restore_scope(&mut self, snapshot: ScopeSnapshot) {
         observation_contract! {
             rules: "-";
-            collections: "field.ignorable_strip_uris*1,field.process_content_rules*1";
+            collections: "field.ignorable_strip_uris*1,field.process_content_rules*1,field.process_content_uris*1";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
@@ -737,6 +759,7 @@ impl<'a> MceProjector<'a> {
         }
 
         self.ignorable_strip_uris.truncate(snapshot.ignorable_len);
+        self.process_content_uris.truncate(snapshot.process_content_uri_len);
         self.process_content_rules.truncate(snapshot.process_content_len);
         self.unresolved_ignorable_depth = snapshot.unresolved_ignorable_depth;
         self.unresolved_process_content_depth = snapshot.unresolved_process_content_depth;
@@ -1204,7 +1227,7 @@ impl<'a> MceProjector<'a> {
     fn classify_regular_element(&self, ns_res: ResolveResult<'_>, local: &[u8]) -> ElementOutcome {
         observation_contract! {
             rules: "-";
-            collections: "field.namespace_uri*1,field.process_content_rules*1";
+            collections: "field.process_content_rules*1,field.process_content_uris*1";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
@@ -1215,7 +1238,7 @@ impl<'a> MceProjector<'a> {
             ResolveResult::Bound(Namespace(uri)) => match self.ignorable_scope_status(uri) {
                 IgnorableScopeStatus::Stripped => {
                     let matched_pc = self.process_content_rules.iter().any(|rule| {
-                        rule.namespace_uri.as_slice() == uri
+                        self.process_content_uris.get(rule.uri_index).is_some_and(|stored| stored.as_slice() == uri)
                             && match &rule.target {
                                 ProcessContentTarget::Wildcard => true,
                                 ProcessContentTarget::Local(name) => name.as_slice() == local,
@@ -1318,7 +1341,7 @@ impl<'a> MceProjector<'a> {
     fn push_process_content_attr(&mut self, attr: &quick_xml::events::attributes::Attribute<'_>) -> Result<(), BudgetLimit> {
         observation_contract! {
             rules: "-";
-            collections: "field.process_content_rules*2";
+            collections: "field.process_content_rules*2,field.process_content_uris*3";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
@@ -1345,8 +1368,16 @@ impl<'a> MceProjector<'a> {
             if self.process_content_rules.len() >= MAX_SCOPE_ENTRIES {
                 return Err(BudgetLimit::Scope);
             }
+            let uri_index = match self.process_content_uris.iter().position(|existing| existing.as_slice() == uri) {
+                Some(idx) => idx,
+                None => {
+                    let idx = self.process_content_uris.len();
+                    self.process_content_uris.push(uri.to_vec());
+                    idx
+                }
+            };
             let target = if local_name == "*" { ProcessContentTarget::Wildcard } else { ProcessContentTarget::Local(local_name.as_bytes().to_vec()) };
-            self.process_content_rules.push(ProcessContentRule { namespace_uri: uri.to_vec(), target });
+            self.process_content_rules.push(ProcessContentRule { uri_index, target });
         }
         Ok(())
     }

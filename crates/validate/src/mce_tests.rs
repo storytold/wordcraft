@@ -1842,3 +1842,59 @@ fn projector_skipped_branches_do_not_charge_scope_budget() {
         ]
     );
 }
+
+#[test]
+fn projector_process_content_interns_namespace_uris_and_matches_aliases_by_uri_bytes() {
+    // One 16 KiB namespace URI referenced by 512 mc:ProcessContent rules plus a namespace alias
+    // must retain only a single copy of the URI (never 513 copies), still match aliased elements
+    // by URI bytes, and release interned URIs on scope exit.
+    let pad = "u".repeat(16 * 1024);
+    let big_uri = format!("urn:example:big:{pad}");
+    let second_uri = "urn:example:second";
+    let mut rules: Vec<String> = (0..512).map(|i| format!("zz:e{i}")).collect();
+    rules.push("yy:viaAlias".to_string());
+    let pc_attr = rules.join(" ");
+
+    let xml = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="{big_uri}" xmlns:yy="{big_uri}" xmlns:q="{second_uri}"><w:p mc:Ignorable="zz q" mc:ProcessContent="{pc_attr}"><yy:e0><w:unwrappedByUriBytes/></yy:e0><zz:viaAlias><w:unwrappedReverseAlias/></zz:viaAlias><w:inner mc:ProcessContent="zz:extra q:item"><q:item><w:fromSecond/></q:item></w:inner></w:p><w:after/></w:body>"#
+    );
+
+    let mut proj = MceProjector::new(&xml);
+    assert!(matches!(proj.next_event().expect("body"), ProjectedEvent::Event(Event::Start(_))));
+    assert_eq!(proj.process_content_retained_uri_bytes(), 0);
+
+    // Entering <w:p> installs 513 rules sharing one distinct URI -> retained URI bytes == big_uri.len().
+    assert!(matches!(proj.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+    assert_eq!(
+        proj.process_content_retained_uri_bytes(),
+        big_uri.len(),
+        "ProcessContent rules sharing one namespace URI must retain only one copy of that URI"
+    );
+
+    // Alias matching by URI bytes: <yy:e0> matches zz:e0 and <zz:viaAlias> matches yy:viaAlias.
+    match proj.next_event().expect("unwrappedByUriBytes") {
+        ProjectedEvent::Event(Event::Empty(e)) => assert_eq!(resolve_element(proj.resolver(), e.name()).1.as_ref(), b"unwrappedByUriBytes"),
+        _ => panic!("expected <w:unwrappedByUriBytes/>"),
+    }
+    match proj.next_event().expect("unwrappedReverseAlias") {
+        ProjectedEvent::Event(Event::Empty(e)) => assert_eq!(resolve_element(proj.resolver(), e.name()).1.as_ref(), b"unwrappedReverseAlias"),
+        _ => panic!("expected <w:unwrappedReverseAlias/>"),
+    }
+
+    // Nested <w:inner> adds zz:extra (reuses existing big_uri) and q:item (interns second_uri once).
+    assert!(matches!(proj.next_event().expect("inner"), ProjectedEvent::Event(Event::Start(_))));
+    assert_eq!(proj.process_content_retained_uri_bytes(), big_uri.len() + second_uri.len());
+    match proj.next_event().expect("fromSecond") {
+        ProjectedEvent::Event(Event::Empty(e)) => assert_eq!(resolve_element(proj.resolver(), e.name()).1.as_ref(), b"fromSecond"),
+        _ => panic!("expected <w:fromSecond/>"),
+    }
+
+    // Closing </w:inner> drops second_uri; closing </w:p> drops big_uri back to 0.
+    assert!(matches!(proj.next_event().expect("end inner"), ProjectedEvent::Event(Event::End(_))));
+    assert_eq!(proj.process_content_retained_uri_bytes(), big_uri.len());
+    assert!(matches!(proj.next_event().expect("end p"), ProjectedEvent::Event(Event::End(_))));
+    assert_eq!(proj.process_content_retained_uri_bytes(), 0);
+    assert!(matches!(proj.next_event().expect("after"), ProjectedEvent::Event(Event::Empty(_))));
+    assert!(matches!(proj.next_event().expect("end body"), ProjectedEvent::Event(Event::End(_))));
+    assert!(matches!(proj.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
+}
