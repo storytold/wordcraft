@@ -152,6 +152,9 @@ pub struct Prefs {
     pub start_screen: bool,
     /// File › Options › Display: print the page colour (off, as in Word).
     pub print_backgrounds: bool,
+    /// File › Options › Save: AutoSave documents saved in WordCraft. Restored at start-up, so turning
+    /// it off lasts beyond the run (#6238).
+    pub autosave: bool,
     /// File › Options › Display: update fields (dates, page numbers, SEQ…) before printing.
     pub update_fields_before_print: bool,
     /// The custom dictionary (File › Options › Proofing, Add to Dictionary), kept between runs.
@@ -231,6 +234,7 @@ impl Default for Prefs {
             alignment_guides: true,
             start_screen: true,
             print_backgrounds: false,
+            autosave: true,
             update_fields_before_print: false,
             dictionary: Vec::new(),
             display_server: DisplayServer::Auto,

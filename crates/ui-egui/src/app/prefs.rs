@@ -24,6 +24,7 @@ impl WordApp {
         ui.keyboard = Shortcuts(self.session.keymap().clone());
         ui.ribbon = self.session.ribbon.clone();
         ui.ink_pens = self.session.view.draw.pens.clone();
+        ui.autosave = self.autosave;
         ui.recent = ui.recent.iter().map(|p| crate::prefs::contract_recent_path(p)).collect();
         ui
     }
@@ -90,6 +91,9 @@ impl WordApp {
         self.session.ribbon = std::mem::take(&mut self.ui.ribbon);
         self.session.ribbon.retain_known(&reg);
         self.session.view.draw.pens = std::mem::take(&mut self.ui.ink_pens);
+        // The saved AutoSave choice (#6238). The browser never autosaves whatever it holds (#176).
+        self.autosave = self.ui.autosave;
+        self.session.autosave = self.ui.autosave;
     }
 
     /// Keeps the app's preferences in `settings` and applies what it holds. Changes are saved
