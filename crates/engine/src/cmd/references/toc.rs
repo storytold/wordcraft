@@ -556,6 +556,15 @@ fn bookmark_heading(s: &mut Session, path: &Path, lead: usize) -> Result<String,
     };
     shift(&mut s.sel.anchor);
     shift(&mut s.sel.focus);
+    // A column (block) selection keeps its pieces of that paragraph too (#8602).
+    if let Some(block) = &mut s.column {
+        shift(&mut block.sel.anchor);
+        shift(&mut block.sel.focus);
+        for (a, b) in &mut block.segments {
+            shift(a);
+            shift(b);
+        }
+    }
     Ok(name)
 }
 

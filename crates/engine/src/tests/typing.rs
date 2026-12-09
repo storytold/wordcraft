@@ -1784,6 +1784,24 @@ fn a_link_on_a_column_selection_links_each_piece() {
 }
 
 #[test]
+fn a_link_from_a_column_selection_to_a_heading_inside_it_links_each_piece() {
+    // #8919 review: the heading target gets a bookmark, which moves the text of its paragraph.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("abcd\nabcd\nabcd"));
+    run(&mut s, "caret.set", json!({"pos": {"block": 1, "off": 0}}));
+    run(&mut s, "para.style", json!({"style": "Heading1"}));
+    run(&mut s, "select.column", json!({"on": true}));
+    run(&mut s, "select.column", json!({"anchor": Pos::body(0, 1), "focus": Pos::body(2, 3)}));
+    // The heading's larger type puts fewer letters in the block's width: what the block holds is what is linked.
+    let held: Vec<(String, bool)> =
+        s.column_segments().unwrap().iter().map(|(a, b)| (s.doc.para_at(a).unwrap().text[a.off..b.off].to_string(), false)).collect();
+    assert_eq!(held.len(), 3);
+    assert!(!held[1].0.is_empty(), "{held:?}");
+    run(&mut s, "insert.link", json!({"heading": 1}));
+    assert_eq!(links(&s), held);
+    assert_eq!(s.column_segments().map(<[_]>::len), Some(3), "the block stays selected");
+}
+
+#[test]
 fn typing_then_selecting_then_typing_are_two_undo_steps() {
     // #419: a selection that moves the insertion point ends the typing group, like a caret move.
     let mut s = typed("alpha");
