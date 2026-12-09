@@ -436,3 +436,184 @@ fn arabic_table_header_row_and_modified_styles_carry_complex_script_bold_and_ita
     let normal = s.doc.styles.get("Normal").unwrap();
     assert_eq!(normal.chr.italic_cs, None, "style keeps inheriting document default's distinct complex-script override");
 }
+
+/// A left-to-right document already looked at sees right-to-left content at the next look, whichever way it
+/// arrives (Home › Paragraph's text-direction buttons come with it): typed text, a direction on left-to-right
+/// text, a comment's story, a direction set by a style (which changes no paragraph), the document defaults'
+/// direction from Update Styles from Template, a style that Copy Styles bases on a right-to-left one (which
+/// changes no paragraph and no style's own direction), a style that Update Style to Match gives an empty
+/// paragraph (which changes no paragraph's change counter and no style's direction), and the middle paragraph
+/// of a paste, which keeps the change counter it had in a document made before this one.
+#[test]
+fn uses_rtl_sees_right_to_left_content_however_it_arrives() {
+    use crate::cmd::para::uses_rtl;
+    let routes: [(&str, fn(&mut Session)); 8] = [
+        ("typed text", |s| {
+            run(s, "caret.docEnd", json!({}));
+            run(s, "text.insert", json!({"text": " سلام"}));
+        }),
+        ("a paragraph direction", |s| {
+            run(s, "para.rtl", json!({}));
+        }),
+        ("a comment", |s| {
+            run(s, "review.newComment", json!({"text": "سلام"}));
+        }),
+        ("a style's direction", |s| {
+            run(s, "styles.modify", json!({"style": "Normal", "para": {"bidi": true}}));
+        }),
+        ("the document defaults' direction, from Update Styles from Template", |s| {
+            let mut template = wordcraft_doc::Document::new();
+            Arc::make_mut(&mut template.styles).default_para.bidi = Some(true);
+            let data = crate::cmd::insert::base64_encode(&wordcraft_docx::write(&template).unwrap());
+            run(s, "tools.updateStyles", json!({"path": "Template.dotx", "data": data}));
+        }),
+        ("a style that Copy Styles bases on a right-to-left style", |s| {
+            // Body is based on Normal here, and in the template on RtlBase, which reads right to left.
+            let mut template = Session::new(wordcraft_doc::Document::new());
+            for t in [&mut template, &mut *s] {
+                run(t, "styles.create", json!({"name": "RtlBase", "fromSelection": false}));
+                run(t, "styles.modify", json!({"style": "RtlBase", "para": {"bidi": true}}));
+            }
+            run(&mut template, "styles.create", json!({"name": "Body", "basedOn": "RtlBase", "fromSelection": false}));
+            run(s, "styles.create", json!({"name": "Body", "fromSelection": false}));
+            run(s, "select.all", json!({}));
+            run(s, "para.style", json!({"style": "Body"}));
+            assert!(!uses_rtl(s), "Body is based on Normal");
+            let data = crate::cmd::insert::base64_encode(&wordcraft_docx::write(&template.doc).unwrap());
+            run(s, "styles.copyFrom", json!({"path": "Template.dotx", "data": data, "styles": ["Body"]}));
+        }),
+        ("a style that Update Style to Match gives an empty paragraph", |s| {
+            // Target sets no direction of its own and is based on RtlBase, which reads right to left. Updated to match
+            // an empty Normal paragraph, it keeps its own direction unset and the paragraph, with no text to format,
+            // takes it without its change counter moving.
+            run(s, "styles.create", json!({"name": "RtlBase", "fromSelection": false}));
+            run(s, "styles.modify", json!({"style": "RtlBase", "para": {"bidi": true}}));
+            run(s, "styles.create", json!({"name": "Target", "basedOn": "RtlBase", "fromSelection": false}));
+            run(s, "para.style", json!({"style": "Normal"})); // creating a style applies it
+            run(s, "caret.docEnd", json!({}));
+            run(s, "text.newParagraph", json!({}));
+            assert!(!uses_rtl(s), "the new empty paragraph reads left to right");
+            let at = s.sel.focus.clone();
+            let counter = s.doc.para_at(&at).unwrap().rev;
+            run(s, "styles.updateToMatch", json!({"style": "Target"}));
+            let p = s.doc.para_at(&at).unwrap();
+            assert_eq!((p.props.style.as_deref(), p.rev), (Some("Target"), counter), "the paragraph takes Target untouched");
+            assert!(crate::cmd::para::selection_para(s).bidi, "the ribbon reads the paragraph right to left");
+            run(s, "caret.docStart", json!({}));
+        }),
+        ("the middle paragraph of a paste", |s| {
+            s.add_document(wordcraft_doc::Document::from_text("One\nسلام دنیا\nThree"));
+            run(s, "select.all", json!({}));
+            run(s, "edit.copy", json!({}));
+            s.add_document(wordcraft_doc::Document::from_text("Alpha\nBeta"));
+            assert!(!uses_rtl(s), "the newer document has no right-to-left content");
+            run(s, "edit.paste", json!({}));
+        }),
+    ];
+    let mut unseen = Vec::new();
+    for (route, arrive) in routes {
+        let mut s = session("Hello\nWorld", false);
+        assert!(!uses_rtl(&s), "{route}: a left-to-right document has no right-to-left content");
+        arrive(&mut s);
+        if !uses_rtl(&s) {
+            unseen.push(route);
+        }
+    }
+    assert!(unseen.is_empty(), "right-to-left content arrived unseen by: {unseen:?}");
+}
+
+/// Once a document has had right-to-left content it keeps saying so, so the buttons it brings don't go when the
+/// content does; another document has its own answer.
+#[test]
+fn uses_rtl_keeps_what_it_found_for_each_document() {
+    use crate::cmd::para::uses_rtl;
+    let mut s = session("Hello", false);
+    let first = s.document_id();
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.insert", json!({"text": " سلام"}));
+    assert!(uses_rtl(&s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!wordcraft_doc::bidi::has_rtl(&s.doc.plain_text(StoryRef::Body)), "the undo took the text away");
+    assert!(uses_rtl(&s), "what was found is kept");
+    s.add_document(wordcraft_doc::Document::from_text("Plain"));
+    assert!(!uses_rtl(&s), "a left-to-right document beside it has none");
+    s.activate(first).unwrap();
+    assert!(uses_rtl(&s), "and the first one still has");
+}
+
+/// A table whose table style makes its paragraphs right to left, its own or through the style it is based on, is
+/// right-to-left content whatever its cells set themselves; a right-to-left table style that no table uses isn't.
+#[test]
+fn uses_rtl_counts_a_table_whose_style_reads_right_to_left() {
+    use crate::cmd::para::uses_rtl;
+    let cases: [(&str, fn(&mut Session), bool); 4] = [
+        (
+            "a right-to-left table style applied to the table",
+            |s| {
+                run(s, "table.newStyle", json!({"name": "RtlGrid", "para": {"bidi": true}, "apply": true}));
+            },
+            true,
+        ),
+        (
+            "a table style based on a right-to-left one",
+            |s| {
+                run(s, "table.newStyle", json!({"name": "RtlGrid", "para": {"bidi": true}, "apply": false}));
+                run(s, "table.newStyle", json!({"name": "Derived", "basedOn": "RtlGrid", "apply": true}));
+            },
+            true,
+        ),
+        (
+            "a right-to-left table style with every paragraph set left to right",
+            |s| {
+                run(s, "table.newStyle", json!({"name": "RtlGrid", "para": {"bidi": true}, "apply": true}));
+                run(s, "select.all", json!({}));
+                run(s, "para.ltr", json!({}));
+                let table = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+                let mut cells = table.rows.iter().flat_map(|row| &row.cells).flat_map(|cell| &cell.blocks);
+                assert!(cells.all(|b| b.as_para().is_some_and(|p| p.props.bidi == Some(false))), "every cell paragraph is left to right");
+            },
+            true,
+        ),
+        (
+            "a right-to-left table style that no table uses",
+            |s| {
+                run(s, "table.newStyle", json!({"name": "RtlGrid", "para": {"bidi": true}, "apply": false}));
+            },
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, arrive, rtl) in cases {
+        let mut s = session("Hello\nWorld", false);
+        run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+        assert!(!uses_rtl(&s), "{case}: a left-to-right document with a table has no right-to-left content");
+        arrive(&mut s);
+        run(&mut s, "caret.docStart", json!({}));
+        if uses_rtl(&s) != rtl {
+            wrong.push(case);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong for: {wrong:?}");
+}
+
+/// Asked every frame: at an unchanged revision it looks at no paragraph. After typing it looks at each paragraph's
+/// change counter (a step each) but reads only the paragraph typed in, however long the document.
+#[test]
+fn uses_rtl_reads_only_paragraphs_that_changed() {
+    use crate::cmd::para::uses_rtl;
+    const SMALL: usize = 10;
+    const BIG: usize = 80;
+    let steps = |paragraphs: usize| {
+        let mut s = session(&vec!["Plain text"; paragraphs].join("\n"), false);
+        let first = wordcraft_doc::work::count(|| assert!(!uses_rtl(&s)));
+        let unchanged = wordcraft_doc::work::count(|| assert!(!uses_rtl(&s)));
+        run(&mut s, "text.insert", json!({"text": "x"}));
+        let typed = wordcraft_doc::work::count(|| assert!(!uses_rtl(&s)));
+        (first, unchanged, typed)
+    };
+    let (small, big) = (steps(SMALL), steps(BIG));
+    assert_eq!((small.1, big.1), (0, 0), "an unchanged revision looks at nothing");
+    assert!(small.2 > 0 && small.2 < small.0, "typing costs less than the first look: {small:?}");
+    let extra = (BIG - SMALL) as u64;
+    assert!(big.2 - small.2 <= extra, "typing reads what changed, not the document: {small:?}, {big:?}");
+}
