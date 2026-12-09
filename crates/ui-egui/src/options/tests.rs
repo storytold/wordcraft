@@ -825,7 +825,7 @@ fn the_person_turns_agents_off_while_an_agent_floods_the_window() {
 fn an_injected_click_may_turn_agents_off() {
     use craft::ui::runtime::windows::WindowHost;
     use egui::accesskit::Role;
-    use egui_kittest::kittest::{NodeT as _, Queryable};
+    use egui_kittest::kittest::Queryable;
     let mut h = agents_page_let_in();
     let at = h.get_by_role_and_label(Role::CheckBox, "Let AI agents use this window").rect().center();
     let ctx = h.ctx.clone();
