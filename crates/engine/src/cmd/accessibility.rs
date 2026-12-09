@@ -281,11 +281,11 @@ fn visual_heading_paragraph(doc: &Document, paragraph: &Paragraph) -> Option<Vis
         || para.numbering.is_some_and(|list| list.num != 0)
         || paragraph.props.list_item.is_some()
         || paragraph.section.is_some()
-        || !paragraph.objects.is_empty()
+        || paragraph.objects.iter().any(|object| !object.is_marker())
     {
         return None;
     }
-    // Measure content as read, omitting hidden text and tracked deletions from both size and text.
+    // Measure visible text and formatting without zero-width markers or tracked deletions.
     let mut label = String::new();
     let mut chars = 0;
     let mut visible_chars = 0;
@@ -298,14 +298,10 @@ fn visual_heading_paragraph(doc: &Document, paragraph: &Paragraph) -> Option<Vis
             continue;
         }
         let text = paragraph.text.get(range)?;
-        if !text.trim().is_empty() {
-            smallest = smallest.min(style.size);
-            largest = largest.max(style.size);
-            bold &= style.bold;
-        }
+        let mut has_text = false;
         // Only a possible short label needs its text retained.
         for ch in text.chars() {
-            if chars == 0 && ch.is_whitespace() {
+            if ch == OBJ || (chars == 0 && ch.is_whitespace()) {
                 continue;
             }
             if chars <= VISUAL_HEADING_LENGTH {
@@ -313,8 +309,14 @@ fn visual_heading_paragraph(doc: &Document, paragraph: &Paragraph) -> Option<Vis
                 label.push(ch);
             }
             if !ch.is_whitespace() {
+                has_text = true;
                 visible_chars = chars;
             }
+        }
+        if has_text {
+            smallest = smallest.min(style.size);
+            largest = largest.max(style.size);
+            bold &= style.bold;
         }
     }
     let substantial = visible_chars > VISUAL_HEADING_LENGTH;
@@ -478,6 +480,51 @@ mod tests {
     fn visual_heading_paths(doc: Document) -> Vec<serde_json::Value> {
         let report = Session::new(doc).run("file.accessibility", &json!({})).unwrap();
         report["issues"].as_array().unwrap().iter().filter(|i| i["rule"] == "visualHeading").map(|i| i["where"].clone()).collect()
+    }
+
+    #[test]
+    fn accessibility_visual_headings_ignore_bookmark_markers() {
+        use std::sync::Arc;
+        use wordcraft_doc::numbering::ListKind;
+        use wordcraft_doc::para::OBJ;
+        use wordcraft_doc::props::{CharProps, NumRef};
+        use wordcraft_doc::{InlineObject, Path, StoryRef};
+
+        let mut doc = heading_fixture(&["Week one overview", "Reading list"]);
+        style_heading_labels(&mut doc, &[0, 2], 20.0);
+        let expected = [json!([0]), json!([2])];
+        assert_eq!(visual_heading_paths(doc.clone()), expected);
+
+        let bookmark = |index| {
+            let mut bookmarked = doc.clone();
+            let p = bookmarked.para_mut(StoryRef::Body, &Path::top(index)).unwrap();
+            let marker = CharProps { bold: Some(false), size: Some(72.0), ..Default::default() };
+            p.insert_object(p.len(), InlineObject::BookmarkEnd { name: "Section".into() }, &marker).unwrap();
+            p.insert_object(0, InlineObject::BookmarkStart { name: "Section".into() }, &marker).unwrap();
+            bookmarked
+        };
+        for index in 0..4 {
+            assert_eq!(visual_heading_paths(bookmark(index)), expected, "bookmark in paragraph {index}");
+        }
+
+        let mut drawn = bookmark(0);
+        let p = drawn.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        let label = CharProps { bold: Some(true), size: Some(20.0), ..Default::default() };
+        p.insert_object(OBJ.len_utf8(), InlineObject::Equation { linear: "x+y".into(), display: false, math: Default::default() }, &label).unwrap();
+        assert!(visual_heading_paths(drawn).is_empty(), "a visible inline equation still interrupts the pattern");
+
+        let mut title = bookmark(0);
+        title.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Title".into());
+        assert!(visual_heading_paths(title).is_empty(), "a bookmarked Title is still excluded");
+
+        let mut continuation = bookmark(0);
+        continuation.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.list_item = Some(0);
+        assert!(visual_heading_paths(continuation).is_empty(), "a bookmarked list continuation is still excluded");
+
+        let mut numbered = bookmark(0);
+        let num = Arc::make_mut(&mut numbered.numbering).add_list(ListKind::Numbered);
+        numbered.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
+        assert!(visual_heading_paths(numbered).is_empty(), "a bookmarked numbered list item is still excluded");
     }
 
     #[test]
