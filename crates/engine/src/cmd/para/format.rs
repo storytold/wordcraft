@@ -106,7 +106,7 @@ pub(super) fn asian_typography(s: &mut Session, v: &Value) -> CmdResult {
 /// every selected paragraph, then `onPage`'s alignment and indents as seen on the page, each
 /// paragraph's own direction (once `props` is applied) saying which edge is its start.
 pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
-    let props: ParaProps = serde_json::from_value(v.get("props").cloned().unwrap_or(Value::Null)).map_err(|e| CmdError::Params(e.to_string()))?;
+    let props: ParaProps = p::props(v, "props")?.ok_or_else(|| CmdError::Params("`props` is required".into()))?;
     let page = v.get("onPage").cloned().unwrap_or(Value::Null);
     let align = match p::str(&page, "align") {
         None => None,
