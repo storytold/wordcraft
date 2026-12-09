@@ -133,13 +133,38 @@ fn remap_after_join(pos: &mut Pos, story: StoryRef, path: &wordcraft_doc::Path, 
     }
 }
 
+/// Update `pos` after `super::remove_empty_para(s, story, path)` removed the empty paragraph at
+/// `path`: later siblings (including a following table containing `pos`) shift back by one, and an
+/// anchor on `path` itself moves into a table that shifted into `path` (or to offset 0 of a
+/// following paragraph).
+fn remap_after_remove_empty_para(doc: &wordcraft_doc::Document, pos: &mut Pos, story: StoryRef, path: &wordcraft_doc::Path) {
+    if pos.story != story {
+        return;
+    }
+    let Some((&idx, parent)) = path.0.split_last() else { return };
+    let depth = parent.len();
+    if pos.path.0.len() <= depth || &pos.path.0[..depth] != parent {
+        return;
+    }
+    if pos.path.0[depth] > idx {
+        pos.path.0[depth] -= 1;
+    } else if pos.path == *path {
+        if let Some(first) = crate::cmd::review::first_para_in_table(doc, story, path) {
+            pos.path = first;
+        }
+        pos.off = 0;
+    }
+}
+
 /// Accept or reject every end of the moves named `names`: accepting removes the source and
 /// keeps the destination, rejecting removes the destination and restores the source. If `anchor`
-/// is given, remap it through any deletions and paragraph joins performed while resolving moves.
+/// is given, remap it through any deletions, empty-paragraph removals, and paragraph joins
+/// performed while resolving moves.
 pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool, mut anchor: Option<&mut Pos>) -> Result<(), CmdError> {
     if names.is_empty() {
         return Ok(());
     }
+    let mut hf_candidates = std::collections::HashSet::new();
     let named = |s: &Session, r: Option<u32>| s.doc.move_name(r).is_some_and(|n| names.contains(n));
     for st in stories(s) {
         for path in s.doc.para_paths(st).into_iter().rev() {
@@ -178,13 +203,26 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool, mut anch
             if !mark_ins && !mark_del {
                 continue;
             }
-            // A moved paragraph mark that goes away joins the next paragraph to this one.
-            let pre_len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
-            if ((mark_del && accept) || (mark_ins && !accept)) && super::join_next_para(s, st, &path)? {
-                if let Some(pos) = anchor.as_deref_mut() {
-                    remap_after_join(pos, st, &path, pre_len);
+            // A moved paragraph mark that goes away follows the same empty-paragraph removal and
+            // join rules as `review::resolve_para` (including removing an empty paragraph before a
+            // table while preserving a sole separator between two tables).
+            if (mark_del && accept) || (mark_ins && !accept) {
+                let pre_len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
+                match crate::cmd::review::remove_resolved_mark(s, st, &path, pre_len, &mut hf_candidates)? {
+                    Some(crate::cmd::review::MarkRemoval::EmptyPara) => {
+                        if let Some(pos) = anchor.as_deref_mut() {
+                            remap_after_remove_empty_para(&s.doc, pos, st, &path);
+                        }
+                        continue;
+                    }
+                    Some(crate::cmd::review::MarkRemoval::Joined(pre_len)) => {
+                        if let Some(pos) = anchor.as_deref_mut() {
+                            remap_after_join(pos, st, &path, pre_len);
+                        }
+                        continue;
+                    }
+                    None => {}
                 }
-                continue;
             }
             let para = s.doc.para_mut(st, &path)?;
             if mark_ins {
@@ -196,6 +234,7 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool, mut anch
             para.touch();
         }
     }
+    crate::cmd::review::prune_unreferenced_hf_ids(&mut s.doc, &hf_candidates);
     Ok(())
 }
 

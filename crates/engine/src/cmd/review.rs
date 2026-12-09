@@ -14,10 +14,10 @@ mod comments;
 mod proofing;
 pub use proofing::thesaurus_word;
 
-pub(crate) use changes::ReviewTarget;
 pub use changes::{
     DELETION_TEXT_CHARS, DeletionBalloon, deletion_balloons, format_changes, has_deletions, has_format_changes, move_changes, tracking_json,
 };
+pub(crate) use changes::{MarkRemoval, ReviewTarget, first_para_in_table, prune_unreferenced_hf_ids, remove_resolved_mark};
 use changes::{list_changes, nav_change, resolve_all_then, resolve_sel_then, tracking_options};
 pub use comments::resolve_comment_target;
 pub use comments::{comment_list, comment_range_at_caret};

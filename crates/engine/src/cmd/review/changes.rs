@@ -25,6 +25,55 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
     Ok(())
 }
 
+/// How removing a paragraph's resolved mark affected its block list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkRemoval {
+    /// The empty paragraph was removed outright; the following block (paragraph or table) shifted
+    /// into its slot.
+    EmptyPara,
+    /// The following paragraph joined onto the end of this paragraph after `usize` surviving bytes.
+    Joined(usize),
+}
+
+/// Remove the resolved paragraph mark at `path`: drop or absorb a section break on an empty
+/// paragraph before a removable follower, remove the empty paragraph outright or join the next
+/// paragraph, and remap `s.hf_section` when an earlier section break is removed. Any header/footer
+/// part ids released by a discarded section break before a table are collected in `hf_candidates`.
+pub(crate) fn remove_resolved_mark(
+    s: &mut Session,
+    story: StoryRef,
+    path: &wordcraft_doc::Path,
+    prefix_len: usize,
+    hf_candidates: &mut std::collections::HashSet<u32>,
+) -> Result<Option<MarkRemoval>, CmdError> {
+    let removed_section = (story == StoryRef::Body && path.0.len() == 1 && s.doc.para(story, path).is_some_and(|p| p.section.is_some()))
+        .then(|| s.doc.section_index_of(path.last()));
+    let sectioned =
+        removed_section.is_some() && s.doc.para(story, path).is_some_and(|p| p.is_empty()) && crate::cmd::can_remove_before_next(s, story, path);
+    if sectioned {
+        if crate::cmd::has_next_para(s, story, path) {
+            s.doc.remove_section_break(path.last());
+        } else if let Some(dropped) = s.doc.para_mut(story, path).ok().and_then(|p| p.section.take()) {
+            collect_section_hf_ids(&dropped, hf_candidates);
+        }
+    }
+    let removed = if crate::cmd::remove_empty_para(s, story, path)? {
+        Some(MarkRemoval::EmptyPara)
+    } else if crate::cmd::join_next_para(s, story, path)? {
+        Some(MarkRemoval::Joined(prefix_len))
+    } else {
+        None
+    };
+    if removed.is_some()
+        && let Some(removed_sec) = removed_section
+        && let Some(active) = s.hf_section.as_mut()
+        && removed_sec < *active
+    {
+        *active -= 1;
+    }
+    Ok(removed)
+}
+
 /// Accept or reject a revision range in one paragraph; `mark` includes its paragraph mark (and
 /// the section break on it), `props` the paragraph's own formatting change. If the next
 /// paragraph moves into this path, return how many bytes of this paragraph precede it.
@@ -73,30 +122,11 @@ fn resolve_para(
         // section (#8093), so accepting a deleted section (or rejecting an inserted one) does not
         // resurrect references the surviving section leaves unspecified.
         if (del.is_some() && accept) || (ins.is_some() && !accept) {
-            let removed_section = (story == StoryRef::Body && path.0.len() == 1 && s.doc.para(story, path).is_some_and(|p| p.section.is_some()))
-                .then(|| s.doc.section_index_of(path.last()));
-            let sectioned = removed_section.is_some()
-                && s.doc.para(story, path).is_some_and(|p| p.is_empty())
-                && crate::cmd::can_remove_before_next(s, story, path);
-            if sectioned {
-                if crate::cmd::has_next_para(s, story, path) {
-                    s.doc.remove_section_break(path.last());
-                } else if let Some(dropped) = s.doc.para_mut(story, path).ok().and_then(|p| p.section.take()) {
-                    collect_section_hf_ids(&dropped, &mut hf_candidates);
-                }
-            }
-            if crate::cmd::remove_empty_para(s, story, path)? {
-                merged = Some(0);
-            } else if crate::cmd::join_next_para(s, story, path)? {
-                merged = Some(prefix_len);
-            }
-            if merged.is_some()
-                && let Some(removed_sec) = removed_section
-                && let Some(active) = s.hf_section.as_mut()
-                && removed_sec < *active
-            {
-                *active -= 1;
-            }
+            merged = match remove_resolved_mark(s, story, path, prefix_len, &mut hf_candidates)? {
+                Some(MarkRemoval::EmptyPara) => Some(0),
+                Some(MarkRemoval::Joined(n)) => Some(n),
+                None => None,
+            };
         }
         if merged.is_none() {
             let para = s.doc.para_mut(story, path)?;
@@ -157,7 +187,7 @@ fn flush_hf_candidates(
 /// Remove header/footer parts in `candidates` when no remaining section in `doc` (including
 /// document glossary Quick Parts) references them, so discarding a tracked section break before a
 /// table or consuming a section `fmt_change` snapshot does not leave orphan header/footer parts.
-fn prune_unreferenced_hf_ids(doc: &mut wordcraft_doc::Document, candidates: &std::collections::HashSet<u32>) {
+pub(crate) fn prune_unreferenced_hf_ids(doc: &mut wordcraft_doc::Document, candidates: &std::collections::HashSet<u32>) {
     if candidates.is_empty() {
         return;
     }
@@ -429,7 +459,7 @@ fn resolved_offset(s: &Session, end: &Pos, accept: bool) -> usize {
 
 /// When removing an empty paragraph before a table moved that table into `path`, return the path
 /// of the table's first paragraph so selection endpoints move into the table and shift with it.
-fn first_para_in_table(doc: &wordcraft_doc::Document, story: StoryRef, path: &wordcraft_doc::Path) -> Option<wordcraft_doc::Path> {
+pub(crate) fn first_para_in_table(doc: &wordcraft_doc::Document, story: StoryRef, path: &wordcraft_doc::Path) -> Option<wordcraft_doc::Path> {
     if !matches!(doc.block(story, path), Some(wordcraft_doc::Block::Table(_))) {
         return None;
     }

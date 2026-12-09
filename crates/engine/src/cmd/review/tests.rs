@@ -2881,6 +2881,209 @@ fn accept_all_dropping_earlier_section_break_before_table_remaps_hf_section() {
     assert!((secs[2].1.margin_top - 72.0).abs() < 0.01, "control: section 2 must keep top=72");
 }
 
+/// #8093 (#8152, thread 4830744380): accepting or rejecting a tracked move via either linked
+/// endpoint must apply the same empty-paragraph removal rules before a table as resolving a range
+/// covering the paragraph mark directly, preserve a separating paragraph between two tables, and
+/// remap the navigation anchor through any additional paragraph removal.
+#[test]
+fn accept_or_reject_linked_move_endpoint_removes_empty_para_before_table_and_remaps_anchor() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Path, Pos, Revision, RevisionKind, SectionProps, StoryRef, para_block};
+
+    let move_para = |text: &str, rev: u32, is_from: bool| {
+        let mut props = CharProps::default();
+        if is_from {
+            props.del = Some(rev);
+        } else {
+            props.ins = Some(rev);
+        }
+        let mut p = Paragraph::with_text(text, props.clone());
+        p.mark = props;
+        p
+    };
+
+    // 1. Move destination [0] ("Moved" moveTo), [1] ("Keep"), move source [2] ("Moved" moveFrom),
+    //    [3] Table, [4] ("Tail"). Accepting at destination [0] must match accepting the source
+    //    range covering [2]'s mark: no blank paragraph left before the table.
+    let build_dest_before_src = || {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision {
+            kind: RevisionKind::Delete,
+            author: "Alice".into(),
+            date: "2026-11-29T00:00:00Z".into(),
+            move_name: Some("move1".into()),
+            date_utc: None,
+        });
+        doc.revisions.push(Revision {
+            kind: RevisionKind::Insert,
+            author: "Alice".into(),
+            date: "2026-11-29T00:00:00Z".into(),
+            move_name: Some("move1".into()),
+            date_utc: None,
+        });
+        doc.body = vec![
+            Arc::new(Block::Para(move_para("Moved", 1, false))),
+            Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+            Arc::new(Block::Para(move_para("Moved", 0, true))),
+            Arc::new(Block::Table(sample_table_2x2())),
+            Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+        ];
+        doc
+    };
+
+    // Accept via destination caret at [0]@2.
+    let mut s_dest = Session::new(build_dest_before_src());
+    s_dest.sel = crate::Selection::caret(Pos::body(0, 2));
+    s_dest.run("review.accept", &json!({})).unwrap();
+    assert_eq!(
+        block_shapes(&s_dest.doc.body),
+        ["P:Moved", "P:Keep", "T:2x2", "P:Tail"],
+        "accepting move destination must remove empty move source before table"
+    );
+    assert!(s_dest.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
+
+    // Accept via source range covering [2]'s mark -> identical document structure.
+    let mut s_src_range = Session::new(build_dest_before_src());
+    s_src_range.sel = crate::Selection { anchor: Pos::body(2, 0), focus: Pos { story: StoryRef::Body, path: Path(vec![3, 0, 0, 0]), off: 0 } };
+    s_src_range.run("review.accept", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_src_range.doc.body), block_shapes(&s_dest.doc.body));
+
+    // 2. Accept and Move to Next from source text caret [2]@1 (not covering mark) when the table
+    //    cell has an unresolved change: empty source [2] is removed by moves::resolve and the
+    //    navigation anchor moves into the table so the cell change is selected next.
+    let mut doc_nav = build_dest_before_src();
+    doc_nav.revisions.push(Revision::new(RevisionKind::Insert, "Bob", "2026-11-30T00:00:00Z"));
+    if let Block::Table(t) = Arc::make_mut(&mut doc_nav.body[3]) {
+        t.rows[0].cells[0].blocks[0] = Arc::new(Block::Para(Paragraph::with_text("NewCell", CharProps { ins: Some(2), ..Default::default() })));
+    }
+    let mut s_nav = Session::new(doc_nav);
+    s_nav.sel = crate::Selection::caret(Pos::body(2, 1));
+    s_nav.run("review.accept", &json!({"next": true})).unwrap();
+    assert_eq!(block_shapes(&s_nav.doc.body), ["P:Moved", "P:Keep", "T:2x2", "P:Tail"]);
+    assert_eq!(
+        s_nav.sel,
+        crate::Selection {
+            anchor: Pos { story: StoryRef::Body, path: Path(vec![2, 0, 0, 0]), off: 0 },
+            focus: Pos { story: StoryRef::Body, path: Path(vec![2, 0, 0, 0]), off: 7 },
+        },
+        "accept+next at move source before table must land on the table cell's change"
+    );
+
+    // 3. Move source [0] before Table [1] whose cell holds the move destination (or a change),
+    //    plus destination after table: accepting at destination inside Table [1, 0, 0, 0] removes
+    //    empty source [0] and shifts the caret with the table to [0, 0, 0, 0].
+    let mut doc_in_tbl = Document::new();
+    doc_in_tbl.revisions.push(Revision {
+        kind: RevisionKind::Delete,
+        author: "Alice".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: Some("move1".into()),
+        date_utc: None,
+    });
+    doc_in_tbl.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "Alice".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: Some("move1".into()),
+        date_utc: None,
+    });
+    let mut tbl_dest = sample_table_2x2();
+    tbl_dest.rows[0].cells[0].blocks[0] = Arc::new(Block::Para(Paragraph::with_text("Moved", CharProps { ins: Some(1), ..Default::default() })));
+    doc_in_tbl.body = vec![
+        Arc::new(Block::Para(move_para("Moved", 0, true))),
+        Arc::new(Block::Table(tbl_dest)),
+        Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+    ];
+    let mut s_in_tbl = Session::new(doc_in_tbl);
+    s_in_tbl.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 2 });
+    s_in_tbl.run("review.accept", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_in_tbl.doc.body), ["T:2x2", "P:Tail"]);
+    assert_eq!(
+        s_in_tbl.sel,
+        crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 }),
+        "caret in shifted table cell must remap from [1, 0, 0, 0] to [0, 0, 0, 0]"
+    );
+
+    // 4. Symmetric Reject: move destination [1] before Table [2], move source [3]: rejecting at
+    //    source [3] removes empty destination [1] and shifts anchor from [3] to [2].
+    let mut doc_rej = Document::new();
+    doc_rej.revisions.push(Revision {
+        kind: RevisionKind::Delete,
+        author: "Alice".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: Some("move1".into()),
+        date_utc: None,
+    });
+    doc_rej.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "Alice".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: Some("move1".into()),
+        date_utc: None,
+    });
+    doc_rej.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+        Arc::new(Block::Para(move_para("Moved", 1, false))),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(move_para("Moved", 0, true))),
+        Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+    ];
+    let mut s_rej = Session::new(doc_rej);
+    s_rej.sel = crate::Selection::caret(Pos::body(3, 2));
+    s_rej.run("review.reject", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_rej.doc.body), ["P:Before", "T:2x2", "P:Moved", "P:Tail"]);
+    assert_eq!(s_rej.sel, crate::Selection::caret(Pos::body(2, 0)));
+
+    // 5. Separator between two tables: move source [2] between Table [1] and Table [3] must keep
+    //    an empty separating paragraph when accepted from destination [0].
+    let mut doc_sep = Document::new();
+    doc_sep.revisions.push(Revision {
+        kind: RevisionKind::Delete,
+        author: "Alice".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: Some("move1".into()),
+        date_utc: None,
+    });
+    doc_sep.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "Alice".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: Some("move1".into()),
+        date_utc: None,
+    });
+    doc_sep.body = vec![
+        Arc::new(Block::Para(move_para("Moved", 1, false))),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(move_para("Moved", 0, true))),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+    ];
+    let mut s_sep = Session::new(doc_sep);
+    s_sep.sel = crate::Selection::caret(Pos::body(0, 2));
+    s_sep.run("review.accept", &json!({})).unwrap();
+    assert_eq!(
+        block_shapes(&s_sep.doc.body),
+        ["P:Moved", "T:2x2", "P:", "T:2x2", "P:Tail"],
+        "sole separating paragraph between two tables must be preserved"
+    );
+
+    // 6. Sectioned move source before a table: accepting from destination drops the section break,
+    //    removes the empty source paragraph, and prunes its unreferenced header part.
+    let mut doc_sec = build_dest_before_src();
+    let orphan_hdr = doc_sec.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Orphan", CharProps::default()))]);
+    if let Block::Para(p) = Arc::make_mut(&mut doc_sec.body[2]) {
+        let mut sec = SectionProps::default();
+        sec.headers.default = Some(orphan_hdr);
+        p.section = Some(Box::new(sec));
+    }
+    let mut s_sec = Session::new(doc_sec);
+    s_sec.sel = crate::Selection::caret(Pos::body(0, 2));
+    s_sec.run("review.accept", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_sec.doc.body), ["P:Moved", "P:Keep", "T:2x2", "P:Tail"]);
+    assert_eq!(s_sec.doc.sections().len(), 1);
+    assert!(!s_sec.doc.parts.contains_key(&orphan_hdr), "orphaned header part from removed sectioned move source must be pruned");
+}
+
 /// Collect every revision reference `(location, idx, expected_kind)` surviving anywhere in `doc`
 /// and assert that each resolves to an existing entry in `doc.revisions` of the expected kind.
 fn assert_all_revision_refs_valid(doc: &Document, label: &str) -> usize {
