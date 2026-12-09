@@ -691,6 +691,34 @@ fn source_with_boxed_note(note_boxes: usize, body_boxes: usize) -> Document {
     source
 }
 
+fn box_has_story(blocks: &[Block]) -> Vec<bool> {
+    let mut out = Vec::new();
+    for b in blocks {
+        each_para(b, 0, &mut |p| {
+            out.extend(p.objects.iter().filter_map(|o| match o {
+                InlineObject::Shape { story, .. } => Some(story.is_some()),
+                _ => None,
+            }))
+        });
+    }
+    out
+}
+
+#[test]
+fn notes_that_use_up_the_copy_limit_leave_body_text_boxes_their_stories() {
+    // Notes and body each get their own copy limit, on both adoption paths (#9937).
+    let mut d = doc(&["x"]);
+    let mut perms = 1;
+    let direct = box_has_story(&d.adopt_blocks(source_with_boxed_note(MAX_PASTED_BOXES, 1), false, &mut perms));
+
+    let mut d = doc(&["x"]);
+    let frag = d.adopt_with(source_with_boxed_note(MAX_PASTED_BOXES, 1), false);
+    let pasted = box_has_story(&d.adopt_fragment(&frag));
+
+    assert_eq!(direct, pasted, "both entry points copy the same body text boxes");
+    assert!(!direct.is_empty() && direct.iter().all(|s| *s), "{direct:?}");
+}
+
 #[test]
 fn deferred_adoptions_warn_only_for_the_fragment_inserted() {
     let mut d = doc(&["destination"]);

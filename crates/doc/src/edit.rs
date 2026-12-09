@@ -1471,8 +1471,12 @@ impl Document {
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
+        let mut notes = BoxBudget::new();
+        let Fragment { mut blocks, parts, .. } = self.adopt_in_with(src, keep_styles, perms, &mut notes, add_part);
+        // As with `adopt_with` and a paste, the body gets a copy limit of its own; only the
+        // allocation-failure report is shared, so it warns once.
         let mut budget = BoxBudget::new();
-        let Fragment { mut blocks, parts, .. } = self.adopt_in_with(src, keep_styles, perms, &mut budget, add_part);
+        budget.alloc.merge(notes.alloc);
         self.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, add_part);
         budget.alloc.warn();
         blocks
