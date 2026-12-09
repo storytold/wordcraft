@@ -14,8 +14,9 @@ use super::{APP_SIZES, WordApp};
 use crate::prefs::{LegacyMode, LegacyMotion};
 
 /// WordCraft's id in the suite: the key of its own choice in `selection.json`.
+#[expect(clippy::expect_used, reason = "a fixed literal in the id form; every app start parses it, so any test that opens the app catches a bad one")]
 pub(crate) fn app_id() -> AppId {
-    AppId::parse(crate::APP.id).unwrap_or_else(|_| unreachable!("a lowercase word is an app id"))
+    AppId::parse(crate::APP.id).expect("a lowercase word is an app id")
 }
 
 /// What WordCraft shows for each suite field nobody has chosen: the suite's default theme in both modes, the mode

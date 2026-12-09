@@ -252,6 +252,8 @@ impl<'a> Exempt<'a> {
         for p in wordcraft_engine::packs::installed() {
             names.extend([p.name.clone(), p.licence, format!("{} · {}", p.name, p.locale), p.locale]);
         }
+        // File › Options › General › Appearance: the themes' own names, from the theme files.
+        names.extend(app.suite.themes().into_iter().map(|t| t.name));
         // Options › Language › Your languages: each row's language tag, and a pack's own name
         // beside it, as the index and the document wrote them.
         let index = wordcraft_engine::packs::available();
