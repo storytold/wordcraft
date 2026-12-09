@@ -3,7 +3,7 @@
 //! into commands. Margins, indents and column gaps run on every step of a drag, joined into one undo step; tab stops
 //! and table borders run once, on the commit. A cancelled drag takes back what it ran.
 
-use craft::behavior::{EditEvents, GestureId, GesturePhase};
+use craft::behavior::{CancelReason, EditEvent, EditEvents, GestureId, GesturePhase};
 use craft::pages::Margins;
 use craft::pages::ui::{PageEdges, PageRulers};
 use craft::text::ui::DocUnit;
@@ -21,9 +21,6 @@ use crate::table_resize::ruler_params;
 /// drag at a time, so a single id keeps its steps in one undo step.
 const GAP_GESTURE: GestureId = GestureId::new(u64::MAX);
 
-/// The snap step of indents, points: 1/16 inch.
-const INDENT_SNAP: f32 = 4.5;
-
 /// The narrowest text column an indent drag leaves, points.
 const MIN_INDENT_ROOM: f32 = 18.0;
 
@@ -35,7 +32,12 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
     let (Some(page), Some(placed)) = (layout.pages.get(pi), out.pages.iter().find(|p| p.page == pi)) else { return };
     let sect = app.session.doc.sections().get(page.section).map(|(_, s)| (*s).clone()).unwrap_or_default();
     let focus = app.session.sel.focus.clone();
-    let rp = app.session.doc.para_at(&focus).map(|para| app.session.doc.styles.resolve_para(&para.props));
+    // As the page draws it: a list level's indents are in the layout's formatting, not in the styles' (#8135).
+    let rp = layout
+        .para_props_at(&focus, pi)
+        .cloned()
+        .or_else(|| app.session.doc.para_at(&focus).map(|para| app.session.doc.styles.resolve_para(&para.props)));
+    let padding = rp.as_ref().map_or((0.0, 0.0), |rp| side_padding(&app.session.doc, rp));
     let rtl = rp.as_ref().is_some_and(|rp| rp.bidi);
     // The caret paragraph's column: in a table the cell's text, else the body.
     let (col_x, w) = text_area(app, layout, pi).unwrap_or((page.body.x, page.body.w));
@@ -60,29 +62,16 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         .map(|cg| cg.gaps.iter().map(|&(l, r)| if rtl { (col_end - r, col_end - l) } else { (l - col_x, r - col_x) }).collect())
         .unwrap_or_default();
 
-    let row_cells = caret_row(app, layout, pi);
-    let borders_page: Vec<f32> =
-        row_cells.first().map(|f| std::iter::once(f.x).chain(row_cells.iter().map(|b| b.right())).collect()).unwrap_or_default();
-    // While a column marker is dragged the markers show where the preview puts their borders (the ruler draws them
-    // where it is told), so the grabbed marker follows the pointer and the ones right of it move along.
+    let row = crate::table_resize::ruler_row(app, layout, pi);
+    // Both the ruler markers and Alt widths use the preview of the caret row's actual grid lines.
     let mods = crate::table_resize::mods_now(ui.ctx());
-    let borders: Vec<f32> = borders_page
-        .iter()
-        .enumerate()
-        .map(|(line, &x)| to_start(app.canvas.table_resize.as_ref().and_then(|d| d.ruler_line_x(mods, line)).unwrap_or(x)))
-        .collect();
-    let row_y = row_cells.first().map_or(0.0, |b| b.y + b.h / 2.0);
+    let borders: Vec<f32> = row.as_ref().map(|r| r.positions(app, pi, mods).into_iter().map(to_start).collect()).unwrap_or_default();
     let bottoms = row_bottoms(app, layout, pi);
     let rows: Vec<f32> = bottoms.iter().map(|(_, b)| b.bottom()).collect();
     // A section whose columns `column_drag` refuses shows its gaps without grips.
     let gaps_draggable = cg.as_ref().is_none_or(|cg| super::column_ruler::draggable(&cg.sect));
 
-    let mut margins = Margins::uniform(0.0);
-    margins.top = f64::from(sect.margin_top);
-    margins.bottom = f64::from(sect.margin_bottom);
-    margins.left = f64::from(sect.margin_left);
-    margins.right = f64::from(sect.margin_right);
-    let edges = PageEdges::new(margins);
+    let edges = page_edges(&sect);
     let mirrored = app.session.doc.settings.mirror_margins && page.number.is_multiple_of(2);
     let unit = DocUnit::new(unit_kind(app.session.units()), 96.0);
     let kind = ruler_align(app.canvas.tab_kind).unwrap_or_default();
@@ -101,6 +90,18 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         .mirrored_even(mirrored)
         .show_at(ui, canvas_rect);
 
+    if crate::table_resize::measuring(app, ui.ctx(), pi) {
+        let bar = output.ruler.edit.response.rect;
+        let painter = ui.painter_at(bar);
+        let t = ui.visuals();
+        for (mid, w) in crate::table_resize::widths(app, ui.ctx(), layout, pi) {
+            let at = egui::pos2(placed.rect.min.x + mid * placed.scale as f32, bar.center().y);
+            let text = painter.layout_no_wrap(app.session.format_length(w), egui::FontId::proportional(9.5), t.text_color());
+            painter.rect_filled(egui::Rect::from_center_size(at, text.size() + egui::vec2(4.0, 0.0)), 1.0, t.window_fill());
+            painter.galley(at - text.size() / 2.0, text, t.text_color());
+        }
+    }
+
     if let Some(k) = output.ruler.kind {
         app.canvas.tab_kind = doc_align(k);
     }
@@ -108,7 +109,7 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         let _ = app.run("para.tabs", json!({}));
     }
     drive(app, &output.ruler.edit.events, |app, id, v, last| {
-        if let Some(p) = indent_params(&values, v, col_x, w) {
+        if let Some(p) = indent_params(&values, v, col_x, w, padding) {
             live(app, id, |a| {
                 let _ = a.run("para.indents", p);
             });
@@ -146,10 +147,13 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         }
     }
 
-    if let Some(d) = output.ruler.column {
-        let at = borders_page.get(d.border.index).map(|&x| (x, row_y));
-        let to = (to_page(d.border.position), row_y);
-        table_drag(app, layout, pi, BorderDrag { phase: d.phase, edge: Edge::Column(d.border.index), at, to, mods: d.mods });
+    if let Some(d) = output.ruler.column
+        && let Some(row) = &row
+        && let Some(&(line, x)) = row.borders.get(d.border.index)
+    {
+        let at = Some((x, row.y));
+        let to = (to_page(d.border.position), row.y);
+        table_drag(app, layout, pi, BorderDrag { phase: d.phase, edge: Edge::Column(line), at, to, mods: d.mods });
     }
     if let Some(d) = output.row {
         let at = bottoms.get(d.index).map(|(_, b)| (b.x + b.w / 2.0, b.bottom()));
@@ -195,14 +199,20 @@ fn table_drag(app: &mut WordApp, layout: &DocLayout, page: usize, drag: BorderDr
     }
 }
 
-/// Plays the events of a ruler's edit: a begin or cancel settles the drag (a cancel takes back what ran), any other
+/// Plays the events of a ruler's edit: a begin or cancel settles the drag (an Escape takes back what ran), any other
 /// event is a step with its value and gesture, and `last` marks the one that ends the gesture (a commit or a single
 /// set).
 fn drive<T>(app: &mut WordApp, events: &EditEvents<T>, mut step: impl FnMut(&mut WordApp, Option<GestureId>, &T, bool)) {
     for ev in events.iter() {
         match ev.phase() {
             Some(GesturePhase::Begin) => settle(app, false),
-            Some(GesturePhase::Cancel) => settle(app, true),
+            // Escape and a refused commit take the drag back. The window losing focus, or the ruler missing from a pass,
+            // ends the press with the drag already applied, and an undo or host change has moved the document under
+            // it: undoing there made the marker snap back (or took back an unrelated step).
+            Some(GesturePhase::Cancel) => {
+                let keep = matches!(ev, EditEvent::Cancel { reason, .. } if reason.document_moved() || matches!(reason, CancelReason::Blur | CancelReason::Removed));
+                settle(app, !keep);
+            }
             phase => {
                 let Some(v) = ev.value() else { continue };
                 let last = phase != Some(GesturePhase::Update);
@@ -234,27 +244,51 @@ fn settle(app: &mut WordApp, undo: bool) {
     }
 }
 
-/// `para.indents` params for the indents `v` moved from `shown`, snapped to 1/16 inch; the left indent stays within
-/// the column and leaves room for text.
-fn indent_params(shown: &RulerValues, v: &RulerValues, col_x: f32, w: f32) -> Option<Value> {
+/// The room an ODF paragraph's padding takes at its (start, end): the layout counts it into the indents it draws
+/// with, so the markers show it, and an indent set from a marker is that much less. Nothing in other documents.
+fn side_padding(doc: &wordcraft_doc::Document, rp: &wordcraft_doc::resolve::ResolvedPara) -> (f32, f32) {
+    if doc.settings.odf.is_none() {
+        return (0.0, 0.0);
+    }
+    let [_, left, _, right] = rp.padding;
+    if rp.bidi { (right, left) } else { (left, right) }
+}
+
+/// `para.indents` params for the indents `v` moved from `shown`, as the ruler snapped them (in the document's unit, Alt
+/// free): snapping them again here to another grid made the stored value differ from the ruler's, which ends the drag as
+/// changed by the host. The left indent stays within the column and leaves room for text. `padding` is what the shown
+/// start and end indents hold besides the indent.
+fn indent_params(shown: &RulerValues, v: &RulerValues, col_x: f32, w: f32, padding: (f32, f32)) -> Option<Value> {
     let moved = |a: f32, b: f32| (a - b).abs() > 1e-3;
-    let snap = |x: f32| (x / INDENT_SNAP).round() * INDENT_SNAP;
     let mut p = Map::new();
     if moved(shown.left_indent, v.left_indent) {
         let most = (w - MIN_INDENT_ROOM).max(-col_x);
-        p.insert("left".into(), Value::from(snap(v.left_indent.min(most).max(-col_x))));
+        p.insert("left".into(), Value::from(v.left_indent.min(most).max(-col_x) - padding.0));
     }
     if moved(shown.first_line_indent, v.first_line_indent) {
-        p.insert("firstLine".into(), Value::from(snap(v.first_line_indent)));
+        p.insert("firstLine".into(), Value::from(v.first_line_indent));
     }
     if moved(shown.right_indent, v.right_indent) {
-        p.insert("right".into(), Value::from(snap(v.right_indent)));
+        p.insert("right".into(), Value::from(v.right_indent - padding.1));
     }
     (!p.is_empty()).then_some(Value::Object(p))
 }
 
+/// The page's margins as the ruler shows and clamps them. An exact (negative) top or bottom margin (#7107) counts at
+/// its size, where the layout puts the body's edge: it is shown there, and a drag of the opposite edge keeps an inch
+/// of text beside it, as `layout.margins` checks it. Only a moved edge is sent back ([`margin_params`]), so the exact
+/// margin stays exact unless it is the one dragged.
+pub(super) fn page_edges(sect: &wordcraft_doc::section::SectionProps) -> PageEdges {
+    let mut margins = Margins::uniform(0.0);
+    margins.top = f64::from(sect.margin_top.abs());
+    margins.bottom = f64::from(sect.margin_bottom.abs());
+    margins.left = f64::from(sect.margin_left);
+    margins.right = f64::from(sect.margin_right);
+    PageEdges::new(margins)
+}
+
 /// `layout.margins` params for the margins `v` moved from `shown`.
-fn margin_params(shown: &PageEdges, v: &PageEdges) -> Option<Value> {
+pub(super) fn margin_params(shown: &PageEdges, v: &PageEdges) -> Option<Value> {
     let (a, b) = (&shown.margins, &v.margins);
     let mut p = Map::new();
     for (key, was, now) in [("left", a.left, b.left), ("right", a.right, b.right), ("top", a.top, b.top), ("bottom", a.bottom, b.bottom)] {
@@ -367,14 +401,6 @@ pub(crate) fn text_area(app: &WordApp, layout: &DocLayout, page: usize) -> Optio
     let m = wordcraft_layout::cell_margins(&app.session.doc, app.session.doc.table(story, &tp)?, r, c);
     let (left, right) = (m[1].max(0.0), m[3].max(0.0));
     Some((b.x + left, (b.w - left - right).max(0.0)))
-}
-
-/// The caret row's cells on `page`, left to right.
-fn caret_row(app: &WordApp, layout: &DocLayout, page: usize) -> Vec<wordcraft_geom::Rect> {
-    let Some((_, r, _)) = app.session.sel.focus.path.cell() else { return Vec::new() };
-    let mut row: Vec<wordcraft_geom::Rect> = cells(app, layout, page).into_iter().filter(|(row, ..)| *row == r).map(|(.., b)| b).collect();
-    row.sort_by(|a, b| a.x.total_cmp(&b.x));
-    row
 }
 
 /// Each row of the caret's table on `page` with the cell its bottom is taken from: its shortest box, as a vertically
