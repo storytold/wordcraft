@@ -81,7 +81,7 @@ fn then(base: &Value, extra: Value) -> Value {
 }
 #[test]
 fn result_ids_name_the_objects_after_later_inserts_in_the_same_batch() {
-    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000002", "ReadWriteDocument");
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-00000000000f", "ReadWriteDocument");
     let mut s = session("Original");
     let r = ok(
         &mut s,
@@ -103,6 +103,23 @@ fn result_ids_name_the_objects_after_later_inserts_in_the_same_batch() {
     );
     assert_eq!(check[0]["text"], "X", "the first reply id still names X after Y was inserted at the start");
     assert_eq!(check[1]["text"], "Y");
+}
+
+#[test]
+fn settings_payload_ids_are_not_reconciled_with_later_edits() {
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000010", "ReadWriteDocument");
+    let mut s = session("Original");
+    ok(&mut s, &a, json!([{"op": "set", "path": [{"p": "settings"}], "prop": "id", "value": "p:0"}]));
+    let r = ok(
+        &mut s,
+        &a,
+        json!([
+            {"op": "load", "path": [{"p": "settings"}], "props": []},
+            {"op": "call", "path": body(), "method": "insertParagraph", "args": ["X", "Start"]},
+        ]),
+    );
+    assert_eq!(r[0]["id"], "p:0", "the saved payload is returned unchanged, not as a shifted paragraph id");
+    assert_eq!(r[1]["id"].as_str().unwrap().starts_with("p:"), true);
 }
 
 #[test]

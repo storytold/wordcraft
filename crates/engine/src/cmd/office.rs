@@ -151,6 +151,12 @@ fn current_id(id: &str, since: usize) -> String {
     })
 }
 
+/// A settings load returns the add-in's saved object verbatim, not a host object with an id to
+/// reconcile against later edits (#8297).
+fn is_settings_load(a: &Action) -> bool {
+    matches!(a, Action::Load { path, .. } if path.first().is_some_and(|s| matches!(s, Step::Prop { p } if p == "settings")))
+}
+
 /// Add-in settings, per open document and add-in, until they're saved in the file.
 fn settings_store() -> &'static std::sync::Mutex<HashMap<(u64, String), Value>> {
     static S: std::sync::LazyLock<std::sync::Mutex<HashMap<(u64, String), Value>>> = std::sync::LazyLock::new(Default::default);
@@ -221,6 +227,9 @@ pub(crate) fn run_actions(s: &mut Session, addin: &str, perm: Permission, action
     // name those objects in the committed document, so a client caching them writes to the right
     // object on its next sync (#8297).
     for (i, v) in results.iter_mut().enumerate() {
+        if is_settings_load(&actions[i]) {
+            continue;
+        }
         if let Some(id) = v.get("id").and_then(Value::as_str) {
             let current = current_id(id, i);
             if current != id {
