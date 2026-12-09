@@ -1083,6 +1083,39 @@ fn queued_save_as_stays_with_its_requesting_window() {
     assert_eq!(a.file_panel_owner(), None);
 }
 
+#[test]
+fn queued_insert_picture_answers_only_the_requesting_document() {
+    let (mut rig, app, files, second) = blank_beside_a_document();
+    let mut a = app.with_window_file_panels();
+    let first = a.windows.root_key();
+    assert_ne!(first, second);
+    assert_eq!(a.window_viewport(first), Some(ViewportId::ROOT));
+    assert!(a.window_viewport(second).is_some_and(|viewport| viewport != ViewportId::ROOT));
+
+    let picture = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 30, 30, 255])));
+    let png = wordcraft_geom::picture::encode_format(&picture, image::ImageFormat::Png).unwrap();
+    let count_objects = |a: &mut WordApp| a.session.run("arrange.selectionPane", &json!({})).unwrap().as_array().unwrap().len();
+
+    for (answer, expected) in [(Picked::Contents(vec![("picture.png".into(), png)]), 1), (Picked::Cancelled, 1)] {
+        assert!(a.enter_window(second));
+        a.run("insert.picture", json!({})).unwrap();
+        assert!(a.enter_window(first));
+        assert_eq!(a.file_panel_owner(), Some(second));
+        a.submit_file_panel(first);
+        assert!(files.pending_pick().is_none());
+        a.submit_file_panel(second);
+        assert!(files.answer(answer).is_some());
+
+        rig.frames(&mut a, 2);
+        assert_eq!(a.file_panel_owner(), None);
+        assert!(a.enter_window(first));
+        assert_eq!(text(&a), "First");
+        assert_eq!(count_objects(&mut a), 0);
+        assert!(a.enter_window(second));
+        assert_eq!(count_objects(&mut a), expected);
+    }
+}
+
 /// Each way of opening a file replaces an untouched blank document in its own window, even
 /// when the file arrives while another window draws: File › Open, ⌘O and the File page's
 /// Browse (an asynchronous dialog), the File page's and Start screen's recent list, and

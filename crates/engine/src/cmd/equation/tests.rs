@@ -198,17 +198,23 @@ fn nested_equation_boundary_conversion_and_failed_new_insert_are_atomic() {
     assert!(s.math.is_none());
 }
 
-#[test]
-fn nested_equation_lazy_materialization_checks_the_stored_tree() {
+fn lazy_nested_equation() -> (Session, Pos, Arg) {
     let mut s = session();
     s.run("insert.equation", &json!({"linear": "x"})).unwrap();
     let at = s.math.as_ref().unwrap().at.clone();
     let cached = format!("{}x{}", "■(".repeat(20), ")".repeat(20));
-    assert!(nesting_cost(&parse_linear(&cached)) > 32);
+    let materialized = parse_linear(&cached);
+    assert!(check_nesting(&[], &materialized, &at).is_err());
     let Some(InlineObject::Equation { math, linear, .. }) = s.doc.para_mut(at.story, &at.path).unwrap().object_at_mut(at.off) else { panic!() };
     // Older/imported equations can keep only their linear source until their first edit.
     math.nodes.clear();
-    *linear = cached.clone();
+    *linear = cached;
+    (s, at, materialized)
+}
+
+#[test]
+fn nested_equation_lazy_materialization_allows_display_changes_and_navigation() {
+    let (mut s, at, materialized) = lazy_nested_equation();
     let before = s.doc.clone();
     let caret = s.math.clone();
     let history = s.undo_labels();
@@ -218,9 +224,66 @@ fn nested_equation_lazy_materialization_checks_the_stored_tree() {
     assert_eq!(s.undo_labels(), history);
     // Materializing the cached text deepens nothing: property changes keep the same tree.
     s.run("equation.display", &json!({"value": false})).unwrap();
-    assert_eq!(nodes_of(&s, &at).unwrap(), parse_linear(&cached));
-    let Some(InlineObject::Equation { display, .. }) = s.doc.para_at(&at).unwrap().object_at(at.off) else { panic!() };
+    let Some(InlineObject::Equation { display, math, .. }) = s.doc.para_at(&at).unwrap().object_at(at.off) else { panic!() };
     assert!(!display);
+    assert_eq!(math.nodes, materialized);
+
+    let start = MathPos::default();
+    let end = MathPos::new(Vec::new(), me::units(&materialized));
+    assert_ne!(start, end);
+    s.run("equation.edit", &json!({"pos": start})).unwrap();
+    assert_eq!(s.math.as_ref().unwrap().pos, start);
+    let doc = s.doc.clone();
+    let rev = s.rev();
+    let history = s.undo_labels();
+    s.run("equation.move", &json!({"dir": "end"})).unwrap();
+    assert_eq!(s.math.as_ref().unwrap().pos, end);
+    s.run("equation.move", &json!({"dir": "home"})).unwrap();
+    assert_eq!(s.math.as_ref().unwrap().pos, start);
+    assert_eq!(s.doc, doc);
+    assert_eq!(s.rev(), rev);
+    assert_eq!(s.undo_labels(), history);
+}
+
+#[test]
+fn nested_equation_lazy_edits_allow_strictly_reducing_depth() {
+    let (mut s, at, materialized) = lazy_nested_equation();
+    let mut path = Vec::new();
+    let mut arg = &materialized;
+    while let Some(child) = arg.first().and_then(|node| me::child(node, 0)) {
+        path.push((0, 0));
+        arg = child;
+    }
+
+    let original = s.doc.clone();
+    let rev = s.rev();
+    let history = s.undo_labels();
+
+    let deep_caret = MathPos::new(path, 0);
+    let structure = json!({"id": "frac.stacked"});
+    let mut grown = materialized.clone();
+    me::insert_nodes(&mut grown, &deep_caret, nodes_from(&structure).unwrap());
+    assert!(nesting_cost(&grown) > nesting_cost(&materialized));
+    s.math.as_mut().unwrap().pos = deep_caret;
+    let caret = s.math.clone();
+    let selection = s.sel.clone();
+    let redo = s.can_redo();
+    assert!(s.run("equation.insertStructure", &structure).is_err());
+    assert_eq!(s.doc, original);
+    assert_eq!(s.math, caret);
+    assert_eq!(s.sel, selection);
+    assert_eq!(s.rev(), rev);
+    assert_eq!(s.undo_labels(), history);
+    assert_eq!(s.can_redo(), redo);
+
+    s.math.as_mut().unwrap().pos = MathPos::new(vec![(0, 0)], 0);
+    s.run("equation.structure", &json!({"action": "remove", "level": 0})).unwrap();
+    let reduced = nodes_of(&s, &at).unwrap();
+    assert!(nesting_cost(&reduced) < nesting_cost(&materialized));
+    assert!(check_nesting(&[], &reduced, &at).is_err(), "reduction must still leave the tree over budget");
+    assert!(to_linear(&reduced).contains('x'));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc, original);
 }
 
 #[test]

@@ -90,15 +90,26 @@ fn default_bindings(shortcut: &str) -> impl Iterator<Item = Binding> + '_ {
     shortcut.split(" / ").filter(|piece| !piece.is_empty()).filter_map(|piece| Binding::parse(piece).ok())
 }
 
-/// The page view's canvas zoom chords (Ctrl+=, Ctrl++, Ctrl+-, Ctrl+0, Ctrl+1) are Word's Subscript,
-/// Superscript, optional hyphen and paragraph spacing chords; the page zooms with Ctrl+wheel and the
-/// View tab, as the old app did, so the canvas's defaults are dropped and the app's bindings take the keys.
+/// The page view's canvas zoom and momentary-tool chords (Ctrl+=, Ctrl++, Ctrl+-, Ctrl+0, Ctrl+1,
+/// Space, Ctrl/Cmd+Space, Alt+Space) are Word's Subscript, Superscript, optional hyphen, paragraph
+/// spacing, typing and Clear Formatting (`format.resetChar`) chords; the page zooms with Ctrl+wheel
+/// and the View tab, as the old app did, so the canvas's defaults are dropped and the app's
+/// bindings take the keys.
 fn with_word_chords(catalog: AppCatalog) -> AppCatalog {
-    use craft::ui::canvas::ViewCommands;
+    use craft::ui::canvas::{MomentaryCommands, ViewCommands};
     use craft::ui::runtime::commands::CommandSet as _;
-    [ViewCommands::ZoomIn, ViewCommands::ZoomOut, ViewCommands::FitOnScreen, ViewCommands::ActualPixels]
-        .into_iter()
-        .fold(catalog, |catalog, command| catalog.replace_defaults(command.id(), Vec::new()))
+    [
+        ViewCommands::ZoomIn.id(),
+        ViewCommands::ZoomOut.id(),
+        ViewCommands::FitOnScreen.id(),
+        ViewCommands::ActualPixels.id(),
+        MomentaryCommands::Hand.id(),
+        MomentaryCommands::ZoomIn.id(),
+        MomentaryCommands::ZoomOut.id(),
+        MomentaryCommands::RotateView.id(),
+    ]
+    .into_iter()
+    .fold(catalog, |catalog, id| catalog.replace_defaults(id, Vec::new()))
 }
 
 /// Precomputed command references, translated hints, and last gate results for
