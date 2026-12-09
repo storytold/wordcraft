@@ -662,7 +662,10 @@ mod tests {
         let paper = form.paper.unwrap();
         let props = font_sample_props(&form, paper);
         let image = crate::previews::font_sample("Visible", &props, None, (300.0, 56.0, 1.0), paper, true).expect("renders");
-        assert!(image.pixels.iter().any(|pixel| pixel.r() > paper.0 && pixel.g() > paper.1 && pixel.b() > paper.2), "mapped Automatic text is visible against dark paper");
+        assert!(
+            image.pixels.iter().any(|pixel| pixel.r() > paper.0 && pixel.g() > paper.1 && pixel.b() > paper.2),
+            "mapped Automatic text is visible against dark paper"
+        );
     }
 
     #[test]

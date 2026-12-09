@@ -405,7 +405,9 @@ pub(crate) fn draw_vector(ctx: &mut RenderContext, v: &Vector, r: &kurbo::Rect, 
                 let c = transform.as_coeffs();
                 // Upright and not mirrored: the bitmap fills `rect`.
                 if c[1] == 0.0 && c[2] == 0.0 && c[0] > 0.0 && c[3] > 0.0 {
-                    ctx.set_paint_transform(Affine::translate((rect.x0 as f64, rect.y0 as f64)) * Affine::scale_non_uniform(rect.width() / pw, rect.height() / ph));
+                    ctx.set_paint_transform(
+                        Affine::translate((rect.x0 as f64, rect.y0 as f64)) * Affine::scale_non_uniform(rect.width() / pw, rect.height() / ph),
+                    );
                     ctx.fill_rect(&rect);
                 } else {
                     // A turned, skewed or mirrored bitmap: `transform` maps the unit square onto its place.

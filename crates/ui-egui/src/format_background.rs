@@ -537,9 +537,7 @@ fn settle_more_colors(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> 
             let same_draft = doc == Some(app.session.document_id()) && base == Some(app.background.base) && visit == Some(app.background.visit);
             let c = result.picked.color;
             let channel = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
-            if same_draft
-                && let Some(field) = DraftColor::from_key(key)
-            {
+            if same_draft && let Some(field) = DraftColor::from_key(key) {
                 field.set(&mut app.background.fill, Rgb(channel(c.r), channel(c.g), channel(c.b)));
             }
             Settle::Done
@@ -819,8 +817,7 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
                 let bytes: std::borrow::Cow<'_, [u8]> = if let Some(path) = path {
                     read_preview_file(path).map(std::borrow::Cow::Owned)
                 } else if let Some(media) = media {
-                    app
-                        .session
+                    app.session
                         .doc
                         .media
                         .get(media)
@@ -938,7 +935,8 @@ mod tests {
         // A fill pointing at a missing file caches its failed load. The write lands at the end
         // of one pass and is visible from the next, as the pane's own repaints do.
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("x")), Default::default());
-        app.background.fill = DraftFill::Picture { path: Some(key.clone()), media: None, data: None, data_key: None, fill_type: "frame".into(), transparency: 0.0 };
+        app.background.fill =
+            DraftFill::Picture { path: Some(key.clone()), media: None, data: None, data_key: None, fill_type: "frame".into(), transparency: 0.0 };
         let ctx = egui::Context::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             paint_picture_preview(&app, ui, ui.painter(), Rect::from_min_size(pos2(10.0, 10.0), vec2(40.0, 30.0)));
@@ -1001,13 +999,25 @@ mod tests {
         let junk_len = a.session.doc.media.get("junk.png").map_or(0, |b| b.len());
         let good = format!("media:{doc_id}:good.png:{good_len}");
         let junk = format!("media:{doc_id}:junk.png:{junk_len}");
-        a.background.fill =
-            DraftFill::Picture { path: None, media: Some("good.png".into()), data: None, data_key: None, fill_type: "frame".into(), transparency: 0.0 };
+        a.background.fill = DraftFill::Picture {
+            path: None,
+            media: Some("good.png".into()),
+            data: None,
+            data_key: None,
+            fill_type: "frame".into(),
+            transparency: 0.0,
+        };
         frame(&ctx, &a);
         assert!(matches!(entry(&ctx, &good), Some(Some(_))), "the decoded picture is cached");
         // An unreadable one caches its failure, so it isn't decoded every frame.
-        a.background.fill =
-            DraftFill::Picture { path: None, media: Some("junk.png".into()), data: None, data_key: None, fill_type: "frame".into(), transparency: 0.0 };
+        a.background.fill = DraftFill::Picture {
+            path: None,
+            media: Some("junk.png".into()),
+            data: None,
+            data_key: None,
+            fill_type: "frame".into(),
+            transparency: 0.0,
+        };
         frame(&ctx, &a);
         assert!(matches!(entry(&ctx, &junk), Some(None)), "the failed load is cached");
         frame(&ctx, &a);

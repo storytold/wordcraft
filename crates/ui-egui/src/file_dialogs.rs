@@ -187,6 +187,10 @@ impl WordApp {
                 pick.document != self.session.document_id()
                     || pick.fill != crate::format_background::fill_fingerprint(&self.session.doc)
                     || pick.visit != self.background.visit
+                    // Close forgets the draft but keeps the visit counter. A queued reopen can
+                    // therefore restore the pane before this answer is polled, and the old pick
+                    // would land in the new visit's draft.
+                    || !self.session.view.format_background_pane
             });
             if stale {
                 return Some(self.finish_pick(d.after, None, background));
@@ -763,6 +767,26 @@ mod picture_dispatch_tests {
             "the picked picture is the draft"
         );
     }
+    /// A pick answered after Close must not populate a pane reopened in the same frame: the visit
+    /// counter survives `forget`, so only the pane's open state can reject it.
+    #[test]
+    fn a_background_picture_picked_after_close_is_dropped_even_if_the_pane_reopens() {
+        let (mut app, files) = held_app();
+        app.session.view.format_background_pane = true;
+        app.pick_background_picture();
+        let png = crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap();
+        files.answer(Picked::Contents(vec![("picked.png".into(), png)]));
+        app.session.view.format_background_pane = false;
+        crate::format_background::forget(&mut app);
+        // The control request to reopen is queued behind the answer in this frame.
+        app.session.view.format_background_pane = true;
+        let before = app.background.fill.clone();
+        let visit = app.background.visit;
+        let result = app.poll_file_dialog().expect("the answer is handled");
+        assert!(result.is_ok(), "a closed-pane pick is finished cleanly: {result:?}");
+        assert_eq!(app.background.fill, before, "the stale pick did not become the reopened pane's draft");
+        assert_eq!(app.background.visit, visit, "reopening has not happened yet");
+    }
 
     /// The pane's picture draft with these settings.
     fn picture_fill(path: &str, fill_type: &str, transparency: f32) -> crate::format_background::DraftFill {
@@ -805,7 +829,11 @@ mod picture_dispatch_tests {
             let crate::format_background::DraftFill::Picture { fill_type, transparency, .. } = app.background.fill else {
                 panic!("the pick is the draft: {:?}", app.background.fill)
             };
-            assert_eq!((fill_type.as_str(), transparency), ("tile", 0.4), "the origin document's settings, not the other document's (bytes: {bytes})");
+            assert_eq!(
+                (fill_type.as_str(), transparency),
+                ("tile", 0.4),
+                "the origin document's settings, not the other document's (bytes: {bytes})"
+            );
             assert_eq!(app.background.doc, origin, "the draft is bound to the origin document (bytes: {bytes})");
         }
     }
