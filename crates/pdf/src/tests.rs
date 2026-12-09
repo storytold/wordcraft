@@ -1410,6 +1410,32 @@ fn decorative_pictures_are_artifacts_not_figures() {
     }
 }
 
+#[test]
+fn margin_line_numbers_are_drawn_without_entering_the_tag_tree() {
+    use hayro_syntax::object::{Array, Dict, Name};
+    use wordcraft_doc::section::LineNumbering;
+
+    fn paragraph_count(dict: &Dict<'_>) -> usize {
+        let is_paragraph = usize::from(dict.get::<Name<'_>>(b"S").is_some_and(|name| name.as_str() == "P"));
+        let children = if let Some(kids) = dict.get::<Array<'_>>(b"K") {
+            kids.iter::<Dict<'_>>().map(|kid| paragraph_count(&kid)).sum()
+        } else {
+            dict.get::<Dict<'_>>(b"K").map_or(0, |kid| paragraph_count(&kid))
+        };
+        is_paragraph + children
+    }
+
+    let mut doc = Document::from_text("Opening paragraph\nFollowing paragraph");
+    doc.last_section.line_numbers = Some(LineNumbering { start: 71, ..Default::default() });
+    let bytes = export(&doc, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap();
+    let drawn = extract_text(&bytes).concat();
+    assert!(drawn.contains("71") && drawn.contains("72"), "both margin numbers still draw: {drawn}");
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
+    let tree = catalog.get::<Dict<'_>>(b"StructTreeRoot").unwrap();
+    assert_eq!(paragraph_count(&tree), doc.body.len(), "only the document's paragraphs enter the structure tree");
+}
+
 /// #5534 review: a floating picture or text box in front of the text is drawn after the shaded
 /// paragraph below its anchor, so the shading doesn't cover it, but a tagged PDF still reads it
 /// (the picture's Figure, the box's paragraph) right after its anchor paragraph, not after the
