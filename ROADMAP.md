@@ -165,6 +165,7 @@ Ranked, to beta (detail and remaining milestones in [docs/roadmap.md](docs/roadm
 
 ## Progress log
 
+- 2026-11-23: Vertical text: symbols that Unicode stands upright in vertical text (vertical orientation `U` or `Tu`, UAX #50, Unicode 18.0), such as ▲ ★ ※ ① Ⅳ ℃ and emoji, stand upright in a top-to-bottom section instead of lying with the line like Latin letters (#6059). Which characters stand is now taken from `VerticalOrientation.txt` rather than a hand list of East Asian blocks; the Latin-1 signs (§ © × ÷) and private-use characters keep turning with the line.
 - 2026-11-21: Applying a linked style to part of one paragraph uses its character style on the selected text (#7259).
 
 - 2026-11-17: Typing: a haraka (or a Hebrew point, an accent) typed after a letter of reopened right-to-left text joins the letter's run, so the font places it on the letter instead of beside it (#6766). Readiness unchanged.
@@ -1050,6 +1051,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-23 | trivial | Progress log: symbols that Unicode stands upright (▲ ※ ①) stand upright in vertical text (#6059) |
 | 2026-11-18 | trivial | Progress log: at-least spacing, a line of only pictures takes no descent below them |
 | 2026-10-28 | trivial | Equation editing refuses excessive nesting with atomic command failure; empty slots, native matrix/list arrays and table context count (#3618). |
 | 2026-11-04 | trivial | Explicit list IDs must be non-negative 32-bit JSON integers; malformed IDs no longer select, create or change another list (#5517). Omitted defaults, valid IDs and readiness estimates unchanged |
