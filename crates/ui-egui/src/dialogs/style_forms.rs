@@ -172,8 +172,9 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
     Field::new(label(tl!("Name:"))).show(ui, |ui, _| TextField::new(label(tl!("Name:")), Bind::bound(&mut form.name)).show(ui));
     let actions = [label(tl!("Add Font…"))];
     Field::new(label(tl!("Font:"))).show(ui, |ui, _| {
-        let out =
+        let mut out =
             crate::widgets::font_picker(label(tl!("Font:")), Bind::bound(&mut form.font), catalog, Bind::bound(settings), &actions, None).show(ui);
+        crate::widgets::font_box::name_picked_face(&mut out, &mut form.font, catalog);
         if out.action == Some(0) {
             requests.push(Request::AddFont);
         }
