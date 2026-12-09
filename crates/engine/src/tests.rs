@@ -3218,6 +3218,63 @@ fn paste_contrast_edge_cases_match_layout_and_selection_deletion() {
     run(&mut s, "edit.paste", json!({"text": "Dark", "html": r#"<span style="color:#1a1a2e">Dark</span>"#}));
     let t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
     assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color, Some(TextColor::Rgb(Rgb(0x1a, 0x1a, 0x2e))));
+
+    // 7. No-fill text box anchored inside a black-filled table cell inherits cell shading as background.
+    let mut s = self::s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    s.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().rows[0].cells[0].props.shading = Some(Rgb::BLACK);
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
+    let tb_in_cell = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    {
+        let t = s.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut t.rows[0].cells[0].blocks[0]) {
+            for obj in &mut p.objects {
+                if let wordcraft_doc::para::InlineObject::Shape { story: Some(id), fill, .. } = obj
+                    && *id == tb_in_cell
+                {
+                    *fill = None;
+                }
+            }
+        }
+    }
+    run(&mut s, "caret.set", json!({"pos": {"story": {"part": tb_in_cell}, "path": [0], "off": 0}}));
+    run(&mut s, "edit.paste", json!({"text": "InCell", "html": r#"<span style="color:#ffffff">InCell</span>"#}));
+    let tb_para = s.doc.para(wordcraft_doc::StoryRef::Part(tb_in_cell), &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(tb_para.props_of_char(0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+
+    // 8. Destination paragraph style with white underline_color gets a readable dark override on paste.
+    let mut s = self::s();
+    let mut white_ul_style =
+        Style { id: "WhiteUl".into(), name: "WhiteUl".into(), kind: StyleKind::Paragraph, based_on: Some("Normal".into()), ..Default::default() };
+    white_ul_style.chr.underline_color = Some(Rgb::WHITE);
+    std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(white_ul_style);
+    s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("WhiteUl".into());
+    run(&mut s, "edit.paste", json!({"text": "UL", "html": r#"<span style="text-decoration:underline">UL</span>"#}));
+    let ul = props_at(&s, 0).underline_color;
+    assert_eq!(ul, Some(Rgb::BLACK), "inherited white underline color must be overridden to black: {ul:?}");
+
+    // 9. Paste as Nested Table at MAX_TABLE_DEPTH flattens the table before contrast normalization.
+    let mut s = self::s();
+    let max_depth = wordcraft_doc::table::MAX_TABLE_DEPTH;
+    for depth in 0..max_depth {
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+        let path: Vec<usize> = std::iter::repeat_n([0usize, 0, 0], depth + 1).flatten().chain([0]).collect();
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": path, "off": 0}}));
+    }
+    run(
+        &mut s,
+        "edit.pasteNestedTable",
+        json!({
+            "text": "Deep",
+            "html": r#"<table><tr><td style="background-color:#000000;color:#ffffff">Deep</td></tr></table>"#,
+        }),
+    );
+    let mut leaf = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    for _ in 0..max_depth - 1 {
+        leaf = leaf.rows[0].cells[0].blocks[0].as_table().unwrap();
+    }
+    let flat_p = leaf.rows[0].cells[0].blocks[0].as_para().unwrap();
+    assert_eq!(flat_p.props_of_char(0).color, None, "flattened cell text on white page clears white color");
 }
 
 /// A CF_HTML ("HTML Format") clipboard payload around `html`, with the byte offsets Windows writes.

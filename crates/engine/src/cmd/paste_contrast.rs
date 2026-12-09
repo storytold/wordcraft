@@ -129,6 +129,7 @@ fn find_text_box_in_object(object: &InlineObject, target_id: u32, page: Option<R
 }
 
 fn find_text_box_in_blocks(
+    doc: &Document,
     blocks: &[Arc<Block>],
     target_id: u32,
     page: Option<Rgb>,
@@ -147,9 +148,11 @@ fn find_text_box_in_blocks(
                 }
             }
             Block::Table(t) => {
-                for row in &t.rows {
-                    for cell in &row.cells {
-                        find_text_box_in_blocks(&cell.blocks, target_id, page, auto_color, depth + 1, found);
+                let look = wordcraft_layout::CellLook::new(doc, t);
+                for (ri, row) in t.rows.iter().enumerate() {
+                    for (ci, cell) in row.cells.iter().enumerate() {
+                        let cell_bg = if cell.props.picture.is_some() { None } else { look.fill(ri, ci).or(page) };
+                        find_text_box_in_blocks(doc, &cell.blocks, target_id, cell_bg, auto_color, depth + 1, found);
                     }
                 }
             }
@@ -159,10 +162,10 @@ fn find_text_box_in_blocks(
 
 fn find_text_box_bg(doc: &Document, id: u32, page: Option<Rgb>, auto_color: Option<Rgb>) -> Option<Option<Rgb>> {
     let mut found = None;
-    find_text_box_in_blocks(&doc.body, id, page, auto_color, 0, &mut found);
+    find_text_box_in_blocks(doc, &doc.body, id, page, auto_color, 0, &mut found);
     for (pid, p) in &doc.parts {
         if *pid != id {
-            find_text_box_in_blocks(&p.blocks, id, page, auto_color, 0, &mut found);
+            find_text_box_in_blocks(doc, &p.blocks, id, page, auto_color, 0, &mut found);
         }
     }
     found
@@ -255,10 +258,16 @@ fn normalize_para(
             };
             changed = true;
         }
-        if let Some(uc) = run.props.underline_color
+        if let Some(uc) = rc.underline_color
             && is_unreadable(uc, bg)
         {
-            run.props.underline_color = None;
+            let mut cleared = run.props.clone();
+            cleared.underline_color = None;
+            let fb = styles.resolve_char_in(para_style, table_chr, &cleared).underline_color;
+            run.props.underline_color = match fb {
+                Some(fb) if is_unreadable(fb, bg) => Some(contrasting_color(bg)),
+                _ => None,
+            };
             changed = true;
         }
     }
@@ -346,6 +355,7 @@ fn normalize_table(doc: &Document, t: &mut Table, enclosing_bg: Option<Rgb>, sto
 /// post-deletion position `at`. Mirrors `Document::insert_fragment`'s shading inheritance on the
 /// first block.
 pub(super) fn normalize_fragment(doc: &Document, at: &Pos, frag: &mut Fragment) {
+    wordcraft_doc::edit::fit_fragment_tables(at, frag);
     let story_bg = story_background(doc, at.story);
     let story_auto = story_auto_color(doc, at.story);
     let dest_enclosing_bg = enclosing_background(doc, at.story, &at.path);
@@ -397,9 +407,11 @@ pub(super) fn normalize_fragment(doc: &Document, at: &Pos, frag: &mut Fragment) 
                         }
                     }
                     Block::Table(t) => {
-                        for row in &t.rows {
-                            for cell in &row.cells {
-                                find_text_box_in_blocks(&cell.blocks, id, page, auto_color, 1, &mut found);
+                        let look = wordcraft_layout::CellLook::new(doc, t);
+                        for (ri, row) in t.rows.iter().enumerate() {
+                            for (ci, cell) in row.cells.iter().enumerate() {
+                                let cell_bg = if cell.props.picture.is_some() { None } else { look.fill(ri, ci).or(page) };
+                                find_text_box_in_blocks(doc, &cell.blocks, id, cell_bg, auto_color, 1, &mut found);
                             }
                         }
                     }

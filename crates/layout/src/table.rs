@@ -2,6 +2,8 @@
 //! table-style conditional formatting. Rows are laid out as free-standing boxes; pagination
 //! moves whole rows or splits them between lines (`split_row`).
 
+use std::cell::Cell;
+
 use wordcraft_doc::numbering::Counters;
 use wordcraft_doc::props::{Align, Border, Borders, HeightRule, Rgb, TextDirection, VAlign, VMerge};
 use wordcraft_doc::styles::{PartSet, TablePart, TableStyleProps};
@@ -454,19 +456,24 @@ pub fn cell_fill(doc: &wordcraft_doc::Document, t: &Table, ri: usize, ci: usize)
 pub struct CellLook<'a> {
     t: &'a Table,
     style: Option<TableStyleProps>,
-    ncols: usize,
+    ncols: Cell<Option<usize>>,
 }
 
 impl<'a> CellLook<'a> {
     pub fn new(doc: &wordcraft_doc::Document, t: &'a Table) -> Self {
         let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
-        CellLook { t, style, ncols: grid_cols(t).max(1) }
+        CellLook { t, style, ncols: Cell::new(None) }
     }
 
     fn region(&self, ri: usize, ci: usize) -> Option<Region> {
         let cell = self.t.rows.get(ri)?.cells.get(ci)?;
         let st = self.style.as_ref()?;
-        Some(region_of(self.t, Some(st), ri, self.t.grid_col(ri, ci), cell.span(), self.ncols))
+        let ncols = self.ncols.get().unwrap_or_else(|| {
+            let ncols = grid_cols(self.t).max(1);
+            self.ncols.set(Some(ncols));
+            ncols
+        });
+        Some(region_of(self.t, Some(st), ri, self.t.grid_col(ri, ci), cell.span(), ncols))
     }
 
     /// Background fill colour of cell `ci` of row `ri`, matching the fill passed to `Placed::Fill`.
