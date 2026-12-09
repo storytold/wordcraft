@@ -1281,6 +1281,12 @@ fn retaining_a_metafile_placement_does_not_evict_another_parsed_drawing() {
     assert!(Arc::ptr_eq(&first, &vector_for(&cache, &doc, &first_key).expect("first drawing is still cached")));
     assert!(Arc::ptr_eq(&second, &vector_for(&cache, &doc, &second_key).expect("second drawing is still cached")));
     assert_eq!(lock(&cache).bytes, CACHE_BYTES);
+
+    doc.media.remove(&second_key);
+    let placed = placed_for(&cache, &doc, &first_key, &first, &frame, &[0.0; 4]);
+    let drawn_again = placed_for(&cache, &doc, &first_key, &first, &frame, &[0.0; 4]);
+    assert!(Arc::ptr_eq(&placed, &drawn_again), "a dropped source must not crowd out a live placement");
+    assert!(lock(&cache).bytes < CACHE_BYTES);
 }
 
 #[test]

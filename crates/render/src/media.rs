@@ -354,6 +354,10 @@ pub(crate) fn placed_for(
         }
         let parsed = vector.bytes();
         let total = parsed.saturating_add(bytes);
+        let Some(previous) = cache.map.get(key).map(|entry| entry.size) else { return false };
+        if (cache.bytes - previous).saturating_add(total) > CACHE_BYTES {
+            cache.prune_dead();
+        }
         let Some(entry) = cache.map.get_mut(key) else { return false };
         let other_bytes = cache.bytes - entry.size;
         let fits = other_bytes.saturating_add(total) <= CACHE_BYTES;
