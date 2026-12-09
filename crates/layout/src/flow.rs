@@ -410,6 +410,9 @@ impl<'a> Flow<'a> {
         let space_before = ctx.doc.styles.resolve_para(&p.props).space_before;
         let excl_mark = pb.excl.len();
         let guess = pb.y + space_before;
+        if starts_chain(ctx, p, block) {
+            ctx.chain_start = Some((block, ctx.counters.clone()));
+        }
         let label = ctx.next_label(p);
         let eq_start = ctx.eq_count;
         let (float_rects, pl, rel, late) =
@@ -1422,12 +1425,22 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, prev: PrevGap, new_p
 /// chain is taken not to fit.
 const MAX_CHAIN: usize = 512;
 
+/// Whether `pl`, the layout of `p`, ends in a page break followed by its paragraph mark alone
+/// on a line: that mark stays with the break, on the page before it.
+fn ends_in_break_mark(p: &Paragraph, pl: &para::ParaLayout) -> bool {
+    pl.lines.len() >= 2
+        && pl
+            .lines
+            .get(pl.lines.len() - 2)
+            .is_some_and(|line| line.end == LineEnd::PageBreak && pl.lines.last().is_some_and(|mark| only_markers(p, mark.start..mark.stop)))
+}
+
 /// The room the paragraphs from `first` on need on the page: each kept with the next in full
 /// (the first `full` of them; after that one counts as not kept), then enough of the paragraph
 /// ending the chain to start there (see [`next_first_line`]). Uses placement-equivalent spacing:
 /// `prev` settles the gap into `first`, or `None` measures `first` at the top of a fresh page
 /// (dropping positive `space_before`, matching [`Flow::keep_together`]). The chain ends early at a
-/// paragraph that starts a new page and (with `new_page`)
+/// paragraph that starts a new page, after one that ends in a page break, and (with `new_page`)
 /// at the paragraph closing the section. Stops adding once past `limit`. `None` when `full` kept
 /// paragraphs were not enough to reach the chain's end and `full` is [`MAX_CHAIN`].
 fn chain_room(
@@ -1470,6 +1483,11 @@ fn chain_room(
                 // The paragraph closing the section, when the next section starts a new page, keeps
                 // with nothing on this page (Word ignores its Keep with next).
                 let kept = pl.rp.keep_next && !(new_page && p.section.is_some());
+                // One ending in a page break and its mark: nothing after it is on this page, and
+                // it has no bottom border or space after here (`Flow::keep_together`).
+                if kept && ends_in_break_mark(p, &pl) {
+                    return Some(total + gap + top + pl.height);
+                }
                 if kept && n < full {
                     let bottom = if joined(ctx.doc, &ctx.doc.body, block, Some(block + 1), None) { 0.0 } else { own.bottom };
                     total += gap + top + pl.height + bottom;
@@ -1529,23 +1547,41 @@ fn chain_room(
 
 /// Whether the whole keep-with-next chain `block` is in, from the paragraph that starts it, needs
 /// more than `room`: then it cannot be kept on one page, and Word lays it out from where it is
-/// and breaks it at the page bottom rather than carrying its tail over (#6593).
+/// and breaks it at the page bottom rather than carrying its tail over (#6593). The chain is
+/// measured with the list counters as they stood at its start ([`Ctx::chain_start`]), so its
+/// labels are the ones it was placed with.
 fn chain_overflows(ctx: &mut Ctx, block: usize, width: f32, new_page: bool, room: f32) -> bool {
     let mut start = block;
     for _ in 0..MAX_CHAIN {
-        let starts_page = ctx.doc.body.get(start).and_then(|b| b.as_para()).is_some_and(|p| ctx.doc.styles.resolve_para(&p.props).page_break_before);
-        let kept_before = start
-            .checked_sub(1)
-            .and_then(|i| ctx.doc.body.get(i))
-            .and_then(|b| b.as_para())
-            .is_some_and(|p| ctx.doc.styles.resolve_para(&p.props).keep_next);
-        if starts_page || !kept_before {
-            let mut counters = ctx.counters.clone();
+        if chain_starts_at(ctx, start) {
+            let mut counters = match &ctx.chain_start {
+                Some((at, counters)) if *at == start => counters.clone(),
+                _ => ctx.counters.clone(),
+            };
             return chain_room(ctx, start, width, None, new_page, &mut counters, (MAX_CHAIN, room + 0.01)).is_none_or(|h| h > room + 0.01);
         }
         start -= 1;
     }
     true
+}
+
+/// Whether a keep-with-next chain that body block `block` is in starts there: it starts a new
+/// page, or the paragraph before it is not kept with the next.
+fn chain_starts_at(ctx: &Ctx, block: usize) -> bool {
+    let starts_page = ctx.doc.body.get(block).and_then(|b| b.as_para()).is_some_and(|p| ctx.doc.styles.resolve_para(&p.props).page_break_before);
+    let kept_before = block
+        .checked_sub(1)
+        .and_then(|i| ctx.doc.body.get(i))
+        .and_then(|b| b.as_para())
+        .is_some_and(|p| ctx.doc.styles.resolve_para(&p.props).keep_next);
+    starts_page || !kept_before
+}
+
+/// Whether body paragraph `p`, at `block`, starts a keep-with-next chain.
+fn starts_chain(ctx: &Ctx, p: &Paragraph, block: usize) -> bool {
+    ctx.doc.styles.resolve_para(&p.props).keep_next
+        && ctx.doc.body.get(block).is_some_and(|b| b.as_para().is_some_and(|q| std::ptr::eq(q, p)))
+        && chain_starts_at(ctx, block)
 }
 
 /// `p` laid out at `width` ahead of placing it, from the cache when it can be.

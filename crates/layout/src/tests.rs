@@ -21907,6 +21907,42 @@ fn keep_with_next_chain_longer_than_the_look_ahead_moves_whole() {
     assert!(pages(60.0, true)[1..].iter().all(|&page| page == 1), "a tall filler takes the whole chain over");
 }
 
+/// A keep-with-next chain ends at a kept paragraph that ends in a page break: what follows the
+/// break is on the next page, and the paragraph's space after is not laid out above it here, so
+/// neither takes room from the chain on this page (#6593 review). Counting them moved the chain's
+/// first paragraph to the next page although the chain up to the break fitted.
+#[test]
+fn keep_with_next_chain_ends_at_a_page_break_in_a_kept_paragraph() {
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    // Pages of the filler, the kept paragraph, the kept paragraph ending in a page break and the
+    // paragraph after the break.
+    let pages = |after: f32| -> Vec<usize> {
+        let mut d = Document::new();
+        d.last_section.margin_top = 50.0;
+        d.last_section.margin_bottom = 50.0;
+        d.last_section.page_h = 280.0; // 180 pt of room below the top margin
+        let para = |text: &str, props: ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = props;
+            wordcraft_doc::para_block(x)
+        };
+        let plain =
+            |h: f32| ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(h)), ..Default::default() };
+        let kept = ParaProps { keep_next: Some(true), ..plain(10.0) };
+        d.body = vec![
+            para("Filler", plain(100.0)),
+            para("Kept", kept.clone()),
+            para(&format!("Break{}", wordcraft_doc::para::PAGE_BREAK), ParaProps { space_after: Some(after), ..kept }),
+            para("After the break", plain(10.0)),
+        ];
+        let l = lay(&d);
+        (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect()
+    };
+    assert_eq!(pages(0.0), vec![0, 0, 0, 1], "the chain up to the break fits below the filler");
+    assert_eq!(pages(60.0), pages(0.0), "the space after the break's paragraph takes no room here");
+}
+
 /// #6567: when a wrapping float (such as a page-tall `wrapTopAndBottom` frame) pushes its anchor
 /// paragraph's first line to the bottom of the page, sibling paragraph-relative floats with
 /// negative vertical offsets are measured from the displaced paragraph line rather than placed
