@@ -8704,9 +8704,20 @@ fn html_pictures_that_cannot_be_loaded_are_warned_about() {
     let root = scratch_dir("html-img-warn");
     std::fs::create_dir_all(root.join("site")).unwrap();
     std::fs::write(root.join("outside.png"), tiny_png()).unwrap();
+    // Read, but not a picture the importer takes, so it would be dropped unsaid.
+    std::fs::write(root.join("site/notes.txt"), "not a picture").unwrap();
+    std::fs::write(root.join("site/chart.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#).unwrap();
     let (outside_abs, outside_uri) = html_srcs(&root.join("outside.png"));
-    let srcs =
-        ["missing.png", "https://example.com/chart.png", "//example.com/chart.png", "file://example.com/chart.png", &outside_abs, &outside_uri];
+    let srcs = [
+        "missing.png",
+        "https://example.com/chart.png",
+        "//example.com/chart.png",
+        "file://example.com/chart.png",
+        &outside_abs,
+        &outside_uri,
+        "notes.txt",
+        "chart.svg",
+    ];
     let html: String = srcs.iter().map(|s| format!(r#"<p><img src="{s}"></p>"#)).collect();
     std::fs::write(root.join("site/page.html"), html).unwrap();
     let mut warnings = Vec::new();

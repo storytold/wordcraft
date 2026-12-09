@@ -603,9 +603,14 @@ impl LocalImages {
     }
 
     /// Bytes of the file `src` names, or `None` (noted in [`LocalImages::skipped`]) when it isn't
-    /// a regular file inside the folder, is too large, or the budget is spent.
+    /// a regular file inside the folder, is too large, the budget is spent, or it isn't a picture
+    /// format the importer takes (it would drop the bytes without a word).
     pub(crate) fn load(&self, src: &str) -> Option<std::sync::Arc<Vec<u8>>> {
-        self.read(src).map_err(|why| self.skip(src, why)).ok()
+        let data = self.read(src).and_then(|data| match wordcraft_formats::model::sniff_image(&data) {
+            Some(_) => Ok(data),
+            None => Err("it is not a PNG, JPEG, GIF, BMP or WebP picture"),
+        });
+        data.map_err(|why| self.skip(src, why)).ok()
     }
 
     /// The sources that weren't loaded, each once, as warnings to show.
