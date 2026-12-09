@@ -101,64 +101,6 @@ impl Ligatures {
     }
 }
 
-/// A theme font slot (ST_Theme, ISO/IEC 29500-1 §17.18.96): which of the theme's major
-/// (headings) or minor (body) fonts, for which script. One byte, where a string took 24 in every
-/// `CharProps`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ThemeFont {
-    MajorEastAsia,
-    MajorBidi,
-    MajorAscii,
-    MajorHAnsi,
-    MinorEastAsia,
-    MinorBidi,
-    MinorAscii,
-    MinorHAnsi,
-}
-
-impl ThemeFont {
-    const ALL: [ThemeFont; 8] = [
-        ThemeFont::MajorEastAsia,
-        ThemeFont::MajorBidi,
-        ThemeFont::MajorAscii,
-        ThemeFont::MajorHAnsi,
-        ThemeFont::MinorEastAsia,
-        ThemeFont::MinorBidi,
-        ThemeFont::MinorAscii,
-        ThemeFont::MinorHAnsi,
-    ];
-
-    /// The slot's OOXML name (`minorHAnsi`…).
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ThemeFont::MajorEastAsia => "majorEastAsia",
-            ThemeFont::MajorBidi => "majorBidi",
-            ThemeFont::MajorAscii => "majorAscii",
-            ThemeFont::MajorHAnsi => "majorHAnsi",
-            ThemeFont::MinorEastAsia => "minorEastAsia",
-            ThemeFont::MinorBidi => "minorBidi",
-            ThemeFont::MinorAscii => "minorAscii",
-            ThemeFont::MinorHAnsi => "minorHAnsi",
-        }
-    }
-
-    /// The slot named `s` (`None` for any other value).
-    pub fn parse(s: &str) -> Option<ThemeFont> {
-        ThemeFont::ALL.into_iter().find(|t| t.as_str() == s)
-    }
-
-    /// Whether the slot picks one of the theme's major (heading) fonts.
-    pub fn is_major(self) -> bool {
-        matches!(self, ThemeFont::MajorEastAsia | ThemeFont::MajorBidi | ThemeFont::MajorAscii | ThemeFont::MajorHAnsi)
-    }
-
-    /// Whether the slot is one of Latin text's (`w:asciiTheme`, `w:hAnsiTheme`).
-    pub fn is_latin(self) -> bool {
-        matches!(self, ThemeFont::MajorAscii | ThemeFont::MajorHAnsi | ThemeFont::MinorAscii | ThemeFont::MinorHAnsi)
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum VertAlign {
@@ -293,14 +235,6 @@ pub struct CharProps {
     pub style: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font: Option<String>,
-    /// The theme font slots `font` came from (`w:rFonts/@w:asciiTheme`, `@w:hAnsiTheme`:
-    /// `minorHAnsi`, `majorAscii`…), kept so saving writes them back and the text keeps following
-    /// the theme's fonts in Word. Layout reads `font` only. Saving writes a slot only while it
-    /// still names `font` in the document's theme, so a font chosen later is never hidden by it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub font_ascii_theme: Option<ThemeFont>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub font_hansi_theme: Option<ThemeFont>,
     /// The symbol's own font (OOXML `w:sym/@w:font`, ECMA-376 §17.3.3.30), set on a symbol
     /// character from a `w:sym` or Insert › Symbol: it is shown in this font whatever `font` is,
     /// so changing the text's font keeps the symbol. `None` = the run's font.
@@ -396,15 +330,23 @@ pub struct CharProps {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_ea: Option<String>,
     /// The theme font slot of the East Asian font (`w:rFonts/@w:eastAsiaTheme`: `minorEastAsia`,
-    /// `majorEastAsia`…), kept so saving writes it back. Word picks the East Asian font through it
-    /// (over `font_ea`); losing it changes which font Word uses for CJK and East Asian punctuation,
-    /// and so the line breaks. Layout doesn't read it: `font_ea` and inheritance decide there.
+    /// `majorEastAsia`…), taking precedence over `font_ea` when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_ea_theme: Option<ThemeFont>,
     /// The theme font slot of the complex-script font (`w:rFonts/@w:cstheme`: `minorBidi`…), kept
     /// so saving writes it back, like `font_ea_theme`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_cs_theme: Option<ThemeFont>,
+    /// Beside the other slots, not `font`, so the fields before them keep their places in the
+    /// positional form of the properties.
+    /// The theme font slots `font` came from (`w:rFonts/@w:asciiTheme`, `@w:hAnsiTheme`:
+    /// `minorHAnsi`, `majorAscii`…), kept so saving writes them back and the text keeps following
+    /// the theme's fonts in Word. Layout reads `font` only. Saving writes a slot only while it
+    /// still names `font` in the document's theme, so a font chosen later is never hidden by it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_ascii_theme: Option<ThemeFont>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_hansi_theme: Option<ThemeFont>,
     /// Complex-script size, points (`w:szCs`). `None` leaves the inherited value unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_cs: Option<f32>,
@@ -523,6 +465,62 @@ impl CombineBrackets {
     /// The value for `s`, `None` for one the schema doesn't have.
     pub fn from_ooxml(s: &str) -> Option<CombineBrackets> {
         CombineBrackets::ALL.into_iter().find(|b| b.ooxml() == s)
+    }
+}
+
+/// A theme font slot in `w:rFonts` (`ST_Theme`, ECMA-376 §17.18.96).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemeFont {
+    MajorEastAsia,
+    MajorBidi,
+    MajorAscii,
+    MajorHAnsi,
+    MinorEastAsia,
+    MinorBidi,
+    MinorAscii,
+    MinorHAnsi,
+}
+
+impl ThemeFont {
+    const ALL: [ThemeFont; 8] = [
+        ThemeFont::MajorEastAsia,
+        ThemeFont::MajorBidi,
+        ThemeFont::MajorAscii,
+        ThemeFont::MajorHAnsi,
+        ThemeFont::MinorEastAsia,
+        ThemeFont::MinorBidi,
+        ThemeFont::MinorAscii,
+        ThemeFont::MinorHAnsi,
+    ];
+
+    /// The OOXML `ST_Theme` value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeFont::MajorEastAsia => "majorEastAsia",
+            ThemeFont::MajorBidi => "majorBidi",
+            ThemeFont::MajorAscii => "majorAscii",
+            ThemeFont::MajorHAnsi => "majorHAnsi",
+            ThemeFont::MinorEastAsia => "minorEastAsia",
+            ThemeFont::MinorBidi => "minorBidi",
+            ThemeFont::MinorAscii => "minorAscii",
+            ThemeFont::MinorHAnsi => "minorHAnsi",
+        }
+    }
+
+    /// Parse an OOXML `ST_Theme` value (`None` for any value outside the schema).
+    pub fn parse(s: &str) -> Option<ThemeFont> {
+        ThemeFont::ALL.into_iter().find(|t| t.as_str() == s)
+    }
+
+    /// Whether this slot picks the theme's major (heading) font rather than minor (body).
+    pub fn is_major(self) -> bool {
+        matches!(self, ThemeFont::MajorEastAsia | ThemeFont::MajorBidi | ThemeFont::MajorAscii | ThemeFont::MajorHAnsi)
+    }
+
+    /// Whether this is one of the Latin theme slots (`ascii` / `hAnsi`).
+    pub fn is_latin(self) -> bool {
+        matches!(self, ThemeFont::MajorAscii | ThemeFont::MajorHAnsi | ThemeFont::MinorAscii | ThemeFont::MinorHAnsi)
     }
 }
 

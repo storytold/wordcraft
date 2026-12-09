@@ -1,7 +1,10 @@
 //! Caret movement and selection.
 
 use serde_json::Value;
-use wordcraft_doc::{Pos, StoryRef};
+use wordcraft_doc::math_edit::MathPos;
+use wordcraft_doc::para::{NBSP, OBJ};
+use wordcraft_doc::props::TextDirection;
+use wordcraft_doc::{InlineObject, Paragraph, Path, Pos, StoryRef};
 use wordcraft_layout::ViewMode;
 
 use super::{parse_pos, sel_result};
@@ -51,7 +54,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("caret.set", "Set Caret", "Navigation", set)
             .params(r#"{"pos": Pos, "extend"?: bool} | {"page": n, "x": pt, "y": pt}"#)
             .pure(),
-        CommandSpec::new("select.all", "Select All", "Home › Editing › Select", select_all).key("Mod+A").pure(),
+        CommandSpec::new("select.all", "Select All", "Home › Editing › Select", select_all)
+            .key("Mod+A")
+            .params(r#"{"whole"?: bool (default true: select the whole story; false: grow through the cell, row and table first)}"#)
+            .pure(),
         CommandSpec::new("select.range", "Select Range", "Navigation", select_range).params(r#"{"anchor": Pos, "focus": Pos}"#).pure(),
         CommandSpec::new("select.word", "Select Word", "Navigation", select_word).pure(),
         CommandSpec::new("select.sentence", "Select Sentence", "Navigation", select_sentence).pure(),
@@ -108,7 +114,49 @@ fn bidi_para(s: &Session) -> bool {
 
 /// Left/Right: with a selection and no Shift, collapse to its edge.
 fn lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
-    if !extend(v) && !s.sel.is_collapsed() {
+    if let Some(t) = turn(s) {
+        // Vertical text (#8986): Left/Right change line; top-to-bottom lines stack leftwards.
+        return line_step(s, v, (t == TextDirection::Down) == is_left, is_left);
+    }
+    lr_along(s, v, is_left)
+}
+
+/// The text direction at the caret when it is in turned (vertical) text.
+fn turn(s: &mut Session) -> Option<TextDirection> {
+    let l = s.layout();
+    l.turn_at(&s.sel.focus, s.page_hint)
+}
+
+/// Vertical text: to the next (`next`) or previous line, at the same distance along it. With no
+/// such line in the caret's flow (a table cell's only line, the last column), Left/Right step along
+/// the text as they did before (`is_left`: backwards).
+fn line_step(s: &mut Session, v: &Value, next: bool, is_left: bool) -> CmdResult {
+    let ext = extend(v);
+    if !ext && !s.sel.is_collapsed() {
+        let (a, b) = s.sel.ordered();
+        s.sel = Selection::caret(if next { b } else { a });
+        s.goal_x = None;
+        return sel_result(s);
+    }
+    let l = s.layout();
+    let from = s.sel.focus.clone();
+    let to = match l.turned_line(&from, s.goal_x, next, s.page_hint) {
+        Some((p, g)) => {
+            s.goal_x = Some(g);
+            p
+        }
+        None => return lr_along(s, v, is_left),
+    };
+    let gx = s.goal_x;
+    apply(s, to, ext);
+    s.goal_x = gx;
+    sel_result(s)
+}
+
+/// Left/Right as a step along the text (`is_left`: backwards).
+fn lr_along(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
+    let ext = extend(v);
+    if !ext && !s.sel.is_collapsed() {
         let (a, b) = s.sel.ordered();
         // The left edge of a selection in right-to-left text is its logical end.
         let to_start = is_left != rtl_para(s);
@@ -119,7 +167,36 @@ fn lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
     if bidi_para(s) {
         return visual_lr(s, v, is_left);
     }
-    mv(s, v, if is_left { left } else { right })
+    let from = s.sel.focus.clone();
+    // Equation entry and the grapheme step start at the same visible edge.
+    let hidden = s.layout_hides_deleted(from.story);
+    let edge = logical_edge(s, &from, is_left, hidden);
+    if !ext
+        && !s.math_left
+        && let Some(r) = into_equation(s, &from, edge, is_left, hidden)
+    {
+        return r;
+    }
+    s.goal_x = None;
+    let to = step_from_edge(s, &from, edge, is_left);
+    apply(s, to, ext);
+    sel_result(s)
+}
+
+/// Left/Right onto an equation opens it, at its end from the right and at its start from the
+/// left, as in Word (#4138). Leaving it puts the caret on the far side, so the same arrow then
+/// moves on instead of going back in. A caret.left/right that itself left an equation (sent
+/// while editing one) moves on too.
+fn into_equation(s: &mut Session, from: &Pos, edge: usize, is_left: bool, hidden: wordcraft_layout::HideDeleted) -> Option<CmdResult> {
+    let off = if is_left { edge.checked_sub(OBJ.len_utf8())? } else { edge };
+    let para = s.doc.para_at(from)?;
+    if !matches!(para.object_at(off), Some(InlineObject::Equation { .. })) || (hidden.any() && hidden.hides(&s.doc, para.props_of_char(off).del)) {
+        return None;
+    }
+    s.sel = Selection::caret(Pos { off, ..from.clone() });
+    s.goal_x = None;
+    s.pending = None;
+    Some(super::equation::edit_at(s, (!is_left).then(MathPos::default)))
 }
 
 /// Left/Right in bidirectional text: one caret position to the left or right on the screen.
@@ -135,63 +212,189 @@ fn visual_lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
         Some(wordcraft_layout::VisualStep::Edge { start, stop, last_line, rtl }) => {
             let at = |off| Pos { off, ..from.clone() };
             if is_left != rtl {
-                match s.doc.para_at(&from) {
-                    Some(para) if start > 0 => at(para.prev_boundary(start)),
-                    _ => left(s, &at(0)),
-                }
+                logical_step(s, &at(start), true)
             } else if !last_line {
                 at(stop)
             } else {
                 let len = s.doc.para_at(&from).map_or(stop, |p| p.len());
-                right(s, &at(len))
+                logical_step(s, &at(len), false)
             }
         }
-        None if is_left => left(s, &from),
-        None => right(s, &from),
+        None => logical_step(s, &from, is_left),
     };
     apply(s, to, ext);
     sel_result(s)
 }
 
-fn left(s: &mut Session, p: &Pos) -> Pos {
-    if let Some(para) = s.doc.para_at(p)
-        && p.off > 0
-    {
-        return Pos { off: para.prev_boundary(p.off), ..p.clone() };
+/// Find the run containing `byte` from the nearer end of `para`.
+fn run_at_byte(para: &Paragraph, byte: usize) -> Option<(usize, std::ops::Range<usize>)> {
+    if byte >= para.len() {
+        return None;
     }
-    match s.doc.prev_para(p.story, &p.path) {
-        Some(q) => {
-            let off = s.doc.para(p.story, &q).map(|x| x.len()).unwrap_or(0);
-            Pos { story: p.story, path: q, off }
-        }
-        None => p.clone(),
+    if byte < para.len() / 2 {
+        para.run_ranges().enumerate().find_map(|(i, (range, _))| range.contains(&byte).then_some((i, range)))
+    } else {
+        let mut end = para.len();
+        para.runs.iter().enumerate().rev().find_map(|(i, run)| {
+            let start = end.saturating_sub(run.len);
+            let range = start..end;
+            end = start;
+            range.contains(&byte).then_some((i, range))
+        })
     }
 }
 
-fn right(s: &mut Session, p: &Pos) -> Pos {
-    if let Some(para) = s.doc.para_at(p)
-        && p.off < para.len()
+/// The two ends of a hidden deletion share a caret position. Cross the hidden
+/// span before taking the normal grapheme step, including adjacent deletions.
+fn hidden_deletion_edge(para: &Paragraph, off: usize, is_left: bool, hides: impl Fn(Option<u32>) -> bool) -> usize {
+    // At a run boundary, inspect the byte on the side the caret is moving toward.
+    let Some(byte) = off.checked_sub(usize::from(is_left)) else { return off };
+    let Some((i, range)) = run_at_byte(para, byte) else { return off };
+    if !hides(para.runs[i].props.del) {
+        return off;
+    }
+    if is_left {
+        range.start - para.runs[..i].iter().rev().take_while(|run| hides(run.props.del)).map(|run| run.len).sum::<usize>()
+    } else {
+        range.end + para.runs[i + 1..].iter().take_while(|run| hides(run.props.del)).map(|run| run.len).sum::<usize>()
+    }
+}
+
+fn logical_edge(s: &Session, from: &Pos, is_left: bool, hidden: wordcraft_layout::HideDeleted) -> usize {
+    if hidden.any()
+        && let Some(para) = s.doc.para_at(from)
     {
-        return Pos { off: para.next_boundary(p.off), ..p.clone() };
+        return hidden_deletion_edge(para, from.off, is_left, |del| hidden.hides(&s.doc, del));
     }
-    match s.doc.next_para(p.story, &p.path) {
-        Some(q) => Pos { story: p.story, path: q, off: 0 },
-        None => p.clone(),
+    from.off
+}
+
+fn logical_step(s: &Session, from: &Pos, is_left: bool) -> Pos {
+    let edge = logical_edge(s, from, is_left, s.layout_hides_deleted(from.story));
+    step_from_edge(s, from, edge, is_left)
+}
+
+fn step_from_edge(s: &Session, from: &Pos, edge: usize, is_left: bool) -> Pos {
+    if let Some(para) = s.doc.para_at(from) {
+        if is_left && edge > 0 {
+            return Pos { off: para.prev_boundary(edge), ..from.clone() };
+        }
+        if !is_left && edge < para.len() {
+            return Pos { off: para.next_boundary(edge), ..from.clone() };
+        }
     }
+    step_to_neighbor(s, from, is_left, !s.view.show_markup)
+}
+
+fn step_to_neighbor(s: &Session, from: &Pos, is_left: bool, skip_deleted: bool) -> Pos {
+    let story = from.story;
+    let neighbor = if is_left { s.doc.prev_para(story, &from.path) } else { s.doc.next_para(story, &from.path) };
+    let Some(mut path) = neighbor else { return from.clone() };
+    // Layout collapses a wholly deleted paragraph in No Markup. A surviving mark still gives
+    // even a paragraph without visible text a caret stop.
+    let deleted = |path: &Path| s.doc.para(story, path).is_some_and(|p| p.mark.del.is_some() && p.runs.iter().all(|r| r.props.del.is_some()));
+    if skip_deleted && deleted(&path) {
+        // Get the story's paths once for the rest of the walk, even across many deleted paragraphs.
+        let paths = s.doc.para_paths(story);
+        let Ok(i) = paths.binary_search(&path) else { return from.clone() };
+        let stop = if is_left { paths[..i].iter().rev().find(|p| !deleted(p)) } else { paths[i + 1..].iter().find(|p| !deleted(p)) };
+        let Some(stop) = stop else { return from.clone() };
+        path = stop.clone();
+    }
+    let off = if is_left { s.doc.para(story, &path).map_or(0, Paragraph::len) } else { 0 };
+    Pos { story, path, off }
+}
+
+fn visible_word_start(para: &Paragraph, off: usize, hides: impl Fn(Option<u32>) -> bool) -> Option<usize> {
+    let off = para.clamp(off);
+    let byte = off.checked_sub(1)?;
+    let (i, range) = run_at_byte(para, byte)?;
+    let mut idx = off;
+    let mut seen_word = false;
+    let mut seen_visible = false;
+    let mut end = range.end;
+    for run in para.runs[..=i].iter().rev() {
+        let start = end.saturating_sub(run.len);
+        let range_end = end.min(off);
+        end = start;
+        if hides(run.props.del) {
+            continue;
+        }
+        let Some(slice) = para.text.get(start..range_end) else { continue };
+        for (rel, c) in slice.char_indices().rev() {
+            seen_visible = true;
+            if wordcraft_doc::bidi::is_word_char(c) {
+                seen_word = true;
+                idx = start + rel;
+            } else if seen_word {
+                return Some(idx);
+            } else {
+                idx = start + rel;
+            }
+        }
+    }
+    seen_visible.then_some(idx)
+}
+
+fn visible_word_end(para: &Paragraph, off: usize, hides: impl Fn(Option<u32>) -> bool) -> Option<usize> {
+    let off = para.clamp(off);
+    let (i, range) = run_at_byte(para, off)?;
+    let mut first_word = None;
+    let mut in_space = false;
+    let mut last_end = None;
+    let mut run_start = range.start;
+    for run in &para.runs[i..] {
+        let run_end = run_start.saturating_add(run.len);
+        let start = run_start.max(off);
+        run_start = run_end;
+        if hides(run.props.del) {
+            continue;
+        }
+        let Some(slice) = para.text.get(start..run_end) else { continue };
+        for (rel, c) in slice.char_indices() {
+            let abs = start + rel;
+            last_end = Some(abs + c.len_utf8());
+            let is_first = first_word.is_none();
+            let fw = *first_word.get_or_insert_with(|| wordcraft_doc::bidi::is_word_char(c) && c != '\'');
+            let w = wordcraft_doc::bidi::is_word_char(c);
+            if c == ' ' || c == NBSP {
+                in_space = true;
+                continue;
+            }
+            if in_space || (fw && !w) || (!fw && !is_first) {
+                return Some(abs);
+            }
+        }
+    }
+    last_end
 }
 
 fn word_left(s: &mut Session, p: &Pos) -> Pos {
-    match s.doc.para_at(p) {
-        Some(para) if p.off > 0 => Pos { off: para.word_start(p.off), ..p.clone() },
-        _ => left(s, p),
+    let hidden = s.layout_hides_deleted(p.story);
+    if let Some(para) = s.doc.para_at(p) {
+        if hidden.any() {
+            if let Some(off) = visible_word_start(para, p.off, |del| hidden.hides(&s.doc, del)) {
+                return Pos { off, ..p.clone() };
+            }
+        } else if p.off > 0 {
+            return Pos { off: para.word_start(p.off), ..p.clone() };
+        }
     }
+    step_to_neighbor(s, p, true, false)
 }
 
 fn word_right(s: &mut Session, p: &Pos) -> Pos {
-    match s.doc.para_at(p) {
-        Some(para) if p.off < para.len() => Pos { off: para.word_end(p.off), ..p.clone() },
-        _ => right(s, p),
+    let hidden = s.layout_hides_deleted(p.story);
+    if let Some(para) = s.doc.para_at(p) {
+        if hidden.any() {
+            if let Some(off) = visible_word_end(para, p.off, |del| hidden.hides(&s.doc, del)) {
+                return Pos { off, ..p.clone() };
+            }
+        } else if p.off < para.len() {
+            return Pos { off: para.word_end(p.off), ..p.clone() };
+        }
     }
+    step_to_neighbor(s, p, false, false)
 }
 
 fn para_up(s: &mut Session, p: &Pos) -> Pos {
@@ -215,6 +418,10 @@ fn para_down(s: &mut Session, p: &Pos) -> Pos {
 }
 
 fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
+    if let Some(t) = turn(s) {
+        // Vertical text (#8986): Up/Down step along the line (top-to-bottom text runs down).
+        return lr_along(s, v, (dir < 0) == (t == TextDirection::Down));
+    }
     let ext = extend(v);
     let l = s.layout();
     let from = s.sel.focus.clone();
@@ -229,7 +436,7 @@ fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
         }
     };
     if let Some(c) = l.caret_on(&to, s.page_hint) {
-        s.page_hint = c.page;
+        s.set_page_hint(c.page);
     }
     let gx = s.goal_x;
     apply(s, to, ext);
@@ -276,8 +483,12 @@ fn page(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     }
     let Some(c) = l.caret_on(&from, s.page_hint) else { return sel_result(s) };
     let np = if dir < 0 { c.page.saturating_sub(1) } else { (c.page + 1).min(l.pages.len().saturating_sub(1)) };
-    let to = l.hit(np, c.x, c.top + 1.0, from.story).unwrap_or(from);
-    s.page_hint = np;
+    let to = if np == c.page {
+        if dir < 0 { s.doc.start_of(from.story) } else { s.doc.end_of(from.story) }
+    } else {
+        l.hit(np, c.x, c.top + 1.0, from.story).unwrap_or(from)
+    };
+    s.set_page_hint(np);
     apply(s, to, ext);
     sel_result(s)
 }
@@ -300,7 +511,7 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
         let story = super::story_param(s, v);
         let l = s.layout();
         let page = usize::try_from(pg).unwrap_or(usize::MAX);
-        s.page_hint = page;
+        s.set_page_hint(page);
         l.hit(page, x, y, story).ok_or_else(|| CmdError::Params("no text on that page".into()))?
     } else {
         return Err(CmdError::Params("`pos` or `page`/`x`/`y` required".into()));
@@ -317,7 +528,7 @@ fn select_all(s: &mut Session, v: &Value) -> CmdResult {
         s.column_mode = false;
         return sel_result(s);
     }
-    if !p::bool(v, "whole").unwrap_or(false)
+    if !p::bool(v, "whole").unwrap_or(true)
         && let Some(r) = super::table::grow_select_all(s)
     {
         return r;
@@ -477,7 +688,7 @@ fn drag_unit(s: &mut Session, v: &Value) -> CmdResult {
 /// Select the n-th occurrence of `text` in the body (agents: "select the word X").
 fn select_text(s: &mut Session, v: &Value) -> CmdResult {
     let needle = p::req_str(v, "text")?;
-    let n = p::u64(v, "occurrence").unwrap_or(1).max(1) as usize;
+    let n = p::u64(v, "occurrence").unwrap_or(1).max(1);
     if needle.is_empty() {
         return Err(CmdError::Params("`text` is empty".into()));
     }
