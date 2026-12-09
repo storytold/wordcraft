@@ -1200,14 +1200,7 @@ impl WordApp {
             }
             "export" => {
                 let ext = pending.unwrap_or_else(|| "pdf".into());
-                let file_ext = crate::print_page::export_file_ext(&ext).to_string();
-                let mut request =
-                    PickRequest::save("export").file_name(format!("{}.{}", self.title_stem(), file_ext)).suggested_extension(file_ext.clone());
-                // The chosen format's type, so the chooser's type menu shows it (as `export_dialog` does).
-                if let Some(&(label, _)) = crate::print_page::EXPORT_FORMATS.iter().find(|&&(_, e)| e == ext) {
-                    request = request.filter(tl!(label), &[file_ext.as_str()]);
-                }
-                (request, file_dialogs::AfterPick::Export { ext })
+                (self.export_request(&ext), file_dialogs::AfterPick::Export { ext })
             }
             _ => (PickRequest::open("document"), file_dialogs::AfterPick::OpenDocument { document }),
         };

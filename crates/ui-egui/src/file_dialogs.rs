@@ -606,14 +606,18 @@ impl WordApp {
         let name = self.default_save_name();
         let mut req = PickRequest::save("document").file_name(name.clone()).save_as(true);
         req.filters = crate::save_types::save_filters(&name);
-        // Start in the open file's folder (#4143); a document never saved starts in the
-        // remembered one. A path opened as `one.docx` has an empty parent, so it's made absolute
-        // first.
-        let opened = self.session.path.as_deref().and_then(|p| std::path::absolute(p).ok());
-        if let Some(dir) = opened.as_deref().and_then(std::path::Path::parent) {
-            req = req.directory(dir);
-        }
+        let req = self.in_document_folder(req);
         self.ask_file(req, AfterPick::SaveAs { after, document: self.session.document_id() })
+    }
+
+    /// Save a document or an export next to the open file. Absolute paths also give a
+    /// document opened as `one.docx` a usable parent (#4143, #7855).
+    fn in_document_folder(&self, req: PickRequest) -> PickRequest {
+        let opened = self.session.path.as_deref().and_then(|path| std::path::absolute(path).ok());
+        match opened.as_deref().and_then(std::path::Path::parent) {
+            Some(dir) if wordcraft_engine::file_access::check_read(&dir.to_string_lossy()).is_ok() => req.directory(dir),
+            _ => req,
+        }
     }
 
     /// The user templates folder (#2852): the one File › Options names, else the app's own.
@@ -674,7 +678,7 @@ impl WordApp {
         if let Some(&(label, _)) = crate::print_page::EXPORT_FORMATS.iter().find(|&&(_, e)| e == ext) {
             req = req.filter(tl!(label), &[file_ext.as_str()]);
         }
-        req
+        self.in_document_folder(req)
     }
 
     /// File › Print › Save these pages as PDF: ask where, then write the pages the print
