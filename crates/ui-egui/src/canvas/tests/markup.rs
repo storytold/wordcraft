@@ -1,0 +1,1534 @@
+//! Tests of the page's markup surfaces: the rulers, the comment balloons and the context menu,
+//! each driven through the app frame by access name and pointer, as a person would.
+
+use super::*;
+use crate::table_resize::tests::{H, cell, screen, steps, table_window};
+use egui_kittest::kittest::Queryable;
+
+/// A harness around `a` that runs the app's frame at the default step time, after six frames
+/// that settle layout.
+fn window(a: WordApp) -> H {
+    window_dt(a, None)
+}
+
+/// [`window`] with a chosen step time (the time one frame adds), for gestures whose outcome
+/// depends on how long frames last.
+fn window_dt(a: WordApp, dt: Option<f32>) -> H {
+    sized_window(a, egui::vec2(1440.0, 900.0), dt, 6)
+}
+
+/// A harness around `a` in a window of `size`, with step time `dt` (the default when `None`),
+/// after `settle` frames: a smaller window and fewer frames keep a test that needs little of
+/// the window fast.
+fn sized_window(a: WordApp, size: egui::Vec2, dt: Option<f32>, settle: usize) -> H {
+    let mut b = crate::test_harness::builder().with_size(size);
+    if settle == 0 {
+        // Stop kittest's build-time settle loop after one step when the caller wants zero settle frames.
+        b = b.with_max_steps(0);
+    }
+    if let Some(dt) = dt {
+        b = b.with_step_dt(dt);
+    }
+    let mut h = b.build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, settle);
+    h
+}
+
+/// A pointer button event at `at`.
+fn button(at: Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() }
+}
+
+/// A primary click at `at` (press and release a frame apart).
+fn click_at(h: &mut H, at: Pos2) {
+    h.event(button(at, egui::PointerButton::Primary, true));
+    h.app_frame();
+    h.event(button(at, egui::PointerButton::Primary, false));
+    h.app_frame();
+}
+
+/// A primary double click at `at`: lets any prior click age past egui's double click delay, sends two clicks inside it,
+/// then one frame for the resulting UI change to draw.
+fn double_click_at(h: &mut H, at: Pos2) {
+    let delay = h.ctx.options(|o| o.input_options.max_double_click_delay);
+    let dt = f64::from(h.ctx.input(|i| i.predicted_dt)).max(1e-3);
+    // Let any prior click clear `delay` by Click 1's release (at least 2*dt later).
+    let since = f64::from(h.ctx.input(|i| i.pointer.time_since_last_click()));
+    if since + 2.0 * dt <= delay + 1e-3 {
+        steps(h, ((delay + 1e-3 - since - 2.0 * dt) / dt).ceil() as usize);
+    }
+    for _ in 0..2 {
+        h.event(button(at, egui::PointerButton::Primary, true));
+        h.app_frame();
+        h.event(button(at, egui::PointerButton::Primary, false));
+        h.app_frame();
+    }
+    h.app_frame();
+}
+
+/// A primary drag from `from` to `to` in six moves.
+fn drag_between(h: &mut H, from: Pos2, to: Pos2) {
+    h.event(egui::Event::PointerMoved(from));
+    h.app_frame();
+    h.event(button(from, egui::PointerButton::Primary, true));
+    h.app_frame();
+    for k in 1..=6 {
+        h.event(egui::Event::PointerMoved(from + (to - from) * (k as f32 / 6.0)));
+        h.app_frame();
+    }
+    h.event(button(to, egui::PointerButton::Primary, false));
+    steps(h, 3);
+}
+
+/// A PNG picture insertion's parameters, `width` points wide.
+fn picture_params(width: u32) -> serde_json::Value {
+    let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img).clone(), image::ImageFormat::Png).unwrap();
+    json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": width})
+}
+
+// ---------------------------------------------------------------------------------------
+// Rulers
+// ---------------------------------------------------------------------------------------
+
+/// Dragging a margin edge on the vertical ruler leaves the view where it is. Each step of the
+/// drag runs `layout.margins`, which brought the caret back into view: with the caret off
+/// screen (the bottom margin is far from the text at the top) the page slid under the pointer
+/// mid-drag, and the margin ran far past it (a drag of about 1 cm set it about 6 cm larger).
+#[test]
+fn dragging_the_bottom_margin_on_the_ruler_keeps_the_view_and_follows_the_pointer() {
+    let text = vec!["A line of text."; 20].join("\n");
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(&text)), Default::default());
+    a.run("view.ruler", json!({"value": true})).unwrap();
+    a.run("caret.docStart", json!({})).unwrap();
+    let mut h = window_dt(a, Some(0.25));
+    let body = h.state_mut().session.layout().pages[0].body;
+    let area = h.state().canvas.canvas_rect().expect("the canvas is shown");
+    // Scroll the first page's bottom margin to the middle of the window: the caret, at the
+    // top of the page, is off screen.
+    let bottom = screen(&mut h, 0.0, body.bottom()).y;
+    h.event(egui::Event::PointerMoved(area.center()));
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, area.center().y - bottom),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Default::default(),
+    });
+    h.run_steps(6);
+    assert!(screen(&mut h, 0.0, body.y).y < area.min.y, "the caret's line is above the view");
+    let offset = h.state().canvas.view.offset;
+    let sect = wordcraft_engine::cmd::page::sect(&h.state().session);
+    let depth = h.state().session.undo_depth();
+
+    // The bottom margin's splitter, dragged up 36 points in a few moves.
+    let start = h.get_by_label("Bottom Margin").rect().center();
+    let rise = screen(&mut h, 0.0, body.bottom()).y - screen(&mut h, 0.0, body.bottom() - 36.0).y;
+    let end = start - vec2(0.0, rise);
+    h.event(egui::Event::PointerMoved(start));
+    h.run_steps(2);
+    h.event(button(start, egui::PointerButton::Primary, true));
+    h.app_frame();
+    for k in 1..=5 {
+        h.event(egui::Event::PointerMoved(start + (end - start) * (k as f32 / 5.0)));
+        h.app_frame();
+        assert!(h.state().canvas.view.offset == offset, "the view moved during the drag (step {k})");
+    }
+    h.event(button(end, egui::PointerButton::Primary, false));
+    h.run_steps(3);
+    assert!(h.state().canvas.view.offset == offset, "the view moved after the drag");
+    let after = wordcraft_engine::cmd::page::sect(&h.state().session);
+    let grown = after.margin_bottom - sect.margin_bottom;
+    assert!((grown - 36.0).abs() <= 9.0, "the margin follows the pointer: {} → {}", sect.margin_bottom, after.margin_bottom);
+    assert_eq!(h.state().session.undo_depth(), depth + 1, "one undo step for the drag");
+}
+
+/// #7107: an exact (negative) top or bottom margin counts at its size on the vertical ruler, so a
+/// drag of the opposite edge keeps an inch of text beside it and `layout.margins` accepts it, and
+/// the exact margin, not dragged, stays exact.
+#[test]
+fn ruler_margin_drags_clamp_against_an_exact_opposite_margin() {
+    use crate::canvas::rulers::{margin_params, page_edges};
+    use craft::pages::ui::{MarginEdge, MarginRules, dragged_margin};
+
+    let s = wordcraft_doc::section::SectionProps {
+        page_w: 612.0,
+        page_h: 792.0,
+        margin_left: 72.0,
+        margin_right: 72.0,
+        margin_top: -72.0,
+        margin_bottom: -72.0,
+        gutter: 0.0,
+        ..Default::default()
+    };
+    let rules = MarginRules::new((612.0, 792.0), page_edges(&s));
+    assert_eq!(dragged_margin(MarginEdge::Bottom, 72.0, &rules).points, 792.0 - 72.0 - 72.0);
+    assert_eq!(dragged_margin(MarginEdge::Top, 720.0, &rules).points, 792.0 - 72.0 - 72.0);
+
+    // Through the command: the clamped value fits beside the exact top margin, which stays exact.
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    app.session.doc.last_section.margin_top = -72.0;
+    let sect = wordcraft_engine::cmd::page::sect(&app.session);
+    let shown = page_edges(&sect);
+    let moved = shown.with(dragged_margin(MarginEdge::Bottom, 72.0, &MarginRules::new((f64::from(sect.page_w), f64::from(sect.page_h)), shown)));
+    let p = margin_params(&shown, &moved).expect("the bottom margin moved");
+    assert!(p.get("top").is_none(), "the exact top margin is not sent: {p}");
+    app.run("layout.margins", p).unwrap();
+    let after = wordcraft_engine::cmd::page::sect(&app.session);
+    assert_eq!(after.margin_top, -72.0);
+    assert!(after.page_h - after.margin_top.abs() - after.margin_bottom >= 72.0 - 0.01);
+}
+
+/// #1878: in Multiple Pages both rulers belong to the caret's page: the margin splitters of the
+/// horizontal ruler lie over that page's width and the vertical ruler's over its height, and
+/// they follow the caret to another page of the row and to the next row.
+#[test]
+fn the_rulers_span_the_caret_page_in_multiple_pages() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "One"})).unwrap();
+    for text in ["Two", "Three", "Four"] {
+        a.run("insert.pageBreak", json!({})).unwrap();
+        a.run("text.insert", json!({"text": text})).unwrap();
+    }
+    a.run("view.ruler", json!({"value": true})).unwrap();
+    a.run("edit.goto", json!({"page": 1})).unwrap();
+    a.run("view.multiplePages", json!({})).unwrap();
+    let mut h = window(a);
+    h.run_steps(4);
+    // The ruler's splitters: left and right across the top, top and bottom down the side.
+    let across = |h: &H| (h.get_by_label("Left Margin").rect().center().x, h.get_by_label("Right Margin").rect().center().x);
+    let down = |h: &H| (h.get_by_label("Top Margin").rect().center().y, h.get_by_label("Bottom Margin").rect().center().y);
+    let within_x = |h: &H, r: Rect| {
+        let (l, rt) = across(h);
+        r.min.x <= l && l <= rt && rt <= r.max.x
+    };
+    let within_y = |h: &H, r: Rect| {
+        let (t, b) = down(h);
+        r.min.y <= t && t <= b && b <= r.max.y
+    };
+    // Every page of the layout on screen, those scrolled out of view too (production's `page_rects`).
+    let rects: Vec<Rect> = h.state().canvas.laid_page_rects().to_vec();
+    assert!(rects.len() == 4 && (rects[0].min.y - rects[1].min.y).abs() < 1.0 && rects[1].min.x > rects[0].min.x, "pages side by side: {rects:?}");
+    assert!(within_x(&h, rects[0]) && within_y(&h, rects[0]), "the rulers span page 1");
+    assert!(!within_x(&h, rects[1]), "and not page 2, which sits beside it");
+
+    // The caret moves to the second page of the row: the horizontal ruler follows it.
+    h.state_mut().run("edit.goto", json!({"page": 2})).unwrap();
+    h.run_steps(4);
+    let rects: Vec<Rect> = h.state().canvas.laid_page_rects().to_vec();
+    assert!(within_x(&h, rects[1]), "the horizontal ruler follows the caret to page 2");
+    assert!(within_y(&h, rects[1]));
+    assert!(!within_x(&h, rects[0]));
+
+    // And down to the next row: the vertical ruler moves to that page's height.
+    let below = (0..rects.len()).find(|i| rects[*i].min.y > rects[0].min.y + 1.0).expect("a second row of pages");
+    h.state_mut().run("edit.goto", json!({"page": below + 1})).unwrap();
+    h.run_steps(4);
+    let rects: Vec<Rect> = h.state().canvas.laid_page_rects().to_vec();
+    assert!(within_y(&h, rects[below]), "the vertical ruler spans page {}", below + 1);
+    assert!(within_x(&h, rects[below]));
+    assert!(!within_y(&h, rects[0]), "page 1 is in the row above");
+}
+
+/// Tab stops on the ruler: the corner selector picks the kind, a click sets a stop, dragging
+/// moves it, dragging it off clears it, and each gesture is one undo step.
+#[test]
+fn ruler_tab_stops_are_set_moved_and_cleared_with_the_pointer() {
+    use wordcraft_doc::props::TabAlign;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Name\tScore"})).unwrap();
+    a.run("view.ruler", json!({"value": true})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = window_dt(a, Some(1.0 / 60.0));
+    // The middle of the ruler's strip, over a point `d` points from the text area's left edge:
+    // the strip's height is that of the margin splitters, which sit on it.
+    let on_ruler = |h: &mut H, d: f32| {
+        let body_x = h.state_mut().session.layout().pages[0].body.x;
+        let x = page_to_screen(h.state_mut(), 0, body_x + d, 0.0).expect("on screen").x;
+        pos2(x, h.get_by_label("Left Margin").rect().center().y)
+    };
+    // The ruler snaps stops to its 1/16 inch grid.
+    let step = 4.5_f32;
+    let near = |stops: &[(f32, TabAlign)], want: f32| stops.len() == 1 && stops[0].1 == TabAlign::Center && (stops[0].0 - want).abs() <= step;
+    // Lets the double-click time pass before the next press.
+    let settle = |h: &mut H| steps(h, 40);
+    let stops = |h: &H| {
+        let s = &h.state().session;
+        let para = s.doc.para_at(&s.sel.focus).expect("a paragraph");
+        s.doc.styles.resolve_para(&para.props).tabs.iter().map(|t| (t.pos, t.align)).collect::<Vec<_>>()
+    };
+    let marker = |h: &H| h.query_all_by_label_contains("Tab at").next().map(|n| n.rect().center());
+
+    // The selector starts at Left; a click moves it to Center.
+    assert_eq!(h.state().canvas.tab_kind, TabAlign::Left);
+    let selector = h.query_all_by_label_contains("Tab Selector").next().expect("the tab selector").rect().center();
+    click_at(&mut h, selector);
+    settle(&mut h);
+    assert_eq!(h.state().canvas.tab_kind, TabAlign::Center);
+
+    // A click on the ruler sets a centre stop at 2 inches (on the 1/16 inch grid), one step.
+    let depth = h.state().session.undo_depth();
+    let at = on_ruler(&mut h, 144.0);
+    click_at(&mut h, at);
+    settle(&mut h);
+    let first = stops(&h);
+    assert!(near(&first, 144.0), "the stop is set where the ruler was clicked: {first:?}");
+    assert_eq!(h.state().session.undo_depth(), depth + 1, "setting a stop is one step");
+    assert!(marker(&h).is_some(), "the stop has its marker on the ruler");
+
+    // Dragging it to 3 inches moves it, keeping its kind, in one step.
+    let (from, to) = (marker(&h).expect("the marker"), on_ruler(&mut h, 216.0));
+    let depth = h.state().session.undo_depth();
+    drag_between(&mut h, from, pos2(to.x, from.y));
+    let moved = stops(&h);
+    assert!(near(&moved, 216.0) && moved[0].0 > first[0].0, "the stop moved right to the pointer, keeping its kind: {moved:?}");
+    assert_eq!(h.state().session.undo_depth(), depth + 1, "moving a stop is one step");
+
+    // Dragging it down into the page clears it, in one step.
+    let from = marker(&h).expect("the marker");
+    let depth = h.state().session.undo_depth();
+    drag_between(&mut h, from, from + vec2(0.0, 80.0));
+    assert!(stops(&h).is_empty(), "the stop came off: {:?}", stops(&h));
+    assert_eq!(h.state().session.undo_depth(), depth + 1, "clearing a stop is one step");
+
+    // Undo brings back the moved stop, then the first one.
+    assert!(h.state_mut().session.undo());
+    assert_eq!(stops(&h), moved);
+    assert!(h.state_mut().session.undo());
+    assert_eq!(stops(&h), first);
+}
+
+// ---------------------------------------------------------------------------------------
+// Comment balloons and drafts
+// ---------------------------------------------------------------------------------------
+
+/// #1348: an app with one comment ("Original") on some text, its balloon on screen.
+fn comment_harness() -> (H, u32) {
+    comment_harness_in(egui::vec2(1440.0, 900.0), 6)
+}
+
+/// [`comment_harness`] in a window of `size`, after `settle` frames.
+fn comment_harness_in(size: egui::Vec2, settle: usize) -> (H, u32) {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text here"})).unwrap();
+    a.run("select.text", json!({"text": "text"})).unwrap();
+    let id = a.run("review.newComment", json!({"text": "Original"})).unwrap()["id"].as_u64().unwrap() as u32;
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    (sized_window(a, size, Some(0.08), settle), id)
+}
+
+/// Click comment `id`'s balloon (from no selected balloon): the card is selected with no edit open (as in Word), then
+/// a double click opens its message for editing, and takes the keyboard in its field.
+fn click_balloon(h: &mut H, id: u32) {
+    select_balloon_card(h, id);
+    open_edit(h, id);
+}
+
+/// Double-clicks comment `id`'s card to open message 0 for editing, unless a draft is already open (a refused one
+/// is kept), and ensures its field has the keyboard. Nothing opens where comments can't change.
+fn open_edit(h: &mut H, id: u32) {
+    if crate::app::command_board::command_enabled(h.state(), "review.editComment") && h.state().canvas.comments.editing.is_none() {
+        let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+        double_click_at(h, card.left_top() + vec2(30.0, 8.0));
+        assert!(h.state().canvas.comments.editing.is_some(), "a double click on the card opens its edit");
+    }
+    let field = edit_field(h);
+    if let Some(n) = field
+        && !n.is_focused()
+    {
+        let at = n.rect().center();
+        click_at(h, at);
+        assert_eq!(h.state().canvas.selected_balloon(), Some(id), "the card stays selected");
+    }
+}
+
+/// Returns the inline comment `Edit` text field node from the accessibility tree, if open.
+fn edit_field(h: &H) -> Option<egui_kittest::Node<'_>> {
+    use egui::accesskit::Role;
+    h.query_by_role_and_label(Role::MultilineTextInput, "Edit").or_else(|| h.query_by_role_and_label(Role::TextInput, "Edit"))
+}
+
+/// Clicks comment `id`'s card (from no selected balloon): it is selected with no edit open, so Reply shows.
+fn select_balloon_card(h: &mut H, id: u32) {
+    if h.state().canvas.selected_balloon().is_some() {
+        h.state_mut().canvas.comments.selected = craft::behavior::Selection::default();
+        h.app_frame();
+    }
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    click_at(h, card.left_top() + vec2(30.0, 8.0));
+    h.app_frame();
+    assert_eq!(h.state().canvas.selected_balloon(), Some(id), "the click selected the balloon");
+}
+
+/// Types `text` into the field that has the keyboard.
+fn type_in(h: &mut H, text: &str) {
+    h.event(egui::Event::Text(text.into()));
+    h.app_frame();
+}
+
+/// Leave the comment field by clicking on the page (which also leaves the balloon).
+fn leave_field(h: &mut H) {
+    let at = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
+    click_at(h, at);
+}
+
+/// The text of comment `id` in the document.
+fn comment_text(app: &WordApp, id: u32) -> String {
+    let part = app.session.doc.comments[&id].part;
+    app.session.doc.plain_text(StoryRef::Part(part))
+}
+
+/// The text of the comment edit still being typed, if there is one.
+fn draft_text(app: &WordApp) -> Option<String> {
+    app.canvas.comments.editing.as_ref().map(|(_, _, text)| text.clone())
+}
+
+/// Whether this frame painted `text` inside `rect`: the balloon's own text. Not an accessible name, which holds the
+/// same words while nothing is drawn: the card's name is built from the stored comment (so it reads "Original" even
+/// while the card shows a draft), the picture Size dialog's "Original size" and Compare's "Original document" hold the
+/// word too (#9218). A text its clip hides (a card scrolled out of the balloon column) is not painted either.
+fn paints_inside(h: &H, rect: Rect, text: &str) -> bool {
+    fn walk(shape: &egui::Shape, visible: Rect, text: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.text().contains(text) && visible.contains_rect(shape.visual_bounding_rect()),
+            egui::Shape::Vec(children) => children.iter().any(|child| walk(child, visible, text)),
+            _ => false,
+        }
+    }
+    h.output().shapes.iter().any(|clipped| {
+        let visible = rect.intersect(clipped.clip_rect);
+        visible.is_positive() && walk(&clipped.shape, visible, text)
+    })
+}
+
+/// Whether `text` is painted in full: one text shape holds all of it (a message cut short ends in an
+/// ellipsis and no longer holds it) and sits within its clip, give or take the half pixel glyph edges overhang.
+fn paints_whole(h: &H, text: &str) -> bool {
+    fn walk(shape: &egui::Shape, clip: Rect, text: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.text() == text && clip.expand(1.0).contains_rect(shape.visual_bounding_rect()),
+            egui::Shape::Vec(children) => children.iter().any(|child| walk(child, clip, text)),
+            _ => false,
+        }
+    }
+    h.output().shapes.iter().any(|clipped| walk(&clipped.shape, clipped.clip_rect, text))
+}
+
+/// #1348: a comment edit typed, then refused (the document became read-only).
+fn refused_draft() -> (H, u32) {
+    let (mut h, id) = comment_harness();
+    h.state_mut().session.dirty = false;
+    click_balloon(&mut h, id);
+    type_in(&mut h, "Refused ");
+    h.state_mut().session.doc.settings.protection = Some("readOnly".into());
+    (h, id)
+}
+
+/// #1085: a selected balloon's buttons work (pressing them is not a click on the page that
+/// leaves the balloon): a new comment with no text resolves and deletes from its balloon.
+#[test]
+fn an_empty_comment_balloon_deletes() {
+    for body in ["", "Some text here"] {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        if !body.is_empty() {
+            a.run("text.insert", json!({"text": body})).unwrap();
+            a.run("select.text", json!({"text": "text"})).unwrap();
+        }
+        let id = a.run("review.newComment", json!({})).unwrap()["id"].as_u64().unwrap() as u32;
+        a.run("view.commentsPane", json!({"value": false})).unwrap();
+        let mut h = window_dt(a, Some(0.08));
+        click_balloon(&mut h, id);
+        let resolve = h.get_by_label("Resolve").rect().center();
+        click_at(&mut h, resolve);
+        assert!(h.state().session.doc.comments[&id].resolved, "{body:?}: Resolve worked");
+        assert_eq!(h.state().canvas.selected_balloon(), Some(id), "{body:?}: the balloon stays selected");
+        let del = h.get_by_label("Delete").rect().center();
+        click_at(&mut h, del);
+        assert!(h.state().session.doc.comments.is_empty(), "{body:?}: the empty comment was deleted");
+    }
+}
+
+/// Typing in a balloon goes to the comment as one undo step, written when the field is left.
+#[test]
+fn a_balloon_edits_its_comment() {
+    let (mut h, id) = comment_harness();
+    click_balloon(&mut h, id);
+    let depth = h.state().session.undo_depth();
+    for piece in ["Edited", " twice"] {
+        type_in(&mut h, piece);
+    }
+    assert_eq!(h.state().session.undo_depth(), depth, "nothing is written while typing");
+    leave_field(&mut h);
+    let text = comment_text(h.state(), id);
+    assert!(text.contains("Edited twice") && text.contains("Original"), "{text:?}");
+    assert_eq!(h.state().session.undo_depth(), depth + 1, "one undo step for the edit");
+    assert!(h.state_mut().session.undo());
+    assert_eq!(comment_text(h.state(), id), "Original");
+}
+
+/// #1348: an edit the document refuses (here read-only protection) keeps what was typed and
+/// says why; once the edit is allowed, leaving the field again writes it.
+#[test]
+fn a_refused_comment_edit_keeps_the_draft() {
+    let (mut h, id) = comment_harness();
+    click_balloon(&mut h, id);
+    type_in(&mut h, "Edited");
+    h.state_mut().session.doc.settings.protection = Some("readOnly".into());
+    leave_field(&mut h);
+    assert_eq!(comment_text(h.state(), id), "Original", "the protected document refused the edit");
+    assert!(draft_text(h.state()).is_some_and(|d| d.contains("Edited")), "the draft store still holds the typed text");
+    let status = h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+    assert!(status.contains("protected"), "the refusal is shown: {status:?}");
+    h.state_mut().status.as_mut().unwrap().until = 0.0;
+    steps(&mut h, 2);
+    assert_no_kept_draft_guidance(&h);
+    h.state_mut().session.doc.settings.protection = None;
+    click_balloon(&mut h, id);
+    leave_field(&mut h);
+    let text = comment_text(h.state(), id);
+    assert!(text.contains("Edited"), "the typed text survived the refusal: {text:?}");
+}
+
+/// #1348: Escape in a balloon throws the draft away and shows the comment's text again, and leaving the field writes nothing.
+#[test]
+fn escape_reverts_a_comment_draft() {
+    // Zero post-build settle frames keep the test fast (`sized_window` with `with_max_steps(0)` still runs kittest's
+    // initial build frame, which populates `balloon_rects` before `click_balloon` clicks). The window stays wide enough
+    // for the click on the page's centre to land on the page, not on a balloon.
+    let (mut h, id) = comment_harness_in(egui::vec2(1440.0, 900.0), 0);
+    let card = |h: &H| h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    click_balloon(&mut h, id);
+    type_in(&mut h, "Discarded ");
+    assert!(draft_text(h.state()).is_some_and(|d| d.contains("Discarded")), "the draft was recorded before Escape");
+    assert!(edit_field(&h).and_then(|n| n.value()).is_some_and(|v| v.contains("Discarded")), "the Edit field showed the typed draft before Escape");
+    assert!(paints_inside(&h, card(&h), "Discarded"), "and the balloon paints it before Escape");
+    h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+    h.app_frame();
+    assert_eq!(draft_text(h.state()), None, "the draft is gone");
+    assert_eq!(comment_text(h.state(), id), "Original", "nothing was written");
+    assert!(edit_field(&h).is_none(), "Escape closes the inline Edit field");
+    // The card's painted text, not the window's accessible names: the card's own name comes from the comment, and the
+    // picture Size dialog's "Original size" and Compare's "Original document" hold the word too, so a name would
+    // satisfy this even if the balloon painted nothing (#9218).
+    assert!(paints_inside(&h, card(&h), "Original"), "the balloon paints the comment's original text again");
+    assert!(!paints_inside(&h, card(&h), "Discarded"), "no discarded draft remains painted in the balloon");
+    leave_field(&mut h);
+    assert_eq!(h.state().canvas.selected_balloon(), None, "the click on the page left the balloon");
+    assert_eq!(comment_text(h.state(), id), "Original", "and nothing is written later");
+}
+
+/// #10027: a reply typed but not posted in the selected balloon is posted, not lost, when a new comment is started.
+#[test]
+fn new_comment_posts_a_pending_reply_in_the_selected_balloon() {
+    let (mut h, id) = comment_harness();
+    select_balloon_card(&mut h, id);
+    h.state_mut().canvas.comments.reply = "Pending reply".into();
+    h.state_mut().run("select.text", json!({"text": "here"})).unwrap();
+    let new_id = h.state_mut().run("review.newComment", json!({})).unwrap()["id"].as_u64().unwrap() as u32;
+    h.app_frame();
+    let doc = &h.state().session.doc;
+    let replies: Vec<u32> = doc.comments.iter().filter(|(_, c)| c.parent == Some(id)).map(|(i, _)| *i).collect();
+    assert_eq!(replies.len(), 1, "the pending reply was posted");
+    assert_eq!(comment_text(h.state(), replies[0]), "Pending reply");
+    assert!(h.state().canvas.comments.reply.is_empty(), "the posted draft is cleared");
+    assert_eq!(h.state().canvas.selected_balloon(), Some(new_id), "the new balloon is selected");
+}
+
+/// #10027: creating a comment from Insert > Comment, Review > New Comment, right-click > New Comment,
+/// or Mod+Alt+M keeps the full Comments pane closed, selects the new balloon as a top-level comment,
+/// and focuses its box so immediate typing never overwrites the selected text.
+#[test]
+fn inserting_a_comment_shows_and_focuses_the_new_balloon_across_entry_points() {
+    use egui::accesskit::Role;
+
+    #[derive(Clone, Copy)]
+    enum Entry {
+        InsertTab,
+        ReviewTab,
+        ContextMenu,
+        Shortcut,
+    }
+
+    for (entry, target, note) in [
+        (Entry::InsertTab, "AlphaTarget", "Insert note"),
+        (Entry::ReviewTab, "BetaTarget", "Review note"),
+        (Entry::ContextMenu, "GammaTarget", "Menu note"),
+        (Entry::Shortcut, "DeltaTarget", "Shortcut note"),
+    ] {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("text.insert", json!({"text": format!("ExistingOne ExistingTwo {target} End.")})).unwrap();
+        for existing in ["ExistingOne", "ExistingTwo"] {
+            a.run("select.text", json!({"text": existing})).unwrap();
+            a.run("review.newComment", json!({"text": format!("Note for {existing}")})).unwrap();
+        }
+        a.run("select.text", json!({"text": target})).unwrap();
+        assert!(!a.session.view.comments_pane, "precondition: Comments pane starts closed");
+
+        let mut h = window_dt(a, Some(0.08));
+        // Give the document canvas focus, as after selecting text.
+        let ctx = h.ctx.clone();
+        h.state_mut().canvas.focus_page(&ctx);
+        steps(&mut h, 2);
+        let before_ids: std::collections::BTreeSet<u32> = h.state().session.doc.comments.keys().copied().collect();
+
+        match entry {
+            Entry::InsertTab => {
+                let insert_tab = h.get_by_role_and_label(Role::Tab, "Insert").rect().center();
+                click_at(&mut h, insert_tab);
+                steps(&mut h, 2);
+                let comment_btn = h.get_by_role_and_label(Role::Button, "Comment").rect().center();
+                click_at(&mut h, comment_btn);
+                steps(&mut h, 3);
+            }
+            Entry::ReviewTab => {
+                let review_tab = h.get_by_role_and_label(Role::Tab, "Review").rect().center();
+                click_at(&mut h, review_tab);
+                steps(&mut h, 2);
+                let comment_btn = h
+                    .query_all_by_role_and_label(Role::Button, "New\nComment")
+                    .chain(h.query_all_by_role_and_label(Role::Button, "New Comment"))
+                    .next()
+                    .expect("Review > New Comment button")
+                    .rect()
+                    .center();
+                click_at(&mut h, comment_btn);
+                steps(&mut h, 3);
+            }
+            Entry::ContextMenu => {
+                let caret = crate::canvas::cursor::caret_screen(h.state_mut()).expect("caret screen pos").0;
+                right_click(&mut h, caret);
+                pick(&mut h, &["New Comment"]);
+                steps(&mut h, 3);
+            }
+            Entry::Shortcut => {
+                let mods = if cfg!(target_os = "macos") {
+                    egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND | egui::Modifiers::ALT
+                } else {
+                    egui::Modifiers::CTRL | egui::Modifiers::COMMAND | egui::Modifiers::ALT
+                };
+                h.event(egui::Event::Key { key: egui::Key::M, physical_key: None, pressed: true, repeat: false, modifiers: mods });
+                h.app_frame();
+                h.event(egui::Event::Key { key: egui::Key::M, physical_key: None, pressed: false, repeat: false, modifiers: mods });
+                steps(&mut h, 3);
+            }
+        }
+
+        assert!(!h.state().session.view.comments_pane, "{note}: must not open the full Comments pane");
+        let after_ids: Vec<u32> = h.state().session.doc.comments.keys().copied().filter(|id| !before_ids.contains(id)).collect();
+        assert_eq!(after_ids.len(), 1, "{note}: created exactly one new comment");
+        let new_id = after_ids[0];
+        assert_eq!(h.state().session.doc.comments[&new_id].parent, None, "{note}: top-level comment, not a reply");
+        assert_eq!(h.state().canvas.selected_balloon(), Some(new_id), "{note}: new balloon is selected");
+        assert!(edit_field(&h).is_some_and(|n| n.is_focused()), "{note}: new comment Edit field has keyboard focus");
+
+        type_in(&mut h, note);
+        let body = h.state().session.doc.plain_text(StoryRef::Body);
+        assert!(body.contains(target), "{note}: selected document text {target:?} was preserved: {body:?}");
+        assert!(!body.contains(note), "{note}: typed comment text did not land in the document body: {body:?}");
+        assert!(edit_field(&h).and_then(|n| n.value()).is_some_and(|v| v.contains(note)), "{note}: typed text entered the balloon field");
+
+        leave_field(&mut h);
+        assert_eq!(comment_text(h.state(), new_id), note, "{note}: comment text saved");
+    }
+}
+
+/// #9218: the balloon's check reads the text its card paints, not the window's accessible names. A card scrolled out of
+/// the balloon column keeps the name it takes from the stored comment while it paints none of it, so a name search
+/// would pass with nothing drawn.
+#[test]
+fn the_balloon_check_reads_painted_text_not_its_name() {
+    let (mut h, id) = comment_harness_in(egui::vec2(1440.0, 900.0), 0);
+    let card = |h: &H| h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    assert!(paints_inside(&h, card(&h), "Original"), "a card in view paints the comment's text");
+    // Scroll the card up out of the balloon column.
+    h.event(egui::Event::PointerMoved(card(&h).center()));
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -200.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Default::default(),
+    });
+    h.app_frame();
+    let card = card(&h);
+    // The card still has its name (since craft-libs#3504 with bounds of no area on the column's edge), so a search
+    // of the window's names would still find the comment's text.
+    assert!(h.query_all_by_label_contains("WordCraft User: Original").next().is_some(), "the scrolled-out card keeps its name");
+    assert!(!paints_inside(&h, card, "Original"), "and paints none of the comment's text: the balloon check reads paint, so it fails");
+}
+
+/// #3268: clicking a balloon's Reply button, typing a reply and clicking away posts it as a
+/// reply comment under the original, not a draft that silently disappears.
+#[test]
+fn replying_to_a_comment_from_its_balloon_posts_the_reply() {
+    let (mut h, id) = comment_harness();
+    select_balloon_card(&mut h, id);
+    h.get_by_label("Reply").click();
+    steps(&mut h, 3);
+    type_in(&mut h, "A reply");
+    leave_field(&mut h);
+    let replies: Vec<u32> = h.state().session.doc.comments.iter().filter(|(_, c)| c.parent == Some(id)).map(|(k, _)| *k).collect();
+    assert_eq!(replies.len(), 1, "{:?}", h.state().session.doc.comments);
+    assert_eq!(comment_text(h.state(), replies[0]), "A reply");
+}
+
+/// #1348: a draft typed in one document never lands in another document's comment that happens
+/// to have the same id.
+#[test]
+fn a_comment_draft_stays_with_its_document() {
+    let (mut h, id) = comment_harness();
+    click_balloon(&mut h, id);
+    type_in(&mut h, " stale");
+    // An agent replaces the document while the balloon is still being typed in.
+    h.state_mut().session.set_document(wordcraft_doc::Document::new());
+    let a = h.state_mut();
+    a.run("text.insert", json!({"text": "Other words here"})).unwrap();
+    a.run("select.text", json!({"text": "words"})).unwrap();
+    let fresh = a.run("review.newComment", json!({"text": "Fresh"})).unwrap()["id"].as_u64().unwrap() as u32;
+    assert_eq!(fresh, id, "the new document reuses the comment id");
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    steps(&mut h, 3);
+    assert!(draft_text(h.state()).is_none_or(|d| !d.contains("stale")), "the draft is not the new document's");
+    click_balloon(&mut h, fresh);
+    leave_field(&mut h);
+    assert_eq!(comment_text(h.state(), fresh), "Fresh", "the old document's draft didn't leak in");
+}
+
+/// #1348: saving while a comment is still being typed saves what was typed.
+#[test]
+fn saving_writes_a_pending_comment_draft_first() {
+    let (mut h, id) = comment_harness();
+    click_balloon(&mut h, id);
+    type_in(&mut h, "Typed ");
+    let path = std::env::temp_dir().join(format!("wordcraft-1348-save-{}.docx", std::process::id()));
+    h.state_mut().run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    let text = comment_text(h.state(), id);
+    assert!(text.contains("Typed"), "the draft was written before saving: {text:?}");
+    assert!(!h.state().session.dirty, "and saved");
+    let saved = wordcraft_engine::io::open_path(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let part = saved.comments.values().next().expect("the comment was saved").part;
+    assert!(saved.plain_text(StoryRef::Part(part)).contains("Typed"), "the file has the typed text");
+}
+
+/// #1348: closing a document whose only change is a comment still being typed asks to save.
+#[test]
+fn closing_with_a_pending_comment_draft_asks_to_save() {
+    let (mut h, id) = comment_harness();
+    h.state_mut().session.dirty = false;
+    click_balloon(&mut h, id);
+    type_in(&mut h, "Typed ");
+    assert!(!h.state_mut().close_requested(), "the typed comment is an unsaved change");
+    assert!(h.state().closing.is_some(), "the save prompt asks about it");
+}
+
+/// #1348: an agent can't close the document while comment text is still being typed unless
+/// it passes `force`, as with unsaved changes. New and Open open beside it, losing nothing.
+#[test]
+fn an_agent_cannot_close_the_document_over_a_pending_comment_draft() {
+    let (mut h, id) = comment_harness();
+    h.state_mut().session.dirty = false;
+    click_balloon(&mut h, id);
+    type_in(&mut h, "Typed ");
+    let open = json!({"path": "/nonexistent/other.docx"});
+    assert!(crate::control::close_refused(h.state(), "file.open", &open).is_none());
+    assert!(crate::control::close_refused(h.state(), "file.new", &json!({})).is_none());
+    assert!(crate::control::close_refused(h.state(), "file.close", &json!({})).is_some());
+    assert!(crate::control::close_refused(h.state(), "file.close", &json!({"force": true})).is_none());
+    assert!(crate::control::close_refused(h.state(), "text.insert", &json!({"text": "x"})).is_none());
+    // The same for the command that names the document it closes (#3274).
+    let doc = h.state().session.document_id();
+    assert!(crate::control::close_refused(h.state(), "file.closeDocument", &json!({})).is_some());
+    assert!(crate::control::close_refused(h.state(), "file.closeDocument", &json!({"id": doc})).is_some());
+    assert!(crate::control::close_refused(h.state(), "file.closeDocument", &json!({"force": true})).is_none());
+}
+
+/// #1348: a draft the document refuses doesn't keep the window open: closing asks to save,
+/// and Don't Save drops the draft and closes.
+#[test]
+fn a_refused_comment_draft_can_be_dropped_on_close() {
+    let (mut h, _) = refused_draft();
+    assert!(!h.state_mut().close_requested(), "the refused draft is an unsaved change");
+    assert!(h.state().closing.is_some(), "the save prompt asks about it");
+    h.state_mut().run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+    assert!(h.state_mut().close_requested(), "Don't Save closes");
+}
+
+/// #1348: New with a refused draft opens beside it, asking nothing; the draft waits with its
+/// document and is there when that document is shown again.
+#[test]
+fn a_refused_comment_draft_stays_with_its_document_on_new() {
+    let (mut h, _) = refused_draft();
+    let document = h.state().session.document_id();
+    h.state_mut().run("file.new", json!({})).unwrap();
+    assert!(h.state().dialog_host.open_dialogs().is_empty(), "nothing is asked");
+    assert_ne!(h.state().session.document_id(), document, "New made a document");
+    assert!(!crate::panes::has_comment_drafts(h.state()), "the draft isn't the new document's");
+    h.state_mut().run("view.switchWindows", json!({"id": document})).unwrap();
+    assert!(crate::panes::has_comment_drafts(h.state()), "the draft is back with its document");
+}
+
+/// #1348: Save with a refused draft saves the rest of the document, keeps the draft and says why.
+#[test]
+fn saving_with_a_refused_comment_draft_saves_the_document() {
+    let (mut h, _) = refused_draft();
+    h.state_mut().session.dirty = true;
+    let path = std::env::temp_dir().join(format!("wordcraft-1348-refused-{}.docx", std::process::id()));
+    let r = h.state_mut().run("file.save", json!({"path": path.to_string_lossy()}));
+    let saved = wordcraft_engine::io::open_path(&path);
+    let _ = std::fs::remove_file(&path);
+    assert!(r.is_ok(), "{r:?}");
+    assert!(saved.is_ok(), "the document was saved");
+    assert!(!h.state().session.dirty);
+    assert!(draft_text(h.state()).is_some_and(|d| d.contains("Refused")), "the draft stays");
+    let status = h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+    assert!(status.contains("protected"), "the refusal is shown: {status:?}");
+}
+
+/// #1348: in a read-only document the comment fields can't be typed in. The shared read-only
+/// case of the balloon component cannot reach this: whether comments may change is the
+/// document's protection.
+#[test]
+fn comment_fields_are_read_only_where_comments_cant_change() {
+    let (mut h, id) = comment_harness();
+    h.state_mut().session.doc.settings.protection = Some("readOnly".into());
+    h.app_frame();
+    click_balloon(&mut h, id);
+    type_in(&mut h, "Typed ");
+    assert_eq!(draft_text(h.state()), None, "nothing was typed");
+    assert!(!crate::panes::has_comment_drafts(h.state()), "and no draft is pending");
+    assert_eq!(comment_text(h.state(), id), "Original");
+}
+
+// ---------------------------------------------------------------------------------------
+// The context menu
+// ---------------------------------------------------------------------------------------
+
+/// A right-click at `at`, the button pressed and released a frame apart.
+fn right_click(h: &mut H, at: Pos2) {
+    h.event(egui::Event::PointerMoved(at));
+    h.app_frame();
+    for pressed in [true, false] {
+        h.event(button(at, egui::PointerButton::Secondary, pressed));
+        h.app_frame();
+    }
+    steps(h, 2);
+}
+
+/// Where the open context menu's entry holding `label` is (an entry's label also has its
+/// shortcut or submenu arrow, and the ribbon above the page may show the same name).
+fn menu_entry(h: &H, label: &str) -> Option<Pos2> {
+    let top = h.state().canvas.page_rects().next().map_or(0.0, |(_, r)| r.min.y);
+    h.query_all_by_label_contains(label).map(|n| n.rect()).find(|r| r.min.y >= top).map(|r| r.center())
+}
+
+/// Picks `path` in the open context menu with the mouse: over each submenu on the way, then a
+/// click on the last entry.
+fn pick(h: &mut H, path: &[&str]) {
+    let Some((last, submenus)) = path.split_last() else { return };
+    for label in submenus {
+        let at = menu_entry(h, label).expect(label);
+        h.event(egui::Event::PointerMoved(at));
+        steps(h, 2);
+    }
+    let at = menu_entry(h, last).expect(last);
+    h.event(egui::Event::PointerMoved(at));
+    h.app_frame();
+    for pressed in [true, false] {
+        h.event(button(at, egui::PointerButton::Primary, pressed));
+        h.app_frame();
+    }
+    steps(h, 2);
+}
+
+/// Whether the open context menu has an entry holding each of `labels` (`true`) or none
+/// (`false`).
+fn assert_menu(h: &H, labels: &[&str], there: bool) {
+    for label in labels {
+        assert_eq!(menu_entry(h, label).is_some(), there, "{label} in the menu: {there}");
+    }
+}
+
+/// The screen point at the centre of the object at `pos`, on its page.
+fn object_centre(h: &mut H, pos: &Pos) -> Pos2 {
+    let rect = h.state_mut().session.layout().object(pos, 0).expect("the object is laid out").rect;
+    let page = h.state_mut().session.layout().caret(pos).map_or(0, |c| c.page);
+    page_to_screen(h.state_mut(), page, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0).expect("on screen")
+}
+
+/// The screen point of the caret at `pos`.
+fn caret_point(h: &mut H, pos: &Pos) -> Pos2 {
+    let c = h.state_mut().session.layout().caret(pos).expect("laid out");
+    page_to_screen(h.state_mut(), c.page, c.x + 1.0, c.top + c.height / 2.0).expect("on screen")
+}
+
+/// A document with a table of contents and one heading added after it, so the table is stale.
+fn toc_window() -> (H, usize) {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_engine::sample::report()), Default::default());
+    a.run("caret.docStart", json!({})).unwrap();
+    a.run("references.toc", json!({})).unwrap();
+    let h = window(a);
+    let entry =
+        h.state().session.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some("TOC1"))).expect("a TOC entry");
+    (h, entry)
+}
+
+/// Appends a Heading 1 paragraph named `name` to the body.
+fn add_heading(h: &mut H, name: &str) {
+    use wordcraft_doc::{Block, Paragraph, Path, props::CharProps};
+    let end = h.state().session.doc.body.len();
+    let heading = Paragraph::with_text(name, CharProps::default()).styled("Heading1");
+    h.state_mut().session.doc.insert_block(StoryRef::Body, &Path::top(end), Block::Para(heading)).unwrap();
+    h.state_mut().session.relayout();
+    steps(h, 6);
+}
+
+/// A picture selected in a plain document, and where to right-click it.
+fn picture_target() -> (H, Pos2) {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Text before the picture "})).unwrap();
+    a.run("insert.picture", picture_params(160)).unwrap();
+    let pos = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 0));
+    let mut h = window(a);
+    let at = object_centre(&mut h, &pos);
+    (h, at)
+}
+
+/// A rectangle shape selected in a plain document, and where to right-click it.
+fn shape_target() -> (H, Pos2) {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Text before the shape "})).unwrap();
+    a.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
+    let pos = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+    let mut h = window(a);
+    let at = object_centre(&mut h, &pos);
+    (h, at)
+}
+
+/// The caret on a table of contents entry of a stale table.
+fn toc_target() -> (H, Pos2) {
+    let (mut h, entry) = toc_window();
+    add_heading(&mut h, "Fresh heading");
+    let at = caret_point(&mut h, &Pos::body(entry, 2));
+    (h, at)
+}
+
+/// A second paragraph to paste into, with the first paragraph's word copied.
+fn paste_target() -> (H, Pos2) {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Bold\nTarget")), Default::default());
+    a.run("select.text", json!({"text": "Bold"})).unwrap();
+    a.run("edit.copy", json!({})).unwrap();
+    let mut h = window(a);
+    let at = caret_point(&mut h, &Pos::body(1, 6));
+    (h, at)
+}
+
+/// A table window with the caret in the cell at row 1, column 2.
+fn cell_target() -> (H, Pos2) {
+    let mut h = table_window();
+    let b = cell(&mut h, 1, 2);
+    let at = screen(&mut h, b.x + b.w / 2.0, b.y + b.h / 2.0);
+    (h, at)
+}
+
+/// A table window with the whole table selected, and a point inside it.
+fn table_target() -> (H, Pos2) {
+    let (mut h, at) = cell_target();
+    h.state_mut().run("table.selectTable", json!({})).unwrap();
+    steps(&mut h, 2);
+    (h, at)
+}
+
+/// A picture in a table cell, and where to right-click it.
+fn cell_picture_target() -> (H, Pos2, Pos) {
+    let mut h = table_window();
+    h.state_mut().run("caret.end", json!({})).unwrap();
+    h.state_mut().run("insert.picture", picture_params(60)).unwrap();
+    let pos = wordcraft_engine::cmd::objects::selected(&h.state().session).unwrap().0;
+    h.state_mut().session.sel = wordcraft_engine::Selection::caret(Pos::body(1, 0));
+    steps(&mut h, 4);
+    let at = object_centre(&mut h, &pos);
+    (h, at, pos)
+}
+
+/// One row of [`the_context_menu_rows_follow_the_target`]: how the target is made, the point to
+/// right-click, a check before the menu opens, and the rows the menu has and lacks.
+struct Target {
+    name: &'static str,
+    make: fn() -> (H, Pos2),
+    before: fn(&H),
+    present: &'static [&'static str],
+    absent: &'static [&'static str],
+}
+
+/// No check before the menu opens.
+fn nothing(_: &H) {}
+
+/// #1500: a shape's Format Shape… row opens a pane, but the pane is closed until it is
+/// picked, and Shape Fill applies to the selected shape.
+fn shape_commands_ready(h: &H) {
+    assert!(
+        craft::ui::runtime::commands::resolve(&h.ctx, craft::keymap::CommandRef::new("shape.fill")).enabled,
+        "Shape Fill applies to the selected shape"
+    );
+    assert!(!h.state().session.view.format_shape_pane, "the pane starts closed");
+}
+
+/// The context menu's rows follow what was right-clicked, as in Word: a picture offers Wrap
+/// Text and Insert Caption… (#513, #1230), a shape Format Shape… (#1500), a table of contents
+/// entry Update Field and Remove Table of Contents (#1197, #2179), text after a copy the
+/// ribbon's Paste items (#2583), a cell the cell's items and the whole table Distribute,
+/// AutoFit and Insert Caption… (never Select or Cell Alignment). Choosing a row is the
+/// command's own wiring, tested with the command; here only the rows are asserted, except the
+/// caption of a picture in a cell, which asks the dialog for a Figure label (not Table).
+#[test]
+fn the_context_menu_rows_follow_the_target() {
+    let targets = [
+        Target { name: "picture", make: picture_target, before: nothing, present: &["Wrap Text", "Insert Caption…"], absent: &["Update Field"] },
+        // A selected shape is an object like a picture: Wrap Text is its row too (#513).
+        Target {
+            name: "shape",
+            make: shape_target,
+            before: shape_commands_ready,
+            present: &["Format Shape…", "Wrap Text"],
+            absent: &["Update Field"],
+        },
+        Target {
+            name: "TOC entry",
+            make: toc_target,
+            before: nothing,
+            present: &["Paste", "Update Field", "Remove Table of Contents"],
+            absent: &["Format Shape…", "Wrap Text"],
+        },
+        Target {
+            name: "text after a copy",
+            make: paste_target,
+            before: nothing,
+            present: &["Paste", "Keep Text Only", "Merge Formatting", "Paste Special…"],
+            absent: &["Update Field", "Wrap Text"],
+        },
+        Target {
+            name: "cell",
+            make: cell_target,
+            before: nothing,
+            present: &["Insert", "Delete", "Split Cells", "Text Direction", "Table Properties…"],
+            absent: &["Merge Cells", "Distribute Rows", "AutoFit", "Select", "Cell Alignment"],
+        },
+        Target {
+            name: "whole table",
+            make: table_target,
+            before: nothing,
+            present: &["Delete", "Distribute Rows", "Distribute Columns", "AutoFit", "Insert Caption…", "Table Properties…"],
+            absent: &["Split Cells", "Merge Cells"],
+        },
+    ];
+    for t in targets {
+        let (mut h, at) = (t.make)();
+        (t.before)(&h);
+        assert_menu(&h, &["Wrap Text", "Update Field", "Distribute Rows"], false);
+        right_click(&mut h, at);
+        assert_menu(&h, t.present, true);
+        assert_menu(&h, t.absent, false);
+        if t.name == "cell" {
+            assert_eq!(h.state().session.sel.focus.path.cell().map(|(_, r, c)| (r, c)), Some((1, 2)), "the caret moved to the cell");
+        }
+        if t.name == "whole table" {
+            assert!(h.state().session.cell_range().is_some(), "a right-click on the selected table keeps it");
+        }
+        if t.name == "shape" {
+            assert!(!h.state().session.view.format_shape_pane, "the pane stays closed until the row is picked");
+        }
+    }
+
+    // A picture in a table cell: Insert Caption… proposes a Figure caption, and OK puts it
+    // under the picture in that cell.
+    let (mut h, at, pos) = cell_picture_target();
+    right_click(&mut h, at);
+    assert!(wordcraft_engine::cmd::objects::object_selection(&h.state().session).is_some(), "the right-click selected the picture");
+    assert_menu(&h, &["Insert Caption…", "Wrap Text"], true);
+    pick(&mut h, &["Insert Caption…"]);
+    let open = h.state().dialog_host.open_dialogs();
+    let caption = open.iter().find(|d| d.key.as_deref() == Some("caption")).expect("the caption dialog is open");
+    let label = caption.fields.as_ref().and_then(|f| f.get("label")).and_then(|l| l.as_str()).map(str::to_owned);
+    assert_eq!(label.as_deref(), Some("Figure"), "a picture in a table gets a figure caption");
+    h.get_by_label("OK").click();
+    steps(&mut h, 3);
+    let (table, r, c) = pos.path.cell().unwrap();
+    let paras: Vec<String> = h.state().session.doc.table(StoryRef::Body, &table).unwrap().rows[r].cells[c]
+        .blocks
+        .iter()
+        .filter_map(|b| b.as_para())
+        .map(|p| p.plain_text())
+        .collect();
+    assert_eq!(paras.last().map(String::as_str), Some("Figure 1"), "{paras:?}");
+}
+
+/// #2182: after Update Field has refreshed a table of contents once, the context menu on it
+/// still offers Update Field, so a later heading change can be brought in again.
+#[test]
+fn context_menu_on_a_toc_still_offers_update_field_after_an_update() {
+    let (mut h, _) = toc_window();
+    for round in 0..2 {
+        let name = format!("Fresh heading {round}");
+        add_heading(&mut h, &name);
+        let entry = h
+            .state()
+            .session
+            .doc
+            .body
+            .iter()
+            .position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some("TOC1")))
+            .expect("a TOC entry");
+        let at = caret_point(&mut h, &Pos::body(entry, 2));
+        right_click(&mut h, at);
+        assert_menu(&h, &["Paste"], true);
+        assert!(menu_entry(&h, "Update Field").is_some(), "round {round}: Update Field is offered");
+        pick(&mut h, &["Update Field"]);
+        let text = h.state().session.doc.plain_text(StoryRef::Body);
+        assert_eq!(text.matches(&name).count(), 2, "round {round}: the new heading is listed: {text}");
+    }
+}
+
+/// With just the caret in a cell, right-click › Delete › Delete Table removes the table, in
+/// one undo step (#1198: the menu offered only Delete Cells there).
+#[test]
+fn a_right_click_in_a_cell_deletes_the_table() {
+    let mut h = table_window();
+    let b = cell(&mut h, 0, 1);
+    let at = screen(&mut h, b.x + b.w / 2.0, b.y + b.h / 2.0);
+    right_click(&mut h, at);
+    assert!(h.state().session.cell_range().is_none(), "just the caret");
+    let depth = h.state().session.undo_depth();
+    pick(&mut h, &["Delete", "Delete Table"]);
+    assert!(h.state().session.doc.body.iter().all(|b| b.as_table().is_none()));
+    assert_eq!(h.state().session.undo_depth(), depth + 1);
+}
+
+/// With a column's cells selected, a right-click on one of them keeps them: the menu is a
+/// column's (Merge Cells, Distribute) and its Text Direction turns just the column, in one
+/// undo step; one on a cell beside them drops them, though that cell lies between the
+/// selection's ends in the text, and the menu is a cell's again.
+#[test]
+fn a_right_click_keeps_selected_cells_only_on_them() {
+    use wordcraft_doc::props::TextDirection;
+    let mut h = table_window();
+    h.state_mut().run("table.selectColumn", json!({})).unwrap();
+    assert_eq!(h.state().session.cell_range().map(|r| (r.rows, r.cols)), Some(((0, 1), (0, 0))));
+    let on = cell(&mut h, 1, 0);
+    let at = screen(&mut h, on.x + on.w / 2.0, on.y + on.h / 2.0);
+    right_click(&mut h, at);
+    assert_eq!(h.state().session.cell_range().map(|r| r.cols), Some((0, 0)), "still the column");
+    assert_menu(&h, &["Merge Cells", "Distribute Rows", "Distribute Columns", "Text Direction"], true);
+    assert_menu(&h, &["Split Cells", "AutoFit"], false);
+    let depth = h.state().session.undo_depth();
+    pick(&mut h, &["Text Direction"]);
+    assert_eq!(h.state().session.undo_depth(), depth + 1);
+    let t = h.state().session.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    let dir = |r: usize, c: usize| t.rows[r].cells[c].props.text_direction;
+    assert_eq!(
+        [dir(0, 0), dir(1, 0), dir(0, 1), dir(1, 2)],
+        [TextDirection::Down, TextDirection::Down, TextDirection::Horizontal, TextDirection::Horizontal]
+    );
+    let beside = cell(&mut h, 0, 2);
+    let at = screen(&mut h, beside.x + beside.w / 2.0, beside.y + beside.h / 2.0);
+    right_click(&mut h, at);
+    assert!(h.state().session.cell_range().is_none(), "the column is no longer selected");
+    assert_eq!(h.state().session.sel.focus.path.cell().map(|(_, r, c)| (r, c)), Some((0, 2)));
+    assert_menu(&h, &["Split Cells"], true);
+    assert_menu(&h, &["Merge Cells"], false);
+}
+
+// ---------------------------------------------------------------------------------------
+// Tracked change tips
+// ---------------------------------------------------------------------------------------
+
+/// #7887: resting the pointer on a tracked insertion shows a tip with the change's kind, its
+/// author and its time; beside the change, or with markup hidden, there is none.
+#[test]
+fn hovering_a_tracked_change_shows_its_author_and_time() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Plain words here")), Default::default());
+    a.session.author = "Ada Reviewer".into();
+    a.run("caret.docStart", json!({})).unwrap();
+    a.run("review.trackChanges", json!({"value": true})).unwrap();
+    a.run("text.insert", json!({"text": "Inserted "})).unwrap();
+    assert_eq!(a.session.doc.revisions.len(), 1, "one tracked insertion");
+    // A fixed time with no UTC time beside it, as a file's change has, so it shows as written
+    // whatever the machine's zone (`local_time` covers the changes made here).
+    a.session.doc.revisions[0].date = "2026-11-20T14:05:00Z".into();
+    a.session.doc.revisions[0].date_utc = None;
+    let mut h = window(a);
+    let point_at = |h: &mut H, off: usize| {
+        let c = h.state_mut().session.layout().caret(&Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off }).unwrap();
+        let at = screen(h, c.x, c.top + c.height / 2.0);
+        h.event(egui::Event::PointerMoved(at));
+        super::rest_for_tip(h);
+    };
+    let tips = |h: &H| h.query_all_by_label_contains("Inserted Ada Reviewer 2026-11-20 14:05").count();
+    // Between "Inserted" and its "e", then on "words", which was there before tracking began.
+    point_at(&mut h, 2);
+    assert!(tips(&h) > 0, "the inserted text's tip says it was inserted, by whom and when");
+    point_at(&mut h, "Inserted Plain w".len());
+    assert_eq!(tips(&h), 0, "text that wasn't changed has no tip");
+    h.state_mut().session.view.show_markup = false;
+    point_at(&mut h, 2);
+    assert_eq!(tips(&h), 0, "with markup hidden the change isn't marked, so it has no tip");
+}
+
+/// #7887: a paragraph whose own formatting changed while tracking (here its alignment) shows a
+/// Formatted tip on its text, while the markup shows formatting.
+#[test]
+fn hovering_a_paragraph_with_tracked_formatting_shows_formatted() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A centred line")), Default::default());
+    a.session.author = "Ada Reviewer".into();
+    a.run("review.trackChanges", json!({"value": true})).unwrap();
+    a.run("para.alignCenter", json!({})).unwrap();
+    assert!(a.session.doc.body[0].as_para().is_some_and(|p| p.props.fmt_change.is_some()), "the alignment is a tracked change");
+    let mut h = window(a);
+    let point_at = |h: &mut H| {
+        let c = h.state_mut().session.layout().caret(&Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 4 }).unwrap();
+        let at = screen(h, c.x, c.top + c.height / 2.0);
+        h.event(egui::Event::PointerMoved(at));
+        super::rest_for_tip(h);
+    };
+    let tips = |h: &H| h.query_all_by_label_contains("Formatted Ada Reviewer").count();
+    point_at(&mut h);
+    assert!(tips(&h) > 0, "the paragraph's text shows its formatting change");
+    h.state_mut().session.prefs.markup.formatting = false;
+    // The canvas asks for a tip again only when the pointer moves: away to the toggle and back.
+    h.event(egui::Event::PointerGone);
+    point_at(&mut h);
+    assert_eq!(tips(&h), 0, "with formatting markup off the change isn't marked, so it has no tip");
+}
+
+/// #7887 review: a link in a footnote shows its tip while the caret is in the body. The hover
+/// looks in the story under the pointer, so the link's tip still comes before the tracked
+/// change tip there.
+#[test]
+fn a_footnote_link_shows_its_tip_with_the_caret_in_the_body() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Body text")), Default::default());
+    a.run("caret.docEnd", json!({})).unwrap();
+    a.run("review.trackChanges", json!({"value": true})).unwrap();
+    a.run("references.footnote", json!({"text": "Note link"})).unwrap();
+    let note = a.session.sel.focus.story;
+    let pos = |off: usize| json!({"story": note, "path": [0], "off": off});
+    a.run("select.range", json!({"anchor": pos(5), "focus": pos(9)})).unwrap();
+    a.run("insert.link", json!({"url": "https://example.com/note"})).unwrap();
+    a.run("caret.set", json!({"pos": {"block": 0, "off": 2}})).unwrap();
+    assert_eq!(a.session.sel.focus.story, StoryRef::Body);
+    // The whole page in the window, footnote area and all.
+    a.run("view.zoom", json!({"value": 40})).unwrap();
+    let mut h = window(a);
+    let c = h.state_mut().session.layout().caret(&Pos { story: note, path: wordcraft_doc::Path::top(0), off: 7 }).unwrap();
+    let at = screen(&mut h, c.x, c.top + c.height / 2.0);
+    h.event(egui::Event::PointerMoved(at));
+    super::rest_for_tip(&mut h);
+    assert!(h.query_all_by_label_contains("https://example.com/note").count() > 0, "the footnote's link shows its tip (pointer at {at:?})");
+    assert_eq!(h.query_all_by_label_contains("Inserted ").count(), 0, "not the tracked insertion's tip");
+}
+
+/// #8849: choosing Paste in the right-click context menu pastes from the system clipboard
+/// directly without relying on a platform `RequestPaste` round-trip.
+#[test]
+fn context_menu_paste_inserts_system_clipboard_text() {
+    use craft::platform::clipboard::{Clipboard, Flavor, MemoryClipboard};
+    let mut clipboard = Clipboard::new(MemoryClipboard::default());
+    let _ = clipboard.write(&[Flavor::text("pasted text")]).unwrap();
+    let mut h = crate::test_harness::builder_with(move || crate::test_harness::install_spec().clipboard(clipboard))
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello ")), Default::default()),
+        );
+    steps(&mut h, 6);
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    right_click(&mut h, at);
+    assert!(h.state().canvas.context_menu_open, "menu open");
+    pick(&mut h, &["Paste"]);
+    steps(&mut h, 3);
+    assert_eq!(h.state().session.doc.body[0].as_para().unwrap().plain_text(), "Hello pasted text");
+}
+
+/// #9190: resolving a comment while its balloon is being edited keeps what was typed.
+#[test]
+fn resolving_a_comment_mid_edit_keeps_the_typed_text() {
+    let (mut h, id) = comment_harness();
+    click_balloon(&mut h, id);
+    type_in(&mut h, "Typed ");
+    let resolve = h.get_by_label("Resolve").rect().center();
+    click_at(&mut h, resolve);
+    assert!(h.state().session.doc.comments[&id].resolved);
+    assert_eq!(draft_text(h.state()), None, "resolving ends the edit");
+    h.app_frame();
+    assert!(edit_field(&h).is_none(), "the resolved balloon shows no edit field");
+    leave_field(&mut h);
+    let text = comment_text(h.state(), id);
+    assert!(text.contains("Typed "), "{text:?}");
+}
+
+const KEPT_DRAFT_STATUS: &str = "Comment edits paused. Reopen the comment with the draft.";
+const KEPT_DRAFT_CARD_NOTE: &str = "Reopen this comment to recover its draft.";
+
+fn pane_comment_field<'a>(h: &'a H, contents: &str) -> egui_kittest::Node<'a> {
+    use egui::accesskit::Role;
+    h.query_all_by_role_and_label(Role::MultilineTextInput, "Comment")
+        .chain(h.query_all_by_role_and_label(Role::TextInput, "Comment"))
+        .find(|node| node.value().as_deref() == Some(contents))
+        .unwrap_or_else(|| panic!("the Comments pane should show {contents:?}"))
+}
+
+fn assert_no_kept_draft_guidance(h: &H) {
+    assert!(h.query_all_by_label(KEPT_DRAFT_CARD_NOTE).next().is_none());
+    assert!(h.query_all_by_label(KEPT_DRAFT_STATUS).next().is_none());
+}
+
+/// With the Comments pane open, an ordinarily resolved comment is read-only and blocks no other comment.
+fn assert_ordinary_resolved_comment_is_read_only(h: &mut H) {
+    use egui_kittest::kittest::NodeT;
+
+    h.state_mut().run("view.commentsPane", json!({"value": true})).unwrap();
+    steps(h, 3);
+    assert_no_kept_draft_guidance(h);
+    assert!(pane_comment_field(h, "Original").accesskit_node().is_disabled(), "an ordinary resolved comment is read-only");
+    assert!(!pane_comment_field(h, "Unrelated").accesskit_node().is_disabled(), "an ordinary resolved comment does not block edits elsewhere");
+    h.state_mut().run("view.commentsPane", json!({"value": false})).unwrap();
+}
+
+/// With the Comments pane open, only the card holding the kept draft carries the recovery note; its Reopen
+/// button restores the draft editor, and Undo returns the draft to waiting.
+fn reopen_kept_draft_from_the_pane(h: &mut H, id: u32, unrelated: u32, draft: &str) {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT;
+
+    h.state_mut().run("view.commentsPane", json!({"value": true})).unwrap();
+    steps(h, 3);
+    let owner = pane_comment_field(h, "Original");
+    let note = h.get_by_label(KEPT_DRAFT_CARD_NOTE).rect();
+    assert!(note.bottom() <= owner.rect().top() && owner.rect().top() - note.bottom() < owner.rect().height(), "only the draft's card has the note");
+    assert_eq!(h.query_all_by_label(KEPT_DRAFT_CARD_NOTE).count(), 1);
+    assert!(paints_inside(h, Rect::EVERYTHING, KEPT_DRAFT_CARD_NOTE));
+    assert!(owner.accesskit_node().is_disabled());
+    assert!(pane_comment_field(h, "Unrelated").accesskit_node().is_disabled(), "the unrelated field is still blocked");
+    assert!(!h.state().session.doc.comments[&unrelated].resolved);
+    let owner = pane_comment_field(h, "Original").rect();
+    let reopen = h
+        .query_all_by_role_and_label(Role::Button, "Reopen")
+        .map(|node| node.rect().center())
+        .find(|p| p.x >= owner.left() && p.x <= owner.right() && p.y >= owner.bottom())
+        .expect("the draft card's Reopen button");
+    click_at(h, reopen);
+    steps(h, 2);
+    assert!(!h.state().session.doc.comments[&id].resolved);
+    assert_no_kept_draft_guidance(h);
+    assert!(!pane_comment_field(h, draft).accesskit_node().is_disabled(), "Reopen restores the original draft editor");
+    assert!(!pane_comment_field(h, "Unrelated").accesskit_node().is_disabled());
+    assert_eq!(comment_text(h.state(), unrelated), "Unrelated");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(h.state().session.doc.comments[&id].resolved, "Undo still returns the draft to its waiting state");
+    h.state_mut().run("view.commentsPane", json!({"value": false})).unwrap();
+}
+
+/// Undoing Reopen locks the comment again without leaving its draft in an editable field
+/// or writing the draft into the resolved comment.
+#[test]
+fn undoing_comment_reopen_keeps_the_draft_for_the_next_reopen() {
+    let (mut h, id) = comment_harness();
+    h.state_mut().run("select.text", json!({"text": "here"})).unwrap();
+    let unrelated = h.state_mut().run("review.newComment", json!({"text": "Unrelated"})).unwrap()["id"].as_u64().unwrap() as u32;
+    h.state_mut().run("review.resolveComment", json!({"id": id, "value": true})).unwrap();
+    assert_ordinary_resolved_comment_is_read_only(&mut h);
+    h.state_mut().run("review.resolveComment", json!({"id": id, "value": false})).unwrap();
+    steps(&mut h, 3);
+    click_balloon(&mut h, id);
+    type_in(&mut h, "Draft to keep ");
+    let draft = draft_text(h.state()).expect("the balloon has an uncommitted draft");
+    assert!(draft.contains("Draft to keep"));
+    assert_eq!(comment_text(h.state(), id), "Original");
+
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(h.state().session.doc.comments[&id].resolved, "Undo takes back Reopen");
+    assert!(h.state().session.can_redo());
+    steps(&mut h, 3);
+    assert!(edit_field(&h).is_none(), "a resolved comment still has no editor");
+    leave_field(&mut h);
+    assert_eq!(draft_text(h.state()).as_deref(), Some(draft.as_str()));
+    assert!(h.state().status.as_ref().is_some_and(|s| s.text.contains("Reopen")));
+    h.state_mut().status.as_mut().unwrap().until = 0.0;
+    steps(&mut h, 2);
+    assert!(h.state().status_message().is_none(), "the temporary status has expired");
+    assert!(h.query_all_by_label(KEPT_DRAFT_STATUS).next().is_some(), "the lasting reason is accessible with the pane closed");
+    assert!(paints_whole(&h, KEPT_DRAFT_STATUS), "the whole reason is painted in the status bar, not shortened");
+
+    reopen_kept_draft_from_the_pane(&mut h, id, unrelated, &draft);
+
+    h.state_mut().run("edit.redo", json!({})).unwrap();
+    assert!(!h.state().session.doc.comments[&id].resolved, "Redo reopens the same comment");
+    assert_eq!(draft_text(h.state()).as_deref(), Some(draft.as_str()));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    steps(&mut h, 3);
+
+    let path = std::env::temp_dir().join(format!("wordcraft-9446-draft-{}.docx", std::process::id()));
+    h.state_mut().run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    let saved = wordcraft_engine::io::open_path(&path).unwrap();
+    let saved_comment = saved.comments.get(&id).unwrap();
+    assert!(saved_comment.resolved);
+    assert_eq!(saved.plain_text(StoryRef::Part(saved_comment.part)), "Original");
+    assert_eq!(draft_text(h.state()).as_deref(), Some(draft.as_str()));
+    assert!(h.state().status.as_ref().is_some_and(|s| s.text.contains("Reopen")));
+    assert!(!h.state_mut().close_requested(), "the retained draft still counts as unsaved");
+    let close = h.state_mut().run("ui.saveChanges", json!({"answer": "save"}));
+    assert!(close.is_err(), "Save and Close cannot silently discard a refused draft");
+    assert!(h.state().has_document());
+    assert_eq!(draft_text(h.state()).as_deref(), Some(draft.as_str()));
+
+    h.state_mut().run("review.resolveComment", json!({"id": id})).unwrap();
+    assert!(!h.state().session.doc.comments[&id].resolved);
+    let before_edit = h.state().session.undo_depth();
+    h.state_mut().run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    let saved = wordcraft_engine::io::open_path(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let saved_comment = saved.comments.get(&id).unwrap();
+    assert!(!saved_comment.resolved);
+    assert_eq!(saved.plain_text(StoryRef::Part(saved_comment.part)), draft);
+    assert!(draft_text(h.state()).is_none());
+    assert_eq!(h.state().session.undo_depth(), before_edit + 1, "the saved edit is its own undo step");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(comment_text(h.state(), id), "Original");
+    assert!(!h.state().session.doc.comments[&id].resolved);
+}
+
+/// Bringing back a lower-ID reply through Undo must not move another reply's draft onto it.
+#[test]
+fn saving_a_reply_draft_after_undo_keeps_its_original_reply() {
+    use egui::accesskit::Role;
+
+    let (mut h, root) = comment_harness();
+    let a = h.state_mut();
+    let reply = |a: &mut WordApp, text: &str| {
+        let result = a.run("review.reply", json!({"id": root, "text": text})).unwrap();
+        u32::try_from(result["id"].as_u64().unwrap()).unwrap()
+    };
+    let b = reply(a, "Reply B");
+    let c = reply(a, "Reply C");
+    assert!(b < c);
+    a.run("review.deleteComment", json!({"id": b})).unwrap();
+    a.run("review.resolveComment", json!({"id": root, "value": true})).unwrap();
+    a.run("review.resolveComment", json!({"id": root, "value": false})).unwrap();
+    a.run("view.commentsPane", json!({"value": true})).unwrap();
+    steps(&mut h, 3);
+    let field = h
+        .query_all_by_role_and_label(Role::MultilineTextInput, "Comment")
+        .chain(h.query_all_by_role_and_label(Role::TextInput, "Comment"))
+        .find(|node| node.value().as_deref() == Some("Reply C"))
+        .expect("the pane shows Reply C's editor")
+        .rect()
+        .center();
+    click_at(&mut h, field);
+    type_in(&mut h, "Edited ");
+    let draft = draft_text(h.state()).expect("the pane has an uncommitted reply draft");
+    assert!(draft.contains("Edited"));
+    assert_eq!(comment_text(h.state(), c), "Reply C");
+
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(h.state().session.doc.comments[&c].resolved);
+    steps(&mut h, 3);
+    leave_field(&mut h);
+    assert_eq!(draft_text(h.state()).as_deref(), Some(draft.as_str()));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(comment_text(h.state(), b), "Reply B");
+    assert_eq!(comment_text(h.state(), c), "Reply C");
+    let ordinal = h.state().canvas.comments.editing.as_ref().unwrap().1;
+
+    let path = std::env::temp_dir().join(format!("wordcraft-9448-reply-draft-{}.docx", std::process::id()));
+    h.state_mut().run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(comment_text(h.state(), root), "Original");
+    assert_eq!(comment_text(h.state(), b), "Reply B");
+    assert_eq!(comment_text(h.state(), c), draft);
+    assert!(draft_text(h.state()).is_none());
+    let saved = wordcraft_engine::io::open_path(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let mut replies =
+        saved.comments.values().filter(|comment| comment.parent.is_some()).map(|comment| saved.plain_text(StoryRef::Part(comment.part)));
+    assert!(replies.clone().any(|text| text == "Reply B"));
+    assert!(replies.any(|text| text == draft));
+    assert_eq!(ordinal, 2, "the editor now points at the restored reply order");
+}
+
+/// #9190: double-clicking a resolved comment balloon must not open it for editing.
+#[test]
+fn double_clicking_a_resolved_comment_balloon_does_not_open_edit() {
+    let (mut h, id) = comment_harness();
+    h.state_mut().run("review.resolveComment", json!({"id": id})).unwrap();
+    steps(&mut h, 3);
+    assert!(h.state().session.doc.comments[&id].resolved);
+
+    select_balloon_card(&mut h, id);
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    double_click_at(&mut h, card.left_top() + vec2(30.0, 8.0));
+    assert!(h.state().canvas.comments.editing.is_none(), "a resolved balloon must not enter edit mode");
+    assert!(edit_field(&h).is_none(), "no inline edit field should open for a resolved balloon");
+}
+
+/// A list's indents come from its level, not from the paragraph or its style: the ruler's markers stand where the
+/// page draws the bullet and the text, not at the margin (#8135).
+#[test]
+fn ruler_indent_markers_stand_at_a_list_paragraphs_bullet_and_text() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Bread"})).unwrap();
+    a.run("para.bullets", json!({})).unwrap();
+    a.run("caret.home", json!({})).unwrap();
+    a.run("view.ruler", json!({"value": true})).unwrap();
+    let mut h = window(a);
+    let marker = |h: &H, name: &str| h.query_all_by_label_contains(name).next().expect("the marker").rect().center().x;
+    let (first, hanging) = (marker(&h, "First Line Indent"), marker(&h, "Hanging Indent"));
+    let body_x = h.state_mut().session.layout().pages[0].body.x;
+    let margin = page_to_screen(h.state_mut(), 0, body_x, 0.0).expect("on screen").x;
+    let text = caret_screen(h.state_mut()).expect("the caret").0.x;
+    assert!(margin < first && first < hanging, "the bullet is indented and the text hangs past it: {margin} {first} {hanging}");
+    assert!((hanging - text).abs() < 1.5, "the hanging indent marker is over the start of the text: {hanging} vs {text}");
+}
+
+#[test]
+fn rtl_odf_indent_drag_keeps_asymmetric_padding_on_the_correct_side() {
+    use wordcraft_doc::{
+        Document, OdfLayout, Path, StoryRef,
+        props::{Border, Borders},
+    };
+    let mut doc = Document::from_text("Sample");
+    doc.settings.odf = Some(OdfLayout::default());
+    let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.bidi = Some(true);
+    p.props.indent_left = Some(36.0);
+    p.props.indent_right = Some(45.0);
+    p.props.borders = Some(Borders {
+        left: Some(Border { space: 9.0, ..Default::default() }),
+        right: Some(Border { space: 27.0, ..Default::default() }),
+        ..Default::default()
+    });
+    let mut a = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+    a.run("view.ruler", json!({"value": true})).unwrap();
+    let mut h = window_dt(a, Some(1.0 / 60.0));
+    let marker = |h: &H, label: &str| h.query_all_by_label_contains(label).next().expect("indent marker").rect().center();
+    let x0 = page_to_screen(h.state_mut(), 0, 0.0, 0.0).unwrap().x;
+    let x36 = page_to_screen(h.state_mut(), 0, 36.0, 0.0).unwrap().x;
+    for (label, screen_delta, start, end) in [("Left Indent", x0 - x36, 72.0, 45.0), ("Right Indent", x36 - x0, 72.0, 81.0)] {
+        let from = marker(&h, label);
+        let to = from + vec2(screen_delta, 0.0);
+        drag_between(&mut h, from, to);
+        let para = h.state().session.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        assert_eq!((para.props.indent_left, para.props.indent_right), (Some(start), Some(end)), "{label}");
+        assert!((marker(&h, label).x - to.x).abs() < 2.0, "{label} jumps after release");
+    }
+}

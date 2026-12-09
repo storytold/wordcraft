@@ -1,18 +1,37 @@
-use super::{DocLayout, Hash, Hasher, Page, Placed, Pos, Pos2, Rect, StoryRef, WordApp, json, pos2};
+use std::fmt::Write as _;
+
+use craft::ui::primitives::textures::MAX_TEXTURE;
+
+use super::{DocLayout, Hash, Hasher, Page, Placed, Pos, Rect, WordApp, json};
+
+/// Streams `Debug` formatting directly into a [`Hasher`] without intermediate `String` allocations.
+struct HashFmt<'a>(&'a mut std::collections::hash_map::DefaultHasher);
+
+impl std::fmt::Write for HashFmt<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
+}
 
 /// Fingerprint of everything outside the layout that changes how pages render: the view's
 /// marks and markup, dark mode, the page colour and watermark, header/body dimming, the media,
 /// and (while a drag lasts) the object left out of the page.
-/// Taken once per frame.
+/// Taken once per pass.
+// lean: a hash of the view inputs stands in for the page-raster revision; the upgrade is an engine render-inputs
+// revision that the pages' pictures key on directly.
 pub(super) fn view_key(app: &WordApp, dim_body: bool, hidden: Option<&Pos>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    // A page drawn under the system's earlier text settings, or the user's earlier smoothing choice, must not pass
+    // for one drawn under these.
+    (crate::screen_text::current().key(), app.session.prefs.text_smoothing).hash(&mut h);
     let v = &app.session.view;
     (v.marks, app.session.prefs.marks, v.show_markup, v.dark_mode, wordcraft_render::DARK_PAPER, v.hide_ink, v.draw.replay).hash(&mut h);
-    (v.read_mode, v.read_page_color).hash(&mut h);
+    (v.read_mode, v.read_page_color, app.session.prefs.paper_color).hash(&mut h);
     app.session.prefs.markup.hash(&mut h);
     dim_body.hash(&mut h);
-    format!("{:?}{:?}{:?}", app.session.doc.settings.page_color, app.session.doc.settings.page_picture, app.session.doc.settings.watermark)
-        .hash(&mut h);
+    app.session.doc.settings.page_color.map(|c| (c.0, c.1, c.2)).hash(&mut h);
+    let _ = write!(HashFmt(&mut h), "{:?}|{:?}", app.session.doc.settings.page_picture, app.session.doc.settings.watermark);
     app.session.doc.media.len().hash(&mut h);
     // A page drawn without a dragged object must not pass for the page with it: the drag starts
     // and ends change the key once each, so the page is rendered again then and only then.
@@ -22,28 +41,45 @@ pub(super) fn view_key(app: &WordApp, dim_body: bool, hidden: Option<&Pos>) -> u
 
 /// Fingerprint of a page's laid-out content. A layout never changes once made, so this is
 /// taken once per page and layout ([`PageKeys`]), not every frame.
-fn page_content_key(page: &Page) -> u64 {
+pub(super) fn page_content_key(page: &Page) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (page.w.to_bits(), page.h.to_bits()).hash(&mut h);
     for list in [&page.items, &page.header, &page.footer] {
         list.len().hash(&mut h);
         for it in list.iter() {
+            std::mem::discriminant(it).hash(&mut h);
             match it {
                 Placed::Lines { para, l0, l1, x, y, turn, .. } => {
                     (std::sync::Arc::as_ptr(para) as usize, l0, l1, x.to_bits(), y.to_bits(), turn).hash(&mut h);
                 }
-                Placed::Fill { rect, color } => format!("{rect:?}{color:?}").hash(&mut h),
-                Placed::Rule { x0, y0, x1, y1, border } => format!("{x0}{y0}{x1}{y1}{border:?}").hash(&mut h),
-                Placed::Image { rect, media, spin, .. } => format!("{rect:?}{media}{spin:?}").hash(&mut h),
+                Placed::Fill { rect, color } => {
+                    (rect.x.to_bits(), rect.y.to_bits(), rect.w.to_bits(), rect.h.to_bits(), color.0, color.1, color.2).hash(&mut h);
+                }
+                Placed::Rule { x0, y0, x1, y1, border } => {
+                    (x0.to_bits(), y0.to_bits(), x1.to_bits(), y1.to_bits()).hash(&mut h);
+                    let _ = write!(HashFmt(&mut h), "{border:?}");
+                }
+                Placed::Image { rect, media, crop, spin, fx, .. } => {
+                    (rect.x.to_bits(), rect.y.to_bits(), rect.w.to_bits(), rect.h.to_bits()).hash(&mut h);
+                    media.hash(&mut h);
+                    for c in crop {
+                        c.to_bits().hash(&mut h);
+                    }
+                    let _ = write!(HashFmt(&mut h), "{spin:?}|{fx:?}");
+                }
                 Placed::Shape { rect, kind, fill, stroke, stroke_width, effects, freeform, spin, extra, .. } => {
-                    format!("{rect:?}{kind:?}{fill:?}{stroke:?}{stroke_width}{effects:?}{spin:?}{extra:?}").hash(&mut h);
+                    (rect.x.to_bits(), rect.y.to_bits(), rect.w.to_bits(), rect.h.to_bits(), stroke_width.to_bits()).hash(&mut h);
                     freeform.as_ref().map(|f| std::sync::Arc::as_ptr(f) as usize).hash(&mut h);
+                    let _ = write!(HashFmt(&mut h), "{kind:?}|{fill:?}|{stroke:?}|{effects:?}|{spin:?}|{extra:?}");
                 }
                 Placed::Graphic { rect, graphic, spin, .. } => {
                     (std::sync::Arc::as_ptr(graphic) as usize, rect.x.to_bits(), rect.y.to_bits(), rect.w.to_bits(), rect.h.to_bits()).hash(&mut h);
-                    format!("{spin:?}").hash(&mut h)
+                    let _ = write!(HashFmt(&mut h), "{spin:?}");
                 }
-                Placed::Clip { rect, spin, items } => format!("{rect:?}{spin:?}{items:?}").hash(&mut h),
+                Placed::Clip { rect, spin, items } => {
+                    (rect.x.to_bits(), rect.y.to_bits(), rect.w.to_bits(), rect.h.to_bits()).hash(&mut h);
+                    let _ = write!(HashFmt(&mut h), "{spin:?}|{items:?}");
+                }
                 Placed::Cell { .. } | Placed::Object { .. } => {}
             }
         }
@@ -64,7 +100,7 @@ pub(crate) struct PageKeys {
 }
 
 impl PageKeys {
-    fn content(&mut self, layout: &std::sync::Arc<DocLayout>, i: usize) -> u64 {
+    pub(super) fn content(&mut self, layout: &std::sync::Arc<DocLayout>, i: usize) -> u64 {
         if !self.layout.as_ref().is_some_and(|l| std::sync::Arc::ptr_eq(l, layout)) {
             self.layout = Some(layout.clone());
             self.keys = vec![None; layout.pages.len()];
@@ -82,122 +118,39 @@ impl PageKeys {
     }
 }
 
-/// The texture cache key of page `i`: its content, the view, and the raster scale.
-pub(super) fn page_key(app: &mut WordApp, layout: &std::sync::Arc<DocLayout>, i: usize, view: u64, scale_px: f32) -> u64 {
+/// What page `i` shows, whatever its size: its content and the view (`view_key`). The page's picture is versioned
+/// by it.
+pub(super) fn page_shows(keys: &mut PageKeys, layout: &std::sync::Arc<DocLayout>, i: usize, view: u64) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (view, scale_px.to_bits(), app.canvas.page_keys.content(layout, i)).hash(&mut h);
+    (view, keys.content(layout, i)).hash(&mut h);
     h.finish()
-}
-
-pub(super) fn to_screen(origin: Pos2, page_rect: Rect, scale: f32, x: f32, y: f32) -> Pos2 {
-    pos2(origin.x + page_rect.min.x + x * scale, origin.y + page_rect.min.y + y * scale)
-}
-
-/// A page raster as an egui image. Both hold premultiplied RGBA8, so the pixels go across as they
-/// are: un-premultiplying them for egui to premultiply again gave the same image for two more
-/// passes over every pixel of the page, on each keystroke.
-pub(super) fn page_image(img: &wordcraft_render::Rendered) -> egui::ColorImage {
-    egui::ColorImage::from_rgba_premultiplied([img.width as usize, img.height as usize], &img.pixels)
-}
-
-/// Place a raster at a physical-pixel-aligned origin and its exact device-pixel size.
-pub(super) fn texel_aligned_rect(layout: Rect, texture_px: egui::Vec2, ppp: f32) -> Rect {
-    let snap = |v: f32| (v * ppp).round() / ppp;
-    Rect::from_min_size(pos2(snap(layout.min.x), snap(layout.min.y)), texture_px / ppp)
-}
-
-/// Tile indices intersecting the view, in a fixed grid of raster pixels. The grid follows the
-/// document, not the viewport, so scrolling never changes tile contents or their cache keys.
-pub(super) fn visible_tiles(page_rect: Rect, clip: Rect, screen_scale: f32, raster_scale: f32, tile_height_px: usize) -> std::ops::Range<usize> {
-    if !page_rect.intersects(clip)
-        || !screen_scale.is_finite()
-        || !raster_scale.is_finite()
-        || screen_scale <= 0.0
-        || raster_scale <= 0.0
-        || tile_height_px == 0
-    {
-        return 0..0;
-    }
-    let total_px = (page_rect.height() / screen_scale * raster_scale).ceil() as usize;
-    let count = total_px.div_ceil(tile_height_px);
-    let at = |y: f32| ((y - page_rect.min.y).clamp(0.0, page_rect.height()) / screen_scale * raster_scale) / tile_height_px as f32;
-    let first = (at(clip.top()).floor() as usize).min(count);
-    let last = (at(clip.bottom()).ceil() as usize).min(count);
-    first..last.max(first)
 }
 
 pub(crate) fn page_screen_scale(rect: Rect, page: &Page, fallback: f32) -> f32 {
     if page.w > 0.0 { rect.width() / page.w } else { fallback }
 }
 
-/// Closest the drawing grid's lines get on screen; zoomed far out, every other line is skipped.
-pub(super) const DRAWING_GRID_MIN_PX: f32 = 4.0;
-
-/// Most grid lines drawn each way on one page (page sizes come from files).
-pub(super) const DRAWING_GRID_MAX_LINES: usize = 2000;
-
-/// The View › Gridlines drawing grid over a page's text area, in document points: the x of each
-/// vertical line and the y of each horizontal line, starting at the margins and `step` (across,
-/// down) apart, never outside the margins. Drawn on screen only — never printed or exported.
-pub(super) fn drawing_grid(body: wordcraft_geom::Rect, step: (f32, f32)) -> (Vec<f32>, Vec<f32>) {
-    let axis = |start: f32, len: f32, step: f32| -> Vec<f32> {
-        if !(step.is_finite() && step > 0.0 && start.is_finite() && len.is_finite() && len >= 0.0) {
-            return Vec::new();
-        }
-        let end = start + len + 0.01;
-        (0..DRAWING_GRID_MAX_LINES).map(|k| start + k as f32 * step).take_while(|p| *p <= end).collect()
-    };
-    (axis(body.x, body.w, step.0), axis(body.y, body.h, step.1))
-}
-
-/// Global View Gridlines outlines every table (#1628). While editing a header/footer, also
-/// outline that story's cells (#2197), without adding printable borders or changing the view flag.
-pub(super) fn gridline_cells(page: &Page, all: bool, editing: Option<StoryRef>) -> impl Iterator<Item = wordcraft_geom::Rect> + '_ {
-    // Automatic header/footer guides need not scan a potentially large body placement list.
-    let body = if all { page.items.as_slice() } else { &[] };
-    body.iter().chain(&page.header).chain(&page.footer).filter_map(move |it| match it {
-        Placed::Cell { rect, covered: false, story, .. } if all || Some(*story) == editing => Some(*rect),
-        _ => None,
-    })
-}
-
-/// The drawing grid's spacing in points at a screen scale: the document's spacing (`w:drawingGrid*Spacing`;
-/// ECMA-376's 1/8 inch when it doesn't say), doubled until the lines are at least
-/// [`DRAWING_GRID_MIN_PX`] apart on screen.
-pub(super) fn drawing_grid_step(spacing: f32, scale: f32) -> f32 {
-    let mut step = if spacing.is_finite() && spacing > 0.0 { spacing } else { wordcraft_doc::DEFAULT_GRID };
-    if !(scale.is_finite() && scale > 0.0) {
-        return step;
-    }
-    for _ in 0..16 {
-        if step * scale >= DRAWING_GRID_MIN_PX {
-            break;
-        }
-        step *= 2.0;
-    }
-    step
-}
-
-/// Draw the document canvas in the space `ui` has left, one frame: the pages, caret, selection
-/// and rulers, with the mouse editing and the pointer shape over them.
 /// The layout the page shows: the document's own, or with the table Insert › Table's grid is
 /// hovering over (#3931). The preview is laid out on a copy, so the document and its undo history
 /// change only when a square is clicked.
 pub(super) fn shown_layout(app: &mut WordApp) -> std::sync::Arc<DocLayout> {
-    let Some((rows, cols)) = app.canvas.table_preview.take() else {
+    let table = app.canvas.table_preview.take().map(|(rows, cols)| ("insert.table".to_string(), json!({"rows": rows, "cols": cols})));
+    let command = app.canvas.command_preview.take();
+    app.canvas.command_previewed = command.clone().filter(|_| table.is_none());
+    let Some((id, params)) = table.or(command) else {
         app.canvas.table_preview_layout = None;
         return app.session.layout();
     };
     // The caret can move, or the view change, with the grid still hovered: the table then goes
     // somewhere else, or the page is laid out to another width.
-    let key = ((rows, cols, app.session.document_id(), app.session.rev(), app.session.sel.clone()), app.session.layout());
+    let key = ((id.clone(), params.clone(), app.session.document_id(), app.session.rev(), app.session.sel.clone()), app.session.layout());
     if let Some((k, _, _, l)) = &app.canvas.table_preview_layout
         && k.0 == key.0
         && std::sync::Arc::ptr_eq(&k.1, &key.1)
     {
         return l.clone();
     }
-    match app.session.preview_layout("insert.table", &json!({"rows": rows, "cols": cols})) {
+    match app.session.preview_layout(&id, &params) {
         Some((doc, sel, l)) => {
             app.canvas.table_preview_layout = Some((key, doc, sel, l.clone()));
             l
@@ -221,9 +174,20 @@ pub(crate) fn preview_sel(app: &WordApp) -> Option<&wordcraft_engine::Selection>
     app.canvas.table_preview_layout.as_ref().map(|(_, _, sel, _)| sel)
 }
 
+/// Whether the pages are drawn dark: View › Switch Modes, or in Read Mode the Page color's
+/// Inverse (Switch Modes is ignored there). Drawing over the pages (ink, drag previews) follows it.
+pub(crate) fn dark_page(app: &WordApp) -> bool {
+    use wordcraft_engine::cmd::view::ReadPageColor;
+    let v = &app.session.view;
+    if v.read_mode { v.read_page_color == ReadPageColor::Inverse } else { v.dark_mode }
+}
+
 /// Render options for this view's page rasters: marks, markup, dark page, header/body dimming.
 pub(super) fn page_render_options(app: &WordApp, dim_body: bool) -> wordcraft_render::RenderOptions {
     let mut opts = screen_render_options();
+    // Pages, and only pages, follow the system's own text settings once they are known ([`crate::screen_text`]);
+    // `view_key` has them, so a change redraws the pages.
+    crate::screen_text::current().apply(&mut opts);
     opts.display.marks = app.session.view.marks;
     opts.display.always = app.session.prefs.marks;
     opts.display.placeholders = true;
@@ -231,22 +195,128 @@ pub(super) fn page_render_options(app: &WordApp, dim_body: bool) -> wordcraft_re
     // Ink Replay draws the ink itself, stroke by stroke, over pages without it.
     opts.display.hide_ink = app.session.view.hide_ink || app.session.view.draw.replay;
     opts.display.revisions = app.session.prefs.markup.clone();
-    opts.dark = app.session.view.dark_mode;
+    opts.dark = dark_page(app);
     opts.dark_paper = wordcraft_render::DARK_PAPER;
-    // In Read Mode the Page color sets the paper and the dark page, and Switch Modes is ignored.
+    // A screen tint (View › Paper color) paints the page, unless the page is drawn dark.
+    if !opts.dark {
+        opts.paper = app.session.prefs.paper_color.color();
+    }
+    // In Read Mode the Page color sets the paper: Sepia and Inverse as before, None the
+    // selected screen tint (white without one).
     if app.session.view.read_mode {
         use wordcraft_engine::cmd::view::ReadPageColor;
-        let color = app.session.view.read_page_color;
-        opts.read_paper = Some(if color == ReadPageColor::Sepia { wordcraft_render::SEPIA_PAPER } else { wordcraft_doc::props::Rgb::WHITE });
-        opts.dark = color == ReadPageColor::Inverse;
+        opts.read_paper = Some(match app.session.view.read_page_color {
+            ReadPageColor::None => app.session.prefs.paper_color.color(),
+            ReadPageColor::Sepia => wordcraft_render::SEPIA_PAPER,
+            ReadPageColor::Inverse => wordcraft_doc::props::Rgb::WHITE,
+        });
     }
     opts.display.dim_header = !dim_body;
     opts.display.dim_body = dim_body;
     opts
 }
 
-/// Render options for page rasters shown on screen: on macOS, text is darkened the way the system
-/// draws it, so a page looks as it does in other Mac apps (exports never are).
+/// Subpixel (LCD) text for the page rasters of a screen with `ppp` device pixels per point, as File › Options ›
+/// General › Screen text smoothing says. "Use system setting" draws it where the system asks for it
+/// ([`crate::screen_text`]) and the screen is below two device pixels per point: on a denser screen the stripes are
+/// too fine to gain from, and a page has four times the pixels to rasterise three times. "Subpixel (LCD)" draws it
+/// on any screen, in the system's stripe order, RGB when it names none (macOS never does).
+pub(super) fn lcd_for(
+    choice: wordcraft_engine::cmd::view::TextSmoothing,
+    asked: Option<crate::screen_text::SubpixelOrder>,
+    stripes: Option<crate::screen_text::SubpixelOrder>,
+    ppp: f32,
+) -> Option<wordcraft_render::LcdOrder> {
+    use crate::screen_text::SubpixelOrder;
+    use wordcraft_engine::cmd::view::TextSmoothing;
+    use wordcraft_render::LcdOrder;
+    let order = |stripes: SubpixelOrder| match stripes {
+        SubpixelOrder::Rgb => LcdOrder::Rgb,
+        SubpixelOrder::Bgr => LcdOrder::Bgr,
+    };
+    match choice {
+        TextSmoothing::Grayscale => None,
+        // The user's own choice, in the order of their screen even where the system has smoothing off (a BGR panel
+        // with ClearType off must not get RGB edges).
+        TextSmoothing::Subpixel => Some(asked.or(stripes).map(order).unwrap_or(LcdOrder::Rgb)),
+        // Written so a density that isn't a number is greyscale too.
+        TextSmoothing::System => asked.map(order).filter(|_| ppp < 2.0),
+    }
+}
+
+/// The scale (pixels per document point) to rasterise a page picture at, and whether that is the screen's own.
+///
+/// The page view asks for a picture by its longest side in pixels, `side`, rounded up to a multiple of `step`, and
+/// scales what it gets to the page's place on screen. Rasterised at `side`, a page is up to `step` pixels larger
+/// than it shows and every glyph is resampled on the way to the screen, which undoes baselines put on whole pixels
+/// and makes subpixel text wrong (each colour's edge off its stripe). `native` is the view's own scale, device
+/// pixels per document point, when it is known: where it accounts for the side asked for (the page's `longest`
+/// side, in points, at that scale rounds up to `side`), the picture is rasterised at exactly that scale, one raster
+/// pixel per device pixel. Otherwise (another view's request, a fit zoom not settled yet, a part of a page shown
+/// reduced) it is rasterised at the side asked for, as before, and is not the screen's own.
+pub(super) fn raster_scale(side: u32, step: u32, longest: f32, native: Option<f32>) -> (f32, bool) {
+    let largest = MAX_TEXTURE as f32;
+    // `side / longest * longest` can come out a hair over `side`, which rounds up to a pixel too many for a texture.
+    let mut asked = side as f32 / longest;
+    if side <= MAX_TEXTURE && (longest * asked).ceil() > largest {
+        asked = asked.next_down().next_down();
+    }
+    let fits = |scale: f32| {
+        let pixels = longest * scale;
+        scale.is_finite() && scale > 0.0 && pixels.is_finite() && pixels <= side as f32 + 0.5 && pixels > side as f32 - step as f32 - 0.5
+            // A pixel over the largest texture and the store halves the whole picture.
+            && pixels.ceil() <= largest
+    };
+    match native.filter(|scale| longest.is_finite() && longest > 0.0 && step > 0 && fits(*scale)) {
+        Some(scale) => (scale, true),
+        None => (asked, false),
+    }
+}
+
+/// The size in device pixels of the place on screen a page's picture is drawn in, when a picture of about
+/// `expected` pixels (its size at the view's scale) is that place's own.
+///
+/// The page view draws a picture as its painter does every picture: the place (`page`, in screen points, or the
+/// part `region` of it, in fractions) is rounded to whole pixels, and the picture is fitted inside it by its own
+/// proportions. A picture of exactly the rounded place's size is drawn one pixel for one. Any other is scaled:
+/// rasterised a whole pixel up each way, as a single scale gives, a 2016 × 2851 pixel place gets a 2017 × 2852
+/// picture squeezed by a twentieth of a percent, and the text slides off the pixel grid and back down the page.
+/// The rounded size depends on where the place starts, so it comes from where the view last put the page, not
+/// from the page's size. `None` where the place is not within a pixel and a half of `expected` each way: a
+/// place left over from another zoom, or numbers that aren't.
+pub(super) fn picture_pixels(page: egui::Rect, region: Option<egui::Rect>, ppp: f32, expected: (f32, f32)) -> Option<(u32, u32)> {
+    let place = match region {
+        Some(part) => {
+            let at = |f: egui::Pos2| egui::pos2(page.min.x + f.x * page.width(), page.min.y + f.y * page.height());
+            egui::Rect::from_min_max(at(part.min), at(part.max))
+        }
+        None => page,
+    };
+    let side = |lo: f32, hi: f32, expected: f32| {
+        let pixels = (hi * ppp).round() - (lo * ppp).round();
+        (pixels.is_finite() && expected.is_finite() && pixels >= 1.0 && (pixels - expected).abs() <= 1.5).then_some(pixels as u32)
+    };
+    Some((side(place.min.x, place.max.x, expected.0)?, side(place.min.y, place.max.y, expected.1)?))
+}
+
+/// Render options for rasters shown on screen other than the pages themselves (style and font previews, a dragged
+/// object), so their text looks as it does in the platform's other apps (exports never change): on macOS it is
+/// darkened the way the system draws it; on Linux and the BSDs it is hinted lightly, as FreeType's `hintslight`
+/// draws it there (not darkened: hinted text already has FreeType's weight, and darkening made it look semi-bold).
+/// Baselines sit on whole device pixels (hinting does that; unhinted text is moved there). These are fixed per
+/// platform: such rasters are cached without the system's text settings in their keys, so they must not follow
+/// them. Pages do ([`page_render_options`]).
 pub(crate) fn screen_render_options() -> wordcraft_render::RenderOptions {
-    wordcraft_render::RenderOptions { text_darkening: cfg!(target_os = "macos"), ..Default::default() }
+    let mut opts = wordcraft_render::RenderOptions { baseline_snap: true, ..Default::default() };
+    crate::screen_text::ScreenText::PLATFORM.apply(&mut opts);
+    opts
+}
+
+/// Render options for the template thumbnails of File › New: the platform's text, as [`screen_render_options`],
+/// without the baseline snapping. A thumbnail is a page shrunk to a tile, drawn as it was before pages were
+/// sharpened.
+pub(crate) fn thumbnail_render_options() -> wordcraft_render::RenderOptions {
+    let mut opts = wordcraft_render::RenderOptions::default();
+    crate::screen_text::ScreenText::PLATFORM.apply(&mut opts);
+    opts
 }

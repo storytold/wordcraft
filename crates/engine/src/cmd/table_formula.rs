@@ -239,6 +239,21 @@ pub fn parse_number(text: &str, lang: Option<&str>) -> Option<f64> {
         let x = if negative { -x.abs() } else { x };
         return x.is_finite().then_some(x);
     }
+    // The legacy fallback accepts point decimals and exponents. A comma there must still be
+    // valid thousands grouping in the mantissa, not a character to discard from any number.
+    if t.contains(',') {
+        let (mantissa, exponent) = t.split_once(['e', 'E']).unwrap_or((t, ""));
+        if exponent.contains(',') {
+            return None;
+        }
+        // A sign may come before the `৳` (`-৳1,234`), which the locale parser doesn't know.
+        let mantissa = mantissa.trim();
+        let mantissa = mantissa.strip_prefix(['-', '+']).unwrap_or(mantissa);
+        let mantissa = mantissa.trim_matches(|c: char| c == '৳' || c.is_whitespace());
+        if wordcraft_doc::locale_number::parse_number(mantissa, None).is_none() && !lakh_grouped(mantissa) {
+            return None;
+        }
+    }
     let cleaned: String = t.chars().filter(|c| !matches!(c, ',' | '$' | '€' | '£' | '¥' | '৳' | '%') && !c.is_whitespace()).collect();
     if cleaned.is_empty() || !cleaned.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')) {
         return None;
@@ -246,6 +261,26 @@ pub fn parse_number(text: &str, lang: Option<&str>) -> Option<f64> {
     let x = cleaned.parse::<f64>().ok()?;
     let x = if negative { -x } else { x };
     x.is_finite().then_some(x)
+}
+
+/// Whether `s` is grouped the Indian and Bangladeshi way (`1,23,456.50`): a last group of three
+/// digits, every earlier one of two and the first of one or two, then an optional point decimal.
+fn lakh_grouped(s: &str) -> bool {
+    let s = s.trim_matches(|c: char| matches!(c, '$' | '€' | '£' | '¥' | '৳' | '%') || c.is_whitespace());
+    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
+    let digits = |g: &str, n: usize| g.len() == n && g.bytes().all(|b| b.is_ascii_digit());
+    let mut groups = int.rsplit(',');
+    if !groups.next().is_some_and(|g| digits(g, 3)) {
+        return false;
+    }
+    let earlier: Vec<&str> = groups.collect();
+    let Some((first, middle)) = earlier.split_last() else {
+        return false;
+    };
+    (digits(first, 1) || digits(first, 2))
+        && !first.starts_with('0')
+        && middle.iter().all(|g| digits(g, 2))
+        && frac.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The number in a cell, if its text is one.
@@ -922,8 +957,55 @@ mod tests {
     }
 
     #[test]
+    fn the_legacy_number_fallback_checks_comma_grouping() {
+        let en = Some("en-US");
+        let de = Some("de-DE");
+        for malformed in ["1,5", "190,00", "1,2,3", "1.234,50", "0,125", "1,2 34", "1,25e3", "1e1,5"] {
+            assert_eq!(parse_number(malformed, en), None, "{malformed}");
+        }
+        assert_eq!(parse_number("1,234", en), Some(1234.0));
+        assert_eq!(parse_number("1,234.50", de), Some(1234.5), "the valid point-decimal fallback");
+        assert_eq!(parse_number("1,234e2", en), Some(123400.0), "valid grouping before an exponent");
+        assert_eq!(parse_number("৳1,234", en), Some(1234.0), "legacy currency prefix");
+        assert_eq!(parse_number("-৳1,234", en), Some(-1234.0), "a sign before the legacy currency prefix");
+        assert_eq!(parse_number("1,23,456", Some("en-IN")), Some(123456.0), "lakh grouping");
+        assert_eq!(parse_number("৳12,34,567.50", en), Some(1234567.5), "lakh grouping after the taka sign");
+        assert_eq!(parse_number("1,2,345", en), None, "a lakh group needs two digits");
+        assert_eq!(parse_number("1,5", de), Some(1.5));
+        assert_eq!(parse_number("190,00", de), Some(190.0));
+        assert_eq!(parse_number("1,234", de), Some(1.234));
+    }
+
+    #[test]
     fn numbers_read_currency_and_separators_but_not_letters() {
         assert_eq!(parse_number("$1,200", None), Some(1200.0));
+        assert_eq!(parse_number("B/. 1,234.50", None), Some(1234.5), "the Panamanian balboa");
+        assert_eq!(parse_number("1,234.50 B/.", None), Some(1234.5));
+        assert_eq!(parse_number("(B/. 1,234.50)", None), Some(-1234.5), "an accounting negative");
+        assert_eq!(parse_number("B/.1,234.50", None), None, "Word needs a space after the sign");
+        assert_eq!(parse_number("1/.5", None), None, "a fraction is not a balboa amount");
+        // The formula reads the cell in the document's language. With the document's default text
+        // as es-PA and the editing language as pl-PL the choice is observable: `1,250.50` is a
+        // number under es-PA and not under pl-PL (whose decimal separator is `,`).
+        let balboa = table(&[&["B/. 1,234.50"], &["(B/. 1,234.50)"], &[""]]);
+        let mut doc = wordcraft_doc::Document::new();
+        std::sync::Arc::make_mut(&mut doc.styles).default_chr.lang = Some("es-PA".into());
+        assert_eq!(
+            evaluate_with(&balboa, Some(&doc), Some("pl-PL"), 2, 0, "=SUM(ABOVE)"),
+            Ok(0.0),
+            "a balboa cell sums in the document's language, and its negative in parentheses cancels it",
+        );
+        assert_eq!(evaluate_with(&balboa, Some(&doc), Some("pl-PL"), 2, 0, "=COUNT(ABOVE)"), Ok(2.0), "both balboa cells are numbers",);
+        // And the other way around: a balboa cell written with Polish separators is read only when
+        // the document language reaches the parser, not when it falls back to English.
+        let mut polish = wordcraft_doc::Document::new();
+        std::sync::Arc::make_mut(&mut polish.styles).default_chr.lang = Some("pl-PL".into());
+        let balboa_pl = table(&[&["B/. 1 250,50"], &[""]]);
+        assert_eq!(
+            evaluate_with(&balboa_pl, Some(&polish), Some("en-US"), 1, 0, "=SUM(ABOVE)"),
+            Ok(1250.5),
+            "the cell's language selects the separators; English does not read `1 250,50`",
+        );
         assert_eq!(parse_number(" 12% ", None), Some(12.0));
         assert_eq!(parse_number("(5)", None), Some(-5.0));
         assert_eq!(parse_number("x9", None), None);

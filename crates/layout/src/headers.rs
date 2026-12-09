@@ -36,6 +36,28 @@ pub(crate) fn section_side(start: SectionStart, restart: Option<u32>, last: u32,
     }
 }
 
+/// Whether `page` (after `prev`) is its section's first page, the one a different first page's
+/// header and footer go on: the page where the section begins. A page's section is the one at its
+/// top, so a section that starts continuously part-way down `prev` has no first page of its own:
+/// Word shows the earlier section's header there and the section's default one from the next page
+/// on; the case where its first paragraph begins on `prev` and runs over is treated the same way
+/// (inferred, not measured separately in Word). `sections` as [`Document::sections`] gives them
+/// (each with its last block).
+pub(crate) fn begins_section(sections: &[(usize, &SectionProps)], prev: Option<&Page>, page: &Page) -> bool {
+    if prev.is_some_and(|p| p.section == page.section) {
+        return false;
+    }
+    let start = page.section.checked_sub(1).and_then(|k| sections.get(k)).map_or(0, |(end, _)| end.saturating_add(1));
+    // A first paragraph (or table) that begins part-way down `prev` and runs over still began
+    // the section there.
+    let began_before = prev.is_some_and(|p| {
+        p.items
+            .iter()
+            .any(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if path.0.first().is_some_and(|&b| b as usize >= start)))
+    });
+    start >= page.first_block && !began_before
+}
+
 /// The document's sections with their headers and footers (Word's "link to previous"), each
 /// section's resolved once for the whole layout in document order rather than by looking back
 /// over the sections before it whenever one is needed.
@@ -109,10 +131,121 @@ impl Linked {
 /// Header rows are re-placed on every page a table spills onto, so a table is O(header items ×
 /// pages) placed items — and an exact-height header row keeps all its overflowing text without
 /// growing, so a few KB of document could otherwise fill memory. Once this many items (a row
-/// counts at least one) have been repeated across a table, later pages carry no header rows;
+/// counts at least one) have been repeated across the whole layout (every table together), later pages carry no header rows;
 /// pagination still finishes. Far above any real table (three ordinary header rows over some
 /// 5 000 pages).
 pub(crate) const MAX_HEADER_ITEMS: usize = 500_000;
+
+#[cfg(test)]
+thread_local! {
+    /// A smaller [`MAX_HEADER_ITEMS`] for tests, so a short table can reach it.
+    pub(crate) static HEADER_ITEMS_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_HEADER_ITEMS) };
+}
+
+/// [`MAX_HEADER_ITEMS`], or the test cap ([`HEADER_ITEMS_CAP`]) in tests.
+pub(crate) fn header_items_cap() -> usize {
+    #[cfg(test)]
+    return HEADER_ITEMS_CAP.with(|c| c.get());
+    #[cfg(not(test))]
+    MAX_HEADER_ITEMS
+}
+
+/// What re-placing `it` costs against [`MAX_HEADER_ITEMS`] (and laying it out against
+/// [`textbox::MAX_FLOW_WORK`]): one, and for a clipped group (a floating Drawing Canvas) every
+/// member below it, nested groups included, as placing clones them all. Counted with an explicit
+/// stack, and counting stops once the total passes `limit` (the result is then just over it), so
+/// neither deep nesting nor a huge group makes the count itself costly.
+pub(crate) fn placed_cost(it: &Placed, limit: usize) -> usize {
+    placed_cost_by(it, limit, |_| 1)
+}
+
+/// [`placed_cost`] with each item (the group itself and every member) costing `cost` of it.
+pub(crate) fn placed_cost_by(it: &Placed, limit: usize, cost: impl Fn(&Placed) -> usize) -> usize {
+    let mut count = 0usize;
+    let mut stack: Vec<std::slice::Iter<Placed>> = Vec::new();
+    let mut next = Some(it);
+    loop {
+        let cur = match next.take() {
+            Some(c) => c,
+            None => loop {
+                match stack.last_mut() {
+                    None => return count,
+                    Some(iter) => match iter.next() {
+                        Some(c) => break c,
+                        None => {
+                            stack.pop();
+                        }
+                    },
+                }
+            },
+        };
+        count = count.saturating_add(cost(cur));
+        if count > limit {
+            return count;
+        }
+        if let Placed::Clip { items, .. } = cur {
+            stack.push(items.iter());
+        }
+    }
+}
+
+fn header_footer_slot(sect: &SectionProps, first: bool, even_odd: bool, page_number: u32) -> HfSlot {
+    if sect.title_page && first {
+        HfSlot::First
+    } else if even_odd && page_number.is_multiple_of(2) {
+        HfSlot::Even
+    } else {
+        HfSlot::Default
+    }
+}
+
+fn part_for_slot(set: HeaderSet, slot: HfSlot) -> Option<u32> {
+    match slot {
+        HfSlot::First => set.first,
+        HfSlot::Even => set.even.or(set.default),
+        HfSlot::Default => set.default,
+    }
+}
+
+/// `section_tops` measures the first or default part with the declared margins.
+/// An even slot can use that same default part, including an explicit reference to it.
+/// A turned section or an exact (negative) top margin uses a fixed body top.
+fn measured_for_body(sect: &SectionProps, set: HeaderSet, slot: HfSlot, id: u32) -> bool {
+    if sect.margin_top < 0.0 || sect.text_direction.is_turned() {
+        return false;
+    }
+    let measured = if slot == HfSlot::First { set.first } else { set.default };
+    measured == Some(id)
+}
+
+/// Lays a header out with `frame` and returns the layout to keep: if `measured` is true and the
+/// header grows more than `0.01` past `body_top`, retries with the declared margins
+/// (`margin_area: None`) and keeps that layout when it is more than `0.01` shorter, restoring list
+/// counters and equation count for whichever layout is dropped. Both [`header_table_areas`] and
+/// [`headers_footers`] use this so body table avoidance matches the header actually drawn.
+fn lay_header_box<T>(
+    ctx: &mut Ctx,
+    frame: PageFrame<'_>,
+    header_y: f32,
+    body_top: f32,
+    measured: bool,
+    mut lay: impl FnMut(&mut Ctx, PageFrame<'_>) -> (f32, T),
+) -> T {
+    // List counters and equation numbers before the header, so a second layout counts from the
+    // same place and only the layout kept advances them.
+    let before = (ctx.counters.clone(), ctx.eq_count);
+    let (laid_h, laid) = lay(ctx, frame);
+    if measured && header_y + laid_h > body_top + 0.01 {
+        let rendered = (std::mem::replace(&mut ctx.counters, before.0), ctx.eq_count);
+        ctx.eq_count = before.1;
+        let (measured_h, measured) = lay(ctx, PageFrame { margin_area: None, ..frame });
+        if measured_h < laid_h - 0.01 {
+            return measured;
+        }
+        (ctx.counters, ctx.eq_count) = rendered;
+    }
+    laid
+}
 
 /// Header tables can displace a non-overlapping body table. Page-positioned drawings keep
 /// their own wrapping rules, so only table areas are retained from the header layout.
@@ -121,29 +254,25 @@ pub(crate) fn header_table_areas(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<Rect> {
         return Vec::new();
     }
     let Some(page) = pb.pages.last() else { return Vec::new() };
-    let first = pb.pages.iter().rev().nth(1).is_none_or(|prev| prev.section != page.section);
+    let hf = Arc::clone(&ctx.hf);
+    let first = begins_section(&hf.sections, pb.pages.iter().rev().nth(1), page);
     let key = (page.section, page.number, first);
     if let Some(areas) = ctx.header_tables.get(&key) {
         return areas.clone();
     }
-    let hf = Arc::clone(&ctx.hf);
     let Some((_, sect)) = hf.sections.get(page.section) else { return Vec::new() };
     if sect.text_direction.is_turned() {
         return Vec::new();
     }
     let set = hf.heads.set(page.section);
-    let id = if sect.title_page && first {
-        set.first
-    } else if ctx.doc.settings.even_odd_headers && page.number.is_multiple_of(2) {
-        set.even.or(set.default)
-    } else {
-        set.default
-    };
-    let Some(id) = id else { return Vec::new() };
+    let slot = header_footer_slot(sect, first, ctx.doc.settings.even_odd_headers, page.number);
+    let Some(id) = part_for_slot(set, slot) else { return Vec::new() };
     let Some(part) = ctx.doc.parts.get(&id) else { return Vec::new() };
     let blocks = part.blocks.clone();
+    let header_measured = measured_for_body(sect, set, slot, id);
     let x = sect.margin_left + sect.gutter;
-    let frame = PageFrame { sect, margin_top: Some(page.body.y), origin: (x, sect.header), number: page.number, mirror: ctx.mirror };
+    let frame =
+        PageFrame { sect, margin_area: Some((page.body.y, page.body.bottom())), origin: (x, sect.header), number: page.number, mirror: ctx.mirror };
     let base = hf.defining_width(false, page.section, Some(id));
     let counters = std::mem::take(&mut ctx.counters);
     let boxes = std::mem::take(&mut ctx.boxes);
@@ -151,9 +280,13 @@ pub(crate) fn header_table_areas(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<Rect> {
     let fields = ctx.fields.clone();
     let grid = std::mem::take(&mut ctx.grid);
     let track = std::mem::replace(&mut ctx.track_totals, false);
+    ctx.fields.page_format = sect.page_num_format;
     ctx.fields.page = page.number;
-    let mut areas = again(ctx, 0, |ctx| {
-        with_pct_base(ctx, base, |ctx| layout_box(ctx, BoxInput::other(StoryRef::Part(id), &blocks, sect.text_width(), 0, Some(frame)))).table_areas
+    let mut areas = lay_header_box(ctx, frame, sect.header, page.body.y, header_measured, |ctx, frame| {
+        let res = again(ctx, 0, |ctx| {
+            with_pct_base(ctx, base, |ctx| layout_box(ctx, BoxInput::other(StoryRef::Part(id), &blocks, sect.text_width(), 0, Some(frame))))
+        });
+        (res.height, res.table_areas)
     });
     ctx.counters = counters;
     ctx.boxes = boxes;
@@ -182,23 +315,83 @@ pub(crate) fn headers_footers_refer_to_pages(doc: &Document) -> bool {
     })
 }
 
-/// Where each bookmark in the body starts: the number and number format of the page it is placed
-/// on (with two of the same name, the first in the document).
+/// Whether a story laid out with the body (the body itself, text boxes, footnotes and endnotes)
+/// shows an unlocked `PAGEREF` field, which output resolves from the paginated document
+/// ([`crate::LayoutOptions::output_page_refs`]); a locked one keeps its result, so it needs no
+/// extra pass. Headers and footers are filled in after pagination and need none either.
+pub(crate) fn flow_refers_to_pages(doc: &Document) -> bool {
+    use wordcraft_doc::PartKind;
+    let refers = |story: StoryRef| {
+        doc.para_paths(story).iter().filter_map(|path| doc.para(story, path)).any(|p| {
+            p.objects.iter().any(|o| matches!(o, InlineObject::Field { instr, locked, .. } if !*locked && fields::field_name(instr) == "PAGEREF"))
+        })
+    };
+    refers(StoryRef::Body)
+        || doc
+            .parts
+            .iter()
+            .filter(|(_, part)| matches!(part.kind, PartKind::TextBox | PartKind::Footnote | PartKind::Endnote))
+            .any(|(id, _)| refers(StoryRef::Part(*id)))
+}
+
+/// The names of all the document's bookmarks, in any story: a `PAGEREF` to one of them that
+/// [`bookmark_pages`] can't place keeps its result rather than showing Word's error.
+pub(crate) fn bookmark_names(doc: &Document) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let stories = std::iter::once(StoryRef::Body).chain(doc.parts.keys().map(|id| StoryRef::Part(*id)));
+    for story in stories {
+        for path in doc.para_paths(story) {
+            let Some(p) = doc.para(story, &path) else { continue };
+            for o in &p.objects {
+                if let InlineObject::BookmarkStart { name } = o {
+                    names.insert(name.clone());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Where each bookmark in the body, a footnote or an endnote, or in a text box anchored in one of
+/// them, starts: the number and number format of the page it is placed on (with two of the same
+/// name, the first found). A bookmark in a text box is on the page of the box's anchor (measured
+/// in Word for Windows); one in a note, on the page that shows that part of the note.
 pub(crate) fn bookmark_pages(doc: &Document, pages: &[Page], sections: &[(usize, &SectionProps)]) -> fields::BookmarkPages {
+    use wordcraft_doc::PartKind;
     // Each paragraph's bookmarks: name, offset, and its line in the paragraph layout last looked
     // up (the pieces of a paragraph usually share one).
-    let mut wanted: HashMap<Path, Vec<(String, usize, Option<(usize, usize)>)>> = HashMap::new();
+    let mut wanted: Wanted = HashMap::new();
     let mut seen = HashSet::new();
-    for path in doc.para_paths(StoryRef::Body) {
-        let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
-        if !p.objects.iter().any(|o| matches!(o, InlineObject::BookmarkStart { .. })) {
-            continue;
+    let mut stories = vec![StoryRef::Body];
+    let mut notes: Vec<u32> =
+        doc.parts.iter().filter(|(_, part)| matches!(part.kind, PartKind::Footnote | PartKind::Endnote)).map(|(id, _)| *id).collect();
+    notes.sort_unstable();
+    stories.extend(notes.into_iter().map(StoryRef::Part));
+    for &story in &stories {
+        for path in doc.para_paths(story) {
+            let Some(p) = doc.para(story, &path) else { continue };
+            if !p.objects.iter().any(|o| matches!(o, InlineObject::BookmarkStart { .. })) {
+                continue;
+            }
+            for (off, o) in p.object_offsets().into_iter().zip(&p.objects) {
+                if let InlineObject::BookmarkStart { name } = o
+                    && seen.insert(name.as_str())
+                {
+                    wanted.entry(story).or_default().entry(path.clone()).or_default().push((name.clone(), off, None));
+                }
+            }
         }
-        for (off, o) in p.object_offsets().into_iter().zip(&p.objects) {
-            if let InlineObject::BookmarkStart { name } = o
-                && seen.insert(name.as_str())
-            {
-                wanted.entry(path.clone()).or_default().push((name.clone(), off, None));
+    }
+    if doc.parts.values().any(|part| part.kind == PartKind::TextBox) {
+        let mut boxes = HashSet::new();
+        for &story in &stories {
+            for path in doc.para_paths(story) {
+                let Some(p) = doc.para(story, &path) else { continue };
+                for (off, o) in p.object_offsets().into_iter().zip(&p.objects) {
+                    for id in o.text_boxes() {
+                        box_bookmarks(doc, id, (story, &path, off), &mut boxes, &mut wordcraft_doc::BoxBudget::default(), &mut seen, &mut wanted);
+                    }
+                }
             }
         }
     }
@@ -209,8 +402,9 @@ pub(crate) fn bookmark_pages(doc: &Document, pages: &[Page], sections: &[(usize,
         }
         let format = sections.get(page.section).map(|(_, s)| s.page_num_format).unwrap_or_default();
         for it in &page.items {
-            let Placed::Lines { story: StoryRef::Body, path, para, l0, l1, .. } = it else { continue };
-            let Some(marks) = wanted.get_mut(path) else { continue };
+            let Placed::Lines { story, path, para, l0, l1, .. } = it else { continue };
+            let Some(paras) = wanted.get_mut(story) else { continue };
+            let Some(marks) = paras.get_mut(path) else { continue };
             let layout = Arc::as_ptr(para) as usize;
             marks.retain_mut(|(name, off, line)| {
                 let li = match *line {
@@ -228,21 +422,61 @@ pub(crate) fn bookmark_pages(doc: &Document, pages: &[Page], sections: &[(usize,
                 false
             });
             if marks.is_empty() {
-                wanted.remove(path);
+                paras.remove(path);
+                if paras.is_empty() {
+                    wanted.remove(story);
+                }
             }
         }
     }
     out
 }
 
-/// A key for caches standing for `marks` (0 for none).
-pub(crate) fn marks_key(marks: &fields::BookmarkPages) -> u64 {
-    if marks.is_empty() {
-        return 0;
+/// The bookmarks [`bookmark_pages`] looks for, by story and paragraph: name, offset, and the line
+/// in the paragraph layout last looked up.
+type Wanted = HashMap<StoryRef, HashMap<Path, Vec<(String, usize, Option<(usize, usize)>)>>>;
+
+/// Add the bookmarks of text box `id`, and of the boxes inside it, to `wanted` at `anchor` (the
+/// story, paragraph and offset of the outermost box). A box shown twice, or inside itself, counts
+/// once, and the boxes inside one go as deep as layout shows them ([`wordcraft_doc::BoxBudget`]): a
+/// bookmark in a box nested deeper has no page.
+fn box_bookmarks<'d>(
+    doc: &'d Document,
+    id: u32,
+    anchor: (StoryRef, &Path, usize),
+    boxes: &mut HashSet<u32>,
+    budget: &mut wordcraft_doc::BoxBudget,
+    seen: &mut HashSet<&'d str>,
+    wanted: &mut Wanted,
+) {
+    if boxes.contains(&id) || !budget.enter(id) {
+        return;
     }
+    boxes.insert(id);
+    let story = StoryRef::Part(id);
+    for path in doc.para_paths(story) {
+        let Some(p) = doc.para(story, &path) else { continue };
+        for o in &p.objects {
+            if let InlineObject::BookmarkStart { name } = o
+                && seen.insert(name.as_str())
+            {
+                wanted.entry(anchor.0).or_default().entry(anchor.1.clone()).or_default().push((name.clone(), anchor.2, None));
+            }
+            for inner in o.text_boxes() {
+                box_bookmarks(doc, inner, anchor, boxes, budget, seen, wanted);
+            }
+        }
+    }
+    budget.leave();
+}
+
+/// A key for caches standing for `marks`: 0 while the pages aren't known (`None`), something else
+/// once they are, even with no bookmarks (output then shows missing ones as errors).
+pub(crate) fn marks_key(marks: Option<&fields::BookmarkPages>) -> u64 {
+    let Some(marks) = marks else { return 0 };
     let mut v: Vec<_> = marks.iter().collect();
     v.sort_by(|a, b| a.0.cmp(b.0));
-    hash_of(&v)
+    hash_of(&v).max(1)
 }
 
 pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(usize, &SectionProps)], totals: &Totals) {
@@ -250,35 +484,16 @@ pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(us
     let hf = Arc::clone(&ctx.hf);
     let even_odd = ctx.doc.settings.even_odd_headers;
     let styles = styleref::headers_use_styleref(ctx.doc).then(|| ctx.cache.style_index(ctx.doc));
-    let mut first_of_section: HashSet<usize> = HashSet::new();
-    let mut seen = HashSet::new();
-    for (i, p) in pages.iter().enumerate() {
-        if seen.insert(p.section) {
-            first_of_section.insert(i);
-        }
-    }
+    let first_of_section: HashSet<usize> = (0..pages.len())
+        .filter(|&i| pages.get(i).is_some_and(|p| begins_section(sections, i.checked_sub(1).and_then(|k| pages.get(k)), p)))
+        .collect();
     for (i, page) in pages.iter_mut().enumerate() {
         let Some((_, sect)) = sections.get(page.section) else { continue };
         // Inherit header/footer references from earlier sections (Word's "link to previous").
-        let pick = |linked: &Linked| -> Option<u32> {
-            let set = linked.set(page.section);
-            if sect.title_page && first_of_section.contains(&i) {
-                return set.first;
-            }
-            if even_odd && page.number % 2 == 0 {
-                return set.even.or(set.default);
-            }
-            set.default
-        };
-        let hid = pick(&hf.heads);
-        let fid = pick(&hf.feet);
-        page.hf_slot = if sect.title_page && first_of_section.contains(&i) {
-            HfSlot::First
-        } else if even_odd && page.number % 2 == 0 {
-            HfSlot::Even
-        } else {
-            HfSlot::Default
-        };
+        page.hf_slot = header_footer_slot(sect, first_of_section.contains(&i), even_odd, page.number);
+        let heads = hf.heads.set(page.section);
+        let hid = part_for_slot(heads, page.hf_slot);
+        let fid = part_for_slot(hf.feet.set(page.section), page.hf_slot);
         ctx.fields.page = page.number;
         ctx.fields.page_format = sect.page_num_format;
         ctx.fields.pages = total;
@@ -298,11 +513,25 @@ pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(us
             && let Some(part) = ctx.doc.parts.get(&id)
         {
             let blocks = part.blocks.clone();
-            let frame = PageFrame { sect, margin_top: Some(page.body.y), origin: (x, sect.header), number: page.number, mirror: ctx.mirror };
+            let frame = PageFrame {
+                sect,
+                margin_area: Some((page.body.y, page.body.bottom())),
+                origin: (x, sect.header),
+                number: page.number,
+                mirror: ctx.mirror,
+            };
             let base = hf.defining_width(false, page.section, hid);
-            let (mut items, behind, front) = with_pin(ctx, id, sect, page.number, frame.margin_top, |ctx| {
-                with_pct_base(ctx, base, |c| layout_box(c, BoxInput::other(StoryRef::Part(id), &blocks, w, 0, Some(frame))).items)
+            let lay_header = |ctx: &mut Ctx, frame: PageFrame| {
+                with_pin(ctx, id, sect, page.number, frame.margin_area, |ctx| {
+                    with_pct_base(ctx, base, |c| layout_box(c, BoxInput::other(StoryRef::Part(id), &blocks, w, 0, Some(frame))))
+                })
+            };
+            let header_measured = measured_for_body(sect, heads, page.hf_slot, id);
+            let (laid, behind, front) = lay_header_box(ctx, frame, sect.header, page.body.y, header_measured, |ctx, frame| {
+                let res = lay_header(ctx, frame);
+                (res.0.height, res)
             });
+            let mut items = laid.items;
             for it in &mut items {
                 it.translate(x, sect.header);
             }
@@ -318,8 +547,8 @@ pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(us
             let (h, ..) = with_pin(ctx, id, sect, page.number, None, |ctx| {
                 with_pct_base(ctx, base, |c| layout_box(c, BoxInput::other(StoryRef::Part(id), &blocks, w, 0, None)).height)
             });
-            let frame = PageFrame { sect, margin_top: None, origin: (x, sect.page_h - sect.footer - h), number: page.number, mirror: ctx.mirror };
-            let (mut items, behind, front) = with_pin(ctx, id, sect, page.number, frame.margin_top, |ctx| {
+            let frame = PageFrame { sect, margin_area: None, origin: (x, sect.page_h - sect.footer - h), number: page.number, mirror: ctx.mirror };
+            let (mut items, behind, front) = with_pin(ctx, id, sect, page.number, frame.margin_area, |ctx| {
                 with_pct_base(ctx, base, |c| layout_box(c, BoxInput::other(StoryRef::Part(id), &blocks, w, 0, Some(frame))).items)
             });
             for it in &mut items {

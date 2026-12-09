@@ -8,6 +8,7 @@ pub mod citations;
 pub mod column;
 pub mod connectors;
 pub mod controls;
+pub mod defaults;
 pub mod design;
 pub mod draw;
 pub mod edit;
@@ -24,6 +25,7 @@ pub mod insert;
 pub mod inspector;
 pub mod lists;
 pub mod mailings;
+pub mod md_source;
 pub mod moves;
 pub mod objects;
 pub mod options;
@@ -32,6 +34,7 @@ pub mod packs;
 pub mod page;
 pub mod para;
 pub mod paste;
+pub mod paste_cells;
 pub mod phonetic;
 pub mod protect;
 pub mod references;
@@ -73,6 +76,7 @@ pub fn registry() -> Registry {
     v.extend(lists::specs());
     v.extend(inspector::specs());
     v.extend(view::specs());
+    v.extend(md_source::specs());
     v.extend(outline::specs());
     v.extend(insert::specs());
     v.extend(equation::specs());
@@ -87,6 +91,7 @@ pub fn registry() -> Registry {
     v.extend(options::specs());
     v.extend(packs::specs());
     v.extend(design::specs());
+    v.extend(defaults::specs());
     v.extend(references::specs());
     v.extend(fields::specs());
     v.extend(mailings::specs());
@@ -169,6 +174,9 @@ pub(crate) fn delete_selection_effect(s: &mut Session) -> Result<SelectionDelete
     if a == b {
         return Ok(SelectionDelete { at: a, content_changed: false, state_changed: false });
     }
+    if canvas::selected_member(s).is_some() {
+        return Err(CmdError::Disabled("a shape inside a drawing canvas is selected".into()));
+    }
     controls::check_delete(s, &a, &b)?;
     let effect = if s.doc.settings.track_changes {
         if !track_delete_would_change(s, &a, &b) {
@@ -186,7 +194,9 @@ pub(crate) fn delete_selection_effect(s: &mut Session) -> Result<SelectionDelete
     Ok(effect)
 }
 
-/// Delete the selection (respecting track changes); returns the collapsed position.
+/// Delete the selection (respecting track changes); returns the collapsed position. With a
+/// Drawing Canvas member picked (#2637) the selection is the whole canvas, which a command that
+/// replaces the selection (Insert › Table, Equation, Symbol, Field…) would take away: refused.
 pub fn delete_selection(s: &mut Session) -> Result<Pos, CmdError> {
     delete_selection_effect(s).map(|e| e.at)
 }
@@ -202,12 +212,19 @@ pub fn new_revision(s: &mut Session, kind: RevisionKind) -> u32 {
         .iter()
         .enumerate()
         .rev()
-        .find(|(i, r)| r.kind == kind && r.author == s.author && r.date == date && r.move_name.is_none() && held != Some(*i as u32))
+        .find(|(i, r)| r.kind == kind && r.author == s.author && r.instant() == date && r.move_name.is_none() && held != Some(*i as u32))
     {
         return i as u32;
     }
-    s.doc.revisions.push(Revision { kind, author: s.author.clone(), date, move_name: None });
+    s.doc.revisions.push(made_revision(kind, s.author.clone(), date));
     (s.doc.revisions.len() - 1) as u32
+}
+
+/// A revision record for a change made at `utc` (ISO 8601, UTC): dated in local wall-clock time,
+/// as Word writes `w:date`, with the UTC time beside it, so a save writes it as it is (#6851).
+pub fn made_revision(kind: RevisionKind, author: String, utc: String) -> Revision {
+    let date = crate::io_ext::word_date(&utc, local_offset_secs).unwrap_or_else(|| utc.clone());
+    Revision::made_at(kind, author, date, utc)
 }
 
 /// Whether the paragraph at `path` is followed by another paragraph in the same container (so
@@ -342,19 +359,24 @@ pub(crate) struct InsertEffect {
 
 /// Insert typed text at the caret (replacing the selection), with pending formatting and track changes.
 pub fn type_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
-    insert_text(s, text, true).map(|_| ())
+    insert_text(s, text, true, None).map(|_| ())
 }
 
 /// [`type_text`] with the effect the insertion had.
 pub(crate) fn type_text_effect(s: &mut Session, text: &str) -> Result<InsertEffect, CmdError> {
-    insert_text(s, text, true)
+    insert_text(s, text, true, None)
 }
 
 /// Insert pasted plain text like [`type_text`], except that its paragraph separators are text
 /// being transferred, not Enter key presses: an empty list item between them stays (Enter on
 /// one would end the list).
 pub fn paste_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
-    insert_text(s, text, false).map(|_| ())
+    insert_text(s, text, false, None).map(|_| ())
+}
+
+/// Insert typed text in a chosen language without losing caret formatting or tracked changes.
+pub fn type_text_with_lang(s: &mut Session, text: &str, language: Option<&str>) -> Result<(), CmdError> {
+    insert_text(s, text, true, language).map(|_| ())
 }
 
 /// Inserts typed or pasted text at the caret: resolves field ends and content-control placeholders,
@@ -363,7 +385,13 @@ pub fn paste_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
 /// text; a one-line control suppresses typed breaks only. It gives an otherwise undirected paragraph
 /// right-to-left direction when its first strong letter is RTL, and returns whether content or state
 /// changed.
-fn insert_text(s: &mut Session, text: &str, enter: bool) -> Result<InsertEffect, CmdError> {
+fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>) -> Result<InsertEffect, CmdError> {
+    // Formatting Backspace carried over is for typing at the place it was deleted (#6518).
+    if enter {
+        s.drop_stale_carried();
+    } else {
+        s.forget_carried();
+    }
     let mut props = s.typing_props();
     if s.sel.is_collapsed() {
         s.sel = crate::Selection::caret(s.doc.past_field_ends(&s.sel.focus));
@@ -377,6 +405,9 @@ fn insert_text(s: &mut Session, text: &str, enter: bool) -> Result<InsertEffect,
     // Pasted text is text: pending properties left by AutoCorrect don't give it a symbol's font (#2036).
     if !enter {
         props = props.without_symbol();
+    }
+    if let Some(language) = language {
+        props.lang = Some(language.to_string());
     }
     let deletion = delete_selection_effect(s)?;
     // Typed text is new: never deleted, and not a formatting change of the text around it.
@@ -421,6 +452,10 @@ fn insert_text(s: &mut Session, text: &str, enter: bool) -> Result<InsertEffect,
                 p.touch();
             }
         }
+    }
+    // Formatting Backspace carried over goes on applying to the text typed after this (#6518).
+    if s.pending_at.is_some() {
+        s.pending_at = Some(at.clone());
     }
     s.sel = crate::Selection::caret(at);
     s.goal_x = None;
@@ -480,6 +515,7 @@ fn split_para_as(s: &mut Session, at: &Pos, enter: bool) -> Result<Pos, CmdError
         let para = s.doc.para_mut(at.story, &at.path)?;
         if n.level > 0 {
             para.props.numbering = Some(wordcraft_doc::props::NumRef { num: n.num, level: n.level - 1 });
+            para::drop_direct_indents(&mut para.props);
             para.touch();
         } else {
             leave_list(para);
@@ -530,6 +566,10 @@ pub fn iso_from_unix_secs(secs: u64) -> String {
 
 /// Seconds since the Unix epoch (UTC): the system clock, or the browser's on the web.
 pub fn now_unix() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = TEST_NOW.with(std::cell::Cell::get) {
+        return now;
+    }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -543,9 +583,130 @@ pub fn now_unix() -> u64 {
     }
 }
 
-/// ISO-8601 timestamp (UTC, seconds).
+/// ISO-8601 timestamp (UTC, seconds): the clock, for an event that happened now -- a comment, a
+/// tracked change, a version. Not for what a saved or exported file records: see [`saved_iso`].
 pub fn now_iso() -> String {
     iso_from_unix_secs(now_unix())
+}
+
+/// The timestamp a saved or exported file records (its created and modified properties):
+/// `SOURCE_DATE_EPOCH` when it holds a non-negative whole number of seconds, else the clock. With
+/// it set, separate conversions of unchanged input can produce the same bytes. Repeated saves
+/// of one session still advance the document revision
+/// (<https://reproducible-builds.org/specs/source-date-epoch/>).
+///
+/// The clock stays in [`now_iso`]: an editing event's time is not the file's, and pinning it would
+/// misdate comments and tracked changes.
+///
+/// A value that is set but not one of those is ignored with a warning, so a build that meant to
+/// pin its dates hears that it did not.
+pub fn saved_iso() -> String {
+    let raw = std::env::var("SOURCE_DATE_EPOCH").ok();
+    if let Some(problem) = epoch_problem(raw.as_deref()) {
+        log::warn!("{problem}");
+    }
+    iso_from_unix_secs(pinned_or(|_| raw.clone(), now_unix))
+}
+
+/// Why `SOURCE_DATE_EPOCH` is set and still not used, for a caller with no logger to say so (the
+/// command line). `None` when it is unset, empty, or a value [`saved_iso`] takes.
+pub fn source_date_epoch_problem() -> Option<String> {
+    epoch_problem(std::env::var("SOURCE_DATE_EPOCH").ok().as_deref())
+}
+
+/// An empty value counts as unset, as a CI file's `SOURCE_DATE_EPOCH=` with nothing after it
+/// means; anything else that does not pin a date is worth a warning.
+fn epoch_problem(value: Option<&str>) -> Option<String> {
+    let v = value?;
+    if v.trim().is_empty() || pinned(v).is_some() {
+        return None;
+    }
+    Some(format!(
+        "SOURCE_DATE_EPOCH={v:?} is not a whole number of seconds from 1970 to 9999-12-31, so saved and exported files take the clock's date"
+    ))
+}
+
+/// The seconds a `SOURCE_DATE_EPOCH` value pins, if it pins any.
+fn pinned(v: &str) -> Option<u64> {
+    v.trim().parse::<u64>().ok().filter(|secs| *secs <= LAST_DATE)
+}
+
+/// [`saved_iso`]'s choice, with the environment and the clock given so a test can show which wins.
+pub(crate) fn pinned_or(get: impl Fn(&str) -> Option<String>, clock: impl Fn() -> u64) -> u64 {
+    get("SOURCE_DATE_EPOCH").as_deref().and_then(pinned).unwrap_or_else(clock)
+}
+
+/// The last date a document can record, as Unix seconds: 9999-12-31T23:59:59Z. A year runs to
+/// four digits in `xsd:dateTime`, which is what a .docx core property holds, so a value past this
+/// would be written as something no reader accepts -- `292277026596-12-04T15:30:07Z` for
+/// `i64::MAX`. Such a value is left to the clock, as a malformed one is.
+const LAST_DATE: u64 = 253_402_300_799;
+
+/// The local time zone's offset from UTC in seconds (east positive) at `unix`, daylight saving
+/// included: the system's zone, or the browser's on the web. 0 (UTC) when it can't be found.
+pub fn local_offset_secs(unix: u64) -> i64 {
+    #[cfg(test)]
+    if let Some(zone) = TEST_ZONE.with(std::cell::Cell::get) {
+        return zone(unix);
+    }
+    system_offset_secs(unix).clamp(-26 * 3600, 26 * 3600)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The clock [`now_unix`] reads on this thread in place of the system's, so a test can make
+    /// edits at the instants it needs.
+    pub static TEST_NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The zone [`local_offset_secs`] gives on this thread in place of the system's. CI runs on
+    /// UTC, where local time is UTC, so a test sets a zone that isn't to tell them apart.
+    pub static TEST_ZONE: std::cell::Cell<Option<fn(u64) -> i64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn system_offset_secs(unix: u64) -> i64 {
+    use chrono::Offset;
+    let Some(utc) = i64::try_from(unix).ok().and_then(|secs| chrono::DateTime::from_timestamp(secs, 0)) else {
+        return 0;
+    };
+    // chrono's `Local` has internal `expect`s (unreadable zone data, an unmapped Windows year), so
+    // fence it: a failure means UTC, never a crash. A caught panic is still reported by the app's
+    // panic hook (logged, no abort); the document is untouched.
+    std::panic::catch_unwind(|| i64::from(utc.with_timezone(&chrono::Local).offset().fix().local_minus_utc())).unwrap_or(0)
+}
+
+/// On the web the browser's `Date` gives the offset directly (chrono isn't used there).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn system_offset_secs(unix: u64) -> i64 {
+    let ms = (unix as f64) * 1000.0;
+    if !ms.is_finite() {
+        return 0;
+    }
+    // `getTimezoneOffset` is minutes *west* of UTC (UTC+13 gives -780); NaN for an invalid date.
+    let west_min = js_sys::Date::new(&js_sys::wasm_bindgen::JsValue::from_f64(ms)).get_timezone_offset();
+    if west_min.is_finite() && west_min.abs() <= 26.0 * 60.0 { -(west_min as i64) * 60 } else { 0 }
+}
+
+/// Other wasm targets (WASI) have neither chrono's clock nor a browser: UTC.
+#[cfg(all(target_arch = "wasm32", not(target_os = "unknown")))]
+fn system_offset_secs(_unix: u64) -> i64 {
+    0
+}
+
+/// The local civil date and time now: see [`local_civil`].
+pub fn local_now() -> (i64, u32, u32, (u32, u32, u32), i64) {
+    let now = now_unix();
+    local_civil(now, local_offset_secs(now))
+}
+
+/// Local civil date and time for an instant: (year, month, day, (hour, minute, second), days since
+/// 1970-01-01 of that local day, for the weekday). `offset_secs` is the local zone's offset from
+/// UTC (east positive). Saturating, so a hostile offset or clock never overflows.
+pub fn local_civil(unix: u64, offset_secs: i64) -> (i64, u32, u32, (u32, u32, u32), i64) {
+    let local = i64::try_from(unix).unwrap_or(i64::MAX).saturating_add(offset_secs);
+    let days = local.div_euclid(86_400);
+    let t = local.rem_euclid(86_400) as u32;
+    let (y, m, d) = civil_from_days(days);
+    (y, m, d, (t / 3600, t / 60 % 60, t % 60), days)
 }
 
 /// Days since 1970-01-01 → (year, month, day).
@@ -629,5 +790,58 @@ mod iso_tests {
         assert_eq!(civil_from_days(-99_000_000), (-269_083, 3, 17));
         // The extremes must not overflow or panic (i128 intermediates).
         let _ = (civil_from_days(i64::MAX), civil_from_days(i64::MIN));
+    }
+}
+
+#[cfg(test)]
+mod saved_time_tests {
+    use super::{epoch_problem, iso_from_unix_secs, pinned_or};
+
+    /// What a saved or exported file records: `SOURCE_DATE_EPOCH` when it holds a non-negative
+    /// whole number of seconds, the clock whenever it does not. The environment and the clock are
+    /// given here rather than set, so no test changes this process's environment -- that is
+    /// `unsafe` under edition 2024 and would reach every test beside it.
+    #[test]
+    fn a_pinned_epoch_is_preferred_and_the_clock_answers_otherwise() {
+        let env = |v: Option<&'static str>| move |_: &str| v.map(str::to_owned);
+        let clock = || 1_000_000;
+        assert_eq!(pinned_or(env(Some("1791208980")), clock), 1_791_208_980, "the variable wins");
+        assert_eq!(pinned_or(env(Some("0")), clock), 0, "the epoch itself counts");
+        assert_eq!(pinned_or(env(Some("  1791208980  ")), clock), 1_791_208_980, "spaces around it are allowed");
+        // The last date a document can write is honoured; past it the year would not fit
+        // `xsd:dateTime` and the clock answers instead.
+        assert_eq!(pinned_or(env(Some("253402300799")), clock), 253_402_300_799);
+        assert_eq!(iso_from_unix_secs(253_402_300_799), "9999-12-31T23:59:59Z");
+        for ignored in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("-1"),
+            Some("later"),
+            Some("1791208980.5"),
+            Some("99999999999999999999"),
+            Some("253402300800"),
+            Some("9223372036854775807"),
+        ] {
+            assert_eq!(pinned_or(env(ignored), clock), 1_000_000, "{ignored:?} leaves it to the clock");
+        }
+        // Only that variable is read.
+        assert_eq!(pinned_or(|name: &str| (name == "TZ").then(|| "1791208980".to_owned()), clock), 1_000_000);
+        // And it reaches the stamp as that instant, not as something near it.
+        assert_eq!(iso_from_unix_secs(pinned_or(env(Some("1791208980")), clock)), "2026-10-05T14:03:00Z");
+    }
+
+    /// A value that is set and still ignored is reported, so a build that meant to pin its dates
+    /// hears that it did not (noted in review). Unset and empty say nothing: an empty value is
+    /// how a CI file leaves the variable off.
+    #[test]
+    fn a_set_but_unusable_epoch_is_reported_and_nothing_else_is() {
+        for quiet in [None, Some(""), Some("   "), Some("0"), Some("1791208980"), Some(" 1791208980 "), Some("253402300799")] {
+            assert_eq!(epoch_problem(quiet), None, "{quiet:?}");
+        }
+        for loud in ["later", "-1", "1791208980.5", "1e9", "253402300800", "99999999999999999999"] {
+            let problem = epoch_problem(Some(loud)).unwrap_or_else(|| panic!("{loud:?} should be reported"));
+            assert!(problem.contains(&format!("{loud:?}")) && problem.contains("clock"), "{problem}");
+        }
     }
 }

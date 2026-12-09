@@ -1,12 +1,38 @@
 # Typing parity with Word
 
-> **Last reviewed:** 2026-10-11 · **Last updated:** 2026-11-01 · **Change:** minor (English spelling by dialect from SCOWL 2026, CP2; previously trivial: Relative font-size commands preserve mixed sizes in the selection (#4903); existing button steps and one-point shortcuts are unchanged; readiness estimates unchanged); previously trivial (highlight at a caret leaves the word alone, #4086); previously trivial (Arabic Backspace removes one combining mark and keeps its base letter (#4757); previously trivial: tests and notes for the border-line, table, tab-indent and wide-space rules; previously trivial: `*Bold* and _italic_ as real formatting` in AutoFormat As You Type; previously trivial: highlight target includes selected paragraph marks, #4085; previously trivial: full-target highlight check beyond 10,000 runs, #4085; previously trivial: queued IME replacements are rejected before mutation after their marked composition loses its body/equation target; previously trivial: the transactional equation delete proves its commit with the engine revision; previously trivial: a refused byte-counted equation deletion drops only the immediately adjacent stale replacement, so a later direct commit still applies; previously trivial: a tracked own-insertion shifts the rest of a two-sided IME deletion; previously trivial: AutoCorrect/AutoFormat classification compares the actual paragraph; previously trivial: a replaced body starts a new input-method context and interrupts the composition; a quote the engine leaves as typed is the input method's own change; equation `DeleteSurrounding` erases counted characters; previously trivial: AutoCorrect finds the word after a no-break space or an ideographic space; previously trivial: a command that changes nothing is not an edit: no undo step, no unsaved changes, no relayout, and the redo stack survives it; previously trivial: while an input method composes, the caret and its candidate window sit at the input method's cursor inside the composition; previously trivial: Ctrl+Tab types a tab in a table cell, #3137; previously trivial: List AutoFormat triggers in front of an already-written paragraph, not only a fresh empty one, checked in Word for Windows, #3352; previously trivial: AltGr types its characters without opening KeyTips on Linux, #2388; previously trivial: Delete on whole selected cells leaves one empty paragraph in each, with the cell's last paragraph's formatting; nested tables go too, #2802; previously trivial: Bullets and Numbering toggle off style-inherited lists at their effective level, including basedOn chains and numbered ListParagraph styles; other paragraphs and list definitions stay unchanged (related to #3459); previously trivial: a text box that keeps the keyboard no longer resets the input method every frame, #2986; previously trivial: a slash opening a word travels whole to the next line, #2963; previously trivial: typing over a selection takes the first selected character's formatting, also when the selection was made right to left, #2879; previously trivial: Turkish and Azerbaijani case mapping in AutoCorrect, #1923; previously trivial: smart quotes in Hebrew pinned: logical order, ” in acronyms as in Word, #1670; previously trivial: Backspace on a selected table, rows or columns deletes them, Delete clears them, #1844; previously trivial: typed text takes its direction from its own letters, #1543; previously trivial: an input method's request to erase text around the caret is honoured, so web typing in Cyrillic and other non-Latin text no longer repeats, #1480; previously trivial: `-->` AutoCorrect replacement, #2223; previously trivial: a heading-list preset keeps Heading styles and makes other paragraphs Heading 1, as in Word, #1793; previously trivial: numbered headings: a heading-linked Multilevel List numbers new headings by their style; numbering keeps a heading a heading, #1793; previously trivial: reversing an automatic capital adds an exception, #1857; previously trivial: smart quotes open after guillemets and low quotes and nest; previously trivial: Enter on an empty list item numbered by its paragraph style moves it up a level, #2143; previously trivial: Backspace after a section break and Delete before it remove the break, also on the last paragraph, #2127; previously trivial: a table inserted in right-to-left text is right to left, so Tab moves left, #2634; previously trivial: Shift+Delete cuts the selection on every platform, #1669; previously trivial: Select All then Delete removes a table the document starts with, #1198; previously trivial: Alt+numpad character codes, #961; previously trivial: Down and Up from a line start beside a table go into it, #1007; previously trivial: sample-text formulas on Enter, #1067; previously trivial: Track Changes: Accept All after a tracked delete from a paragraph end keeps the next paragraph; Reject All after typing into an empty paragraph keeps it (#864); previously minor: Correct TWo INitial CApitals, cAPS LOCK and table-cell capitals, #544; previously trivial: complex-script caret and Backspace, #604; Move Paragraph Up/Down, Promote/Demote, Go Back and Alt+X keys, #343; the body IME deletion maps signed placeholder growth/shrink, keeps control markers outside the range and scopes its undo join to the matching replacement) · **Target:** Microsoft Word (Microsoft 365) for Mac 16.113.4
+> **Last reviewed:** 2026-10-11 · **Last updated:** 2026-12-05 · **Change:** trivial (Backspace right after an automatic `I` restores lowercase `i` and leaves the next retyped `i` lowercase once, #7662); previously trivial (Ctrl+K: a changed Text to display that a selection can't take is reported, not dropped silently, #8541); previously minor (a list item that changes level takes the new level's indents and drops its direct indent, #4287); previously trivial (Ctrl+K on a column selection: the block keeps its text, #8581); previously trivial (How to compare: `ui_shot` scripts type with `ui.type`, the control channel's name since #7101); previously trivial (a quote typed in Replace with goes in curly by the typing rule when smart quotes are on; coded quotes stay straight; matches already curled the same kind are left and not counted, #7307); previously trivial (formatting carried by Backspace is dropped by a paste, Find, Go To or a click elsewhere too, not only by the caret keys, and kept by an empty paste or a refused command, and carried with Track Changes on too; Find and Track Changes observed in Word for Windows, #6518); previously trivial (#6516: Bold and the other toggles on a partly formatted selection follow its first character, observed in Word for Windows); previously trivial (Enter in a paragraph with a drop cap makes a normal paragraph, #6788); previously trivial (a typographic apostrophe is part of the word at the caret for character formats and double-click, #6517); previously trivial (Ctrl/Cmd+Shift+V pastes the formatting picked up with Ctrl/Cmd+Shift+C or the Format Painter, or text only when none was, #1537); previously trivial (typing after Backspace takes the deleted character's formatting until the caret moves, observed in Word for Windows, #6518; readiness estimates unchanged); previously minor (#3693: additional Delete Previous Sentence command and shortcut; Word-parity estimates unchanged); previously trivial (Ctrl+K on a selection retypes it with a changed Text to display); previously trivial (equation `\int` + Space waits for its limits, `_x^y` then Space builds them and typing goes into the operand, and any character that can't continue `\name` corrects it, observed in Word for Windows on #4938, #4917); previously minor (English spelling by dialect from SCOWL 2026, CP2; previously trivial: a tracked heading or border-line AutoFormat replaces another author's formatting change; previously trivial: Relative font-size commands preserve mixed sizes in the selection (#4903); existing button steps and one-point shortcuts are unchanged; readiness estimates unchanged); previously trivial (highlight at a caret leaves the word alone, #4086); previously trivial (Arabic Backspace removes one combining mark and keeps its base letter (#4757); previously trivial: tests and notes for the border-line, table, tab-indent and wide-space rules; previously trivial: `*Bold* and _italic_ as real formatting` in AutoFormat As You Type; previously trivial: highlight target includes selected paragraph marks, #4085; previously trivial: full-target highlight check beyond 10,000 runs, #4085; previously trivial: queued IME replacements are rejected before mutation after their marked composition loses its body/equation target; previously trivial: the transactional equation delete proves its commit with the engine revision; previously trivial: a refused byte-counted equation deletion drops only the immediately adjacent stale replacement, so a later direct commit still applies; previously trivial: a tracked own-insertion shifts the rest of a two-sided IME deletion; previously trivial: AutoCorrect/AutoFormat classification compares the actual paragraph; previously trivial: a replaced body starts a new input-method context and interrupts the composition; a quote the engine leaves as typed is the input method's own change; equation `DeleteSurrounding` erases counted characters; previously trivial: AutoCorrect finds the word after a no-break space or an ideographic space; previously trivial: a command that changes nothing is not an edit: no undo step, no unsaved changes, no relayout, and the redo stack survives it; previously trivial: while an input method composes, the caret and its candidate window sit at the input method's cursor inside the composition; previously trivial: Ctrl+Tab types a tab in a table cell, #3137; previously trivial: List AutoFormat triggers in front of an already-written paragraph, not only a fresh empty one, checked in Word for Windows, #3352; previously trivial: AltGr types its characters without opening KeyTips on Linux, #2388; previously trivial: Delete on whole selected cells leaves one empty paragraph in each, with the cell's last paragraph's formatting; nested tables go too, #2802; previously trivial: Bullets and Numbering toggle off style-inherited lists at their effective level, including basedOn chains and numbered ListParagraph styles; other paragraphs and list definitions stay unchanged (related to #3459); previously trivial: a text box that keeps the keyboard no longer resets the input method every frame, #2986; previously trivial: a slash opening a word travels whole to the next line, #2963; previously trivial: typing over a selection takes the first selected character's formatting, also when the selection was made right to left, #2879; previously trivial: Turkish and Azerbaijani case mapping in AutoCorrect, #1923; previously trivial: smart quotes in Hebrew pinned: logical order, ” in acronyms as in Word, #1670; previously trivial: Backspace on a selected table, rows or columns deletes them, Delete clears them, #1844; previously trivial: typed text takes its direction from its own letters, #1543; previously trivial: an input method's request to erase text around the caret is honoured, so web typing in Cyrillic and other non-Latin text no longer repeats, #1480; previously trivial: `-->` AutoCorrect replacement, #2223; previously trivial: a heading-list preset keeps Heading styles and makes other paragraphs Heading 1, as in Word, #1793; previously trivial: numbered headings: a heading-linked Multilevel List numbers new headings by their style; numbering keeps a heading a heading, #1793; previously trivial: reversing an automatic capital adds an exception, #1857; previously trivial: smart quotes open after guillemets and low quotes and nest; previously trivial: Enter on an empty list item numbered by its paragraph style moves it up a level, #2143; previously trivial: Backspace after a section break and Delete before it remove the break, also on the last paragraph, #2127; previously trivial: a table inserted in right-to-left text is right to left, so Tab moves left, #2634; previously trivial: Shift+Delete cuts the selection on every platform, #1669; previously trivial: Select All then Delete removes a table the document starts with, #1198; previously trivial: Alt+numpad character codes, #961; previously trivial: Down and Up from a line start beside a table go into it, #1007; previously trivial: sample-text formulas on Enter, #1067; previously trivial: Track Changes: Accept All after a tracked delete from a paragraph end keeps the next paragraph; Reject All after typing into an empty paragraph keeps it (#864); previously minor: Correct TWo INitial CApitals, cAPS LOCK and table-cell capitals, #544; previously trivial: complex-script caret and Backspace, #604; Move Paragraph Up/Down, Promote/Demote, Go Back and Alt+X keys, #343; the body IME deletion maps signed placeholder growth/shrink, keeps control markers outside the range and scopes its undo join to the matching replacement) · **Target:** Microsoft Word (Microsoft 365) for Mac 16.113.4
 
 What Word does when you type, observed black-box (same keystrokes typed into Word and
 WordCraft, results read back paragraph by paragraph) and pinned by tests in
 `crates/engine/src/tests/typing.rs`. When typing behaviour changes, change it here and in the
 tests together. Line breaking and pagination are in [`layout-parity.md`](layout-parity.md); the
 overall picture is in [`target-app-parity.md`](target-app-parity.md).
+
+## Additional editing command: Delete Previous Sentence (#3693)
+
+`text.deleteSentenceBack` is a WordCraft extension requested for Ctrl+Shift+Backspace
+(Cmd+Shift+Backspace on macOS), not an observed Word default. It deletes from the caret
+back to the start of its sentence; at the start of a sentence it deletes the previous
+sentence, including its trailing spaces. It uses the same boundaries as Select Sentence
+(`.`, `!`, `?` and following spaces), not a new language-specific sentence segmenter.
+An existing selection is deleted normally. At the start of a paragraph or table cell it
+does nothing: paragraph marks and cell boundaries are preserved. Deletion uses the normal
+undo, tracked-changes and protection paths. The shortcut can be reassigned in Customize Keyboard.
+
+Evidence: `crates/engine/src/tests/typing.rs::delete_previous_sentence_respects_caret_boundaries_and_unicode`,
+`delete_previous_sentence_keeps_paragraph_boundaries_and_deletes_selections`,
+`delete_previous_sentence_tracks_changes_and_respects_read_only`,
+`delete_previous_sentence_does_not_cross_a_table_cell_boundary`, and
+`crates/ui-egui/src/keys/tests.rs::delete_previous_sentence_shortcut_dispatches_and_can_be_reassigned`.
+
+## Finding smart-quoted text (#5388)
+
+Ordinary Find and Replace treat a keyboard apostrophe (`'`) as a straight or typographic single quote (`‘`, `’`), so a search for `Tau'va` finds `Tau’va` typed with smart quotes. Partial queries, case options and whole-word matching still apply. Wildcards, regular expressions, literal searches (`special: false`) and numeric character codes such as `^u39` remain exact. A curly-quote query also stays exact, and the modifier-letter apostrophe `ʼ` is distinct. Replacement `^&` keeps the original matched spelling. This behavior is covered by original engine and CLI/MCP controls; no fresh Word or native desktop comparison is claimed.
+
+## Replacing with a typed quote (#7307)
+
+With AutoFormat As You Type's "straight quotes with smart quotes" on, a `"` or `'` typed in Replace with goes in curly, by the same rule as typing: opening at a paragraph's start or after a space, an opening bracket, a dash or the other opening quote, closing otherwise. The character before the match decides, or the replacement's own text before the quote, or, in Replace All, the previous match's replacement when the two touch (Replace, one at a time, reads the text as it is). So finding `^034` and replacing with a typed `"` curls a manuscript's stray straight quotes in bulk. A quote given by its code (`^034`, `^039`, `^u34`), or escaped in a wildcard replacement (`\"`), stays straight, so curly quotes can still be made straight on purpose; with smart quotes off, in a regular-expression replacement, or with special characters off (`special: false`, which takes Replace with as written), a typed quote stays straight too. A typed `'` in Find what also finds curly apostrophes: a match that already reads as the replacement with a curly quote of the same kind (single or double) is left as it is and not counted, so an apostrophe set on purpose (`’90s`) doesn't become an opening quote. The issue reports this behaviour in Word; it is pinned by engine tests (`tests/find_apostrophes.rs`) and not compared with Word again here. Typing an apostrophe before a year's short form or a clipped word is not handled.
+
 
 ## Highlight shortcut (#4085)
 
@@ -23,6 +49,12 @@ columns ignore marks outside the selected range. Palette state is outside docume
 Highlighting formats the selection only: with a caret, even inside a word, it sets the
 colour for what is typed next and leaves the word alone, as in Word (#4086; Bold and other
 character formats still take the word at the caret).
+The word at the caret, for Bold and the other character formats and for double-click,
+takes a typographic apostrophe (`’`, as AutoCorrect types it) like a straight one, also at
+either end: `don’t`, `dogs’` and `’tis` are whole words, while a hyphen still ends one
+(`well-known`). Observed in Word for Windows on #6517; pinned by
+`bold_at_a_caret_takes_a_word_with_a_typographic_apostrophe` and
+`select_word_takes_a_typographic_apostrophe`. Ctrl+arrow word moves are unchanged.
 
 Regressions: `highlight_shortcut_toggles_the_last_colour` and
 `highlight_toggle_handles_mixed_inherited_and_pending_formatting`. Synthetic command/key
@@ -54,9 +86,11 @@ Bullets and Numbering decide whether to toggle off from the selected paragraphs'
 |---|---|---|
 | `* item` Enter Enter `text` | the second Enter ends the list; `text` is a **Normal** paragraph (no list indent left behind) | `enter_twice_after_a_list_item_ends_the_list`, `the_paragraph_after_a_list_is_normal_text` |
 | … Enter ×3, ×4 | each further Enter adds a blank Normal paragraph (never swallowed) | `more_enters_after_a_list_make_blank_paragraphs` |
-| Enter on an empty **nested** item | moves it up one level; only a top-level empty item leaves the list. The same when the list comes from the paragraph style (List Number 2 in a Word file, #2143) | `enter_on_an_empty_nested_item_moves_it_up_a_level_first`, `enter_on_an_empty_item_numbered_by_its_style_moves_it_up_a_level` |
+| Enter on an empty **nested** item | moves it up one level and uses that level's indentation, dropping direct leading and first-line indents (#8929). Only a top-level empty item leaves the list. The same applies when numbering comes from the paragraph style (#2143). | `enter_on_an_empty_nested_item_moves_it_up_a_level_first`, `enter_on_an_empty_item_numbered_by_its_style_moves_it_up_a_level`, `enter_outdents_an_empty_list_item_and_drops_direct_indents` |
+| Enter (Return) on a selected picture or shape, inline or floating | nothing: the object stays, still selected, and no paragraph is added, however many times it is pressed (Word for Mac, observed 2026-10-24; #4126). On a selected text box, Enter puts the caret in its text | `enter_on_a_selected_picture_does_nothing` |
+| Shift+Enter (⇧Return), Insert › Page Break (⌘Return) on a selected picture or shape | the break goes in front of it (in front of a content control around it) and the object stays selected: each Shift+Enter moves an inline picture down a line (with a floating picture, the text after its anchor), and a page break moves it to the next page (Word for Mac, observed 2026-10-24; #4126). A column break does the same (not observed) | `a_break_on_a_selected_picture_goes_in_front_of_it`, `a_break_on_a_picture_in_a_picture_control_keeps_the_picture_selected` |
 | `* ` Enter (nothing typed) | list cancelled, Normal paragraph | `enter_right_after_starting_a_list_cancels_it` |
-| Tab / Shift+Tab at the start of an item | demote / promote | `shift_tab_and_tab_change_list_levels` |
+| Tab / Shift+Tab at the start of an item | demote / promote; when the level changes, the item takes the new level's indents and drops any direct indent (#4287) | `shift_tab_and_tab_change_list_levels`, `changing_a_list_level_drops_a_direct_indent` |
 | Tab with a whole paragraph (or several paragraphs) selected | indents the paragraph(s) by one default tab stop; the text stays. A partial selection inside one paragraph is replaced by a tab character | `tab_with_a_whole_paragraph_selected_indents_it`, `tab_with_a_partial_selection_still_inserts_a_tab` |
 | Backspace at the start of an item | 1st: number removed, indent kept; 2nd: Normal paragraph — **not** joined to the one above | `backspace_at_the_start_of_an_item_removes_the_number_then_the_indent` |
 | Enter mid-item / at item start | splits the item / inserts an empty item above | `enter_in_the_middle_or_at_the_start_of_an_item` |
@@ -94,6 +128,7 @@ audit, which measured WordCraft's own history.
 |---|---|---|
 | Paste (⌘V) of plain text with several lines from another program, in the middle of a right-to-left paragraph | pasted as Keep Text Only pastes it: every line becomes a paragraph formatted like the paragraph it lands in (direction, style, alignment, indents, list), and so does the text after the caret. One ⌘Z takes the whole paste out ² | `plain_text_paste_gives_every_line_the_formatting_of_its_paragraph` |
 | … with empty lines, or a line break at the end | each empty line is an empty paragraph with that formatting too, in a list an empty item. The text takes the formatting before the caret (bold there makes it bold) ² | `plain_text_paste_keeps_empty_lines_as_paragraphs`, `plain_text_paste_keeps_an_empty_paragraph_in_a_list` |
+| Paste Formatting (Ctrl/⌘+Shift+V) | pastes the formatting picked up with Ctrl/⌘+Shift+C (or the Format Painter) onto the selection, again on every press until the next Ctrl/⌘+Shift+C or Format Painter pick replaces it; the target keeps its own hyperlink and tracked-change marks. With no formatting picked up it pastes the clipboard as Keep Text Only, as in Word for Windows, so the text takes the formatting where it lands. Ctrl/⌘+Shift+C does not arm the Format Painter brush. On the web the browser's paired Paste event after the key is dropped; with no formatting copied the text comes from that event, so a browser that sends none leaves no text paste there; with formatting copied the event is dropped only if it arrives within about a second of the key, a later one pastes its text too. On desktop the chord's V release (Shift may go up first) never pastes a second time | ui-egui `mod_shift_v_released_shift_first_pastes_once`, `ctrl_shift_c_and_v_copy_and_paste_formatting_not_text`, `ctrl_shift_v_without_copied_formatting_pastes_text_only`, `a_paste_event_after_mod_shift_v_pasted_formatting_is_ignored`; engine `a_caret_paste_formatting_keeps_the_targets_link_and_tracked_marks`, `a_range_paste_formatting_keeps_the_targets_link_and_tracked_marks` |
 
 ² From Microsoft's description of the paste options: Word offers no options for text without
 formatting, and Keep Text Only gives text the style of the paragraph where it is pasted and the
@@ -108,6 +143,7 @@ formatting of the text before the cursor. Not yet compared side by side in Word.
 | Backspace at a paragraph start / Delete at a paragraph end (tracking on) | the paragraph mark is marked deleted (still shown); the caret moves before it (Backspace) or past it (Delete). Accept joins the paragraphs, Reject keeps them. A mark you inserted yourself is just removed | `tracked_enter_and_backspace_track_the_paragraph_mark`, `tests::tracked_backspace_and_delete_mark_a_paragraph_break_deleted` |
 | Delete a range from the end of one paragraph into a later one (tracking on) | the paragraph marks and text in the range are tracked deletions. Accept All removes exactly those, so the paragraph after the range stays a paragraph of its own; Reject All restores everything. Typing into an empty paragraph and rejecting leaves that paragraph | `tests::accept_all_after_a_tracked_delete_from_a_paragraph_end_keeps_the_next_paragraph`, `tests::reject_all_after_typing_into_an_empty_paragraph_keeps_the_paragraph` |
 | Backspace just after a section break / Delete just before it | the break goes and the two paragraphs join; the text before it takes the following section's page setup (Word's documented behaviour: a break holds the setup of the section before it); headers and footers the following section showed by linking to the previous one stay. Delete at the end of the last paragraph removes a break on its mark too, with no paragraph to join (with Track Changes on it still does nothing there). Undo brings the break back. Breaks read from a .docx and breaks inserted here alike (#2127) | `backspace_and_delete_remove_a_section_break`, `delete_removes_a_section_break_on_the_last_paragraph` |
+| Accept All / Reject All of a paragraph left empty, whose mark carries a section break (tracking on, or a Compare result) | the paragraph goes whole and its section joins the following one, as when the break is deleted; the next paragraph keeps its own style and numbering, as for an empty paragraph without a break (#5667) | `resolving_away_an_empty_paragraph_with_a_section_break_keeps_the_next_paragraphs_properties` |
 | Select All, then Delete or Backspace | the whole document goes, tables included, also when it starts with a table; one empty paragraph is left | `select_all_then_delete_removes_tables` |
 | Backspace / Delete with a whole table selected (Select Table, or every cell dragged over) | Backspace removes the table, like Delete Table (one undo step; with tracking on its text is marked deleted and the structure stays); the caret goes to the paragraph after it. Delete clears the cells and keeps the table (each cell as below). A nested table goes on its own and leaves the cell's paragraph; a table that was the only block leaves one empty paragraph | `backspace_with_the_whole_table_selected_removes_the_table`, `delete_with_the_whole_table_selected_clears_the_cells_and_keeps_the_table`, `backspace_on_a_selected_nested_table_removes_only_it`, `backspace_on_a_selected_table_that_is_the_only_block_leaves_an_empty_paragraph`, `tracked_backspace_on_a_selected_table_marks_its_text_deleted_like_delete_table` |
 | Backspace / Delete with a table and the paragraph before or after it selected | both remove the table, whatever end the selection starts in; the text around joins. Any table the selection covers whole goes, at any nesting level | `delete_or_backspace_with_the_table_and_the_paragraph_after_selected_removes_the_table`, `delete_or_backspace_with_the_paragraph_before_and_the_table_selected_removes_the_table` |
@@ -123,10 +159,17 @@ formatting of the text before the cursor. Not yet compared side by side in Word.
 Word's documented keyboard behaviour (Microsoft's shortcut list, feature names only); the
 Windows/Linux keys are given first, macOS second.
 
+Within a paragraph, WordCraft's Left and Right keys skip deleted text the editor leaves out
+of the line (#8746). This includes body deletions shown in balloons and revisions suppressed
+by the Hidden deletion or moved-from mark. Deletions still shown inline keep their caret stops,
+including in headers and notes when the body uses balloons. Shift extends across the same stops.
+
 | Keys | Word's result | Test |
 |---|---|---|
+| Backspace, then type | the typed text takes the formatting of the character Backspace deleted, not of the one now left of the caret: in `Abc abc` with `Abc` bold, Backspace after the space then `X` gives a plain X; Backspace after a bold letter that follows a plain space gives a bold X. The Bold button shows it before typing, also with the caret inside a word (where it otherwise shows the word). Several Backspaces: the last deleted character's formatting. A Backspace that changes nothing (at the start of the document) keeps it, and keeps formatting set at the caret too. Typing goes on with it (in `ab Cd` with `C` bold, Backspace after the C then `YX` gives a bold YX), and undoing that typing brings it back. Moving the caret any way drops it, not only with the caret keys: a click elsewhere (also one that comes back to the same place), Go To, Find (typing over the found word takes that word's formatting; a Find with no match keeps it) and a paste, whose text never takes it (formatted or plain; a paste with nothing on the clipboard keeps it); typing then takes the formatting where the caret is. A command that is refused (a Backspace into a content control locked against editing) keeps it, and formatting set at the caret too. Forward Delete, a deleted selection, a paragraph join, an object or a break carry nothing. With Track Changes on Backspace carries it too: the character stays, marked deleted (or goes, when it is the author's own tracked insertion), and the typed text is a tracked insertion with that formatting, never marked deleted; moving the caret away and back drops it. Ctrl+Backspace that deletes a word or joins paragraphs drops formatting carried by an earlier Backspace (one that deletes nothing, at the start of the document, keeps it, like Backspace). Undo takes the carried formatting back with the Backspace. Observed in Word for Windows (#6518) | `typing_after_backspace_takes_the_deleted_characters_formatting`, `backspace_formatting_is_dropped_by_a_caret_move_and_delete_does_not_carry`, `backspace_at_the_document_start_keeps_waiting_formatting`, `ctrl_backspace_at_the_document_start_keeps_waiting_formatting`, `backspace_formatting_is_not_kept_past_a_paste`, `backspace_formatting_is_not_kept_past_find_or_go_to`, `backspace_formatting_survives_a_paste_of_an_empty_clipboard`, `backspace_formatting_is_not_kept_past_a_direct_caret_move_and_back`, `a_refused_backspace_keeps_the_formatting_waiting_at_the_caret`, `backspace_formatting_follows_typing_and_comes_back_with_undo`, `tracked_backspace_carries_the_deleted_characters_formatting` |
 | select text right to left (from its end), type | the new text takes the first selected character's formatting (font, size…), as with a selection made left to right; not the text's before it (#2879) | `typing_over_backward_selection_keeps_its_font` |
 | Down / Up (↓ / ↑) from a line beside a table | into the table's nearest row: the cell under the caret, or the nearest one when the caret is left or right of the cells' text (the start of the line above a table is left of the first cell's text); never past the table to the paragraph beyond it | `down_and_up_from_a_line_start_beside_a_table_go_into_it` |
+| Arrows in vertical text (top-to-bottom, lines stacking leftwards, #8986) | Up / Down step to the previous / next character along the line; Left / Right go to the next / previous line (the column to the left / right), keeping the distance along the line. In bottom-to-top text Up steps forward and Left goes to the previous line. Left / Right stay within the text flow of the caret (a vertical section's paragraphs, or one table cell's): at its first or last line (a table cell's only line, say) they step along the text, as in horizontal text | `turned_line_steps_to_the_adjacent_column`, `turned_line_stays_in_its_table_cell` (layout) |
 | Alt+Shift+Up / Down (⌃⇧↑ / ⌃⇧↓) | the paragraphs the selection touches swap with the paragraph above / below, keeping style and list membership; the selection moves with them; one undo step. A selection ending at the start of a paragraph doesn't take it along. Refused at the top or bottom of the story or cell, next to a table and across a section break | `alt_shift_down_then_up_moves_a_paragraph_and_back_and_undoes` |
 | Alt+Shift+Left / Right (⌃⇧← / ⌃⇧→) | Promote / Demote: a heading goes up or down one level (Heading 1 and Heading 9 are the ends); promoted body text becomes a heading at the level of the heading before it; a list item changes level like Shift+Tab / Tab | `alt_shift_left_and_right_promote_and_demote_headings_and_list_items` |
 | Outline view: Alt+Shift+Up / Down, Left / Right | as above, but a collapsed heading takes what is hidden under it along: moving passes whole shown paragraphs with their hidden content; promote/demote shifts the hidden subheadings too | `outline_collapse_hides_descendants_and_expand_restores` |
@@ -135,9 +178,12 @@ Windows/Linux keys are given first, macOS second.
 | Shift+F5 | Go Back: the caret cycles through the last four places edited, most recent first | `shift_f5_goes_back_through_the_last_edits` |
 | Alt+X (no macOS default) | the hex code before the caret (up to six digits, `U+` optional) or the selected code becomes its character; otherwise the character before the caret becomes its code (`é` ↔ `00E9`); one undo step | `alt_x_toggles_between_a_character_and_its_code` |
 | Shift+Backspace / Shift+Delete | Shift+Backspace erases like Backspace (#707). Shift+Delete cuts the selection to the clipboard and does nothing without one (Word for Windows, observed 2026-10-14). Windows delivers Shift+Delete as a Cut; macOS and Linux deliver the key, which did nothing (#1669) | `shift_delete_cuts_the_selection_and_shift_backspace_erases` |
-| Alt+numpad code (Windows and Linux; not macOS) | hold Alt, type a decimal code, release Alt: the character appears at the caret as typed text (one undo step). With a leading 0 the code is the ANSI code page — Windows-1252 by default (`0233` → é, `0128` → €); without one, 1–255 is the OEM code page — 437 by default and in US English (`233` → Θ, `1` → ☺, `7` → •), 850 for Western European locales and English outside the US (`155` → ø; `233` is Ú there, per the CP850 mapping file — é is `130` in both). On Windows the system locale picks both pages (`text.typeCode` `ansi`/`oem`): Central European 1250/852 (Polish `0185` and `165` → ą), Cyrillic 1251/866, Greek 1253/737, Turkish 1254/857, and for codes up to 255 the character Windows composes itself replaces ours (it knows every code page, double-byte ones too); Linux keeps 1252 and 437/850. Above 255, with or without the 0, the Unicode character with that decimal value (`8364` → €). Control characters, 0, unassigned bytes and values past Unicode type nothing; auto-repeat of a held digit adds nothing, and switching windows drops a half-typed code. Word counts only keypad digits; egui reports keypad and top-row digits alike, so top-row digits with Alt alone compose codes too. An Alt code never opens KeyTips | `alt_numpad_codes_map_like_word_on_windows`, `alt_numpad_code_types_one_character`, ui-egui `alt_numpad_code_types_its_character_without_keytips` |
+| Alt+numpad code (Windows and Linux; not macOS) | hold Alt, type a decimal code, release Alt: the character appears at the caret as typed text (one undo step). With a leading 0 the code is the ANSI code page — Windows-1252 by default (`0233` → é, `0128` → €); without one, 1–255 is the OEM code page — 437 by default and in US English (`233` → Θ, `1` → ☺, `7` → •), 850 for Western European locales and English outside the US (`155` → ø; `233` is Ú there, per the CP850 mapping file — é is `130` in both). On Windows the system locale picks both pages (`text.typeCode` `ansi`/`oem`): Central European 1250/852 (Polish `0185` and `165` → ą), Cyrillic 1251/866, Greek 1253/737, Turkish 1254/857, and for codes up to 255 the character Windows composes itself replaces ours (it knows every code page, double-byte ones too); Linux keeps 1252 and 437/850. Above 255, with or without the 0, the Unicode character with that decimal value (`8364` → €). Control characters, 0, unassigned bytes and values past Unicode type nothing; auto-repeat of a held digit adds nothing, and switching windows drops a half-typed code. Word counts only keypad digits; egui reports keypad and top-row digits alike, so top-row digits with Alt alone compose codes too. An Alt code never opens KeyTips. A text box (Find what, a dialog's field, the ribbon's boxes) takes the same codes: its character, not the digits (#4403) | `alt_numpad_codes_map_like_word_on_windows`, `alt_numpad_code_types_one_character`, ui-egui `alt_numpad_code_types_its_character_without_keytips`, `alt_code_types_its_character_in_a_text_box` |
 | AltGr (Right Alt on Polish, German, Czech… layouts) | AltGr+letter types the layout's character (AltGr+S → ś, AltGr+L → ł) and a bare AltGr tap does nothing; neither opens KeyTips. On Linux AltGr is the Right Alt key with Level 3 Shift, not Alt, so its modifiers event no longer reads as Alt let go (#2388); on Windows it is Ctrl+Alt. Right Alt on a layout without AltGr (US) is Alt and opens KeyTips like Left Alt | ui-egui `altgr_types_its_characters_without_keytips` |
 | Shift+Right (⇧→) at the end of a cell's text | the whole cell is selected first (its end-of-cell mark); the next Shift+Right selects the next cell with it. In an empty cell the first press selects the cell | `shift_right_at_the_end_of_a_cell_selects_the_cell_first` |
+| Left / Right (← / →) next to an equation | the arrow steps into the equation instead of over it: Right from just before it opens it at its start, Left from just after it opens it at its end. The arrows then move inside it; past its far end the caret leaves on that side, so the same arrow goes on to the text (or, with two equations side by side, steps into the next one: not yet compared with Word). With text selected, the arrow only collapses the selection, as elsewhere; Shift+Left / Right still selects over the equation as one character. **Differs:** not in right-to-left or mixed-direction paragraphs yet (see Known gaps) (#4138) | `left_and_right_keys_step_into_and_out_of_an_equation`, `right_out_of_an_equation_steps_into_the_one_beside_it`; `cmd::equation::tests::left_and_right_step_into_an_equation_next_to_the_caret` |
+| Left / Right and Ctrl+Left / Right across a tracked deletion (#8268, #8772) | WordCraft skips hidden deleted text and equations within a paragraph in No Markup, for both character and word movement. In a paragraph that supports entering equations with the arrow keys, Left / Right can enter a visible equation immediately beyond the deletion. Shift+Left / Right and Shift+Ctrl+Left / Right extend the selection across it. When deleted text is visible inline, it keeps its ordinary caret stops. | `tests::horizontal_caret_skips_hidden_tracked_deletions`, `tests::word_caret_skips_hidden_tracked_deletions`, `tests::bidi::arrow_keys_skip_hidden_deletions_in_rtl_text`, `tests::bidi::word_moves_skip_hidden_deletions_in_rtl_text`, `arrow_keys_skip_a_deleted_equation_in_no_markup`, `arrow_keys_enter_a_visible_equation_across_a_hidden_deletion` |
+| Left / Right across a wholly deleted paragraph (#8743) | In No Markup, Left and Right skip paragraphs whose text and paragraph mark are both deleted. Shift+Left / Right crosses the same gap without moving the selection anchor. A visible empty paragraph and deletions shown inline still have caret stops. | `arrow_keys_skip_wholly_deleted_paragraphs_in_no_markup`, `arrow_keys_stop_in_a_visible_empty_paragraph_in_no_markup` |
 
 ## AutoCorrect and AutoFormat as you type
 
@@ -192,7 +238,15 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
   `undoing_an_initial_caps_fix_adds_an_initial_caps_exception`,
   `undoing_other_edits_after_a_capital_adds_no_exception`,
   `a_full_undo_history_does_not_match_later_undos`, `a_new_document_forgets_the_capital`,
-  `an_overlong_word_is_not_added_as_an_exception`).
+  `an_overlong_word_is_not_added_as_an_exception`). Backspace immediately after the separator
+  that triggered an automatic `i`→`I` correction restores the lowercase `i` and keeps the next
+  retyped `i` lowercase once (a later `i ` capitalises again; user-typed `I` is left untouched),
+  preserving any pending First Letter exception from an earlier sentence capital, the deleted
+  separator's typing formatting, and the letter's hyperlink
+  (`backspacing_an_automatic_i_keeps_the_retyped_word_lowercase`,
+  `automatic_i_keeps_pending_first_letter_exception_from_earlier_sentence_capital`,
+  `restoring_a_lowercase_i_preserves_the_deleted_separators_formatting_for_typing`,
+  `restoring_a_lowercase_i_keeps_its_hyperlink`, #7662; not yet checked in Word).
 - Correct accidental usage of cAPS LOCK: `wORD`→`Word` (three or more letters; not `iOS`,
   `mRNA`, …). Word also switches Caps Lock off; we only correct the word
   (`accidental_caps_lock_is_corrected`).
@@ -222,13 +276,30 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
   isn't linked; typing inside it is. Linking a whole paragraph doesn't link its mark, so the
   paragraphs Enter makes from it aren't links (#413; `a_link_covers_only_its_own_text`,
   `typing_at_either_end_of_a_link_is_not_linked`).
+- Ctrl+K on selected text with a changed Text to display retypes the selection with that text,
+  keeping its formatting (tracked with Track Changes on), and links it. The same text, text with
+  a line break (typed or selected), a selection over several paragraphs, one holding a picture
+  or field, or one inside a field's result keeps its text and is only linked, as Word shows
+  `<<Selection in Document>>` there (WordCraft's rule for those; not compared live). A changed
+  Text to display that is not applied is reported: the status line says so and `insert.link`
+  returns a `warning` (#8541)
+  (`a_link_on_a_selection_shows_the_text_to_display`, `a_link_over_two_paragraphs_keeps_their_text`,
+  `a_retyped_link_text_is_tracked`, `a_link_keeps_a_selection_it_cannot_retype`).
+- Ctrl+K on a column (block) selection: the block holds a piece of each line it covers, so it
+  isn't one line of text even when both its ends are in one paragraph. Text to display shows
+  `<<Selection in Document>>` and the block keeps its text (#8581;
+  `a_column_selection_in_one_paragraph_is_not_one_line`). The link itself doesn't reach the
+  block: `insert.link` inserts the link text at the block's top-left corner and leaves the
+  block's own text unlinked (#8602; WordCraft's own rule; not compared live).
 - A field covers only its own result: text typed or pasted with the caret just after a field
   (a Zotero citation at the end of a paragraph, the caret put there with a click) goes after
   the field, not into its result (#898; `typing_after_a_citation_goes_outside_its_field`).
 - With Track Changes on, the border-line and table AutoFormats below mark the characters
   deleted, so Reject All brings them back; characters the same author inserted are removed.
   The border is a tracked formatting change, at the top of a story too
-  (`a_tracked_border_line_is_a_deletion_and_a_formatting_change`); the table is inserted
+  (`a_tracked_border_line_is_a_deletion_and_a_formatting_change`), and at the top it replaces
+  another author's earlier formatting change on the paragraph
+  (`a_tracked_border_line_at_the_top_supersedes_another_authors_formatting`); the table is inserted
   untracked, as Insert › Table inserts one
   (`a_tracked_table_line_keeps_its_characters_as_a_deletion`). A line holding a tracked
   deletion stays as it is, so Enter after the deleted characters is a plain Enter. This is
@@ -246,18 +317,27 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
   (single, double, dotted, thick, wave, triple) (`border_line_autoformat`). ⌘Z right after brings the
   characters back and removes the border; the Enter stays (one undo step) ¹
   (`undo_right_after_a_border_line_brings_the_characters_back`).
-- Built-in Heading styles (`tools.autocorrect {"headingStyles": true}`, off by default): Enter
+- Built-in Heading styles (`tools.autocorrect {"headingStyles": true}`, off by default,
+  `built_in_heading_styles_are_off_by_default`): Enter
   twice after a line of five or fewer words that does not end with punctuation makes the line
   Heading 1; one or two tabs before it make it Heading 2 or 3, and the tabs are removed ¹
   (`two_enters_after_a_short_line_make_it_a_heading`). The rest is WordCraft's own rule: the
   line is a Normal paragraph of the main text (not in a list, a table, a header or a text box)
-  and ends in a letter or digit; the caret stays in the empty paragraph after the heading; ⌘Z
+  with no outline level, and ends in a letter or digit
+  (`a_line_that_is_not_a_short_line_of_body_text_stays_as_it_is`); the caret stays in the
+  empty paragraph after the heading; ⌘Z
   right after brings back the tabs and the Normal style, and the second Enter stays
   (`undo_right_after_a_heading_autoformat_keeps_the_enter`); with Track Changes on, the tabs are
   marked deleted (or removed, when the same author inserted them) and the style change is a
   tracked formatting change, and a line holding a tracked deletion stays as it is
-  (`a_tracked_heading_autoformat_can_be_rejected`); a heading style locked by formatting
-  restrictions is not applied (`a_locked_heading_style_is_not_applied_as_you_type`).
+  (`a_tracked_heading_autoformat_can_be_rejected`); the formatting change is this author's and
+  replaces another author's earlier formatting change on the line, so rejecting it brings back
+  the line as that author left it
+  (`a_tracked_heading_autoformat_supersedes_another_authors_formatting`); a heading style
+  locked by formatting restrictions is not applied
+  (`a_locked_heading_style_is_not_applied_as_you_type`); in a read-only document, Enter in an
+  editable region right after a protected short line breaks the paragraph and leaves that line
+  as it is (`enter_in_an_editable_region_after_a_protected_short_line_breaks_the_paragraph`).
 - `+---+------+` Enter (plus signs around runs of hyphens, the whole paragraph) → a one-row
   table across the text width, each column as wide as its share of the hyphens; the caret goes
   into the first cell. ⌘Z right after brings the characters back. More than 63 columns stay
@@ -301,6 +381,16 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
   Croatian, Bosnian and Serbian `i` is kept only when the text is tagged with that language: those
   interfaces don't set an editing language yet. Per-language lists for other languages aren't
   there yet (#735).
+- In an equation, `\int` + Space (or `\sum`, `\prod`… + Space) gives the operator and waits for
+  its limits: `_x^y` then Space builds it with them, Space alone builds it without, and what is
+  typed next goes into its operand. `\name` is also corrected by any character that can't
+  continue it (`\int_0^1`, `\alpha+` gives `α+`), which keeps that character and builds nothing
+  up yet; a letter or digit leaves it as typed (`\alpha1`). Observed in Word for Windows
+  (Microsoft 365, build 16.0.20326, default Math AutoCorrect) on PR #4938. Not observed in Word
+  yet, so WordCraft's own choices: Enter or an arrow key builds the operator without going into
+  its operand, and an operator ending another one's operand (`∫∫`) takes what is typed next
+  (#4917; `equation::tests::an_autocorrected_operator_waits_for_its_limits`,
+  `a_math_name_is_corrected_by_any_character_that_cannot_continue_it`).
 
 ¹ From Word's documented AutoFormat and AutoCorrect options; not yet keystroke-compared with
 Word.
@@ -344,6 +434,12 @@ The exemption is a layout input (`LayoutOptions::typing_word`, filtered in
 the caret's paragraph, and drops it once the caret is anywhere else or the word changed under it
 (`crates/engine/src/session.rs`), so a caret move without an edit lays only that paragraph out
 again.
+
+With File › Options › Proofing › Ignore web and file addresses on (the default), a web or e-mail
+address is not marked, also when the space before it is a no-break space, a narrow no-break space
+(U+202F), a figure space (U+2007) or an ideographic space. With the option off, the words in the
+address are checked (`address_after_a_wide_space_is_an_internet_token`, in craft-libs'
+`crates/proof/src/lib.rs`).
 
 ## Editing options (File › Options › Advanced)
 
@@ -501,12 +597,18 @@ again.
 
 ## Known gaps
 
+- Left / Right next to an equation in a right-to-left or mixed-direction paragraph still step over
+  it as one character: those paragraphs take the visual caret path, which doesn't open equations
+  (#4138).
+
 - Web (#1480): Chrome has been seen moving the caret of eframe's hidden text field to its
   start after the first non-Latin character. Later letters then go in before what was typed
   since the field was last cleared, so `hello` then `мир` gives `риhelloм`. The text is no
   longer repeated, but the cause of the caret jump hasn't been found and isn't worked around.
-- Word's body font Aptos isn't installed outside Office; our substitute (Carlito, else Helvetica
-  Neue) is wider, so lines wrap earlier than in Word. Needs a metric-matched open substitute.
+- Word's body font Aptos isn't installed outside Office; where it is missing we draw it in Inter,
+  which we bundle and which is wider, so lines wrap earlier than in Word. Needs a metric-matched
+  open substitute. New documents name Inter itself, so they need no substitute, but the same text
+  still wraps differently than it would in Word's Aptos.
 - Moving paragraphs with Track Changes on isn't recorded as a tracked move; whole table rows
   don't move yet (a selection across cells is refused). Go Back's places aren't mapped through
   later edits (they are clamped to the document).
@@ -520,7 +622,7 @@ again.
 ## How to compare
 
 - WordCraft: the headless `ui_shot` example (no window, no focus) with `UI_SHOT_FULL=1` prints
-  the whole `document.inspect`; drive it with `ui.text` / `ui.key` lines so keys take the real
+  the whole `document.inspect`; drive it with `ui.type` / `ui.key` lines so keys take the real
   input path.
 - Word: the machine is shared. Prefer AppleScript that doesn't take focus (open, read
   paragraphs, export PDF). Keystroke runs steal focus and race the person at the keyboard: keep
@@ -543,14 +645,57 @@ command is one Undo step and still obeys editing protection and the 1–1638 pt
 limits. Original-fixture engine and Linux CLI/headless UI save/reopen checks cover
 this correction; native Windows interaction and Microsoft Word remain untested.
 
+## Toggling a partly formatted selection
+
+Bold, Italic, Underline, Strikethrough, Subscript and the other character toggles decide from
+the selection's first character in document order, whichever way it was made (#6516). If that
+character has the format, the whole selection loses it; otherwise the whole selection gets it.
+With `Abc abc` and `Abc` bold, Bold on `c a` leaves only `Ab` bold; Bold on `abc abc` with only
+the last `abc` bold makes it all bold. Observed in Word for Windows. A caret keeps its own rule,
+and an explicit `value` still sets. The ribbon still shows a mixed selection as off.
+Regression: `toggles_on_mixed_selection_follow_first_character`.
+
+## Empty paragraph removal
+
+Deleting a paragraph mark whose preceding paragraph was already empty preserves the
+following paragraph's paragraph properties and mark formatting. Existing inline runs
+remain intact. Delete, Backspace and selected marks share the model operation; joining
+two originally non-empty paragraphs retains the first paragraph's properties. Synthetic
+regressions cover body, header and cell containers, sections, outline/TOC membership,
+DOCX and Undo/Redo (Leaf #152). No new Word or native UI comparison was run.
+
+## Enter in a drop cap paragraph
+
+| Keys | Word's result | Test |
+|---|---|---|
+| Enter after the first letters of a paragraph with a drop cap | the new paragraph is a normal paragraph without a drop cap; the cap stays on the first paragraph (#6788). Enter at offset 0 is left unchanged (not compared with Word). A drop cap that comes from a paragraph style is not cleared. | `enter_in_a_drop_cap_paragraph_makes_a_normal_paragraph`, `split_paragraph_keeps_the_drop_cap_on_the_first_paragraph_only` |
+
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-04 | trivial | Ctrl+K: a changed Text to display that a selection can't take is reported on the status line and as a `warning` in the `insert.link` result (#8541) |
+| 2026-12-03 | trivial | Ctrl+K on a column selection: the block holds a piece of each line it covers, so Text to display shows `<<Selection in Document>>` and the block keeps its text, even when both its ends are in one paragraph (#8581); the link doesn't reach the block: `insert.link` inserts the link text at the block's top-left corner and leaves the block's own text unlinked (#8602) |
+| 2026-11-27 | trivial | Replace with: a typed `"` or `'` goes in curly by the typing rule when smart quotes are on; `^034`/`^039` stay straight; a match that already is a curly quote of that kind is left and not counted (#7307) |
+| 2026-11-17 | trivial | Backspace, then type: the carried formatting is dropped by a paste (whose text never takes it), Find, Go To or a click elsewhere (also one back to the same place), not only by the caret keys; an empty paste or a refused command keeps it; it follows typing and comes back with Undo; with Track Changes on it carries too, as in Word for Windows, and the typed text is a tracked insertion (#6518) |
+| 2026-11-16 | trivial | Toggles on a partly formatted selection follow its first character, as observed in Word for Windows (#6516) |
+| 2026-11-15 | trivial | Enter in a paragraph with a drop cap: the new paragraph gets no drop cap (#6788); synthetic coverage, offset 0 unchanged and not compared with Word |
+| 2026-11-15 | trivial | Paste Formatting row: Ctrl/Cmd+Shift+V pastes the picked-up formatting, else text only; Ctrl/Cmd+Shift+C no longer arms the Format Painter (#1537, #4943); the chord's V release never pastes again (Shift up first); web text paste relies on the browser sending its paired Paste event, and the formatting paste drops that event only within about a second |
+| 2026-11-13 | trivial | Backspace, then type: the new text takes the deleted character's formatting (the Bold button shows it) until the caret moves; Delete, deleted selections and tracked Backspace carry nothing; a Backspace or Ctrl+Backspace that deletes nothing at the start of the document keeps it; observed in Word for Windows (#6518) |
+| 2026-11-13 | trivial | Bold and other character formats at a caret, and double-click, take a word with a typographic apostrophe whole (`don’t`, `dogs’`), as Word for Windows does (#6517) |
+| 2026-11-04 | trivial | Ctrl+K on a selection: a changed Text to display replaces the selected text before it is linked |
+| 2026-11-07 | trivial | Removing an already-empty paragraph preserves the following paragraph properties, mark and inline formatting. Delete, Backspace, selected marks, outline/TOC, DOCX and Undo/Redo have synthetic coverage (Leaf #152); no new Word or native acceptance run. |
+| 2026-10-30 | trivial | Equations: `\int` + Space waits for its limits; `_x^y` then Space builds them, Space alone builds the operator without, typing goes into its operand, and Enter or an arrow key builds it without going into the operand (#4917). Review: any character that can't continue `\name` corrects it (`\int_0^1`, `\alpha+`), and `∫∫` takes the operand into the inner operator; the Word rows are now observed in Word for Windows on #4938, Enter, arrows and `∫∫` are not |
+| 2026-11-06 | trivial | Track Changes: resolving away an empty paragraph with a section break removes it whole; the next paragraph keeps its style (#5667) |
+| 2026-11-03 | trivial | Alt+numpad codes type their character in text boxes too (Find what, dialog fields), not the digits or nothing (#4403) |
+| 2026-11-03 | trivial | Find smart-quoted text with a keyboard apostrophe (#5388); exact search modes and replacement spelling preserved. |
 | 2026-11-01 | minor | English spelling by dialect from SCOWL 2026: typed British, Canadian and Australian text, modern words and ordinals pinned (#40, #520, #1281, #1045; CP2) |
+| 2026-10-31 | minor | #3693: Delete Previous Sentence command and keyboard dispatch, with sentence/paragraph/cell, selection, undo and tracking regressions. Additional WordCraft behavior; Word-parity estimates unchanged. |
 | 2026-10-29 | trivial | Relative font-size commands preserve mixed sizes in the selection (#4903); existing button steps and one-point shortcuts are unchanged; readiness estimates unchanged |
 | 2026-10-28 | trivial | Highlighting at a caret leaves the word alone and sets the colour for what is typed next (#4086). |
 | 2026-10-28 | trivial | Arabic Backspace removes one combining mark and keeps its base letter (#4757); stored mark order, caret/forward-Delete and other-script behavior retained; original synthetic command/history/protection/save-reopen checks, no native Word comparison; readiness estimates unchanged |
+| 2026-10-27 | trivial | Backspace after a floating shape's anchor at a paragraph start joins paragraphs and keeps the shape (#4592) |
+| 2026-10-25 | trivial | AutoFormat: a tracked heading, and a tracked border line at the top of a story, replace another author's formatting change on the paragraph instead of keeping it |
 | 2026-10-25 | trivial | Tests and notes: border lines with formatting markup off, after the author's own formatting change and in a locked content control; Reject All keeps a `+---+` table; Tab in a table cell with tab indents on; Backspace before an indented paragraph with them off; narrow no-break and figure spaces before an AutoCorrect word; a no-break space typed after a word listed as a known gap |
 | 2026-10-25 | trivial | Highlight decisions include fully selected paragraph marks in whole cells and ordinary ranges, including empty paragraphs; partial text columns exclude unselected marks (#4085). |
 | 2026-10-25 | trivial | Highlight toggle checks the full target beyond 10,000 runs without collecting resolved formatting; mixed and inherited tails and Undo/Redo covered (#4085). |
@@ -615,5 +760,5 @@ this correction; native Windows interaction and Microsoft Word remain untested.
 | 2026-10-10 | minor | Track Changes rows: tracked Enter, Backspace and Delete on paragraph marks (#244) |
 | 2026-10-10 | major | First version: lists, AutoCorrect and AutoFormat as you type, observed against Word (#204) |
 | 2026-10-15 | trivial | Text direction: typed and inserted text takes its direction from its own letters, not the caret's run; spaces typed into reopened Hebrew draw in the Latin font until reopened (#1543) |
-
-| 2026-10-27 | trivial | Backspace after a floating shape's anchor at a paragraph start joins paragraphs and keeps the shape (#4592) |
+| 2026-10-30 | trivial | Editing keys: Left and Right step into an equation next to the caret, at its start or end, and leave it on the far side; not yet in right-to-left paragraphs (#4138) |
+| 2026-10-24 | trivial | Enter on a selected picture or shape does nothing, and Shift+Enter, page and column breaks go in front of it, instead of deleting it (#4126) |
