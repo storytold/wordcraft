@@ -7,7 +7,7 @@
 > **2026-12-06 progress update:** Pasting tables keeps the author of a tracked cell merge held in earlier formatting (#9867).
 
 > **Validation status:** 2026-11-18 · trivial · DOCX validation warns once per duplicated folded font name, including case variants. Independent endpoint review remains open.
-> **Last reviewed:** 2026-10-31 · **Last updated:** 2026-11-18 · **Change:** trivial (progress log: TIFF picture chooser, drop and pasted-path routing, #6704); previously minor (added layout.fitOnePage and its Layout › Page Setup ribbon button to condense a multi-page document by one page while preserving typography hierarchy); previously minor (#3398: persistent screen paper colors; parity estimates unchanged); previously minor (#3693: additional Delete Previous Sentence command and shortcut; Word-parity estimates unchanged)
+> **Last reviewed:** 2026-10-31 · **Last updated:** 2026-11-18 · **Change:** trivial (progress log: TIFF picture chooser, drop and pasted-path routing, #6704); previously trivial (typed harakat attach to their letter in reopened text, #6766); previously minor (added layout.fitOnePage and its Layout › Page Setup ribbon button to condense a multi-page document by one page while preserving typography hierarchy); previously minor (#3398: persistent screen paper colors; parity estimates unchanged); previously minor (#3693: additional Delete Previous Sentence command and shortcut; Word-parity estimates unchanged)
 > **Security hardening update:** 2026-11-11 · The merged hardening PRs (#5332-#5471) are recorded in the gap #3 note and the parity revision histories; open ones add their entries when they merge. Readiness unchanged.
 > **Floating anchor row segments:** 2026-11-07 · A floating anchor after a manual page/column break counts visible content on the far side of the same wrapped row. Marker-only cover anchors retain their previous-page rule. Synthetic picture spacing, placement and history controls; no new native Word measurement. Readiness estimates unchanged.
 
@@ -164,6 +164,8 @@ Ranked, to beta (detail and remaining milestones in [docs/roadmap.md](docs/roadm
    (20–30 h).
 
 ## Progress log
+
+- 2026-11-17: Typing: a haraka (or a Hebrew point, an accent) typed after a letter of reopened right-to-left text joins the letter's run, so the font places it on the letter instead of beside it (#6766). Readiness unchanged.
 
 - 2026-12-08: New documents use Inter, not Aptos, for body text and headings (#10115). Inter is bundled in every build (Regular, Medium, SemiBold, plus the new Bold, Italic and Bold Italic, all Inter 4.001 from rsms/inter), so a new document shows no missing-font warning and bold and italic text use the real faces. Sizes and spacing are unchanged. A document that names Aptos is not rewritten: where Aptos is missing it is drawn in Inter and still reported missing, since Inter is not a metric twin; before, it was drawn in Carlito, which is narrower, so such documents now wrap differently. Readiness estimates unchanged. See `docs/adr/0002-inter-default-font.md`.
 - 2026-12-04: Windows: a document window can be maximized again, by its maximize button, Win+Up or a drag to the top of the screen, and View › Window › Full Screen fills the screen again (#8838, #8861). Since v0.20.0, where each document is a window of its own, the window was sent back to its normal place a few passes after the system maximized it, so it shook and stayed its normal size, and full screen slid it to the side. The fix is in craft-libs (storytold/craft-libs#5339): a window's own state, read with its place, keeps the normal place from being sent while it is maximized, full screen or minimized. Readiness estimates unchanged.
@@ -1006,6 +1008,8 @@ MATH glyphs that reference the same construction now share its immutable variant
 ## Revision history
 
 > 2026-12-04 · Progress log: a document window can be maximized and taken full screen again on Windows (#8838).
+>
+> 2026-11-17 · Progress log: typed harakat attach to their letter in reopened text (#6766).
 >
 > 2026-11-08 · Progress log: `convert --strict` refuses a PDF or PNG that would silently lack a character or a picture (#6005).
 >
