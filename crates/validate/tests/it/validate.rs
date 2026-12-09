@@ -8683,3 +8683,36 @@ fn coreprop_timestamp_out_of_window_dot_fraction_offsets_refuse() {
         assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{val}");
     }
 }
+
+#[test]
+fn coreprop_timestamp_results6_dot_fraction_window_edges() {
+    // RESULTS6 (two fresh Word sessions, zero flips): 1-digit dot-fraction window-edge opens
+    // at -720 (.1-12:00) and +780 (.1+13:00, minute-overflow .1+12:60).
+    for (id, val) in [
+        ("[RESULTS6 H01]", "2016-01-01T00:00:00.1-12:00"),
+        ("[RESULTS6 H06]", "2016-01-01T00:00:00.1+13:00"),
+        ("[RESULTS6 H07]", "2016-01-01T00:00:00.1+12:60"),
+    ] {
+        let report = validate(&doc_with_core_xml(&core_xml_with_modified(val)));
+        assert_eq!(report.verdict, Verdict::Pass, "{id} ({val}): {report:?}");
+        assert!(report.findings.is_empty(), "{id} ({val}): {:?}", report.findings);
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{id}");
+    }
+
+    // RESULTS6: 1-digit dot-fraction refusals just past both edges and at measured inner-negative totals
+    // (-12:01 / -11:61 at -721, -12:59 at -779, -12:60 at -780, +12:61 at +781).
+    for (id, val) in [
+        ("[RESULTS6 H02]", "2016-01-01T00:00:00.1-12:01"),
+        ("[RESULTS6 H03]", "2016-01-01T00:00:00.1-11:61"),
+        ("[RESULTS6 H04]", "2016-01-01T00:00:00.1-12:59"),
+        ("[RESULTS6 H05]", "2016-01-01T00:00:00.1-12:60"),
+        ("[RESULTS6 H08]", "2016-01-01T00:00:00.1+12:61"),
+    ] {
+        let report = validate(&doc_with_core_xml(&core_xml_with_modified(val)));
+        assert_eq!(report.verdict, Verdict::Fail, "{id} ({val}): {report:?}");
+        let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{id}");
+        assert!(f.message.starts_with("coreprops/dcterms-modified/timezone:"), "{id} ({val}): {:?}", f.message);
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{id}");
+    }
+}

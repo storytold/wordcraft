@@ -830,7 +830,11 @@ mod tests {
             assert!(classify_timestamp(CoreTimestampKind::Modified, &pos) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{pos}");
             assert!(classify_timestamp(CoreTimestampKind::Modified, &neg) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{neg}");
         }
-        assert!(classify_timestamp(CoreTimestampKind::Modified, "2026-12-02T15:04:05.1+05:00") == TimestampOutcome::Open);
+        // RESULTS4/RESULTS5 clean-carrier control (+05:00) and RESULTS6 1-digit window-edge opens (-720, +780).
+        for open_edge in ["2026-12-02T15:04:05.1+05:00", "2026-12-02T15:04:05.1-12:00", "2026-12-02T15:04:05.1+13:00", "2026-12-02T15:04:05.1+12:60"]
+        {
+            assert!(classify_timestamp(CoreTimestampKind::Modified, open_edge) == TimestampOutcome::Open, "{open_edge}");
+        }
         for refuse_tz in [
             "2026-12-02T15:04:05.1z",
             "2026-12-02T15:04:05.12z",
@@ -839,7 +843,7 @@ mod tests {
             "2026-12-02T15:04:05.12345678z",
             "2026-12-02T15:04:05.123456789z",
             "2026-12-02T15:04:05.1234567890123456z",
-            // RESULTS5 inner contested cells (totals +781..+900, -780..-900) + total-840 pins (+13:60, +14:00)
+            // RESULTS6 (+781, -721, -779, -780) & RESULTS5 discrete inner samples (+781, +840, +841, +900; -780, -781, -840, -841, -900)
             "2026-12-02T15:04:05.1+12:61",
             "2026-12-02T15:04:05.12+12:61",
             "2026-12-02T15:04:05.1+13:01",
@@ -851,6 +855,9 @@ mod tests {
             "2026-12-02T15:04:05.1234+14:01",
             "2026-12-02T15:04:05.1+15:00",
             "2026-12-02T15:04:05.1-12:01",
+            "2026-12-02T15:04:05.1-11:61",
+            "2026-12-02T15:04:05.1-12:59",
+            "2026-12-02T15:04:05.1-12:60",
             "2026-12-02T15:04:05.1-12:61",
             "2026-12-02T15:04:05.1-13:00",
             "2026-12-02T15:04:05.1-13:61",
@@ -859,7 +866,8 @@ mod tests {
             "2026-12-02T15:04:05.1-14:01",
             "2026-12-02T15:04:05.1234-14:01",
             "2026-12-02T15:04:05.1-15:00",
-            // Interpolated segment & RESULTS4 outer cells (totals +1499..+6059, -1500..-6059)
+            // Interpolated checks (±24:59, ±24:60) & RESULTS4 discrete outer samples
+            // (+1499, +1500, +1501, +1561, +1599, +1600, +6039; -1500, -1501, -1599, -6039; ±99:99 = ±6039)
             "2026-12-02T15:04:05.1+24:59",
             "2026-12-02T15:04:05.1-24:59",
             "2026-12-02T15:04:05.1+24:60",
