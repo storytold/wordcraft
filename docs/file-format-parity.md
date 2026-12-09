@@ -1,5 +1,7 @@
 # File-format parity with Microsoft Word
 
+> **2026-12-06 tracked changes update:** WordCraft JSON documents retain the author of tracked cell merges in earlier formatting when their tables are pasted into another document (#9867).
+
 > **2026-11-08:** `wordcraft-cli convert --strict` refuses a PDF or PNG that would draw an empty box for a character or leave out a picture, including those a DOCX names outside the file or not at all (#6005); never fetched.
 > **2026-11-05:** A Word template opened from the file manager starts a new document based on it, and is never saved over (#3433).
 > **2026-11-05:** Strict Open XML documents open with their shapes, text boxes, groups and canvases (#3548).
@@ -350,6 +352,7 @@ cover this part of #3614. PDF layout, saved content and format-readiness estimat
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-06 | trivial | Pasting tables remaps tracked cell merges held in earlier cell formatting to the destination revision table (#9867). |
 | 2026-11-20 | trivial | Pictures: TIFF is supported for the compression the image decoder handles; native, fallback and web picture choosers, platform file intake and pasted picture paths recognize both `.tif` and `.tiff` (#6704). Ported routing regressions to framework file services and retained the complete upstream revision history in one continuous table. |
 | 2026-11-18 | trivial | DOCX validation reports undeclared binary tombstones in coverage notes when relationship discovery establishes that no relationship targets the part. |
 | 2026-11-18 | trivial | DOCX validation excludes the content-type manifest from main-part cardinality and reports untargeted ordinary document parts in coverage when one ordinary main is established. |
