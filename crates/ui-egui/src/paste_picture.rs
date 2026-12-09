@@ -34,6 +34,23 @@ fn is_picture_file(path: &Path) -> bool {
     path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| crate::file_dialogs::PICTURES.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
+fn named_picture_path(line: &str) -> Option<PathBuf> {
+    let l = line.trim();
+    if l.is_empty() || l.starts_with('#') {
+        return None;
+    }
+    let path = if l.starts_with("file://") {
+        wordcraft_engine::cmd::templates::local_path(l, None)?
+    } else {
+        let p = PathBuf::from(l);
+        if !p.is_absolute() {
+            return None;
+        }
+        p
+    };
+    is_picture_file(&path).then_some(path)
+}
+
 /// Pasted text that is only paths or `file://` addresses of picture files — what file managers
 /// put on the clipboard as text when files are copied.
 pub fn names_picture_files(text: &str) -> bool {
@@ -41,11 +58,7 @@ pub fn names_picture_files(text: &str) -> bool {
         return false;
     }
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).peekable();
-    lines.peek().is_some()
-        && lines.take(MAX_FILES + 1).enumerate().all(|(i, l)| {
-            let path = l.strip_prefix("file://").unwrap_or(l);
-            i < MAX_FILES && (l.starts_with("file://") || Path::new(path).is_absolute()) && is_picture_file(Path::new(path))
-        })
+    lines.peek().is_some() && lines.take(MAX_FILES + 1).enumerate().all(|(i, l)| i < MAX_FILES && named_picture_path(l).is_some())
 }
 
 /// Insert the picture files among `files`. `None` when none of them is a picture, so the usual
@@ -104,13 +117,7 @@ pub(crate) fn paste_named_files(app: &mut WordApp, text: &str) -> Option<Result<
     if !names_picture_files(text) {
         return None;
     }
-    let files: Vec<PathBuf> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .take(MAX_FILES)
-        .map(|l| PathBuf::from(l.strip_prefix("file://").unwrap_or(l)))
-        .collect();
+    let files: Vec<PathBuf> = text.lines().filter_map(named_picture_path).take(MAX_FILES).collect();
     let r = paste_files(app, files)?;
     app.select_inserted_picture(&r);
     Some(r)
@@ -433,5 +440,20 @@ mod tests {
         r.unwrap();
         assert_eq!(pictures(&mut a), 2, "files: both pictures are kept");
         assert!(!a.session.sel.is_collapsed() && crate::objects::selected(&a).is_some(), "files: the last picture is selected");
+    }
+
+    #[test]
+    fn paste_named_files_decodes_percent_encoded_file_uris() {
+        let dir = std::env::temp_dir().join(format!("wc-paste-uri-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("my picture.png");
+        std::fs::write(&png, png_from_rgba(4, 4, vec![200; 64]).unwrap()).unwrap();
+        let raw = png.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+        let uri = if raw.starts_with('/') { format!("file://{raw}\n") } else { format!("file:///{raw}\n") };
+        let mut a = app_holding(&[]);
+        let r = paste_named_files(&mut a, &uri);
+        let _ = std::fs::remove_dir_all(&dir);
+        r.expect("file URI recognized").expect("percent-decoded picture inserts");
+        assert_eq!(pictures(&mut a), 1);
     }
 }
