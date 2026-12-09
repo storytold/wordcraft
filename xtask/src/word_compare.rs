@@ -96,11 +96,19 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         } else if !word_pdf.exists() {
             row["status"] = json!("no Word PDF");
         } else {
-            let (r, rp) = lines::lines(read(&word_pdf)?)?;
-            let (t, tp) = lines::lines(read(&wc_pdf)?)?;
-            let c = lines::compare(&r, rp, &t, tp);
-            if let (Value::Object(row), Value::Object(c)) = (&mut row, c) {
-                row.extend(c);
+            // A PDF that can't be read is this probe's row, not the end of the run.
+            let both = lines::lines_of(&word_pdf).and_then(|r| Ok((r, lines::lines_of(&wc_pdf)?)));
+            match both {
+                Ok(((r, rp), (t, tp))) => {
+                    let c = lines::compare(&r, rp, &t, tp);
+                    if let (Value::Object(row), Value::Object(c)) = (&mut row, c) {
+                        row.extend(c);
+                    }
+                }
+                Err(e) => {
+                    row["status"] = json!("unreadable PDF");
+                    row["error"] = json!(e);
+                }
             }
         }
         rows.push(row);

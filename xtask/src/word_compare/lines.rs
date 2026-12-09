@@ -78,6 +78,12 @@ impl Device<'_> for Collect {
     fn pop_transparency_group(&mut self) {}
 }
 
+/// The lines of the PDF at `path`; the error names the file.
+pub fn lines_of(path: &std::path::Path) -> Result<(Vec<Line>, usize), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    lines(bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// The lines of every page of `bytes`, top to bottom.
 pub fn lines(bytes: Vec<u8>) -> Result<(Vec<Line>, usize), String> {
     let pdf = Pdf::new(bytes).map_err(|e| format!("not a readable PDF: {e:?}"))?;
@@ -95,16 +101,44 @@ pub fn lines(bytes: Vec<u8>) -> Result<(Vec<Line>, usize), String> {
     Ok((out, pages.len()))
 }
 
-/// Groups glyphs into lines: sorted by baseline, a glyph joins the line above when it is within
-/// half the larger font size of it, so superscripts and subscripts stay on their line.
+/// Baselines this close, in points, are one baseline.
+const SAME_BASELINE: f64 = 0.25;
+
+/// Whether glyphs of `a` and `b` share any horizontal room (more than a tenth of an em).
+fn overlap(a: &[G], b: &[G]) -> bool {
+    let span = |g: &G| (g.x, g.end.max(g.x + 0.25 * g.size));
+    a.iter().any(|p| {
+        let (p0, p1) = span(p);
+        b.iter().any(|q| {
+            let (q0, q1) = span(q);
+            p1.min(q1) - p0.max(q0) > 0.1 * p.size.min(q.size)
+        })
+    })
+}
+
+/// Groups glyphs into lines: glyphs on one baseline are a run; a run joins the one above when it
+/// is within half the larger font size of it and shares no horizontal room with it. So a
+/// superscript, a subscript or a raised digit stays on its line (it sits in a gap of the line),
+/// while lines set closer than half their font size (exact spacing below the font's height) stay
+/// apart: they overlap.
 fn group(page: usize, mut glyphs: Vec<G>) -> Vec<Line> {
     glyphs.sort_by(|a, b| a.y.total_cmp(&b.y));
-    let mut clusters: Vec<Vec<G>> = Vec::new();
+    let mut runs: Vec<Vec<G>> = Vec::new();
     for g in glyphs {
-        let join = clusters.last().and_then(|c| c.last()).is_some_and(|last| g.y - last.y <= 0.5 * g.size.max(last.size));
+        match runs.last_mut() {
+            Some(c) if c.first().is_some_and(|first| g.y - first.y <= SAME_BASELINE) => c.push(g),
+            _ => runs.push(vec![g]),
+        }
+    }
+    let mut clusters: Vec<Vec<G>> = Vec::new();
+    for run in runs {
+        let join = clusters.last().is_some_and(|c| {
+            let near = c.last().zip(run.first()).is_some_and(|(last, g)| g.y - last.y <= 0.5 * g.size.max(last.size));
+            near && !overlap(c, &run)
+        });
         match clusters.last_mut() {
-            Some(c) if join => c.push(g),
-            _ => clusters.push(vec![g]),
+            Some(c) if join => c.extend(run),
+            _ => clusters.push(run),
         }
     }
     clusters
@@ -217,6 +251,8 @@ pub fn compare(r: &[Line], rp: usize, t: &[Line], tp: usize) -> Value {
     // WordCraft minus Word; ragged-right lines only show it).
     let mut drs: Vec<f64> = Vec::new();
     let (mut max_dx, mut max_dy, mut max_dw) = (0.0f64, 0.0f64, 0.0f64);
+    // Matched lines on another page: their offsets aren't measured, and they are a difference.
+    let mut moved = 0usize;
     // The first line whose width differs, reported when nothing comes before it.
     let mut first_width: Option<Value> = None;
     let mut first: Option<Value> = None;
@@ -233,6 +269,7 @@ pub fn compare(r: &[Line], rp: usize, t: &[Line], tp: usize) -> Value {
         };
         let m = &t[j];
         if m.page != l.page {
+            moved += 1;
             if first.is_none() {
                 first = Some(json!({"kind": "page break", "word_page": l.page + 1, "wordcraft_page": m.page + 1, "word": l.text}));
             }
@@ -258,7 +295,9 @@ pub fn compare(r: &[Line], rp: usize, t: &[Line], tp: usize) -> Value {
     drs.sort_by(f64::total_cmp);
     let first = first.or(first_width);
     let same = pairs.len();
-    let all = rp == tp && same == r.len() && same == t.len();
+    let all = rp == tp && same == r.len() && same == t.len() && moved == 0;
+    // Two documents without text lines break the same.
+    let same_pct = if r.is_empty() && t.is_empty() { 100.0 } else { 100.0 * same as f64 / r.len().max(1) as f64 };
     // "same" is about the measured lines: their text, page, origin and width (not pictures).
     let status = if all && max_dy <= TOL && max_dx <= TOL && max_dw <= TOL {
         "same"
@@ -275,7 +314,8 @@ pub fn compare(r: &[Line], rp: usize, t: &[Line], tp: usize) -> Value {
         "status": status,
         "pages": [rp, tp],
         "lines": [r.len(), t.len()],
-        "same_break_pct": round(100.0 * same as f64 / r.len().max(1) as f64),
+        "same_break_pct": round(same_pct),
+        "other_page_lines": moved,
         "dy_median": round(dys.get(dys.len() / 2).copied().unwrap_or(0.0)),
         "dy_max": round(max_dy),
         "dx_max": round(max_dx),
@@ -306,6 +346,18 @@ mod tests {
         assert_eq!(l.len(), 2);
         assert_eq!((l[0].key.as_str(), l[0].y), ("ab1", 100.0));
         assert_eq!(l[1].key, "c");
+    }
+
+    #[test]
+    fn lines_closer_than_half_their_font_size_stay_apart() {
+        // Three one-line paragraphs of 12 pt text at exactly 6 pt, each two glyphs from the margin.
+        let glyphs: Vec<G> =
+            (0..3).flat_map(|n| [g(72.0, 100.0 + 6.0 * f64::from(n), 12.0, "a"), g(78.0, 100.0 + 6.0 * f64::from(n), 12.0, "b")]).collect();
+        let l = group(0, glyphs);
+        assert_eq!(l.iter().map(|l| (l.key.as_str(), l.y)).collect::<Vec<_>>(), [("ab", 100.0), ("ab", 106.0), ("ab", 112.0)]);
+        // A digit of the same size raised 3 pt in a gap of its line stays on it.
+        let l = group(0, vec![g(72.0, 100.0, 12.0, "a"), g(78.0, 97.0, 12.0, "2"), g(84.0, 100.0, 12.0, "b")]);
+        assert_eq!(l.iter().map(|l| (l.key.as_str(), l.y)).collect::<Vec<_>>(), [("a2b", 100.0)]);
     }
 
     #[test]
@@ -359,5 +411,22 @@ mod tests {
         let c = compare(&a, 1, &e, 1);
         assert_eq!((c["status"].as_str(), c["dw_max"].as_f64()), (Some("widths"), Some(1.0)));
         assert_eq!((c["first_difference"]["kind"].as_str(), c["first_difference"]["dw"].as_f64()), (Some("width"), Some(1.0)));
+    }
+
+    #[test]
+    fn a_line_on_another_page_is_a_break_and_two_empty_documents_are_the_same() {
+        let a = vec![
+            Line { page: 0, y: 100.0, x: 72.0, right: 90.0, key: "one".into(), text: "one".into() },
+            Line { page: 1, y: 100.0, x: 72.0, right: 90.0, key: "two".into(), text: "two".into() },
+            Line { page: 1, y: 114.0, x: 72.0, right: 90.0, key: "three".into(), text: "three".into() },
+        ];
+        // The same lines and page count, the second line still on the first page.
+        let mut b = a.clone();
+        (b[1].page, b[1].y) = (0, 114.0);
+        let c = compare(&a, 2, &b, 2);
+        assert_eq!((c["status"].as_str(), c["other_page_lines"].as_u64()), (Some("breaks"), Some(1)));
+        assert_eq!(c["first_difference"]["kind"], "page break");
+        let c = compare(&[], 1, &[], 1);
+        assert_eq!((c["status"].as_str(), c["same_break_pct"].as_f64()), (Some("same"), Some(100.0)));
     }
 }
