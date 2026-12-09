@@ -1189,7 +1189,9 @@ fn compatibility_mode_is_read_and_defaults_to_word_2007() {
     assert_eq!(with_settings(Some("<w:compat/>")).settings.effective_compat_mode(), wordcraft_doc::LEGACY_COMPAT_MODE);
     assert_eq!(with_settings(None).settings.effective_compat_mode(), wordcraft_doc::LEGACY_COMPAT_MODE);
     assert_eq!(with_settings(Some(&compat("-3"))).settings.effective_compat_mode(), 11);
-    assert_eq!(with_settings(Some(&compat("99999"))).settings.effective_compat_mode(), 99);
+    let later_mode = with_settings(Some(&compat("99999")));
+    assert_eq!(later_mode.settings.effective_compat_mode(), 99);
+    assert_eq!(wordcraft_docx::to_shared_model(&later_mode).unwrap().settings.compat_mode, Some(99));
     assert_eq!(with_settings(Some(&compat("abc"))).settings.effective_compat_mode(), wordcraft_doc::LEGACY_COMPAT_MODE);
     // Another vendor's setting of the same name is ignored.
     let other = r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="urn:example" w:val="15"/></w:compat>"#;
@@ -1232,7 +1234,8 @@ fn compatibility_mode_preserves_omission_and_explicit_values_on_save() {
         save_and_check(&restored, Some(LEGACY_COMPAT_MODE), LEGACY_COMPAT_MODE, "edited x");
     }
 
-    for mode in [11, 12, 14, 15, 99] {
+    // The writer emits modes 11 through 15. Larger modes are covered at the bridge above.
+    for mode in [11, 12, 13, 14, 15] {
         let doc = with_settings(Some(&compatibility_settings(&mode.to_string())));
         save_and_check(&doc, Some(mode), mode, "x");
     }
