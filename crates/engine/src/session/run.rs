@@ -143,9 +143,8 @@ impl Session {
         let guard = if spec.mutates { crate::cmd::protect::check_before(self, id, params)? } else { false };
         // Quick Parts aren't part of the document, so a refused edit puts them back itself (the Spike).
         let blocks_before = guard.then(|| self.building_blocks.clone());
-        if spec.mutates && self.doc.settings.protection.as_deref() == Some("trackedChanges") {
-            self.doc.settings.track_changes = true;
-        }
+        let forced_tracking = spec.mutates && self.doc.settings.protection.as_deref() == Some("trackedChanges") && !self.doc.settings.track_changes;
+        self.doc.settings.track_changes |= forced_tracking;
         self.note_for_macro_and_repeat(id, spec.mutates, params);
         // Typing, caret movement and selection outside the equation commands leave the equation.
         self.leave_math_for_command(id);
@@ -157,7 +156,7 @@ impl Session {
         let math_before = spec.mutates.then(|| self.math.clone());
         // A header or footer edit can take its saved body selection before the protection check.
         let hf_return_before = spec.mutates.then(|| self.hf_return.clone()).flatten();
-        let before_doc: Option<RunSnapshot> = if spec.mutates {
+        let mut before_doc: Option<RunSnapshot> = if spec.mutates {
             Some((
                 self.doc.clone(),
                 self.sel.clone(),
@@ -252,21 +251,31 @@ impl Session {
                 Err(CmdError::Failed(format!("{id} panicked: {msg}")))
             }
         };
-        if self.document_id != home || (result.is_err() && self.order.iter().any(|d| *d >= mark)) {
+        let elsewhere = self.document_id != home || (result.is_err() && self.order.iter().any(|d| *d >= mark));
+        // Restrict Editing: outside the exceptions nothing may change.
+        if !elsewhere
+            && result.is_ok()
+            && guard
+            && let Some((before, ..)) = &before_doc
+            && !crate::cmd::protect::outside_unchanged(before, &self.doc, &self.author)
+        {
+            result = Err(CmdError::Disabled(format!("{id}: only the editable regions of this protected document can change")));
+        }
+        // The undo baseline includes enforced tracking for a successful command.
+        // When the command fails, restore the document's original tracking setting.
+        if forced_tracking
+            && result.is_err()
+            && let Some((doc, ..)) = &mut before_doc
+        {
+            doc.settings.track_changes = false;
+        }
+        if elsewhere {
             // No Set As Default switches documents: whatever it queued is dropped.
             self.pending_template = template_before;
             return self.finish_elsewhere(
                 ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, move_before },
                 result,
             );
-        }
-        // Restrict Editing: outside the exceptions nothing may change.
-        if result.is_ok()
-            && guard
-            && let Some((before, ..)) = &before_doc
-            && !crate::cmd::protect::outside_unchanged(before, &self.doc, &self.author)
-        {
-            result = Err(CmdError::Disabled(format!("{id}: only the editable regions of this protected document can change")));
         }
         // The Normal template is written only now that the command has succeeded and passed the
         // post-check; a failed write fails the command, which then rolls the document back. A
