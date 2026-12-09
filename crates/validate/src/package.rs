@@ -68,6 +68,8 @@ pub(crate) const XML_CONTENT_TYPE: &str = "application/xml";
 pub(crate) const CUSTOM_XML_PROPS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
 /// The custom document-properties part's content type (docProps/custom.xml).
 pub(crate) const CUSTOM_PROPERTIES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.custom-properties+xml";
+/// The OPC package-level core-properties relationship type (ECMA-376 Part 2 §11.1).
+pub(crate) const CORE_PROPERTIES_REL_TYPE: &str = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
 
 /// One zip entry, held once for every check.
 pub(crate) struct Entry {
@@ -652,6 +654,8 @@ pub(crate) fn is_text_part(name: &str) -> bool {
 }
 
 /// Relationship kinds whose target is an XML part, for the single XML-part classification (J4).
+/// Package-level `core-properties` is handled separately in [`classified_xml_parts`] so only
+/// `_rels/.rels` can grant that role.
 fn is_xml_relationship_kind(kind: &str) -> bool {
     relationship_kind(kind).is_some_and(|kind| {
         matches!(
@@ -692,10 +696,10 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart])
 
     let mut role_targets: HashSet<String> = HashSet::new();
     for rp in rels {
+        let is_package_rels = rp.name.eq_ignore_ascii_case("_rels/.rels");
         for r in &rp.rels {
-            if is_xml_relationship_kind(&r.kind)
-                && let Some(t) = &r.target_abs
-            {
+            let xml_role = is_xml_relationship_kind(&r.kind) || (is_package_rels && !r.external && is_core_properties_relationship(&r.kind));
+            if xml_role && let Some(t) = &r.target_abs {
                 role_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
             }
         }
@@ -1722,6 +1726,11 @@ fn is_office_document_relationship(kind: &str) -> bool {
     )
 }
 
+/// Whether `kind` is the official OPC package-level core-properties relationship type.
+pub(crate) fn is_core_properties_relationship(kind: &str) -> bool {
+    kind == CORE_PROPERTIES_REL_TYPE
+}
+
 /// Whether an owner's relationship declarations are unavailable or only partially examined.
 pub(crate) fn relationships_incomplete(pkg: &Package, part: &str) -> bool {
     observation_contract! {
@@ -1789,16 +1798,19 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
             Resolution::Ambiguous(_) => false,
         })
         && !pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels") && rp.incomplete);
-    let Some(rp) = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels")) else {
+    let mut package_rels = pkg.rels.iter().filter(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels"));
+    let Some(first) = package_rels.next() else {
         return Resolution::discovered(None, complete);
     };
     let mut transitional = false;
     let mut strict = false;
-    for r in rp.rels.iter().filter(|r| !r.external && is_office_document_relationship(&r.kind)) {
-        if r.kind == "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" {
-            strict = true;
-        } else {
-            transitional = true;
+    for rp in std::iter::once(first).chain(package_rels) {
+        for r in rp.rels.iter().filter(|r| !r.external && is_office_document_relationship(&r.kind)) {
+            if r.kind == "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" {
+                strict = true;
+            } else {
+                transitional = true;
+            }
         }
     }
     match (transitional, strict) {
@@ -1898,7 +1910,7 @@ fn parse_opc_children(
                 if inventory_complete {
                     inventory_complete = !matches!(&ns, ResolveResult::Unknown(_))
                         && valid_element_name(e.name().as_ref())
-                        && opc_attributes_valid(res, &e, &mut namespace_work);
+                        && opc_attributes_valid(res, &e, &mut namespace_work) == OpcAttributesStatus::Valid;
                 }
                 if depth == 0 {
                     roots += 1;
@@ -1965,7 +1977,7 @@ fn valid_qname(raw: &[u8]) -> bool {
 /// An element name is a legal QName whose prefix is not `xmlns`. quick-xml pre-installs the `xmlns`
 /// binding, so the resolver reports `xmlns:x` as bound, but Namespaces in XML 1.0 (and expat) reject it.
 /// The `xml` prefix is pre-bound to its own URI, which is legal.
-fn valid_element_name(raw: &[u8]) -> bool {
+pub(crate) fn valid_element_name(raw: &[u8]) -> bool {
     valid_qname(raw) && !raw.starts_with(b"xmlns:")
 }
 
@@ -2002,8 +2014,16 @@ fn xml_space(byte: &u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
 
+/// Result of checking one OPC element's attributes and namespace resolution work.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpcAttributesStatus {
+    Valid,
+    Malformed,
+    BudgetExhausted,
+}
+
 /// Ensure raw, unqualified and expanded names are unique and all values are observable.
-fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mut usize) -> bool {
+pub(crate) fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mut usize) -> OpcAttributesStatus {
     observation_contract! {
         rules: "-";
         collections: "type.HashSet*1";
@@ -2016,41 +2036,41 @@ fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mu
     let mut names = HashSet::new();
     let mut raw = element.attributes_raw();
     for attr in element.attributes().with_checks(false) {
-        let Ok(attr) = attr else { return false };
-        let Some(tail) = opc_attribute_tail(raw, &attr) else { return false };
+        let Ok(attr) = attr else { return OpcAttributesStatus::Malformed };
+        let Some(tail) = opc_attribute_tail(raw, &attr) else { return OpcAttributesStatus::Malformed };
         raw = tail;
         let key = attr.key.into_inner();
         if !valid_qname(key) || attr.value.split(|&byte| byte == b'<').nth(1).is_some() {
-            return false;
+            return OpcAttributesStatus::Malformed;
         }
-        let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { return false };
+        let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { return OpcAttributesStatus::Malformed };
         if !value.chars().all(craft_xml::is_xml_char) {
-            return false;
+            return OpcAttributesStatus::Malformed;
         }
         if let Some(prefix) = attr.key.as_namespace_binding() {
             if illegal_binding(&prefix, value.as_ref()) || !names.insert((None, key)) {
-                return false;
+                return OpcAttributesStatus::Malformed;
             }
             continue;
         }
         let (ns, local) = res.resolve_attribute(attr.key);
         let uri = match ns {
             ResolveResult::Unbound => None,
-            ResolveResult::Unknown(_) => return false,
+            ResolveResult::Unknown(_) => return OpcAttributesStatus::Malformed,
             ResolveResult::Bound(uri) => {
-                let Some(left) = work.checked_sub(uri.as_ref().len()) else { return false };
+                let Some(left) = work.checked_sub(uri.as_ref().len()) else { return OpcAttributesStatus::BudgetExhausted };
                 *work = left;
                 Some(uri.into_inner())
             }
         };
         if !names.insert((uri, local.into_inner())) {
-            return false;
+            return OpcAttributesStatus::Malformed;
         }
     }
-    raw.iter().all(xml_space)
+    if raw.iter().all(xml_space) { OpcAttributesStatus::Valid } else { OpcAttributesStatus::Malformed }
 }
 
-fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
+pub(crate) fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
     let Ok(raw) = std::str::from_utf8(decl.as_ref()) else { return false };
     let declaration = BytesStart::from_content(raw, 3);
     let mut tail = declaration.attributes_raw();

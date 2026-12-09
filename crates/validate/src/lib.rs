@@ -23,6 +23,7 @@ macro_rules! observation_contract {
 #[cfg(test)]
 mod contract_tests;
 mod contracts_generated;
+mod coreprops_timestamp;
 
 // Step 0 of the grammar work: the tables land before any check reads them. This allow is
 // removed when the first grammar rule uses the module.
@@ -378,6 +379,13 @@ pub(crate) const FONT_DUP_NAME: RuleSpec = RuleSpec { id: "FONT-DUP-NAME", sever
 /// "case-insensitive unique name"). Batch 5: Word for the web showed
 /// the corruption banner — Error grade.
 pub(crate) const PROP_DUP_NAME: RuleSpec = RuleSpec { id: "PROP-DUP-NAME", severity: Severity::Error, evidence: Evidence::Observed };
+/// `COREPROP-TIMESTAMP`: a `dcterms:modified` or `dcterms:created` element typed
+/// `dcterms:W3CDTF` in the package-relationship-selected core-properties part whose
+/// verbatim (untrimmed) value falls in its carrier's measured refusal table
+/// (Windows Word, probe v2: law trial, Tranche A finish sweep, boundary campaign,
+/// offset/negative-offset/fraction-offset top-ups, fraction-residual, and offset-minutes
+/// batches). Values outside each carrier's measured table abstain without a finding.
+pub(crate) const COREPROP_TIMESTAMP: RuleSpec = RuleSpec { id: "COREPROP-TIMESTAMP", severity: Severity::Error, evidence: Evidence::Observed };
 /// `NUM-DANGLING`: a list-numbering reference or abstract-number reference with no definition, or a
 /// duplicate definition. Inferred (the compare/merge residue class).
 pub(crate) const NUM_DANGLING: RuleSpec = RuleSpec { id: "NUM-DANGLING", severity: Severity::Warning, evidence: Evidence::Inferred };
@@ -592,6 +600,7 @@ pub(crate) const RULES: &[RuleSpec] = &[
     STYLE_ID_LENGTH,
     FONT_DUP_NAME,
     PROP_DUP_NAME,
+    COREPROP_TIMESTAMP,
     NUM_DANGLING,
     COMMENTEX_LINK,
     FLD_UNBALANCED,
@@ -907,6 +916,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
     let xml = check_xml(pkg, acc);
     check_rels(pkg, &xml, acc);
     check_content_part_types(pkg, &xml.content_parts(), acc);
+    check_core_properties(pkg, &xml, acc);
     if !pkg.roots_ambiguous {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
@@ -1367,6 +1377,7 @@ struct XmlScan {
 struct PartFacts {
     name: String,
     syntax: Completeness,
+    malformed: bool,
     references: Observed<Vec<RefFact>>,
     drawing_refs_complete: bool,
     content: Observed<Vec<RelId>>,
@@ -1381,6 +1392,7 @@ impl PartFacts {
         name: &str,
         facts: scan::StoryFacts,
         syntax_complete: bool,
+        malformed: bool,
         note_role_known: bool,
         references_complete: bool,
         drawing_refs_complete: bool,
@@ -1399,6 +1411,7 @@ impl PartFacts {
         Self {
             name: name.to_string(),
             syntax,
+            malformed,
             facts,
             references: Observed::with_status(
                 Vec::new(),
@@ -1486,6 +1499,32 @@ impl XmlScan {
         }
 
         self.parts.values().flat_map(|p| p.special_notes.prefix().iter().cloned()).collect()
+    }
+    /// Whether the main XML pass recorded a well-formedness error for `part`.
+    fn part_malformed(&self, part: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.parts*1";
+            scope: "per-part XML well-formedness status recorded by check_xml";
+            loss: "unscanned parts return false; callers check part_syntax_complete separately";
+            fallback: "true prevents dependent checks from claiming completion on malformed XML";
+            package_loss: "independent";
+        }
+
+        self.parts.get(&PartId::new(part)).is_some_and(|p| p.malformed)
+    }
+    /// Whether the main XML pass scanned `part` to completion without malformation, budget loss, or unexpanded entities.
+    fn part_syntax_complete(&self, part: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.parts*1";
+            scope: "per-part XML scan completeness recorded by check_xml";
+            loss: "source unavailable or malformed; XML event/depth budget; unexpanded entities";
+            fallback: "false prevents dependent checks from claiming a completed scan";
+            package_loss: "independent";
+        }
+
+        self.parts.get(&PartId::new(part)).is_some_and(|p| matches!(p.syntax, Completeness::Complete))
     }
     /// Completeness of the selected settings/listing category, independent of unrelated collections.
     fn notes_complete(&self, part: &str) -> bool {
@@ -1660,7 +1699,15 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         let drawing_refs_complete = scanned.drawing_refs_complete && role.is_story() && !role.conflicting();
         parts.insert(
             PartId::new(&e.name),
-            PartFacts::new(&e.name, scanned.facts, scanned.syntax_complete, !role.conflicting(), references_complete, drawing_refs_complete),
+            PartFacts::new(
+                &e.name,
+                scanned.facts,
+                scanned.syntax_complete,
+                scanned.malformed.is_some(),
+                !role.conflicting(),
+                references_complete,
+                drawing_refs_complete,
+            ),
         );
         if scanned.content_part_capped {
             content_part_capped_any = true;
@@ -3578,6 +3625,38 @@ fn check_vocabulary(pkg: &Package, acc: &mut Acc) {
     }
 }
 
+/// Package-level core-properties timestamp check (`COREPROP-TIMESTAMP`), independent of document
+/// owner ambiguity so competing `officeDocument` or `glossaryDocument` roots never suppress it silently.
+fn check_core_properties(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
+    observation_contract! {
+        rules: "COREPROP-TIMESTAMP";
+        collections: "-";
+        scope: "package-level core-properties part selected from _rels/.rels; independent of document owner ambiguity";
+        loss: "source unavailable, malformed, or case-colliding; XML event/depth budget; element/value capture caps";
+        fallback: "retain prefix findings; abstain and mark Incomplete on selection or scan loss; record COREPROP-TIMESTAMP in checks_run only after a complete scan";
+        package_loss: "independent";
+    }
+
+    let cap = acc.limits.facts;
+    let checked = match find_core_properties(pkg, xml) {
+        Resolution::One(entry) => check_coreprops_timestamps(entry, xml, cap, acc),
+        Resolution::Absent => false,
+        Resolution::Ambiguous(reason) => {
+            acc.note(format!("core-properties selection is ambiguous ({reason}); COREPROP-TIMESTAMP was not checked"));
+            acc.set_incomplete();
+            false
+        }
+        Resolution::Unknown(reason) => {
+            acc.note(format!("core-properties selection is unknown ({reason}); COREPROP-TIMESTAMP was not checked"));
+            acc.set_incomplete();
+            false
+        }
+    };
+    if checked {
+        acc.ran("COREPROP-TIMESTAMP");
+    }
+}
+
 /// Evaluate the six styles-part vocabulary rules for one styles part.
 fn check_styles_vocabulary(entry: &package::Entry, cap: usize, acc: &mut Acc) {
     observation_contract! {
@@ -3736,6 +3815,204 @@ fn check_name_dups(entry: &package::Entry, cap: usize, acc: &mut Acc, fonts: boo
         };
         acc.add(rule, Some(part.clone()), message);
     }
+}
+
+/// `COREPROP-TIMESTAMP`: grade `dcterms:created` and `dcterms:modified` values typed
+/// `dcterms:W3CDTF` in the package-relationship-selected core-properties part against the literal
+/// measured table (#8425). Returns `true` only when the part was completely scanned.
+fn check_coreprops_timestamps(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mut Acc) -> bool {
+    observation_contract! {
+        rules: "COREPROP-TIMESTAMP";
+        collections: "parser.parse_coreprops_timestamps*1";
+        scope: "source-local bounded extraction from the relationship-selected core-properties part; raw text without trimming";
+        loss: "source unavailable or malformed; XML event/depth/namespace budget; element count cap; per-value capture cap";
+        fallback: "retain findings produced from complete prefix values; abstain on unmeasured shapes; return false so checks_run never claims an incomplete, malformed, or skipped scan";
+        package_loss: "independent";
+    }
+
+    let part = entry.name.clone();
+    let Some(text) = entry.decoded.as_deref() else {
+        acc.note(format!("{part} is present but could not be decoded; COREPROP-TIMESTAMP was not checked"));
+        acc.set_incomplete();
+        return false;
+    };
+    if xml.part_malformed(&part) {
+        acc.note(format!("{part} is present but does not parse; COREPROP-TIMESTAMP was not checked"));
+        acc.set_incomplete();
+        return false;
+    }
+    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
+    let Some((timestamps, loss)) = scan::parse_coreprops_timestamps(text, cap, &mut guard) else {
+        acc.note(format!("{part} is present but does not parse; COREPROP-TIMESTAMP was not checked"));
+        acc.set_incomplete();
+        return false;
+    };
+    let budget = if guard.exhausted() {
+        Some(guard.budget())
+    } else if loss.ns_budget_exhausted {
+        Some("namespace")
+    } else {
+        None
+    };
+    let any_incomplete = grade_coreprops_timestamps(&part, &timestamps, acc);
+    if loss.doctype_unevaluated {
+        acc.note(format!("{part} contains an unevaluated DOCTYPE subset; COREPROP-TIMESTAMP coverage is incomplete"));
+        acc.set_incomplete();
+    }
+    if let Some(kind) = budget {
+        let suffix = if timestamps.is_empty() { "COREPROP-TIMESTAMP was not checked" } else { "later core-property timestamps were not checked" };
+        acc.note(format!("{part} exceeded the XML {kind} budget; {suffix}"));
+        acc.set_incomplete();
+    }
+    if loss.capped {
+        acc.note(format!("{part} exceeded the {cap}-entry budget; later core-property timestamps were not recorded"));
+        acc.set_incomplete();
+    }
+    xml.part_syntax_complete(&part) && budget.is_none() && !loss.doctype_unevaluated && !loss.capped && !any_incomplete
+}
+
+enum CoreTimestampStructural {
+    /// Structural shape is a measured refusal on `dcterms:modified` (`[G82-86]`).
+    Refuse(coreprops_timestamp::RefuseReason, &'static str),
+    /// Unmeasured structural/entity/capture shape: abstain and mark Incomplete.
+    Abstain(&'static str),
+}
+
+fn classify_coreprop_structure(ts: &scan::CoreTimestamp) -> Option<CoreTimestampStructural> {
+    match ts.kind {
+        scan::CoreTimestampKind::Modified => {
+            if ts.has_child {
+                Some(CoreTimestampStructural::Refuse(coreprops_timestamp::RefuseReason::NestedChild, "contains a nested child element"))
+            } else if ts.truncated {
+                Some(CoreTimestampStructural::Refuse(coreprops_timestamp::RefuseReason::Overlong, "exceeds the 256-byte capture budget"))
+            } else if ts.unresolved_entity {
+                Some(CoreTimestampStructural::Abstain("contains an unresolved entity reference"))
+            } else {
+                None
+            }
+        }
+        scan::CoreTimestampKind::Created => {
+            if ts.truncated {
+                Some(CoreTimestampStructural::Abstain("exceeds the capture budget"))
+            } else if ts.has_child {
+                Some(CoreTimestampStructural::Abstain("contains a nested child element"))
+            } else if ts.unresolved_entity {
+                Some(CoreTimestampStructural::Abstain("contains an unresolved entity reference"))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn grade_coreprops_timestamps(part: &str, timestamps: &[scan::CoreTimestamp], acc: &mut Acc) -> bool {
+    observation_contract! {
+        rules: "COREPROP-TIMESTAMP";
+        collections: "-";
+        scope: "per-element grading against each carrier's literal measured table";
+        loss: "per-value capture cap; unresolvable entity or nested child";
+        fallback: "emit Observed Error for measured refusal cells including modified nested-child/overlong shapes; abstain and mark Incomplete on unmeasured truncated/nested-child/unresolved-entity shapes without claiming completion";
+        package_loss: "independent";
+    }
+
+    let mut any_incomplete = false;
+    for ts in timestamps {
+        if let Some(structural) = classify_coreprop_structure(ts) {
+            match structural {
+                CoreTimestampStructural::Refuse(reason, detail) => {
+                    let message = format!(
+                        "coreprops/{}/{}: {} value in {} {detail} ({})",
+                        ts.kind.path_segment(),
+                        reason.as_path_segment(),
+                        ts.kind.elem_name(),
+                        part,
+                        reason.summary(),
+                    );
+                    acc.add("COREPROP-TIMESTAMP", Some(part.to_string()), message);
+                }
+                CoreTimestampStructural::Abstain(detail) => {
+                    if !any_incomplete {
+                        acc.note(format!(
+                            "{part} contains a {} value that {detail}; that value was not checked for COREPROP-TIMESTAMP",
+                            ts.kind.elem_name(),
+                        ));
+                        acc.set_incomplete();
+                        any_incomplete = true;
+                    }
+                }
+            }
+            continue;
+        }
+        if let coreprops_timestamp::TimestampOutcome::Refuse(reason) = coreprops_timestamp::classify_timestamp(ts.kind, &ts.value) {
+            let message = format!(
+                "coreprops/{}/{}: {} value {:?} in {} ({})",
+                ts.kind.path_segment(),
+                reason.as_path_segment(),
+                ts.kind.elem_name(),
+                ts.value,
+                part,
+                reason.summary(),
+            );
+            acc.add("COREPROP-TIMESTAMP", Some(part.to_string()), message);
+        }
+    }
+    any_incomplete
+}
+
+/// Select the package's core-properties part strictly through the package-level
+/// `core-properties` relationship in `_rels/.rels` (never by content type).
+/// Case-colliding `_rels/.rels` or target entries resolve to [`Resolution::Ambiguous`]
+/// rather than picking a winner by ZIP order.
+fn find_core_properties<'a>(pkg: &'a Package, xml: &XmlScan) -> Resolution<&'a package::Entry> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.collapsed_names*2,field.entries*1,field.rels*2";
+        scope: "package-level core-properties relationship selection from _rels/.rels only";
+        loss: "duplicate, case-colliding, malformed, or unreadable _rels/.rels; incomplete package relationships; competing or case-colliding targets; duplicated or unexamined archive entries";
+        fallback: "Ambiguous on competing targets or case-colliding _rels/.rels or target entries; Unknown on duplicate, malformed, unavailable, or incomplete _rels/.rels or target entry; Absent when no internal core-properties relationship or target is absent after complete discovery";
+        package_loss: "independent";
+    }
+
+    if pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels")) {
+        return Resolution::Unknown("_rels/.rels is duplicated");
+    }
+    let mut rels_matches = pkg.rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
+    let Some(rp) = rels_matches.next() else {
+        return Resolution::discovered(None, !discovery_unavailable(pkg, Some("")));
+    };
+    if rels_matches.next().is_some() {
+        return Resolution::Ambiguous("case-colliding _rels/.rels entries compete");
+    }
+    let mut target: Option<&str> = None;
+    for r in &rp.rels {
+        if r.external || !package::is_core_properties_relationship(&r.kind) {
+            continue;
+        }
+        if let Some(t) = r.target_abs.as_deref() {
+            if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
+                return Resolution::Ambiguous("distinct core-properties targets compete");
+            }
+            target = Some(t);
+        }
+    }
+    if discovery_unavailable(pkg, Some("")) || xml.part_malformed(&rp.name) || !xml.part_syntax_complete(&rp.name) || !rp.inventory_complete {
+        return Resolution::Unknown("package relationships were malformed or not fully examined");
+    }
+    let Some(name) = target else {
+        return Resolution::discovered(None, !discovery_unavailable(pkg, Some("")));
+    };
+    let clean = name.trim_start_matches('/');
+    if pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(clean)) {
+        return Resolution::Unknown("core-properties part is duplicated in the archive");
+    }
+    let mut entry_matches = pkg.entries.iter().filter(|e| !e.is_dir && e.name.eq_ignore_ascii_case(clean));
+    let Some(entry) = entry_matches.next() else {
+        return Resolution::discovered(None, !discovery_unavailable(pkg, Some("")));
+    };
+    if entry_matches.next().is_some() {
+        return Resolution::Ambiguous("case-colliding core-properties entries compete");
+    }
+    Resolution::One(entry)
 }
 
 /// The part whose effective content type is `ct`, if any. Supporting parts are found by type, not
@@ -11251,5 +11528,94 @@ mod round8_fallback_contributor_tests {
                 assert!(report.findings.iter().any(|f| f.rule == rule), "{report:?}");
             }
         }
+    }
+
+    /// Partial XML/entry budgets for COREPROP-TIMESTAMP retain prefix findings without claiming completion.
+    #[test]
+    fn coreprop_timestamp_budget_loss_retains_prefix_and_withholds_checks_run() {
+        let build_pkg = |core_xml: &str| -> Vec<u8> {
+            use std::io::{Cursor, Write};
+            use zip::write::SimpleFileOptions;
+            let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            let files: &[(&str, &str)] = &[
+                (
+                    "[Content_Types].xml",
+                    concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                        r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                        r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                        r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                        r#"<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>"#,
+                        r#"</Types>"#,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                        r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#,
+                        r#"</Relationships>"#,
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#,
+                ),
+                ("docProps/core.xml", core_xml),
+            ];
+            for &(name, body) in files {
+                w.start_file(name, opts).unwrap();
+                w.write_all(body.as_bytes()).unwrap();
+            }
+            w.finish().unwrap().into_inner()
+        };
+
+        // 1. XML event budget exhausted before any timestamp is read: absent from checks_run, no finding.
+        let filler_first = format!(
+            concat!(
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">{}<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified></cp:coreProperties>"#,
+            ),
+            "<dc:title>x</dc:title>".repeat(20)
+        );
+        let aborted = validate_bytes_limited(&build_pkg(&filler_first), Limits { events: 20, ..Limits::default() });
+        assert_eq!(aborted.verdict, Verdict::Incomplete, "{aborted:?}");
+        assert!(!aborted.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), "{aborted:?}");
+        assert!(!aborted.checks_run.contains(&"COREPROP-TIMESTAMP"), "{aborted:?}");
+        assert!(aborted.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP was not checked")), "{aborted:?}");
+
+        // 2. XML event budget exhausted AFTER a refused timestamp was read: keep finding, withhold checks_run.
+        let bad_first = format!(
+            concat!(
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>{}</cp:coreProperties>"#,
+            ),
+            "<dc:title>x</dc:title>".repeat(20)
+        );
+        let partial = validate_bytes_limited(&build_pkg(&bad_first), Limits { events: 20, ..Limits::default() });
+        assert_eq!(partial.verdict, Verdict::Fail, "{partial:?}");
+        assert_eq!(partial.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").count(), 1, "{partial:?}");
+        assert!(!partial.checks_run.contains(&"COREPROP-TIMESTAMP"), "{partial:?}");
+        assert!(partial.coverage_notes.iter().any(|n| n.contains("later core-property timestamps were not checked")), "{partial:?}");
+
+        // 3. Entry-count cap hit after first refused timestamp: keep finding, withhold checks_run.
+        let two_ts = concat!(
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+            r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
+            r#"</cp:coreProperties>"#,
+        );
+        let capped = validate_bytes_limited(&build_pkg(two_ts), Limits { facts: 1, ..Limits::default() });
+        assert_eq!(capped.verdict, Verdict::Fail, "{capped:?}");
+        assert_eq!(capped.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").count(), 1, "{capped:?}");
+        assert!(!capped.checks_run.contains(&"COREPROP-TIMESTAMP"), "{capped:?}");
+        assert!(capped.coverage_notes.iter().any(|n| n.contains("later core-property timestamps were not recorded")), "{capped:?}");
     }
 }
