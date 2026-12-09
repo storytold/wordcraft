@@ -451,7 +451,7 @@ fn a_strike_through_the_last_visible_character_of_a_wrapped_line_deletes_it() {
     let last = c.last().expect("the first line has characters");
     // The last cell's rect spans the cluster; strike through its whole width.
     let y = (first.top + first.bottom) / 2.0;
-    let pts = across(last.rect.x, last.rect.right(), y);
+    let pts = across(last.rect.x, last.rect.x + last.rect.w, y);
     let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
     assert_eq!(out["gesture"], json!("delete"), "{out}");
     assert_eq!(s.doc.plain_text(StoryRef::Body).len(), text.len() - 1, "exactly one character goes");
