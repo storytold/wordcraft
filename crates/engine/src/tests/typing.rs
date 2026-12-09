@@ -1764,11 +1764,23 @@ fn a_link_on_a_column_selection_links_each_piece() {
     run(&mut s, "select.column", json!({"on": true}));
     run(&mut s, "select.column", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 2)}));
     assert!(s.column_mode, "the block starts in column mode");
-    run(&mut s, "insert.link", json!({"url": "https://example.org/", "text": "Oven"}));
+    let out = s.run("insert.link", &json!({"url": "https://example.org/", "text": "Oven"})).unwrap();
     assert_eq!(texts(&s), ["kiln", "kilt"]);
     assert_eq!(links(&s), [("ki".into(), false), ("ki".into(), false)]);
     assert!(s.column_mode, "the block stays in column mode");
     assert_eq!(s.column_segments().map(<[_]>::len), Some(2), "the block stays selected");
+    // The text to display is not applied to a block, and the caller is told so (#8541).
+    let warning = out["warning"].as_str().expect("a warning that the text was not applied");
+    assert!(warning.contains("not applied"), "{warning}");
+    assert_eq!(s.status, warning);
+    // Without a text to display, or with the block's own text, there is nothing to warn about.
+    let own = s.selected_text();
+    for params in [json!({"url": "https://example.com/"}), json!({"url": "https://example.com/", "text": own})] {
+        s.status.clear();
+        let out = s.run("insert.link", &params).unwrap();
+        assert!(out.get("warning").is_none(), "{out}");
+        assert_eq!(s.status, "");
+    }
 }
 
 #[test]
