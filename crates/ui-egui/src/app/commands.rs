@@ -378,12 +378,7 @@ impl WordApp {
         let math_session = self.session.math.as_ref().map(|m| m.session);
         let composing_before = !self.canvas.ime_preedit.is_empty();
         let old_path = self.session.path.clone();
-        let stroke_history_keeps_view = match id {
-            "edit.undo" => self.session.stroke_undo_keeps_selection(),
-            "edit.undoTo" if wordcraft_engine::p::u64(&params, "count") == Some(1) => self.session.stroke_undo_keeps_selection(),
-            "edit.redo" => self.session.stroke_redo_keeps_selection(),
-            _ => false,
-        };
+        let stroke_history_keeps_view = self.stroke_history_keeps_view(id, &params);
         let r = if self.ime_origin { self.session.run_ime(id, &params) } else { self.session.run(id, &params) };
         // Only the engine's no-content result can fall back. Protection and insertion failures
         // still report their own error, and the empty paste did not create an undo step.
@@ -447,6 +442,15 @@ impl WordApp {
             self.status(e.clone());
         }
         r
+    }
+
+    fn stroke_history_keeps_view(&self, id: &str, params: &Value) -> bool {
+        match id {
+            "edit.undo" => self.session.stroke_undo_keeps_selection(),
+            "edit.undoTo" if wordcraft_engine::p::u64(params, "count") == Some(1) => self.session.stroke_undo_keeps_selection(),
+            "edit.redo" => self.session.stroke_redo_keeps_selection(),
+            _ => false,
+        }
     }
 
     /// Web: store a font added from bytes, or forget the removed ones ([`Services::store_font`]).
