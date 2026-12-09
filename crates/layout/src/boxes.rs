@@ -80,6 +80,31 @@ struct TableBlockContext<'ctx, 'state, 'doc> {
     previous_style: &'state mut Option<(String, bool)>,
 }
 
+struct TrackSpacing<'a> {
+    pl: &'a ParaLayout,
+    listed: bool,
+    contextual: bool,
+    after: f32,
+    previous_after: &'a mut f32,
+    previous_after_auto: &'a mut bool,
+    previous_listed: &'a mut bool,
+    previous_style: &'a mut Option<(String, bool)>,
+}
+
+/// Remember this paragraph's spacing for the next one. A paragraph left out whole leaves no
+/// spacing state behind: the next one merges its gap with the last one that wasn't, as in the
+/// body flow.
+fn track_spacing(input: TrackSpacing<'_>) {
+    let TrackSpacing { pl, listed, contextual, after, previous_after, previous_after_auto, previous_listed, previous_style } = input;
+    if pl.gone {
+        return;
+    }
+    *previous_after = after;
+    *previous_after_auto = pl.rp.after_auto;
+    *previous_listed = listed;
+    *previous_style = Some((pl.rp.style.clone(), contextual));
+}
+
 fn paragraph_spacing(input: ParagraphSpacing<'_>) -> (bool, f32) {
     let ParagraphSpacing {
         index,
@@ -436,10 +461,16 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 y += edges.top + pl.height + edges.bottom;
                 // One going on from the line of the paragraph before ends below that line (#3986).
                 y = TakenUp::end(taken.as_ref(), ctx, (y, after), outer_joined);
-                prev_after = after;
-                prev_after_auto = pl.rp.after_auto;
-                prev_listed = listed;
-                prev_style = Some((pl.rp.style.clone(), ctxl));
+                track_spacing(TrackSpacing {
+                    pl: &pl,
+                    listed,
+                    contextual: ctxl,
+                    after,
+                    previous_after: &mut prev_after,
+                    previous_after_auto: &mut prev_after_auto,
+                    previous_listed: &mut prev_listed,
+                    previous_style: &mut prev_style,
+                });
             }
             Block::Table(t) => {
                 if !layout_table_block(TableBlockContext {
