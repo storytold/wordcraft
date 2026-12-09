@@ -265,7 +265,10 @@ impl WordApp {
             // plain keys type, and every modified chord is offered to the keymap first.
             match AppCatalog::new(defs, generation) {
                 Ok(catalog) => {
-                    let catalog = catalog.typing_rule(TypingRule::PlainKeysWait);
+                    let catalog = catalog
+                        .typing_rule(TypingRule::PlainKeysWait)
+                        .paste_reads_clipboard("edit.pasteText")
+                        .paste_reads_clipboard("edit.pasteMerge");
                     let catalog = LINKED_EDIT.iter().fold(catalog, |catalog, command| {
                         let chords = registry.get(command.id()).map(|spec| default_bindings(spec.shortcut).collect()).unwrap_or_default();
                         catalog.replace_defaults(command.id(), chords)
@@ -404,10 +407,38 @@ impl WordApp {
             let from_key = fired.source == FireSource::Key;
             let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
 
-            let (id, params) = if id == "edit.pasteFormat" && from_key { self.paste_format_command(ctx, fired.mods, params) } else { (id, params) };
+            let (id, mut params) =
+                if id == "edit.pasteFormat" && from_key { self.paste_format_command(ctx, fired.mods, params) } else { (id, params) };
             if from_key && id != "edit.pasteFormat" {
                 self.canvas.ignore_next_paste = false;
                 self.canvas.paste_wait_since = None;
+            }
+            let no_explicit_payload =
+                |p: &Value| p.as_object().is_some_and(|o| !["text", "html", "rtf", "picture"].iter().any(|k| o.contains_key(*k)));
+            if let Some(pasted) = &fired.pasted
+                && crate::system_clipboard::is_paste(id)
+                && no_explicit_payload(&params)
+                && let Some(o) = params.as_object_mut()
+            {
+                if let Some(text) = pasted.text.as_deref().filter(|t| !t.is_empty()) {
+                    o.insert("text".into(), json!(text));
+                } else if matches!(id, "edit.pasteText" | "edit.pasteMerge") {
+                    // Preserve an empty platform paste response so Keep Text Only / Merge Formatting
+                    // do not fall back to a stale internal `s.clipboard`.
+                    o.insert("text".into(), json!(""));
+                }
+            }
+            if fired.source != FireSource::Automation
+                && fired.pasted.is_none()
+                && matches!(id, "edit.pasteText" | "edit.pasteMerge")
+                && no_explicit_payload(&params)
+                && crate::system_clipboard::is_unavailable(ctx)
+                && craft::ui::runtime::commands::request_paste(ctx, CommandRef::new(id), fired.source)
+            {
+                if !from_key && !id.starts_with("ui.") {
+                    self.canvas.focus_page(ctx);
+                }
+                continue;
             }
             // An Undo or Redo that is not a focused field's own edit (S-L187 sends that one to the
             // field) first takes back the gesture under way and every running one (S-L364).
@@ -593,5 +624,36 @@ mod tests {
             app.command_states.get(&CommandRef::new("test.ephemeral")).is_none(),
             "swapping back to the default registry clears removed commands from command_states"
         );
+    }
+
+    #[test]
+    fn run_fired_forwards_pasted_content_and_rejects_stale_internal_copy_on_empty_paste() {
+        let ctx = crate::test_harness::context_with(|| {
+            crate::test_harness::install_spec().clipboard(crate::system_clipboard::testing::unavailable_clipboard())
+        });
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Internal")), Default::default());
+        app.ctx = Some(ctx.clone());
+        app.run("select.all", json!({})).unwrap();
+        app.run("format.bold", json!({"value": true})).unwrap();
+        app.run("edit.copy", json!({})).unwrap();
+        app.run("document.setText", json!({"text": ""})).unwrap();
+        app.run("format.bold", json!({"value": false})).unwrap();
+
+        let mut content = craft::ui::runtime::commands::ClipContent::default();
+        content.text = Some(std::sync::Arc::from("from platform"));
+        let mut out = FrameOutput::default();
+        let mut fired = Fired::new(CommandRef::new("edit.pasteMerge"), FireSource::Pointer, FirePhase::Press, 0.0);
+        fired.pasted = Some(content);
+        out.fired.push(fired);
+        app.run_fired(&ctx, &out);
+        assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "from platform");
+
+        let mut empty_out = FrameOutput::default();
+        let mut empty_fired = Fired::new(CommandRef::new("edit.pasteText"), FireSource::Pointer, FirePhase::Press, 0.0);
+        empty_fired.pasted = Some(craft::ui::runtime::commands::ClipContent::default());
+        empty_out.fired.push(empty_fired);
+        app.run_fired(&ctx, &empty_out);
+        assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "from platform");
+        assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some("the clipboard is empty"));
     }
 }
