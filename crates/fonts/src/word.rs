@@ -895,6 +895,33 @@ pub fn line_metrics(face: &crate::FontFace) -> (f64, f64) {
 mod tests {
     use super::*;
 
+    /// Built with craft-fonts' Latin manifest, each Office substitute is in the metric-twin table
+    /// and embedded in its four styles, and Calibri and Cambria resolve to Carlito and Caladea
+    /// with no system fonts. It measures no wrapping or line height. `build.rs` sets
+    /// `craft_latin_manifest` when a native build read the manifest, so a family missing from it
+    /// fails here; the test is ignored only in a build without the manifest.
+    #[test]
+    #[cfg_attr(not(craft_latin_manifest), ignore = "built without craft-fonts' Latin manifest (set CRAFT_FONTS_DIR to a recent checkout)")]
+    fn embedded_office_substitutes_stand_in_without_system_fonts() {
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.set_system_fallback(false);
+        for (office, open) in [
+            ("Calibri", "Carlito"),
+            ("Cambria", "Caladea"),
+            ("Arial", "Liberation Sans"),
+            ("Times New Roman", "Liberation Serif"),
+            ("Courier New", "Liberation Mono"),
+        ] {
+            assert!(metric_compatible(office, open), "{office} ↔ {open}");
+            for style in ["Regular", "Bold", "Italic", "Bold Italic"] {
+                let face = db.face(open, style);
+                assert_eq!((face.family.as_str(), face.style.as_str()), (open, style), "{open} {style} is embedded");
+            }
+        }
+        assert_eq!(substitute(&db, "Calibri"), Some("Carlito"));
+        assert_eq!(substitute(&db, "Cambria"), Some("Caladea"));
+    }
+
     #[test]
     fn the_line_gap_goes_above_the_ascent() {
         // Times New Roman (hhea 1825 / -443, gap 87), and a font with a large gap: Word puts the
