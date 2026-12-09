@@ -353,35 +353,60 @@ pub fn autofit_widths(cols: &[(f32, f32)], avail: f32) -> Vec<f32> {
 /// How far left of its offset (`w:tblpX`) a floating table placed by one has its edge. Before
 /// Word 2013 layout the first cell's text is at the offset, moved by the table's indent; from it
 /// the edge is, moved in by half its left border, the indent ignored (measured in Word for
-/// Windows). A right-to-left table (`w:bidiVisual`) is put with its left edge at the offset in
-/// every mode, because Word moves it by neither a cell margin nor the indent nor a border (#8517).
-/// That matches Word before Word 2013 layout. From it Word still puts the table slightly off the
-/// offset: 0.72 pt to the right with no `w:left` border at its start, and 0.36 pt to the left
-/// with a 2 pt `w:left` border on its second cell. No rule for this was found, so it isn't
-/// modelled (#8949).
+/// Windows). A right-to-left table (`w:bidiVisual`) has its left edge at the offset before Word
+/// 2013 layout: Word moves it by neither a cell margin nor the indent nor a border (#8517). From
+/// it Word moves it by the `w:left` borders of its first row's first and last cells, as XML names
+/// them (the first cell's is drawn on the table's right). It moves it out by half the last cell's,
+/// and in by 0.72 pt when the first cell has none (#8949).
 pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
-    if t.props.bidi_visual {
-        return 0.0;
-    }
     let style = table_style(ctx, t);
+    if t.props.bidi_visual {
+        if ctx.doc.settings.compat_mode < 15 {
+            return 0.0;
+        }
+        let borders = table_borders(t, style.as_ref());
+        let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
+        let start = if first_row_left_border(t, &borders, 0) > 0.0 { 0.0 } else { RTL_FLOAT_BARE_START };
+        return first_row_left_border(t, &borders, last) / 2.0 - start;
+    }
     if ctx.doc.settings.compat_mode < 15 {
         first_cell_left_margin_in(t, default_margins(t, style.as_ref())) - t.props.indent.unwrap_or(0.0)
     } else {
-        -half_edge_border(t, &table_borders(t, style.as_ref()))
+        -first_row_left_border(t, &table_borders(t, style.as_ref()), 0) / 2.0
     }
 }
 
-/// Half the left border of a table's first cell, which Word (from mode 15) moves the table in by:
-/// the cell's own border, else its row's `w:tblPrEx`, else the table's (`borders`, with its style's).
-fn half_edge_border(t: &Table, borders: &Borders) -> f32 {
+/// How far in Word (from mode 15) moves a floating right-to-left table whose first cell has no
+/// `w:left` border, in points (measured in Word for Windows, #8949).
+const RTL_FLOAT_BARE_START: f32 = 0.72;
+
+/// The width of the `w:left` border of cell `cell` in a table's first row: the cell's own border,
+/// else its row's `w:tblPrEx`, else the table's (`borders`, with its style's). The table's is its
+/// left border for the first cell and its inside vertical one for the others. Word (from mode 15)
+/// moves a floating table in by half the first cell's.
+fn first_row_left_border(t: &Table, borders: &Borders, cell: usize) -> f32 {
     let row = t.rows.first();
-    let own = row.and_then(|r| r.cells.first()).and_then(|c| c.props.borders.and_then(|b| b.left));
-    let exception = row.and_then(|r| r.props.exceptions.as_ref()).and_then(|e| e.borders).and_then(|b| b.left);
-    own.or(exception).or(borders.left).filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0) / 2.0)
+    let table_side = |b: Borders| if cell == 0 { b.left } else { b.inside_v };
+    let own = row.and_then(|r| r.cells.get(cell)).and_then(|c| c.props.borders.and_then(|b| b.left));
+    let exception = row.and_then(|r| r.props.exceptions.as_ref()).and_then(|e| e.borders).and_then(table_side);
+    own.or(exception).or(table_side(*borders)).filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0))
 }
 
 fn first_cell_left_margin_in(t: &Table, def: [f32; 4]) -> f32 {
     t.rows.first().and_then(|r| r.cells.first()).map_or(def, |cell| cell.props.resolved_margins(def))[1]
+}
+
+/// How far an older-mode document (compatibility mode below 15) moves a table in the text out
+/// past its indent. With an explicit indent (`w:tblInd`, even 0) Word lines the first cell's text
+/// up with the text around the table, so the distance is the first cell's own left margin
+/// (`w:tcMar`, else the table's default). Without one Word doesn't move the table out at all: its
+/// edge stays on the margin and the text is in by the cell's margin (#3407). The indent can also
+/// come from the table's style (older-mode files often leave it to the default table style), and
+/// the model doesn't keep a style's indent, so a table with a style can't be told from one with
+/// an indent: it moves out as before. Only a table with no style, and no indent of its own, is
+/// known to have none.
+fn legacy_outdent(t: &Table, style: Option<&TableStyleProps>, def: [f32; 4]) -> f32 {
+    if t.props.indent.is_some() || style.is_some() { first_cell_left_margin_in(t, def) } else { 0.0 }
 }
 
 /// What a table style gives the cells in one set of parts: shading, vertical alignment and each
@@ -554,7 +579,7 @@ fn preferred_grid(t: &Table, avail: f32) -> Vec<f32> {
     grid
 }
 
-fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, style: Option<&TableStyleProps>) -> TableFrame {
+fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool, style: Option<&TableStyleProps>) -> TableFrame {
     let ncols = grid_cols(t).max(1);
     let mut grid = preferred_grid(t, avail);
     let mut total: f32 = grid.iter().sum();
@@ -613,7 +638,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, style: Option
     }
     colx.push(acc);
     // Word 2013 and later (compatibility mode 15) put the table's border at the margin (plus its
-    // indent); earlier modes line the first cell's text up with it instead.
+    // indent); earlier modes line the first cell's text up with it instead, outside cells.
     let margins_def = default_margins(t, style);
     let indent = t.props.indent.unwrap_or(0.0);
     let tborders = table_borders(t, style);
@@ -622,16 +647,25 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, style: Option
     // (left) border is drawn on its right (cell margins stay on the sides they name).
     let rtl = t.props.bidi_visual;
     // How far in from the start margin the table's edge sits when it is start-aligned.
-    let start_offset = if ctx.doc.settings.compat_mode >= 15 {
+    // Mode 15 puts every table's edge at the margin, and in every mode a table nested in a cell
+    // keeps its edge at the cell's text, so its own margin insets its text (Word's PDFs of
+    // documents in mode 12). Before mode 15 a table outside cells, or floating in one, moves out by
+    // its margin.
+    let start_offset = if ctx.doc.settings.compat_mode >= 15 || (in_cell && t.props.float.is_none()) {
         // The border is centred on the edge, so half of it sits outside: Word moves the table in
-        // by that half.
-        indent + half_edge_border(t, &tborders)
+        // by that half. Word moves a right-to-left table in by half its first row's last cell's
+        // `w:left` border too, drawn between that cell and the one before it (#8949, measured in
+        // Word for Windows). Word for Windows, Nov 2026: a nested table's 1.5pt left line sits
+        // 0.75pt right of its cell's text in mode 14 and in mode 15, whatever its own margins.
+        let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
+        let last_half = if rtl { first_row_left_border(t, &tborders, last) / 2.0 } else { 0.0 };
+        indent + first_row_left_border(t, &tborders, 0) / 2.0 + last_half
     } else {
         // A right-to-left table too, though its first cell's left margin is on the cell's far
         // side: with a left margin of 10 pt and a right one of 2 pt its text ends 8 pt past the
         // right margin, as in Word (#8517, measured in Word for Windows). A floating one isn't
         // moved ([`float_offset_shift`]).
-        indent - first_cell_left_margin_in(t, margins_def)
+        indent - legacy_outdent(t, style, margins_def)
     };
     // The reading view fits the table into what the start offset leaves of the column, mirrored or not (#7988).
     // Keep at least half the fitted width so the position clamp can reduce an excessive indent (#8063).
@@ -660,8 +694,8 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, style: Option
     TableFrame { ncols, colx, acc, total, margins_def, tborders, rtl, x }
 }
 
-pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize) -> TableLayout {
-    layout_table_rows(ctx, story, t, path, avail, depth, RowScope::All)
+pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize, in_cell: bool) -> TableLayout {
+    layout_table_rows(ctx, story, t, path, avail, depth, RowScope::All { in_cell })
 }
 
 /// Lay out only the first `count` rows of `t`, keeping column widths, borders, and vertical-merge
@@ -684,7 +718,10 @@ pub fn layout_table_row_in(ctx: &mut Ctx, t: &Table, path: &[u32], avail: f32, r
 
 #[derive(Clone, Copy)]
 enum RowScope {
-    All,
+    /// Every row; `in_cell` when the table is nested in a table cell.
+    All {
+        in_cell: bool,
+    },
     Prefix(usize),
     Only(usize, f32),
 }
@@ -722,15 +759,16 @@ pub(crate) fn merge_rows_after(t: &Table, ri: usize) -> usize {
 /// `RowScope::Only(row, room)` just that row, its merged cells aligned within `room` (see
 /// [`layout_table_row_in`]).
 fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize, scope: RowScope) -> TableLayout {
+    let in_cell = matches!(scope, RowScope::All { in_cell: true });
     let style = table_style(ctx, t);
     // Cell text formatting and looks per set of style parts, built once per table.
     let mut cell_text: Vec<(Region, CellText)> = Vec::new();
     let mut looks: Vec<(Region, RegionLook)> = Vec::new();
-    let TableFrame { ncols, colx, acc, total, margins_def, tborders, rtl, x } = table_frame(ctx, t, avail, depth, style.as_ref());
+    let TableFrame { ncols, colx, acc, total, margins_def, tborders, rtl, x } = table_frame(ctx, t, avail, depth, in_cell, style.as_ref());
     let nrows = t.rows.len();
     let layout_count = match scope {
         RowScope::Prefix(n) => n.min(nrows),
-        RowScope::All | RowScope::Only(..) => nrows,
+        RowScope::All { .. } | RowScope::Only(..) => nrows,
     };
     // First pass: lay out every cell's content.
 
@@ -918,7 +956,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
     }
     let only = match scope {
         RowScope::Only(row, room) => Some((row, room)),
-        RowScope::All | RowScope::Prefix(..) => None,
+        RowScope::All { .. } | RowScope::Prefix(..) => None,
     };
     grow_vertical_merges(t, &rows, &mut heights);
     finish_table_rows(ctx, TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total, only })
@@ -1551,9 +1589,26 @@ fn shorter(items: &[Placed], by: f32) -> Vec<Placed> {
         .map(|it| match it {
             Placed::Fill { rect, color } => Placed::Fill { rect: shorten(rect), color: *color },
             Placed::Clip { rect, spin, items } => {
+                let orig = *rect;
                 let rect = shorten(rect);
-                // Keep the original picture geometry, including any tile that crosses the new bottom.
-                let items = items.iter().filter(|it| !matches!(it, Placed::Image { rect: image, .. } if !rect.intersects(image))).cloned().collect();
+                // A single image covering the original clip is a stretched picture (or the
+                // too-many-tiles fallback), so refit it to the shortened clip; tiles keep their
+                // original geometry and only drop any that no longer intersect.
+                let items = match items.as_slice() {
+                    [Placed::Image { rect: image, media, crop, story, path, off, spin: img_spin, fx }] if *image == orig => {
+                        vec![Placed::Image {
+                            rect,
+                            media: media.clone(),
+                            crop: *crop,
+                            story: *story,
+                            path: path.clone(),
+                            off: *off,
+                            spin: *img_spin,
+                            fx: *fx,
+                        }]
+                    }
+                    _ => items.iter().filter(|it| !matches!(it, Placed::Image { rect: image, .. } if !rect.intersects(image))).cloned().collect(),
+                };
                 Placed::Clip { rect, spin: *spin, items }
             }
             other => other.clone(),

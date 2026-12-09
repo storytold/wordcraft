@@ -57,11 +57,34 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     let scale = out.pages.first().map_or(1.0, |p| p.scale as f32);
     let (place, width) = if mw > 0.0 { (BalloonPlace::Column, mw * scale) } else { (BalloonPlace::Floating, FLOAT_WIDTH * scale) };
     let editable = crate::app::command_board::command_enabled(app, "review.editComment");
+    // The shared cards render an inline editor for any draft they receive. Keep a refused
+    // draft off the cards until Reopen, even when selection changes to another balloon.
+    crate::panes::reconcile_active_comment_draft(app);
+    let blocked_edit = if crate::panes::resolved_comment_draft(app).is_some() { app.canvas.comments.editing.take() } else { None };
     let shown =
         CommentBalloons::new(tl!("Comments"), &out.pages, &items, &mut app.canvas.comments).place(place).width(width).read_only(!editable).show(ui);
+    if let Some(edit) = blocked_edit {
+        app.canvas.comments.editing = Some(edit);
+    } else {
+        crate::panes::bind_balloon_comment_draft(app);
+    }
     app.canvas.balloon_rects = shown.cards.iter().filter_map(|(t, r)| Some((app_id(*t)?, *r))).collect();
-    for edit in shown.edits {
-        apply(app, &cards, edit);
+    let edits: Vec<_> = shown
+        .edits
+        .into_iter()
+        .map(|edit| {
+            // Resolve message ordinals in the document that produced the cards, before any edit changes it.
+            let id = match &edit {
+                CommentEdit::Edit { thread, index, .. } | CommentEdit::Delete { thread, index, .. } => {
+                    app_id(*thread).and_then(|root| message_id(app, root, *index))
+                }
+                _ => None,
+            };
+            (edit, id)
+        })
+        .collect();
+    for (edit, id) in edits {
+        apply(app, &cards, edit, id);
     }
     open_edit_on_double_click(app, ui);
 }
@@ -85,11 +108,11 @@ fn open_edit_on_double_click(app: &mut WordApp, ui: &Ui) {
         return;
     }
     let text = app.session.doc.plain_text(StoryRef::Part(c.part));
-    app.canvas.comments.edit(thread_id(id), 0, text);
+    crate::panes::set_comment_draft(app, id, text);
 }
 
 /// Applies what a card reported through the commands the Comments pane uses.
-fn apply(app: &mut WordApp, cards: &[Card], edit: CommentEdit) {
+fn apply(app: &mut WordApp, cards: &[Card], edit: CommentEdit, addressed_message: Option<u32>) {
     match edit {
         CommentEdit::Select(threads) => {
             let Some(thread) = threads.first().copied() else { return };
@@ -103,9 +126,11 @@ fn apply(app: &mut WordApp, cards: &[Card], edit: CommentEdit) {
                 app.session.set_selection(wordcraft_engine::Selection::caret(pos));
             }
         }
-        CommentEdit::Edit { thread, index, text, .. } => {
-            let Some(id) = app_id(thread).and_then(|t| message_id(app, t, index)) else { return };
+        CommentEdit::Edit { text, .. } => {
+            let Some(id) = addressed_message else { return };
             if app.session.doc.comments.get(&id).is_some_and(|c| c.resolved) {
+                crate::panes::set_comment_draft(app, id, text);
+                let _ = crate::panes::commit_comment(app, id);
                 return;
             }
             // An empty comment is deleted, as Word does.
@@ -126,8 +151,8 @@ fn apply(app: &mut WordApp, cards: &[Card], edit: CommentEdit) {
                 let _ = app.run("review.resolveComment", json!({"id": id}));
             }
         }
-        CommentEdit::Delete { thread, index, .. } => {
-            let Some(id) = app_id(thread).and_then(|t| message_id(app, t, index)) else { return };
+        CommentEdit::Delete { index, .. } => {
+            let Some(id) = addressed_message else { return };
             if index == 0 {
                 deselect_balloon(app);
             }

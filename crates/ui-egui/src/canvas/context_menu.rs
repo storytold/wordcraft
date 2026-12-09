@@ -136,7 +136,10 @@ pub(crate) fn paste_menu_item(app: &mut WordApp, ui: &mut Ui) {
 /// action come from the command, its wording from the menu (one command id serves several rows).
 fn item(app: &mut WordApp, ui: &mut Ui, label: &str, id: &str, params: Value) {
     // `MenuItem::command`, not `new(..).command(..)`: only the row's own binding shows the command's chord.
-    if MenuItem::command(CommandRef::with_params(id, params)).label(tl!(label).to_string()).show(ui).ran && !id.starts_with("ui.") {
+    if MenuItem::command(CommandRef::with_params(id, params)).label(tl!(label).to_string()).show(ui).ran
+        && !id.starts_with("ui.")
+        && id != "review.newComment"
+    {
         refocus_canvas(app, ui);
     }
 }
@@ -228,7 +231,13 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
         item(app, ui, "Insert Caption…", "references.caption", json!({}));
     }
     if object {
-        let _ = Menu::submenu_row(ui, tl!("Wrap Text").to_string(), |ui, _cx| crate::ribbon::wrap_text_items(ui, app));
+        let mut ran = false;
+        let _ = Menu::submenu_row(ui, tl!("Wrap Text").to_string(), |ui, _cx| {
+            ran = crate::ribbon::wrap_text_items(ui, app);
+        });
+        if ran {
+            refocus_canvas(app, ui);
+        }
     }
     if craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("shape.fill")).enabled {
         item(app, ui, "Format Shape…", "view.formatShapePane", json!({"value": true}));

@@ -19,69 +19,139 @@ use super::underline::underline_menu;
 use egui::vec2;
 use serde_json::Value;
 
+use super::insert::symbol_tip;
 use super::{Ui, WordApp, json};
 use crate::colors::{Remember, Target};
 
-/// A wheel run in the Font box, kept between passes until the picker commits or cancels it.
+/// A wheel run in a ribbon combo box, kept between passes until the picker commits or cancels it.
 #[derive(Clone)]
-struct FontWheelRun {
-    /// The selection's font while the run goes on; another one ends what is kept.
+struct WheelRun {
+    /// The selection's current value while the run goes on; another value ends what is kept.
     from: String,
-    /// The family the run proposes, which the box must go on showing or the picker cancels the run.
+    /// The value the run proposes, which the box must go on showing or the picker cancels the run.
     to: String,
     /// The pass that kept it, so a box that was not drawn since does not take it up again.
     pass: u64,
 }
 
 /// Whether `edit` is a step in the box rather than an Enter commit or a list pick: the commit that ends a wheel run
-/// (`wheel_commit`), or a `Set` by Up or Down on the focused box.
+/// (`wheel_commit`), or a `Set` by Up, Down, or a hovered wheel on the box.
 fn stepped_in_box(ctx: &egui::Context, edit: &craft::ui::contract::EditResponse<String>, wheel_commit: bool) -> bool {
-    let arrow_set =
-        matches!(edit.events.iter().rev().find(|e| matches!(e, EditEvent::Set { .. } | EditEvent::Commit { .. })), Some(EditEvent::Set { .. }))
-            && craft::ui::runtime::focus::has(ctx, edit.response.id)
-            && ctx.input(|i| {
-                i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown, pressed: true, .. }))
-            });
-    wheel_commit || arrow_set
+    let is_set =
+        matches!(edit.events.iter().rev().find(|e| matches!(e, EditEvent::Set { .. } | EditEvent::Commit { .. })), Some(EditEvent::Set { .. }));
+    let wheel_set = is_set && edit.response.hovered() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })));
+    let arrow_set = is_set
+        && craft::ui::runtime::focus::has(ctx, edit.response.id)
+        && ctx
+            .input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown, pressed: true, .. })));
+    wheel_commit || wheel_set || arrow_set
 }
 
-/// The Home tab's Font box over `current`, the selection's font.
-fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
-    let key = egui::Id::unique("home.font.wheelRun");
+fn wheel_run_box<R>(
+    ui: &mut Ui,
+    key: egui::Id,
+    current: &str,
+    show: impl FnOnce(&mut Ui, &mut String) -> (craft::ui::contract::EditResponse<String>, R),
+    applied: fn(&R) -> Option<String>,
+) -> (craft::ui::contract::EditResponse<String>, R, bool) {
     let pass = ui.ctx().cumulative_pass_nr();
-    let run = ui.data(|d| d.get_temp::<FontWheelRun>(key)).filter(|run| run.from == current && pass <= run.pass.saturating_add(1));
-    let mut family = run.as_ref().map_or(current, |run| run.to.as_str()).to_string();
-    let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), &mut family);
-    painted_ibeam_over(ui, &out.edit.response);
+    let run = ui.data(|d| d.get_temp::<WheelRun>(key)).filter(|run| run.from == current && pass <= run.pass.saturating_add(1));
+    let mut value = run.as_ref().map_or(current, |run| run.to.as_str()).to_string();
+    let (edit, extra) = show(ui, &mut value);
+    painted_ibeam_over(ui, &edit.response);
     // The wheel proposes with a gesture, which commits in a later pass, usually one with no wheel input.
-    let wheeled = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })));
+    let (wheeled, enter) = ui.input(|i| {
+        let mut wheeled = false;
+        let mut enter = false;
+        for e in &i.events {
+            match e {
+                egui::Event::MouseWheel { .. } => wheeled = true,
+                egui::Event::Key { key: egui::Key::Enter, pressed: true, .. } => enter = true,
+                _ => {}
+            }
+        }
+        (wheeled, enter)
+    });
+    let wheeled = wheeled && edit.response.hovered();
     let mut running = run.is_some();
     let mut wheel_commit = false;
-    for event in out.edit.events.iter() {
+    for event in edit.events.iter() {
         match event {
-            EditEvent::Begin { .. } | EditEvent::Update { .. } => running |= wheeled,
+            EditEvent::Begin { .. } => running |= wheeled && !enter,
+            EditEvent::Update { value: v, .. } => {
+                value = v.clone();
+                running |= wheeled && !enter;
+            }
             EditEvent::Commit { .. } => {
-                wheel_commit |= running;
+                wheel_commit |= running && !enter;
                 running = false;
             }
             _ => running = false,
         }
     }
-    if let Some(f) = &out.picked {
+    if running {
+        // A commit that ended an earlier gesture in this pass is applied by the host, so the selection holds it
+        // next pass, and that is the value the run goes on from.
+        let from = applied(&extra).unwrap_or_else(|| current.to_string());
+        ui.data_mut(|d| d.insert_temp(key, WheelRun { from, to: value, pass }));
+    } else {
+        ui.data_mut(|d| d.remove::<WheelRun>(key));
+    }
+    (edit, extra, wheel_commit)
+}
+
+/// The Home tab's Font box over `current`, the selection's font.
+fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
+    let key = egui::Id::unique("home.font.wheelRun");
+    let (edit, picked, wheel_commit) = wheel_run_box(
+        ui,
+        key,
+        current,
+        |ui, family| {
+            let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), family);
+            (out.edit, out.picked)
+        },
+        |picked: &Option<String>| picked.clone(),
+    );
+    if let Some(f) = &picked {
         let _ = app.run("format.font", json!({"name": f}));
         // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233).
         // Up, Down and the wheel step the font while keeping focus in the box (#9247).
         let held = ui.ctx().memory(|m| m.focused());
-        if !stepped_in_box(ui.ctx(), &out.edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), out.edit.response.id)) {
+        if !stepped_in_box(ui.ctx(), &edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id)) {
             app.canvas.focus_page(ui.ctx());
         }
     }
-    if running {
-        let st = wordcraft_engine::cmd::format::cached_state(&app.session);
-        let from = st.get("font").and_then(Value::as_str).unwrap_or("").to_string();
-        ui.data_mut(|d| d.insert_temp(key, FontWheelRun { from, to: family, pass }));
-    } else {
-        ui.data_mut(|d| d.remove::<FontWheelRun>(key));
+}
+
+/// The Home tab's Font Size box over `current`, the selection's formatted font size.
+fn font_size_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
+    let key = egui::Id::unique("home.fontSize.wheelRun");
+    let (edit, _, wheel_commit) = wheel_run_box(
+        ui,
+        key,
+        current,
+        |ui, size| {
+            let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size.clone()), font_size_entries())
+                .tooltip(tl!("Font Size").to_string())
+                .show(ui);
+            (out.edit, ())
+        },
+        |_: &()| None,
+    );
+    if let Some(v) = edit.events.committed()
+        && let Ok(x) = v.trim().parse::<f64>()
+    {
+        let _ = app.run("format.size", json!({"size": x}));
+    }
+    // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233).
+    // Up, Down and the wheel step the size while keeping focus in the box (#9351).
+    let held = ui.ctx().memory(|m| m.focused());
+    if edit.events.committed().is_some()
+        && !stepped_in_box(ui.ctx(), &edit, wheel_commit)
+        && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id))
+    {
+        app.canvas.focus_page(ui.ctx());
     }
 }
 
@@ -107,18 +177,10 @@ fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
     if armed && !sticky {
         button = button.variant(Variant::look(Emphasis::Outline, Tone::Accent));
     }
-    if button.show(ui).clicks == 2 {
-        painter_double_click(app);
+    let clicks = button.show(ui).clicks;
+    if clicks > 0 && ui.input(|i| i.pointer.any_released()) {
+        app.note_format_painter_release(ui.ctx(), clicks == 2);
     }
-}
-
-/// A double-click fires `clicked()` twice, so by now the painter has been armed and disarmed again.
-/// Arm it once more, this time sticky.
-pub(super) fn painter_double_click(app: &mut WordApp) {
-    if app.session.painter.is_some() {
-        let _ = app.run("edit.formatPainter", json!({}));
-    }
-    let _ = app.run("edit.formatPainter", json!({"sticky": true}));
 }
 
 /// The bullets of the Bullet Library, in tile order.
@@ -153,7 +215,7 @@ fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         .natural_height(true)
         .show_items(ui, &source, &mut |c, _| {
             let c: &'static str = c;
-            Tile::new(c).thumb(ThumbAspect::SQUARE, move |cx, r| paint_bullet(cx, r, c))
+            Tile::new(c).thumb(ThumbAspect::SQUARE, move |cx, r| paint_bullet(cx, r, c)).tooltip(symbol_tip(c, ""))
         });
     for event in &out.response.events {
         if let CollectionEvent::Activate(c) = event {
@@ -225,24 +287,25 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     let st = wordcraft_engine::cmd::format::cached_state(&app.session);
     let flag = |k: &str| st.get(k).and_then(Value::as_bool).unwrap_or(false);
     row.group(ribbon_group("clipboard", "Clipboard", "paste", Some("edit.clipboardPane")), |ui| {
-        // The face opens the menu and runs no command, so its tooltip adds Paste's key itself, as this
-        // platform writes it ("Paste (Ctrl+V)", "Paste (⌘V)" on macOS). The name screen readers read is "Paste".
-        let paste_tip = match craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.paste")).chord {
-            Some(chord) => craft::ui::contract::tooltip::with_chord(tl!("Paste"), &chord, craft::ui::runtime::windows::os_of(ui.ctx())),
-            None => tl!("Paste").to_string(),
-        };
-        let face = Button::new(tl!("Paste").to_string()).icon(IconId::new("paste")).tooltip(paste_tip).arrangement(Arrangement::Stacked);
-        menu_button(ui, face, tl!("Paste").to_string(), Some("edit.paste"), |ui, _| {
-            crate::canvas::context_menu::paste_menu_item(app, ui);
-            for (label, id) in [
-                ("Keep Text Only", "edit.pasteText"),
-                ("Merge Formatting", "edit.pasteMerge"),
-                ("Paste as Nested Table", "edit.pasteNestedTable"),
-                ("Paste Special…", "edit.pasteSpecial"),
-            ] {
-                MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);
-            }
-        });
+        SplitButton::<u8>::command(
+            CommandRef::new("edit.paste"),
+            SplitMenu::Body(Box::new(|ui, _| {
+                crate::canvas::context_menu::paste_menu_item(app, ui);
+                for (label, id) in [
+                    ("Keep Text Only", "edit.pasteText"),
+                    ("Merge Formatting", "edit.pasteMerge"),
+                    ("Paste as Nested Table", "edit.pasteNestedTable"),
+                    ("Paste Special…", "edit.pasteSpecial"),
+                ] {
+                    MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);
+                }
+            })),
+        )
+        .label(tl!("Paste").to_string())
+        .arrow_label(crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("Paste"))]))
+        .icon(IconId::new("paste"))
+        .arrangement(Arrangement::Stacked)
+        .show(ui);
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             for (icon, label, id) in [("cut", "Cut", "edit.cut"), ("copy", "Copy", "edit.copy")] {
                 Button::command(CommandRef::new(id))
@@ -264,47 +327,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     font_family_box(ui, app, st.get("font").and_then(Value::as_str).unwrap_or(""));
                     // Given, not bound: a bound local rebuilt from the engine each frame cancels the typed draft (#8921).
                     let size = st.get("size").and_then(Value::as_f64).map(format_font_size).unwrap_or_default();
-                    let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size), font_size_entries())
-                        .tooltip(tl!("Font Size").to_string())
-                        .show(ui);
-                    painted_ibeam_over(ui, &out.edit.response);
-                    if let Some(v) = out.edit.events.committed()
-                        && let Ok(x) = v.trim().parse::<f64>()
-                    {
-                        let _ = app.run("format.size", json!({"size": x}));
-                    }
-                    // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233). A commit
-                    // by clicking another control leaves focus on that control. Up, Down and the wheel step the size with a
-                    // `Set` too; the box keeps focus then, so repeated steps go on. Only a `Set` from a wheel over the box
-                    // or Up/Down on the focused box counts as a step, so a stray wheel event in the same frame as Enter
-                    // still returns focus to the document (#9248).
-                    let held = ui.ctx().memory(|m| m.focused());
-                    let is_set = out
-                        .edit
-                        .events
-                        .iter()
-                        .rev()
-                        .find_map(|e| match e {
-                            EditEvent::Set { .. } => Some(true),
-                            EditEvent::Commit { .. } => Some(false),
-                            _ => None,
-                        })
-                        .unwrap_or(false);
-                    let stepped = is_set
-                        && ((out.edit.response.hovered()
-                            && ui.ctx().input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. }))))
-                            || (craft::ui::runtime::focus::has(ui.ctx(), out.edit.response.id)
-                                && ui.ctx().input(|i| {
-                                    i.events
-                                        .iter()
-                                        .any(|e| matches!(e, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown, pressed: true, .. }))
-                                })));
-                    if out.edit.events.committed().is_some()
-                        && !stepped
-                        && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), out.edit.response.id))
-                    {
-                        app.canvas.focus_page(ui.ctx());
-                    }
+                    font_size_box(ui, app, &size);
                     for (icon, tip, id) in [("grow", "Increase Font Size", "format.growFont"), ("shrink", "Decrease Font Size", "format.shrinkFont")]
                     {
                         IconButton::command(crate::icons::spec(icon), CommandRef::new(id))
@@ -730,5 +753,76 @@ mod tests {
         case_btn.click();
         crate::test_harness::frames(&mut h, 3);
         assert!(!tooltip_visible(&h), "hint must not remain visible over an open ribbon menu");
+    }
+
+    /// #9732: a MouseWheel event while the pointer is not over the box must not start a wheel run.
+    #[test]
+    fn wheel_outside_box_does_not_start_wheel_run() {
+        use craft::ui::contract::{Bind, Show as _};
+
+        #[derive(Default)]
+        struct State {
+            size: String,
+            wheel_commits: Vec<bool>,
+        }
+
+        let entries: Vec<craft::ui::contract::Entry<String>> = Vec::new();
+        let mut h = crate::test_harness::builder().with_size(vec2(320.0, 120.0)).build_ui_state(
+            move |ui, state: &mut State| {
+                let key = egui::Id::unique("test.wheelRun");
+                let (edit, _, wc) = super::wheel_run_box(
+                    ui,
+                    key,
+                    &state.size,
+                    |ui, size| {
+                        let out = craft::ui::pickers::ComboBox::new("Size".to_owned(), Bind::given(size.clone()), &entries).show(ui);
+                        (out.edit, ())
+                    },
+                    |_| None,
+                );
+                if let Some(v) = edit.events.committed() {
+                    state.size = v.clone();
+                    state.wheel_commits.push(wc);
+                }
+            },
+            State { size: "14".into(), wheel_commits: Vec::new() },
+        );
+        h.step();
+        h.step();
+
+        let node = h.get_by_role(Role::TextInput);
+        let box_rect = node.rect();
+        node.focus();
+        h.step();
+        h.step();
+
+        // Type "1" first so the draft gesture is already active, then wheel outside the box in the
+        // same pass as typing "7", then commit by clicking outside (no Enter).
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.step();
+        h.step();
+        h.event(egui::Event::Text("1".into()));
+        h.step();
+        let outside = egui::pos2(box_rect.max.x + 80.0, box_rect.max.y + 40.0);
+        h.event(egui::Event::PointerMoved(outside));
+        h.step();
+        h.input_mut().events.extend([
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, -1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Wheel,
+            },
+            egui::Event::Text("7".into()),
+        ]);
+        h.step();
+        h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.step();
+        assert_eq!(h.state().size, "17");
+        assert_eq!(h.state().wheel_commits, vec![false], "wheel outside box must not start a wheel run");
     }
 }

@@ -94,53 +94,17 @@ fn title_stem_omits_nul_from_each_title_source() {
     }
 }
 
-/// File › Recover draws the recovered documents' names with the interface faces: a Chinese
-/// name there was a row of boxes because nothing asked for the CJK UI font. (The Recent list
-/// has its own, `ensure_recent_fonts`.)
+/// File › Recover draws the recovered documents' names with the interface faces: painting a
+/// recovered row asks the interface font stack for a Han face so a Chinese name does not render
+/// as a row of boxes.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn non_latin_names_in_the_recover_list_get_a_face() {
-    use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
-    use craft::host::Wake;
-    use craft::i18n::Han;
-    use craft::ui::fonts::{FontCandidates, SystemCandidates};
+    use craft::ui::fonts::FontCandidates;
 
-    struct RecordingCandidates {
-        scripts: Mutex<Vec<String>>,
-    }
-
-    impl RecordingCandidates {
-        fn new() -> Arc<Self> {
-            Arc::new(Self { scripts: Mutex::new(Vec::new()) })
-        }
-
-        fn scripts(&self) -> Vec<String> {
-            self.scripts.lock().map(|guard| guard.clone()).unwrap_or_default()
-        }
-    }
-
-    impl FontCandidates for RecordingCandidates {
-        fn files(&self, script: &str, han: Option<Han>) -> Vec<PathBuf> {
-            if let Ok(mut scripts) = self.scripts.lock() {
-                scripts.push(script.to_owned());
-            }
-            SystemCandidates.files(script, han)
-        }
-
-        fn covers(&self, data: &[u8], c: char) -> Option<u32> {
-            SystemCandidates.covers(data, c)
-        }
-
-        fn pending(&self) -> bool {
-            SystemCandidates.pending()
-        }
-
-        fn wake_when_ready(&self, wake: Wake) {
-            SystemCandidates.wake_when_ready(wake);
-        }
-    }
+    use crate::test_harness::RecordingCandidates;
 
     let with_copy = |name: &str| {
         let root = std::env::temp_dir().join(format!(
@@ -181,8 +145,11 @@ fn non_latin_names_in_the_recover_list_get_a_face() {
     let (h_latin, spy_latin) = with_copy("Synthetic draft");
     assert!(h_latin.query_by_label("Synthetic draft").is_some(), "Latin names are listed");
     assert!(!spy_latin.scripts().iter().any(|s| s == "Hani"), "Latin recovered name asks for no Hani font: {:?}", spy_latin.scripts());
-    let (h_cjk, spy_cjk) = with_copy("会议记录-草稿");
-    assert!(h_cjk.query_by_label("会议记录-草稿").is_some(), "a CJK name in Recover is listed");
+    // Include U+3400 (outside the translation catalog subsets) so an embedded Chinese interface
+    // face still asks the on-demand loader for a Hani face (#9507).
+    let cjk_name = "会议记录-草稿\u{3400}";
+    let (h_cjk, spy_cjk) = with_copy(cjk_name);
+    assert!(h_cjk.query_by_label(cjk_name).is_some(), "a CJK name in Recover is listed");
     assert!(spy_cjk.scripts().iter().any(|s| s == "Hani"), "CJK recovered name asks for a Hani font: {:?}", spy_cjk.scripts());
 }
 
@@ -778,7 +745,7 @@ fn drop_files(a: &mut WordApp, files: Vec<DroppedFile>) {
 
 /// An in-memory dropped file.
 fn dropped_bytes(name: &str, bytes: Vec<u8>) -> DroppedFile {
-    DroppedFile { path: None, name: name.into(), bytes: Some(bytes.into()) }
+    DroppedFile { path: None, name: name.into(), bytes: Some(bytes.into()), handle: None }
 }
 
 /// #2184: the Linux display server is a UI command, kept in `ui.json` for the desktop app to
@@ -1793,7 +1760,7 @@ fn a_command_line_file_still_asks_for_its_password_after_the_startup_document_is
     s.run("file.save", &json!({"path": path.to_string_lossy(), "password": "sesame"})).unwrap();
 
     let mut a = app();
-    let blank = a.session.blank_document();
+    let blank = a.session.normal_document();
     a.replace_startup_document(blank);
     a.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(prompt(&a), Some("password"));
@@ -2125,13 +2092,16 @@ fn save_prompt_shows_why_the_save_failed() {
     h.run_steps(4);
     // The prompt shows it, and so does the status line the failed save wrote it to (`prompt_message` above is the prompt's own).
     assert!(h.query_all_by_label(reason.as_str()).next().is_some(), "the reason is in the prompt");
-    // The accepting button: the platform's word for Save (the framework asks Yes, No, Cancel off macOS). macOS also
-    // keeps a hidden, greyed Save in the title bar, so ask for the one on screen.
-    let accept = if cfg!(target_os = "macos") { "Save" } else { "Yes" };
+    // The accepting button: Save on every platform (the framework asks Save, Don't Save, Cancel). The title bar
+    // also keeps a hidden, greyed Save, so ask for the one on screen.
     let offered = h
-        .query_all_by_role_and_label(egui::accesskit::Role::Button, accept)
+        .query_all_by_role_and_label(egui::accesskit::Role::Button, "Save")
         .any(|n| !n.accesskit_node().is_hidden() && !n.accesskit_node().is_disabled());
-    assert!(offered, "{accept} again is offered");
+    assert!(offered, "Save again is offered");
+    let dont_save = h
+        .query_all_by_role_and_label(egui::accesskit::Role::Button, "Don't Save")
+        .any(|n| !n.accesskit_node().is_hidden() && !n.accesskit_node().is_disabled());
+    assert!(dont_save, "the prompt itself is up, not just the title bar's Save");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2519,8 +2489,7 @@ fn clicks_on_ribbon_and_status_bar_chrome_keep_typing_in_the_document() {
     let menu_open = |ctx: &egui::Context| craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Any);
     assert!(menu_open(&h.ctx), "the language menu opened");
     // Bare status bar: past the language item, and past the missing-fonts item after it when the
-    // document's fonts aren't installed (Aptos Display for Heading 1, on most machines without
-    // Office), however many there are.
+    // document's fonts aren't installed, however many there are.
     let right = h.query_by_label_contains(" not installed").map_or(lang.max.x, |n| n.rect().max.x);
     let elsewhere = egui::pos2(right + 40.0, lang.center().y);
     for pressed in [true, false] {
@@ -3680,6 +3649,32 @@ fn navigation_pane_visibility_survives_restart() {
     assert!(!old.session.view.nav_pane, "no saved value: closed");
 }
 
+/// #8812: the Numerals choice (File › Options › Advanced) is the one in use at the next launch, a
+/// new or reopened document keeps it, and settings from before it was saved, or with junk in
+/// it, start at the default.
+#[test]
+fn numerals_choice_survives_restart() {
+    use wordcraft_layout::NumeralMode;
+    let mut first = app();
+    let default = first.session.view.numeral;
+    first.run("view.numeral", json!({"value": "hindi"})).unwrap();
+    assert_ne!(first.session.view.numeral, default);
+    let saved = serde_json::to_vec(&first.prefs()).unwrap();
+
+    let mut second = app();
+    second.apply_prefs(serde_json::from_slice(&saved).unwrap());
+    assert_eq!(second.session.view.numeral, NumeralMode::Hindi, "the choice is back");
+    second.run("file.new", json!({})).unwrap();
+    assert_eq!(second.session.view.numeral, NumeralMode::Hindi, "and a new document keeps it");
+
+    for old in [r#"{"navTab": "headings"}"#, r#"{"numerals": "roman", "navPane": true}"#, r#"{"numerals": 7, "navPane": true}"#] {
+        let mut app = app();
+        app.apply_prefs(serde_json::from_str(old).unwrap());
+        assert_eq!(app.session.view.numeral, default, "{old}");
+        assert_eq!(app.session.view.nav_pane, old.contains("navPane"), "the rest of {old} still loads");
+    }
+}
+
 /// The same across windows: Check spelling as you type turned off in a second window on a document
 /// stays off when the first window's own view of it comes back, in a window on another document,
 /// back in the second window, and in the saved settings (#5740).
@@ -4322,6 +4317,123 @@ fn drawing_ink_keeps_the_view_where_it_is() {
     assert!(a.canvas.scroll_to_caret, "typing still brings the caret into view");
 }
 
+/// #10223: Undo for one ink stroke keeps the drawing in view, even when its
+/// anchor and the text caret live on different pages.
+#[test]
+fn undoing_a_pen_stroke_keeps_the_view_but_undoing_text_reveals_the_caret() {
+    let mut a = typed();
+    a.run("text.newParagraph", json!({})).unwrap();
+    a.run("insert.pageBreak", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Drawing page"})).unwrap();
+    a.run("caret.set", json!({"pos": {"story": "body", "path": [0], "off": 1}})).unwrap();
+    let caret = a.session.sel.clone();
+    for y in [300, 400] {
+        a.run("draw.stroke", json!({"page": 1, "points": [[100, y], [200, y + 20]], "tool": "pen"})).unwrap();
+    }
+    let objects = |a: &WordApp| a.session.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.objects.len()).sum::<usize>();
+    assert_eq!(objects(&a), 2);
+    a.canvas.scroll_to_caret = false;
+    a.run("edit.undo", json!({})).unwrap();
+    assert_eq!(objects(&a), 1, "one Undo removes exactly one stroke");
+    assert_eq!(a.session.sel, caret);
+    assert!(!a.canvas.scroll_to_caret, "stroke Undo must not reveal the off-page text caret");
+
+    let before = body_text(&a);
+    a.run("text.insert", json!({"text": "x"})).unwrap();
+    assert_ne!(body_text(&a), before);
+    a.canvas.scroll_to_caret = false;
+    a.run("edit.undo", json!({})).unwrap();
+    assert_eq!(body_text(&a), before);
+    assert_eq!(objects(&a), 1);
+    assert!(a.canvas.scroll_to_caret, "ordinary text Undo still requests caret reveal");
+
+    // The first stroke is still the newest edit. Clicking into page two moves the
+    // selection without adding a history step, so Undo restores the page-one caret.
+    let depth = a.session.undo_depth();
+    a.run("caret.set", json!({"page": 1, "x": 95, "y": 83})).unwrap();
+    let page = a.session.layout().caret_on(&a.session.sel.focus, a.session.page_hint).unwrap().page;
+    assert_eq!(page, 1);
+    assert_ne!(a.session.sel, caret);
+    assert_eq!(a.session.undo_depth(), depth);
+    a.canvas.scroll_to_caret = false;
+    a.run("edit.undo", json!({})).unwrap();
+    assert_eq!(objects(&a), 0, "Undo removes the remaining stroke");
+    assert_eq!(a.session.sel, caret);
+    let page = a.session.layout().caret_on(&a.session.sel.focus, a.session.page_hint).unwrap().page;
+    assert_eq!(page, 0);
+    assert!(a.canvas.scroll_to_caret, "stroke Undo must reveal a restored caret that moved");
+}
+
+/// A float anchored on page one shifts the caret's byte offset on page two when both
+/// pages share a paragraph. The viewport follows Undo only for an actual caret move.
+#[test]
+fn stroke_undo_compares_caret_positions_across_a_shared_paragraph() {
+    use egui::{Event, Key, Modifiers, PointerButton, vec2};
+    use wordcraft_doc::para::OBJ;
+
+    for move_caret in [false, true] {
+        let mut a = app();
+        a.ui.animations = crate::theme::Animations::Off;
+        a.run("text.insert", json!({"text": "First page"})).unwrap();
+        a.run("layout.break", json!({"kind": "page"})).unwrap();
+        a.run("text.insert", json!({"text": "The same paragraph ends here"})).unwrap();
+        assert_eq!(a.session.doc.body.len(), 1);
+        let saved = a.session.sel.clone();
+        assert_eq!(a.session.layout().caret(&saved.focus).unwrap().page, 1);
+        a.run("draw.pen", json!({})).unwrap();
+
+        let mut h = crate::test_harness::builder().with_size(vec2(1100.0, 750.0)).build_eframe(|_| a);
+        h.run_steps(6);
+        let ctx = h.ctx.clone();
+        h.state_mut().canvas.focus_page(&ctx);
+        h.state_mut().canvas.view.offset.1 = 0.0;
+        h.run_steps(6);
+
+        let start = canvas::page_to_screen(h.state_mut(), 0, 120.0, 255.0).unwrap();
+        let end = start + vec2(100.0, 20.0);
+        assert!(h.state().canvas.canvas_rect().unwrap().contains(end));
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.event(Event::PointerMoved(start));
+        h.step();
+        h.event(button(start, true));
+        h.step();
+        h.event(Event::PointerMoved(end));
+        h.step();
+        h.event(button(end, false));
+        h.run_steps(6);
+
+        let shifted = h.state().session.sel.focus.clone();
+        assert_eq!(shifted.path, saved.focus.path);
+        assert_eq!(shifted.off, saved.focus.off + OBJ.len_utf8());
+        assert_eq!(h.state_mut().session.layout().caret(&shifted).unwrap().page, 1);
+        assert_eq!(h.state().session.doc.para_at(&shifted).unwrap().objects.len(), 1);
+
+        if move_caret {
+            // This byte offset equals the old offset, but points to earlier text
+            // in the document that still has the stroke object.
+            h.state_mut().run("caret.set", json!({"pos": saved.focus})).unwrap();
+            assert_eq!(h.state().session.sel, saved);
+            assert_eq!(h.state_mut().session.layout().caret(&saved.focus).unwrap().page, 1);
+            h.run_steps(6);
+            h.state_mut().canvas.view.offset.1 = 0.0;
+            h.run_steps(6);
+        }
+
+        let before = h.state().canvas.view.offset.1;
+        assert!(before.abs() < 1.0, "the viewport starts on page one");
+        press(&mut h, Key::Z, Modifiers::COMMAND);
+        h.run_steps(8);
+        assert_eq!(h.state().session.sel, saved);
+        assert!(h.state().session.doc.para_at(&saved.focus).unwrap().objects.is_empty());
+        let scroll = h.state().canvas.view.offset.1 - before;
+        if move_caret {
+            assert!(scroll > 100.0, "Undo reveals the restored caret after a real move: {scroll}");
+        } else {
+            assert!(scroll.abs() < 1.0, "Undo stays on the drawing despite the changed offset: {scroll}");
+        }
+    }
+}
+
 /// #3864: Save (Ctrl+S, the Save button) jumped the view back to the caret, pages away from
 /// where the user was reading. Saving, exporting, printing and the document's properties move
 /// neither the caret nor the text, so the view stays, as in Word; opening another document
@@ -4467,6 +4579,32 @@ fn shift_f10_opens_the_context_menu_at_the_caret() {
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire");
 }
 
+#[test]
+fn context_menu_wrap_text_submenu_returns_focus_to_page() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+    for _ in 0..6 {
+        h.step();
+    }
+    h.state_mut().run("insert.shape", json!({"shape": "rect"})).unwrap();
+    h.step();
+    h.state_mut().run("ui.contextMenu", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert!(h.state().canvas.context_menu_open, "context menu opened");
+
+    h.get_by_role_and_label(Role::MenuItem, "Wrap Text").hover();
+    h.step();
+    h.step();
+    h.get_by_role_and_label(Role::MenuItemRadio, "Square").click();
+    h.step();
+    h.step();
+
+    let ctx = h.ctx.clone();
+    assert!(h.state().canvas.focused(&ctx), "page regains keyboard focus after Wrap Text submenu action");
+}
+
 /// #7673: with nothing selected the text menu greys Cut and Copy, as production did; a selection enables them.
 #[test]
 fn the_context_menu_greys_cut_and_copy_without_a_selection() {
@@ -4498,7 +4636,7 @@ fn a_drop_before_font_warm_up_is_not_lost() {
     let mut app = app();
     let path = std::env::temp_dir().join(format!("wordcraft-drop-warmup-{}.txt", std::process::id()));
     std::fs::write(&path, b"dropped text").expect("write the dropped document");
-    drop_files(&mut app, vec![DroppedFile { path: Some(path.clone()), name: "warmup.txt".into(), bytes: None }]);
+    drop_files(&mut app, vec![DroppedFile { path: Some(path.clone()), name: "warmup.txt".into(), bytes: None, handle: None }]);
     let mut h = harness(app);
     h.run_steps(4);
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).trim_end_matches(['\r', '\n']), "dropped text");
@@ -4514,7 +4652,7 @@ fn a_drop_behind_a_modal_dialog_does_nothing() {
     app.run("ui.dialog", json!({"name": "font"})).unwrap();
     let path = std::env::temp_dir().join(format!("wordcraft-drop-modal-{}.txt", std::process::id()));
     std::fs::write(&path, b"dropped text").expect("write the dropped document");
-    drop_files(&mut app, vec![DroppedFile { path: Some(path.clone()), name: "modal.txt".into(), bytes: None }]);
+    drop_files(&mut app, vec![DroppedFile { path: Some(path.clone()), name: "modal.txt".into(), bytes: None, handle: None }]);
     let mut h = harness(app);
     h.run_steps(4);
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "", "nothing opened behind the dialog");
@@ -4670,4 +4808,28 @@ fn touchpad_and_mouse_scroll_speed_scaling_and_preferences() {
     restored.apply_prefs(a.prefs());
     assert_eq!(restored.ui.touchpad_scroll_speed, ScrollSpeed::Fast);
     assert_eq!(restored.ui.scroll_speed, ScrollSpeed::Fast);
+}
+
+/// #7069: AutoSave doesn't write over a file another program changed after it was saved here: it
+/// says so in the status bar and stops until the user saves.
+#[test]
+fn autosave_leaves_a_file_another_program_changed() {
+    let dir = scratch("autosave-theirs");
+    let path = dir.join("shared.docx");
+    let mut a = typed();
+    a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    assert!(a.autosaves());
+    let theirs = wordcraft_engine::io::save_bytes("shared.docx", &wordcraft_doc::Document::from_text("Theirs")).unwrap();
+    std::fs::write(&path, &theirs).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    a.run("text.insert", json!({"text": "More "})).unwrap();
+    a.status = None;
+    a.autosave_tick(monotonic_ms() + 10_000.0);
+    assert_eq!(std::fs::read(&path).unwrap(), theirs, "their changes stay");
+    let msg = status_text(&a).unwrap_or_default().to_string();
+    assert!(msg.contains("AutoSave") && msg.contains("shared.docx"), "{msg:?}");
+    assert!(!a.autosaves(), "AutoSave stops for the file");
+    assert!(a.session.dirty);
+    let _ = std::fs::remove_dir_all(&dir);
 }
