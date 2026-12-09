@@ -762,8 +762,8 @@ pub(crate) fn page_pattern_at(
         for sx in 0..SUB {
             let dx = ((sx as f32 + 0.5) / SUB as f32 - 0.5) * 0.25;
             let dy = ((sy as f32 + 0.5) / SUB as f32 - 0.5) * 0.25;
-            let fx = (x - rect.x0() + dx).rem_euclid(TILE) / TILE;
-            let fy = (y - rect.y0() + dy).rem_euclid(TILE) / TILE;
+            let fx = (x - rect.x0() as f32 + dx).rem_euclid(TILE) / TILE;
+            let fy = (y - rect.y0() as f32 + dy).rem_euclid(TILE) / TILE;
             n += 1;
             if in_pattern_tile(&tile, fx, fy) {
                 hits += 1;

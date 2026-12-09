@@ -389,6 +389,7 @@ impl Default for RenderOptions {
             dark: false,
             dark_paper: DARK_PAPER,
             read_paper: None,
+            paper_mapped: false,
         }
     }
 }
