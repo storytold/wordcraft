@@ -663,7 +663,8 @@ fn recent_row(ui: &mut Ui, form: &mut SymbolForm, dark: bool) -> bool {
             .show_items(ui, &source, &mut |r, _| {
                 let ch = r.ch.chars().next().unwrap_or(' ');
                 let font = r.font.clone();
-                Tile::new(r.ch.clone()).thumb(ThumbAspect::SQUARE, move |cx, rect| paint_glyph(cx, rect, ch, &font, dark))
+                let tip = crate::ribbon::insert::symbol_tip(&r.ch, &font);
+                Tile::new(r.ch.clone()).thumb(ThumbAspect::SQUARE, move |cx, rect| paint_glyph(cx, rect, ch, &font, dark)).tooltip(tip)
             })
             .response
             .events;
@@ -721,7 +722,9 @@ fn glyph_grid(ui: &mut Ui, form: &mut SymbolForm, dark: bool) -> bool {
         grid.show_items(ui, &source, &mut |at, _| {
             let ch = chars.get(*at).copied().unwrap_or(' ');
             let font = font.clone();
-            Tile::new(ch.to_string()).thumb(ThumbAspect::SQUARE, move |cx, rect| paint_glyph(cx, rect, ch, &font, dark))
+            let ch_str = ch.to_string();
+            let tip = crate::ribbon::insert::symbol_tip(&ch_str, &font);
+            Tile::new(ch_str).thumb(ThumbAspect::SQUARE, move |cx, rect| paint_glyph(cx, rect, ch, &font, dark)).tooltip(tip)
         })
         .response
         .events

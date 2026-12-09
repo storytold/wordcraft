@@ -735,6 +735,15 @@ impl DocLayout {
         items_of(p, story).filter(|it| matches!(it, Placed::Lines { story: s, path: q, .. } if *s == story && q == path)).map(|it| (pi, it)).collect()
     }
 
+    /// The formatting the paragraph at `pos` is laid out with. Unlike the styles' own answer it has the list
+    /// level's indents, indents given in characters as points and, in an ODF document, the padding beside the text.
+    pub fn para_props_at(&self, pos: &Pos, page_hint: usize) -> Option<&wordcraft_doc::resolve::ResolvedPara> {
+        self.pieces(pos.story, &pos.path, page_hint).into_iter().find_map(|(_, it)| match it {
+            Placed::Lines { para, .. } => Some(&para.rp),
+            _ => None,
+        })
+    }
+
     /// Caret geometry for a position.
     pub fn caret(&self, pos: &Pos) -> Option<Caret> {
         self.caret_on(pos, 0)

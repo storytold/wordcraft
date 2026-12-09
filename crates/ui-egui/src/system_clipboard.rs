@@ -47,37 +47,9 @@ fn read_markup(clip: &ClipboardHandle, mime: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&flavor.data).into_owned()).filter(|t| !t.trim().is_empty())
 }
 
-/// The image URLs in a srcset, following its candidate URL and descriptor syntax.
-///
-/// A candidate URL ends at ASCII whitespace, as that syntax says; any other space is part of the
-/// URL (#8940).
-fn srcset_urls(srcset: &str) -> impl Iterator<Item = &str> {
-    let mut rest = srcset;
-    std::iter::from_fn(move || {
-        loop {
-            rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
-            if rest.is_empty() {
-                return None;
-            }
-            let end = rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len());
-            let (raw_url, tail) = rest.split_at(end);
-            let url = raw_url.trim_end_matches(',');
-            rest = tail;
-            if url.is_empty() {
-                continue;
-            }
-            if !raw_url.ends_with(',') {
-                let descriptor_end = rest.find(',').unwrap_or(rest.len());
-                rest = if descriptor_end < rest.len() { &rest[descriptor_end + 1..] } else { "" };
-            }
-            return Some(url);
-        }
-    })
-}
-
 /// A browser image copy can carry a source address or the image's alt text alongside the bitmap.
 fn single_image_offer(html: &str, text: Option<&str>) -> bool {
-    use craft_html::{Lexer, Token, unescape};
+    use craft_html::{Lexer, Token, srcset_urls, unescape};
     use wordcraft_engine::cmd::paste::html_fragment;
 
     let fragment = html_fragment(html);
@@ -610,6 +582,8 @@ mod tests {
     /// URL, and a candidate that starts with one is read instead of looped over forever (#8940).
     #[test]
     fn srcset_candidate_urls_end_at_ascii_whitespace() {
+        use craft_html::srcset_urls;
+
         // A candidate that starts with a non-breaking space used to spin in the parser forever, so
         // the reading happens on its own thread and the test waits for it.
         let urls = |srcset: &str| {
