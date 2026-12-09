@@ -80,8 +80,8 @@ pub struct ResolvedChar {
     pub italic_cs: bool,
 }
 
-impl ResolvedChar {
-    fn from(c: &CharProps) -> ResolvedChar {
+impl From<&CharProps> for ResolvedChar {
+    fn from(c: &CharProps) -> Self {
         ResolvedChar {
             // A symbol character is shown in its own font (`w:sym`), whatever the run's font.
             font: c.shown_font().map(str::to_string).unwrap_or_else(|| crate::styles::BODY_FONT.to_string()),
@@ -132,6 +132,9 @@ impl ResolvedChar {
             italic_cs: c.italic_cs.or(c.italic.filter(|_| c.cs != Some(true))).unwrap_or(false),
         }
     }
+}
+
+impl ResolvedChar {
     /// The formatting complex-script text in this run is drawn with: the complex-script font,
     /// size, bold and italic in place of the others (Word formats Arabic, Persian and Hebrew
     /// characters, and every character of an `rtl`/`cs` run, this way).

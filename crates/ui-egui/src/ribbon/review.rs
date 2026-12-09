@@ -123,9 +123,7 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         SplitButton::<u8>::command(
             CommandRef::new("review.accept"),
             SplitMenu::Body(Box::new(|ui, _| {
-                MenuItem::command(CommandRef::with_params("review.accept", json!({"next": true})))
-                    .label(tl!("Accept and Move to Next").to_string())
-                    .show(ui);
+                MenuItem::command(CommandRef::new("review.acceptAndNext")).label(tl!("Accept and Move to Next").to_string()).show(ui);
                 MenuItem::command(CommandRef::with_params("review.accept", json!({}))).label(tl!("Accept This Change").to_string()).show(ui);
                 MenuItem::command(CommandRef::new("review.acceptAll")).label(tl!("Accept All Changes").to_string()).show(ui);
                 MenuItem::command(CommandRef::with_params("review.acceptAll", json!({"stopTracking": true})))
@@ -140,9 +138,7 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         SplitButton::<u8>::command(
             CommandRef::new("review.reject"),
             SplitMenu::Body(Box::new(|ui, _| {
-                MenuItem::command(CommandRef::with_params("review.reject", json!({"next": true})))
-                    .label(tl!("Reject and Move to Next").to_string())
-                    .show(ui);
+                MenuItem::command(CommandRef::new("review.rejectAndNext")).label(tl!("Reject and Move to Next").to_string()).show(ui);
                 MenuItem::command(CommandRef::with_params("review.reject", json!({}))).label(tl!("Reject Change").to_string()).show(ui);
                 MenuItem::command(CommandRef::new("review.rejectAll")).label(tl!("Reject All Changes").to_string()).show(ui);
                 MenuItem::command(CommandRef::with_params("review.rejectAll", json!({"stopTracking": true})))

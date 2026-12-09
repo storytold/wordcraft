@@ -249,6 +249,23 @@ mod tests {
     }
 
     #[test]
+    fn symbol_font_chars_map_to_unicode() {
+        assert_eq!(symbol_char("Symbol", '\u{F0B7}'), Some('\u{2022}'));
+        assert_eq!(symbol_char("symbol", '\u{F0B7}'), Some('\u{2022}'));
+        assert_eq!(symbol_char("Wingdings", '\u{F0A7}'), Some('\u{25AA}'));
+        // The same code stored bare, as Microsoft's own specification documents do.
+        assert_eq!(symbol_char("Wingdings", '\u{A7}'), Some('\u{25AA}'));
+        assert_eq!(symbol_char("Symbol", '\u{B7}'), Some('\u{2022}'));
+        assert_eq!(symbol_char("Calibri", '\u{A7}'), None, "only symbol fonts");
+        assert_eq!(symbol_char("Wingdings", '\u{100}'), None);
+        assert_eq!(symbol_char("Wingdings", '\u{F0D8}'), Some('\u{2B9A}'));
+        // Same code, other font; unknown codes; ordinary characters.
+        assert_eq!(symbol_char("Arial", '\u{F0B7}'), None);
+        assert_eq!(symbol_char("Symbol", '\u{F041}'), Some('\u{391}'));
+        assert_eq!(symbol_char("Symbol", '\u{10FFFF}'), None);
+    }
+
+    #[test]
     fn pcl6_symbol_encoding() {
         for family in ["Symbol (PCL6)", " symbol (pcl6) "] {
             assert!(is_symbol_font(family));

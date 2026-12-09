@@ -12,9 +12,15 @@ use super::{
 /// markup area with the comment balloons. Page references in the body show their bookmarks'
 /// pages, as Word's export fills them in.
 pub fn export(doc: &Document, opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
+    export_and_layout(doc, opts).map(|(bytes, _)| bytes)
+}
+
+/// Write the PDF and return the layout used to draw it.
+pub fn export_and_layout(doc: &Document, opts: &PdfOptions) -> Result<(Vec<u8>, DocLayout), PdfError> {
     write::guard(|| {
         let lay = layout(doc, &mut LayoutCache::new(), &opts.layout_options());
-        export_layout_inner(doc, &lay, opts)
+        let bytes = export_layout_inner(doc, &lay, opts)?;
+        Ok((bytes, lay))
     })
 }
 

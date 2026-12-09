@@ -93,11 +93,13 @@ fn the_old_window_entry_reaches_the_restore_store() {
 #[test]
 fn a_setting_changed_by_command_survives_a_restart() {
     type Check = fn(&WordApp) -> bool;
-    let rows: [(&str, serde_json::Value, Check); 4] = [
+    let rows: [(&str, serde_json::Value, Check); 5] = [
         ("ui.alignmentGuides", json!({"value": false}), |a| !a.ui.alignment_guides),
         ("ui.interfaceSize", json!({"percent": 150}), |a| a.ui.interface_size.percent() == Some(150)),
         ("ui.theme", json!({"value": "Dark"}), |a| a.ui.theme == crate::theme::Appearance::Dark),
         ("file.options", json!({"initials": "VK"}), |a| a.session.initials == "VK"),
+        // #8812: File › Options › Advanced › Numerals.
+        ("view.numeral", json!({"value": "hindi"}), |a| a.session.view.numeral == wordcraft_layout::NumeralMode::Hindi),
     ];
     for (n, (command, params, check)) in rows.into_iter().enumerate() {
         let dir = store_dir(&format!("row{n}"));
@@ -251,10 +253,7 @@ fn recent_paths_inside_home_contract_and_expand() {
     assert_eq!(super::expand_recent_path_with("~/Docs/test.docx", None), "~/Docs/test.docx");
 
     // Round-trip through WordApp::prefs / apply_prefs using the process home directory.
-    let real_home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
-        .map(std::path::PathBuf::from);
+    let real_home = super::home_dir();
     if let Some(real_home) = real_home {
         let doc = real_home.join("WordCraftSyncTest").join("notes.docx");
         let doc_str = doc.to_string_lossy().into_owned();

@@ -306,7 +306,7 @@ fn controls(tab: &str) -> Vec<Control> {
             m("Theme Fonts", "design.themeFonts"),
             m("Paragraph Spacing", "design.paragraphSpacing"),
             c("Effects", "design.effects"),
-            c("Set as Default", "design.setDefault"),
+            d("Set as Default", "designSetDefault"),
             m("Watermark", "design.watermark"),
             m("Page Color", "design.pageColor"),
             m("Page Borders", "design.pageBorders"),
@@ -590,12 +590,18 @@ pub(crate) fn show(ui: &mut Ui, app: &mut WordApp, ribbon: &RibbonOutput<String>
     if let Some(tab) = out.tab.as_deref().and_then(tab_of_badge) {
         let _ = app.run("ui.tab", serde_json::json!({ "tab": tab }));
     }
-    if let Some(pending) = &out.pending {
+    if let Some(pending) = &out.pending
+        && should_show_legacy_hint(pending, sequences)
+    {
         // With no ribbon showing (Focus, Full Screen View) the hint hangs under the screen bar.
         if let Some(anchor) = ribbon.tabs.or(screen_bar) {
             legacy_hint(ui, pending, anchor);
         }
     }
+}
+
+fn should_show_legacy_hint(pending: &str, sequences: &[(&str, CommandRef)]) -> bool {
+    sequences.iter().any(|(keys, _)| keys.starts_with(pending))
 }
 
 /// The hint under `anchor` while a legacy menu key sequence waits for its next letter.

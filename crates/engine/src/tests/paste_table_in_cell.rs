@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use wordcraft_doc::edit::Fragment;
-use wordcraft_doc::{Block, Cell, Document, Paragraph, Path, Pos, StoryRef, Table, para_block};
+use wordcraft_doc::{Block, Cell, Document, InlineObject, Paragraph, Path, Pos, StoryRef, Table, para_block};
 
 use crate::cmd::table::cell_text;
 use crate::{Selection, Session};
@@ -31,7 +31,7 @@ fn dest(row: usize, col: usize) -> Session {
 }
 
 fn copy(s: &mut Session, t: Table) {
-    s.clipboard = Some(Fragment { blocks: vec![Block::Table(t)], ..Default::default() });
+    s.clipboard = Some(Fragment::new(vec![Block::Table(t)], Default::default(), Default::default()));
 }
 
 fn paste(s: &mut Session) {
@@ -103,6 +103,60 @@ fn plain_text_paste_still_replaces_a_cell_rectangle() {
     crate::cmd::table::extend_selection(&mut s, Pos::new(StoryRef::Body, Path(vec![0, 1, 1, 0]), 0));
     s.run("edit.paste", &json!({"text": "replacement"})).unwrap();
     assert_eq!(grid(t0(&s)), rows(&["replacement,,d13", ",,d23", "d31,d32,d33"]));
+}
+
+#[test]
+fn cells_with_an_inline_picture_overwrite_the_destination_and_adopt_its_media() {
+    let mut source = Document::new();
+    let picture = super::tiny_png();
+    let key = source.add_media(picture.clone(), "png");
+    let mut para = Paragraph::new();
+    para.insert_object(
+        0,
+        InlineObject::Image {
+            media: key.clone(),
+            w: 24.0,
+            h: 24.0,
+            alt: "A test picture".into(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        },
+        &Default::default(),
+    )
+    .unwrap();
+    let mut t = table("s", 1, 2);
+    t.rows[0].cells[0].blocks = vec![para_block(para)];
+    source.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+    let fragment = source.copy_table_cells(StoryRef::Body, &Path::top(0), (0, 0), (0, 1)).unwrap();
+
+    for selected in [false, true] {
+        let mut s = dest(0, 1);
+        if selected {
+            crate::cmd::table::extend_selection(&mut s, Pos::new(StoryRef::Body, Path(vec![0, 0, 2, 0]), 0));
+        }
+        let conflicting_bytes = vec![1, 2, 3];
+        s.doc.media.insert(key.clone(), Arc::new(conflicting_bytes.clone()));
+        let original_props = t0(&s).rows[0].cells[1].props.clone();
+        s.clipboard = Some(fragment.clone());
+
+        paste(&mut s);
+
+        let t = t0(&s);
+        assert!(!nested(t));
+        assert_eq!(t.rows[0].cells.len(), 3);
+        assert_eq!(t.rows[0].cells[1].props, original_props);
+        assert_eq!(cell_text(&t.rows[0].cells[0]), "d11");
+        assert_eq!(cell_text(&t.rows[0].cells[2]), "s12");
+        let image_para = t.rows[0].cells[1].blocks[0].as_para().unwrap();
+        let [InlineObject::Image { media, .. }] = image_para.objects.as_slice() else {
+            panic!("the first pasted cell should contain an inline picture");
+        };
+        assert_ne!(media, &key);
+        assert_eq!(s.doc.media[media].as_slice(), picture);
+        assert_eq!(s.doc.media[&key].as_slice(), conflicting_bytes);
+    }
 }
 
 #[test]
@@ -338,10 +392,11 @@ fn hostile_shapes_never_panic() {
 #[test]
 fn a_copied_table_with_empty_paragraphs_around_it_is_laid_over_the_cells_too() {
     let mut s = dest(1, 0);
-    s.clipboard = Some(Fragment {
-        blocks: vec![Block::Para(Paragraph::new()), Block::Table(table("s", 1, 3)), Block::Para(Paragraph::new())],
-        ..Default::default()
-    });
+    s.clipboard = Some(Fragment::new(
+        vec![Block::Para(Paragraph::new()), Block::Table(table("s", 1, 3)), Block::Para(Paragraph::new())],
+        Default::default(),
+        Default::default(),
+    ));
     paste(&mut s);
     assert_eq!(grid(t0(&s)), rows(&["d11,d12,d13", "s11,s12,s13", "d21,d22,d23", "d31,d32,d33"]));
 }

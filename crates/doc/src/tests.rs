@@ -599,6 +599,38 @@ fn adopting_relinks_lists_in_deeply_nested_tables() {
 }
 
 #[test]
+fn adopting_a_table_keeps_the_author_of_a_merge_in_earlier_cell_formatting() {
+    use crate::props::{CellMergeChange, CellProps, MergeMark, PropChange};
+
+    let revision = |author| Revision::new(RevisionKind::Format, author, "");
+    let mut target = Document::new();
+    target.revisions.push(revision("Destination editor"));
+    let mut source = Document::new();
+    source.revisions = vec![revision("Merge editor"), revision("First formatter"), revision("Last formatter")];
+
+    let merge = CellMergeChange { rev: 0, v_merge: Some(MergeMark::Restart), v_merge_orig: None };
+    let earliest = CellProps { merge_change: Some(merge), ..Default::default() };
+    let previous = CellProps {
+        fmt_change: PropChange::boxed(1, earliest),
+        merge_change: Some(CellMergeChange { rev: 3, ..merge }), // Missing from the source revision table.
+        ..Default::default()
+    };
+    let mut table = Table::new(1, 1, 100.0);
+    table.rows[0].cells[0].props.fmt_change = PropChange::boxed(2, previous);
+    source.body = vec![Arc::new(Block::Table(table))];
+
+    let pasted = target.adopt(source);
+    let Some(Block::Table(table)) = pasted.blocks.first() else { panic!("expected the pasted table") };
+    let current = table.rows[0].cells[0].props.fmt_change.as_ref().unwrap();
+    let previous = current.old.fmt_change.as_ref().unwrap();
+    let pasted_merge = previous.old.merge_change.unwrap();
+    assert_eq!(target.revisions[pasted_merge.rev as usize].author, "Merge editor");
+    assert_eq!(pasted_merge.v_merge, merge.v_merge);
+    assert_eq!(target.revisions[previous.rev as usize].author, "First formatter");
+    assert!(current.old.merge_change.is_none(), "a missing source revision must not bind to a different change");
+}
+
+#[test]
 fn text_boxes_shown_from_deeply_nested_tables_are_kept() {
     // #1339: the paragraph walk stopped 16 tables down, so a box shown only from deeper was taken
     // for unshown and the next edit pruned its story.
@@ -959,6 +991,25 @@ fn normalize_runs_reconciles_objects_with_markers() {
     // Deleting the first marker keeps B on the second.
     p.delete(1, 4).unwrap();
     assert_eq!(p.objects, vec![fs("B")]);
+
+    let mut d = build();
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.objects.push(fs("Surplus"));
+    p.runs[0].len = 1;
+    d.footnote_separators.continuation_notice = Some(d.body.clone());
+    d.endnote_separators.separator = Some(d.body.clone());
+    d.glossary.push(BuildingBlock { name: "Quick Parts example".into(), blocks: d.body.clone(), ..Default::default() });
+    d.normalize_runs();
+    for (name, blocks) in [
+        ("footnote continuation notice", d.footnote_separators.continuation_notice.as_ref().unwrap()),
+        ("endnote separator", d.endnote_separators.separator.as_ref().unwrap()),
+        ("Quick Parts entry", &d.glossary[0].blocks),
+    ] {
+        edit::each_para(&blocks[0], 0, &mut |p| {
+            assert_eq!(p.objects, vec![fs("A"), fs("B")], "{name} drops the surplus object");
+            assert_eq!(p.runs.iter().map(|r| r.len).sum::<usize>(), p.text.len(), "{name} repairs its runs");
+        });
+    }
     // The cost is linear: the markers and runs `reconcile_objects` walks (`crate::work`), not a
     // timing. 8x the unmatched markers cost about 8x the steps, far more if each removal rescans.
     let reconcile = |extra: usize| {

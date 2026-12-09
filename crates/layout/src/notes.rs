@@ -210,23 +210,49 @@ impl NoteBox {
         cuts
     }
 
-    /// Whether widow/orphan control in the note's paragraphs forbids splitting at `cut`: a
-    /// paragraph's first line alone above it (an orphan) or its last line alone below it (a
-    /// widow), as in Word for Mac 16.114.4.
-    pub(crate) fn breaks_widow_control(&self, cut: f32) -> bool {
-        self.items.iter().filter(|it| self.splittable(it)).any(|it| {
-            let Placed::Lines { para, l0, l1, y, .. } = it else { return false };
-            let Some(first) = para.lines.get(*l0) else { return false };
-            let ends_at = |k: usize| para.lines.get(k).is_some_and(|l| (y + l.top - first.top + l.height - cut).abs() < 0.01);
-            let n = para.lines.len();
-            para.rp.widow_control && n >= 2 && ((*l0 == 0 && *l1 >= 2 && ends_at(0)) || (*l1 == n && ends_at(n - 2)))
-        })
-    }
-
     /// Where the note may be split with its paragraphs' widow/orphan control kept, ascending.
     pub(crate) fn kept_cuts(&self) -> Vec<f32> {
         let mut cuts = self.cuts();
-        cuts.retain(|&c| !self.breaks_widow_control(c));
+        if cuts.is_empty() {
+            return cuts;
+        }
+        // Collect the first and penultimate line bottoms that would leave an orphan or
+        // widow. A continued fragment can still have the paragraph's last line.
+        let mut forbidden = Vec::new();
+        for it in self.items.iter().filter(|it| self.splittable(it)) {
+            let Placed::Lines { para, l0, l1, y, .. } = it else { continue };
+            let n = para.lines.len();
+            if !para.rp.widow_control || n < 2 {
+                continue;
+            }
+            let Some(first) = para.lines.get(*l0) else { continue };
+            let line_bottom = |k: usize| para.lines.get(k).map(|l| y + l.top - first.top + l.height);
+            if *l0 == 0 && *l1 >= 2 {
+                forbidden.extend(line_bottom(0));
+            }
+            if *l1 == n {
+                forbidden.extend(line_bottom(n - 2));
+            }
+        }
+        // Non-finite bottoms cannot be within the cut tolerance.
+        forbidden.retain(|end| end.is_finite());
+        if forbidden.is_empty() {
+            return cuts;
+        }
+        forbidden.sort_by(f32::total_cmp);
+        let mut next = 0;
+        cuts.retain(|&cut| {
+            while let Some(&end) = forbidden.get(next) {
+                if (end - cut).abs() < 0.01 {
+                    return false;
+                }
+                if end >= cut {
+                    break;
+                }
+                next += 1;
+            }
+            true
+        });
         cuts
     }
 

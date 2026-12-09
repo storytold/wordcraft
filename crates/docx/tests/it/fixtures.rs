@@ -3987,6 +3987,29 @@ fn bidi_theme_slots_follow_the_theme_font_language() {
     }
 }
 
+/// #8903: `w:settings/w:themeFontLang/@w:eastAsia` populates `Settings::theme_ea_script` when
+/// it resolves to an East Asian script (`Hans`, `Hant`, `Jpan`, `Hang`), and leaves it `None`
+/// for non-East-Asian languages or when omitted.
+#[test]
+fn east_asian_theme_script_is_populated_from_theme_font_lang() {
+    let cases = [
+        (Some(r#"w:eastAsia="zh-CN""#), Some("Hans")),
+        (Some(r#"w:eastAsia="zh-TW""#), Some("Hant")),
+        (Some(r#"w:eastAsia="zh-Hant-CN""#), Some("Hant")),
+        (Some(r#"w:eastAsia="ja-JP""#), Some("Jpan")),
+        (Some(r#"w:eastAsia="ko-KR""#), Some("Hang")),
+        (Some(r#"w:eastAsia="en-US""#), None),
+        (None, None),
+    ];
+    let rels = [("rId7", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings", "settings.xml")];
+    for (lang, expected) in cases {
+        let font_lang = lang.map(|l| format!("<w:themeFontLang {l}/>")).unwrap_or_default();
+        let settings = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings {W_NS}>{font_lang}</w:settings>"#);
+        let d = wordcraft_docx::read(&docx("<w:p><w:r><w:t>x</w:t></w:r></w:p>", &rels, &[("word/settings.xml", settings.as_str())])).unwrap();
+        assert_eq!(d.settings.theme_ea_script.as_deref(), expected, "lang={lang:?}");
+    }
+}
+
 /// A `w:rFonts` fallback list longer than the reader keeps is cut at the last complete family
 /// within the bound, so the family a real list would pick survives while a hostile list cannot
 /// cost its whole length in every piece of text drawn in it.

@@ -173,6 +173,12 @@ pub struct Exclusion {
     pub side: WrapText,
     /// A floating table counts a line touching its top as overlapping; shapes do not (#3977).
     pub table: bool,
+    /// Tight and Through wrapping: before Word 2013 layout text goes in a narrower gap beside
+    /// it (#6316).
+    pub tight: bool,
+    /// A paragraph continuing after a hidden paragraph mark (`Joint::fit`): keeps the 20pt minimum
+    /// span rather than the 18pt floating-object minimum (#9160).
+    pub joint: bool,
 }
 
 impl Exclusion {

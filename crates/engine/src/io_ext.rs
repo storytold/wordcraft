@@ -88,14 +88,62 @@ pub fn save(ext: &str, doc: &Document, opts: &crate::io::ExportOptions) -> Optio
         "xml" if opts.word2003 => Some(wordcraft_docx::write_wordml2003(doc).map_err(|e| e.to_string())),
         "xml" => Some(wordcraft_docx::write_flat(doc).map_err(|e| e.to_string())),
         "png" => Some(render_png(doc, 0, 2.0, opts)),
-        "pdf" => {
-            // Output shows the fields Word fills in as it prints (see `output_fields`).
-            let out = crate::cmd::references::output_fields(doc);
-            let doc = out.as_ref().unwrap_or(doc);
-            Some(crate::strict::export_pdf(doc, opts))
+        "pdf" => Some(export_pdf(doc, opts, |_| {})),
+        "htm" | "html" | "xhtml" | "rtf" => {
+            let with_pictures = with_chart_pictures(doc);
+            wordcraft_formats::export_with(ext, &with_pictures, &wordcraft_formats::ExportOptions { comments: opts.markup && opts.comments })
         }
         other => wordcraft_formats::export_with(other, doc, &wordcraft_formats::ExportOptions { comments: opts.markup && opts.comments }),
     }
+}
+
+/// Export an appearance of charts to formats that write images but cannot write editable charts.
+fn with_chart_pictures(doc: &Document) -> Document {
+    use wordcraft_doc::graphic::GraphicKind;
+    use wordcraft_doc::para::InlineObject;
+
+    let mut output = doc.clone();
+    let mut media = Document::new();
+    media.media = std::mem::take(&mut output.media);
+    let visible_chart = |o: &InlineObject| {
+        matches!(o, InlineObject::Graphic { graphic, w, h, float, .. }
+            if graphic.kind == GraphicKind::Chart && !graphic.items.is_empty() && !float.hidden
+                && w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
+    };
+    output.objects_mut(&visible_chart, &mut |obj| {
+        let InlineObject::Graphic { w, h, alt, float, graphic } = obj else { return };
+        let area = wordcraft_geom::Rect::new(0.0, 0.0, *w, *h);
+        let items = wordcraft_layout::display::graphic_draws(doc, graphic, area, 1.0);
+        // Keep high-resolution appearances for common chart sizes and cap large rasters.
+        let scale = 2.0_f32.min(1024.0 / w.max(*h));
+        let png = wordcraft_render::render_items(doc, &items, area, scale, &Default::default()).to_png();
+        if !png.is_empty() {
+            *obj = InlineObject::Image {
+                media: media.add_media(png, "png"),
+                w: *w,
+                h: *h,
+                alt: alt.clone(),
+                float: float.clone(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            };
+        }
+    });
+    output.media = media.media;
+    output
+}
+
+/// Write the PDF and let the caller inspect its rendered layout.
+pub(crate) fn export_pdf(
+    doc: &Document,
+    opts: &crate::io::ExportOptions,
+    inspect: impl FnOnce(&wordcraft_layout::DocLayout),
+) -> Result<Vec<u8>, String> {
+    // Output shows the fields Word fills in as it prints.
+    let out = crate::cmd::references::output_fields(doc);
+    let doc = out.as_ref().unwrap_or(doc);
+    crate::strict::export_pdf(&pdf_document(doc), opts, inspect)
 }
 
 /// A UTC date and time (a `Z` or an offset) as Word writes `w:date`: the wall-clock time in the
@@ -140,6 +188,23 @@ pub fn render_png(doc: &Document, page: usize, scale: f32, opts: &crate::io::Exp
     }
     let img = wordcraft_render::render_page(doc, p, scale, &page_image_options(opts));
     Ok(img.to_png())
+}
+
+/// Supply an absent or unreadable PDF creation date without changing the document or advancing
+/// its revision. This covers direct exports and web downloads, which do not pass through
+/// `stamp_save`.
+///
+/// Unreadable, not only absent: the DOCX reader takes `core.created` as it finds it, so a file can
+/// arrive carrying something like `not-a-date`. The PDF writer cannot put that in a document and
+/// falls back to the clock, which is the one thing a pinned date is meant to stop -- so the
+/// question asked here is the writer's own (`reads_as_date`), not whether the string is empty
+/// (noted in review).
+pub(crate) fn pdf_document(doc: &Document) -> std::borrow::Cow<'_, Document> {
+    let mut output = std::borrow::Cow::Borrowed(doc);
+    if !wordcraft_pdf::reads_as_date(&doc.core.created) {
+        output.to_mut().core.created = crate::cmd::saved_iso();
+    }
+    output
 }
 
 #[cfg(test)]

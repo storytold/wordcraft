@@ -239,6 +239,21 @@ pub fn parse_number(text: &str, lang: Option<&str>) -> Option<f64> {
         let x = if negative { -x.abs() } else { x };
         return x.is_finite().then_some(x);
     }
+    // The legacy fallback accepts point decimals and exponents. A comma there must still be
+    // valid thousands grouping in the mantissa, not a character to discard from any number.
+    if t.contains(',') {
+        let (mantissa, exponent) = t.split_once(['e', 'E']).unwrap_or((t, ""));
+        if exponent.contains(',') {
+            return None;
+        }
+        // A sign may come before the `৳` (`-৳1,234`), which the locale parser doesn't know.
+        let mantissa = mantissa.trim();
+        let mantissa = mantissa.strip_prefix(['-', '+']).unwrap_or(mantissa);
+        let mantissa = mantissa.trim_matches(|c: char| c == '৳' || c.is_whitespace());
+        if wordcraft_doc::locale_number::parse_number(mantissa, None).is_none() && !lakh_grouped(mantissa) {
+            return None;
+        }
+    }
     let cleaned: String = t.chars().filter(|c| !matches!(c, ',' | '$' | '€' | '£' | '¥' | '৳' | '%') && !c.is_whitespace()).collect();
     if cleaned.is_empty() || !cleaned.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')) {
         return None;
@@ -246,6 +261,26 @@ pub fn parse_number(text: &str, lang: Option<&str>) -> Option<f64> {
     let x = cleaned.parse::<f64>().ok()?;
     let x = if negative { -x } else { x };
     x.is_finite().then_some(x)
+}
+
+/// Whether `s` is grouped the Indian and Bangladeshi way (`1,23,456.50`): a last group of three
+/// digits, every earlier one of two and the first of one or two, then an optional point decimal.
+fn lakh_grouped(s: &str) -> bool {
+    let s = s.trim_matches(|c: char| matches!(c, '$' | '€' | '£' | '¥' | '৳' | '%') || c.is_whitespace());
+    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
+    let digits = |g: &str, n: usize| g.len() == n && g.bytes().all(|b| b.is_ascii_digit());
+    let mut groups = int.rsplit(',');
+    if !groups.next().is_some_and(|g| digits(g, 3)) {
+        return false;
+    }
+    let earlier: Vec<&str> = groups.collect();
+    let Some((first, middle)) = earlier.split_last() else {
+        return false;
+    };
+    (digits(first, 1) || digits(first, 2))
+        && !first.starts_with('0')
+        && middle.iter().all(|g| digits(g, 2))
+        && frac.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The number in a cell, if its text is one.
@@ -919,6 +954,26 @@ mod tests {
         assert!(ev(&t, 1, 0, "=A1 A1").is_err());
         assert!(ev(&t, 1, 0, "=A1:").is_err());
         assert!(ev(&t, 1, 0, &format!("={}", "(".repeat(64))).is_err(), "deep nesting is refused");
+    }
+
+    #[test]
+    fn the_legacy_number_fallback_checks_comma_grouping() {
+        let en = Some("en-US");
+        let de = Some("de-DE");
+        for malformed in ["1,5", "190,00", "1,2,3", "1.234,50", "0,125", "1,2 34", "1,25e3", "1e1,5"] {
+            assert_eq!(parse_number(malformed, en), None, "{malformed}");
+        }
+        assert_eq!(parse_number("1,234", en), Some(1234.0));
+        assert_eq!(parse_number("1,234.50", de), Some(1234.5), "the valid point-decimal fallback");
+        assert_eq!(parse_number("1,234e2", en), Some(123400.0), "valid grouping before an exponent");
+        assert_eq!(parse_number("৳1,234", en), Some(1234.0), "legacy currency prefix");
+        assert_eq!(parse_number("-৳1,234", en), Some(-1234.0), "a sign before the legacy currency prefix");
+        assert_eq!(parse_number("1,23,456", Some("en-IN")), Some(123456.0), "lakh grouping");
+        assert_eq!(parse_number("৳12,34,567.50", en), Some(1234567.5), "lakh grouping after the taka sign");
+        assert_eq!(parse_number("1,2,345", en), None, "a lakh group needs two digits");
+        assert_eq!(parse_number("1,5", de), Some(1.5));
+        assert_eq!(parse_number("190,00", de), Some(190.0));
+        assert_eq!(parse_number("1,234", de), Some(1.234));
     }
 
     #[test]

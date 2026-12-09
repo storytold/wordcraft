@@ -63,6 +63,8 @@ impl Slot {
             obj_d,
             dot: false,
             kern: 0.0,
+            metric_notice: 0,
+            substituted_mask: 0,
         }
     }
 }
@@ -77,6 +79,7 @@ struct Shaped<'a> {
     drop_cap_w: f32,
     maths: Vec<(usize, Arc<crate::math::MathLayout>)>,
     check_boxes: Vec<usize>,
+    text_objects: Vec<usize>,
     enclosures: Vec<(usize, Enclosed)>,
     rubies: Vec<RubyLayout>,
     displays: Vec<(usize, wordcraft_doc::math::MathJc)>,
@@ -115,6 +118,13 @@ fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
         rp.set_char_unit(doc.styles.resolve_char_in(p.props.style.as_deref(), env.table.map(|t| &t.chr), &p.mark).size);
     }
     list_indents(&mut rp, p, env);
+    // An empty paragraph that ends a section shows no shading and no borders, whether the next
+    // section is continuous or starts a new page; one with text shows both, as does any other
+    // empty paragraph (measured in Word for Windows, #3975).
+    if p.section.is_some() && p.text.is_empty() {
+        rp.shading = None;
+        rp.borders = None;
+    }
     // ODF (XSL's box model): padding takes room whether or not a side has a border.
     if doc.settings.odf.is_some() {
         odf_padding(&mut rp);
@@ -192,6 +202,7 @@ impl<'a> Shaped<'a> {
             drop_cap_w: 0.0,
             maths: Vec::new(),
             check_boxes: Vec::new(),
+            text_objects: Vec::new(),
             enclosures: Vec::new(),
             rubies: Vec::new(),
             displays: Vec::new(),
@@ -416,6 +427,11 @@ impl<'a> Shaped<'a> {
             // makes a 30 pt line); `obj_h` is then negative. Word's positions run to 1584 pt.
             let raise = if raise.is_finite() { raise.clamp(-1584.0, 1584.0) } else { 0.0 };
             self.b.clusters.push(slot.cluster(ClKind::Object(k), w * s + el + er + 2.0 * px, (tall + raise, -raise)));
+            if let InlineObject::Shape { kind, story, .. } = o
+                && (*kind == wordcraft_doc::para::ShapeKind::TextBox || story.is_some())
+            {
+                self.text_objects.push(k);
+            }
         } else {
             self.push(slot, ClKind::Object(k), 0.0, 0.0);
         }
@@ -594,7 +610,9 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
         }
         x += c.adv;
     }
-    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x })
+    let metric_notice = b.merge_metric_notices(cl.clusters.iter().map(|cluster| cluster.metric_notice));
+    let substituted_mask = cl.clusters.iter().fold(0u64, |acc, cluster| acc | cluster.substituted_mask);
+    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, metric_notice, substituted_mask })
 }
 
 /// A label's clusters (in visual order) and the glyphs they index, shaped and taken back out of
@@ -697,6 +715,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         levels,
         shown: Vec::new(),
         substituted: Vec::new(),
+        metric_notices: Default::default(),
     };
     let mut cx =
         Cx { p, env, rp: &rp, res, math_props: doc.settings.math.clone().unwrap_or_default(), drop_first: drop_cap_char(p, &rp), shown: None };
@@ -728,10 +747,27 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     mark_break_opportunities(&mut sh.b.clusters, &bt, &rp);
     let label = list_label(&cx, &mut sh.b, mark_style);
     let joined_cluster_starts = joined_cluster_starts(p, &sh.b.clusters);
-    let Shaped { b, has_page_fields, notes, drop_cap, drop_cap_w, maths, check_boxes, enclosures, rubies, displays, ptabs, left, runs, .. } = sh;
+    let Shaped {
+        b,
+        has_page_fields,
+        notes,
+        drop_cap,
+        drop_cap_w,
+        maths,
+        check_boxes,
+        text_objects,
+        enclosures,
+        rubies,
+        displays,
+        ptabs,
+        left,
+        runs,
+        ..
+    } = sh;
     let mut pl = ParaLayout {
         rp,
         substituted: b.substituted,
+        metric_notices: b.metric_notices.sets,
         styles: b.styles,
         glyphs: b.glyphs,
         clusters: b.clusters,
@@ -750,6 +786,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         drop_cap_w,
         maths,
         check_boxes,
+        text_objects,
         rubies,
         displays,
         ptabs,
@@ -835,6 +872,7 @@ fn collapse(pl: &mut ParaLayout) {
     pl.label = None;
     // It draws nothing, so no font it asks for is shown in another (its label was shaped).
     pl.substituted.clear();
+    pl.metric_notices.clear();
     // Its shading and borders would be drawn across the page at no height.
     pl.rp.shading = None;
     pl.rp.borders = None;

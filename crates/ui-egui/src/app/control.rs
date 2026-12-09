@@ -2,6 +2,7 @@ use craft::automation::control::ControlChannel;
 use craft::automation::screenshot::DocumentId;
 use craft::ui::runtime::motion::now;
 use craft::ui::runtime::windows::WindowHost;
+use wordcraft_engine::file_access::confine;
 
 use super::WordApp;
 use crate::control;
@@ -19,8 +20,14 @@ impl WordApp {
     }
 
     /// The control channel's logic phase: finishes captures and input waiters, then, once the
-    /// fonts are warm, runs the queued requests and answers them.
+    /// fonts are warm, runs the queued requests and answers them. The agent link's requests, and
+    /// the screenshots they save, read and write only inside the agent's folders.
     pub(crate) fn control_logic(&mut self, ctx: &egui::Context) {
+        let roots = self.agent_roots();
+        confine(roots.as_ref(), || self.control_logic_in(ctx));
+    }
+
+    fn control_logic_in(&mut self, ctx: &egui::Context) {
         let Some(mut channel) = self.control.take() else { return };
         let host = WindowHost::of(ctx);
         let document = self.capture_document();
@@ -51,6 +58,11 @@ impl WordApp {
         if ctx.will_discard() {
             return;
         }
+        let roots = self.agent_roots();
+        confine(roots.as_ref(), || self.control_ui_in(ctx));
+    }
+
+    fn control_ui_in(&mut self, ctx: &egui::Context) {
         let Some(mut channel) = self.control.take() else { return };
         let host = WindowHost::of(ctx);
         let document = self.capture_document();
@@ -58,5 +70,17 @@ impl WordApp {
         let finished = channel.captures.issue(&host, now(), document);
         channel.finish_captures(finished, &mut |path, bytes| control::write_automation_file(path, bytes));
         self.control = Some(channel);
+    }
+}
+
+/// The web build has no agent link: nothing is confined.
+#[cfg(target_arch = "wasm32")]
+impl WordApp {
+    pub(crate) fn agent_roots(&self) -> Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>> {
+        None
+    }
+
+    pub(crate) fn frame_roots(&self, _: &egui::Context) -> Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>> {
+        None
     }
 }

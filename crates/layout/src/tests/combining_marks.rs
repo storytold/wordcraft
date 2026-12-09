@@ -101,6 +101,34 @@ fn in_small_capitals_a_letter_and_its_marks_go_together_to_a_face_that_has_them_
     }
 }
 
+/// In small capitals a mark after a lower-case letter shares the letter's 0.8-size shaping run
+/// even when the run's font already draws every mark, so it composes and positions with the
+/// drawn capital instead of splitting into a separate full-size run (#8571).
+#[test]
+fn in_small_capitals_a_mark_the_run_font_draws_shares_its_letters_size_and_run() {
+    let serif = serif();
+    let (lower, upper, mark) = ('e', 'E', '\u{301}');
+    assert!(serif.covers(lower) && serif.covers(upper) && serif.covers(mark), "{SERIF} has e, E and U+0301");
+    let text = format!("{lower}{mark} {upper}{mark}");
+    let chr = CharProps { font: Some(SERIF.into()), size: Some(12.0), small_caps: Some(true), ..Default::default() };
+    let mut d = Document::new();
+    d.body = vec![para_block(Paragraph::with_text(&text, chr))];
+    let (para, missing) = laid_doc(&d);
+    assert!(missing.is_empty(), "nothing is drawn as a missing glyph, but {missing:?} were");
+    let style_at = |at: usize| para.clusters.iter().find(|c| c.start <= at && at < c.end).expect("a cluster holds the character").style;
+    let lower_mark = lower.len_utf8();
+    let upper_at = text.find(upper).expect("upper-case letter is in the text");
+    let upper_mark = upper_at + upper.len_utf8();
+    assert_eq!(face_at(&para, 0).id(), serif.id(), "lower-case letter stays in the run's font");
+    assert_eq!(face_at(&para, lower_mark).id(), serif.id(), "mark stays in the run's font");
+    assert_eq!(style_at(lower_mark), style_at(0), "mark after lower-case letter shares its small-caps run");
+    assert_eq!(style_at(upper_mark), style_at(upper_at), "mark after upper-case letter shares its full-size run");
+    assert!(
+        para.styles[style_at(lower_mark) as usize].size < para.styles[style_at(upper_at) as usize].size,
+        "mark after lower-case letter is drawn smaller than the upper-case run"
+    );
+}
+
 #[test]
 fn a_mark_the_font_composes_with_its_letter_stays_in_the_run_font() {
     let serif = serif();

@@ -131,7 +131,13 @@ pub fn specs() -> Vec<CommandSpec> {
             let path = p::req_str(v, "path")?;
             // A .dotm keeps its name (#2852); anything else becomes a .dotx.
             let path = if crate::cmd::user_templates::is_template_name(path) { path.to_string() } else { format!("{path}.dotx") };
-            crate::io::save_path(std::path::Path::new(&path), &s.doc).map_err(CmdError::Failed)?;
+            let written = std::path::Path::new(&path);
+            let stamp = crate::io::save_path_checked(written, &s.doc, None, &Default::default(), None).map_err(CmdError::Failed)?;
+            // A template over the document's own file is the file now: what AutoSave checks against
+            // (#9865), as for a copy saved there.
+            if s.path.as_deref() == Some(written) {
+                s.disk_stamp = Some(stamp);
+            }
             Ok(json!({"path": path}))
         })
         .params(r#"{"path": string}"#)
@@ -199,10 +205,10 @@ pub fn specs() -> Vec<CommandSpec> {
             if !title.is_empty() {
                 lines.push(title);
             }
-            let frag = wordcraft_doc::edit::Fragment {
-                blocks: lines.iter().map(|l| Block::Para(Paragraph::with_text(l, CharProps::default()).styled("NoSpacing"))).collect(),
-                ..Default::default()
-            };
+            let frag = wordcraft_doc::edit::Fragment::new(
+                lines.iter().map(|l| Block::Para(Paragraph::with_text(l, CharProps::default()).styled("NoSpacing"))).collect(),
+                Default::default(), Default::default(),
+            );
             let end = s.doc.insert_fragment(&at, &frag)?;
             s.sel = Selection::caret(end);
             sel_result(s)

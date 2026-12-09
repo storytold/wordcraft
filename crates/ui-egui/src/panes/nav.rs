@@ -69,11 +69,14 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     }
     if picked.is_some() || q != stored {
         app.ui.nav_tab = "results".into();
+        app.nav_query = q.clone();
         ui.data_mut(|d| d.insert_temp(qid, q.clone()));
         if !q.is_empty() {
             let _ = app.session.run("edit.find", &json!({"text": q}));
+            app.nav_results_gen = Some(app.session.find.results_gen);
         } else {
-            app.session.find.results.clear();
+            app.session.find.clear_results();
+            app.nav_results_gen = None;
         }
     }
 }
@@ -86,7 +89,12 @@ fn tabs(app: &mut WordApp, ui: &mut Ui) {
         .shown(shown)
         .show_items(ui, &places(&labels), &mut |key, _| Tab::new(labels.get(*key).map(|label| label.1.clone()).unwrap_or_default()));
 
-    if let Some((key, _)) = out.picked.and_then(|k| TABS.get(k)) {
+    // A click or the keyboard arrives as a selection event; `out.picked` is only the overflow menu's pick.
+    let clicked = out.response.events.iter().rev().find_map(|event| match event {
+        CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last().copied(),
+        _ => None,
+    });
+    if let Some((key, _)) = out.picked.or(clicked).and_then(|k| TABS.get(k)) {
         app.ui.nav_tab = (*key).into();
     }
 }
@@ -125,8 +133,13 @@ struct Hit {
     spans: Vec<Span<'static>>,
 }
 
+/// Whether `app.session.find.results` comes from the Navigation pane's current search (#9684, #9698).
+pub(crate) fn results_match(app: &WordApp) -> bool {
+    !app.nav_query.is_empty() && app.nav_query == app.session.find.query && app.nav_results_gen == Some(app.session.find.results_gen)
+}
+
 fn results(app: &mut WordApp, ui: &mut Ui) {
-    let results = app.session.find.results.clone();
+    let results = if results_match(app) { app.session.find.results.clone() } else { Vec::new() };
     Text::new(format!("{} results", results.len())).show(ui);
     // Each hit with its surrounding text, the hit itself marked.
     let mut hits: Vec<Hit> = Vec::new();
@@ -271,8 +284,14 @@ pub(super) fn nav_headings(doc: &Document) -> Vec<(Path, u8, String)> {
     // Every numbered paragraph advances the list counters, headings or not.
     let mut counters = Counters::default();
     let mut items = Vec::new();
+    // The paragraph before ended a section: the lists that start over there do (#7382).
+    let mut section_ended = false;
     for path in doc.para_paths(StoryRef::Body) {
+        if std::mem::take(&mut section_ended) {
+            counters.section_break(&doc.numbering);
+        }
         let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
+        section_ended = p.section.is_some();
         let rp = doc.styles.resolve_para(&p.props);
         let number = p
             .props

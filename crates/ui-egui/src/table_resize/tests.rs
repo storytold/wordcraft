@@ -191,6 +191,60 @@ fn a_column_marker_on_the_ruler_moves_the_columns_right_of_it() {
     assert!((c1.right() - (c.right() + 30.0)).abs() < 1.0, "and move along, so the table is wider");
 }
 
+/// The first internal ruler marker of a row whose first cell spans two columns still
+/// drags the grid line at the right of that merged cell (#8787).
+#[test]
+fn dragging_the_ruler_marker_after_a_merged_cell_resizes_its_grid_column() {
+    let mut h = table_window();
+    for c in 0..2 {
+        let rect = cell(&mut h, 0, c);
+        h.state_mut().run("caret.set", json!({"page": 0, "x": rect.x + rect.w / 2.0, "y": rect.y + rect.h / 2.0, "extend": c != 0})).unwrap();
+    }
+    h.state_mut().run("table.merge", json!({})).unwrap();
+    let merged = cell(&mut h, 0, 0);
+    let y = merged.y + merged.h / 2.0;
+    h.state_mut().run("caret.set", json!({"page": 0, "x": merged.x + merged.w / 2.0, "y": y})).unwrap();
+    steps(&mut h, 2);
+
+    let focus = &h.state().session.sel.focus;
+    let (path, row, _) = focus.path.cell().unwrap();
+    assert_eq!(row, 0, "the ruler must follow the merged row");
+    let story = focus.story;
+    let grid = |h: &H| h.state().session.doc.table(story, &path).unwrap().grid.clone();
+    let before = grid(&h);
+    let mut expected: [f32; 3] = std::array::from_fn(|c| cell(&mut h, 1, c).w);
+    let delta = 18.0;
+    expected[1] += delta;
+    let depth = h.state().session.undo_depth();
+
+    let layout = h.state_mut().session.layout();
+    let row = super::ruler_row(h.state(), &layout, 0).unwrap();
+    assert_eq!(row.borders.iter().map(|&(line, _)| line).collect::<Vec<_>>(), [0, 2, 3]);
+    let at = (merged.right(), y);
+    let to = (at.0 + delta, y);
+    let mods = super::mods_now(&h.ctx);
+    // Using the first internal marker's ordinal instead of its grid line drops the drag.
+    assert!(super::ruler_params(h.state_mut(), &layout, 0, Edge::Column(1), at, to, mods).is_none());
+
+    let near = screen(&mut h, at.0, y);
+    let start = ruler_marker(&h, "Table Column Width", near).center();
+    assert!((start.x - near.x).abs() < 0.5, "the marker is at the merged cell's right border");
+    let end = start + egui::vec2(screen(&mut h, to.0, y).x - near.x, 0.0);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    drag(&mut h, start, end);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+
+    assert_eq!(h.state().session.undo_depth(), depth + 1, "the drag commits one resize");
+    let after = grid(&h);
+    assert_eq!(after.len(), expected.len());
+    for (column, (actual, expected)) in after.into_iter().zip(expected).enumerate() {
+        assert!((actual - expected).abs() < 1.0, "column {column}: expected {expected}, got {actual}");
+    }
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(grid(&h), before, "Undo restores all three original grid widths");
+    assert_eq!(h.state().session.undo_depth(), depth);
+}
+
 /// With Shift a column marker on the ruler works the other way round, as on Word's ruler: the
 /// neighbour on the right makes up the difference, so the table keeps its width.
 #[test]

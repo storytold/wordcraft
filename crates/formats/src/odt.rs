@@ -4,16 +4,12 @@ use std::sync::Arc;
 
 use wordcraft_doc::{Block, Document, SectionProps};
 
+use crate::shared_section;
+
 pub use craft_odf::text::{CryptError, TEMPLATE_MIME, TEXT_MIME, decrypt, encrypt, is_encrypted};
 
 /// Text room, points, that header and footer bands leave on a page (as Page Setup's margins must).
 const MIN_TEXT_ROOM: f32 = 36.0;
-
-fn shared_section(page: &SectionProps) -> craft_wordmodel::SectionProps {
-    let mut d = Document::new();
-    d.last_section = page.clone();
-    wordcraft_docx::to_shared_model(&d).map(|s| s.last_section).unwrap_or_default()
-}
 
 /// A shared document opened as a WordCraft one, its pages keeping the text room the header and
 /// footer bands leave ([`keep_text_room`]).
@@ -69,7 +65,7 @@ pub fn import(bytes: &[u8]) -> Result<Document, String> {
 }
 
 pub fn import_on(bytes: &[u8], page: &SectionProps) -> Result<Document, String> {
-    from_shared(craft_odf::text::import_on(bytes, &shared_section(page))?)
+    from_shared(craft_odf::text::import_on(bytes, &shared_section(page)?)?)
 }
 
 pub fn import_flat(bytes: &[u8]) -> Result<Document, String> {
@@ -77,7 +73,7 @@ pub fn import_flat(bytes: &[u8]) -> Result<Document, String> {
 }
 
 pub fn import_flat_on(bytes: &[u8], page: &SectionProps) -> Result<Document, String> {
-    from_shared(craft_odf::text::import_flat_on(bytes, &shared_section(page))?)
+    from_shared(craft_odf::text::import_flat_on(bytes, &shared_section(page)?)?)
 }
 
 /// The shared model an OpenDocument file is written from. ODF's `dc:date` is an instant (a `Z`

@@ -56,6 +56,15 @@ fn sample_text(s: &Session) -> Option<String> {
     Some(text)
 }
 
+/// `text.lineBreak`: Shift+Enter. A one-line plain text control (or a check box or list) takes no
+/// line break, as it takes no paragraph break: it stays one line.
+pub(super) fn line_break(s: &mut Session, _: &Value) -> CmdResult {
+    if crate::cmd::controls::refuses_paragraph(s) {
+        return sel_result(s);
+    }
+    super::unicode::insert_break(s, '\n')
+}
+
 /// `text.newParagraph`: Enter, unless the selection is in a control that takes no paragraph break.
 pub(super) fn new_paragraph(s: &mut Session, _: &Value) -> CmdResult {
     // Enter in a one-line plain text control (or a check box or list), or on a selected picture or
@@ -145,7 +154,7 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
         if let Some((doc, sel)) = plain {
             // Removes the marks, then AutoCorrects the word as without them.
             crate::cmd::tools::autocorrect_word(s, true)?;
-            s.autocap.take_if(|c| c.depth == u64::MAX);
+            crate::cmd::tools::AutoCap::clear_uncommitted(&mut s.autocap);
             let (done_doc, done_sel) = (std::mem::replace(&mut s.doc, doc), std::mem::replace(&mut s.sel, sel));
             let new = split_para(s, &at)?;
             let c = s.doc.para_at(&new).map(|p| p.mark.clone()).unwrap_or_default();
@@ -165,7 +174,7 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
             return Ok(());
         }
         crate::cmd::tools::autocorrect_word(s, true)?;
-        s.autocap.take_if(|c| c.depth == u64::MAX);
+        crate::cmd::tools::AutoCap::clear_uncommitted(&mut s.autocap);
         at = s.sel.focus.clone();
     }
     let new = split_para(s, &at)?;
@@ -206,7 +215,11 @@ pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
         && n.num != 0
     {
         let para = s.doc.para_mut(f.story, &f.path)?;
-        para.props.numbering = Some(NumRef { num: n.num, level: n.level.saturating_add(1).min(8) });
+        let level = n.level.saturating_add(1).min(8);
+        para.props.numbering = Some(NumRef { num: n.num, level });
+        if level != n.level {
+            crate::cmd::para::drop_direct_indents(&mut para.props);
+        }
         para.touch();
         return sel_result(s);
     }
@@ -255,7 +268,11 @@ fn indent_by_tab(s: &mut Session, f: &Pos) -> CmdResult {
         && let Some(n) = r.numbering.filter(|n| n.num != 0)
     {
         let p = s.doc.para_mut(f.story, &f.path)?;
-        p.props.numbering = Some(NumRef { num: n.num, level: n.level.saturating_add(1).min(8) });
+        let level = n.level.saturating_add(1).min(8);
+        p.props.numbering = Some(NumRef { num: n.num, level });
+        if level != n.level {
+            crate::cmd::para::drop_direct_indents(&mut p.props);
+        }
         p.touch();
         return sel_result(s);
     }
@@ -288,7 +305,11 @@ pub(super) fn back_tab(s: &mut Session, _: &Value) -> CmdResult {
     let f = s.sel.focus.clone();
     if let Some(n) = s.doc.para_at(&f).and_then(|x| x.props.numbering).filter(|n| n.num != 0) {
         let para = s.doc.para_mut(f.story, &f.path)?;
-        para.props.numbering = Some(NumRef { num: n.num, level: n.level.saturating_sub(1) });
+        let level = n.level.saturating_sub(1);
+        para.props.numbering = Some(NumRef { num: n.num, level });
+        if level != n.level {
+            crate::cmd::para::drop_direct_indents(&mut para.props);
+        }
         para.touch();
         return sel_result(s);
     }

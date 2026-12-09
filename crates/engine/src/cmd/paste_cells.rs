@@ -15,6 +15,7 @@
 //! [`paste_cells`]).
 
 use wordcraft_doc::edit::Fragment;
+use wordcraft_doc::para::Wrap;
 use wordcraft_doc::props::VMerge;
 use wordcraft_doc::table::{MAX_COLS, MAX_ROWS};
 use wordcraft_doc::{Block, Cell, InlineObject, Path, Pos, Row, StoryRef, Table};
@@ -22,9 +23,9 @@ use wordcraft_doc::{Block, Cell, InlineObject, Path, Pos, Row, StoryRef, Table};
 use crate::{CmdError, Selection, Session};
 
 /// The fragment's table when it is one table and nothing else (empty paragraphs around it aside).
-fn lone_table(frag: &Fragment) -> Option<&Table> {
+fn lone_table(blocks: &[Block]) -> Option<&Table> {
     let mut table = None;
-    for b in &frag.blocks {
+    for b in blocks {
         match b {
             Block::Table(t) if table.is_none() => table = Some(t),
             Block::Para(p) if p.is_empty() && p.objects.is_empty() => {}
@@ -35,7 +36,7 @@ fn lone_table(frag: &Fragment) -> Option<&Table> {
 }
 
 /// The width of a rectangular table that can be pasted cell by cell. Merges, offsets,
-/// objects and content control wrappers require preserving the table structure.
+/// objects other than inline pictures, and content control wrappers require preserving the table structure.
 fn plain_source(t: &Table) -> Option<usize> {
     let cols = t.rows.first()?.cells.len();
     let simple = |c: &Cell| {
@@ -43,7 +44,10 @@ fn plain_source(t: &Table) -> Option<usize> {
             && c.props.vmerge == VMerge::None
             && !c.blocks.is_empty()
             && c.controls.is_empty()
-            && c.blocks.iter().all(|b| matches!(&**b, Block::Para(p) if p.objects.is_empty() && p.section.is_none()))
+            && c.blocks.iter().all(|b| {
+                matches!(&**b, Block::Para(p) if p.section.is_none()
+                    && p.objects.iter().all(|o| matches!(o, InlineObject::Image { float, ole: None, .. } if float.wrap == Wrap::Inline)))
+            })
     };
     let ok = cols > 0
         && t.controls.is_empty()
@@ -142,14 +146,14 @@ pub(super) fn paste_over_selection(s: &mut Session, frag: &Fragment) -> Result<b
     if s.doc.settings.track_changes || s.doc.control_at(&s.sel.ordered().0).is_some() {
         return Ok(false);
     }
-    let Some(src) = lone_table(frag) else { return Ok(false) };
+    let Some(src) = lone_table(&frag.blocks) else { return Ok(false) };
     let Some(src_cols) = plain_source(src) else { return Ok(false) };
     let (row, col) = (range.rows.0, range.cols.0);
     let story = range.story;
     let table = range.table.clone();
     let Some(dest) = s.doc.table(story, &table) else { return Ok(false) };
     let Some(edit) = plan(dest, src, src_cols, row, col, false) else { return Ok(false) };
-    apply_plan(s, src, story, &table, row, col, edit)?;
+    apply_plan(s, frag, story, &table, row, col, edit)?;
     s.column = None;
     s.goal_x = None;
     s.pending = None;
@@ -160,7 +164,7 @@ pub(super) fn paste_over_selection(s: &mut Session, frag: &Fragment) -> Result<b
 /// `false` (nothing done; the caller pastes as before, nesting the table) when:
 /// - the selection is not a caret in a cell, or the clipboard is not one table;
 /// - Track Changes is on (the cell edits aren't tracked here);
-/// - the copied table has merged cells, ragged rows, empty cells, pictures or other objects,
+/// - the copied table has merged cells, ragged rows, empty cells, objects other than inline pictures,
 ///   a paragraph with a section break, or a control wrapping the table, a row or a cell;
 /// - the destination table has merged cells or offset rows, or an overwrite would affect a
 ///   destination with structural wrappers or a cell containing a control in its blocks;
@@ -172,7 +176,7 @@ pub fn paste_cells(s: &mut Session, frag: &Fragment) -> Result<bool, CmdError> {
     if s.doc.settings.track_changes || !s.sel.is_collapsed() || s.cell_range().is_some() {
         return Ok(false);
     }
-    let Some(src) = lone_table(frag) else { return Ok(false) };
+    let Some(src) = lone_table(&frag.blocks) else { return Ok(false) };
     let Some(src_cols) = plain_source(src) else { return Ok(false) };
     let Some((tp, row0, col0)) = s.sel.focus.path.cell() else { return Ok(false) };
     let Some(dest) = s.doc.table(s.sel.focus.story, &tp) else { return Ok(false) };
@@ -199,11 +203,14 @@ pub fn paste_cells(s: &mut Session, frag: &Fragment) -> Result<bool, CmdError> {
     let story = at.story;
     let Some(dest) = s.doc.table(story, &tp) else { return Ok(false) };
     let Some(edit) = plan(dest, src, src_cols, row0, col0, true) else { return Ok(false) };
-    apply_plan(s, src, story, &tp, row0, col0, edit)?;
+    apply_plan(s, frag, story, &tp, row0, col0, edit)?;
     Ok(true)
 }
 
-fn apply_plan(s: &mut Session, src: &Table, story: StoryRef, tp: &Path, row0: usize, col0: usize, plan: Plan) -> Result<(), CmdError> {
+fn apply_plan(s: &mut Session, frag: &Fragment, story: StoryRef, tp: &Path, row0: usize, col0: usize, plan: Plan) -> Result<(), CmdError> {
+    // The clipboard may outlive its source document. Resolve media keys before moving the cells.
+    let blocks = s.doc.adopt_fragment(frag);
+    let src = lone_table(&blocks).ok_or_else(|| CmdError::Failed("the copied table is missing".into()))?;
     let t = s.doc.table_mut(story, tp)?;
     let first = match plan {
         Plan::InsertRows => insert_source_rows(t, src, row0),

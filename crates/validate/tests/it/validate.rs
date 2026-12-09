@@ -1687,11 +1687,7 @@ fn renamed_comments_part_is_found() {
 #[test]
 fn id_comment_dup() {
     let mut d = Doc::minimal();
-    d.add_with_override(
-        "word/comments.xml",
-        CT_COMMENTS,
-        comments(r#"<w:comment w:id="1"><w:p/></w:comment><w:comment w:id="1"><w:p/></w:comment>"#),
-    );
+    d.add_linked("word/comments.xml", CT_COMMENTS, comments(r#"<w:comment w:id="1"><w:p/></w:comment><w:comment w:id="1"><w:p/></w:comment>"#));
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Fail);
     let f = assert_finding(&report, "ID-COMMENT-DUP", Some("word/comments.xml"));
@@ -1701,7 +1697,7 @@ fn id_comment_dup() {
 #[test]
 fn id_comment_ref() {
     let mut d = Doc::minimal();
-    d.add_with_override("word/comments.xml", CT_COMMENTS, comments(r#"<w:comment w:id="1"><w:p/></w:comment>"#));
+    d.add_linked("word/comments.xml", CT_COMMENTS, comments(r#"<w:comment w:id="1"><w:p/></w:comment>"#));
     d.set_document(r#"<w:p><w:r><w:commentReference w:id="5"/></w:r></w:p>"#);
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Fail);
@@ -1745,11 +1741,7 @@ fn a_bookmark_start_end_pair_is_not_a_duplicate() {
 #[test]
 fn bookmark_unpaired_in_comments() {
     let mut d = Doc::minimal();
-    d.add_with_override(
-        "word/comments.xml",
-        CT_COMMENTS,
-        comments(r#"<w:comment w:id="1"><w:p><w:bookmarkStart w:id="7" w:name="bm"/></w:p></w:comment>"#),
-    );
+    d.add_linked("word/comments.xml", CT_COMMENTS, comments(r#"<w:comment w:id="1"><w:p><w:bookmarkStart w:id="7" w:name="bm"/></w:p></w:comment>"#));
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Pass);
     let f = assert_finding(&report, "BOOKMARK-UNPAIRED", Some("word/comments.xml"));
@@ -1781,7 +1773,7 @@ fn id_revision_dup_is_a_warning() {
 #[test]
 fn note_dup() {
     let mut d = Doc::minimal();
-    d.add_with_override(
+    d.add_linked(
         "word/footnotes.xml",
         CT_FOOTNOTES,
         format!(
@@ -1797,7 +1789,7 @@ fn note_dup() {
 #[test]
 fn note_dup_endnotes() {
     let mut d = Doc::minimal();
-    d.add_with_override(
+    d.add_linked(
         "word/endnotes.xml",
         CT_ENDNOTES,
         format!(
@@ -2092,6 +2084,31 @@ fn fld_unbalanced() {
     assert_finding(&report, "FLD-UNBALANCED", Some("word/document.xml"));
 }
 
+// Original in-memory fixtures derived from the spelling observations in #8850.
+#[test]
+fn fld_word_accepted_spellings() {
+    let forms = ["begin", "separate", "end", "Begin", "END", "start", "sep", "close", "", " begin "];
+    let mut failures = Vec::new();
+    for form in forms {
+        let sequences = match form {
+            "begin" => vec![vec![form, "end"]],
+            "end" => vec![vec!["begin", form]],
+            "separate" => vec![vec!["begin", form, "end"]],
+            _ => vec![vec![form, "end"], vec!["begin", form], vec!["begin", form, "end"]],
+        };
+        for sequence in sequences {
+            let mut d = Doc::minimal();
+            let chars: String = sequence.iter().map(|value| format!(r#"<w:fldChar w:fldCharType="{value}"/>"#)).collect();
+            d.set_document(&format!("<w:p><w:r>{chars}</w:r></w:p>"));
+            let report = validate(&d);
+            if report.verdict != Verdict::Pass {
+                failures.push(format!("{sequence:?}: {report:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "Word-accepted field spellings falsely fail: {failures:#?}");
+}
+
 #[test]
 fn struct_tc_no_p() {
     let mut d = Doc::minimal();
@@ -2376,6 +2393,7 @@ fn math_placement_header_root_direct_child() {
     let mut d = Doc::minimal();
     d.set("[Content_Types].xml", content_types_xml(&[], &[("/word/header1.xml", CT_HEADER)]));
     d.set("word/header1.xml", format!("<w:hdr xmlns:w=\"{W_NS}\" xmlns:m=\"{M_NS}\"><m:oMath/></w:hdr>").into_bytes());
+    d.link_main("header", "header1.xml");
     let report = validate(&d);
     assert_finding(&report, "MATH-PLACEMENT", Some("word/header1.xml"));
     assert_eq!(math_findings(&report), 2, "{:?}", report.findings);
@@ -2524,6 +2542,7 @@ fn comment_range_count_sums_across_stories() {
     }
     hdr.push_str("</w:p></w:hdr>");
     d.set("word/header1.xml", hdr.into_bytes());
+    d.link_main("header", "header1.xml");
     let report = validate(&d);
     assert_finding(&report, "COMMENT-RANGE-COUNT", None);
     assert_eq!(range_count_findings(&report), 1, "{:?}", report.findings);
@@ -2610,6 +2629,7 @@ fn comment_range_unpaired_in_glossary_fires() {
             .as_bytes()
             .to_vec(),
     );
+    d.link_main("glossaryDocument", "glossary.xml");
     let report = validate(&d);
     assert_finding(&report, "COMMENT-RANGE-UNPAIRED", Some("word/glossary.xml"));
 }
@@ -2681,6 +2701,7 @@ fn comment_range_pairing_is_per_part() {
             .as_bytes()
             .to_vec(),
     );
+    d.link_main("glossaryDocument", "glossary.xml");
     let report = validate(&d);
     assert_eq!(report.findings.iter().filter(|f| f.rule == "COMMENT-RANGE-UNPAIRED").count(), 2, "{:?}", report.findings);
     assert_finding(&report, "COMMENT-RANGE-UNPAIRED", Some("word/document.xml"));
@@ -3175,7 +3196,7 @@ fn note_pr_unknown_when_settings_unreadable() {
 /// Settings carrying the given inner XML.
 fn settings_doc(inner: &str) -> Doc {
     let mut d = Doc::minimal();
-    d.add_with_override(
+    d.add_linked(
         "word/settings.xml",
         CT_SETTINGS,
         format!("<?xml version=\"1.0\"?><w:settings xmlns:w=\"{W_NS}\" xmlns:r=\"{R_NS}\">{inner}</w:settings>"),
@@ -3210,7 +3231,7 @@ fn counted_doc(body: &str, compat: bool) -> Doc {
     let mut d = Doc::minimal();
     d.set_document(body);
     if compat {
-        d.add_with_override(
+        d.add_linked(
             "word/settings.xml",
             CT_SETTINGS,
             format!("<?xml version=\"1.0\"?><w:settings xmlns:w=\"{W_NS}\"><w:uiCompat97to2003/></w:settings>"),
@@ -3224,7 +3245,7 @@ fn counted_doc(body: &str, compat: bool) -> Doc {
 fn counted_doc_val(body: &str, val: &str) -> Doc {
     let mut d = Doc::minimal();
     d.set_document(body);
-    d.add_with_override(
+    d.add_linked(
         "word/settings.xml",
         CT_SETTINGS,
         format!("<?xml version=\"1.0\"?><w:settings xmlns:w=\"{W_NS}\"><w:uiCompat97to2003 w:val=\"{val}\"/></w:settings>"),
@@ -3326,10 +3347,13 @@ fn compat_flag_explicit_val() {
 #[test]
 fn compat_flag_in_malformed_settings_is_unknown() {
     let mut d = counted_doc(&bookmark_body(16_381), false);
-    d.add_with_override("word/settings.xml", CT_SETTINGS, format!("<w:settings xmlns:w=\"{W_NS}\"><w:uiCompat97to2003/></w:wrong>"));
+    d.add_linked("word/settings.xml", CT_SETTINGS, format!("<w:settings xmlns:w=\"{W_NS}\"><w:uiCompat97to2003/></w:wrong>"));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
+    // The reachable malformed settings part is an Error, which outranks the Incomplete verdict.
+    assert_eq!(report.verdict, Verdict::Fail, "findings: {:?}", report.findings);
+    assert_finding(&report, "XML-MALFORMED", Some("word/settings.xml"));
     assert!(!has(&report, "BOOKMARK-COUNT"), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("compatibility limits")), "{:?}", report.coverage_notes);
 }
 
 /// But a second, readable settings part carrying the flag establishes On
@@ -3337,8 +3361,8 @@ fn compat_flag_in_malformed_settings_is_unknown() {
 #[test]
 fn compat_flag_readable_part_wins() {
     let mut d = counted_doc(&bookmark_body(16_381), false);
-    d.add_with_override("word/settings.xml", CT_SETTINGS, format!("<w:settings xmlns:w=\"{W_NS}\"><w:uiCompat97to2003/></w:wrong>"));
-    d.add_with_override(
+    d.add_linked("word/settings.xml", CT_SETTINGS, format!("<w:settings xmlns:w=\"{W_NS}\"><w:uiCompat97to2003/></w:wrong>"));
+    d.add_linked(
         "word/settings2.xml",
         CT_SETTINGS,
         format!("<?xml version=\"1.0\"?><w:settings xmlns:w=\"{W_NS}\"><w:uiCompat97to2003/></w:settings>"),
@@ -3358,6 +3382,7 @@ fn bookmark_count_sums_across_stories() {
     hdr.push_str(&bookmark_body(6_381));
     hdr.push_str("</w:hdr>");
     d.set("word/header1.xml", hdr.into_bytes());
+    d.link_main("header", "header1.xml");
     let report = validate(&d);
     assert_finding(&report, "BOOKMARK-COUNT", None);
 }
@@ -3368,13 +3393,15 @@ fn bookmark_count_sums_across_stories() {
 #[test]
 fn compat_counts_unknown_settings_incomplete() {
     let mut d = counted_doc(&bookmark_body(16_381), false);
-    d.add_with_override(
+    d.add_linked(
         "word/settings.xml",
         CT_SETTINGS,
         "<w:settings xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:compat>".to_string(),
     );
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
+    // The reachable malformed settings part is an Error, which outranks the Incomplete verdict.
+    assert_eq!(report.verdict, Verdict::Fail, "findings: {:?}", report.findings);
+    assert_finding(&report, "XML-MALFORMED", Some("word/settings.xml"));
     assert!(!has(&report, "BOOKMARK-COUNT"), "{:?}", report.findings);
     assert!(report.coverage_notes.iter().any(|n| n.contains("compatibility limits")), "{:?}", report.coverage_notes);
 }
@@ -3418,7 +3445,7 @@ fn protection_password_missing_spin_count() {
 #[test]
 fn protection_password_duplicate_attribute() {
     let mut d = Doc::minimal();
-    d.add_with_override(
+    d.add_linked(
         "word/settings.xml",
         CT_SETTINGS,
         format!("<?xml version=\"1.0\"?><w:settings xmlns:w=\"{W_NS}\" xmlns:w2=\"{W_NS}\"><w:documentProtection w:algorithmName=\"SHA-512\" w2:algorithmName=\"SHA-256\" w:hashValue=\"aGFzaA==\" w:spinCount=\"100000\"/></w:settings>"),
@@ -3510,6 +3537,7 @@ fn math_placement_header_story_part() {
     let mut d = Doc::minimal();
     d.set("[Content_Types].xml", content_types_xml(&[], &[("/word/header1.xml", CT_HEADER)]));
     d.set("word/header1.xml", format!("<w:hdr xmlns:w=\"{W_NS}\" xmlns:m=\"{M_NS}\"><w:p><m:f/></w:p></w:hdr>").into_bytes());
+    d.link_main("header", "header1.xml");
     let report = validate(&d);
     assert_finding(&report, "MATH-PLACEMENT", Some("word/header1.xml"));
 }
@@ -5684,6 +5712,8 @@ fn round2_malformed_story_relationships() {
         CT_COMMENTS,
         format!(r#"<w:comments xmlns:w="{W_NS}"><w:comment w:id="1"><w:p/></w:comment><w:comment w:id="1"><w:p/></w:comment></w:comments>"#),
     );
+    // The malformed main relationships cannot reach the comments part, so the package root does.
+    d.link_package("comments", "word/comments.xml");
     let report = validate_bytes(&d.build());
     assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
     assert_finding(&report, "ID-COMMENT-DUP", Some("word/comments.xml"));
