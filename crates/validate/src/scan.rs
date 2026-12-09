@@ -1129,10 +1129,10 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     let mut entity_decls = BTreeMap::new();
     let mut entity_status = HashMap::new();
     let mut entity_work = acc.limits.events;
-    let mut entity_notes = (false, false);
     // A relationships part's entity-wrapped content is examined by the relationship walk, which reads the
     // expansion (`package::load_rels`); the markup it delivers is not unexamined here.
     let rels_content_modelled = part.to_ascii_lowercase().ends_with(".rels") && expand_content_entities(text).is_some();
+    let mut entity_refs = EntityRefNotes { unresolved_subset: false, unchecked_replacement: false, rels_content_modelled };
     loop {
         if events >= acc.limits.events {
             acc.note(format!("{part} has more than {} XML events; the rest of the part was not checked", acc.limits.events));
@@ -1297,7 +1297,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 } else {
                     None
                 };
-                if handle_general_ref_event(part, outside_err, rels_content_modelled, &mut entity_notes, &mut state, &mut out, acc, |acc| {
+                if handle_general_ref_event(part, outside_err, &mut entity_refs, &mut state, &mut out, acc, |acc| {
                     scan_general_ref(part, e.as_ref(), complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
                 }) {
                     break;
@@ -1327,9 +1327,14 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     // that would have reported something marks the run INCOMPLETE below (the malformed part itself
     // is Warning-only by calibration).
     let skipped_content = state.alt_noted;
-    let scan_complete = out.malformed.is_none() && !budget_stopped && !state.fact_capped && !state.refs_capped && !skipped_content && !entity_notes.1;
+    let scan_complete = out.malformed.is_none()
+        && !budget_stopped
+        && !state.fact_capped
+        && !state.refs_capped
+        && !skipped_content
+        && !entity_refs.unchecked_replacement;
     out.facts_complete = scan_complete;
-    out.syntax_complete = out.malformed.is_none() && !budget_stopped && !entity_notes.1;
+    out.syntax_complete = out.malformed.is_none() && !budget_stopped && !entity_refs.unchecked_replacement;
     if !out.syntax_complete || role.conflicting() {
         state.facts.invalidate("XML source or role incomplete");
     } else if skipped_content {
@@ -1362,12 +1367,19 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     out
 }
 
+/// Entity-reference note flags for one part's scan, plus whether the relationships walk reads the
+/// part's entity expansion for coverage.
+struct EntityRefNotes {
+    unresolved_subset: bool,
+    unchecked_replacement: bool,
+    rels_content_modelled: bool,
+}
+
 /// Apply entity reference validation and update malformed/incomplete status; returns `true` to stop scanning.
 fn handle_general_ref_event(
     part: &str,
     outside_err: Option<&'static str>,
-    rels_content_modelled: bool,
-    entity_notes: &mut (bool, bool),
+    entity_refs: &mut EntityRefNotes,
     state: &mut State,
     out: &mut PartScan,
     acc: &mut Acc,
@@ -1378,7 +1390,7 @@ fn handle_general_ref_event(
         return true;
     }
     let mut outcome = resolve(acc);
-    if rels_content_modelled && matches!(outcome, GeneralRefOutcome::UncheckedReplacement) {
+    if entity_refs.rels_content_modelled && matches!(outcome, GeneralRefOutcome::UncheckedReplacement) {
         // A relationships part reads the entity's expansion for coverage, but its walk does not
         // evaluate mc: branch selection, so the unexamined replacement still leaves the enclosing
         // AlternateContent block's selection unresolved.
@@ -1392,21 +1404,21 @@ fn handle_general_ref_event(
             true
         }
         GeneralRefOutcome::UnresolvedSubset => {
-            if !entity_notes.0 {
+            if !entity_refs.unresolved_subset {
                 acc.note(format!(
                     "{part} uses a named entity reference with an unresolvable DOCTYPE subset; entity declarations could not be verified"
                 ));
                 acc.set_incomplete();
-                entity_notes.0 = true;
+                entity_refs.unresolved_subset = true;
             }
             mark_alt_selection_unresolved_for_entity(state);
             false
         }
         GeneralRefOutcome::UncheckedReplacement => {
-            if !entity_notes.1 {
+            if !entity_refs.unchecked_replacement {
                 acc.note(format!("{part} uses a named entity reference whose replacement text contains markup or references and was not expanded"));
                 acc.set_incomplete();
-                entity_notes.1 = true;
+                entity_refs.unchecked_replacement = true;
             }
             state.fld_state_unknown = true;
             mark_alt_selection_unresolved_for_entity(state);
