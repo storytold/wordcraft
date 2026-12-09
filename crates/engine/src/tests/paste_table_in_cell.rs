@@ -585,3 +585,56 @@ fn an_overwrite_inside_a_spanning_row_control_preserves_the_row() {
     assert_eq!(table.rows[0].controls.open[0].lock, ControlLock::SdtContentLocked);
     assert_eq!(table.rows[2].controls.close, 1);
 }
+
+/// #10266: pasted cells keep the copied cells' formatting (shading, borders, margins, vertical
+/// alignment, text direction), as Word's default Paste does, and the destination's widths.
+#[test]
+fn pasted_cells_keep_the_copied_cells_formatting_and_the_destinations_widths() {
+    use wordcraft_doc::props::{Border, BorderStyle, Borders, CellProps, Rgb, TextDirection, VAlign};
+
+    let format = |p: &CellProps| (p.shading, p.borders, p.valign, p.margins, p.text_direction);
+    let mut source = table("s", 3, 3);
+    for (r, row) in source.rows.iter_mut().enumerate() {
+        for (c, cell) in row.cells.iter_mut().enumerate() {
+            cell.props.shading = Some(Rgb(200, 10 * r as u8, 10 * c as u8));
+            cell.props.borders = Some(Borders::all(Border { style: BorderStyle::Double, width: 1.5, color: Some(Rgb(0, 0, 255)), space: 0.0 }));
+            cell.props.valign = Some(VAlign::Bottom);
+            cell.props.margins = Some([3.0, 9.0, 3.0, 9.0]);
+            cell.props.text_direction = TextDirection::Down;
+            cell.props.width = Some(40.0);
+        }
+    }
+    // Caret in the first column: rows inserted; further right: cells overwritten (and added);
+    // with selected cells: overwritten from their top-left.
+    for (row, col, selected, first_row) in [(1, 0, false, 1), (1, 1, false, 1), (0, 1, true, 0)] {
+        let mut s = dest(row, col);
+        let mut d = table("d", 3, 3);
+        for cell in d.rows.iter_mut().flat_map(|r| &mut r.cells) {
+            cell.props.shading = Some(Rgb(0, 128, 0));
+            cell.props.valign = Some(VAlign::Center);
+        }
+        s.doc.body[0] = Arc::new(Block::Table(d));
+        let dest_width = t0(&s).rows[0].cells[0].props.width;
+        if selected {
+            crate::cmd::table::extend_selection(&mut s, Pos::new(StoryRef::Body, Path(vec![0, 1, 2, 0]), 0));
+        }
+        copy(&mut s, source.clone());
+        paste(&mut s);
+        let t = t0(&s);
+        assert!(!nested(t), "caret ({row}, {col}), selected {selected}");
+        for (r, src_row) in source.rows.iter().enumerate() {
+            for (c, src_cell) in src_row.cells.iter().enumerate() {
+                let pasted = &t.rows[first_row + r].cells[col + c];
+                assert_eq!(cell_text(pasted), cell_text(src_cell));
+                assert_eq!(format(&pasted.props), format(&src_cell.props), "cell ({r}, {c}) keeps the copied formatting");
+                assert_ne!(pasted.props.shading, Some(Rgb(0, 128, 0)), "not the destination's shading");
+                assert_eq!(pasted.props.width, dest_width, "the cell fits the destination's column");
+                assert_ne!(pasted.props.width, src_cell.props.width);
+            }
+        }
+        // A destination cell the paste did not reach keeps its own formatting.
+        let untouched = &t.rows[0].cells[0];
+        assert_eq!((untouched.props.shading, untouched.props.valign), (Some(Rgb(0, 128, 0)), Some(VAlign::Center)));
+        assert_ne!(untouched.props.shading, source.rows[0].cells[0].props.shading);
+    }
+}

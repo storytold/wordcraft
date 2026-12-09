@@ -274,7 +274,7 @@
           {
             "attributes": [],
             "name": "findings",
-            "type": "Vec < Finding >"
+            "type": "grades::Findings"
           },
           {
             "attributes": [],
@@ -303,7 +303,7 @@
           {
             "attributes": [],
             "name": "findings",
-            "type": "Vec < Finding >"
+            "type": "grades::Findings"
           },
           {
             "attributes": [],
@@ -765,6 +765,54 @@
         ]
       },
       "type": "scan.rs::DecodeError"
+    },
+    {
+      "derive": "Debug",
+      "generics": "",
+      "shape": {
+        "struct": [
+          {
+            "attributes": [],
+            "name": null,
+            "type": "u8"
+          }
+        ]
+      },
+      "type": "xml.rs::RefKindMask"
+    },
+    {
+      "derive": "Debug",
+      "generics": "",
+      "shape": {
+        "enum": [
+          {
+            "fields": [
+              {
+                "attributes": [],
+                "name": null,
+                "type": "String"
+              }
+            ],
+            "variant": "Clean"
+          },
+          {
+            "fields": [
+              {
+                "attributes": [],
+                "name": null,
+                "type": "String"
+              },
+              {
+                "attributes": [],
+                "name": null,
+                "type": "RefKindMask"
+              }
+            ],
+            "variant": "Escaped"
+          }
+        ]
+      },
+      "type": "xml.rs::AttrValue"
     }
   ]
 }

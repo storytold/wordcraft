@@ -1083,6 +1083,39 @@ fn queued_save_as_stays_with_its_requesting_window() {
     assert_eq!(a.file_panel_owner(), None);
 }
 
+#[test]
+fn queued_insert_picture_answers_only_the_requesting_document() {
+    let (mut rig, app, files, second) = blank_beside_a_document();
+    let mut a = app.with_window_file_panels();
+    let first = a.windows.root_key();
+    assert_ne!(first, second);
+    assert_eq!(a.window_viewport(first), Some(ViewportId::ROOT));
+    assert!(a.window_viewport(second).is_some_and(|viewport| viewport != ViewportId::ROOT));
+
+    let picture = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 30, 30, 255])));
+    let png = wordcraft_geom::picture::encode_format(&picture, image::ImageFormat::Png).unwrap();
+    let count_objects = |a: &mut WordApp| a.session.run("arrange.selectionPane", &json!({})).unwrap().as_array().unwrap().len();
+
+    for (answer, expected) in [(Picked::Contents(vec![("picture.png".into(), png)]), 1), (Picked::Cancelled, 1)] {
+        assert!(a.enter_window(second));
+        a.run("insert.picture", json!({})).unwrap();
+        assert!(a.enter_window(first));
+        assert_eq!(a.file_panel_owner(), Some(second));
+        a.submit_file_panel(first);
+        assert!(files.pending_pick().is_none());
+        a.submit_file_panel(second);
+        assert!(files.answer(answer).is_some());
+
+        rig.frames(&mut a, 2);
+        assert_eq!(a.file_panel_owner(), None);
+        assert!(a.enter_window(first));
+        assert_eq!(text(&a), "First");
+        assert_eq!(count_objects(&mut a), 0);
+        assert!(a.enter_window(second));
+        assert_eq!(count_objects(&mut a), expected);
+    }
+}
+
 /// Each way of opening a file replaces an untouched blank document in its own window, even
 /// when the file arrives while another window draws: File › Open, ⌘O and the File page's
 /// Browse (an asynchronous dialog), the File page's and Start screen's recent list, and
@@ -1494,6 +1527,60 @@ fn windowless_root_draws_every_document_in_a_child_and_closes_exactly_the_reques
     assert!(!a.session.is_open(first_doc) && a.session.is_open(second_doc));
     assert_eq!(text(&a), "Second");
     assert_eq!(a.window_count(), 1);
+}
+
+/// #10142: releases from separate ribbon passes can share a single app command drain.
+#[test]
+fn queued_format_painter_clicks_keep_their_originating_windows() {
+    use craft::ui::runtime::commands::{CommandRef, FirePhase, FireSource, Fired};
+    use craft::ui::runtime::frame::FrameOutput;
+
+    for windowless in [false, true] {
+        let mut rig = if windowless { Rig::windowless() } else { Rig::new() };
+        let mut a = app("Bold source");
+        rig.frames(&mut a, 2);
+        let first = a.windows.shown();
+        a.run("select.text", json!({"text": "Bold"})).unwrap();
+        a.run("format.bold", json!({})).unwrap();
+        a.run("file.new", json!({})).unwrap();
+        a.run("text.insert", json!({"text": "Italic source"})).unwrap();
+        a.run("select.text", json!({"text": "Italic"})).unwrap();
+        a.run("format.italic", json!({})).unwrap();
+        rig.frames(&mut a, 2);
+        let second = a.windows.shown();
+        assert_ne!(second, first);
+        let ctx = rig.ctx();
+        let viewports = a.windows.viewports(&ctx);
+        assert_eq!(viewports.len(), 2);
+        assert_eq!(viewports.contains(&ViewportId::ROOT), !windowless);
+
+        let click = || Fired::new(CommandRef::with_params("edit.formatPainter", json!({})), FireSource::Pointer, FirePhase::Press, 0.0);
+
+        assert!(a.enter_window(first));
+        a.note_format_painter_release(&ctx, false);
+        a.focus_window(second);
+        let mut output = FrameOutput::default();
+        output.fired.push(click());
+        a.run_fired(&ctx, &output);
+        let (format, _, sticky) = a.session.painter.as_ref().expect("the first window armed the brush");
+        assert!(format.bold == Some(true) && format.italic != Some(true) && !sticky);
+        assert_eq!(a.windows.shown(), second, "the active window resumes after the queued click");
+
+        // Two releases from separate ribbon passes share one drain: the first window's ordinary click
+        // turns the armed brush off, the second window's double-click arms it sticky from its own source.
+        assert!(a.enter_window(first));
+        a.note_format_painter_release(&ctx, false);
+        assert!(a.enter_window(second));
+        a.note_format_painter_release(&ctx, true);
+        a.focus_window(first);
+        let mut output = FrameOutput::default();
+        output.fired.push(click());
+        output.fired.push(click());
+        a.run_fired(&ctx, &output);
+        let (format, _, sticky) = a.session.painter.as_ref().expect("the second release survives the shared drain");
+        assert!(format.italic == Some(true) && format.bold != Some(true) && *sticky);
+        assert_eq!(a.windows.shown(), first, "arming the detached brush does not switch the active window");
+    }
 }
 
 /// `ui.closeWindow` says so when nothing was asked: a Save prompt is already up (spec rule 4).

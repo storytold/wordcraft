@@ -163,6 +163,10 @@ pub(crate) fn after_comment_command(app: &mut WordApp, command: &str, succeeded:
     if !succeeded {
         return;
     }
+    let doc_id = app.session.document_id();
+    if app.canvas.pending_comment_focus.is_some_and(|(d, c)| d == doc_id && !app.session.doc.comments.contains_key(&c)) {
+        app.canvas.pending_comment_focus = None;
+    }
     reconcile_active_comment_draft(app);
     if matches!(command, "edit.undo" | "edit.undoTo" | "edit.redo")
         && let Some(comment) = resolved_comment_draft(app)
@@ -208,6 +212,10 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolve
     // There is room for one edit draft. A new field must not replace one waiting for Reopen.
     let editable = !resolved && !draft_blocked && crate::app::command_board::command_enabled(app, "review.editComment");
     let field = ui.make_persistent_id(("comment_edit", document, id));
+    if app.canvas.pending_comment_focus == Some((document, id)) && editable && focus::request(ui.ctx(), FocusTarget::Id(field)) {
+        app.canvas.pending_comment_focus = None;
+        app.canvas.focus_pending = false;
+    }
     let out = TextField::new(tl!("Comment").to_owned(), Bind::given(shown))
         .id(field)
         .lines(FIELD_LINES)

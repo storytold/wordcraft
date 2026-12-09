@@ -754,6 +754,55 @@ fn backstage_save_browse_native_dialog_lands_on_the_document() {
     assert!(h.state().has_document(), "the document stays open after Save");
 }
 
+/// The Web Browse button hands off one Save As with the document bytes. A cancelled
+/// browser request leaves the original document and its unsaved changes intact.
+#[test]
+fn backstage_web_save_as_browse_uses_the_browser_save_ticket() {
+    use craft::host::{PickId, PickKind};
+
+    let name = "Browser note.docx";
+    for cancelled in [false, true] {
+        let files = Arc::new(if cancelled { ScriptedFiles::held().in_browser() } else { ScriptedFiles::new().in_browser().saving_suggested() });
+        let mut a = app_with_files(&files);
+        a.session.doc.core.title = "Browser note".into();
+        let text = "Text saved through Browse";
+        a.run("text.insert", json!({"text": text})).unwrap();
+        let document = a.session.document_id();
+        let core_before = a.session.doc.core.clone();
+        let mut h = file_page(a, "home");
+        h.get_by_label("Save As").click();
+        h.run_steps(4);
+        h.get_by_label("Browse…").click();
+        h.run_steps(6);
+
+        let requests = files.requests();
+        assert_eq!(requests.len(), 1, "Browse starts one file request");
+        assert_eq!(requests[0].kind, PickKind::Save);
+        assert_eq!(requests[0].file_name.as_deref(), Some(name));
+        assert!(requests[0].save_as, "the host receives Save As");
+        let path = std::path::Path::new(name);
+        if cancelled {
+            assert_eq!(files.open(), 1, "the host has the outstanding save ticket");
+            assert!(files.answer_to(PickId(1), Picked::Cancelled));
+            h.run_steps(6);
+            assert!(h.state().session.dirty);
+            assert!(h.state().session.path.is_none());
+            assert_eq!(h.state().session.doc.core, core_before);
+            assert!(files.file(path).is_none());
+        } else {
+            let bytes = files.file(path).expect("Browse passes DOCX bytes to the host");
+            let saved = wordcraft_engine::io::open_bytes(name, &bytes).unwrap();
+            assert_eq!(saved.plain_text(wordcraft_doc::StoryRef::Body), text);
+            assert!(!h.state().session.dirty);
+            assert!(!h.state().ui.backstage);
+        }
+        assert_eq!(files.open(), 0);
+        assert_eq!(files.requests().len(), 1);
+        assert_eq!(h.state().session.document_id(), document);
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), text);
+    }
+}
+
 /// The Save As page's own render loop skips the status bar while Backstage is open, so a
 /// write failure (no permission, disk full, a bad path) needs its own place to say why, or
 /// the page just sits there with a Browse… button and no clue.
