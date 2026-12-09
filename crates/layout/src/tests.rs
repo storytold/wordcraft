@@ -3936,8 +3936,26 @@ fn a_grown_merge_end_row_splits_at_the_last_line_above_the_bottom() {
     let part1 = part1.expect("the end row's first part stays on page 1");
     assert!(part1.bottom() <= l.pages[0].body.bottom() + 0.01, "the part stays inside the page: {part1:?}");
     assert!(part1.h > 100.0, "the part reaches the merged head, not just the row's own text: {part1:?}");
+    // The unmerged cell of the split row is clipped to the part too, not left at full height.
+    let other = l.pages[0].items.iter().find_map(|i| match i {
+        Placed::Cell { rect, row: 2, cell: 1, .. } => Some(*rect),
+        _ => None,
+    });
+    let other = other.expect("the unmerged cell's part stays on page 1");
+    assert!(other.bottom() <= l.pages[0].body.bottom() + 0.01, "the unmerged cell stays inside the page: {other:?}");
     // No whole end row starts page 2 (the continuation part carries no cells).
     assert!(l.pages[1].items.iter().all(|i| !matches!(i, Placed::Cell { row: 2, .. })), "the end row split instead of moving on whole");
+    // The continuation keeps the row's vertical borders below the split, in every column.
+    let mut edges: Vec<f32> = vertical_rules(&l, 0).iter().map(|&(x, _, _)| x).collect();
+    edges.sort_by(f32::total_cmp);
+    edges.dedup();
+    let rules = vertical_rules(&l, 1);
+    for x in edges {
+        assert!(
+            rules.iter().any(|&(rx, top, bottom)| (rx - x).abs() < 0.01 && (top - l.pages[1].body.y).abs() < 0.01 && bottom > top + 10.0),
+            "the continuation keeps the vertical border at x={x}: {rules:?}"
+        );
+    }
 }
 
 /// A grown merge-end row with a tall block of its own text still moves on whole, as in Word:
@@ -4015,6 +4033,112 @@ fn a_split_row_covers_a_carried_merge_tail_ending_in_it() {
     // (17.5pt below the part here), not at the part's end.
     let gap = next.y - part2.bottom();
     assert!(gap > 10.0, "the row covers the carried tail ending in it: gap={gap}");
+}
+
+/// A shaded merge's carried text draws above its continuing background on the next page: the
+/// background is pushed first, the carried heads after the row's content, in drawing order.
+#[test]
+fn a_shaded_merge_draws_its_carried_text_above_its_background() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{LineSpacing, Rgb, VMerge};
+    let mut d = Document::new();
+    let mut t = Table::new(3, 2, 468.0);
+    let mut p = Paragraph::with_text(&["line"; 40].join("\n"), Default::default());
+    p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.cells[0].props.vmerge = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+        row.cells[0].props.shading = Some(Rgb(200, 200, 200));
+    }
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the overflowing merge needs a second page");
+    let page = &l.pages[1];
+    let fills: Vec<usize> = page.items.iter().enumerate().filter(|(_, i)| matches!(i, Placed::Fill { .. })).map(|(k, _)| k).collect();
+    let carried: Vec<usize> = page
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| matches!(i, Placed::Lines { path, l0, .. } if path.0 == [0, 0, 0, 0] && *l0 > 0))
+        .map(|(k, _)| k)
+        .collect();
+    assert!(!fills.is_empty(), "the continuing merge background is drawn");
+    assert!(!carried.is_empty(), "the merge's text continues on page 2");
+    assert!(
+        fills.iter().max() < carried.iter().min(),
+        "the carried text draws above the continuing background: fills at {fills:?}, carried at {carried:?}"
+    );
+}
+
+/// A merge's text crossing a column break continues in the new column: the carried lines
+/// rebase onto its `x`, not the old column's.
+#[test]
+fn a_merge_continuing_in_the_next_column_rebases_its_carried_text() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{LineSpacing, VMerge};
+    let mut d = Document::new();
+    d.last_section.columns.count = 2;
+    let mut t = Table::new(3, 2, 200.0);
+    let mut p = Paragraph::with_text(&["line"; 40].join("\n"), Default::default());
+    p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.cells[0].props.vmerge = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+    }
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let page = &l.pages[0];
+    let mut head_x = None;
+    let mut cont_x = None;
+    for item in &page.items {
+        if let Placed::Lines { path, l0, x, .. } = item
+            && path.0 == [0, 0, 0, 0]
+        {
+            if *l0 == 0 {
+                head_x = Some(*x);
+            } else {
+                cont_x = Some(*x);
+            }
+        }
+    }
+    let (head_x, cont_x) = (head_x.expect("the merge starts in column 1"), cont_x.expect("the merge continues in column 2"));
+    assert!(cont_x - head_x > 100.0, "the carried text rebases onto the new column: head x={head_x}, continuation x={cont_x}");
+    assert!(cont_x < page.body.right(), "the carried text stays inside the page: x={cont_x}");
+}
+
+/// Two held tails of one merged cell keep their spacing on the continuation page: the second
+/// paragraph starts below the first's tail instead of drawing over it.
+#[test]
+fn held_tails_of_one_merged_cell_keep_their_spacing() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{LineSpacing, VMerge};
+    let mut d = Document::new();
+    let mut t = Table::new(3, 2, 468.0);
+    let mut p = Paragraph::with_text(&["line"; 40].join("\n"), Default::default());
+    p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+    let mut q = Paragraph::with_text(&["more"; 10].join("\n"), Default::default());
+    q.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p), wordcraft_doc::para_block(q)];
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.cells[0].props.vmerge = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+    }
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the overflowing merge needs a second page");
+    let tops: Vec<(f32, f32)> = l.pages[1]
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Placed::Lines { path, para, l0, l1, y, .. } if path.0 == [0, 0, 0, 0] || path.0 == [0, 0, 0, 1] => {
+                let base = para.lines[*l0].top;
+                let last = &para.lines[l1 - 1];
+                Some((y + para.lines[*l0].top - base, y + last.top - base + last.height))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tops.len(), 2, "both tails continue on page 2: {tops:?}");
+    assert!(tops[1].0 >= tops[0].1 - 0.01, "the second tail starts below the first: {tops:?}");
 }
 
 #[test]

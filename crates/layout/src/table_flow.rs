@@ -252,22 +252,21 @@ fn phantom_merge_split(row: &table::RowLayout, cut: f32, row_top: f32, heads: &[
     if !(part1 > 0.0 && part1 < row.height) {
         return None;
     }
-    let in_ends = |rect: &Rect| {
-        row.merge.ends.iter().any(|&(sx, sw)| (rect.x - sx).abs() < 0.01 && (rect.w - sw).abs() < 0.01)
-            && !row.merge.spans.iter().any(|&(sx, sw)| (rect.x - sx).abs() < 0.01 && (rect.w - sw).abs() < 0.01)
-    };
+    // Areas outside the original merge spans (the merge ends and the unmerged cells) end at
+    // the part; continuing spans keep their height for `place` to clip at the page bottom.
+    let unspanned = |rect: &Rect| !row.merge.spans.iter().any(|&(sx, sw)| (rect.x - sx).abs() < 0.01 && (rect.w - sw).abs() < 0.01);
     let mut a = Vec::with_capacity(row.items.len());
+    // The continuation keeps the vertical rules' segments below the split, shifted to its top,
+    // as in `split_row_with`; the row's own content all stays in the first part.
+    let mut b = Vec::new();
     for it in &row.items {
         match it {
-            Placed::Fill { rect, color } if in_ends(rect) && rect.bottom() > part1 => {
-                let mut rect = *rect;
-                rect.h = (part1 - rect.y).max(0.0);
-                a.push(Placed::Fill { rect, color: *color });
-            }
-            Placed::Cell { rect, covered, table, row: r, cell, story, clip } if in_ends(rect) && rect.bottom() > part1 => {
-                let mut rect = *rect;
-                rect.h = (part1 - rect.y).max(0.0);
-                a.push(Placed::Cell { rect, covered: *covered, table: table.clone(), row: *r, cell: *cell, story: *story, clip: *clip });
+            Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } if unspanned(rect) && rect.bottom() > part1 => {
+                let mut it = it.clone();
+                if let Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } = &mut it {
+                    rect.h = (part1 - rect.y).max(0.0);
+                }
+                a.push(it);
             }
             Placed::Rule { x0, y0, x1, y1, border } => {
                 if (y0 - y1).abs() < 0.01 {
@@ -282,6 +281,9 @@ fn phantom_merge_split(row: &table::RowLayout, cut: f32, row_top: f32, heads: &[
                     let (t, bt) = (y0.min(*y1), y0.max(*y1));
                     if t < part1 {
                         a.push(Placed::Rule { x0: *x0, y0: t, x1: *x1, y1: bt.min(part1), border: *border });
+                    }
+                    if bt > part1 {
+                        b.push(Placed::Rule { x0: *x0, y0: (t - part1).max(0.0), x1: *x1, y1: bt - part1, border: *border });
                     }
                 }
             }
@@ -306,7 +308,7 @@ fn phantom_merge_split(row: &table::RowLayout, cut: f32, row_top: f32, heads: &[
         },
         table::RowLayout {
             height,
-            items: Vec::new(),
+            items: b,
             bottom: row.bottom,
             edge: row.edge,
             cells: Vec::new(),
@@ -398,8 +400,10 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let in_spans = |spans: &[(f32, f32)], rect: &Rect| spans.iter().any(|&(sx, sw)| (rect.x - sx).abs() < 0.01 && (rect.w - sw).abs() < 0.01);
     // The lines of a vertically merged cell that run past the bottom of the page its merge
     // starts on: Word continues them at the top of the merge's part on the next page (measured
-    // in Word with a merged cell of 450 characters over three rows at a page's foot). Their `y`
-    // is relative to where they continue.
+    // in Word with a merged cell of 450 characters over three rows at a page's foot). Their `x`
+    // is relative to the table origin (the carry path rebases it onto its own column) and
+    // their `y` the top they were split from (the carry path continues the first at its top
+    // and keeps the others' distance from it).
     let held: std::cell::RefCell<Vec<Placed>> = std::cell::RefCell::new(Vec::new());
     // Where that split left the head, per merged line's table-relative `x`: the page-bottom of
     // its last head line, for grown merge-end rows splitting on this same page (their lumped
@@ -434,19 +438,36 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             if starts_page {
                 page_from.set(Some(pg.items.len()));
             }
+            // Held tails carry the top they were split from: the first continues at this row's
+            // top, later ones keep their distance from it; all rebase onto this column.
+            let carry_base = carried
+                .iter()
+                .find_map(|it| match it {
+                    Placed::Lines { y, .. } => Some(*y),
+                    _ => None,
+                })
+                .unwrap_or(0.0);
+            let mut carried_heads: Vec<Placed> = Vec::new();
             for mut it in carried {
                 let lx_rel = match &it {
-                    Placed::Lines { x: lx, .. } => *lx - x,
+                    Placed::Lines { x: lx, .. } => *lx,
                     _ => f32::NAN,
                 };
-                it.translate(0.0, y);
+                if matches!(it, Placed::Lines { .. }) {
+                    it.translate(x, y - carry_base);
+                } else {
+                    it.translate(0.0, y);
+                }
                 let (head, tail) = split_lines_at(it, page_bottom);
                 if row.merge.ends.iter().any(|&(sx, sw)| lx_rel >= sx - 0.01 && lx_rel < sx + sw - 0.01) {
                     let b = head.as_ref().and_then(head_bottom).unwrap_or(y);
                     tail_cover = tail_cover.max(if tail.is_some() { b.max(page_bottom) } else { b });
                 }
-                pg.items.extend(head);
-                held.borrow_mut().extend(tail);
+                carried_heads.extend(head);
+                held.borrow_mut().extend(tail.map(|mut t| {
+                    t.translate(-x, 0.0);
+                    t
+                }));
             }
             // Continuing shading and pictures go under the row's content and borders.
             // The merge's opening border still goes above the row.
@@ -476,7 +497,10 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                         merge_head_end.borrow_mut().push((lx, h));
                     }
                     pg.items.extend(head);
-                    held.borrow_mut().extend(tail);
+                    held.borrow_mut().extend(tail.map(|mut t| {
+                        t.translate(-x, 0.0);
+                        t
+                    }));
                     continue;
                 }
                 // The merged cell's area ends at this page's bottom, #8872 / #9191.
@@ -488,6 +512,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 }
                 pg.items.push(it);
             }
+            // Carried merge text is content: it draws above the continuing backgrounds.
+            pg.items.extend(carried_heads);
         }
         pb.y += row.height;
         // A merge's content never runs past its end row's band: cover a carried tail
@@ -635,14 +661,27 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         table_notes(ctx, pb, &last.items);
     }
     // Lines still held when the table ends (no row followed on a new page) stay where they were
-    // laid out rather than being lost.
+    // laid out rather than being lost: the first at the table's end, the rest keeping their
+    // distance from it, rebased onto the table's column.
     let left: Vec<Placed> = std::mem::take(&mut *held.borrow_mut());
     let at = pb.y;
+    let left_base = left
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { y, .. } => Some(*y),
+            _ => None,
+        })
+        .unwrap_or(0.0);
+    let left_x = pb.col_x() + tl.x;
     if !left.is_empty()
         && let Some(pg) = pb.page()
     {
         for mut it in left {
-            it.translate(0.0, at);
+            if matches!(it, Placed::Lines { .. }) {
+                it.translate(left_x, at - left_base);
+            } else {
+                it.translate(0.0, at);
+            }
             pg.items.push(it);
         }
     }
@@ -785,8 +824,9 @@ pub(crate) fn below(excl: &[WrapArea], mut y: f32, x0: f32, x1: f32) -> f32 {
     y
 }
 
-/// Lines `it` (placed) split at `bottom`: the lines that end above it, and the rest with `y`
-/// made relative to the top of the first of them. Anything else is returned whole.
+/// Lines `it` (placed) split at `bottom`: the lines that end above it, and the rest
+/// starting at their own top, so the carry path keeps held tails' spacing. Anything else is
+/// returned whole.
 fn split_lines_at(it: Placed, bottom: f32) -> (Option<Placed>, Option<Placed>) {
     let Placed::Lines { story, path, para, l0, l1, x, y, turn } = it else { return (Some(it), None) };
     let base = para.lines.get(l0).map(|l| l.top).unwrap_or(0.0);
@@ -794,7 +834,8 @@ fn split_lines_at(it: Placed, bottom: f32) -> (Option<Placed>, Option<Placed>) {
     if split >= l1 {
         return (Some(Placed::Lines { story, path, para, l0, l1, x, y, turn }), None);
     }
-    let tail = Placed::Lines { story, path: path.clone(), para: para.clone(), l0: split, l1, x, y: 0.0, turn };
+    let tail_top = para.lines.get(split).map(|l| y + l.top - base).unwrap_or(y);
+    let tail = Placed::Lines { story, path: path.clone(), para: para.clone(), l0: split, l1, x, y: tail_top, turn };
     let head = (split > l0).then_some(Placed::Lines { story, path, para, l0, l1: split, x, y, turn });
     (head, Some(tail))
 }
