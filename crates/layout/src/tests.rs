@@ -14431,7 +14431,7 @@ fn a_paragraph_opening_with_a_break_moves_once_whatever_it_keeps() {
         (end(filler - 1), end(filler), column(l.caret(&Pos::body(filler + 1, 0)).unwrap()))
     };
     for (brk, cols, fills) in
-        [(wordcraft_doc::para::COLUMN_BREAK, 2u32, [34, 41, 48, 49, 50]), (wordcraft_doc::para::PAGE_BREAK, 1, [43, 46, 48, 49, 50])]
+        [(wordcraft_doc::para::COLUMN_BREAK, 2u32, [34, 41, 48, 51, 52]), (wordcraft_doc::para::PAGE_BREAK, 1, [43, 46, 48, 51, 52])]
     {
         for filler in fills {
             let (before, heading, _) = layout(brk, cols, filler, Keep::None);
