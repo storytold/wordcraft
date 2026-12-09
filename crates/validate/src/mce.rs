@@ -605,6 +605,7 @@ impl<'a> MceProjector<'a> {
                         self.abort_stream(self.reader.resolver_level());
                         return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "unclosed XML element at end of input").into());
                     }
+                    self.fused = true;
                     return Ok(ProjectedEvent::Event(Event::Eof));
                 }
                 Event::Start(e) => {
