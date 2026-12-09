@@ -32,7 +32,7 @@
 //! re-pushing only that element's own bindings on exit), so sibling Fallbacks under large
 //! inherited namespace declarations never clone ancestor namespace buffers.
 
-use std::collections::VecDeque;
+use std::{borrow::Cow, collections::VecDeque};
 
 use quick_xml::{
     XmlVersion,
@@ -802,15 +802,16 @@ impl<'a> MceProjector<'a> {
 
         let pre_open_level = self.reader.resolver_level().saturating_sub(1);
 
+        if !is_empty && self.open_depth >= self.max_depth {
+            self.budget_limit = Some(BudgetLimit::Depth);
+            return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
+        }
+        if let Err(err) = check_element_attributes(&element) {
+            self.abort_stream(pre_open_level);
+            return Err(err);
+        }
+
         if self.skip_depth > 0 {
-            if !is_empty && self.open_depth >= self.max_depth {
-                self.budget_limit = Some(BudgetLimit::Depth);
-                return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
-            }
-            if let Err(err) = check_element_attributes(&element) {
-                self.abort_stream(pre_open_level);
-                return Err(err);
-            }
             if !is_empty {
                 self.skip_depth += 1;
                 self.open_depth += 1;
@@ -820,19 +821,9 @@ impl<'a> MceProjector<'a> {
             return Ok(None);
         }
 
-        if !is_empty && self.open_depth >= self.max_depth {
-            self.budget_limit = Some(BudgetLimit::Depth);
-            return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
-        }
-
         let scope = self.snapshot();
         let parent_is_alt = self.frames.last().is_some_and(|f| f.kind == FrameKind::AlternateContent);
-        if parent_is_alt {
-            if let Err(err) = check_element_attributes(&element) {
-                self.abort_stream(pre_open_level);
-                return Err(err);
-            }
-        } else if let Some(budget_step) = self.install_scope(&element, scope, pre_open_level)? {
+        if !parent_is_alt && let Some(budget_step) = self.install_scope(&element, scope, pre_open_level)? {
             return Ok(Some(budget_step));
         }
 
@@ -1270,7 +1261,7 @@ impl<'a> MceProjector<'a> {
     /// the projector's active delta stacks. `mc:MustUnderstand` is explicitly ignored per
     /// measured Windows Word behaviour (critic-probes M1/M2, 2026-12-05).
     fn push_scope_attrs(&mut self, element: &BytesStart<'_>) -> quick_xml::Result<Result<(), BudgetLimit>> {
-        for attr_res in element.attributes() {
+        for attr_res in element.attributes().with_checks(false) {
             let attr = attr_res?;
             if attr.key.as_namespace_binding().is_some() {
                 continue;
@@ -1383,11 +1374,38 @@ impl<'a> MceProjector<'a> {
     }
 }
 
-/// Validate attribute syntax (including duplicate-attribute detection) on an element whose
-/// attributes are not otherwise iterated by `push_scope_attrs`.
+/// Whether `b` is an XML 1.0 whitespace byte (`S` = SP, HTAB, CR, LF).
+fn is_xml_whitespace_byte(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// Reject adjacent XML attributes without separating whitespace (e.g. `<x a="1"b="2"/>`),
+/// which `quick-xml` 0.41's attribute iterator accepts without returning an error.
+fn check_attribute_whitespace(raw: &[u8], attr: &quick_xml::events::attributes::Attribute<'_>) -> quick_xml::Result<()> {
+    let Cow::Borrowed(val) = &attr.value else {
+        return Ok(());
+    };
+    let Some(rel_start) = val.as_ptr().addr().checked_sub(raw.as_ptr().addr()) else {
+        return Ok(());
+    };
+    // `val` is the slice inside `raw` between opening and closing quotes, so
+    // `rel_start + val.len()` is the closing quote and `+ 1` is the byte immediately after it.
+    // `BytesStart` strips `<` and trailing `>` / `/>`, so `None` corresponds to `>` or `/>`,
+    // and any byte remaining after the closing quote must be XML whitespace (XML 1.0 §3.1).
+    let after_quote = rel_start.saturating_add(val.len()).saturating_add(1);
+    if raw.get(after_quote).is_some_and(|&next| !is_xml_whitespace_byte(next)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "missing whitespace between XML attributes").into());
+    }
+    Ok(())
+}
+
+/// Validate attribute syntax (including whitespace separation and duplicate-attribute detection)
+/// on every element processed by `MceProjector`.
 fn check_element_attributes(element: &BytesStart<'_>) -> quick_xml::Result<()> {
+    let raw = element.as_ref();
     for attr_res in element.attributes() {
-        attr_res?;
+        let attr = attr_res?;
+        check_attribute_whitespace(raw, &attr)?;
     }
     Ok(())
 }
