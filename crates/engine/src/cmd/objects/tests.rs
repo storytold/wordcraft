@@ -432,6 +432,127 @@ fn two_inserted_pictures_in_a_row_are_both_kept() {
     assert_eq!(s.run("arrange.selectionPane", &json!({})).unwrap().as_array().map(Vec::len), Some(2));
 }
 
+#[test]
+fn picture_border_uses_picked_pictures_even_when_a_shape_is_primary() {
+    for (picked, expected) in
+        [(&[2, 0][..], [true, false]), (&[2, 0, 1][..], [true, true]), (&[0, 2, 1][..], [true, true]), (&[2][..], [false, false])]
+    {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        for w in [20, 24] {
+            let data = super::super::insert::base64_encode(&png(w, 10));
+            s.run("insert.picture", &json!({"data": data})).unwrap();
+        }
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("insert.shape", &json!({"kind": "rectangle"})).unwrap();
+        s.run("caret.docStart", &json!({})).unwrap();
+        for index in picked {
+            s.run("select.addObject", &json!({"index": index})).unwrap();
+        }
+        let selection = s.sel.clone();
+        let extras = s.also_selected.clone();
+        let undo = s.undo_depth();
+        let shape = |s: &Session| {
+            let (_, object) = all_objects(s).into_iter().find(|(_, o)| matches!(o, InlineObject::Shape { .. })).unwrap();
+            serde_json::to_value(object).unwrap()
+        };
+        let shape_before = shape(&s);
+        let borders = |s: &Session| {
+            all_objects(s)
+                .into_iter()
+                .filter_map(|(_, o)| match o {
+                    InlineObject::Image { media, .. } => Some(s.picture_looks.get(&media).is_some_and(|l| l.border.is_some())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let result = s.run("picture.border", &json!({"width": 3}));
+        if expected == [false, false] {
+            assert!(result.is_err(), "a shape alone cannot take a picture border");
+            assert_eq!(s.undo_depth(), undo);
+        } else {
+            result.unwrap();
+            assert_eq!(s.undo_depth(), undo + 1);
+        }
+        assert_eq!(s.sel, selection);
+        assert_eq!(s.also_selected, extras);
+        assert_eq!(shape(&s), shape_before);
+        assert_eq!(borders(&s), expected);
+        if expected != [false, false] {
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(borders(&s), [false, false]);
+            assert_eq!(shape(&s), shape_before);
+        }
+    }
+}
+
+#[test]
+fn picture_border_uses_pictures_in_a_text_range_in_either_order() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    for (order, picture_first) in
+        [(&["insert.shape", "insert.picture"][..], false), (&["insert.picture", "insert.shape"][..], true), (&["insert.shape"][..], false)]
+    {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Lead "));
+        for command in order {
+            s.run("caret.docEnd", &json!({})).unwrap();
+            let params = if *command == "insert.shape" { json!({"kind": "rectangle"}) } else { json!({"data": data}) };
+            s.run(command, &params).unwrap();
+        }
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": " tail"})).unwrap();
+        let focus = s.doc.end_of(StoryRef::Body);
+        s.run("select.range", &json!({"anchor": Pos::body(0, 0), "focus": focus})).unwrap();
+        let selection = s.sel.clone();
+        assert!(s.also_selected.is_empty());
+        assert!(object_selection(&s).is_none(), "this selects ordinary text as well as the object anchors");
+        let shape = |s: &Session| all_objects(s).into_iter().find(|(_, o)| matches!(o, InlineObject::Shape { .. })).map(|(_, o)| o).unwrap();
+        let media =
+            |s: &Session| all_objects(s).into_iter().find_map(|(_, o)| if let InlineObject::Image { media, .. } = o { Some(media) } else { None });
+        let before = (shape(&s), media(&s), s.undo_depth());
+        if !picture_first {
+            assert!(matches!(s.run("picture.crop", &json!({"left": 0.1})), Err(CmdError::Disabled(_))));
+        }
+        let result = s.run("picture.border", &json!({"width": 3}));
+        assert_eq!(s.sel, selection);
+        assert!(s.also_selected.is_empty());
+        assert_eq!(shape(&s), before.0);
+        if let Some(original) = &before.1 {
+            result.unwrap();
+            let image = media(&s).unwrap();
+            assert!(s.picture_looks.get(&image).is_some_and(|l| l.border.is_some()));
+            assert_eq!(s.undo_depth(), before.2 + 1);
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(media(&s).as_ref(), Some(original));
+            assert_eq!(shape(&s), before.0);
+            assert_eq!(s.sel, selection);
+        } else {
+            assert!(matches!(result, Err(CmdError::Disabled(_))));
+            assert_eq!(s.undo_depth(), before.2);
+        }
+    }
+}
+
+/// #8832: a picture command on several selected pictures changes each, in one undo step.
+#[test]
+fn picture_border_applies_to_every_selected_picture() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    s.run("select.addObject", &json!({"index": 1})).unwrap();
+    let media = |s: &Session| {
+        all_objects(s)
+            .into_iter()
+            .map(|(_, o)| matches!(o, InlineObject::Image { media, .. } if s.picture_looks.get(&media).is_some_and(|l| l.border.is_some())))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(media(&s), [false, false]);
+    s.run("picture.border", &json!({"width": 3})).unwrap();
+    assert_eq!(media(&s), [true, true]);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(media(&s), [false, false]);
+}
+
 /// #2019: Insert › Shapes adds each new shape beside the selected one, as Word draws it, so
 /// shapes inserted in a row are all kept (the second used to replace the first, which stays
 /// selected after its insert). Selected text stays too, and the new shape is selected.
@@ -1796,4 +1917,877 @@ fn only_ink_members_pin_a_group() {
         }
     }
     assert!(!holds_ink(&group), "a group of charts is not pinned");
+}
+
+/// Issue #5896: shape.outline can remove the frame (color: null), change width without
+/// erasing stroke color, set dash and cap, and acts on a text box while typing inside it.
+#[test]
+fn shape_outline_and_fill_on_text_box() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.textBox", &json!({"text": "A text box with a frame"})).unwrap();
+    // While typing inside the text box:
+    // 1. shape.outline with {"color": null} removes the frame (stroke is None).
+    s.run("shape.outline", &json!({"color": null})).unwrap();
+    let (pos, _id) = text_box_target(&s).unwrap();
+    let o = s.doc.para_at(&pos).unwrap().object_at(pos.off).unwrap();
+    let InlineObject::Shape { stroke, .. } = o else { panic!("{o:?}") };
+    assert_eq!(*stroke, None, "frame removed");
+
+    // 2. shape.outline can restore the frame with color, width, dash and cap:
+    s.run("shape.outline", &json!({"color": "156082", "width": 1.5, "dash": "dash", "cap": "rnd"})).unwrap();
+    let o = s.doc.para_at(&pos).unwrap().object_at(pos.off).unwrap();
+    let InlineObject::Shape { stroke, stroke_width, extra, .. } = o else { panic!("{o:?}") };
+    assert_eq!(*stroke, Some(Rgb(0x15, 0x60, 0x82)));
+    assert_eq!(*stroke_width, 1.5);
+    assert_eq!(extra.dash, wordcraft_doc::line_dash::LineDash::Dash);
+    assert_eq!(extra.cap, wordcraft_doc::connector::LineCap::Round);
+
+    // 3. Changing only the width preserves the stroke color:
+    s.run("shape.outline", &json!({"width": 3.0})).unwrap();
+    let o = s.doc.para_at(&pos).unwrap().object_at(pos.off).unwrap();
+    let InlineObject::Shape { stroke, stroke_width, .. } = o else { panic!("{o:?}") };
+    assert_eq!(*stroke, Some(Rgb(0x15, 0x60, 0x82)), "color kept when width changed");
+    assert_eq!(*stroke_width, 3.0);
+
+    // 4. Malformed non-null colors are rejected before mutation:
+    assert!(matches!(s.run("shape.outline", &json!({"color": 123})), Err(CmdError::Params(_))));
+    assert!(matches!(s.run("shape.outline", &json!({"color": "not-a-hex"})), Err(CmdError::Params(_))));
+    let o = s.doc.para_at(&pos).unwrap().object_at(pos.off).unwrap();
+    let InlineObject::Shape { stroke, .. } = o else { panic!("{o:?}") };
+    assert_eq!(*stroke, Some(Rgb(0x15, 0x60, 0x82)), "color preserved on error");
+
+    // 5. Unlocked size edits preserve the other dimension:
+    s.run("picture.size", &json!({"width": 100.0, "height": 80.0, "lockAspect": false})).unwrap();
+    s.run("picture.size", &json!({"width": 250.0, "lockAspect": false})).unwrap();
+    let o = s.doc.para_at(&pos).unwrap().object_at(pos.off).unwrap();
+    let (w, h) = obj_size(o);
+    assert_eq!((w, h), (250.0, 80.0), "height preserved on width edit");
+
+    s.run("picture.size", &json!({"height": 150.0, "lockAspect": false})).unwrap();
+    let o = s.doc.para_at(&pos).unwrap().object_at(pos.off).unwrap();
+    let (w, h) = obj_size(o);
+    assert_eq!((w, h), (250.0, 150.0), "width preserved on height edit");
+
+    // 6. shape.effects targets the active text box when typing inside it:
+    s.run("shape.effects", &json!({"shadow": "offsetBottomRight"})).unwrap();
+    let o = s.doc.para_at(&pos).unwrap().object_at(pos.off).unwrap();
+    let InlineObject::Shape { effects, .. } = o else { panic!("{o:?}") };
+    assert!(effects.shadow.is_some(), "shadow applied to text box");
+
+    // 7. arrange.bounds targets the active text box when typing inside it:
+    let caret_sel = s.sel.clone();
+    s.run("arrange.bounds", &json!({"width": 300.0, "height": 180.0})).unwrap();
+    let o = s.doc.para_at(&pos).unwrap().object_at(pos.off).unwrap();
+    let (w, h) = obj_size(o);
+    assert_eq!((w, h), (300.0, 180.0), "bounds applied to active text box");
+
+    // Restore typing caret inside text box so selected(&s) is None:
+    s.sel = caret_sel.clone();
+    assert!(selected(&s).is_none(), "caret is inside text box, no outer object selected");
+
+    // arrange.moveWithText targets the active text box once it is floating:
+    assert!(s.run("arrange.moveWithText", &json!({"value": true})).is_err(), "inline text box cannot move with text");
+    s.run("arrange.wrap", &json!({"wrap": "square"})).unwrap();
+    s.sel = caret_sel;
+    assert!(selected(&s).is_none(), "caret restored inside text box");
+    s.run("arrange.moveWithText", &json!({"value": false})).unwrap();
+    let o = s.doc.para_at(&pos).unwrap().object_at(pos.off).unwrap();
+    let (_, _, float) = o.frame().unwrap();
+    assert_eq!(float.v_rel, wordcraft_doc::para::Anchor::Page, "moveWithText targets active floating text box");
+
+    // 8. When a picture is selected, shape.fill, shape.effects, and shape.outline do not target the text box:
+    let data = super::super::insert::base64_encode(&png(10, 10));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    assert!(matches!(s.run("shape.fill", &json!({"color": "FF0000"})), Err(CmdError::Disabled(_))));
+    assert!(matches!(s.run("shape.effects", &json!({"shadow": "none"})), Err(CmdError::Disabled(_))));
+    assert!(matches!(s.run("shape.outline", &json!({"color": "FF0000"})), Err(CmdError::Disabled(_))));
+
+    // 9. fit_size normalizes NaN and clamps below 1 pt to 1 pt:
+    assert_eq!(super::picture::fit_size(f32::NAN, 0.0, false), (1.0, 1.0));
+    assert_eq!(super::picture::fit_size(-50.0, 0.0, false), (1.0, 1.0));
+}
+
+/// Issue #5896: `arrange.align` and `arrange.position` use the active text box's own
+/// dimensions when invoked from a typing caret inside it, matching explicit object selection.
+#[test]
+fn arrange_align_and_position_on_active_text_box() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.textBox", &json!({"text": "Sized text box"})).unwrap();
+    let caret_sel = s.sel.clone();
+    let (pos, _) = text_box_target(&s).unwrap();
+    s.run("picture.size", &json!({"width": 250.0, "height": 140.0, "lockAspect": false})).unwrap();
+
+    let float_xy = |s: &Session| {
+        let o = s.doc.para_at(&pos).unwrap().object_at(pos.off).unwrap();
+        let (_, _, f) = o.frame().unwrap();
+        (f.x, f.y)
+    };
+
+    for value in ["center", "right"] {
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("arrange.align", &json!({"value": "left"})).unwrap();
+        s.run("arrange.align", &json!({"value": value})).unwrap();
+        let from_selected = float_xy(&s).0;
+
+        s.sel = caret_sel.clone();
+        assert!(selected(&s).is_none(), "caret inside text box for align {value}");
+        s.run("arrange.align", &json!({"value": "left"})).unwrap();
+        s.run("arrange.align", &json!({"value": value})).unwrap();
+        let from_caret = float_xy(&s).0;
+        assert_eq!(from_caret, from_selected, "align {value} matches explicit selection");
+    }
+
+    for preset in ["middleCenter", "bottomRight"] {
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("arrange.position", &json!({"preset": "topLeft"})).unwrap();
+        s.run("arrange.position", &json!({"preset": preset})).unwrap();
+        let from_selected = float_xy(&s);
+
+        s.sel = caret_sel.clone();
+        assert!(selected(&s).is_none(), "caret inside text box for position {preset}");
+        s.run("arrange.position", &json!({"preset": "topLeft"})).unwrap();
+        s.run("arrange.position", &json!({"preset": preset})).unwrap();
+        let from_caret = float_xy(&s);
+        assert_eq!(from_caret, from_selected, "position {preset} matches explicit selection");
+    }
+}
+
+/// Issue #5896 P2: typing inside a canvas text box routes Fill, Outline, Effects, Size, and
+/// Rotation to that text box member (leaving the canvas and siblings untouched), keeps
+/// canvas-owned placement commands disabled, and keeps commands disabled inside a regular group.
+#[test]
+fn typing_in_canvas_text_box_formats_member_not_canvas() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.canvas", &json!({"width": 400, "height": 300, "fill": "FFF2CC", "outline": "1F4E79"})).unwrap();
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 40})).unwrap();
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    let tb_res = s.run("insert.textBox", &json!({"text": "Canvas note"})).unwrap();
+    let tb_id = tb_res["story"].as_u64().unwrap() as u32;
+    assert_eq!(s.sel.focus.story, StoryRef::Part(tb_id));
+    assert!(selected(&s).is_none());
+    assert!(crate::cmd::canvas::selected_member(&s).is_none());
+
+    s.run("shape.fill", &json!({"color": "FF0000"})).unwrap();
+    s.run("shape.outline", &json!({"color": null})).unwrap();
+    let canvas_mid = all_objects(&s).into_iter().next().unwrap().1;
+    let InlineObject::Group { children: mid_children, .. } = &canvas_mid else { panic!("{canvas_mid:?}") };
+    assert!(matches!(&mid_children[1].obj, InlineObject::Shape { stroke: None, .. }));
+    assert_eq!(canvas_mid.canvas_style().and_then(|st| st.stroke), Rgb::parse("1F4E79"));
+
+    s.run("shape.outline", &json!({"color": "00AA00", "width": 2.0, "dash": "dash", "cap": "rnd"})).unwrap();
+    s.run("shape.effects", &json!({"shadow": "offsetBottomRight"})).unwrap();
+    s.run("picture.size", &json!({"width": 180.0, "height": 90.0, "lockAspect": false})).unwrap();
+    s.run("arrange.rotation", &json!({"degrees": 15.0})).unwrap();
+
+    let canvas = all_objects(&s).into_iter().next().unwrap().1;
+    let InlineObject::Group { w: cw, h: ch, float: cf, children, canvas: Some(style), .. } = &canvas else {
+        panic!("expected canvas: {canvas:?}");
+    };
+    assert_eq!((*cw, *ch, cf.spin().deg), (400.0, 300.0, 0.0));
+    assert_eq!(style.fill, Rgb::parse("FFF2CC").map(wordcraft_doc::fill::Fill::solid));
+    assert_eq!(style.stroke, Rgb::parse("1F4E79"));
+    assert_eq!(style.stroke_width, 0.75);
+
+    assert_eq!(obj_size(&children[0].obj), (100.0, 40.0), "sibling shape size untouched");
+    let InlineObject::Shape { effects: sib_fx, .. } = &children[0].obj else { panic!() };
+    assert!(sib_fx.shadow.is_none(), "sibling shape effects untouched");
+
+    let InlineObject::Shape { w, h, fill, stroke, stroke_width, float, effects, extra, story, .. } = &children[1].obj else {
+        panic!("expected text box member");
+    };
+    assert_eq!(*story, Some(tb_id));
+    assert_eq!((*w, *h), (180.0, 90.0));
+    assert_eq!(*fill, Rgb::parse("FF0000").map(wordcraft_doc::fill::Fill::solid));
+    assert_eq!(*stroke, Rgb::parse("00AA00"));
+    assert_eq!(*stroke_width, 2.0);
+    assert_eq!(extra.dash, wordcraft_doc::line_dash::LineDash::Dash);
+    assert_eq!(extra.cap, wordcraft_doc::connector::LineCap::Round);
+    assert!(effects.shadow.is_some());
+    assert_eq!(float.spin().deg, 15.0);
+
+    for (cmd, params) in [
+        ("arrange.wrap", json!({"wrap": "square"})),
+        ("arrange.align", json!({"value": "center"})),
+        ("arrange.position", json!({"preset": "middleCenter"})),
+        ("arrange.moveWithText", json!({"value": true})),
+        ("arrange.copyTo", json!({"x": 50.0, "y": 50.0})),
+    ] {
+        assert!(matches!(s.run(cmd, &params), Err(CmdError::Disabled(_))), "{cmd} stays disabled for canvas member");
+    }
+
+    // Regular group: typing inside a grouped text box leaves shape commands disabled without modifying the group.
+    let mut g = Session::new(wordcraft_doc::Document::new());
+    g.run("insert.shape", &json!({"kind": "rectangle"})).unwrap();
+    g.run("arrange.wrap", &json!({"wrap": "square"})).unwrap();
+    g.sel = Selection::caret(g.doc.end_of(StoryRef::Body));
+    let grouped_tb_id = g.run("insert.textBox", &json!({"text": "Grouped note"})).unwrap()["story"].as_u64().unwrap() as u32;
+    g.run("arrange.wrap", &json!({"wrap": "square"})).unwrap();
+    g.run("select.objects", &json!({"index": 0})).unwrap();
+    g.run("select.addObject", &json!({"index": 1})).unwrap();
+    g.run("arrange.group", &json!({})).unwrap();
+    g.sel = Selection::caret(g.doc.end_of(StoryRef::Part(grouped_tb_id)));
+    let before_group = all_objects(&g).into_iter().next().unwrap().1;
+    for (cmd, params) in [
+        ("shape.fill", json!({"color": "FF0000"})),
+        ("shape.outline", json!({"color": null})),
+        ("shape.effects", json!({"shadow": "offsetBottomRight"})),
+        ("picture.size", json!({"width": 180.0, "lockAspect": false})),
+        ("arrange.rotation", json!({"degrees": 15.0})),
+    ] {
+        assert!(matches!(g.run(cmd, &params), Err(CmdError::Disabled(_))), "{cmd} disabled inside regular group");
+    }
+    assert_eq!(all_objects(&g).into_iter().next().unwrap().1, before_group);
+}
+
+/// Issue #5896: `shape.outline` rejects unknown or non-string `dash` and `cap` parameters
+/// instead of silently falling back to Solid / Flat.
+#[test]
+fn shape_outline_rejects_unknown_dash_and_cap() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.shape", &json!({"kind": "rectangle"})).unwrap();
+    s.run("shape.outline", &json!({"color": "156082", "width": 2.0, "dash": "dash", "cap": "rnd"})).unwrap();
+
+    for bad in
+        [json!({"cap": "round"}), json!({"dash": "dotted"}), json!({"cap": 42}), json!({"dash": false}), json!({"dash": null}), json!({"cap": null})]
+    {
+        assert!(matches!(s.run("shape.outline", &bad), Err(CmdError::Params(_))), "expected Params error for {bad}");
+    }
+
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Shape { stroke, stroke_width, extra, .. } = o else { panic!("{o:?}") };
+    assert_eq!(stroke, Rgb::parse("156082"));
+    assert_eq!(stroke_width, 2.0);
+    assert_eq!(extra.dash, wordcraft_doc::line_dash::LineDash::Dash);
+    assert_eq!(extra.cap, wordcraft_doc::connector::LineCap::Round);
+}
+
+/// Issue #5896: with multiple shapes selected, Line and Layout commands update every selected target.
+#[test]
+fn multi_shape_selection_updates_outline_and_layout_on_all() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let id0 = s.run("insert.textBox", &json!({"text": "First", "width": 120.0, "height": 60.0})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("arrange.wrap", &json!({"wrap": "square"})).unwrap();
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    let id1 = s.run("insert.textBox", &json!({"text": "Second", "width": 200.0, "height": 90.0})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("arrange.wrap", &json!({"wrap": "square"})).unwrap();
+
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("select.addObject", &json!({"index": 1})).unwrap();
+
+    s.run("shape.outline", &json!({"color": "156082", "width": 2.5, "dash": "lgDash", "cap": "sq"})).unwrap();
+    s.run("picture.size", &json!({"width": 160.0, "lockAspect": false})).unwrap();
+    s.run("arrange.rotation", &json!({"degrees": 30.0})).unwrap();
+    s.run("shape.alignText", &json!({"anchor": "ctr"})).unwrap();
+    s.run("shape.textDirection", &json!({"dir": "vert"})).unwrap();
+    assert_eq!(picked_objects(&s).len(), 2, "multi-selection preserved across formatting and layout");
+
+    let objs = all_objects(&s);
+    assert_eq!(objs.len(), 2);
+    for (idx, ((_, o), expected_h)) in objs.iter().zip([60.0, 90.0]).enumerate() {
+        let InlineObject::Shape { w, h, stroke, stroke_width, float, extra, .. } = o else { panic!("{o:?}") };
+        assert_eq!((*w, *h), (160.0, expected_h), "box {idx} kept its own height");
+        assert_eq!(*stroke, Rgb::parse("156082"), "box {idx} stroke");
+        assert_eq!(*stroke_width, 2.5, "box {idx} stroke width");
+        assert_eq!(extra.dash, wordcraft_doc::line_dash::LineDash::LongDash, "box {idx} dash");
+        assert_eq!(extra.cap, wordcraft_doc::connector::LineCap::Square, "box {idx} cap");
+        assert_eq!(float.spin().deg, 30.0, "box {idx} rotation");
+    }
+    for id in [id0, id1] {
+        let body = s.doc.parts.get(&id).unwrap().body;
+        assert_eq!(body.anchor, VAlign::Center);
+        assert_eq!(body.vert, TextVert::Vert);
+    }
+
+    s.run("shape.outline", &json!({"color": null})).unwrap();
+    for (_, o) in all_objects(&s) {
+        let InlineObject::Shape { stroke, .. } = o else { panic!("{o:?}") };
+        assert_eq!(stroke, None);
+    }
+}
+
+/// Issue #5896: "No line", dash preset, and line cap set via `shape.outline` survive a DOCX save/open round trip.
+#[test]
+fn shape_outline_no_line_dash_and_cap_round_trip_docx() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.textBox", &json!({"text": "Borderless"})).unwrap();
+    s.run("shape.outline", &json!({"color": null})).unwrap();
+
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle"})).unwrap();
+    s.run("shape.outline", &json!({"color": "156082", "width": 2.25, "dash": "dashDot", "cap": "rnd"})).unwrap();
+
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "ellipse"})).unwrap();
+    s.run("shape.outline", &json!({"color": "C00000", "width": 1.5, "dash": "sysDot", "cap": "sq"})).unwrap();
+
+    let bytes = crate::io::save_bytes("out.docx", &s.doc).unwrap();
+    let mut s2 = Session::new(wordcraft_doc::Document::new());
+    s2.run("file.open", &json!({"path": "out.docx", "data": crate::cmd::insert::base64_encode(&bytes)})).unwrap();
+
+    let objs = all_objects(&s2);
+    assert_eq!(objs.len(), 3);
+    let InlineObject::Shape { stroke: tb_stroke, story, .. } = &objs[0].1 else { panic!("{:?}", objs[0]) };
+    assert!(story.is_some());
+    assert_eq!(*tb_stroke, None, "No line preserved through DOCX round trip");
+
+    let InlineObject::Shape { stroke, stroke_width, extra, .. } = &objs[1].1 else { panic!("{:?}", objs[1]) };
+    assert_eq!(*stroke, Rgb::parse("156082"));
+    assert!((*stroke_width - 2.25).abs() < 0.05, "width {stroke_width}");
+    assert_eq!(extra.dash, wordcraft_doc::line_dash::LineDash::DashDot);
+    assert_eq!(extra.cap, wordcraft_doc::connector::LineCap::Round);
+
+    let InlineObject::Shape { stroke, stroke_width, extra, .. } = &objs[2].1 else { panic!("{:?}", objs[2]) };
+    assert_eq!(*stroke, Rgb::parse("C00000"));
+    assert!((*stroke_width - 1.5).abs() < 0.05, "width {stroke_width}");
+    assert_eq!(extra.dash, wordcraft_doc::line_dash::LineDash::SystemDot);
+    assert_eq!(extra.cap, wordcraft_doc::connector::LineCap::Square);
+}
+
+/// Issue #5896: mixed multi-selections enable `shape.fill`, `shape.outline`, `shape.effects`,
+/// `shape.alignText`, and `shape.textDirection` whenever at least one selected target matches.
+#[test]
+fn mixed_object_multi_selection_enables_shape_and_text_box_commands() {
+    // Picture selected first + rectangle added via select.addObject.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let data = super::super::insert::base64_encode(&png(12, 12));
+    s.run("insert.picture", &json!({"data": data, "width": 60})).unwrap();
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle"})).unwrap();
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("select.addObject", &json!({"index": 1})).unwrap();
+
+    s.run("shape.fill", &json!({"color": "00AA00"})).unwrap();
+    s.run("shape.outline", &json!({"color": "FF0000", "dash": "dash"})).unwrap();
+    s.run("shape.effects", &json!({"shadow": "offsetBottomRight"})).unwrap();
+    assert!(matches!(s.run("shape.alignText", &json!({"anchor": "b"})), Err(CmdError::Disabled(_))));
+    assert!(matches!(s.run("shape.textDirection", &json!({"dir": "vert"})), Err(CmdError::Disabled(_))));
+
+    let objs = all_objects(&s);
+    assert!(matches!(&objs[0].1, InlineObject::Image { .. }));
+    let InlineObject::Shape { fill, stroke, effects, extra, .. } = &objs[1].1 else { panic!("{:?}", objs[1]) };
+    assert_eq!(*fill, Rgb::parse("00AA00").map(wordcraft_doc::fill::Fill::solid));
+    assert_eq!(*stroke, Rgb::parse("FF0000"));
+    assert_eq!(extra.dash, wordcraft_doc::line_dash::LineDash::Dash);
+    assert!(effects.shadow.is_some());
+
+    // Plain shape selected first + text box added via select.addObject.
+    let mut s2 = Session::new(wordcraft_doc::Document::new());
+    s2.run("insert.shape", &json!({"kind": "rectangle"})).unwrap();
+    s2.sel = Selection::caret(s2.doc.end_of(StoryRef::Body));
+    let tb_id = s2.run("insert.textBox", &json!({"text": "Mixed box"})).unwrap()["story"].as_u64().unwrap() as u32;
+    s2.run("select.objects", &json!({"index": 0})).unwrap();
+    s2.run("select.addObject", &json!({"index": 1})).unwrap();
+
+    s2.run("shape.alignText", &json!({"anchor": "b"})).unwrap();
+    s2.run("shape.textDirection", &json!({"dir": "vert270"})).unwrap();
+    let body = s2.doc.parts.get(&tb_id).unwrap().body;
+    assert_eq!(body.anchor, VAlign::Bottom);
+    assert_eq!(body.vert, TextVert::Vert270);
+}
+
+/// Issue #5896: `arrange.align` and `arrange.position` inside an active text box anchored in
+/// a later section use that anchor section's margins rather than section 0's.
+#[test]
+fn arrange_align_and_position_use_text_box_anchor_section() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("layout.margins", &json!({"left": 144.0, "right": 144.0})).unwrap();
+    let sect1_tw = crate::cmd::page::sect(&s).text_width();
+    let sect0_tw = s.doc.sections()[0].1.text_width();
+    assert!(sect1_tw < sect0_tw, "section 1 has narrower text area");
+
+    s.run("insert.textBox", &json!({"text": "Section 1 box", "width": 100.0, "height": 50.0})).unwrap();
+    s.run("arrange.align", &json!({"value": "right"})).unwrap();
+    let (pos, o) = selected_or_text_box(&s).unwrap();
+    let (_, _, f) = o.frame().unwrap();
+    assert!((f.x - (sect1_tw - 100.0)).abs() < 0.01, "aligned to section 1 right margin ({} vs {})", f.x, sect1_tw - 100.0);
+
+    s.run("arrange.position", &json!({"preset": "topRight"})).unwrap();
+    let o2 = s.doc.para_at(&pos).unwrap().object_at(pos.off).unwrap();
+    let (_, _, f2) = o2.frame().unwrap();
+    assert!((f2.x - (sect1_tw - 100.0)).abs() < 0.01, "positioned to section 1 right margin ({} vs {})", f2.x, sect1_tw - 100.0);
+}
+
+/// Issue #5896: bulk rotation commands stay enabled when a chart is primary selection and a
+/// movable shape is added via `select.addObject`.
+#[test]
+fn chart_primary_with_added_shape_allows_rotation() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.chart", &json!({"type": "column"})).unwrap();
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle"})).unwrap();
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("select.addObject", &json!({"index": 1})).unwrap();
+
+    s.run("arrange.rotation", &json!({"degrees": 45.0})).unwrap();
+    s.run("arrange.rotate", &json!({"direction": "right"})).unwrap();
+    let objs = all_objects(&s);
+    let (_, _, chart_f) = objs[0].1.frame().unwrap();
+    let (_, _, shape_f) = objs[1].1.frame().unwrap();
+    assert_eq!(chart_f.spin().deg, 0.0);
+    assert_eq!(shape_f.spin().deg, 135.0);
+}
+
+/// Issue #5896: `shape.size` and `shape.rotation` only change shapes/canvases in a mixed
+/// Picture + Chart + Shape selection, while generic `picture.size` keeps resizing all targets.
+#[test]
+fn shape_size_and_rotation_only_affect_shapes_in_mixed_selection() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let data = super::super::insert::base64_encode(&png(12, 12));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.size", &json!({"width": 60.0, "height": 40.0, "lockAspect": false})).unwrap();
+    s.run("arrange.rotation", &json!({"degrees": 10.0})).unwrap();
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.chart", &json!({"type": "column"})).unwrap();
+    let (chart_w0, chart_h0, _) = all_objects(&s)[1].1.frame().unwrap();
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 150.0, "height": 80.0})).unwrap();
+
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("select.addObject", &json!({"index": 1})).unwrap();
+    s.run("select.addObject", &json!({"index": 2})).unwrap();
+
+    s.run("shape.size", &json!({"width": 210.0, "lockAspect": false})).unwrap();
+    s.run("shape.rotation", &json!({"degrees": 45.0})).unwrap();
+    assert_eq!(picked_objects(&s).len(), 3, "multi-selection preserved across shape.size and shape.rotation");
+
+    let objs = all_objects(&s);
+    let (pw, ph, pf) = objs[0].1.frame().unwrap();
+    assert_eq!((pw, ph, pf.spin().deg), (60.0, 40.0, 10.0), "picture untouched by shape.size/rotation");
+    let (cw, ch, _) = objs[1].1.frame().unwrap();
+    assert_eq!((cw, ch), (chart_w0, chart_h0), "chart untouched by shape.size");
+    let (sw, sh, sf) = objs[2].1.frame().unwrap();
+    assert_eq!((sw, sh, sf.spin().deg), (210.0, 80.0, 45.0), "shape updated");
+
+    // Generic picture.size continues to resize every sizable object in the selection.
+    s.run("picture.size", &json!({"width": 180.0, "lockAspect": false})).unwrap();
+    let objs2 = all_objects(&s);
+    assert_eq!(objs2[0].1.frame().unwrap().0, 180.0);
+    assert_eq!(objs2[1].1.frame().unwrap().0, 180.0);
+    assert_eq!(objs2[2].1.frame().unwrap().0, 180.0);
+}
+
+#[test]
+fn picture_format_commands_stay_enabled_when_shape_is_selected_first() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100.0, "height": 60.0})).unwrap();
+    let data = super::super::insert::base64_encode(&png(12, 12));
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+
+    // Shape clicked first, then one picture added.
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("select.addObject", &json!({"index": 1})).unwrap();
+    s.run("picture.border", &json!({"color": "FF0000", "width": 3})).unwrap();
+    assert!(matches!(
+        &all_objects(&s)[1].1,
+        InlineObject::Image { media, .. } if s.picture_looks.get(media).is_some_and(|l| l.border.is_some())
+    ));
+
+    // Shape clicked first, then two pictures added.
+    s.run("select.addObject", &json!({"index": 2})).unwrap();
+    s.run("picture.style", &json!({"style": "rounded"})).unwrap();
+    let objs = all_objects(&s);
+    for idx in [1, 2] {
+        assert!(
+            matches!(&objs[idx].1, InlineObject::Image { media, .. } if s.picture_looks.get(media).is_some_and(|l| l.style.as_deref() == Some("rounded"))),
+            "picture {idx} should get rounded style"
+        );
+    }
+}
+
+#[test]
+fn single_object_picture_commands_need_the_picture_selected_first() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100.0, "height": 60.0})).unwrap();
+    let data = super::super::insert::base64_encode(&png(12, 12));
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+
+    // Shape clicked first, then the picture added: Crop, Change Picture and Alt Text would act on the shape.
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("select.addObject", &json!({"index": 1})).unwrap();
+    for (cmd, args) in [("picture.crop", json!({"left": 0.1})), ("picture.altText", json!({"text": "x"})), ("picture.change", json!({"data": data}))]
+    {
+        assert!(matches!(s.run(cmd, &args), Err(CmdError::Disabled(_))), "{cmd}");
+    }
+
+    // Picture first: enabled.
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("picture.crop", &json!({"left": 0.1})).unwrap();
+}
+
+/// #6770: an object's size as a share of the page or a margin stays its own: a size set by
+/// dragging replaces it (even the object's own size, which the share hid), a group made with it
+/// first doesn't take it, and ungrouping a group sized so leaves each member the size it showed.
+#[test]
+fn a_share_of_the_page_stays_with_its_object() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let quarter = Some(RelSize { from: SizeFrom::Page, pct: 25_000 });
+    let share_of = |s: &Session| selected(s).and_then(|(_, o)| o.frame().map(|(_, _, f)| (f.rel_w, f.rel_h)));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("document.setText", &json!({"text": "one\ntwo"})).unwrap();
+    let page_w = s.doc.last_section.page_w;
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = quarter;
+        }
+    })
+    .unwrap();
+    s.touch();
+    let (pos, _) = selected(&s).unwrap();
+    assert!((rect_of(&mut s, &pos)[2] - page_w / 4.0).abs() < 0.5);
+    // Dragged to 100 pt wide, its own width: that is the width it shows now.
+    s.run("arrange.bounds", &json!({"width": 100, "height": 50})).unwrap();
+    assert_eq!(share_of(&s), Some((None, None)));
+    let (pos, _) = selected(&s).unwrap();
+    assert!((rect_of(&mut s, &pos)[2] - 100.0).abs() < 0.5);
+    // Grouped first with another: the group's box is the one around them, not a share.
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = quarter;
+        }
+    })
+    .unwrap();
+    s.touch();
+    s.run("select.collapse", &json!({"end": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 300, "y": 200})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    let g = s.run("arrange.group", &json!({})).unwrap();
+    let gpos: Pos = serde_json::from_value(g["pos"].clone()).unwrap();
+    assert_eq!(share_of(&s), Some((None, None)));
+    assert!(near(rect_of(&mut s, &gpos), [100.0, 150.0, 260.0, 90.0]), "{:?}", rect_of(&mut s, &gpos));
+    // A group sized as half the page: ungrouped, its members keep the places and sizes it showed
+    // them at, none of them half the page.
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+        }
+    })
+    .unwrap();
+    s.touch();
+    let shown = rect_of(&mut s, &gpos);
+    assert!((shown[2] - page_w / 2.0).abs() < 0.5, "{shown:?}");
+    s.run("arrange.ungroup", &json!({})).unwrap();
+    let list = all_objects(&s);
+    assert_eq!(list.len(), 2);
+    for (_, o) in &list {
+        assert_eq!(o.frame().map(|(_, _, f)| (f.rel_w, f.rel_h)), Some((None, None)));
+    }
+    let rects: Vec<[f32; 4]> = list.iter().map(|(p, _)| rect_of(&mut s, p)).collect();
+    let (x0, x1) = rects.iter().fold((f32::MAX, f32::MIN), |(a, b), r| (a.min(r[0]), b.max(r[0] + r[2])));
+    assert!((x0 - shown[0]).abs() < 0.5 && (x1 - (shown[0] + shown[2])).abs() < 0.5, "{rects:?} in {shown:?}");
+}
+
+/// #6770 review: a group in line with text is drawn at its own size whatever share it holds, so
+/// ungrouping it leaves its members the sizes it showed them at, not the share's.
+#[test]
+fn an_inline_group_with_a_share_ungroups_at_its_own_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom, Wrap};
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("document.setText", &json!({"text": "one\ntwo"})).unwrap();
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+    s.run("select.collapse", &json!({"end": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 300, "y": 200})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    s.run("arrange.group", &json!({})).unwrap();
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.wrap = Wrap::Inline;
+            f.rel_w = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+        }
+    })
+    .unwrap();
+    s.touch();
+    s.run("arrange.ungroup", &json!({})).unwrap();
+    let sizes: Vec<(f32, f32)> = all_objects(&s).iter().filter_map(|(_, o)| o.frame().map(|(w, h, _)| (w, h))).collect();
+    let has = |w: f32, h: f32| sizes.iter().any(|&(x, y)| (x - w).abs() < 0.5 && (y - h).abs() < 0.5);
+    assert!(sizes.len() == 2 && has(100.0, 50.0) && has(60.0, 40.0), "{sizes:?}");
+}
+
+/// #9830 review: ungrouping a group its share of the page draws past 4000 pt leaves a member that
+/// tall its size, as its share of what the group's share is of; the 4000 pt an object's own size
+/// stops at would shrink it. A share past the longest a share draws (4000 % here, as JSON import
+/// accepts) leaves the group drawn at that longest, and its members at their part of it.
+#[test]
+fn an_ungrouped_member_past_4000_pt_keeps_its_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    for pct in [1_000_000, 4_000_000] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "one\ntwo"})).unwrap();
+        let page_h = s.doc.last_section.page_h;
+        s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+        s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+        s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+        s.run("select.collapse", &json!({"end": true})).unwrap();
+        s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+        s.run("arrange.bounds", &json!({"page": 0, "x": 300, "y": 200})).unwrap();
+        s.run("select.addObject", &json!({"index": 0})).unwrap();
+        s.run("arrange.group", &json!({})).unwrap();
+        super::select::with_obj(&mut s, |o| {
+            if let Some(f) = o.float_mut() {
+                f.rel_h = Some(RelSize { from: SizeFrom::Page, pct });
+            }
+        })
+        .unwrap();
+        s.touch();
+        let (gpos, _) = selected(&s).unwrap();
+        let group_h = rect_of(&mut s, &gpos)[3];
+        let drawn = (page_h * pct as f32 / 100_000.0).min(wordcraft_doc::para::MAX_SHARE_LEN);
+        assert!((group_h - drawn).abs() < 0.5, "{pct}: {group_h}");
+        s.run("arrange.ungroup", &json!({})).unwrap();
+        let mut heights: Vec<f32> = all_objects(&s).iter().map(|(p, _)| rect_of(&mut s, p)[3]).collect();
+        heights.sort_by(f32::total_cmp);
+        // The group was 90 pt tall: the rectangle 50 of them, the ellipse 40.
+        let want = [group_h * 40.0 / 90.0, group_h * 50.0 / 90.0];
+        assert!(heights.len() == 2 && heights.iter().zip(want).all(|(h, w)| (h - w).abs() < 1.0), "{pct}: {heights:?}, not {want:?}");
+    }
+}
+/// #9802: `picture.size` / `shape.size` work from the drawn size when a share applies, and clear
+/// the share of any side they set even when the new value equals the object's hidden own size.
+#[test]
+fn size_command_uses_drawn_size_and_clears_share_even_at_own_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let half_page = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+    let share_of = |s: &Session| selected(s).and_then(|(_, o)| o.frame().map(|(_, _, f)| (f.rel_w, f.rel_h)));
+
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("document.setText", &json!({"text": "one"})).unwrap();
+    let (page_w, page_h) = (s.doc.last_section.page_w, s.doc.last_section.page_h);
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = half_page;
+            f.rel_h = half_page;
+        }
+    })
+    .unwrap();
+    s.touch();
+    let (pos, _) = selected(&s).unwrap();
+    assert!((rect_of(&mut s, &pos)[2] - page_w / 2.0).abs() < 0.5);
+    assert!((rect_of(&mut s, &pos)[3] - page_h / 2.0).abs() < 0.5);
+
+    // Scaling by 50% scales from the drawn half-page size, not the hidden 100x50 own size.
+    s.run("shape.size", &json!({"scale": 50})).unwrap();
+    assert_eq!(share_of(&s), Some((None, None)));
+    let (pos, _) = selected(&s).unwrap();
+    let scaled = rect_of(&mut s, &pos);
+    assert!((scaled[2] - page_w / 4.0).abs() < 0.5, "{scaled:?}");
+    assert!((scaled[3] - page_h / 4.0).abs() < 0.5, "{scaled:?}");
+
+    // Setting width to the hidden own width (100) with lockAspect=false clears rel_w while keeping rel_h.
+    s.run("shape.size", &json!({"width": 100, "height": 50, "lockAspect": false})).unwrap();
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = half_page;
+            f.rel_h = half_page;
+        }
+    })
+    .unwrap();
+    s.touch();
+    s.run("shape.size", &json!({"width": 100, "lockAspect": false})).unwrap();
+    assert_eq!(share_of(&s), Some((None, half_page)));
+    let (pos, _) = selected(&s).unwrap();
+    let resized = rect_of(&mut s, &pos);
+    assert!((resized[2] - 100.0).abs() < 0.5, "{resized:?}");
+    assert!((resized[3] - page_h / 2.0).abs() < 0.5, "{resized:?}");
+}
+
+/// #9932: a side a size call leaves keeps its share and its own length, not the length the share
+/// draws it at, so removing the share later gives back the size it had.
+#[test]
+fn size_command_keeps_the_own_length_of_a_side_that_keeps_its_share() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let half_page = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+    for (params, kept) in [
+        (json!({"width": 200, "lockAspect": false}), (false, true)),
+        (json!({"height": 80, "lockAspect": false}), (true, false)),
+        (json!({"lockAspect": false}), (true, true)),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "one"})).unwrap();
+        s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+        s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+        s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+        super::select::with_obj(&mut s, |o| {
+            if let Some(f) = o.float_mut() {
+                f.rel_w = half_page;
+                f.rel_h = half_page;
+            }
+        })
+        .unwrap();
+        s.touch();
+        s.run("shape.size", &params).unwrap();
+        let (_, o) = selected(&s).unwrap();
+        let (w, h, f) = o.frame().unwrap();
+        assert_eq!((f.rel_w.is_some(), f.rel_h.is_some()), kept, "{params}");
+        if kept.0 {
+            assert_eq!(w, 100.0, "{params}: the width keeps its own length");
+        }
+        if kept.1 {
+            assert_eq!(h, 50.0, "{params}: the height keeps its own length");
+        }
+    }
+}
+
+/// One header drawing can have two sizes. Resize must start from the copy on the selected page.
+#[test]
+fn size_command_uses_the_hinted_pages_header_frame() {
+    use wordcraft_doc::para::{RelSize, SizeFrom, Wrap};
+
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First section\nSecond section"));
+    s.doc.last_section.page_w = 500.0;
+    s.doc.last_section.page_h = 650.0;
+    s.run("insert.editHeader", &json!({})).unwrap();
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100.0, "height": 50.0})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 72.0, "y": 25.0})).unwrap();
+    with_obj(&mut s, |o| {
+        let f = o.float_mut().unwrap();
+        f.wrap = Wrap::InFrontOfText;
+        f.rel_w = Some(RelSize { from: SizeFrom::Page, pct: 25_000 });
+        f.rel_h = Some(RelSize { from: SizeFrom::Margin, pct: 12_500 });
+    })
+    .unwrap();
+    let (pos, shape) = selected(&s).unwrap();
+    let first = s.doc.last_section.clone();
+    s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(first));
+    s.doc.last_section.headers = Default::default();
+    s.doc.last_section.page_w = 600.0;
+    s.doc.last_section.page_h = 800.0;
+    s.touch();
+
+    let layout = s.layout();
+    let first = layout.object(&pos, 0).unwrap();
+    let second = layout.object(&pos, 1).unwrap();
+    assert_eq!((first.page, second.page), (0, 1));
+    assert!(second.rect.w > first.rect.w && second.rect.h > first.rect.h);
+    s.set_page_hint(second.page);
+    let frame = shape.frame().unwrap();
+    assert_eq!(drawn_frame_size(&mut s, &pos, frame), (second.rect.w, second.rect.h));
+    let unplaced = Pos::body(0, 0);
+    assert!(layout.object(&unplaced, 1).is_none());
+    assert_eq!(drawn_frame_size(&mut s, &unplaced, frame), (frame.0, frame.1));
+
+    s.run("shape.size", &json!({"scale": 50})).unwrap();
+    let size = obj_size(&selected(&s).unwrap().1);
+    assert!((size.0 - second.rect.w * 0.5).abs() < 0.01, "{size:?}");
+    assert!((size.1 - second.rect.h * 0.5).abs() < 0.01, "{size:?}");
+}
+
+/// #9830 review: in Web view a share is of the page as wide as the window, so ungrouping a
+/// share-sized group there works its members' shares out from that page: they keep their sizes.
+#[test]
+fn an_ungrouped_member_in_web_view_keeps_its_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("document.setText", &json!({"text": "one\ntwo"})).unwrap();
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+    s.run("select.collapse", &json!({"end": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 300, "y": 200})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    s.run("arrange.group", &json!({})).unwrap();
+    s.view.mode = wordcraft_layout::ViewMode::Web;
+    s.view.web_width = 1000.0;
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = Some(RelSize { from: SizeFrom::Page, pct: 2_000_000 });
+        }
+    })
+    .unwrap();
+    s.touch();
+    let (gpos, _) = selected(&s).unwrap();
+    let group_w = rect_of(&mut s, &gpos)[2];
+    assert!((group_w - wordcraft_doc::para::MAX_SHARE_LEN).abs() < 0.5, "{group_w}");
+    s.run("arrange.ungroup", &json!({})).unwrap();
+    let mut widths: Vec<f32> = all_objects(&s).iter().map(|(p, _)| rect_of(&mut s, p)[2]).collect();
+    widths.sort_by(f32::total_cmp);
+    // The group was 260 pt wide: the rectangle 100 of them, the ellipse 60.
+    let want = [group_w * 60.0 / 260.0, group_w * 100.0 / 260.0];
+    assert!(widths.len() == 2 && widths.iter().zip(want).all(|(w, x)| (w - x).abs() < 1.0), "{widths:?}, not {want:?}");
+}
+
+/// A session whose body is "one" then "two", the second paragraph in its own section (a
+/// continuous one with a wider left margin when `continuous`), with a rectangle and an ellipse
+/// in it grouped and selected on the page that section starts on: 260 pt wide, 90 pt tall.
+fn grouped_in_second_section(continuous: bool) -> Session {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let mut d = wordcraft_doc::Document::from_text("one\ntwo");
+    let first = SectionProps { margin_left: 72.0, margin_right: 72.0, ..d.last_section.clone() };
+    d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(first));
+    if continuous {
+        d.last_section.start = SectionStart::Continuous;
+        (d.last_section.margin_left, d.last_section.margin_right) = (172.0, 72.0);
+    }
+    let mut s = Session::new(d);
+    s.sel = Selection::caret(Pos::body(1, 0));
+    // On the page the section starts on: its own when it starts a new one.
+    let page = if continuous { 0 } else { 1 };
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": page, "x": 100, "y": 300})).unwrap();
+    s.run("select.collapse", &json!({"end": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+    s.run("arrange.bounds", &json!({"page": page, "x": 300, "y": 350})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    s.run("arrange.group", &json!({})).unwrap();
+    s
+}
+
+/// Ungroups the selected group after giving it a width share `share`, and checks that it was
+/// drawn `group_w` wide and that its members keep the widths they were drawn at.
+fn ungroups_keeping_widths(s: &mut Session, share: wordcraft_doc::para::RelSize, group_w: f32) {
+    super::select::with_obj(s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = Some(share);
+        }
+    })
+    .unwrap();
+    s.touch();
+    let (gpos, _) = selected(s).unwrap();
+    assert_eq!(gpos.path.0.first(), Some(&1), "the group is anchored in the second section");
+    let drawn = rect_of(s, &gpos)[2];
+    assert!((drawn - group_w).abs() < 0.5, "{drawn}, not {group_w}");
+    s.run("arrange.ungroup", &json!({})).unwrap();
+    let mut widths: Vec<f32> = all_objects(s).iter().map(|(p, _)| rect_of(s, p)[2]).collect();
+    widths.sort_by(f32::total_cmp);
+    // The group was 260 pt wide: the rectangle 100 of them, the ellipse 60.
+    let want = [drawn * 60.0 / 260.0, drawn * 100.0 / 260.0];
+    assert!(widths.len() == 2 && widths.iter().zip(want).all(|(w, x)| (w - x).abs() < 1.0), "{widths:?}, not {want:?}");
+}
+
+/// #9830 review: a group in a continuous section that starts partway down a page is sized from
+/// that section's margins, not the page's first section's, and so are its members' shares.
+#[test]
+fn an_ungrouped_member_in_a_continuous_section_keeps_its_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let mut s = grouped_in_second_section(true);
+    let text_w = s.doc.last_section.text_width();
+    ungroups_keeping_widths(&mut s, RelSize { from: SizeFrom::Margin, pct: 3_000_000 }, (text_w * 30.0).min(wordcraft_doc::para::MAX_SHARE_LEN));
+}
+
+/// #9830 review: in Read Mode a section whose text runs down is laid out on its page turned on
+/// its side, not on the reflowed page, and its members' shares are worked out from that page.
+#[test]
+fn an_ungrouped_member_in_a_turned_section_in_read_mode_keeps_its_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let mut s = grouped_in_second_section(false);
+    s.doc.last_section.text_direction = wordcraft_doc::props::TextDirection::Down;
+    s.touch();
+    s.view.read_mode = true;
+    s.view.read_width = 500.0;
+    let page_h = s.doc.last_section.page_h;
+    ungroups_keeping_widths(&mut s, RelSize { from: SizeFrom::Page, pct: 2_000_000 }, (page_h * 20.0).min(wordcraft_doc::para::MAX_SHARE_LEN));
 }
