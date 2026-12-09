@@ -109,7 +109,7 @@ fn result_ids_name_the_objects_after_later_inserts_in_the_same_batch() {
 fn settings_payload_ids_are_not_reconciled_with_later_edits() {
     let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000010", "ReadWriteDocument");
     let mut s = session("Original");
-    ok(&mut s, &a, json!([{"op": "set", "path": [{"p": "settings"}], "prop": "id", "value": "p:0"}]));
+    ok(&mut s, &a, json!([{"op": "call", "path": [{"p": "settings"}], "method": "save", "args": [{"id": "p:0"}]}]));
     let r = ok(
         &mut s,
         &a,
