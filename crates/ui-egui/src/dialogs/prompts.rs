@@ -105,6 +105,7 @@ pub(crate) fn open_password(app: &mut WordApp, name: &str, then: &str, params: V
 
 /// Whether a Password dialog is asking for a file whose password runs `then`: while none is,
 /// a caller holding that file's bytes for the answer can let them go.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn asks_password_for(app: &WordApp, then: &str) -> bool {
     app.dialog_host.open_dialogs().into_iter().any(
         |d| matches!(app.dialog_host.get_by_id::<PasswordPrompt>(d.id), Some(PasswordPrompt { ask: Ask::Open { then: t, .. }, .. }) if t == then),
