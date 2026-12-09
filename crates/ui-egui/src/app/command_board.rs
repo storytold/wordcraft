@@ -655,5 +655,25 @@ mod tests {
         app.run_fired(&ctx, &empty_out);
         assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "from platform");
         assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some("the clipboard is empty"));
+
+        // When the clipboard IS available with only HTML (no text flavor), an empty platform paste
+        // event on `edit.pasteMerge` still reads and merges the clipboard HTML.
+        let mut html_clip = craft::platform::clipboard::Clipboard::new(craft::platform::clipboard::MemoryClipboard::default());
+        let _ = html_clip
+            .write(&[craft::platform::clipboard::Flavor::new(craft::platform::clipboard::HTML, b"<p><b>rich only</b></p>".to_vec())])
+            .unwrap();
+        let html_ctx = crate::test_harness::context_with(|| crate::test_harness::install_spec().clipboard(html_clip));
+        let mut html_app = WordApp::new(Session::new(wordcraft_doc::Document::new()), Default::default());
+        html_app.ctx = Some(html_ctx.clone());
+        let mut html_out = FrameOutput::default();
+        let mut html_fired = Fired::new(CommandRef::new("edit.pasteMerge"), FireSource::Key, FirePhase::Press, 0.0);
+        html_fired.pasted = Some(craft::ui::runtime::commands::ClipContent::default());
+        html_out.fired.push(html_fired);
+        html_app.run_fired(&html_ctx, &html_out);
+        assert_eq!(html_app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "rich only");
+        assert!(
+            html_app.session.doc.body[0].as_para().unwrap().props_of_char(0).bold.unwrap_or(false),
+            "HTML-only clipboard keeps emphasis on textless pasteMerge event"
+        );
     }
 }
