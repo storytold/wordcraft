@@ -299,7 +299,7 @@ fn legacy_table_gap(mode: u32, allow: bool, location: SpacingLocation) -> f32 {
 fn legacy_table_outdent_ignores_the_first_cells_own_margin() {
     let text_x = |mode: u32| {
         let mut d = Document::new();
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let mut table = Table::new(1, 2, 400.0);
         table.props.style = None;
         table.props.cell_margins = Some([0.0, 1.0, 0.0, 0.0]);
@@ -329,7 +329,7 @@ fn legacy_table_outdent_ignores_the_first_cells_own_margin() {
 fn legacy_table_outdent_depends_on_an_explicit_indent() {
     let text_x = |mode: u32, indent: Option<f32>, table_margin: f32, first_cell_margin: f32| {
         let mut d = Document::new();
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let mut table = Table::new(1, 2, 400.0);
         table.props.style = None;
         table.props.indent = indent;
@@ -377,7 +377,7 @@ fn legacy_table_outdent_depends_on_an_explicit_indent() {
 fn legacy_table_outdent_stays_for_a_table_with_a_style() {
     let text_x = |mode: u32, style: Option<&str>| {
         let mut d = Document::new();
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let mut table = Table::new(1, 2, 400.0);
         table.props.style = style.map(Into::into);
         table.props.indent = None;
