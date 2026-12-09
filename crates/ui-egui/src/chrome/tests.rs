@@ -836,7 +836,7 @@ fn the_autosave_knob_sits_right_when_on_and_mirrors_right_to_left() {
     let _reset = ResetLang;
 
     let mut a = new_app();
-    a.ui.animations = crate::theme::Animations::Off;
+    a.run("ui.animations", json!({"value": "off"})).unwrap();
     a.ui.language = "en".into();
     // Mark the document as saved here without touching disk (`session.dirty` stays false).
     let path = std::path::PathBuf::from("draft.docx");

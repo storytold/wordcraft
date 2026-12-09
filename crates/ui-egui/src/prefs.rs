@@ -23,6 +23,66 @@ impl PartialEq for Shortcuts {
     }
 }
 
+/// The interface mode older builds saved under `theme`. An unknown value reads as `System`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub(crate) enum LegacyMode {
+    Light,
+    Dark,
+    System,
+}
+
+impl From<String> for LegacyMode {
+    fn from(s: String) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "light" => LegacyMode::Light,
+            "dark" => LegacyMode::Dark,
+            _ => LegacyMode::System,
+        }
+    }
+}
+
+impl From<LegacyMode> for String {
+    fn from(m: LegacyMode) -> Self {
+        match m {
+            LegacyMode::Light => "light",
+            LegacyMode::Dark => "dark",
+            LegacyMode::System => "system",
+        }
+        .to_string()
+    }
+}
+
+/// The animation setting older builds saved under `animations`. An unknown value reads as `System`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub(crate) enum LegacyMotion {
+    System,
+    On,
+    Off,
+}
+
+impl From<String> for LegacyMotion {
+    fn from(s: String) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "on" => LegacyMotion::On,
+            "off" => LegacyMotion::Off,
+            _ => LegacyMotion::System,
+        }
+    }
+}
+
+impl From<LegacyMotion> for String {
+    fn from(m: LegacyMotion) -> Self {
+        match m {
+            LegacyMotion::System => "system",
+            LegacyMotion::On => "on",
+            LegacyMotion::Off => "off",
+        }
+        .to_string()
+    }
+}
+
 /// UI state that persists between runs (and that agents can read and set).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -54,8 +114,11 @@ pub struct Prefs {
     /// The font pickers' stars and Recently Used Fonts (the section at the top of the font list,
     /// #2068), shared by every font box.
     pub font_picker: craft::font_manager::picker::FontPickerSettings,
-    /// Interface theme: light, dark, or follow the OS appearance (#115).
-    pub theme: theme::Appearance,
+    /// The Interface theme older builds saved (light, dark or system, #115): kept until the suite on disk holds
+    /// WordCraft's adoption, which pins it as the app's own choice ([`crate::WordApp::start_suite`]); the next save
+    /// then drops it.
+    #[serde(rename = "theme", skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_theme: Option<LegacyMode>,
     /// Interface size (#475, #822): Auto (the display scale the system reports) or an absolute
     /// size in percent. Junk saved values read as Auto; out-of-range ones are clamped to 50–300 %.
     #[serde(rename = "uiScale")]
@@ -64,9 +127,9 @@ pub struct Prefs {
     /// migrate ([`theme::legacy_interface_percent`]), never written. A valid `uiScale` wins.
     #[serde(rename = "interfaceSize", skip_serializing)]
     pub(crate) legacy_interface_size: Option<Value>,
-    /// Animation effects (smooth scrolling, fades): on, off, or follow the system's setting, which
-    /// is the default. An unknown saved value reads as the default.
-    pub animations: theme::Animations,
+    /// The Animation effects older builds saved (on, off or system): pinned and dropped like [`Prefs::legacy_theme`].
+    #[serde(rename = "animations", skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_animations: Option<LegacyMotion>,
     /// The dark-mode switch `ui.json` held before `theme` (#115): read once to migrate, never written.
     #[serde(rename = "dark", skip_serializing)]
     pub(crate) legacy_dark: Option<bool>,
@@ -108,7 +171,7 @@ pub struct Prefs {
     /// Show ribbon and Quick Access Toolbar KeyTips on Alt/F10 (#620).
     pub keytips_enabled: bool,
     /// View › Switch Modes: show pages dark (white text on black), kept between runs. Only the
-    /// pages: the interface follows [`Prefs::theme`] (#312).
+    /// pages: the interface follows the suite mode (#312).
     pub dark_page: bool,
     /// File › Options › Advanced › Numerals: which digits numbers are shown with, kept between
     /// runs (#8812). The session owns it while running (see [`crate::WordApp::prefs`]). A saved
@@ -195,10 +258,10 @@ impl Default for Prefs {
             date_time_update: false,
             recent_colors: Vec::new(),
             font_picker: craft::font_manager::picker::FontPickerSettings::default(),
-            theme: theme::Appearance::default(),
+            legacy_theme: None,
             interface_size: theme::InterfaceSize::default(),
             legacy_interface_size: None,
-            animations: theme::Animations::default(),
+            legacy_animations: None,
             legacy_dark: None,
             nav_tab: "headings".into(),
             nav_pane: false,

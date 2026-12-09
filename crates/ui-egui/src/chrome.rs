@@ -508,7 +508,7 @@ impl WordApp {
         }
         self.ui.tab.hash(&mut h);
         self.ui.nav_tab.hash(&mut h);
-        std::mem::discriminant(&self.ui.theme).hash(&mut h);
+        self.suite.selection().hash(&mut h);
         self.ui.ribbon_collapsed.hash(&mut h);
         self.ui.quick_access_toolbar.hash(&mut h);
         self.ui.language.hash(&mut h);

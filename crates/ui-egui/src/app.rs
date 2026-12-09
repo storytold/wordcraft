@@ -24,6 +24,8 @@ mod frame;
 mod input;
 mod pictures;
 mod prefs;
+mod suite;
+pub(crate) use suite::{mode_code, motion_code, parse_mode, parse_motion};
 
 #[cfg(test)]
 pub(crate) use commands::works_without_document;
@@ -128,6 +130,10 @@ impl WordApp {
             software_drawing: false,
             auto_scale_limit: f32::INFINITY,
             legacy_interface_size: None,
+            suite: suite::new_follow(),
+            fresh_profile: false,
+            suite_on_disk: false,
+            appearance_draft: Default::default(),
             applied_editing: None,
             frame_ms: 0.0,
             quit_requested: false,
@@ -224,11 +230,10 @@ impl WordApp {
         let mut env = RootEnv::new()
             .scale(self.ui.interface_size.scale(self.native_scale, self.auto_scale_limit))
             .direction(direction)
-            .mode(self.ui.theme.mode())
             .wheel_speed(WheelSpeed::new(line, point))
             .alt_code_pages(AltCodePages::new(ansi, oem))
             .set(ComponentSet::Productivity);
-        env.motion = self.ui.animations.motion_drawn(self.software_drawing);
+        self.follow_suite(&mut env);
         env.sizes = std::sync::Arc::clone(&APP_SIZES);
         env
     }
@@ -255,9 +260,11 @@ impl WordApp {
         self.resolved_root().mode == craft::theme::Mode::Dark
     }
 
-    /// Whether interface animations run now: the choice and the system's reduced-motion setting resolved.
+    /// Whether interface animations run now: the choice and the system's reduced-motion setting resolved. The
+    /// Appearance group's Reduced is what Animation effects Off was: wheel notches scroll and zoom at once and nothing
+    /// fades or glides.
     pub(crate) fn animations_on(&self) -> bool {
-        self.resolved_root().motion != craft::behavior::MotionMode::Off
+        self.resolved_root().motion != craft::behavior::MotionMode::Off && self.interface_motion() != craft::theme::MotionChoice::Reduced
     }
 
     /// Whether the system allows animations (it does not ask for reduced motion, or reports nothing).
@@ -269,7 +276,9 @@ impl WordApp {
     /// collected, binds the interface language, and returns the frame's input (root values,
     /// command states, host). It runs before `logic`, so what needs the frame's own flags
     /// (a late paste, the control channel) is in `logic`.
-    pub fn frame_input(&mut self, out: FrameOutput) -> FrameInput {
+    pub fn frame_input(&mut self, mut out: FrameOutput) -> FrameInput {
+        // The theme files dropped on a window are the suite's: the follow takes them before the app reads the output.
+        self.suite.take_dropped(&mut out);
         if let Some(ctx) = self.ctx.clone() {
             // The commands the last pass's keys fired act for whoever pressed them: an agent's
             // run inside its folders, as that pass did.
@@ -296,7 +305,11 @@ impl WordApp {
             self.host = std::sync::Arc::new(self.host.with_lang(lang.craft_lang()));
         }
         let commands: CommandInput = self.command_input();
-        FrameInput::new(self.root_env()).commands(commands).host(self.host.clone())
+        let mut input = FrameInput::new(self.root_env()).commands(commands).host(self.host.clone());
+        if let Some(ctx) = self.ctx.clone() {
+            self.appearance_frame(&ctx, &mut input);
+        }
+        input
     }
 
     /// Start-up with no document to open (#766): show File › Home (Blank document, the templates

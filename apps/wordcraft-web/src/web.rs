@@ -80,6 +80,7 @@ pub fn start() {
 
                     // The stored interface language picks the fonts' script coverage, so the settings open first.
                     let (settings, report) = crate::prefs::open();
+                    let fresh_profile = WordApp::is_fresh_profile(&report);
                     if report.has_problems() {
                         log::warn!("preferences: {report:?}");
                     }
@@ -129,6 +130,7 @@ pub fn start() {
                     let mut app =
                         WordApp::new(session, services).with_host(host).with_settings(settings.clone()).with_control(ControlChannel::new(requests));
                     app.autosave = false;
+                    app.open_suite(&ctx, fresh_profile);
                     app.tell_about_font_downloads();
                     // The first blank document, like every other: the Normal template's formatting
                     // (#4237), on the paper of the region chosen in File › Options, else the

@@ -25,7 +25,7 @@ fn a_legacy_ui_json_is_imported_with_its_junk_reset_to_defaults() {
             "statusCount": "paragraphs", "recentFonts": ["Arial", 3, null, "Georgia"],
             "editing": {"measurementUnits": "furlongs", "typingReplacesSelection": false, "marks": {"tabs": "yes", "spaces": true}}}"#;
     let (ui, errors) = legacy_ui_json(junk).unwrap();
-    assert_eq!(ui.theme, crate::theme::Appearance::Dark);
+    assert_eq!(ui.legacy_theme, Some(crate::prefs::LegacyMode::Dark));
     assert_eq!((ui.recent_count, ui.print_backgrounds, ui.options_pane.as_str()), (12, false, "general"));
     assert_eq!(ui.status_count, StatusCount::Words);
     assert_eq!(ui.legacy_dark, Some(true));
@@ -93,10 +93,9 @@ fn the_old_window_entry_reaches_the_restore_store() {
 #[test]
 fn a_setting_changed_by_command_survives_a_restart() {
     type Check = fn(&WordApp) -> bool;
-    let rows: [(&str, serde_json::Value, Check); 5] = [
+    let rows: [(&str, serde_json::Value, Check); 4] = [
         ("ui.alignmentGuides", json!({"value": false}), |a| !a.ui.alignment_guides),
         ("ui.interfaceSize", json!({"percent": 150}), |a| a.ui.interface_size.percent() == Some(150)),
-        ("ui.theme", json!({"value": "Dark"}), |a| a.ui.theme == crate::theme::Appearance::Dark),
         ("file.options", json!({"initials": "VK"}), |a| a.session.initials == "VK"),
         // #8812: File › Options › Advanced › Numerals.
         ("view.numeral", json!({"value": "hindi"}), |a| a.session.view.numeral == wordcraft_layout::NumeralMode::Hindi),
@@ -154,19 +153,119 @@ fn recently_used_fonts_refuse_overlong_names_and_huge_lists() {
     assert_eq!(b.ui.font_picker.recent, ["Arial"]);
 }
 
-/// #115: the old dark-mode switch migrates to Light/Dark when applied.
-#[test]
-fn interface_theme_migrates_and_survives_a_restart() {
-    use crate::theme::Appearance;
-    for (saved, want) in [(r#"{"dark": false}"#, Appearance::Light), (r#"{"dark": true}"#, Appearance::Dark), ("{}", Appearance::System)] {
-        let mut a = app();
-        a.apply_prefs(legacy_ui_json(saved.as_bytes()).unwrap().0);
-        assert_eq!(a.ui.theme, want, "{saved}");
-    }
+/// One start of the app over the suite folder `dir`: the preferences `prefs` held, the suite opened and adopted, a few
+/// frames. The watches answer inside each call, so nothing waits.
+fn start_over(dir: &std::path::Path, prefs: Prefs, fresh: bool) -> WordApp {
+    use craft::theme_store::{Store, StoreOptions, SuiteDir, SuiteWatch};
+    let ctx = crate::test_harness::context();
     let mut a = app();
-    a.run("ui.theme", json!({"value": "System"})).unwrap();
-    let saved = serde_json::to_string(&a.prefs()).unwrap();
-    assert!(saved.contains(r#""theme":"system""#) && !saved.contains(r#""dark":"#), "{saved}");
+    a.apply_prefs(prefs);
+    a.ctx = Some(ctx.clone());
+    a.start_suite(SuiteWatch::inline(Store::open(&SuiteDir::at(dir), StoreOptions::new("wordcraft")), || {}), fresh);
+    for _ in 0..3 {
+        crate::test_harness::pass(&ctx, &mut a, egui::RawInput::default());
+    }
+    a
+}
+
+fn suite_dir(name: &str) -> std::path::PathBuf {
+    store_dir(&format!("suite-{name}"))
+}
+
+/// The theme and animation settings older builds saved become WordCraft's own choice, `system` included, and an All
+/// Apps pick made by another app does not reach WordCraft.
+#[test]
+fn the_old_theme_and_animation_settings_are_pinned_as_the_apps_own_choice() {
+    use craft::theme::{ModeChoice, MotionChoice};
+    use craft::theme_store::{Scope, SelectionChange, Store, StoreOptions, SuiteDir};
+    type Case = (&'static str, Option<ModeChoice>, Option<MotionChoice>);
+    let cases: [Case; 6] = [
+        (r#"{"dark": false}"#, Some(ModeChoice::Light), None),
+        (r#"{"dark": true}"#, Some(ModeChoice::Dark), None),
+        (r#"{"theme": "dark", "animations": "off"}"#, Some(ModeChoice::Dark), Some(MotionChoice::Reduced)),
+        (r#"{"theme": "light", "animations": "on"}"#, Some(ModeChoice::Light), Some(MotionChoice::Full)),
+        (r#"{"theme": "system", "animations": "system"}"#, Some(ModeChoice::System), Some(MotionChoice::System)),
+        ("{}", None, None),
+    ];
+    for (i, (saved, mode, motion)) in cases.into_iter().enumerate() {
+        let dir = suite_dir(&format!("pin-{i}"));
+        let mut other = Store::open(&SuiteDir::at(&dir), StoreOptions::new("another app"));
+        other.load_selection().unwrap();
+        let base = other.accepted().clone();
+        let pick = SelectionChange { mode: Some(ModeChoice::Light), motion: Some(MotionChoice::Full), ..SelectionChange::default() };
+        other.update(&base, Scope::Suite, pick).unwrap();
+        let a = start_over(&dir, legacy_ui_json(saved.as_bytes()).unwrap().0, false);
+        let own = a.suite.view().own;
+        assert_eq!((own.mode, own.motion), (mode.or(Some(ModeChoice::System)), motion.or(Some(MotionChoice::System))), "{saved}");
+        let shown = a.suite.selection();
+        assert_eq!(
+            (shown.mode, shown.motion),
+            (mode.unwrap_or(ModeChoice::System), motion.unwrap_or(MotionChoice::System)),
+            "{saved}: the all-apps pick does not reach it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A profile without preferences shows the shipped defaults and holds no choice of its own.
+#[test]
+fn a_fresh_profile_shows_the_shipped_defaults() {
+    use craft::theme::{ModeChoice, MotionChoice};
+    let dir = suite_dir("fresh");
+    let a = start_over(&dir, Prefs::default(), true);
+    assert!(a.suite.view().own.is_empty());
+    assert_eq!((a.suite.selection().mode, a.suite.selection().motion), (ModeChoice::System, MotionChoice::System));
+    assert!(a.suite.adopted());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The old keys stay in the file until the suite on disk holds the adoption, then the next save drops them, and the
+/// next start pins nothing again.
+#[test]
+fn the_old_theme_keys_leave_the_file_once_the_suite_holds_the_adoption() {
+    use craft::theme::ModeChoice;
+    let dir = store_dir("old-theme-keys");
+    let suite = suite_dir("keys");
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        let mut prefs = Prefs::default();
+        prefs.legacy_theme = Some(crate::prefs::LegacyMode::Dark);
+        prefs.legacy_animations = Some(crate::prefs::LegacyMotion::Off);
+        let shared = open(&dir);
+        shared.lock().set(prefs);
+        shared.lock().flush().unwrap();
+    }
+    let prefs = open(&dir).lock().get().clone();
+    let mut a = start_over(&suite, prefs, false).with_settings(open(&dir));
+    let ctx = crate::test_harness::context();
+    crate::test_harness::pass(&ctx, &mut a, egui::RawInput::default());
+    assert!(matches!(a.flush_prefs(), Some(Ok(()))), "the preferences save");
+    let reread = open(&dir);
+    let (theme, animations) = {
+        let store = reread.lock();
+        (store.get().legacy_theme, store.get().legacy_animations)
+    };
+    assert_eq!((theme, animations), (None, None), "both keys left the file");
+    let b = start_over(&suite, reread.lock().get().clone(), false);
+    assert_eq!(b.suite.selection().mode, ModeChoice::Dark, "the pin outlasts the keys");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&suite);
+}
+
+/// On the in-memory suite the old look shows too, and its keys stay in the file: the mark does not outlast the run.
+#[test]
+fn the_in_memory_suite_shows_the_old_look_and_keeps_the_keys() {
+    use craft::theme::ModeChoice;
+    let ctx = crate::test_harness::context();
+    let mut a = app();
+    a.apply_prefs(legacy_ui_json(br#"{"theme": "dark"}"#).unwrap().0);
+    a.ctx = Some(ctx.clone());
+    a.adopt_in_memory(false);
+    for _ in 0..3 {
+        crate::test_harness::pass(&ctx, &mut a, egui::RawInput::default());
+    }
+    assert_eq!(a.suite.selection().mode, ModeChoice::Dark);
+    assert!(serde_json::to_string(&a.prefs()).unwrap().contains(r#""theme":"dark""#), "the key is still written");
 }
 
 /// #822: a `ui.json` from before saved `interfaceSize` on top of the display scale; it becomes

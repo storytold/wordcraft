@@ -2809,6 +2809,18 @@ fn modal_dialog_with_open_popup_does_not_shake_on_inside_click_but_shakes_on_out
     assert!(h.ctx.data(|d| d.get_temp::<f64>(key)).is_none(), "click inside dialog with popup open does not nudge");
     assert!(h.state().dialog_host.get_dyn(id).is_some(), "dialog remains open after inside click");
 
+    // A press outside a popup dismisses it, so open it again for the click inside it.
+    let reopen: Vec<_> =
+        h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Font color: Automatic").filter(|n| !n.accesskit_node().is_hidden()).collect();
+    reopen.last().expect("Font color button exists").click();
+    h.run_steps(3);
+    let popup_rect = {
+        let top = craft::ui::runtime::overlay::top(&h.ctx).expect("top overlay entry exists");
+        let entry = craft::ui::runtime::overlay::entry(&h.ctx, top).expect("top entry exists");
+        assert_eq!(entry.rank, craft::ui::runtime::overlay::Rank::Popup, "popup is open again");
+        entry.rect
+    };
+
     // A click inside the popup itself (or an extension of the popup) must also NOT nudge
     let popup_point = popup_rect.center();
     h.event(egui::Event::PointerMoved(popup_point));
@@ -2817,6 +2829,7 @@ fn modal_dialog_with_open_popup_does_not_shake_on_inside_click_but_shakes_on_out
     h.event(egui::Event::PointerButton { pos: popup_point, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
     h.step();
     assert!(h.ctx.data(|d| d.get_temp::<f64>(key)).is_none(), "click inside popup does not nudge");
+    assert!(h.state().dialog_host.get_dyn(id).is_some(), "dialog remains open after popup click");
 
     // Dismiss the open dropdown popup
     h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });

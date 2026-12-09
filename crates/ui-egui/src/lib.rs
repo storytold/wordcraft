@@ -493,6 +493,17 @@ pub struct WordApp {
     /// that knows the display's scale, to become the absolute size it drew at
     /// ([`theme::migrate_legacy_interface_size`]).
     legacy_interface_size: Option<f64>,
+    /// What WordCraft shows of the suite's appearance: the mode, theme, size, text size, contrast and motion
+    /// ([`app::suite`]).
+    pub(crate) suite: craft::ui::shell::SuiteFollow,
+    /// The profile had no preferences file when the app started: nothing was shown before the suite, so the adoption
+    /// pins nothing ([`WordApp::shown_before`]).
+    fresh_profile: bool,
+    /// The suite lives in the shared folder on disk, where the adoption mark outlasts the run: only then do the old
+    /// preference keys leave the file ([`WordApp::appearance_frame`]).
+    suite_on_disk: bool,
+    /// What the Appearance group of File › Options edits between a change and its commit: where the next change goes.
+    pub(crate) appearance_draft: craft::theme_store::AppearanceDraft,
     /// The interface language and the editing language the session last got for it
     /// ([`i18n::Lang::editing_lang`], or for English the region's English).
     applied_editing: Option<(i18n::Lang, Option<String>)>,

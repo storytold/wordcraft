@@ -5,7 +5,7 @@
 //! setting an agent changes and the same setting changed here take one path. Settings the app keeps
 //! outside the engine are written directly by [`OptionsModel::set`].
 
-use craft::behavior::{EditEvent, MotionMode, keyed};
+use craft::behavior::{EditEvent, keyed};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show, ShowCollection, ShowContainer};
@@ -14,6 +14,7 @@ use craft::ui::form::{FieldDecimals, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow};
 use craft::ui::notices::{Notice, NoticeLayout};
+use craft::ui::patterns::preferences::appearance::AppearanceGroup;
 use craft::ui::patterns::preferences::{GroupSpec, PageSpec, PrefValue, PreferencesModel, PreferencesPage, RowKind, RowSpec};
 use craft::ui::runtime::env::{LengthUnits, UnitKind, Units};
 use craft::ui::runtime::memory::Remember;
@@ -219,16 +220,13 @@ impl Strings {
 pub(crate) struct OptionsModel<'a> {
     app: &'a mut WordApp,
     strings: Strings,
-    /// Whether the runtime runs animations in full after applying the app's motion policy.
-    motion_full: bool,
 }
 
 impl<'a> OptionsModel<'a> {
-    /// The model over `app`; `native` is the display's native pixels per point and `motion_full`
-    /// the runtime's resolved motion.
-    pub(crate) fn new(app: &'a mut WordApp, native: f32, motion_full: bool) -> Self {
+    /// The model over `app`; `native` is the display's native pixels per point.
+    pub(crate) fn new(app: &'a mut WordApp, native: f32) -> Self {
         let strings = Strings::build(app, native);
-        OptionsModel { app, strings, motion_full }
+        OptionsModel { app, strings }
     }
 
     /// Runs a command; a refusal shows in the status bar.
@@ -251,7 +249,6 @@ impl<'a> OptionsModel<'a> {
         let size = ui.interface_size.percent().map_or_else(|| "auto".to_string(), |p| p.to_string());
         match page {
             "general" => vec![
-                ("general.theme", Choice(ui.theme.code().to_string())),
                 ("general.interfaceSize", Choice(size)),
                 ("general.paperColor", Choice(id_of(&prefs.paper_color))),
                 ("general.textSmoothing", Choice(id_of(&prefs.text_smoothing))),
@@ -289,7 +286,6 @@ impl<'a> OptionsModel<'a> {
             ],
             "language" => vec![("language.interface", Choice(crate::i18n::AUTO.to_string())), ("language.dictionariesFolder", Text(String::new()))],
             "accessibility" => vec![
-                ("accessibility.animations", Choice(ui.animations.code().to_string())),
                 ("accessibility.readAloudSpeed", Float(f64::from(default_of(&self.app.session.read_aloud).rate()))),
                 ("accessibility.skipCitations", Bool(default_of(&self.app.session.read_aloud).skip_citations)),
             ],
@@ -317,7 +313,6 @@ impl PreferencesModel for OptionsModel<'_> {
     fn pages(&self) -> Vec<PageSpec<'_>> {
         use crate::StatusCount;
         use crate::scroll::ScrollSpeed;
-        use crate::theme::{Animations, Appearance};
         let app = &*self.app;
         let s = &self.strings;
         let prefs = &app.session.prefs;
@@ -332,18 +327,17 @@ impl PreferencesModel for OptionsModel<'_> {
         #[cfg(target_arch = "wasm32")]
         let can_default = false;
 
+        // A window drawn by the processor shows no motion that follows the system (#2221); the row says why.
+        let software_motion_off = app.software_drawing && app.interface_motion() == craft::theme::MotionChoice::System;
         let general = page_of(
             "general",
             tl!("General"),
             vec![
+                // The shared Appearance group (mode, theme, size, text size, contrast, motion), then WordCraft's own rows.
+                GroupSpec::new(Some(tl!("Appearance")), vec![RowSpec::new("general.appearance", "", RowKind::CustomRows)]),
                 GroupSpec::new(
                     Some(tl!("Interface")),
                     vec![
-                        RowSpec::new(
-                            "general.theme",
-                            tl!("Interface theme:"),
-                            RowKind::choice(app.ui.theme.code(), entries(Appearance::ALL.iter().map(|a| (a.code(), tl!(a.label()))))),
-                        ),
                         RowSpec::new("general.interfaceSize", tl!("Interface size:"), RowKind::choice(&s.size_id, owned(&s.sizes))).help(tl!(
                             "Makes the ribbon, menus and dialogs larger or smaller. Auto follows your system's display scaling; 100% is one screen pixel per point. Document zoom is separate."
                         )),
@@ -353,6 +347,7 @@ impl PreferencesModel for OptionsModel<'_> {
                         RowSpec::new("general.textSmoothing", tl!("Screen text smoothing:"), RowKind::choice(&s.smoothing_id, owned(&s.smoothing))).help(tl!(
                             "Screen only. Subpixel smoothing makes the edges of page text finer sideways, with faint colour in them, and takes longer to draw. Printing and exports are unchanged."
                         )),
+                        RowSpec::new("general.softwareMotion", "", RowKind::CustomRows).visible(software_motion_off),
                         b("general.miniToolbar", tl!("Show the mini toolbar when text is selected"), app.ui.mini_toolbar),
                         b("general.darkPage", tl!("Dark page (white text on black)"), app.session.view.dark_mode)
                             .help(tl!("Show documents with their colours inverted, like View › Switch Modes. Saving, printing and PDFs are unchanged.")),
@@ -527,38 +522,16 @@ impl PreferencesModel for OptionsModel<'_> {
             ],
         );
 
-        let animations_help = if app.ui.animations == Animations::System {
-            Some(if !app.system_animations() {
-                tl!("Your system has animation effects turned off.")
-            } else if app.software_drawing && !self.motion_full {
-                tl!("Animation effects are turned off because the window is drawn using software rendering.")
-            } else {
-                tl!("Your system has animation effects turned on.")
-            })
-        } else {
-            None
-        };
-        let mut animations = RowSpec::new(
-            "accessibility.animations",
-            tl!("Animation effects:"),
-            RowKind::choice(app.ui.animations.code(), entries(Animations::ALL.iter().map(|a| (a.code(), tl!(a.label()))))),
-        );
-        animations = animations.help(
-            animations_help.unwrap_or(tl!("Smooth scrolling and zooming, and menus and buttons that fade in. Off shows every change at once.")),
-        );
         let accessibility = page_of(
             "accessibility",
             tl!("Accessibility"),
-            vec![
-                GroupSpec::new(Some(tl!("Visual effects")), vec![animations]),
-                GroupSpec::new(
-                    Some(tl!("Read Aloud")),
-                    vec![
-                        RowSpec::new("accessibility.readAloudSpeed", tl!("Speed"), RowKind::Custom),
-                        b("accessibility.skipCitations", tl!("Skip citations & bibliography"), app.session.read_aloud.skip_citations),
-                    ],
-                ),
-            ],
+            vec![GroupSpec::new(
+                Some(tl!("Read Aloud")),
+                vec![
+                    RowSpec::new("accessibility.readAloudSpeed", tl!("Speed"), RowKind::Custom),
+                    b("accessibility.skipCitations", tl!("Skip citations & bibliography"), app.session.read_aloud.skip_citations),
+                ],
+            )],
         );
 
         let display_group = vec![
@@ -658,7 +631,6 @@ impl PreferencesModel for OptionsModel<'_> {
     fn set(&mut self, key: &str, value: PrefValue) {
         use PrefValue::{Bool, Choice, Float, Int, Text};
         match (key, value) {
-            ("general.theme", Choice(c)) => self.run("ui.theme", json!({"value": c})),
             ("general.interfaceSize", Choice(c)) => match c.parse::<u16>() {
                 Ok(percent) => self.run("ui.interfaceSize", json!({"percent": percent})),
                 Err(_) => self.run("ui.interfaceSize", json!({"value": "auto"})),
@@ -717,7 +689,6 @@ impl PreferencesModel for OptionsModel<'_> {
                 let t = t.trim();
                 self.options(json!({"dictionariesFolder": if t.is_empty() { "auto" } else { t }}));
             }
-            ("accessibility.animations", Choice(c)) => self.run("ui.animations", json!({"value": c})),
             ("accessibility.readAloudSpeed", Float(v)) => self.run("readAloud.speed", json!({"value": v})),
             ("accessibility.skipCitations", Bool(v)) => self.run("readAloud.skipCitations", json!({"value": v})),
             ("advanced.typingReplacesSelection", Bool(v)) => self.options(json!({"typingReplacesSelection": v})),
@@ -742,6 +713,14 @@ impl PreferencesModel for OptionsModel<'_> {
 
     fn custom_row(&mut self, ui: &mut Ui, key: &str) -> bool {
         match key {
+            "general.appearance" => self.appearance_group(ui),
+            "general.softwareMotion" => {
+                Text::new(tl!("Motion is off because the window is drawn using software rendering. Choose Full to turn it on."))
+                    .role(TypeRole::Caption)
+                    .shade(Shade::Faint)
+                    .show(ui);
+                false
+            }
             "general.defaultApp" => default_app_row(self.app, ui),
             "proofing.autoCorrect" => self.command_button(ui, tl!("AutoCorrect Options"), "tools.autocorrect"),
             "proofing.customDictionaryFile" => self.custom_dictionary_file(ui),
@@ -823,6 +802,20 @@ struct DefaultFileLocation {
 }
 
 impl OptionsModel<'_> {
+    /// The shared Appearance group over WordCraft's suite view. The page applies each change at once: a changed
+    /// draft is written and the next change starts from an empty one.
+    fn appearance_group(&mut self, ui: &mut Ui) -> bool {
+        let view = self.app.suite.view();
+        let out = AppearanceGroup::new(&view, Bind::bound(&mut self.app.appearance_draft)).show(ui);
+        if out.changed {
+            self.app.commit_appearance();
+        }
+        if let Some(action) = out.action {
+            self.app.suite.run(action);
+        }
+        out.changed
+    }
+
     /// The default local file location field; whether the setting changed.
     fn default_file_location(&mut self, ui: &mut Ui) -> bool {
         let mut applied = false;
@@ -1081,13 +1074,12 @@ pub fn page(app: &mut WordApp, ui: &mut Ui) {
     Text::new(tl!("Options")).role(TypeRole::Display).show(ui);
     let current = if PANES.contains(&app.ui.options_pane.as_str()) { app.ui.options_pane.clone() } else { "general".to_string() };
     let native = ui.ctx().native_pixels_per_point().unwrap_or(1.0);
-    let motion_full = app.resolved_root().motion == MotionMode::Full;
     // The page list is the state's; a command that set `options_pane` since the last pass wins.
     // PLAN: assumed field `options_state: PreferencesState` on WordApp (app-hub)
     let mut state = std::mem::take(&mut app.options_state);
     state.selected = current;
     {
-        let mut model = OptionsModel::new(app, native, motion_full);
+        let mut model = OptionsModel::new(app, native);
         PreferencesPage::new(Bind::bound(&mut state)).show(ui, &mut model);
     }
     if PANES.contains(&state.selected.as_str()) {

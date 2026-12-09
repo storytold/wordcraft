@@ -2319,7 +2319,7 @@ fn the_default_app_button_shows_only_with_the_hosts_hook() {
             }));
         }
         a.run("ui.backstage", json!({"value": true, "page": "options"})).unwrap();
-        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 2000.0)).build_eframe(|_| a);
         h.run_steps(4);
         assert!(h.query_by_label("Show the community button in the title bar").is_some(), "hook {hook}: the Options page rendered");
         assert_eq!(h.query_all_by_label_contains(LABEL).count(), hook as usize, "hook {hook}: one caption on the button");
@@ -3709,43 +3709,39 @@ fn check_spelling_off_in_a_second_window_stays_off_in_every_window() {
 fn dark_interface_text_uses_the_app_s_lighter_curve() {
     let ctx = crate::test_harness::context();
     let mut a = app();
-    let curve = |a: &mut WordApp, theme: theme::Appearance| {
-        a.ui.theme = theme;
+    let curve = |a: &mut WordApp, mode: craft::theme::ModeChoice| {
+        a.set_interface_mode(mode);
         for _ in 0..2 {
             crate::test_harness::pass(&ctx, a, egui::RawInput::default());
         }
         ctx.global_style().visuals.text_options.color_transfer_function
     };
-    let dark = curve(&mut a, theme::Appearance::Dark);
-    let light = curve(&mut a, theme::Appearance::Light);
+    let dark = curve(&mut a, craft::theme::ModeChoice::Dark);
+    let light = curve(&mut a, craft::theme::ModeChoice::Light);
     let lighter = egui::epaint::FontColorTransferFunction::Gamma(0.8);
     assert_eq!(dark, lighter, "dark mode draws with the app's curve");
     assert_eq!(light, egui::Visuals::light().text_options.color_transfer_function, "light mode keeps egui's");
-    assert_eq!(curve(&mut a, theme::Appearance::Dark), lighter, "back to dark gets the app's curve again");
+    assert_eq!(curve(&mut a, craft::theme::ModeChoice::Dark), lighter, "back to dark gets the app's curve again");
 }
 
-/// #1861: the registered Interface Theme command drives the same setting as Options:
-/// searchable in the registry, settable, toggling without a value, and surviving a restart.
+/// #1861: the registered Interface Theme command sets WordCraft's own mode, toggles without a value, and refuses a
+/// value that is no mode.
 #[test]
-fn interface_theme_command_sets_toggles_and_persists() {
-    use theme::Appearance;
+fn interface_theme_command_sets_and_toggles() {
+    use craft::theme::ModeChoice;
     let mut a = app();
     let spec = a.session.registry.get("view.interfaceTheme").expect("registered and searchable");
     assert_eq!((spec.label, spec.location), ("Interface Theme", "View › Dark Mode"));
     a.run("view.interfaceTheme", json!({"value": "dark"})).unwrap();
-    assert_eq!(a.ui.theme, Appearance::Dark);
+    assert_eq!(a.interface_mode(), ModeChoice::Dark);
     a.run("view.interfaceTheme", json!({"value": "system"})).unwrap();
-    assert_eq!(a.ui.theme, Appearance::System);
+    assert_eq!(a.interface_mode(), ModeChoice::System);
     a.run("view.interfaceTheme", json!({"value": "light"})).unwrap();
     a.run("view.interfaceTheme", json!({})).unwrap();
-    assert_eq!(a.ui.theme, Appearance::Dark, "no value toggles light to dark");
+    assert_eq!(a.interface_mode(), ModeChoice::Dark, "no value toggles light to dark");
     a.run("view.interfaceTheme", json!({})).unwrap();
-    assert_eq!(a.ui.theme, Appearance::Light, "and back");
+    assert_eq!(a.interface_mode(), ModeChoice::Light, "and back");
     assert!(a.run("view.interfaceTheme", json!({"value": "sepia"})).is_err());
-    let saved = serde_json::to_string(&a.prefs()).unwrap();
-    let mut b = app();
-    b.apply_prefs(serde_json::from_str(&saved).unwrap());
-    assert_eq!(b.ui.theme, Appearance::Light);
 }
 
 /// #822: on a display the system reports at 200 % (a 1080p screen under a bare window manager,
