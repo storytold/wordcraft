@@ -5097,11 +5097,17 @@ impl CorePropsWalk {
             }
             self.roots += 1;
         }
+        if !guard.enter() {
+            return Some((false, None));
+        }
         if let Some(ts) = self.active.as_mut() {
             ts.has_child = true;
+            guard.leave();
             return Some((true, None));
         }
-        match aux_open(guard, alt, res, e, true)? {
+        let open = aux_open(guard, alt, res, e, true);
+        guard.leave();
+        match open? {
             AuxOpen::Stop => return Some((false, None)),
             AuxOpen::Skip => {}
             AuxOpen::Process(id, attrs) => {

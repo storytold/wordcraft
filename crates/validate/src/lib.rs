@@ -11706,4 +11706,141 @@ mod round8_fallback_contributor_tests {
         assert!(!capped.checks_run.contains(&"COREPROP-TIMESTAMP"), "{capped:?}");
         assert!(capped.coverage_notes.iter().any(|n| n.contains("later core-property timestamps were not recorded")), "{capped:?}");
     }
+
+    /// Finding 3 (CR): a self-closing nested child inside an active timestamp must obey the XML
+    /// depth limit identically to a paired child element, keeping any completed prefix timestamps.
+    #[test]
+    fn coreprop_timestamp_depth_limit_matches_for_self_closing_and_paired_children() {
+        let build_pkg = |core_xml: &str| -> Vec<u8> {
+            use std::io::{Cursor, Write};
+            use zip::write::SimpleFileOptions;
+            let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            let files: &[(&str, &str)] = &[
+                (
+                    "[Content_Types].xml",
+                    concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                        r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                        r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                        r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                        r#"<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>"#,
+                        r#"</Types>"#,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                        r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#,
+                        r#"</Relationships>"#,
+                    ),
+                ),
+                ("word/document.xml", r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#),
+                ("docProps/core.xml", core_xml),
+            ];
+            for &(name, body) in files {
+                w.start_file(name, opts).unwrap();
+                w.write_all(body.as_bytes()).unwrap();
+            }
+            w.finish().unwrap().into_inner()
+        };
+        let wrap = |inner: &str| {
+            format!(
+                concat!(
+                    r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                    r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+                    r#"xmlns:probe="urn:probe">{}</cp:coreProperties>"#,
+                ),
+                inner
+            )
+        };
+
+        // 1. At depth limit 2: `<probe:child/>` and `<probe:child></probe:child>` inside a depth-2
+        // `dcterms:modified` both cross depth 3, leaving the timestamp unfinished.
+        let single_empty = wrap(r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child/></dcterms:modified>"#);
+        let single_paired = wrap(r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child></probe:child></dcterms:modified>"#);
+        let mut g_empty = scan::ParseGuard::new(1000, 2);
+        let mut g_paired = scan::ParseGuard::new(1000, 2);
+        let (ts_empty, _) = scan::parse_coreprops_timestamps(&single_empty, 16, &mut g_empty).expect("well-formed");
+        let (ts_paired, _) = scan::parse_coreprops_timestamps(&single_paired, 16, &mut g_paired).expect("well-formed");
+        assert!(ts_empty == ts_paired && ts_empty.is_empty(), "both spellings must leave timestamp unfinished at depth 2");
+        assert!(g_empty.exhausted() && g_paired.exhausted());
+        assert_eq!(g_empty.budget(), "depth");
+        assert_eq!(g_paired.budget(), "depth");
+
+        let rep_empty = validate_bytes_limited(&build_pkg(&single_empty), Limits { depth: 2, ..Limits::default() });
+        let rep_paired = validate_bytes_limited(&build_pkg(&single_paired), Limits { depth: 2, ..Limits::default() });
+        assert_eq!(rep_empty.verdict, Verdict::Incomplete, "self-closing at depth 2: {rep_empty:?}");
+        assert_eq!(rep_paired.verdict, Verdict::Incomplete, "paired at depth 2: {rep_paired:?}");
+        assert!(rep_empty.findings.is_empty() && rep_paired.findings.is_empty(), "empty={:?} paired={:?}", rep_empty.findings, rep_paired.findings);
+        assert!(!rep_empty.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_empty:?}");
+        assert!(!rep_paired.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_paired:?}");
+        assert!(
+            rep_empty.coverage_notes.iter().any(|n| n.contains("exceeded the XML depth budget; COREPROP-TIMESTAMP was not checked")),
+            "{rep_empty:?}"
+        );
+        assert!(
+            rep_paired.coverage_notes.iter().any(|n| n.contains("exceeded the XML depth budget; COREPROP-TIMESTAMP was not checked")),
+            "{rep_paired:?}"
+        );
+
+        // 2. With a completed earlier refused timestamp, crossing depth 2 via either spelling retains
+        // the earlier finding, omits nested-child for the unfinished second timestamp, and withholds checks_run.
+        let prefix = r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#;
+        let pref_empty =
+            wrap(&format!(r#"{prefix}<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child/></dcterms:modified>"#));
+        let pref_paired = wrap(&format!(
+            r#"{prefix}<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child></probe:child></dcterms:modified>"#
+        ));
+        let rep_pe = validate_bytes_limited(&build_pkg(&pref_empty), Limits { depth: 2, ..Limits::default() });
+        let rep_pp = validate_bytes_limited(&build_pkg(&pref_paired), Limits { depth: 2, ..Limits::default() });
+        assert_eq!(rep_pe.verdict, Verdict::Fail, "{rep_pe:?}");
+        assert_eq!(rep_pp.verdict, Verdict::Fail, "{rep_pp:?}");
+        let pe_msgs: Vec<&str> = rep_pe.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").map(|f| f.message.as_str()).collect();
+        let pp_msgs: Vec<&str> = rep_pp.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").map(|f| f.message.as_str()).collect();
+        assert_eq!(pe_msgs, pp_msgs);
+        assert_eq!(pe_msgs.len(), 1, "{pe_msgs:?}");
+        assert!(pe_msgs[0].starts_with("coreprops/dcterms-modified/lexical:"), "{pe_msgs:?}");
+        assert!(!rep_pe.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_pe:?}");
+        assert!(!rep_pp.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_pp:?}");
+        assert!(
+            rep_pe.coverage_notes.iter().any(|n| n.contains("exceeded the XML depth budget; later core-property timestamps were not checked")),
+            "{rep_pe:?}"
+        );
+        assert!(
+            rep_pp.coverage_notes.iter().any(|n| n.contains("exceeded the XML depth budget; later core-property timestamps were not checked")),
+            "{rep_pp:?}"
+        );
+
+        // 3. Control at depth limit 3: both spellings fit within the depth limit and release the depth
+        // slot properly, producing identical `nested-child` Observed Errors with completion recorded.
+        let rep_ok_empty = validate_bytes_limited(&build_pkg(&single_empty), Limits { depth: 3, ..Limits::default() });
+        let rep_ok_paired = validate_bytes_limited(&build_pkg(&single_paired), Limits { depth: 3, ..Limits::default() });
+        assert_eq!(rep_ok_empty.verdict, Verdict::Fail, "{rep_ok_empty:?}");
+        assert_eq!(rep_ok_paired.verdict, Verdict::Fail, "{rep_ok_paired:?}");
+        let ok_e: Vec<&str> = rep_ok_empty.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").map(|f| f.message.as_str()).collect();
+        let ok_p: Vec<&str> = rep_ok_paired.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").map(|f| f.message.as_str()).collect();
+        assert_eq!(ok_e, ok_p);
+        assert_eq!(ok_e.len(), 1, "{ok_e:?}");
+        assert!(ok_e[0].starts_with("coreprops/dcterms-modified/nested-child:"), "{ok_e:?}");
+        assert!(rep_ok_empty.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_ok_empty:?}");
+        assert!(rep_ok_paired.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_ok_paired:?}");
+
+        // 4. At depth limit 1: self-closing and paired empty `<dcterms:modified>` at depth 2 both
+        // stop at the depth boundary without producing a finished timestamp.
+        let mod_empty = wrap(r#"<dcterms:modified xsi:type="dcterms:W3CDTF"/>"#);
+        let mod_paired = wrap(r#"<dcterms:modified xsi:type="dcterms:W3CDTF"></dcterms:modified>"#);
+        let mut g1_empty = scan::ParseGuard::new(1000, 1);
+        let mut g1_paired = scan::ParseGuard::new(1000, 1);
+        let (t1_empty, _) = scan::parse_coreprops_timestamps(&mod_empty, 16, &mut g1_empty).expect("well-formed");
+        let (t1_paired, _) = scan::parse_coreprops_timestamps(&mod_paired, 16, &mut g1_paired).expect("well-formed");
+        assert!(t1_empty.is_empty() && t1_paired.is_empty());
+        assert!(g1_empty.exhausted() && g1_paired.exhausted());
+        assert_eq!(g1_empty.budget(), "depth");
+        assert_eq!(g1_paired.budget(), "depth");
+    }
 }
