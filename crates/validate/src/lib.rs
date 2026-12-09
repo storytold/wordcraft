@@ -3973,6 +3973,9 @@ fn find_core_properties<'a>(pkg: &'a Package, xml: &XmlScan) -> Resolution<&'a p
         package_loss: "independent";
     }
 
+    if pkg.directory_truncated {
+        return Resolution::Unknown("archive central directory was not fully examined");
+    }
     if pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels")) {
         return Resolution::Unknown("_rels/.rels is duplicated");
     }
@@ -9784,6 +9787,91 @@ mod budget_tests {
         );
         let finding = doctype_finding(&capped_hidden);
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+    }
+
+    /// Finding 2 (CR): central-directory truncation can hide a duplicate `docProps/core.xml` past
+    /// the raw record cap while `zip.len()` stays within `limits.entries` (`entries_truncated == false`).
+    /// `find_core_properties` must resolve to `Unknown` rather than `One` so `COREPROP-TIMESTAMP`
+    /// neither emits an `Observed` Error nor claims completion from the retained copy.
+    #[test]
+    fn coreprop_timestamp_directory_truncation_hides_duplicate_core_xml() {
+        let ct = concat!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+            r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+            r#"<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>"#,
+            r#"</Types>"#,
+        )
+        .as_bytes()
+        .to_vec();
+        let rels = concat!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#,
+            r#"</Relationships>"#,
+        )
+        .as_bytes()
+        .to_vec();
+        let make_core = |val: &str| {
+            format!(
+                concat!(
+                    r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                    r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                    r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{}</dcterms:modified></cp:coreProperties>"#,
+                ),
+                val
+            )
+            .into_bytes()
+        };
+
+        // 5 raw central-directory records deduplicated to 4 entries (`zip.len() == 4 == limits.entries`),
+        // hiding the duplicate `docProps/core.xml` in the unexamined 5th record.
+        for (label, val) in [("bad-timestamp", "garbage"), ("valid-timestamp", "2026-12-02T15:04:05Z")] {
+            let core = make_core(val);
+            let hidden_dup_zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct.clone()),
+                    ("_rels/.rels", rels.clone()),
+                    ("word/document.xml", document()),
+                    ("docProps/core.xml", core.clone()),
+                    ("docProps/xore.xml", core),
+                ]),
+                b"docProps/xore.xml",
+                b"docProps/core.xml",
+            );
+            let capped = validate_bytes_limited(&hidden_dup_zip, Limits { entries: 4, ..Limits::default() });
+            assert!(
+                capped.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+                "{label}: expected central-directory truncation note: {:?}",
+                capped.coverage_notes
+            );
+            assert_eq!(capped.verdict, Verdict::Incomplete, "{label}: {capped:?}");
+            assert!(!capped.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), "{label}: {capped:?}");
+            assert!(!capped.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {capped:?}");
+            assert!(
+                capped
+                    .coverage_notes
+                    .iter()
+                    .any(|n| n.contains("core-properties selection is unknown") && n.contains("COREPROP-TIMESTAMP was not checked")),
+                "{label}: {:?}",
+                capped.coverage_notes
+            );
+        }
+
+        // Control: without central-directory truncation (4 unique records, entries limit 4),
+        // `docProps/core.xml` resolves uniquely and grades Observed Error with completion recorded.
+        let unique_zip = tiny_zip(&[
+            ("[Content_Types].xml", ct),
+            ("_rels/.rels", rels),
+            ("word/document.xml", document()),
+            ("docProps/core.xml", make_core("garbage")),
+        ]);
+        let unique = validate_bytes_limited(&unique_zip, Limits { entries: 4, ..Limits::default() });
+        assert_eq!(unique.verdict, Verdict::Fail, "unique control: {unique:?}");
+        let finding = unique.findings.iter().find(|f| f.rule == "COREPROP-TIMESTAMP").expect("expected COREPROP-TIMESTAMP finding");
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+        assert!(unique.checks_run.contains(&"COREPROP-TIMESTAMP"), "unique control: {unique:?}");
     }
     /// Finding 1: event and depth limits leave declaration lookups unknown, just like entry caps.
     #[test]
