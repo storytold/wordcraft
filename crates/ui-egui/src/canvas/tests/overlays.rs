@@ -225,14 +225,16 @@ fn table_gridlines_skip_edges_a_border_draws() {
     };
     let rule = |x0, y0, x1, y1, border| Placed::Rule { x0, y0, x1, y1, border };
     let line = wordcraft_doc::props::Border::single(0.5);
-    let none = wordcraft_doc::props::Border::single(0.0);
+    let none = wordcraft_doc::props::Border { style: wordcraft_doc::props::BorderStyle::None, ..wordcraft_doc::props::Border::single(0.5) };
+    // A width-0 border is drawn as a hairline (a table border without `w:sz`), so it covers its edge.
+    let hairline = wordcraft_doc::props::Border::single(0.0);
     let page = Page {
         items: vec![
             // Top border over the whole edge (run on past the corners, as layout draws it).
             rule(-0.25, 0.0, 10.25, 0.0, line),
             // Left border over the top half only.
             rule(0.0, 0.0, 0.0, 10.0, line),
-            // A zero-width border draws nothing, so the right edge keeps its gridline.
+            // A border of style none draws nothing, so the right edge keeps its gridline.
             rule(10.0, 0.0, 10.0, 20.0, none),
             cell,
         ],
@@ -249,6 +251,12 @@ fn table_gridlines_skip_edges_a_border_draws() {
     ]);
     assert_eq!(gridline_segments(&gapped, true, None).first(), Some(&(Point::new(4.0, 20.0), Point::new(5.0, 20.0))));
     assert_eq!(gridline_segments(&gapped, true, None).len(), 3);
+    let mut hair = page.clone();
+    hair.items.push(rule(0.0, 20.0, 10.0, 20.0, hairline));
+    assert!(
+        !gridline_segments(&hair, true, None).contains(&(Point::new(0.0, 20.0), Point::new(10.0, 20.0))),
+        "a width-0 bottom border covers its edge"
+    );
     let segs = gridline_segments(&page, true, None);
     assert_eq!(
         segs,
