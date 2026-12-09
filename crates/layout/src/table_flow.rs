@@ -429,13 +429,22 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         }
         let carried: Vec<Placed> = if body && starts_page { std::mem::take(&mut *held.borrow_mut()) } else { Vec::new() };
         let page_bottom = pb.bottom;
+        let mut tail_cover = 0.0f32;
         if let Some(pg) = pb.page() {
             if starts_page {
                 page_from.set(Some(pg.items.len()));
             }
             for mut it in carried {
+                let lx_rel = match &it {
+                    Placed::Lines { x: lx, .. } => *lx - x,
+                    _ => f32::NAN,
+                };
                 it.translate(0.0, y);
                 let (head, tail) = split_lines_at(it, page_bottom);
+                if row.merge.ends.iter().any(|&(sx, sw)| lx_rel >= sx - 0.01 && lx_rel < sx + sw - 0.01) {
+                    let b = head.as_ref().and_then(head_bottom).unwrap_or(y);
+                    tail_cover = tail_cover.max(if tail.is_some() { b.max(page_bottom) } else { b });
+                }
                 pg.items.extend(head);
                 held.borrow_mut().extend(tail);
             }
@@ -481,6 +490,10 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             }
         }
         pb.y += row.height;
+        // A merge's content never runs past its end row's band: cover a carried tail
+        // ending in this row (measured in Word: a tail running 8.9pt past a 30.9pt part
+        // extends it to the tail's end).
+        pb.y = pb.y.max(tail_cover);
         pb.content_bottom = pb.content_bottom.max(pb.y);
     };
     // The page ends here: close the merges running on to the next one.

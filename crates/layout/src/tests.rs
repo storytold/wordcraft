@@ -3969,6 +3969,54 @@ fn a_merge_end_row_with_a_tall_own_block_moves_on_whole() {
     assert!(l.pages[1].items.iter().any(|i| matches!(i, Placed::Cell { row: 2, .. })), "the tall end row starts page 2 whole");
 }
 
+/// A split row's continuation part covers a carried merge tail ending in it, as in Word: a
+/// merge's content never runs past its end row's band, so the next row starts below the tail
+/// rather than at the short part's end.
+#[test]
+fn a_split_row_covers_a_carried_merge_tail_ending_in_it() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{LineSpacing, VMerge};
+    let mut d = Document::new();
+    let mut t = Table::new(4, 2, 468.0);
+    let mut p = Paragraph::with_text(&["line"; 35].join("\n"), Default::default());
+    p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    t.rows[0].cells[0].props.margins = Some([30.0, 0.0, 0.0, 0.0]);
+    let mut f = Paragraph::with_text(&["fill"; 25].join("\n"), Default::default());
+    f.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+    f.props.space_after = Some(0.0);
+    t.rows[1].cells[1].blocks = vec![wordcraft_doc::para_block(f)];
+    let mut own = Paragraph::with_text(&["own"; 6].join("\n"), Default::default());
+    own.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+    own.props.space_after = Some(0.0);
+    t.rows[2].cells[1].blocks = vec![wordcraft_doc::para_block(own)];
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.cells[0].props.vmerge = match i {
+            0 => VMerge::Restart,
+            1 | 2 => VMerge::Continue,
+            _ => VMerge::None,
+        };
+    }
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 2, "the end row splits across two pages");
+    // The end row's short continuation part on page 2 and the row following it.
+    let part2 = l.pages[1].items.iter().find_map(|i| match i {
+        Placed::Cell { rect, row: 2, .. } => Some(*rect),
+        _ => None,
+    });
+    let part2 = part2.expect("the end row continues on page 2");
+    let next = l.pages[1].items.iter().find_map(|i| match i {
+        Placed::Cell { rect, row: 3, .. } => Some(*rect),
+        _ => None,
+    });
+    let next = next.expect("the next row follows on page 2");
+    // The carried tail runs past the short part's end: the next row starts below the tail
+    // (17.5pt below the part here), not at the part's end.
+    let gap = next.y - part2.bottom();
+    assert!(gap > 10.0, "the row covers the carried tail ending in it: gap={gap}");
+}
+
 #[test]
 fn a_vertical_merge_aligns_its_text_with_the_first_page() {
     crate::test_fonts();
