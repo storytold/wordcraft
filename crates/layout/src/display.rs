@@ -27,7 +27,7 @@ pub use glyphs::{CHECK_BOX_INSET, check_box, text_color, upright_in_vertical};
 pub(crate) use lines::{leader_pitch, leader_xs};
 pub use lines::{mark_text_width, section_break_label};
 pub(crate) use objects::inline_rect;
-pub use objects::seg_path;
+pub use objects::{graphic_draws, seg_path};
 pub use options::{BalloonMode, ChangeBar, CommentDisplay, DeleteMark, DisplayOptions, FormattingMarks, InsertMark, MarkupOptions};
 pub(crate) use page::rule_width;
 pub use page::{CHANGE_BAR, ItemDisplay, MOVE_COLOR, object_display, page_display, page_layers, revision_color};
@@ -81,6 +81,8 @@ pub enum Draw {
     Image {
         rect: Rect,
         media: String,
+        /// Hyperlink carried by a directly placed inline picture.
+        link: Option<String>,
         crop: [f32; 4],
         /// Opacity, the picture's own transparency folded in.
         alpha: f32,
