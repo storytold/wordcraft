@@ -199,6 +199,120 @@ fn split_keeping_nested(doc: &wordcraft_doc::Document, row: &table::RowLayout, r
     table::split_row_keeping_cells(row, nested_keep_cut(doc, row, room))
 }
 
+/// Page-bottom of a head part's last line (mirrors [`split_lines_at`]'s straddle test).
+fn head_bottom(head: &Placed) -> Option<f32> {
+    if let Placed::Lines { para, l0, l1, y, .. } = head {
+        let base = para.lines.get(*l0).map(|l| l.top).unwrap_or(0.0);
+        para.lines.get(l1.saturating_sub(1)).map(|l| y + l.top - base + l.height)
+    } else {
+        None
+    }
+}
+
+/// Split a grown merge-end row whose own content fits but whose lumped height does not: its
+/// growth is phantom (the merged lines live in the start row and already flow past the page
+/// via `held`), so a line split finds nothing to move and the row would move on whole,
+/// leaving the page's rest empty. Word instead ends the row's first part at the last merged
+/// line fully above the bottom (measured in Word: a 134pt end row at 86pt of room splits
+/// 80 + 54 instead of moving whole). `heads` are this page's remembered straddles
+/// (`table`-relative line `x` to head page-bottom); `row_top` is where the part would start.
+fn phantom_merge_split(row: &table::RowLayout, cut: f32, row_top: f32, heads: &[(f32, f32)]) -> Option<(table::RowLayout, table::RowLayout)> {
+    if row.merge.ends.is_empty() || !(cut > 0.0 && cut < row.height) {
+        return None;
+    }
+    // Turned text reports no content end but takes room: leave such rows to the real split.
+    if row.items.iter().any(|it| it.turned_bounds().is_some()) {
+        return None;
+    }
+    let own = row.cells.iter().filter_map(|c| c.end).fold(0.0, f32::max);
+    if own > cut + 0.01 {
+        return None;
+    }
+    let mut part1 = own.max(4.0);
+    let mut found = false;
+    for &(sx, sw) in &row.merge.ends {
+        for &(lx, hb) in heads {
+            if lx >= sx - 0.01 && lx < sx + sw - 0.01 {
+                part1 = part1.max(hb - row_top);
+                found = true;
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    let part1 = part1.min(cut);
+    if !(part1 > 0.0 && part1 < row.height) {
+        return None;
+    }
+    let in_ends = |rect: &Rect| {
+        row.merge.ends.iter().any(|&(sx, sw)| (rect.x - sx).abs() < 0.01 && (rect.w - sw).abs() < 0.01)
+            && !row.merge.spans.iter().any(|&(sx, sw)| (rect.x - sx).abs() < 0.01 && (rect.w - sw).abs() < 0.01)
+    };
+    let mut a = Vec::with_capacity(row.items.len());
+    for it in &row.items {
+        match it {
+            Placed::Fill { rect, color } if in_ends(rect) && rect.bottom() > part1 => {
+                let mut rect = *rect;
+                rect.h = (part1 - rect.y).max(0.0);
+                a.push(Placed::Fill { rect, color: *color });
+            }
+            Placed::Cell { rect, covered, table, row: r, cell, story, clip } if in_ends(rect) && rect.bottom() > part1 => {
+                let mut rect = *rect;
+                rect.h = (part1 - rect.y).max(0.0);
+                a.push(Placed::Cell { rect, covered: *covered, table: table.clone(), row: *r, cell: *cell, story: *story, clip: *clip });
+            }
+            Placed::Rule { x0, y0, x1, y1, border } => {
+                if (y0 - y1).abs() < 0.01 {
+                    if *y0 <= 0.01 {
+                        a.push(it.clone());
+                    } else if *y0 >= row.height - 0.01 {
+                        a.push(Placed::Rule { x0: *x0, y0: part1, x1: *x1, y1: part1, border: *border });
+                    } else if *y0 <= part1 {
+                        a.push(it.clone());
+                    }
+                } else {
+                    let (t, bt) = (y0.min(*y1), y0.max(*y1));
+                    if t < part1 {
+                        a.push(Placed::Rule { x0: *x0, y0: t, x1: *x1, y1: bt.min(part1), border: *border });
+                    }
+                }
+            }
+            _ => a.push(it.clone()),
+        }
+    }
+    let height = row.height - part1;
+    Some((
+        table::RowLayout {
+            height: part1,
+            items: a,
+            bottom: row.bottom,
+            edge: 0.0,
+            cells: row.cells.clone(),
+            // Every merge in the row runs on from this part, those ending in the row too.
+            merge: table::MergeEdges {
+                top: row.merge.top.clone(),
+                end: table::at_y(&row.merge.end, part1),
+                spans: [row.merge.spans.as_slice(), &row.merge.ends].concat(),
+                ends: Vec::new(),
+            },
+        },
+        table::RowLayout {
+            height,
+            items: Vec::new(),
+            bottom: row.bottom,
+            edge: row.edge,
+            cells: Vec::new(),
+            merge: table::MergeEdges {
+                top: table::shorter(&row.merge.top, part1),
+                end: table::at_y(&row.merge.end, height),
+                spans: row.merge.spans.clone(),
+                ends: row.merge.ends.clone(),
+            },
+        },
+    ))
+}
+
 fn row_can_start(doc: &wordcraft_doc::Document, row: &wordcraft_doc::Row, laid: &table::RowLayout, room: f32, page_height: f32) -> bool {
     // Whole, the row needs the border below it too, as `place_table` places it.
     if laid.height + laid.edge <= room + 0.01 {
@@ -280,6 +394,11 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // in Word with a merged cell of 450 characters over three rows at a page's foot). Their `y`
     // is relative to where they continue.
     let held: std::cell::RefCell<Vec<Placed>> = std::cell::RefCell::new(Vec::new());
+    // Where that split left the head, per merged line's table-relative `x`: the page-bottom of
+    // its last head line, for grown merge-end rows splitting on this same page (their lumped
+    // height has no lines to split, so the row would move on whole instead). Cleared whenever
+    // the page advances; only straddling merges (a head and a tail) are remembered.
+    let merge_head_end: std::cell::RefCell<Vec<(f32, f32)>> = std::cell::RefCell::new(Vec::new());
     let place = |pb: &mut PageBuilder, row: &table::RowLayout, body: bool| {
         let (x, y) = (pb.col_x() + tl.x, pb.y);
         let limit = pb.bottom.max(y + row.height);
@@ -328,9 +447,18 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 let merged_text = cut.is_some()
                     && matches!(&it, Placed::Lines { x: lx, turn, .. } if *turn == TextDirection::Horizontal
                         && row.merge.spans.iter().any(|&(sx, sw)| *lx >= sx - 0.01 && *lx < sx + sw - 0.01));
+                let pre_x = match &it {
+                    Placed::Lines { x: lx, .. } => Some(*lx),
+                    _ => None,
+                };
                 it.translate(x, y);
                 if merged_text && let Some(bottom) = cut {
                     let (head, tail) = split_lines_at(it, bottom);
+                    if tail.is_some()
+                        && let (Some(lx), Some(h)) = (pre_x, head.as_ref().and_then(head_bottom))
+                    {
+                        merge_head_end.borrow_mut().push((lx, h));
+                    }
                     pg.items.extend(head);
                     held.borrow_mut().extend(tail);
                     continue;
@@ -453,9 +581,11 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let too_tall_to_keep = splits_when_too_tall && !first_part && cur.height > room + 0.01;
             let split = match ((splittable || too_tall_to_keep) && !moves_on && !defer_kept, first_part) {
                 (false, _) => None,
-                (true, true) => split_keeping_nested(ctx.doc, cur, room),
+                (true, true) => split_keeping_nested(ctx.doc, cur, room).or_else(|| phantom_merge_split(cur, room, pb.y, &merge_head_end.borrow())),
                 // On a fresh page, a nested row taller than the room splits rather than overflowing.
-                (true, false) => table::split_row(cur, nested_keep_cut(ctx.doc, cur, room)).or_else(|| table::split_row(cur, room)),
+                (true, false) => table::split_row(cur, nested_keep_cut(ctx.doc, cur, room))
+                    .or_else(|| table::split_row(cur, room))
+                    .or_else(|| phantom_merge_split(cur, room, pb.y, &merge_head_end.borrow())),
             };
             match split {
                 Some((a, b)) => {
@@ -470,6 +600,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             }
             close_merges(pb);
             pb.advance(block, body_top);
+            merge_head_end.borrow_mut().clear();
             // Repeat header rows, up to the layout's cap.
             if ri >= header_rows.len() && ctx.header_repeats.saturating_add(header_cost) <= header_cap {
                 ctx.header_repeats = ctx.header_repeats.saturating_add(header_cost);

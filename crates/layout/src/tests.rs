@@ -3911,6 +3911,35 @@ fn a_vertical_merge_continues_its_text_on_the_next_page() {
     assert_eq!(total, 40, "no merged line lost or duplicated");
 }
 
+/// A grown merge-end row that misses the page's rest splits at the last merged line fully
+/// above the bottom, as in Word, instead of moving on whole and leaving a gap.
+#[test]
+fn a_grown_merge_end_row_splits_at_the_last_line_above_the_bottom() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{LineSpacing, VMerge};
+    let mut d = Document::new();
+    let mut t = Table::new(3, 2, 468.0);
+    let mut p = Paragraph::with_text(&["line"; 40].join("\n"), Default::default());
+    p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.cells[0].props.vmerge = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+    }
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the grown end row reaches past the first page");
+    // The end row (row 2) splits: its first part stays on page 1, reaching the merged head.
+    let part1 = l.pages[0].items.iter().find_map(|i| match i {
+        Placed::Cell { rect, row: 2, cell: 0, .. } => Some(*rect),
+        _ => None,
+    });
+    let part1 = part1.expect("the end row's first part stays on page 1");
+    assert!(part1.bottom() <= l.pages[0].body.bottom() + 0.01, "the part stays inside the page: {part1:?}");
+    assert!(part1.h > 100.0, "the part reaches the merged head, not just the row's own text: {part1:?}");
+    // No whole end row starts page 2 (the continuation part carries no cells).
+    assert!(l.pages[1].items.iter().all(|i| !matches!(i, Placed::Cell { row: 2, .. })), "the end row split instead of moving on whole");
+}
+
 #[test]
 fn a_vertical_merge_aligns_its_text_with_the_first_page() {
     crate::test_fonts();
