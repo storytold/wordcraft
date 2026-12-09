@@ -1,4 +1,4 @@
-use craft::behavior::{ColumnWidth, EditEvent, EditEvents, IconId, Mixed};
+use craft::behavior::{Codec, ColumnWidth, EditEvent, EditEvents, IconId, Mixed, NumberCodec};
 use craft::keymap::CommandRef;
 use craft::menu::ribbon::{RibbonGroup, RibbonRow};
 use craft::theme::ControlSize;
@@ -10,7 +10,6 @@ use craft::ui::layout::{GridFit, empty_cell};
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::menu::MenuItem;
 use craft::ui::runtime::env::{Env, LengthUnits};
-use craft::ui::runtime::focus;
 use craft::ui::style::TypeRole;
 use craft::ui::text::NumberField;
 
@@ -155,25 +154,26 @@ fn cell_size_boxes(ui: &mut Ui, app: &mut WordApp) {
     // as tall as the small buttons, so their rows line up with Distribute Rows and Distribute Columns beside them.
     let caption = |label: &'static str| Text::new(tl!(label)).role(TypeRole::Caption);
     let edit_field = |ui: &mut Ui, app: &WordApp, label: String, value: f32, units: LengthUnits| -> EditEvents<Option<f64>> {
+        let env_units = Env::of(ui).units();
+        let scale = env_units.length_scale(units).unwrap_or(1.0);
+        let codec = NumberCodec::new(env_units.length_reader(units), 2).fixed();
         let out = NumberField::length(label, Bind::given(Some(f64::from(value))), units)
             .range(CELL_SIZE_RANGE)
             .edit_target((&app.session.sel.anchor, &app.session.sel.focus))
-            .fixed_decimals(2)
+            .codec(codec.clone())
+            .commit_typed(true)
             .size(ControlSize::Md)
             .show(ui);
-        // Keep typing in the field until commit, while a scrub updates the table during the drag.
-        let typing = focus::focused_rec(ui.ctx()).is_some_and(|rec| rec.stop.id == out.edit.response.id && rec.stop.text);
-        let env_units = Env::of(ui).units();
-        let scale = env_units.length_scale(units).unwrap_or(1.0);
-        let unchanged = |before: Option<f64>, after: Option<f64>| match (before, after) {
-            (Some(b), Some(a)) => b == a || env_units.number(b * scale, 2..=2) == env_units.number(a * scale, 2..=6),
-            _ => before == after,
+        // Re-entering the shown value must preserve the underlying measurement and an Auto row's rule.
+        let unchanged = |before: Option<f64>, after: Option<f64>| {
+            let stored = |v: Option<f64>| v.map(|v| v as f32);
+            let shown = before.map(|v| v * scale);
+            stored(before) == stored(after) || codec.parse(&codec.format(&shown), &shown).is_ok_and(|v| stored(v.map(|v| v / scale)) == stored(after))
         };
         out.edit
             .events
             .into_iter()
             .filter_map(|event| match event {
-                EditEvent::Update { .. } => (!typing).then_some(event),
                 EditEvent::Set { before: Mixed::Same(before), after, .. } if unchanged(before, after) => None,
                 EditEvent::Commit { id, before: Mixed::Same(before), after, .. } if unchanged(before, after) => {
                     Some(EditEvent::commit(id, Mixed::Same(before), before))
