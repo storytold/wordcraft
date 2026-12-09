@@ -222,7 +222,7 @@ fn turned_frame(frames: &[(u32, Rect, Spin)], it: &Placed) -> Option<usize> {
 /// preview, which mustn't show what was behind it (#1010).
 pub fn object_display(doc: &Document, page: &Page, o: &InlineObject, rect: Rect, text_box: Option<u32>, opts: &DisplayOptions) -> Vec<Draw> {
     let mut out = Vec::new();
-    object_draws(o, rect, Spin::default(), 1.0, opts, &mut out);
+    object_draws(o, rect, Spin::default(), 1.0, opts, None, &mut out);
     let Some(id) = text_box else { return out };
     let authors = Authors::new(doc);
     for items in [&page.items, &page.header, &page.footer] {
@@ -454,12 +454,19 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
     match it {
         Placed::Fill { rect, color } => out.push(Draw::Fill { rect: *rect, color: *color, alpha, text_bg: false }),
         Placed::Rule { x0, y0, x1, y1, border } => out.push(rule(*x0, *y0, *x1, *y1, border, alpha)),
-        Placed::Image { rect, media, crop, spin, fx, .. } => {
+        Placed::Image { rect, media, crop, spin, fx, story, path, off } => {
             let alpha = alpha * fx.opacity();
+            // A floating picture keeps its anchor character's link, as an inline picture keeps its
+            // run's; a group's members (anchored at the group) and cell pictures carry none. The
+            // anchor is checked only when it has a link, as `object_at` counts the objects before it.
+            let link = doc.para(*story, path).and_then(|p| {
+                let link = p.props_of_char(*off).link.as_ref().filter(|l| !l.is_empty())?;
+                matches!(p.object_at(*off), Some(InlineObject::Image { .. })).then(|| link.clone())
+            });
             spun(
                 *spin,
                 *rect,
-                vec![Draw::Image { rect: *rect, media: media.clone(), crop: *crop, alpha, alt: String::new(), fx: *fx, decorative: false }],
+                vec![Draw::Image { rect: *rect, media: media.clone(), crop: *crop, link, alpha, alt: String::new(), fx: *fx, decorative: false }],
                 out,
             )
         }
