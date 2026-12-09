@@ -561,6 +561,34 @@ fn mark_break_opportunities(clusters: &mut [Cluster], bt: &BreakText, rp: &Resol
     }
 }
 
+/// Word keeps a footnote or endnote reference mark on the line of the text it follows: there is
+/// no break before the mark unless a space, a tab, or an inline object comes first (U+FFFC alone,
+/// class CB, would allow one). An object anchor is not text the mark sticks to: a float's anchor
+/// followed by a reference still breaks between them (#4250). The break text leaves bookmarks,
+/// comment anchors and hidden runs out, so the break before the mark maps to the end of the word
+/// before them: the glue reaches across those markers to that visible boundary, clearing the
+/// skipped markers too (a page break is a marker in a cell, and its own mandatory break would
+/// still start the next line with the mark).
+fn glue_note_refs(clusters: &mut [Cluster], notes: &[(usize, u32)]) {
+    let starts: std::collections::HashSet<usize> = notes.iter().filter_map(|&(ci, _)| clusters.get(ci).map(|c| c.start)).collect();
+    if starts.is_empty() {
+        return;
+    }
+    for i in 0..clusters.len() {
+        if !starts.contains(&clusters[i].end) {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 && clusters[j].kind == ClKind::Marker {
+            clusters[j].break_after = false;
+            j -= 1;
+        }
+        if !matches!(clusters[j].kind, ClKind::Space | ClKind::Tab | ClKind::Object(_)) {
+            clusters[j].break_after = false;
+        }
+    }
+}
+
 /// The list label, shaped; none on a paragraph containing only a page break, nor on one that goes
 /// on from the line of the paragraph before (#3986): Word hides it there. The list counter has
 /// already advanced, so the following item keeps its number.
@@ -745,6 +773,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     skip.extend(sh.bare.iter().cloned());
     let bt = BreakText::new(&p.text, skip);
     mark_break_opportunities(&mut sh.b.clusters, &bt, &rp);
+    glue_note_refs(&mut sh.b.clusters, &sh.notes);
     let label = list_label(&cx, &mut sh.b, mark_style);
     let joined_cluster_starts = joined_cluster_starts(p, &sh.b.clusters);
     let Shaped {

@@ -10503,6 +10503,107 @@ fn a_footnote_pushed_on_by_a_float_coming_back_is_on_its_reference_s_page_only()
     assert_eq!(notes[..2], [0, 1], "the note is on its reference's page, once");
 }
 
+/// Word keeps a footnote reference mark on the line of the text it follows: no line starts with
+/// a mark that follows a word (only a space or tab before it is a break; an object anchor still
+/// breaks, as above). Sweeping the content width moves the fit boundary across the mark.
+#[test]
+fn no_line_starts_with_a_note_mark_after_a_word() {
+    let text = format!("aa bb cc dd tail {}", "tail ".repeat(20));
+    let k = "aa bb cc dd".len();
+    for w in (80..300).map(|w| w as f32 / 2.0) {
+        let mut d = Document::from_text(&text);
+        d.last_section.page_w = d.last_section.margin_left + d.last_section.margin_right + w;
+        let short = d.add_part(
+            wordcraft_doc::PartKind::Footnote,
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("A short note.", Default::default()).styled("FootnoteText"))],
+        );
+        let noteref = InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: short, custom: String::new() };
+        d.insert_object(&Pos::body(0, k), noteref, &Default::default()).unwrap();
+        let l = lay(&d);
+        for (pi, pg) in l.pages.iter().enumerate() {
+            for it in &pg.items {
+                if let Placed::Lines { para, l0, l1, story: StoryRef::Body, path, .. } = it
+                    && path.0 == [0]
+                {
+                    for li in &para.lines[*l0..*l1] {
+                        assert_ne!(li.start, k, "w={w}: a line on page {pi} starts with the mark after 'dd'");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The glue reaches across a bookmark between the word and the mark: the break text leaves the
+/// bookmark out, so the break before the mark would map to the end of the word.
+#[test]
+fn no_line_starts_with_a_note_mark_after_a_word_and_a_bookmark() {
+    let text = format!("aa bb cc dd tail {}", "tail ".repeat(20));
+    let k = "aa bb cc dd".len();
+    for w in (80..300).map(|w| w as f32 / 2.0) {
+        let mut d = Document::from_text(&text);
+        d.last_section.page_w = d.last_section.margin_left + d.last_section.margin_right + w;
+        let short = d.add_part(
+            wordcraft_doc::PartKind::Footnote,
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("A short note.", Default::default()).styled("FootnoteText"))],
+        );
+        let after_bookmark = d.insert_object(&Pos::body(0, k), InlineObject::BookmarkStart { name: "b".into() }, &Default::default()).unwrap();
+        let noteref = InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: short, custom: String::new() };
+        d.insert_object(&after_bookmark, noteref, &Default::default()).unwrap();
+        let mark = after_bookmark.off;
+        let l = lay(&d);
+        for (pi, pg) in l.pages.iter().enumerate() {
+            for it in &pg.items {
+                if let Placed::Lines { para, l0, l1, story: StoryRef::Body, path, .. } = it
+                    && path.0 == [0]
+                {
+                    for li in &para.lines[*l0..*l1] {
+                        // A break after 'dd' starts the line at the bookmark (`k`); a break after
+                        // the bookmark at the mark: either leaves the mark first visible.
+                        assert!(![k, mark].contains(&li.start), "w={w}: a line on page {pi} starts with the mark after 'dd' and a bookmark");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The glue clears the skipped markers too: a page break is a marker in a cell, and its own
+/// mandatory break would otherwise start the next line with the mark.
+#[test]
+fn no_line_starts_with_a_note_mark_after_a_page_break_in_a_cell() {
+    for w in (80..300).map(|w| w as f32 / 2.0) {
+        let mut d = Document::new();
+        let short = d.add_part(
+            wordcraft_doc::PartKind::Footnote,
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("A short note.", Default::default()).styled("FootnoteText"))],
+        );
+        let text = format!("aa bb cc dd\u{c} tail {}", "tail ".repeat(20));
+        let k = "aa bb cc dd".len();
+        let mut p = wordcraft_doc::Paragraph::with_text(&text, Default::default());
+        let noteref = InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: short, custom: String::new() };
+        p.insert_object(k + 1, noteref, &Default::default()).unwrap();
+        let mark = k + 1;
+        let mut table = Table::new(1, 1, w);
+        table.props.style = None;
+        table.props.cell_margins = Some([0.0; 4]);
+        table.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+        d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(table))];
+        let l = lay(&d);
+        for (pi, pg) in l.pages.iter().enumerate() {
+            for it in &pg.items {
+                if let Placed::Lines { para, l0, l1, story: StoryRef::Body, path, .. } = it
+                    && path.0 == [0, 0, 0, 0]
+                {
+                    for li in &para.lines[*l0..*l1] {
+                        assert!(![k, mark].contains(&li.start), "w={w}: a line on page {pi} starts with the mark after a page break");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// #4250: of two floats held back for page two, the one whose anchor comes back to page one stays
 /// there; the other is still drawn on page two.
 #[test]
