@@ -152,7 +152,9 @@ fn stories_display(
         };
         let mut done: Vec<u32> = Vec::new();
         // The cell and paragraph fills drawn so far, newest last: the background under later lines.
-        let mut fills: Vec<(Rect, Option<Rgb>)> = shared.map_or_else(Vec::new, |s| s.behind.to_vec());
+        // Those drawn before the list come first, borrowed rather than copied for each item.
+        let before = shared.map_or(&[][..], |s| s.behind);
+        let mut fills: Vec<(Rect, Option<Rgb>)> = Vec::new();
         for it in items.iter() {
             // The object being dragged is drawn by its preview instead: leave it out here.
             if hidden.as_ref().is_some_and(|h| h.hides(it)) {
@@ -178,7 +180,7 @@ fn stories_display(
                     authors,
                     alpha: a,
                     down: false,
-                    behind: &fills,
+                    behind: [before, &fills],
                 };
                 lines(render, &mut inner);
                 match cell_clip(clips, *story, &path.0) {
@@ -604,7 +606,7 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
                     authors,
                     alpha,
                     down: *turn == TextDirection::Down,
-                    behind: &[],
+                    behind: [&[], &[]],
                 },
                 &mut items,
             );
@@ -620,7 +622,19 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
             out.push(Draw::Turned { x: *x, y: *y, turn: *turn, items });
         }
         Placed::Lines { story, path, para, l0, l1, x, y, .. } => lines(
-            LineRender { doc, story: *story, path, pl: para, range: *l0..*l1, origin: (*x, *y), opts, authors, alpha, down: false, behind: &[] },
+            LineRender {
+                doc,
+                story: *story,
+                path,
+                pl: para,
+                range: *l0..*l1,
+                origin: (*x, *y),
+                opts,
+                authors,
+                alpha,
+                down: false,
+                behind: [&[], &[]],
+            },
             out,
         ),
     }

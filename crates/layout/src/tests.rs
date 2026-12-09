@@ -8221,6 +8221,97 @@ fn automatic_text_on_dark_cell_and_paragraph_shading_is_white() {
     }
 }
 
+/// Issue #3585 (review): what is drawn in the text's own colour besides the text follows it on dark
+/// shading: a list number, an automatic hyphen, a legacy check box, a tab leader and an enclosed
+/// character's outline are white on a black cell or paragraph, as the text beside them is.
+#[test]
+fn marks_in_the_text_s_colour_are_white_on_dark_shading_too() {
+    crate::test_fonts();
+    use wordcraft_doc::eq::{EncloseShape, EncloseStyle, Enclosure};
+    use wordcraft_doc::para::ShapeKind;
+    use wordcraft_doc::props::{NumRef, TabAlign, TabLeader, TabStop};
+    let field = |instr: String, result: &str, form: &str| InlineObject::Field {
+        instr,
+        result: result.into(),
+        locked: false,
+        dirty: false,
+        code: false,
+        form: form.into(),
+    };
+    let mut d = Document::new();
+    let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    let numbered = |text: &str| {
+        let mut p = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        p.props.numbering = Some(NumRef { num, level: 0 });
+        p
+    };
+    // A numbered paragraph in a black cell.
+    let mut t = Table::new(1, 1, 468.0);
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(numbered("CellItem"))];
+    t.rows[0].cells[0].props.shading = Some(Rgb::BLACK);
+    d.body = vec![Arc::new(wordcraft_doc::Block::Table(t))];
+    // Then black paragraphs: a numbered one; a soft hyphen in a column where only "ab-" fits; a dot
+    // leader to a right tab; a check box; a circle around "A".
+    let mut hyphen = wordcraft_doc::Paragraph::with_text("ab\u{ad}cdef", Default::default());
+    hyphen.props.indent_right = Some(468.0 - 26.0);
+    let mut leader = wordcraft_doc::Paragraph::with_text("Name\tEnd", Default::default());
+    leader.props.tabs = Some(vec![TabStop { pos: 300.0, align: TabAlign::Right, leader: TabLeader::Dot }]);
+    let mut boxed = wordcraft_doc::Paragraph::with_text("Tick ", Default::default());
+    let check = r#"<w:ffData><w:name w:val="Box"/><w:checkBox><w:sizeAuto/><w:default w:val="0"/></w:checkBox></w:ffData>"#;
+    boxed.insert_object(5, field("FORMCHECKBOX".into(), "", check), &Default::default()).unwrap();
+    let mut circled = wordcraft_doc::Paragraph::with_text("a  b", Default::default());
+    let e = Enclosure { shape: EncloseShape::Circle, style: EncloseStyle::Shrink, text: "A".into() };
+    circled.insert_object(2, field(e.instr(), "A", ""), &Default::default()).unwrap();
+    for mut p in [numbered("BodyItem"), hyphen, leader, boxed, circled] {
+        p.props.shading = Some(Rgb::BLACK);
+        d.body.push(wordcraft_doc::para_block(p));
+    }
+    let l = lay(&d);
+    let page = &l.pages[0];
+    let opts = display::DisplayOptions::default();
+    let colors = |items: &[display::Draw]| {
+        let glyphs = |want: &dyn Fn(&str) -> bool| -> Vec<Rgb> {
+            items.iter().filter_map(|i| if let display::Draw::Glyphs { text, color, .. } = i { want(text).then_some(*color) } else { None }).collect()
+        };
+        let strokes = |want: ShapeKind| -> Vec<Rgb> {
+            items
+                .iter()
+                .filter_map(|i| match i {
+                    display::Draw::Shape { kind, fill: None, stroke: Some(c), .. } if *kind == want => Some(*c),
+                    _ => None,
+                })
+                .collect()
+        };
+        [
+            ("the text", glyphs(&|t| t.contains("Item") || t.contains("Name"))),
+            ("the numbers", glyphs(&|t| t == "1." || t == "2.")),
+            ("the hyphen", glyphs(&|t| t == "-")),
+            ("the leader", glyphs(&|t| t.is_empty())),
+            ("the check box", strokes(ShapeKind::Rectangle)),
+            ("the circle", strokes(ShapeKind::Ellipse)),
+        ]
+    };
+    let all = display::page_display(&d, page, &opts);
+    let shown = display::ItemDisplay::new(&d, page);
+    let mut alone = Vec::new();
+    let mut behind = Vec::new();
+    for it in &page.items {
+        alone.extend(shown.draws_over(it, &opts, &behind));
+        behind.extend(display::ground(it));
+    }
+    let mut wrong = Vec::new();
+    for (how, items) in [("on the page", &all), ("drawn alone", &alone)] {
+        for (what, found) in colors(items) {
+            assert!(!found.is_empty(), "{what} {how}: nothing drawn");
+            if found.iter().any(|c| *c != Rgb::WHITE) {
+                wrong.push(format!("{what} {how}: {found:?}"));
+            }
+        }
+        assert_eq!(colors(items)[1].1.len(), 2, "two numbers {how}");
+    }
+    assert!(wrong.is_empty(), "not white:\n{}", wrong.join("\n"));
+}
+
 /// Issue #3585 (review): a text box's own fill is what its automatic text is drawn against. A white
 /// box over a dark paragraph keeps black text; an unfilled box shows the dark paragraph through it.
 #[test]
@@ -8333,13 +8424,14 @@ fn glyph_color_in(items: &[display::Draw], want: &str) -> Option<Rgb> {
     })
 }
 
+/// A shape for [`auto_text_over_dark_shading`]: kind, fill, freeform, turn, warp and text.
+type FloatedShape<'a> =
+    (wordcraft_doc::para::ShapeKind, Option<Fill>, Option<std::sync::Arc<wordcraft_doc::freeform::Freeform>>, f32, Option<&'a str>, &'a str);
+
 /// A black-shaded page of body text with `shapes` (kind, fill, freeform, turn, warp, text) floated
 /// over it, laid out, then the colour of each shape's text on the whole page (screen, PNG) and
 /// drawn item by item over the backgrounds before it (PDF export).
-#[allow(clippy::type_complexity)]
-fn auto_text_over_dark_shading(
-    shapes: Vec<(wordcraft_doc::para::ShapeKind, Option<Fill>, Option<std::sync::Arc<wordcraft_doc::freeform::Freeform>>, f32, Option<&str>, &str)>,
-) -> Vec<(String, Option<Rgb>, Option<Rgb>)> {
+fn auto_text_over_dark_shading(shapes: Vec<FloatedShape<'_>>) -> Vec<(String, Option<Rgb>, Option<Rgb>)> {
     let mut d = Document::from_text(&"Shaded body text. ".repeat(300));
     if let Some(wordcraft_doc::Block::Para(p)) = d.body.first_mut().map(std::sync::Arc::make_mut) {
         p.props.shading = Some(Rgb::BLACK);
