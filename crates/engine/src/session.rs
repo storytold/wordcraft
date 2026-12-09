@@ -233,6 +233,10 @@ pub struct Session {
     pub read_aloud: crate::speech::ReadAloud,
     /// Preferences the front end saves between runs.
     pub prefs: Prefs,
+    /// The host's ruler default for new documents, updated by View › Ruler. With no host
+    /// preference, new documents inherit the active view's ruler setting.
+    pub new_document_ruler: Option<bool>,
+    pub(crate) ruler_choice_revision: u64,
     /// The system region (#838): the paper a new blank document starts on, the default
     /// measurement unit and the decimal separator. The front end sets it from the platform (the
     /// browser's locale on the web); headless sessions keep `en-US`. A region the user chose

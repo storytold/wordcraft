@@ -130,6 +130,122 @@ fn ruler_visibility_survives_restarts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn macro_ruler_choices_are_saved_only_on_success() {
+    let dir = store_dir("macro-ruler");
+    let mut a = app().with_settings(open(&dir));
+    let reply = a
+        .run("tools.macros", json!({"define": {"name": "Hide", "steps": [{"command": "view.ruler", "params": {"value": false}}]}, "run": "Hide"}))
+        .unwrap();
+    assert_eq!(reply["saved"], true);
+    let inspected = crate::control::inspect(&mut a, &crate::test_harness::context());
+    assert_eq!(inspected["ui"]["ruler"], false);
+    assert_eq!(inspected["view"]["ruler"], false);
+    assert_eq!(a.run("tools.macros", json!({"run": "Hide"})).unwrap()["saved"], true);
+
+    let steps = json!([{"command": "view.ruler", "params": {"value": true}}, {"command": "unknown.command"}]);
+    assert!(a.run("tools.macros", json!({"define": {"name": "Fail", "steps": steps}, "run": "Fail"})).is_err());
+    a.run("file.new", json!({})).unwrap();
+    assert!(!a.session.view.ruler, "a failed macro does not change the new-document default");
+    assert!(!app().with_settings(open(&dir)).session.view.ruler);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parked_ruler_choices_save_without_changing_the_active_view() {
+    use craft::automation::control::{ControlRequest, Reply};
+
+    let dir = store_dir("parked-ruler");
+    let mut a = app().with_settings(open(&dir));
+    let parked = a.session.document_id();
+    a.run("file.new", json!({})).unwrap();
+    let active = a.session.document_id();
+    let ctx = crate::test_harness::context();
+    for (method, command, params, visible) in [
+        ("engine.execute", "view.ruler", json!({"value": false}), false),
+        (
+            "command",
+            "tools.macros",
+            json!({"define": {"name": "Show", "steps": [{"command": "view.ruler", "params": {"value": true}}]}, "run": "Show"}),
+            true,
+        ),
+    ] {
+        let (req, _) = ControlRequest::new(method, json!({"doc": parked, "command": command, "params": params}));
+        let Reply::Done(reply) = crate::control::handle(&mut a, &ctx, &req) else { panic!("{method} replies at once") };
+        assert_eq!(reply["result"]["saved"], true, "{reply}");
+        assert_eq!(a.session.document_id(), active);
+        assert!(a.session.view.ruler);
+        assert_eq!(a.prefs().ruler, visible);
+        assert_eq!(app().with_settings(open(&dir)).session.view.ruler, visible);
+        a.run("view.switchWindows", json!({"id": parked})).unwrap();
+        assert_eq!(a.session.view.ruler, visible);
+        a.run("view.switchWindows", json!({"id": active})).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_and_opened_documents_use_the_ruler_default() {
+    let dir = store_dir("new-document-ruler");
+    let mut a = app().with_settings(open(&dir));
+    let first = a.session.document_id();
+    a.run("text.insert", json!({"text": "First document"})).unwrap();
+    a.run("file.new", json!({})).unwrap();
+    let second = a.session.document_id();
+    a.run("view.ruler", json!({"value": false})).unwrap();
+
+    let steps = json!([{"command": "view.switchWindows", "params": {"id": first}}]);
+    let reply = a.run("tools.macros", json!({"define": {"name": "Switch", "steps": steps}, "run": "Switch"})).unwrap();
+    assert!(reply.get("saved").is_none());
+    assert_eq!(a.session.document_id(), first);
+    assert!(a.session.view.ruler);
+    assert!(!a.prefs().ruler);
+    a.run("file.new", json!({})).unwrap();
+    assert!(!a.session.view.ruler);
+
+    let path = dir.join("opened.txt");
+    std::fs::write(&path, "Opened document").unwrap();
+    a.run("view.switchWindows", json!({"id": first})).unwrap();
+    assert!(a.session.view.ruler);
+    let params = json!({"path": path.to_string_lossy()});
+    a.run("file.open", params.clone()).unwrap();
+    let opened = a.session.document_id();
+    assert!(!a.session.view.ruler);
+
+    a.run("view.ruler", json!({"value": true})).unwrap();
+    a.run("view.switchWindows", json!({"id": second})).unwrap();
+    assert!(!a.session.view.ruler);
+    a.run("view.ruler", json!({"value": false})).unwrap();
+    assert_eq!(a.run("file.open", params.clone()).unwrap()["alreadyOpen"], true);
+    assert_eq!(a.session.document_id(), opened);
+    assert!(a.session.view.ruler, "reopening a file keeps its existing view");
+
+    let mut restarted = app().with_settings(open(&dir));
+    assert!(restarted.start_screen());
+    restarted.run("file.open", params).unwrap();
+    assert!(restarted.has_document());
+    assert!(!restarted.session.view.ruler);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn closing_the_last_document_uses_the_ruler_default() {
+    let dir = store_dir("close-last-ruler");
+    let mut a = app().with_settings(open(&dir));
+    let first = a.session.document_id();
+    a.run("file.new", json!({})).unwrap();
+    let second = a.session.document_id();
+    a.run("view.ruler", json!({"value": false})).unwrap();
+
+    a.run("view.switchWindows", json!({"id": first})).unwrap();
+    assert!(a.session.view.ruler, "the first document keeps its ruler visible");
+    a.run("file.closeDocument", json!({"id": second})).unwrap();
+    a.run("file.closeDocument", json!({"id": first})).unwrap();
+    assert!(!a.session.view.ruler, "the replacement blank uses the saved ruler choice");
+    assert!(!app().with_settings(open(&dir)).session.view.ruler);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #4368: a saved empty user name stays empty; one of only spaces keeps the default.
 #[test]
 fn a_blank_user_name_survives_a_restart() {

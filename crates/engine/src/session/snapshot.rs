@@ -39,6 +39,7 @@ impl Session {
         self.go_back_step = 0;
         self.view.outline.collapsed.clear();
         self.view.follow_prefs(&self.prefs);
+        self.view.ruler = self.new_document_ruler.unwrap_or(self.view.ruler);
         // A copy the replaced document kept stays in the recovery list.
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -165,6 +166,8 @@ impl Session {
             // The other windows, like `view`: not part of the document or its history.
             windows: _,
             prefs: _,
+            new_document_ruler: _,
+            ruler_choice_revision: _,
             system_region: _,
             keymap: _,
             // Derived from `document_id` and `rev`: rebuilt on the next read, not an edit.

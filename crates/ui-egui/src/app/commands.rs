@@ -379,6 +379,7 @@ impl WordApp {
         let composing_before = !self.canvas.ime_preedit.is_empty();
         let old_path = self.session.path.clone();
         let stroke_undo_keeps_view = id == "edit.undo" && self.session.stroke_undo_keeps_selection();
+        let ruler_revision = self.session.ruler_choice_revision();
         let r = if self.ime_origin { self.session.run_ime(id, &params) } else { self.session.run(id, &params) };
         // Only the engine's no-content result can fall back. Protection and insertion failures
         // still report their own error, and the empty paste did not create an undo step.
@@ -436,18 +437,29 @@ impl WordApp {
         if let Ok(v) = &r {
             self.keep_web_font(id, &params, v);
         }
+        if let Ok(result) = &mut r {
+            self.save_ruler_choice(ruler_revision, result);
+        }
         self.after_command(id, r.is_ok() && stroke_undo_keeps_view);
         panes::after_comment_command(self, id, r.is_ok());
-        if id == "view.ruler"
-            && let Ok(result) = &mut r
-        {
-            self.ui.ruler = self.session.view.ruler;
-            add_saved(result, self.flush_prefs());
-        }
         if let Err(e) = &r {
             self.status(e.clone());
         }
         r
+    }
+
+    /// Save an explicit ruler choice after the command completes. The session's default also
+    /// tracks choices made in macros and on parked documents.
+    pub(crate) fn save_ruler_choice(&mut self, previous_revision: u64, result: &mut Value) {
+        if self.session.ruler_choice_revision() != previous_revision
+            && let Some(ruler) = self.session.new_document_ruler
+        {
+            self.ui.ruler = ruler;
+            let saved = self.flush_prefs();
+            if result.is_object() {
+                add_saved(result, saved);
+            }
+        }
     }
 
     /// Web: store a font added from bytes, or forget the removed ones ([`Services::store_font`]).

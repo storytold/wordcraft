@@ -81,7 +81,15 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"value"?: bool}"#)
         .pure(),
-        CommandSpec::new("view.ruler", "Ruler", "View › Show", |s, v| toggle(s, v, |x| &mut x.ruler)).pure(),
+        CommandSpec::new("view.ruler", "Ruler", "View › Show", |s, v| {
+            let result = toggle(s, v, |x| &mut x.ruler);
+            if let Some(default) = &mut s.new_document_ruler {
+                *default = s.view.ruler;
+                s.ruler_choice_revision = s.ruler_choice_revision.wrapping_add(1);
+            }
+            result
+        })
+        .pure(),
         // The drawing grid over the page (screen only; never printed or exported).
         CommandSpec::new("view.gridlines", "Gridlines", "View › Show", |s, v| toggle(s, v, |x| &mut x.gridlines))
             .params(r#"{"value"?: bool}"#)
