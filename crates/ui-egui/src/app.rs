@@ -27,6 +27,8 @@ mod prefs;
 
 #[cfg(test)]
 pub(crate) use commands::works_without_document;
+#[cfg(test)]
+pub(crate) use control::bind_agent_roots;
 
 /// WordCraft's own sizes over the size set. The display role is the File pages' titles (Info, Open, Print,
 /// Options…), production's 26 pt semibold over its 15 pt section headings; the suite's display size (38 pt) is a

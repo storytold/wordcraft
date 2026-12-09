@@ -657,6 +657,35 @@ mod comment_wrapping {
         click_at(&mut h, save);
         assert_eq!(read(&h, ids[1]), "Second comment. Also edited.");
     }
+
+    /// #10027: when the Comments pane is already open, creating a new comment from the pane focuses
+    /// its field so immediate typing enters the comment rather than overwriting selected text.
+    #[test]
+    fn new_comment_in_open_comments_pane_focuses_its_field_without_overwriting_selection() {
+        let mut h = pane(&["Existing comment.".to_owned()]);
+        h.state_mut().run("select.text", serde_json::json!({"text": "Beta"})).unwrap();
+        let ctx = h.ctx.clone();
+        h.state_mut().canvas.focus_page(&ctx);
+        crate::test_harness::frames(&mut h, 2);
+
+        let before_ids: std::collections::BTreeSet<u32> = h.state().session.doc.comments.keys().copied().collect();
+        let new_btn = h.get_by_role_and_label(Role::Button, "New Comment").rect().center();
+        click_at(&mut h, new_btn);
+        crate::test_harness::frames(&mut h, 3);
+
+        let new_id = h.state().session.doc.comments.keys().copied().find(|id| !before_ids.contains(id)).expect("a new comment was created");
+        type_text(&mut h, "Pane note");
+        let body = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+        assert!(body.contains("Beta"), "selected text must not be overwritten: {body:?}");
+        assert!(!body.contains("Pane note"), "typed text must not go into the body: {body:?}");
+        let focused_new = [Role::MultilineTextInput, Role::TextInput]
+            .into_iter()
+            .any(|role| h.query_all_by_role_and_label(role, "Comment").any(|n| n.value().as_deref() == Some("Pane note") && n.is_focused()));
+        assert!(focused_new, "the new comment's field in the Comments pane received focus");
+        let save = h.query_all_by_role_and_label(Role::Button, "Save").map(|n| n.rect().center()).next().expect("the Save button");
+        click_at(&mut h, save);
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Part(h.state().session.doc.comments[&new_id].part)), "Pane note");
+    }
 }
 
 /// Numbered headings are listed with the number they show, and numbered body paragraphs in
@@ -751,6 +780,7 @@ fn new_comment_focuses_its_field_and_saves_with_save_button() {
 
     let mut app =
         crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Alpha paragraph one.")), crate::Services::default());
+    app.session.view.comments_pane = true;
     app.run("select.text", serde_json::json!({"text": "Alpha"})).unwrap();
     let id = app.run("review.newComment", serde_json::json!({})).unwrap()["id"].as_u64().unwrap() as u32;
     let mut h = pane_harness(app);
@@ -780,6 +810,7 @@ fn cancelling_a_new_empty_comment_removes_it() {
 
     let mut app =
         crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Alpha paragraph one.")), crate::Services::default());
+    app.session.view.comments_pane = true;
     app.run("select.text", serde_json::json!({"text": "Alpha"})).unwrap();
     app.run("review.newComment", serde_json::json!({})).unwrap();
     let mut h = pane_harness(app);
@@ -820,6 +851,7 @@ fn cancelling_edit_on_existing_empty_comment_keeps_it() {
 #[cfg(not(target_arch = "wasm32"))]
 fn comment_tracking_is_scoped_per_document_and_pruned_on_close() {
     let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Doc one.")), crate::Services::default());
+    app.session.view.comments_pane = true;
     app.run("select.text", serde_json::json!({"text": "Doc"})).unwrap();
     let doc1 = app.session.document_id();
     let id1 = app.run("review.newComment", serde_json::json!({})).unwrap()["id"].as_u64().unwrap() as u32;
