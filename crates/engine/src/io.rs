@@ -265,9 +265,12 @@ fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft
 
 /// Nested JSON containers a native `.json` file may hold. serde_json's own limit (128) is below
 /// what a save can write: Word files open with tables 24 deep (six containers each) and
-/// equations 64 deep, so a save of one went past it and could not be reopened (#10209). This
-/// bound covers that with room to spare and still keeps hostile input from recursing without end.
-pub(crate) const NATIVE_MAX_DEPTH: usize = 512;
+/// equations 64 deep, so a save of one went past it and could not be reopened (#10209). Reading
+/// recurses once per level, and files open on the UI thread, whose stack is 1 MB on Windows and
+/// in the web build. The test build overflowed 1 MB at about 260 levels of nested tables, so the
+/// bound sits below that: above the roughly 150 levels of 24 nested tables, and short of what
+/// the smallest stack holds, so a deeper file is an error and not a crash.
+pub(crate) const NATIVE_MAX_DEPTH: usize = 192;
 
 /// The deepest nesting of arrays and objects in `bytes`, read without recursion; strings skipped.
 pub(crate) fn json_depth(bytes: &[u8]) -> usize {

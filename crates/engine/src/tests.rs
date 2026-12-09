@@ -4014,7 +4014,8 @@ fn deep_tables_opened_from_a_word_file_reopen_from_a_json_save() {
 }
 
 /// #10209: the native reader's raised nesting bound still holds. A document nested right up to it
-/// reads back without exhausting the stack; one level past it, and hostile brackets, are errors.
+/// reads back without exhausting a 1 MB stack (the smallest a UI thread has); one level past it,
+/// and hostile brackets, are errors.
 #[test]
 fn native_json_nesting_stays_bounded() {
     use crate::io::{NATIVE_MAX_DEPTH, json_depth};
@@ -4034,7 +4035,9 @@ fn native_json_nesting_stays_bounded() {
     while json_depth(&nested(levels + 1)) <= NATIVE_MAX_DEPTH {
         levels += 1;
     }
-    assert!(crate::io::open_bytes("deep.json", &nested(levels)).is_ok(), "{levels} tables read back");
+    let deepest = nested(levels);
+    let read = std::thread::Builder::new().stack_size(1 << 20).spawn(move || crate::io::open_bytes("deep.json", &deepest).is_ok()).unwrap().join();
+    assert_eq!(read.ok(), Some(true), "{levels} tables read back on a 1 MB stack");
     assert!(crate::io::open_bytes("deep.json", &nested(levels + 1)).is_err());
     for junk in ["[".repeat(1_000_000), format!("{{\"body\":{}", "[".repeat(100_000)), "{\"a\":".repeat(100_000)] {
         assert!(crate::io::open_bytes("junk.json", junk.as_bytes()).is_err());
