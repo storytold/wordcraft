@@ -548,18 +548,29 @@ fn collect_table_styles(b: &Block, out: &mut Vec<String>) {
 }
 
 fn import_style_chain(s: &mut Session, source: &StyleSheet, id: &str, num_map: &BTreeMap<u32, u32>, visited: &mut HashSet<String>) {
-    if !visited.insert(id.to_string()) || s.doc.styles.get(id).is_some() {
-        return;
+    // Use an explicit post-order worklist instead of recursing once per missing dependency: a
+    // long acyclic `based_on`/`next`/`linked` chain in a native document can otherwise exhaust
+    // the thread stack. Dependencies are still inserted before the style that references them,
+    // and the visited/destination checks keep the old insertion order and results (#10131 review).
+    let mut work: Vec<(String, bool)> = vec![(id.to_string(), false)];
+    while let Some((current, expanded)) = work.pop() {
+        if !visited.insert(current.clone()) || s.doc.styles.get(&current).is_some() {
+            continue;
+        }
+        let Some(mut st) = source.get(&current).cloned() else { continue };
+        if !expanded {
+            work.push((current, true));
+            for dep in [st.based_on.as_deref(), st.next.as_deref(), st.linked.as_deref()].into_iter().flatten() {
+                work.push((dep.to_string(), false));
+            }
+            continue;
+        }
+        remap_para_props(&mut st.para, num_map);
+        if let Some(c) = &mut st.para_change {
+            remap_para_props(&mut c.old, num_map);
+        }
+        Arc::make_mut(&mut s.doc.styles).upsert(st);
     }
-    let Some(mut st) = source.get(id).cloned() else { return };
-    for dep in [st.based_on.as_deref(), st.next.as_deref(), st.linked.as_deref()].into_iter().flatten() {
-        import_style_chain(s, source, dep, num_map, visited);
-    }
-    remap_para_props(&mut st.para, num_map);
-    if let Some(c) = &mut st.para_change {
-        remap_para_props(&mut c.old, num_map);
-    }
-    Arc::make_mut(&mut s.doc.styles).upsert(st);
 }
 
 fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>, Arc<Numbering>), CmdError> {

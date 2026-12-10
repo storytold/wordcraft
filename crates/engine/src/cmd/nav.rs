@@ -730,7 +730,7 @@ mod tests {
     use wordcraft_doc::section::SectionProps;
     use wordcraft_doc::{Block, ContentControl, ControlKind, ControlLock, InlineObject, Paragraph, Path, StoryRef, Style, Table};
 
-    use crate::{MathEdit, Session};
+    use crate::{Selection, Session};
     use super::{level, specs};
 
     #[test]
@@ -1043,11 +1043,15 @@ mod tests {
             ("nav.demote", json!({"path": [2]})),
         ] {
             let mut s = two_sections();
-            s.math = Some(MathEdit {
-                at: wordcraft_doc::Pos { story: StoryRef::Body, path: Path::top(0), off: 1 },
-                pos: Default::default(),
-                session: 1,
+            // A fabricated MathEdit over plain text would be cleared by `clamp_selection`
+            // regardless of this PR's explicit exit, so the test would pass with the fix removed.
+            s.sel = Selection::caret(wordcraft_doc::Pos {
+                story: StoryRef::Body,
+                path: Path::top(1),
+                off: 0,
             });
+            s.run("insert.equation", &json!({"linear": "x", "edit": true})).unwrap();
+            assert!(s.math.is_some(), "a real equation editing session must be active");
             s.run(cmd, &params).unwrap();
             assert!(s.math.is_none(), "{cmd} must leave equation editing when it installs a section selection");
         }
