@@ -15,6 +15,11 @@ use wordcraft_layout::ViewMode;
 
 use crate::WordApp;
 
+/// Whether editing and layout rendering are supported for `(endnote, slot)`.
+fn is_editable_separator(endnote: bool, slot: NoteSeparatorSlot) -> bool {
+    !(endnote && matches!(slot, NoteSeparatorSlot::ContinuationSeparator | NoteSeparatorSlot::ContinuationNotice))
+}
+
 /// Whether the Draft/Outline Notes pane should be shown in the current view.
 pub(crate) fn is_open(app: &WordApp) -> bool {
     app.session.view.notes_pane && !app.session.view.read_mode && matches!(app.session.view.mode, ViewMode::Draft | ViewMode::Outline)
@@ -26,7 +31,9 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
         return;
     }
 
-    if let Some((endnote, slot)) = app.session.view.notes_pane_view.separator_slot() {
+    if let Some((endnote, slot)) = app.session.view.notes_pane_view.separator_slot()
+        && is_editable_separator(endnote, slot)
+    {
         handle_separator_keys(app, ui, endnote, slot);
     }
 
@@ -50,7 +57,9 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
                 let _ = app.run("references.notes", json!({"view": picked.name()}));
             }
 
-            if let Some((endnote, slot)) = app.session.view.notes_pane_view.separator_slot() {
+            if let Some((endnote, slot)) = app.session.view.notes_pane_view.separator_slot()
+                && is_editable_separator(endnote, slot)
+            {
                 ui.separator();
                 let kind = if endnote { "endnote" } else { "footnote" };
                 let (custom, align, rtl) = note_separator_state(&app.session.doc, endnote, slot);
@@ -104,6 +113,12 @@ fn handle_separator_keys(app: &mut WordApp, ui: &mut Ui, endnote: bool, slot: No
 }
 
 fn show_separator_preview(app: &WordApp, ui: &mut Ui, endnote: bool, slot: NoteSeparatorSlot) {
+    if !is_editable_separator(endnote, slot) {
+        ui.weak(tl!("Endnote continuation separator and notice rendering is not yet supported."));
+        return;
+    }
+
+    let seps = if endnote { &app.session.doc.endnote_separators } else { &app.session.doc.footnote_separators };
     let (_, align, rtl) = note_separator_state(&app.session.doc, endnote, slot);
     let visual = align.unwrap_or(if rtl { Align::Right } else { Align::Left });
 
@@ -121,16 +136,23 @@ fn show_separator_preview(app: &WordApp, ui: &mut Ui, endnote: bool, slot: NoteS
 
         match slot {
             NoteSeparatorSlot::Separator | NoteSeparatorSlot::ContinuationSeparator => {
-                let line_w = if slot == NoteSeparatorSlot::ContinuationSeparator { inner_w } else { (inner_w * 0.32).clamp(48.0, 180.0) };
-                let x0 = match visual {
-                    Align::Center => rect.center().x - line_w * 0.5,
-                    Align::Right => rect.right() - pad - line_w,
-                    Align::Left | Align::Justify | Align::Distribute => rect.left() + pad,
+                let slot_blocks =
+                    if slot == NoteSeparatorSlot::ContinuationSeparator { seps.continuation_separator.as_ref() } else { seps.separator.as_ref() };
+                let draw_line = match slot_blocks {
+                    None => true,
+                    Some(blocks) => blocks.iter().filter_map(|b| b.as_para()).any(|p| p.objects.iter().any(|o| o.as_note_separator().is_some())),
                 };
-                ui.painter().line_segment([pos2(x0, y), pos2(x0 + line_w, y)], Stroke::new(1.5, line_color));
+                if draw_line {
+                    let line_w = if slot == NoteSeparatorSlot::ContinuationSeparator { inner_w } else { (inner_w * 0.32).clamp(48.0, 180.0) };
+                    let x0 = match visual {
+                        Align::Center => rect.center().x - line_w * 0.5,
+                        Align::Right => rect.right() - pad - line_w,
+                        Align::Left | Align::Justify | Align::Distribute => rect.left() + pad,
+                    };
+                    ui.painter().line_segment([pos2(x0, y), pos2(x0 + line_w, y)], Stroke::new(1.5, line_color));
+                }
             }
             NoteSeparatorSlot::ContinuationNotice => {
-                let seps = if endnote { &app.session.doc.endnote_separators } else { &app.session.doc.footnote_separators };
                 let text = seps
                     .continuation_notice
                     .as_ref()
@@ -264,5 +286,50 @@ mod tests {
         assert_eq!(labels[1].1, "ii");
         assert!(app.session.doc.plain_text(StoryRef::Part(labels[0].0)).contains("Earlier in doc"));
         assert!(app.session.doc.plain_text(StoryRef::Part(labels[1].0)).contains("Later in doc"));
+    }
+
+    #[test]
+    fn blank_separator_draws_no_line_and_endnote_continuation_is_not_editable() {
+        let mut doc = wordcraft_doc::Document::from_text("Body.");
+        doc.footnote_separators.separator = Some(vec![std::sync::Arc::new(wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::new()))]);
+        let mut app = WordApp::new(Session::new(doc), Services::default());
+        app.run("view.draft", json!({})).unwrap();
+        app.run("references.notes", json!({"view": "footnoteSeparator"})).unwrap();
+
+        let count_line_segments =
+            |out: &egui::FullOutput| -> usize { out.shapes.iter().filter(|cs| matches!(&cs.shape, egui::epaint::Shape::LineSegment { .. })).count() };
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(&mut app, ui));
+        });
+        let blank_lines = count_line_segments(&out);
+        out.textures_delta.clear();
+
+        // Absent continuation separator should draw one extra line segment (the default line).
+        app.run("references.notes", json!({"view": "footnoteContinuationSeparator"})).unwrap();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(&mut app, ui));
+        });
+        let default_lines = count_line_segments(&out);
+        assert_eq!(default_lines, blank_lines + 1, "absent separator slot should draw the default line while blank draws none");
+        out.textures_delta.clear();
+
+        // Endnote continuation views should not mutate on Ctrl+Shift+Right.
+        app.run("references.notes", json!({"view": "endnoteContinuationSeparator"})).unwrap();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key: Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL | Modifiers::SHIFT,
+        });
+        let mut out = ctx.run_ui(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(&mut app, ui));
+        });
+        out.textures_delta.clear();
+        let (custom, _, _) = note_separator_state(&app.session.doc, true, NoteSeparatorSlot::ContinuationSeparator);
+        assert!(!custom, "unsupported endnote continuation separator should not be modified");
     }
 }

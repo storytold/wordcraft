@@ -198,6 +198,9 @@ fn edit_note_separator(s: &mut Session, v: &Value) -> CmdResult {
     let Some(slot) = NoteSeparatorSlot::parse(slot_name) else {
         return Err(CmdError::Params(format!("unknown note separator slot `{slot_name}`")));
     };
+    if endnote && matches!(slot, NoteSeparatorSlot::ContinuationSeparator | NoteSeparatorSlot::ContinuationNotice) {
+        return Err(CmdError::Disabled("endnote continuation separator and notice rendering is not yet supported".to_string()));
+    }
     if p::bool(v, "reset").unwrap_or(false) {
         *separator_slot_mut(separator_group_mut(&mut s.doc, endnote), slot) = None;
         s.relayout();
@@ -320,6 +323,21 @@ mod note_separator_tests {
             matches!(s.doc.footnote_separators.separator.as_deref(), Some([b]) if b.as_table().is_some()),
             "table-first separator should not be replaced"
         );
+    }
+
+    #[test]
+    fn endnote_continuation_slots_report_unsupported_while_main_separator_works() {
+        let mut s = Session::new(Document::from_text("Body."));
+        s.run("references.endnote", &json!({"text": "Endnote one."})).unwrap();
+
+        for slot in ["continuationSeparator", "continuationNotice"] {
+            let err = s.run("references.noteSeparator", &json!({"kind": "endnote", "slot": slot, "align": "center"})).unwrap_err();
+            assert!(matches!(err, CmdError::Disabled(_)), "expected Disabled for {slot}, got {err:?}");
+        }
+
+        let res = s.run("references.noteSeparator", &json!({"kind": "endnote", "slot": "separator", "align": "right", "rtl": true})).unwrap();
+        assert_eq!(res["custom"], true);
+        assert_eq!(res["rtl"], true);
     }
 }
 
