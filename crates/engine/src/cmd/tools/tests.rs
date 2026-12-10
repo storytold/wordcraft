@@ -3530,7 +3530,13 @@ fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
 #[test]
 fn compare_word_diff_put_del_preserves_existing_deletion_author() {
     let mut orig = Document::from_text("keep gone changed");
-    orig.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Delete, author: "Alice".into(), date: "2026-11-11T00:00:00Z".into(), move_name: None, date_utc: None });
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Delete,
+        author: "Alice".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
     if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
         let _ = p.format(5, 10, &|c| c.del = Some(0));
     }
@@ -3545,7 +3551,13 @@ fn compare_word_diff_put_del_preserves_existing_deletion_author() {
 #[test]
 fn compare_maps_revision_ranges_across_lowercase_expansions() {
     let mut orig = Document::from_text("i\u{0307} keep");
-    orig.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Insert, author: "Author".into(), date: "2026-11-11T00:00:00Z".into(), move_name: None, date_utc: None });
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Insert,
+        author: "Author".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
     if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
         let _ = p.format(0, 4, &|c| c.ins = Some(0));
     }
@@ -3564,7 +3576,13 @@ fn compare_maps_revision_ranges_across_lowercase_expansions() {
 #[test]
 fn compare_maps_revision_ranges_across_greek_final_sigma() {
     let mut orig = Document::from_text("ΟΣ        keep");
-    orig.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Insert, author: "Author".into(), date: "2026-11-11T00:00:00Z".into(), move_name: None, date_utc: None });
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Insert,
+        author: "Author".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
     if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
         let _ = p.format(0, 12, &|c| c.ins = Some(0));
     }
@@ -3607,16 +3625,40 @@ fn compare_same_para_leading_whitespace_preserves_run_boundaries() {
 fn compare_same_para_preserves_own_author_fmt_change_baseline() {
     use wordcraft_doc::props::PropChange;
     let mut orig = Document::from_text("Hello world");
-    orig.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Format, author: "Reviewer".into(), date: "2026-11-11T00:00:00Z".into(), move_name: None, date_utc: None });
-    orig.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Format, author: "Alice".into(), date: "2026-11-11T00:00:00Z".into(), move_name: None, date_utc: None });
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "Reviewer".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "Alice".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
     if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
-        let _ = p.format(0, 6, &|c| { c.bold = Some(true); c.fmt_change = PropChange::boxed(0, CharProps::default()); });
-        let _ = p.format(6, 11, &|c| { c.italic = Some(true); c.fmt_change = PropChange::boxed(1, CharProps::default()); });
+        let _ = p.format(0, 6, &|c| {
+            c.bold = Some(true);
+            c.fmt_change = PropChange::boxed(0, CharProps::default());
+        });
+        let _ = p.format(6, 11, &|c| {
+            c.italic = Some(true);
+            c.fmt_change = PropChange::boxed(1, CharProps::default());
+        });
     }
     let mut rev = Document::from_text("Hello world");
     if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
-        let _ = p.format(0, 6, &|c| { c.bold = Some(true); c.italic = Some(true); });
-        let _ = p.format(6, 11, &|c| { c.italic = Some(true); c.strike = Some(true); });
+        let _ = p.format(0, 6, &|c| {
+            c.bold = Some(true);
+            c.italic = Some(true);
+        });
+        let _ = p.format(6, 11, &|c| {
+            c.italic = Some(true);
+            c.strike = Some(true);
+        });
     }
     let mut s = Session::new(orig);
     let path = std::env::temp_dir().join(format!("wc-compare-same-baseline-{}.docx", std::process::id()));
