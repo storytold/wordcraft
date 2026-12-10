@@ -165,3 +165,30 @@ fn front_matter_is_kept_when_the_file_text_is_not() {
         assert!(written.starts_with(front) && written.contains("Edited. "), "{}", written.chars().take(200).collect::<String>());
     }
 }
+
+#[test]
+fn front_matter_longer_than_the_view_takes_is_kept() {
+    // Its closing line is past the head of the file that is read for the view.
+    let front = format!("---\nnotes: |\n{}---\n", "  A long line of notes for other tools.\n".repeat(2 * 1024 * 1024 / 30));
+    let file = Scratch::new(format!("{front}\nBody.\n"));
+    let mut s = file.open();
+    assert!(!body_text(&s).contains("notes"), "front matter is not document text");
+    caret_at(&mut s, "Body.");
+    s.run("text.insert", &json!({"text": "Edited. "})).unwrap();
+    save(&mut s);
+    let written = file.read();
+    assert!(written.starts_with(&front) && written.contains("Edited. "), "{}", written.chars().take(200).collect::<String>());
+}
+
+#[test]
+fn a_comment_stays_put_after_a_body_that_starts_like_front_matter() {
+    // After the front matter, `---`, a line and `---` are a rule and a heading, not more of it.
+    let file = Scratch::new("---\ntitle: Real\n---\n\n---\nHeading\n---\n\n<!-- keep -->\n\nEnd.\n");
+    let mut s = file.open();
+    caret_at(&mut s, "End.");
+    s.run("text.insert", &json!({"text": "Edited. "})).unwrap();
+    save(&mut s);
+    let written = file.read();
+    let (heading, keep, end) = (written.find("Heading").unwrap(), written.find("<!-- keep -->").unwrap(), written.find("Edited. End.").unwrap());
+    assert!(heading < keep && keep < end, "{written}");
+}

@@ -91,6 +91,19 @@ impl FileText {
         Self { saved, front, ..Self::default() }
     }
 
+    /// [`Self::from_bytes`] for the file at `path`: its head, or all of it when its front matter
+    /// runs past the head, so a save still puts all of that back.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_file(path: &str) -> Self {
+        let max = u64::try_from(MAX_SOURCE_BYTES).unwrap_or(u64::MAX).saturating_add(1);
+        let Ok(head) = crate::io::read_file_head(path, max) else { return Self::default() };
+        let text = Self::from_bytes(&head);
+        if head.len() <= MAX_SOURCE_BYTES || text.front.is_some() || !opens_front_matter(&head) {
+            return text;
+        }
+        crate::io::read_file_head(path, u64::MAX).map(|bytes| Self::from_bytes(&bytes)).unwrap_or(text)
+    }
+
     /// The text just written to the file, which is the file's own text now.
     pub fn saved(text: Option<String>) -> Self {
         Self { saved: text, ..Self::default() }
@@ -117,6 +130,13 @@ fn front_matter_of(bytes: &[u8]) -> Option<String> {
     };
     let front = wordcraft_formats::markdown::split_front_matter(&text).0;
     (!front.is_empty()).then(|| front.to_string())
+}
+
+/// Whether `bytes` start with the `---` line that opens front matter (after a byte order mark).
+#[cfg(not(target_arch = "wasm32"))]
+fn opens_front_matter(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    bytes.split(|&b| b == b'\n').next().is_some_and(|line| line.trim_ascii_end() == b"---")
 }
 
 /// The kept text that stands for the document as it is, if one does: the latest first.
@@ -192,7 +212,10 @@ fn rewrite_with(s: &Session, doc: &Document, front: &str, body: &str, comments: 
         from = end;
     }
     // Where those blocks are in `doc`: the blocks before and after an edit are as they were.
-    let kept_doc = parse(&s.doc, body).map_err(|e| e.to_string())?;
+    // After front matter, a leading line break as `block_count` has, so a `---` there is not
+    // taken for front matter again.
+    let kept_body = if front.is_empty() { std::borrow::Cow::Borrowed(body) } else { std::borrow::Cow::Owned(format!("\n{body}")) };
+    let kept_doc = parse(&s.doc, &kept_body).map_err(|e| e.to_string())?;
     let (old, new) = (&kept_doc.body, &doc.body);
     let same = |a: &Arc<wordcraft_doc::Block>, b: &Arc<wordcraft_doc::Block>| a == b;
     let head = old.iter().zip(new.iter()).take_while(|(a, b)| same(a, b)).count();

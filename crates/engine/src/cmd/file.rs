@@ -289,8 +289,7 @@ fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
     // as `data`.
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let max = u64::try_from(super::md_source::MAX_SOURCE_BYTES).unwrap_or(u64::MAX).saturating_add(1);
-        crate::io::read_file_head(path, max).map(|bytes| super::md_source::FileText::from_bytes(&bytes)).unwrap_or_default()
+        super::md_source::FileText::from_file(path)
     }
     #[cfg(target_arch = "wasm32")]
     {
