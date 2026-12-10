@@ -29,7 +29,7 @@ use crate::colors::{AutoFace, ColorFieldEmpty, Palette};
 use crate::options::lengths;
 
 /// Number styles a level can have: OOXML name and a sample.
-const STYLES: [(&str, &str); 10] = [
+pub(crate) const STYLES: [(&str, &str); 10] = [
     ("decimal", "1, 2, 3, …"),
     ("lowerLetter", "a, b, c, …"),
     ("upperLetter", "A, B, C, …"),
@@ -42,6 +42,15 @@ const STYLES: [(&str, &str); 10] = [
     ("none", ""),
 ];
 
+/// Display label for one entry of [`STYLES`].
+pub(crate) fn style_label(sample: &str) -> Label {
+    match sample {
+        "" => word(tl!("None")),
+        "•" => word(format!("• {}", tl!("Bullet"))),
+        other => word(other),
+    }
+}
+
 /// What follows a number, in the order of the Follow number with list.
 const FOLLOWS: [&str; 3] = ["tab", "space", "nothing"];
 
@@ -53,9 +62,21 @@ const POSITION_RANGE: std::ops::RangeInclusive<f64> = -720.0..=1584.0;
 
 /// Opens Define New Multilevel List (`defineList`) or Track Changes Options (`trackChangesOptions`). `None` for
 /// another name.
-pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
+pub(crate) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     match name {
-        "defineList" => Some(open_form(app, parent, ListForm::read(app))),
+        "defineList" => {
+            let mut form = ListForm::read(app);
+            if params.get("forListStyle").and_then(Value::as_bool) == Some(true) {
+                if let Some(levels) = params.get("levels").and_then(|v| serde_json::from_value::<Vec<LevelForm>>(v.clone()).ok()) {
+                    form.levels = levels;
+                }
+                if let Some(level) = params.get("level").and_then(Value::as_u64) {
+                    form.level = (level as usize).min(LEVELS - 1);
+                }
+                form.for_list_style = true;
+            }
+            Some(open_form(app, parent, form))
+        }
         "trackChangesOptions" => Some(open_form(app, parent, TrackForm::read(app))),
         _ => None,
     }
@@ -97,7 +118,7 @@ fn stored_points() -> LengthUnits {
 
 /// One level of the Define New Multilevel List form. Positions are points.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct LevelForm {
     pub text: String,
     pub format: String,
@@ -114,9 +135,25 @@ pub struct LevelForm {
     pub tab_on: bool,
     pub tab_at: f32,
     pub font: String,
+    /// Points; 0 means inherited from the paragraph.
+    pub size: f32,
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
+    /// `RRGGBB`, `"auto"`, or empty when untouched/inherited.
+    pub color: String,
+    /// True once the user explicitly changed or cleared the colour; only then is `color` sent so
+    /// opening Define New Multilevel List on a styled list preserves its existing colour.
+    pub color_edited: bool,
+    /// Full character properties in `format.set`'s shape (from `level_json` and Format › Font…).
+    pub props: serde_json::Map<String, Value>,
+    /// True once Format › Font… edited `props`.
+    pub props_edited: bool,
     pub legal: bool,
+    /// Last non-empty numbered format text before switching to `"none"` or `"bullet"`, restored
+    /// when switching back to a numbered style.
+    #[serde(skip)]
+    pub saved_text: Option<String>,
 }
 
 impl LevelForm {
@@ -138,39 +175,122 @@ impl LevelForm {
             tab_on: f("tabAt").is_some(),
             tab_at: f("tabAt").or(f("indentAt")).unwrap_or(0.0),
             font: s("font"),
+            size: f("size").unwrap_or(0.0),
             bold: v.get("bold").and_then(Value::as_bool).unwrap_or(false),
             italic: v.get("italic").and_then(Value::as_bool).unwrap_or(false),
+            underline: v.get("underline").and_then(Value::as_bool).unwrap_or(false),
+            color: s("color"),
+            color_edited: false,
+            props: v.get("props").and_then(Value::as_object).cloned().unwrap_or_default(),
+            props_edited: false,
             legal: v.get("legal").and_then(Value::as_bool).unwrap_or(false),
+            saved_text: None,
+        }
+    }
+
+    /// The level's formatting in `format.set`'s shape for opening Format › Font…, merging the
+    /// quick-toolbar fields over any extra Font dialog properties already stored in `self.props`.
+    pub(crate) fn props_for_font(&self) -> serde_json::Map<String, Value> {
+        let mut m = self.props.clone();
+        if self.font.trim().is_empty() {
+            m.remove("font");
+        } else {
+            m.insert("font".into(), json!(self.font.trim()));
+        }
+        if self.size > 0.0 {
+            m.insert("size".into(), json!(self.size));
+        } else {
+            m.remove("size");
+        }
+        m.insert("bold".into(), json!(self.bold));
+        m.insert("italic".into(), json!(self.italic));
+        m.insert("underline".into(), json!(if self.underline { "single" } else { "none" }));
+        if let Some(c) = wordcraft_doc::Rgb::parse(&self.color) {
+            m.insert("color".into(), json!({"Rgb": [c.0, c.1, c.2]}));
+        } else if self.color_edited {
+            m.insert("color".into(), json!("Auto"));
+        }
+        m
+    }
+
+    /// Applies what Format › Font… changed or cleared into both `self.props` (preserving every
+    /// character property such as strike, caps, smallCaps, vertAlign, spacing, kern) and the
+    /// quick-toolbar fields.
+    pub(crate) fn apply_font_answer(&mut self, answer: &super::font::FontAnswer) {
+        let mut props = self.props_for_font();
+        answer.apply_to_number_props(&mut props);
+        self.props = props;
+        self.props_edited = true;
+        self.font = self.props.get("font").and_then(Value::as_str).unwrap_or("").to_string();
+        self.size = self.props.get("size").and_then(Value::as_f64).map(|s| (s as f32).clamp(1.0, 1638.0)).unwrap_or(0.0);
+        self.bold = self.props.get("bold").and_then(Value::as_bool).unwrap_or(false);
+        self.italic = self.props.get("italic").and_then(Value::as_bool).unwrap_or(false);
+        self.underline = self.props.get("underline").and_then(Value::as_str).is_some_and(|u| u != "none");
+        if answer.changed.contains_key("color") || answer.cleared.iter().any(|k| k == "color") {
+            self.color_edited = true;
+            self.color = match self.props.get("color").and_then(|c| c.get("Rgb")).and_then(Value::as_array) {
+                Some(c) => c.iter().filter_map(Value::as_u64).map(|x| format!("{:02X}", x.min(255))).collect(),
+                None => String::new(),
+            };
         }
     }
 
     /// The level as `list.define` takes it.
     pub fn params(&self, i: usize) -> Value {
-        json!({
-            "format": self.format,
-            "text": self.text,
-            "start": self.start,
-            "restartAfter": if !self.restart { json!(0) } else if i > 0 && (self.restart_after as usize) < i { json!(self.restart_after) } else { Value::Null },
-            "style": if self.style.is_empty() { Value::Null } else { json!(self.style) },
-            "align": self.align,
-            "alignedAt": self.aligned_at,
-            "indentAt": self.indent_at,
-            "follow": self.follow,
-            "tabAt": if self.tab_on && self.follow == "tab" { json!(self.tab_at) } else { Value::Null },
-            "font": if self.font.trim().is_empty() { Value::Null } else { json!(self.font.trim()) },
-            "bold": self.bold,
-            "italic": self.italic,
-            "legal": self.legal,
-        })
+        let mut obj = serde_json::Map::new();
+        obj.insert("format".into(), json!(self.format));
+        obj.insert("text".into(), json!(self.text));
+        obj.insert("start".into(), json!(self.start));
+        obj.insert(
+            "restartAfter".into(),
+            if !self.restart {
+                json!(0)
+            } else if i > 0 && (self.restart_after as usize) < i {
+                json!(self.restart_after)
+            } else {
+                Value::Null
+            },
+        );
+        obj.insert("style".into(), if self.style.is_empty() { Value::Null } else { json!(self.style) });
+        obj.insert("align".into(), json!(self.align));
+        obj.insert("alignedAt".into(), json!(self.aligned_at));
+        obj.insert("indentAt".into(), json!(self.indent_at));
+        obj.insert("follow".into(), json!(self.follow));
+        obj.insert("tabAt".into(), if self.tab_on && self.follow == "tab" { json!(self.tab_at) } else { Value::Null });
+        if self.props_edited {
+            obj.insert("props".into(), Value::Object(self.props.clone()));
+        }
+        obj.insert("font".into(), if self.font.trim().is_empty() { Value::Null } else { json!(self.font.trim()) });
+        obj.insert("size".into(), if self.size > 0.0 { json!(self.size) } else { Value::Null });
+        obj.insert("bold".into(), json!(self.bold));
+        obj.insert("italic".into(), json!(self.italic));
+        obj.insert("underline".into(), json!(self.underline));
+        if self.color_edited {
+            let color = if self.color.is_empty() {
+                Value::Null
+            } else if self.color.eq_ignore_ascii_case("auto") {
+                json!("auto")
+            } else {
+                json!(self.color)
+            };
+            obj.insert("color".into(), color);
+        } else if !self.color.is_empty() {
+            obj.insert("color".into(), json!(self.color));
+        }
+        obj.insert("legal".into(), json!(self.legal));
+        Value::Object(obj)
     }
 }
 
 /// The Define New Multilevel List form: nine levels and the one being edited.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ListForm {
     pub levels: Vec<LevelForm>,
     pub level: usize,
+    /// Opened from Define New List Style's Format › Numbering…: OK hands the edited levels back to
+    /// the parent dialog instead of running `list.define`.
+    pub for_list_style: bool,
     /// Paragraph styles a level can link to: (id, name).
     #[serde(skip)]
     pub styles: Vec<(String, String)>,
@@ -181,7 +301,7 @@ pub struct ListForm {
 
 impl Default for ListForm {
     fn default() -> Self {
-        ListForm { levels: Vec::new(), level: 0, styles: Vec::new(), lengths: stored_points() }
+        ListForm { levels: Vec::new(), level: 0, for_list_style: false, styles: Vec::new(), lengths: stored_points() }
     }
 }
 
@@ -201,6 +321,12 @@ impl ListForm {
         let s = &app.session;
         let levels =
             caret_list(s).and_then(|n| levels_of(s, n)).unwrap_or_else(|| wordcraft_doc::numbering::levels_for(wordcraft_doc::ListKind::Numbered));
+        Self::with_levels(app, &levels)
+    }
+
+    /// Starts from `levels` (Define New List Style's levels, or a list's own).
+    pub(crate) fn with_levels(app: &WordApp, levels: &[wordcraft_doc::numbering::Level]) -> ListForm {
+        let s = &app.session;
         let levels = (0..LEVELS).map(|i| LevelForm::read(i, &levels.get(i).map(level_json).unwrap_or(Value::Null))).collect();
         let mut styles: Vec<(String, String)> = s
             .doc
@@ -211,7 +337,7 @@ impl ListForm {
             .map(|st| (st.id.clone(), st.name.clone()))
             .collect();
         styles.sort_by(|a, b| a.1.cmp(&b.1));
-        ListForm { levels, level: 0, styles, lengths: lengths(s.units()) }
+        ListForm { levels, level: 0, for_list_style: false, styles, lengths: lengths(s.units()) }
     }
 
     /// `list.define` parameters for the whole list.
@@ -222,21 +348,24 @@ impl ListForm {
     /// The number level `k` shows with every level at its start value, as in the preview.
     pub fn sample(&self, k: usize) -> String {
         let Some(l) = self.levels.get(k) else { return String::new() };
-        match l.format.as_str() {
-            "none" => return String::new(),
-            "bullet" => return l.text.clone(),
-            _ => {}
+        if l.format == "bullet" {
+            return l.text.clone();
         }
         let mut out = String::new();
         let mut chars = l.text.chars().peekable();
         while let Some(c) = chars.next() {
             if c == '%'
                 && let Some(d) = chars.peek().and_then(|d| d.to_digit(10))
+                && (1..=9).contains(&d)
             {
                 chars.next();
                 let j = (d as usize).saturating_sub(1).min(LEVELS - 1);
                 let lv = self.levels.get(j);
-                let fmt = if l.legal && j != k { NumFormat::Decimal } else { lv.map(|x| NumFormat::from_ooxml(&x.format)).unwrap_or_default() };
+                let fmt = match lv.map(|x| NumFormat::from_ooxml(&x.format)).unwrap_or_default() {
+                    f @ (NumFormat::DecimalZero | NumFormat::None) => f,
+                    _ if l.legal && j != k => NumFormat::Decimal,
+                    f => f,
+                };
                 out.push_str(&fmt.format(lv.map(|x| x.start).unwrap_or(1).max(1)));
             } else {
                 out.push(c);
@@ -245,9 +374,9 @@ impl ListForm {
         out
     }
 
-    /// The level list on the left and the preview of all nine levels on the right.
-    fn level_row(&mut self, ui: &mut Ui) {
-        let rows: Vec<PreviewRow> = (0..LEVELS)
+    /// Preview rows for all nine levels.
+    fn preview_rows(&self) -> Vec<PreviewRow> {
+        (0..LEVELS)
             .filter_map(|k| {
                 let l = self.levels.get(k)?;
                 Some(PreviewRow {
@@ -258,7 +387,17 @@ impl ListForm {
                     follow: l.follow.clone(),
                 })
             })
-            .collect();
+            .collect()
+    }
+
+    /// Draws the nine-level preview picture filling the dialog's preview slot, highlighting `self.level`.
+    pub(crate) fn preview_picture(&self, ui: &mut Ui) {
+        Picture::painter(word(tl!("Preview")), ThumbAspect::new(3, 1), preview(self.preview_rows(), self.level)).extent(PictureSize::Fill).show(ui);
+    }
+
+    /// The level list on the left and the preview of all nine levels on the right.
+    fn level_row(&mut self, ui: &mut Ui) {
+        let rows = self.preview_rows();
         let level = self.level;
         Row::new().show(ui, |ui, _| {
             Stack::new().show(ui, |ui, _| {
@@ -297,12 +436,13 @@ fn preview(rows: Vec<PreviewRow>, edited: usize) -> impl Fn(&ContentPainterCx, R
             egui::Shape::rect_filled(rect, 2.0, Color32::WHITE),
             egui::Shape::rect_stroke(rect, 2.0, egui::Stroke::new(1.0, Color32::from_gray(160)), egui::StrokeKind::Inside),
         ]);
-        let row = rect.height() / LEVELS as f32;
+        let pad_y = 4.0;
+        let row = (rect.height() - pad_y * 2.0).max(1.0) / LEVELS as f32;
         // Positions are points, scaled so 4.5 inches fit.
         let scale = (rect.width() - 16.0).max(1.0) / 324.0;
         let x_of = |points: f32| rect.left() + 8.0 + (points * scale).clamp(0.0, (rect.width() - 40.0).max(0.0));
         for (i, r) in rows.iter().enumerate() {
-            let top = rect.top() + row * i as f32;
+            let top = rect.top() + pad_y + row * i as f32;
             let paint = |cx: &ContentPainterCx| {
                 let run = TextRun::new(r.sample.clone()).role(TypeRole::Caption);
                 let layout = cx.with_draw(|draw| draw.layout(&run, f32::INFINITY));
@@ -359,7 +499,7 @@ impl WordForm for ListForm {
     }
 
     fn commands(&self) -> Vec<(String, Value)> {
-        vec![("list.define".to_string(), self.params())]
+        if self.for_list_style { Vec::new() } else { vec![("list.define".to_string(), self.params())] }
     }
 }
 
@@ -369,14 +509,7 @@ fn number_format(ui: &mut Ui, l: &mut LevelForm, i: usize, styles: &[(String, St
     Field::new(word(tl!("Enter formatting for number:"))).id_salt("number-text").show(ui, |ui, _| {
         TextField::new(word(tl!("Enter formatting for number:")), Bind::bound(&mut l.text)).show(ui);
     });
-    let names: Vec<Label> = STYLES
-        .iter()
-        .map(|(_, sample)| match *sample {
-            "" => word(tl!("None")),
-            "•" => word(format!("• {}", tl!("Bullet"))),
-            other => word(other),
-        })
-        .collect();
+    let names: Vec<Label> = STYLES.iter().map(|(_, sample)| style_label(sample)).collect();
     let current = STYLES.iter().position(|(k, _)| *k == l.format);
     if let Some((k, _)) = pick(ui, "number-style", word(tl!("Number style for this level:")), &names, current, true).and_then(|at| STYLES.get(at)) {
         // A new style puts this level's number in the text if it had none (a bullet its character).
@@ -922,5 +1055,29 @@ mod tests {
             let c = wordcraft_layout::display::revision_color(k);
             assert!(fills.contains(&egui::Color32::from_rgb(c.0, c.1, c.2)), "author {k}'s colour is in the swatch: {fills:?}");
         }
+    }
+
+    /// #3805: Define New Multilevel List preserves existing level colours (RGB and Auto) when OK
+    /// is pressed without touching colour.
+    #[test]
+    fn define_multilevel_list_preserves_existing_level_color() {
+        let mut a = app();
+        a.run("text.insert", json!({"text": "Item"})).unwrap();
+        let r = a.run("list.define", json!({"levels": [{"format": "decimal", "text": "%1.", "color": "2B579A"}]})).unwrap();
+        let num = r["num"].as_u64().unwrap() as u32;
+        let aid = a.session.doc.numbering.num(num).unwrap().abstract_id;
+        std::sync::Arc::make_mut(&mut a.session.doc.numbering).abstracts.iter_mut().find(|x| x.id == aid).unwrap().levels[1].chr.color =
+            Some(wordcraft_doc::props::TextColor::Auto);
+        let form = super::ListForm::read(&a);
+        let params = form.params();
+        assert_eq!(params["levels"][0]["color"], "2B579A");
+        assert!(params["levels"][1].get("color").is_none(), "untouched Auto/empty color is omitted, not null");
+        // Applying in place keeps both colours intact.
+        a.run("list.define", json!({"num": num, "levels": params["levels"], "apply": false})).unwrap();
+        assert_eq!(
+            a.session.doc.numbering.level(num, 0).unwrap().chr.color,
+            Some(wordcraft_doc::props::TextColor::Rgb(wordcraft_doc::Rgb(0x2B, 0x57, 0x9A)))
+        );
+        assert_eq!(a.session.doc.numbering.level(num, 1).unwrap().chr.color, Some(wordcraft_doc::props::TextColor::Auto));
     }
 }

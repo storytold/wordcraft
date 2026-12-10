@@ -1359,6 +1359,8 @@ fn input_dialog_other(id: &str, params: &Value) -> Option<&'static str> {
         "fields.setCode" if !has_value(params, "code") => Some("editFieldCode"),
         "picture.size" if no_settings(params) => Some("pictureSize"),
         "list.define" if params.get("levels").is_none() => Some("defineList"),
+        // Define New List Style without settings shows its dialog (#3805).
+        "list.defineStyle" if no_settings(params) => Some("defineListStyle"),
         "review.trackingOptions" if no_settings(params) => Some("trackChangesOptions"),
         "review.compare" if !has_value(params, "path") && !has_value(params, "text") => Some("compare"),
         "review.combine" if !has_value(params, "path") && !has_value(params, "text") => Some("combine"),

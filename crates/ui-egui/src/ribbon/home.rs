@@ -185,7 +185,10 @@ fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
 }
 
 /// The bullets of the Bullet Library, in tile order.
-const BULLETS: [&str; 7] = ["•", "○", "▪", "◆", "➢", "✓", "–"];
+pub(crate) const BULLETS: [&str; 7] = ["•", "○", "▪", "◆", "➢", "✓", "–"];
+
+/// The arrowhead bullet drawn directly because interface fonts lack a glyph for it.
+pub(crate) const ARROW_BULLET: &str = "➢";
 
 /// Change List Level › and Define New Bullet… at the foot of the Bullets drop-down (#2786).
 /// Change List Level is for a paragraph in a list of its own numbering, the one `para.listLevel`
@@ -229,7 +232,7 @@ fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
 }
 
 /// One Bullet Library tile. The interface fonts have no ➢, so its tile draws the arrowhead, scaled from the tile.
-fn paint_bullet(cx: &craft::ui::primitives::ContentPainterCx<'_>, r: egui::Rect, c: &str) {
+pub(crate) fn paint_bullet(cx: &craft::ui::primitives::ContentPainterCx<'_>, r: egui::Rect, c: &str) {
     let ink = cx.ink();
     if c == "➢" {
         let m = r.center();
@@ -443,9 +446,10 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     .selected(lists.numbering)
                     .tooltip(tl!("Numbering").to_string())
                     .show(ui);
+                    let list_styles = list_styles_of(app);
                     SplitButton::<String>::command(
                         CommandRef::with_params("para.multilevel", json!({})),
-                        SplitMenu::Body(Box::new(|ui, _| {
+                        SplitMenu::Body(Box::new(move |ui, _| {
                             for (l, k) in [("1. 1.1. 1.1.1.", "legal"), ("I. A. 1. a.", "outline")] {
                                 MenuItem::command(CommandRef::with_params("para.multilevel", json!({"kind": k}))).label(tl!(l).to_string()).show(ui);
                             }
@@ -467,7 +471,19 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                                 MenuItem::command(CommandRef::with_params("list.multilevelPreset", json!({"preset": k}))).label(text).show(ui);
                             }
                             Divider::horizontal().show(ui);
+                            if !list_styles.is_empty() {
+                                MenuItem::heading(tl!("List Styles").to_string()).show(ui);
+                                egui::ScrollArea::vertical().id_salt("list_styles").max_height(240.0).show(ui, |ui| {
+                                    for (id, name) in &list_styles {
+                                        MenuItem::command(CommandRef::with_params("list.applyStyle", json!({"style": id})))
+                                            .label(name.clone())
+                                            .show(ui);
+                                    }
+                                });
+                                Divider::horizontal().show(ui);
+                            }
                             MenuItem::command(CommandRef::new("list.define")).label(tl!("Define New Multilevel List…").to_string()).show(ui);
+                            MenuItem::command(CommandRef::new("list.defineStyle")).label(tl!("Define New List Style…").to_string()).show(ui);
                             Divider::horizontal().show(ui);
                             for lv in 0..9u64 {
                                 MenuItem::command(CommandRef::with_params("para.listLevel", json!({"level": lv})))
@@ -630,6 +646,22 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             .arrangement(Arrangement::Stacked)
             .show(ui);
     });
+}
+
+/// The document's list styles by name for the Multilevel List menu (#3805). The default "No List"
+/// style isn't one to pick.
+fn list_styles_of(app: &WordApp) -> Vec<(String, String)> {
+    let mut list_styles: Vec<(String, String)> = app
+        .session
+        .doc
+        .styles
+        .styles
+        .iter()
+        .filter(|st| st.kind == wordcraft_doc::StyleKind::Numbering && !st.default && !st.hidden && st.id != "NoList")
+        .map(|st| (st.id.clone(), if st.name.is_empty() { st.id.clone() } else { st.name.clone() }))
+        .collect();
+    list_styles.sort_by(|a, b| a.1.cmp(&b.1));
+    list_styles
 }
 
 #[cfg(test)]
@@ -825,5 +857,17 @@ mod tests {
         h.step();
         assert_eq!(h.state().size, "17");
         assert_eq!(h.state().wheel_commits, vec![false], "wheel outside box must not start a wheel run");
+    }
+
+    /// #3805: list styles created in the document appear sorted in the Multilevel List menu's
+    /// List Styles list, excluding the built-in NoList style.
+    #[test]
+    fn multilevel_list_styles_lists_custom_styles_sorted() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        assert!(super::list_styles_of(&app).is_empty());
+        app.run("list.defineStyle", json!({"name": "Zebra", "apply": false})).unwrap();
+        app.run("list.defineStyle", json!({"name": "Alpha", "apply": false})).unwrap();
+        let names: Vec<String> = super::list_styles_of(&app).into_iter().map(|(_, n)| n).collect();
+        assert_eq!(names, vec!["Alpha", "Zebra"]);
     }
 }
