@@ -3525,3 +3525,49 @@ fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
     assert!(runs.iter().any(|(t, ins, del)| t.contains("会议改到周") && ins.is_none() && del.is_none()));
     assert!(runs.iter().any(|(t, ins, del)| t.contains("下午。") && ins.is_none() && del.is_none()));
 }
+
+/// A Latin paragraph that merely contains a full-width colon and a short CJK name must still
+/// diff by word: the changed word is marked whole, not split into sub-word fragments (#10471).
+#[test]
+fn compare_latin_paragraph_with_cjk_name_and_fullwidth_colon_diffs_by_word() {
+    let mut s = Session::new(Document::from_text("Please ask 张伟 to file the budget： today."));
+    s.run("review.compare", &json!({"text": "Please ask 张伟 to file the budgets： today."})).unwrap();
+
+    let p = s.doc.body[0].as_para().unwrap();
+    let marked = |pick: fn(&wordcraft_doc::CharProps) -> bool| -> String {
+        p.run_ranges().filter(|(_, c)| pick(c)).map(|(r, _)| p.text[r].to_string()).collect()
+    };
+    let deleted = marked(|c| c.del.is_some());
+    let inserted = marked(|c| c.ins.is_some());
+    let unmarked = marked(|c| c.ins.is_none() && c.del.is_none());
+
+    assert!(deleted.contains("budget："), "the whole original word must be deleted, got {deleted:?}");
+    assert!(inserted.contains("budgets："), "the whole revised word must be inserted, got {inserted:?}");
+    assert!(!unmarked.contains("budget"), "no part of the changed word stays unmarked, got {unmarked:?}");
+    assert!(unmarked.contains("Please ask 张伟 to file the"), "unchanged text stays plain, got {unmarked:?}");
+    assert!(unmarked.contains("today."), "unchanged text stays plain, got {unmarked:?}");
+}
+
+/// An explicit `"level": "word"` is honoured even for a purely CJK paragraph, which by
+/// default diffs by character: with no spaces the paragraph is one word token, so it is
+/// marked as a whole instead of character by character (#10471).
+#[test]
+fn compare_explicit_word_level_is_honoured_for_cjk_paragraphs() {
+    let mut s = Session::new(Document::from_text("会议改到周三下午。"));
+    let r = s.run("review.compare", &json!({"text": "会议改到周四下午。", "level": "word"})).unwrap();
+    assert_eq!(r["characterFallback"].as_u64(), Some(0));
+    let not_honoured = r["notHonoured"].as_array().expect("notHonoured array");
+    assert!(!not_honoured.iter().any(|v| v == "level"), "explicit word level must not be reported as not honoured");
+
+    let p = s.doc.body[0].as_para().unwrap();
+    let marked = |pick: fn(&wordcraft_doc::CharProps) -> bool| -> String {
+        p.run_ranges().filter(|(_, c)| pick(c)).map(|(r, _)| p.text[r].to_string()).collect()
+    };
+    let deleted = marked(|c| c.del.is_some());
+    let inserted = marked(|c| c.ins.is_some());
+    let unmarked = marked(|c| c.ins.is_none() && c.del.is_none());
+
+    assert!(deleted.contains("三"), "the original paragraph is deleted as one word, got {deleted:?}");
+    assert!(inserted.contains("四"), "the revised paragraph is inserted as one word, got {inserted:?}");
+    assert!(!unmarked.contains("会议"), "word level leaves no character-matched fragment unmarked, got {unmarked:?}");
+}
