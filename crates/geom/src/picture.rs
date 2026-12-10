@@ -103,14 +103,15 @@ fn codec_to_dynamic(img: CodecImage) -> Result<DynamicImage, Refusal> {
     let (w, h) = (img.width(), img.height());
     let layout = img.layout();
     let st = img.sample_type();
-    if st == SampleType::U8 {
+    // 8-bit grey and RGB keep their samples; anything else (16-bit, CMYK as a CMYK JPEG decodes,
+    // Lab) is converted to RGBA below.
+    if st == SampleType::U8 && matches!(layout, ChannelLayout::Gray | ChannelLayout::GrayA | ChannelLayout::Rgb | ChannelLayout::Rgba) {
         let raw = img.data().to_vec();
         return match layout {
             ChannelLayout::Gray => ImageBuffer::from_raw(w, h, raw).map(DynamicImage::ImageLuma8),
             ChannelLayout::GrayA => ImageBuffer::from_raw(w, h, raw).map(DynamicImage::ImageLumaA8),
             ChannelLayout::Rgb => ImageBuffer::from_raw(w, h, raw).map(DynamicImage::ImageRgb8),
-            ChannelLayout::Rgba => ImageBuffer::from_raw(w, h, raw).map(DynamicImage::ImageRgba8),
-            _ => None,
+            _ => ImageBuffer::from_raw(w, h, raw).map(DynamicImage::ImageRgba8),
         }
         .ok_or_else(|| Refusal::Broken("decoded image buffer size mismatch".into()));
     }
@@ -498,6 +499,22 @@ mod tests {
         let codec_img = dynamic_to_codec(&dyn_img).unwrap();
         let codec_fmt = to_codec_format(format).unwrap();
         codec_encode(&codec_img, codec_fmt, &EncodeOptions::default()).unwrap()
+    }
+
+    /// A CMYK JPEG (print and stock pictures) is drawn in its colours: its decoded CMYK samples were
+    /// refused as a damaged picture, so it showed as a grey box on screen and in PDF exports.
+    #[test]
+    fn a_cmyk_jpeg_is_drawn_in_its_colours() {
+        // Yellow ink only (0 = no ink): drawn as yellow.
+        let ink: Vec<u8> = std::iter::repeat_n([0u8, 0, 255, 0], 16 * 16).flatten().collect();
+        let cmyk = CodecImage::from_u8(16, 16, ChannelLayout::Cmyk, ink).unwrap();
+        let jpeg = codec_encode(&cmyk, CodecFormat::Jpeg, &EncodeOptions::default()).unwrap();
+        for picture in [decode(&jpeg, 1 << 20), decode_for_drawing(&jpeg, 1 << 20, 64)] {
+            let rgba = picture.expect("a CMYK JPEG decodes").to_rgba8();
+            let [r, g, b, _] = rgba.get_pixel(8, 8).0;
+            assert!(r > 200 && g > 200 && b < 80, "drawn yellow: {:?}", [r, g, b]);
+        }
+        assert_eq!(check_for_drawing(&jpeg, 64), Ok(()));
     }
 
     #[test]
