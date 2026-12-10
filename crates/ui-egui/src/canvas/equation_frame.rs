@@ -30,6 +30,20 @@ pub struct EquationFrame {
     pub strip: Rect,
 }
 
+/// A press on the equation frame's grip: whether the pointer moved off it (a drag, not a click)
+/// and the text position the equation would be dropped at.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GripDrag {
+    pub(crate) moved: bool,
+    pub(crate) drop: Option<wordcraft_doc::Pos>,
+}
+
+enum GripEvent {
+    Down,
+    Move(Pos2),
+    Release { click: bool, copy: bool },
+    Cancel,
+}
 /// The frame's measures in screen points, which stay the same at every zoom.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FrameSizes {
@@ -83,12 +97,21 @@ struct EquationFrameControl<'a> {
     bx: &'a wordcraft_layout::hit::EquationBox,
     /// The screen rect of the argument the caret is in.
     argument: Option<Rect>,
+    /// Dashed caret bar showing where a grip drag would drop the equation.
+    drop_preview: Option<[Pos2; 2]>,
     clicked: Option<Pos2>,
+    grip: Option<GripEvent>,
 }
 
 impl<'a> EquationFrameControl<'a> {
-    fn new(label: impl Into<Label>, page: &'a PlacedPage, bx: &'a wordcraft_layout::hit::EquationBox, argument: Option<Rect>) -> Self {
-        EquationFrameControl { common: Common::new(), page, bx, argument, clicked: None }.label(label)
+    fn new(
+        label: impl Into<Label>,
+        page: &'a PlacedPage,
+        bx: &'a wordcraft_layout::hit::EquationBox,
+        argument: Option<Rect>,
+        drop_preview: Option<[Pos2; 2]>,
+    ) -> Self {
+        EquationFrameControl { common: Common::new(), page, bx, argument, drop_preview, clicked: None, grip: None }.label(label)
     }
 }
 
@@ -96,6 +119,7 @@ impl<'a> EquationFrameControl<'a> {
 struct EquationFrameOutput {
     response: Response,
     clicked: Option<Pos2>,
+    grip: Option<GripEvent>,
 }
 
 impl Outcome for EquationFrameOutput {
@@ -137,10 +161,11 @@ impl Component for EquationFrameControl<'_> {
         let frame = equation_frame(self.page, self.bx, &cx.style.sizes);
         let handle = HitPriority::new(HitLevel::Handle, 0);
         cx.part(PartRef::from(GRIP), HitShape::Rect(frame.grip))
-            .sense(Sense::CLICK)
+            .sense(Sense::CLICK | Sense::DRAG)
             .priority(handle)
-            .cursor(CursorIcon::Default)
-            .pointer_only("the grip only keeps a press inside the equation");
+            .cursor(CursorIcon::Grab)
+            .drag_cursor(CursorIcon::Grabbing)
+            .pointer_only("the equation.moveTo command moves the equation");
         cx.part(PartRef::from(STRIP), HitShape::Rect(frame.strip))
             .sense(Sense::CLICK)
             .priority(handle)
@@ -154,6 +179,19 @@ impl Component for EquationFrameControl<'_> {
             .is_some_and(|r| matches!(&r.press.phase, PressPhase::Release { start, click: true, .. } if start.button == PointerButton::Primary));
         if released {
             self.clicked = Some(equation_frame(self.page, self.bx, &cx.style.sizes).strip.left_bottom());
+        }
+        if let Some(r) = cx.part_if_declared(PartRef::from(GRIP)) {
+            let press = r.press;
+            self.grip = match press.phase {
+                PressPhase::Down { start, .. } if start.button == PointerButton::Primary => Some(GripEvent::Down),
+                PressPhase::DragStart { pos, .. } | PressPhase::Drag { pos, .. } => Some(GripEvent::Move(pos)),
+                PressPhase::Release { start, click, .. } if start.button == PointerButton::Primary => {
+                    let copy = if cfg!(target_os = "macos") { press.mods.alt } else { press.mods.ctrl };
+                    Some(GripEvent::Release { click, copy })
+                }
+                PressPhase::Cancel { .. } => Some(GripEvent::Cancel),
+                _ => None,
+            };
         }
     }
 
@@ -175,6 +213,9 @@ impl Component for EquationFrameControl<'_> {
             let at = pos2(grip.center().x, grip.min.y + grip.height() * (k as f32 + 1.0) / 4.0);
             draw.fill(&PaintShape::Circle(at, style.dot), style.accent);
         }
+        if let Some(bar) = self.drop_preview {
+            draw.dashed(&bar, draw.dashes(), StrokeWidth::Medium, style.accent);
+        }
     }
 
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
@@ -182,14 +223,14 @@ impl Component for EquationFrameControl<'_> {
     }
 
     fn finish(self, cx: Cx<'_, Self>) -> EquationFrameOutput {
-        EquationFrameOutput { response: cx.response.clone(), clicked: self.clicked }
+        EquationFrameOutput { response: cx.response.clone(), clicked: self.clicked, grip: self.grip }
     }
 }
 
 /// Draws the frame of the equation being edited. Returns the strip's bottom left corner when its click
 /// asks for the equation menu in this pass; the caller opens the menu.
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &PageBody<'_>) -> Option<Pos2> {
-    let m = app.session.math.as_ref()?;
+    let m = app.session.math.clone()?;
     let bx = layout.equation_box(&m.at, app.session.page_hint)?;
     let page = body.pages.iter().find(|p| p.page == bx.page)?;
     let argument = if m.pos.path.is_empty() {
@@ -200,7 +241,40 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
             Rect::from_two_pos(at(bx.x + x0, bx.base - up), at(bx.x + x1, bx.base + down))
         })
     };
-    EquationFrameControl::new(tl!("Equation frame").to_string(), page, &bx, argument).show_at(ui, body.rect).clicked
+    let drop_preview = app.canvas.eq_grip.as_ref().and_then(|g| g.drop.as_ref()).and_then(|to| {
+        let c = layout.caret_on(to, app.session.page_hint)?;
+        let dp = body.pages.iter().find(|p| p.page == c.page)?;
+        let x = dp.to_screen(Point::new(f64::from(c.x), f64::from(c.top))).x.round() + 0.5;
+        let y0 = dp.to_screen(Point::new(f64::from(c.x), f64::from(c.top))).y;
+        let y1 = dp.to_screen(Point::new(f64::from(c.x), f64::from(c.top + c.height))).y;
+        Some([pos2(x, y0), pos2(x, y1)])
+    });
+    let out = EquationFrameControl::new(tl!("Equation frame").to_string(), page, &bx, argument, drop_preview).show_at(ui, body.rect);
+    match out.grip {
+        Some(GripEvent::Down) => app.canvas.eq_grip = Some(GripDrag::default()),
+        Some(GripEvent::Move(pos)) => {
+            if let Some(g) = app.canvas.eq_grip.as_mut() {
+                g.moved = true;
+                g.drop = super::input::page_of(body.pages, pos).and_then(|(p, x, y)| layout.hit(p, x, y, m.at.story));
+            }
+        }
+        Some(GripEvent::Release { click, copy }) => {
+            if let Some(g) = app.canvas.eq_grip.take() {
+                if g.moved {
+                    if let Some(to) = g.drop {
+                        let _ = app.run("equation.moveTo", json!({"to": to, "copy": copy}));
+                    }
+                } else if click {
+                    let _ = app.run("equation.exit", json!({"before": true}));
+                    let end = wordcraft_doc::Pos { off: m.at.off + wordcraft_doc::para::OBJ.len_utf8(), ..m.at.clone() };
+                    app.session.set_selection(wordcraft_engine::Selection { anchor: m.at, focus: end });
+                }
+            }
+        }
+        Some(GripEvent::Cancel) => app.canvas.eq_grip = None,
+        None => {}
+    }
+    out.clicked
 }
 
 /// What a row of the equation menu does.

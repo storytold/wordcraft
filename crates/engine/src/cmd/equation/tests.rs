@@ -1020,3 +1020,99 @@ fn paste_formatting_keeps_an_open_equation_open() {
     s.run("edit.pasteText", &json!({"text": "y"})).unwrap();
     assert!(s.math.is_none(), "edit.pasteText closes the open equation");
 }
+
+/// Dragging the frame's grip moves the equation where it's dropped, in one undo step, and it is
+/// edited there; tracked, the move is a deletion and an insertion.
+#[test]
+fn the_grip_moves_the_equation_where_it_is_dropped() {
+    let text_of = |s: &Session| s.doc.para_at(&Pos::body(0, 0)).map(|p| p.text.replace(OBJ, "[eq]")).unwrap_or_default();
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "Before after."})).unwrap();
+    s.sel = Selection::caret(Pos::body(0, 7));
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    assert_eq!(text_of(&s), "Before [eq]after.");
+    // Forward, past the end of "after".
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, 15)})).unwrap();
+    assert_eq!(text_of(&s), "Before after[eq].");
+    let m = s.math.clone().unwrap();
+    assert_eq!(m.at, Pos::body(0, 12));
+    assert_eq!(linear(&s), "a/b");
+    // Back to the start; then one undo puts it back.
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, 0)})).unwrap();
+    assert_eq!(text_of(&s), "[eq]Before after.");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(text_of(&s), "Before after[eq].");
+    // Dropped on itself it stays; a position outside the document is refused.
+    s.run("equation.edit", &json!({})).unwrap();
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, 12)})).unwrap();
+    assert_eq!(text_of(&s), "Before after[eq].");
+    assert!(s.run("equation.moveTo", &json!({"to": Pos::body(5, 0)})).is_err());
+    assert!(s.run("equation.moveTo", &json!({"to": Pos::body(0, 99)})).is_err());
+    // Ctrl+drag copies.
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, 0), "copy": true})).unwrap();
+    assert_eq!(text_of(&s), "[eq]Before after[eq].");
+    // Tracked: the original stays as a deletion, the new one is an insertion.
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear": "x"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " tail"})).unwrap();
+    s.doc.settings.track_changes = true;
+    s.sel = Selection::caret(Pos::body(0, 0));
+    s.run("equation.edit", &json!({})).unwrap();
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, 8)})).unwrap();
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.text.matches(OBJ).count(), 2, "{:?}", p.text);
+    assert_eq!(s.math.as_ref().map(|m| m.at.off), Some(8));
+}
+
+/// Tracked, an equation the author inserted is removed outright when it moves, so a drop further
+/// on in the same paragraph lands where the pointer let go.
+#[test]
+fn a_tracked_insertion_moved_forward_lands_at_the_drop() {
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear": "x"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " tail"})).unwrap();
+    // A tracked paste of the equation at the start: the author's own insertion.
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, OBJ.len_utf8()) };
+    s.run("edit.copy", &json!({})).unwrap();
+    s.doc.settings.track_changes = true;
+    s.sel = Selection::caret(Pos::body(0, 0));
+    s.run("edit.paste", &json!({})).unwrap();
+    s.sel = Selection::caret(Pos::body(0, 0));
+    s.run("equation.edit", &json!({})).unwrap();
+    let end = s.doc.para_at(&Pos::body(0, 0)).unwrap().len();
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, end)})).unwrap();
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.text.matches(OBJ).count(), 2, "{:?}", p.text);
+    let at = s.math.as_ref().unwrap().at.clone();
+    assert_eq!(at.off, p.len() - OBJ.len_utf8(), "{:?}", p.text);
+    assert!(matches!(p.object_at(at.off), Some(InlineObject::Equation { .. })));
+}
+
+/// A move the document refuses (here a control locked against editing around the equation) leaves
+/// the document as it was and the equation still being edited.
+#[test]
+fn a_refused_move_keeps_the_equation_in_editing() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "Before after."})).unwrap();
+    s.sel = Selection::caret(Pos::body(0, 7));
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    s.sel = Selection { anchor: Pos::body(0, 7), focus: Pos::body(0, 7 + OBJ.len_utf8()) };
+    s.run("developer.richText", &json!({"tag": "eq"})).unwrap();
+    s.run("developer.properties", &json!({"control": "eq", "lockEdit": true})).unwrap();
+    let at = s
+        .doc
+        .para_at(&Pos::body(0, 0))
+        .unwrap()
+        .object_offsets()
+        .into_iter()
+        .find(|o| matches!(s.doc.para_at(&Pos::body(0, 0)).unwrap().object_at(*o), Some(InlineObject::Equation { .. })));
+    s.sel = Selection::caret(Pos::body(0, at.unwrap()));
+    s.run("equation.edit", &json!({})).unwrap();
+    let (before, editing) = (s.doc.clone(), s.math.clone());
+    assert!(s.run("equation.moveTo", &json!({"to": Pos::body(0, 0)})).is_err());
+    assert_eq!(s.doc, before);
+    assert_eq!(s.math, editing);
+}

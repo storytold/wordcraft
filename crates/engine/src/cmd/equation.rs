@@ -33,6 +33,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .when(near_equation)
             .params(r#"{"pos"?: {"path": [[node, child]…], "off": n}}"#),
         CommandSpec::new("equation.exit", "Leave Equation", "Equation", exit).pure().when(editing).params(r#"{"before"?: bool}"#),
+        CommandSpec::new("equation.moveTo", "Move Equation", "Equation", move_to)
+            .when(near_equation)
+            .params(r#"{"to": {"story", "path", "off"} (where to drop it), "copy"?: bool (keep the original, as Ctrl+drag)}"#),
         CommandSpec::new("equation.type", "Type in Equation", "Equation", type_text).when(editing).params(r#"{"text": string}"#),
         CommandSpec::new("equation.insertStructure", "Insert Structure", "Equation › Structures", insert_structure)
             .params(r#"{"id"?: string (see equation.gallery), "linear"?: string, "latex"?: string}"#),
@@ -345,6 +348,64 @@ pub(super) fn edit_at(s: &mut Session, pos: Option<MathPos>) -> CmdResult {
     };
     s.sel = Selection::caret(at.clone());
     s.math = Some(MathEdit { pos: me::clamp(&nodes, &pos), at, session });
+    result(s)
+}
+
+/// Drag the equation by its frame's grip and drop it at `to` (Word): it moves there in one step
+/// and is edited where it landed. Dropped on itself it stays.
+fn move_to(s: &mut Session, v: &Value) -> CmdResult {
+    // A refused move (a locked control, protection) puts the document back; the equation stays
+    // in editing too.
+    let editing = s.math.clone();
+    let r = move_equation(s, v);
+    if r.is_err() {
+        s.math = editing;
+    }
+    r
+}
+
+fn move_equation(s: &mut Session, v: &Value) -> CmdResult {
+    let to: Pos = v.get("to").and_then(|p| serde_json::from_value(p.clone()).ok()).ok_or_else(|| CmdError::Params("`to` required".into()))?;
+    let at = s
+        .math
+        .as_ref()
+        .map(|m| m.at.clone())
+        .or_else(|| equation_at_caret(s))
+        .ok_or_else(|| CmdError::Disabled("no equation at the caret".into()))?;
+    let n = OBJ.len_utf8();
+    let same_para = to.story == at.story && to.path == at.path;
+    if same_para && to.off >= at.off && to.off <= at.off + n {
+        return result(s);
+    }
+    if s.doc.para_at(&to).is_none_or(|p| to.off > p.len() || !p.text.is_char_boundary(to.off)) {
+        return Err(CmdError::Params("`to` is not a position in the document".into()));
+    }
+    let inner = s.math.as_ref().map(|m| m.pos.clone()).unwrap_or_default();
+    let session = match s.math.as_ref().map(|m| m.session) {
+        Some(id) => id,
+        None => crate::next_math_session().ok_or_else(|| CmdError::Failed("no equation editing session available".into()))?,
+    };
+    let frag = s.doc.copy_range(&at, &Pos { off: at.off + n, ..at.clone() });
+    // The copy goes in first (tracked, as a paste would), then the original comes out.
+    s.math = None;
+    s.sel = Selection::caret(to.clone());
+    super::paste::insert(s, frag)?;
+    let mut new_at = to;
+    if !p::bool(v, "copy").unwrap_or(false) {
+        let from = if same_para && new_at.off <= at.off { Pos { off: at.off + n, ..at.clone() } } else { at.clone() };
+        s.sel = Selection { anchor: from.clone(), focus: Pos { off: from.off + n, ..from.clone() } };
+        let len = |s: &Session| s.doc.para_at(&from).map(|p| p.len());
+        let before = len(s);
+        delete_selection(s)?;
+        // The original leaves the text before the drop point, unless it stays there as a tracked
+        // deletion (tracked, the author's own insertion still goes).
+        if same_para && from.off < new_at.off && len(s) < before {
+            new_at.off -= n;
+        }
+    }
+    let nodes = nodes_of(s, &new_at).ok_or_else(|| CmdError::Failed("the equation didn't land".into()))?;
+    s.sel = Selection::caret(new_at.clone());
+    s.math = Some(MathEdit { pos: me::clamp(&nodes, &inner), at: new_at, session });
     result(s)
 }
 

@@ -89,7 +89,7 @@ struct PagePointer<'a> {
 
 /// The page under `p` and the point on it. With Hide White Space the pages' rects overlap in the margins it hides: a
 /// point there belongs to the page whose shown band is nearest, so a click just past one page's text is still on it.
-fn page_of(pages: &[PlacedPage], p: Pos2) -> Option<(usize, f32, f32)> {
+pub(super) fn page_of(pages: &[PlacedPage], p: Pos2) -> Option<(usize, f32, f32)> {
     let away = |pl: &PlacedPage| {
         let y = p.y - pl.rect.min.y;
         (pl.band.0 - y).max(0.0).max(y - pl.band.1)

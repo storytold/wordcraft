@@ -181,6 +181,8 @@ pub struct CanvasState {
     pub(crate) read_first_visible: Option<Pos>,
     /// A text-selection drag is in progress.
     dragging: bool,
+    /// A press on the equation frame's grip: a drag moves the equation, a click selects it.
+    pub(crate) eq_grip: Option<equation_frame::GripDrag>,
     /// Alt+drag: where the column (block) selection started (page, x, y) and its last end.
     column_drag: Option<((usize, f32, f32), (usize, f32, f32))>,
     /// The first press of the current run of presses moved header/footer editing into another
@@ -330,6 +332,7 @@ impl CanvasState {
     /// Stop a text-selection drag when the pointer gesture becomes an object drag.
     pub(crate) fn cancel_text_drag(&mut self) {
         self.dragging = false;
+        self.eq_grip = None;
         self.column_drag = None;
         self.unit_drag = None;
     }
@@ -468,6 +471,7 @@ impl Default for CanvasState {
             web_force_reflow: false,
             read_first_visible: None,
             dragging: false,
+            eq_grip: None,
             column_drag: None,
             hf_press_switched: false,
             unit_drag: None,
