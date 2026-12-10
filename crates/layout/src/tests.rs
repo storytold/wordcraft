@@ -22104,6 +22104,62 @@ fn keep_with_next_chain_ends_at_a_page_break_in_a_kept_paragraph() {
     assert_eq!(pages(60.0), pages(0.0), "the space after the break's paragraph takes no room here");
 }
 
+/// #6593 review: a kept paragraph ending in a page break keeps with nothing on its page, so it
+/// stays where it fits even when the paragraph after the break would not.
+#[test]
+fn a_kept_paragraph_ending_in_a_page_break_stays_where_it_fits() {
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    let mut d = Document::new();
+    d.last_section.margin_top = 50.0;
+    d.last_section.margin_bottom = 50.0;
+    d.last_section.page_h = 280.0; // 180 pt of room below the top margin
+    let para = |text: &str, props: ParaProps| {
+        let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        x.props = props;
+        wordcraft_doc::para_block(x)
+    };
+    let plain =
+        |h: f32| ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(h)), ..Default::default() };
+    let kept = ParaProps { keep_next: Some(true), ..plain(10.0) };
+    // 45 pt left below the filler: room for both kept paragraphs, not for them and the next one too.
+    d.body = vec![
+        para("Filler", plain(135.0)),
+        para("Kept", kept.clone()),
+        para(&format!("Break{}", wordcraft_doc::para::PAGE_BREAK), kept),
+        para("After the break", plain(30.0)),
+    ];
+    let l = lay(&d);
+    let pages: Vec<usize> = (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect();
+    assert_eq!(pages, vec![0, 0, 0, 1], "the paragraph after the break starts the next page");
+}
+
+/// #6593 review: a keep-with-next chain starts again after a kept paragraph ending in a page
+/// break, so one too long for a page is measured from there and breaks at the page bottom.
+#[test]
+fn a_keep_with_next_chain_after_a_kept_page_break_is_measured_from_the_break() {
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    let mut d = Document::new();
+    d.last_section.margin_top = 50.0;
+    d.last_section.margin_bottom = 50.0;
+    d.last_section.page_h = 200.0; // 100 pt of room: five of the 20 pt paragraphs
+    let para = |text: &str, props: ParaProps| {
+        let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        x.props = props;
+        wordcraft_doc::para_block(x)
+    };
+    let plain =
+        |h: f32| ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(h)), ..Default::default() };
+    let kept = ParaProps { keep_next: Some(true), ..plain(20.0) };
+    d.body = vec![para(&format!("Break{}", wordcraft_doc::para::PAGE_BREAK), kept.clone())];
+    d.body.extend((1..=5).map(|k| para(&format!("Kept {k}"), kept.clone())));
+    d.body.push(para("Last", plain(20.0)));
+    let l = lay(&d);
+    let pages: Vec<usize> = (0..d.body.len()).map(|k| l.caret(&Pos::body(k, 0)).unwrap().page).collect();
+    assert_eq!(pages, vec![0, 1, 1, 1, 1, 1, 2], "the chain after the break fills its page and breaks at the bottom");
+}
+
 /// #6567: when a wrapping float (such as a page-tall `wrapTopAndBottom` frame) pushes its anchor
 /// paragraph's first line to the bottom of the page, sibling paragraph-relative floats with
 /// negative vertical offsets are measured from the displaced paragraph line rather than placed
