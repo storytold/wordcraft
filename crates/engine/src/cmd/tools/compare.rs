@@ -2023,6 +2023,112 @@ impl<'a> SideProps<'a> {
         };
         self.run_props(off).clone()
     }
+
+    fn runs_in(&self, range: &std::ops::Range<usize>) -> Vec<(usize, &'a CharProps)> {
+        let idx = self.ranges.partition_point(|(r, _)| r.end <= range.start);
+        let mut out = Vec::new();
+        for (r, props) in &self.ranges[idx..] {
+            if r.start >= range.end {
+                break;
+            }
+            let s = r.start.max(range.start);
+            let e = r.end.min(range.end);
+            if e > s {
+                out.push((e - s, *props));
+            }
+        }
+        out
+    }
+}
+
+/// Returns the normalized key string and a mapping from each character in the key
+/// to its corresponding source byte offset in `s`.
+fn key_with_offsets(s: &str, opts: &CompareOptions) -> (String, Vec<usize>) {
+    let mut key = String::new();
+    let mut offsets = Vec::new();
+    let push_word = |key: &mut String, offsets: &mut Vec<usize>, word: &str, base: usize| {
+        if opts.case {
+            for (b_off, c) in word.char_indices() {
+                key.push(c);
+                offsets.push(base.saturating_add(b_off));
+            }
+        } else {
+            let w_lc = word.to_lowercase();
+            let mut lc_chars = w_lc.chars();
+            for (b_off, c) in word.char_indices() {
+                for _ in 0..c.to_lowercase().count() {
+                    if let Some(lc) = lc_chars.next() {
+                        key.push(lc);
+                        offsets.push(base.saturating_add(b_off));
+                    }
+                }
+            }
+        }
+    };
+
+    if opts.white_space {
+        push_word(&mut key, &mut offsets, s, 0);
+    } else {
+        let (mut in_ws, mut word_start, mut ws_start, mut words) = (true, 0, 0, Vec::new());
+        for (b_idx, c) in s.char_indices() {
+            if c.is_whitespace() {
+                if !in_ws {
+                    words.push((word_start, b_idx, ws_start));
+                    in_ws = true;
+                    ws_start = b_idx;
+                }
+            } else if in_ws {
+                word_start = b_idx;
+                in_ws = false;
+            }
+        }
+        if !in_ws {
+            words.push((word_start, s.len(), ws_start));
+        }
+        for (i, &(wb_start, wb_end, prev_ws)) in words.iter().enumerate() {
+            if i > 0 {
+                key.push(' ');
+                offsets.push(prev_ws);
+            }
+            push_word(&mut key, &mut offsets, s.get(wb_start..wb_end).unwrap_or_default(), wb_start);
+        }
+    }
+    offsets.push(s.len());
+    (key, offsets)
+}
+
+/// Maps byte offsets from `a` to `b` when their plain text matches under `opts.key`.
+fn map_byte_offsets(a: &str, b: &str, opts: &CompareOptions) -> Vec<usize> {
+    if a == b {
+        return (0..=a.len()).collect();
+    }
+    let (key_a, offsets_a) = key_with_offsets(a, opts);
+    let (key_b, offsets_b) = key_with_offsets(b, opts);
+    if key_a != key_b || offsets_a.is_empty() || offsets_b.is_empty() {
+        return (0..=a.len()).map(|off| if a.is_empty() { 0 } else { ((off as u64 * b.len() as u64) / a.len() as u64) as usize }).collect();
+    }
+    (0..=a.len())
+        .map(|byte_a| {
+            let k = offsets_a.partition_point(|&off| off < byte_a);
+            offsets_b.get(k).copied().unwrap_or(b.len()).min(b.len())
+        })
+        .collect()
+}
+
+fn advance_run<'a>(runs: &[(usize, &'a CharProps)], idx: &mut usize, acc: &mut usize, byte_idx: usize, base: &'a CharProps) -> &'a CharProps {
+    while let Some(&(len, _)) = runs.get(*idx) {
+        let next = *acc + len;
+        if byte_idx < next {
+            break;
+        }
+        *acc = next;
+        *idx += 1;
+    }
+    runs.get(*idx).or_else(|| runs.last()).map(|&(_, p)| p).unwrap_or(base)
+}
+
+fn strip_char_props(c: &CharProps) -> CharProps {
+    CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
 }
 
 /// The props of an output token: those of the source run it came from, or — never expected, since
@@ -2154,6 +2260,49 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     for op in ops {
         match op {
             Op::Same => {
+                if let (Some(Tok::Text(text_a, range_a)), Some(Tok::Text(text_b, range_b))) = (ta.get(i), tb.get(j)) {
+                    let runs_a = a_props.runs_in(range_a);
+                    let runs_b = b_props.runs_in(range_b);
+                    if runs_a.len() > 1 || runs_b.len() > 1 {
+                        let map_a_to_b = map_byte_offsets(text_a, text_b, ctx.opts);
+                        let map_b_to_a = map_byte_offsets(text_b, text_a, ctx.opts);
+                        let mut splits = Vec::with_capacity(runs_a.len() + runs_b.len() + 2);
+                        splits.extend([0, text_b.len()]);
+                        let mut off_b = 0;
+                        for &(len, _) in &runs_b {
+                            off_b += len;
+                            if off_b < text_b.len() { splits.push(off_b); }
+                        }
+                        let mut off_a = 0;
+                        for &(len, _) in &runs_a {
+                            off_a += len;
+                            if off_a < text_a.len() {
+                                let b_split = map_a_to_b.get(off_a).copied().unwrap_or(text_b.len());
+                                if b_split < text_b.len() { splits.push(b_split); }
+                            }
+                        }
+                        splits.sort_unstable();
+                        splits.dedup();
+                        let (mut idx_a, mut acc_a, mut idx_b, mut acc_b) = (0, 0, 0, 0);
+                        for w in splits.windows(2) {
+                            let (b0, b1) = (w[0], w[1]);
+                            let slice = text_b.get(b0..b1).unwrap_or("");
+                            if slice.is_empty() { continue; }
+                            let a0 = map_b_to_a.get(b0).copied().unwrap_or(0);
+                            let old_props = advance_run(&runs_a, &mut idx_a, &mut acc_a, a0, &fallback).clone();
+                            let props = if ctx.plain_revised {
+                                old_props
+                            } else {
+                                let p_b = advance_run(&runs_b, &mut idx_b, &mut acc_b, b0, &fallback_b).formatting();
+                                same_token_props(doc, &old_props, &p_b, ctx)
+                            };
+                            let _ = p.insert_text(p.len(), slice, &props);
+                        }
+                        i += 1;
+                        j += 1;
+                        continue;
+                    }
+                }
                 let old_props = output_raw_props(&mut a_props, ta.get(i), &fallback);
                 let props = if ctx.plain_revised {
                     old_props
