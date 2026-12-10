@@ -148,6 +148,26 @@ pub(crate) fn takes_room(c: &Cluster) -> bool {
     c.kind != ClKind::Marker && !(matches!(c.kind, ClKind::Object(_)) && c.adv == 0.0 && c.obj_h == 0.0)
 }
 
+/// Never split a ligature's letters or a grapheme's drawing segments across lines: back `b`
+/// up to their first segment (unless it starts the line).
+fn grapheme_start(pl: &ParaLayout, c0: usize, mut b: usize) -> usize {
+    let glyphless = |k: usize| pl.clusters.get(k).is_some_and(|c| c.kind == ClKind::Text && c.g1 <= c.g0);
+    while b > c0 + 1 && (glyphless(b) || pl.clusters.get(b).is_some_and(|c| !pl.is_edit_boundary(c.start))) {
+        b -= 1;
+    }
+    while b > c0 && pl.clusters.get(b).is_some_and(|c| !pl.is_edit_boundary(c.start)) {
+        b -= 1;
+    }
+    b
+}
+
+/// Whether cluster `b` carries a note mark. `notes` is sorted by cluster index, so this is a
+/// bounded lookup: an emergency split deep inside a long word must not rescan every reference.
+fn note_at(pl: &ParaLayout, b: usize) -> bool {
+    crate::work::steps(1);
+    pl.notes.binary_search_by_key(&b, |&(ci, _)| ci).is_ok()
+}
+
 /// How far the text after a decimal tab has been looked at for its first '.' (see
 /// [`Scan::width_to_decimal`]): the tab, the next cluster to look at, the width before it, and
 /// whether that cluster is the '.'.
@@ -1257,35 +1277,32 @@ impl Scan {
     /// The word runs to the next break that isn't a hyphenation point.
     /// False when the break would leave a note mark glued to its word first on the next line
     /// with nothing of the word to keep it company: the line goes on with the cluster past the
-    /// margin instead. That is only a word of one cluster (an empty line is not a line: settling
-    /// would put that cluster back on this one); a longer word keeps its final text cluster with
-    /// the mark on the next line.
+    /// margin instead. That is only a word of one cluster, or only markers (a bookmark, say)
+    /// before the word's final cluster (an empty line is not a line: settling would put that
+    /// cluster back on this one); a longer word keeps its final grapheme with the mark on the
+    /// next line.
     fn break_long_word(&mut self, bk: &Breaker, pl: &ParaLayout) -> bool {
         let (c0, j) = (self.c0, self.j);
         let full = bk.base_right - self.row_lo;
         self.skip = self.narrowed && bk.skipped < 50 && bk.widths.get(c0).is_some_and(|w| *w <= full + 0.01);
-        // Never split a ligature's letters or a grapheme's drawing segments across
-        // lines: back up to their first segment (unless it starts the line).
-        let glyphless = |k: usize| pl.clusters.get(k).is_some_and(|c| c.kind == ClKind::Text && c.g1 <= c.g0);
-        let mut b = j;
-        while b > c0 + 1 && (glyphless(b) || pl.clusters.get(b).is_some_and(|c| !pl.is_edit_boundary(c.start))) {
-            b -= 1;
-        }
-        while b > c0 && pl.clusters.get(b).is_some_and(|c| !pl.is_edit_boundary(c.start)) {
-            b -= 1;
-        }
+        let mut b = grapheme_start(pl, c0, j);
         // A note mark glued to its word must not start the next line alone: the word's final
         // text cluster goes with it. Spaces, tabs and object anchors keep their breaks, so a
         // boundary of those never backs up here.
-        if b > c0 && pl.clusters.get(b).is_some_and(|c| c.kind == ClKind::Text) && pl.notes.iter().any(|(ci, _)| *ci == b) {
+        if b > c0 && pl.clusters.get(b).is_some_and(|c| c.kind == ClKind::Text) && note_at(pl, b) {
             let mut t = b;
             while t > c0 && pl.clusters.get(t - 1).is_some_and(|c| c.kind == ClKind::Marker) {
                 t -= 1;
             }
             if t > c0 && pl.clusters.get(t - 1).is_some_and(|c| c.kind == ClKind::Text) {
-                if t - 1 > c0 {
-                    b = t - 1;
-                } else {
+                // That cluster may be a grapheme's later drawing segment (a separately
+                // formatted accent, a ligature's glyphless letter): the whole grapheme goes
+                // with the mark.
+                b = grapheme_start(pl, c0, t - 1);
+                // With only markers before it, nothing that takes room would stay on this
+                // line: the mark overflows past the margin with its word instead, as a
+                // one-cluster word does.
+                if !(c0..b).any(|k| pl.clusters.get(k).is_some_and(takes_room)) {
                     return false;
                 }
             }

@@ -74,7 +74,9 @@ pub struct ParaLayout {
     joined_cluster_starts: Vec<usize>,
     /// Paragraph contains fields whose text depends on the page.
     pub has_page_fields: bool,
-    /// Note references (part id) in this paragraph, by cluster index.
+    /// Note references (part id) in this paragraph, by cluster index, in increasing cluster
+    /// order: each is recorded at the current cluster count while shaping, which never falls
+    /// back below a recorded index, so lookups binary-search this.
     pub notes: Vec<(usize, u32)>,
     /// Proofing issues: (byte start, byte end, grammar?).
     pub issues: Vec<(usize, usize, bool)>,

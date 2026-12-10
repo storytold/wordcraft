@@ -10395,6 +10395,71 @@ fn no_line_starts_with_a_note_mark_after_a_page_break_in_a_cell() {
     }
 }
 
+/// A bookmark before a one-letter word and its mark: with only the bookmark before the
+/// letter, the letter and its mark overflow past the margin with it rather than leaving the
+/// bookmark a line of its own.
+#[test]
+fn a_note_mark_after_a_single_letter_and_a_bookmark_overflows_with_it() {
+    let text = format!("I tail {}", "tail ".repeat(20));
+    for w in (36..80).map(|w| w as f32 / 2.0) {
+        let mut d = Document::from_text(&text);
+        d.format_range(&Pos::body(0, 0), &Pos::body(0, 1), &|c| c.size = Some(72.0)).unwrap();
+        d.last_section.page_w = d.last_section.margin_left + d.last_section.margin_right + w;
+        let short = d.add_part(
+            wordcraft_doc::PartKind::Footnote,
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("A short note.", Default::default()).styled("FootnoteText"))],
+        );
+        let after_bookmark = d.insert_object(&Pos::body(0, 0), InlineObject::BookmarkStart { name: "b".into() }, &Default::default()).unwrap();
+        let letter_at = after_bookmark.off;
+        let noteref = InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: short, custom: String::new() };
+        d.insert_object(&Pos::body(0, letter_at + 1), noteref, &Default::default()).unwrap();
+        let l = lay(&d);
+        for (pi, pg) in l.pages.iter().enumerate() {
+            for it in &pg.items {
+                if let Placed::Lines { para, l0, l1, story: StoryRef::Body, path, .. } = it
+                    && path.0 == [0]
+                {
+                    for li in &para.lines[*l0..*l1] {
+                        assert!(li.start != 0 || li.stop > letter_at + 1, "w={w}: a line on page {pi} holds only the bookmark before 'I'");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A word whose last grapheme is drawn in two segments (a separately formatted combining
+/// mark): when only the word fits, the whole grapheme moves to the next line with the note
+/// mark rather than splitting the accent from its base.
+#[test]
+fn a_note_mark_after_a_two_segment_grapheme_keeps_the_grapheme_whole() {
+    for w in (10..300).map(|w| w as f32 / 2.0) {
+        let mut d = Document::from_text(&format!("xa\u{301} tail {}", "tail ".repeat(20)));
+        d.format_range(&Pos::body(0, 0), &Pos::body(0, 4), &|c| c.size = Some(24.0)).unwrap();
+        d.format_range(&Pos::body(0, 2), &Pos::body(0, 4), &|c| c.size = Some(48.0)).unwrap();
+        d.last_section.page_w = d.last_section.margin_left + d.last_section.margin_right + w;
+        let short = d.add_part(
+            wordcraft_doc::PartKind::Footnote,
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("A short note.", Default::default()).styled("FootnoteText"))],
+        );
+        let noteref = InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: short, custom: String::new() };
+        d.insert_object(&Pos::body(0, 4), noteref, &Default::default()).unwrap();
+        let l = lay(&d);
+        for (pi, pg) in l.pages.iter().enumerate() {
+            for it in &pg.items {
+                if let Placed::Lines { para, l0, l1, story: StoryRef::Body, path, .. } = it
+                    && path.0 == [0]
+                {
+                    for li in &para.lines[*l0..*l1] {
+                        assert_ne!(li.start, 2, "w={w}: a line on page {pi} starts inside the a-accent grapheme");
+                        assert_ne!(li.start, 4, "w={w}: a line on page {pi} starts with the mark after 'xa\u{301}'");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// #4250: of two floats held back for page two, the one whose anchor comes back to page one stays
 /// there; the other is still drawn on page two.
 #[test]

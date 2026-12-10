@@ -546,3 +546,30 @@ fn gluing_consecutive_hidden_note_refs_takes_linear_time() {
     assert_eq!(p.lines.len(), 1, "hidden marks take no room");
     assert_layout_linear("note-mark glue", 200, hidden_note_refs, &opts);
 }
+
+/// A long unbreakable word followed by `n` hidden footnote references on a narrow page: every
+/// emergency split inside the word looks the split cluster up among the references, which are
+/// all behind it.
+fn long_word_with_hidden_note_refs(n: usize) -> Document {
+    let mut d = Document::from_text(&"w".repeat(n + 40));
+    d.last_section.page_w = d.last_section.margin_left + d.last_section.margin_right + 40.0;
+    let at = n + 40;
+    for _ in 0..n {
+        let noteref = InlineObject::NoteRef { kind: NoteKind::Footnote, id: u32::MAX - 1, custom: String::new() };
+        d.insert_object(&Pos::body(0, at), noteref, &CharProps::default()).unwrap();
+    }
+    let end = Pos::body(0, at + n * wordcraft_doc::para::OBJ.len_utf8());
+    d.format_range(&Pos::body(0, at), &end, &|c| c.hidden = Some(true)).unwrap();
+    d
+}
+
+/// Looking an emergency split up among the note references scanned every reference per split,
+/// so a long word before many hidden references rescanned them once per line.
+#[test]
+fn emergency_wrap_note_lookup_takes_linear_time() {
+    let opts = LayoutOptions { show_hidden: false, ..Default::default() };
+    let l = lay(&long_word_with_hidden_note_refs(10), &opts);
+    let Some(p) = first_para(&l) else { panic!("no paragraph") };
+    assert!(p.lines.len() > 1, "the word emergency-wraps");
+    assert_layout_linear("emergency note-mark lookup", 200, long_word_with_hidden_note_refs, &opts);
+}
