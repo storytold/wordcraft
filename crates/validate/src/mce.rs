@@ -858,12 +858,23 @@ impl<'a> MceProjector<'a> {
                 }
             }
             ElementOutcome::Skip => {
+                let check = match check_element_attributes(&element, self.reader.resolver()) {
+                    Ok(check) => check,
+                    Err(err) => {
+                        self.abort_open(scope, pre_open_level);
+                        return Err(err);
+                    }
+                };
                 if is_empty {
                     self.restore_scope(scope);
                 } else {
                     self.skip_depth += 1;
                     self.open_depth += 1;
                     self.frames.push(Frame { kind: FrameKind::Skipped, scope });
+                }
+                if check == SkippedAttrCheck::Unresolved {
+                    self.saw_unresolved = true;
+                    return Ok(Some(ProjectedEvent::Unresolved(UnresolvedReason::NamespaceBinding)));
                 }
                 Ok(None)
             }
@@ -877,6 +888,10 @@ impl<'a> MceProjector<'a> {
                 Ok(None)
             }
             ElementOutcome::Unresolved(reason) => {
+                if let Err(err) = check_element_attributes(&element, self.reader.resolver()) {
+                    self.abort_open(scope, pre_open_level);
+                    return Err(err);
+                }
                 self.saw_unresolved = true;
                 if is_empty {
                     self.restore_scope(scope);
@@ -1449,9 +1464,10 @@ fn check_attribute_whitespace(raw: &[u8], attr: &quick_xml::events::attributes::
 
 /// Validate attribute syntax on a direct child of `mc:AlternateContent` (an `mc:Choice` or
 /// `mc:Fallback` wrapper) whose attributes are not otherwise iterated by `push_scope_attrs`:
-/// surface `quick-xml`'s own attribute-iterator errors only. The stricter whitespace and
-/// expanded-name checks in [`check_element_attributes`] apply to skipped subtrees only, so
-/// branch wrappers keep the projector's base behaviour whether or not they are selected.
+/// surface `quick-xml`'s own attribute-iterator errors before branch classification. Once
+/// the outcome is known, skipped and withheld opening tags also run the stricter whitespace
+/// and expanded-name checks in [`check_element_attributes`], while selected branch wrappers
+/// keep iterator-only (`quick-xml`) base behaviour.
 fn check_alt_child_attributes(element: &BytesStart<'_>) -> quick_xml::Result<()> {
     for attr_res in element.attributes() {
         attr_res?;
