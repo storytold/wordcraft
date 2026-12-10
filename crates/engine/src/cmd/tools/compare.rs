@@ -1847,20 +1847,13 @@ impl<'a> TokRuns<'a> {
     }
 }
 
-fn emit_tok_runs(text: &str, runs: &TokRuns<'_>, mut f: impl FnMut(&str, &CharProps)) {
+fn emit_tok_runs(p: &mut Paragraph, text: &str, runs: &TokRuns<'_>, map_props: impl Fn(&CharProps) -> CharProps) {
     match runs {
-        TokRuns::Single(props) => f(text, props),
+        TokRuns::Single(props) => {
+            p.append_text_runs(text, std::iter::once((text.len(), map_props(props))));
+        }
         TokRuns::Multi(v) => {
-            let mut off = 0usize;
-            for &(len, props) in v {
-                let end = off.saturating_add(len).min(text.len());
-                if let Some(slice) = text.get(off..end)
-                    && !slice.is_empty()
-                {
-                    f(slice, props);
-                }
-                off = end;
-            }
+            p.append_text_runs(text, v.iter().map(|&(len, props)| (len, map_props(props))));
         }
     }
 }
@@ -2093,11 +2086,7 @@ fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
 
 fn tok_key<'a>(t: &'a Tok<'_>, parts: &BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions) -> Key<'a> {
     match t {
-        Tok::Text { text, .. } => Key::Text(if opts.case && opts.white_space {
-            Cow::Borrowed(text.as_ref())
-        } else {
-            Cow::Owned(opts.key(text))
-        }),
+        Tok::Text { text, .. } => Key::Text(if opts.case && opts.white_space { Cow::Borrowed(text.as_ref()) } else { Cow::Owned(opts.key(text)) }),
         Tok::Obj(o, _) => obj_key(parts, o),
     }
 }
@@ -2139,9 +2128,8 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     };
     let plain_revised = ctx.plain_revised;
     let (ta, tb) = (tokens(a, chars), tokens(b, chars));
-    let (ka, kb): (Vec<_>, Vec<_>) = {
-        (ta.iter().map(|t| tok_key(t, &doc.parts, ctx.opts)).collect(), tb.iter().map(|t| tok_key(t, &doc.parts, ctx.opts)).collect())
-    };
+    let (ka, kb): (Vec<_>, Vec<_>) =
+        { (ta.iter().map(|t| tok_key(t, &doc.parts, ctx.opts)).collect(), tb.iter().map(|t| tok_key(t, &doc.parts, ctx.opts)).collect()) };
     let ops = lcs_ops(&ka, &kb, ctx.budget);
     // Only at character granularity: a matched whole word almost never happens by coincidence,
     // but a matched single character very often does (digits, punctuation), so only there does
@@ -2192,10 +2180,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             }
             Op::Del => {
                 if let Some(Tok::Text { text, runs }) = ta.get(i) {
-                    emit_tok_runs(text, runs, |slice, props_a| {
-                        let pr = CharProps { ins: None, del: Some(ctx.del), fmt_change: None, ..props_a.clone() };
-                        let _ = p.insert_text(p.len(), slice, &pr);
-                    });
+                    emit_tok_runs(&mut p, text, runs, |props_a| CharProps { ins: None, del: Some(ctx.del), fmt_change: None, ..props_a.clone() });
                 } else {
                     let props = tok_props(ta.get(i), &fallback);
                     put(&mut p, ta.get(i), &CharProps { del: Some(ctx.del), ..props });
@@ -2204,10 +2189,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             }
             Op::Ins => {
                 if let Some(Tok::Text { text, runs }) = tb.get(j) {
-                    emit_tok_runs(text, runs, |slice, props_b| {
-                        let pr = CharProps { ins: Some(ctx.ins), del: None, fmt_change: None, ..props_b.clone() };
-                        let _ = p.insert_text(p.len(), slice, &pr);
-                    });
+                    emit_tok_runs(&mut p, text, runs, |props_b| CharProps { ins: Some(ctx.ins), del: None, fmt_change: None, ..props_b.clone() });
                 } else {
                     let props = tok_props(tb.get(j), &fallback);
                     put(&mut p, tb.get(j), &CharProps { ins: Some(ctx.ins), ..props });

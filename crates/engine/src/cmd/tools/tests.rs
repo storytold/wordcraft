@@ -3549,5 +3549,6 @@ fn compare_tokens_borrow_source_text_and_char_props_without_cloning() {
     s.run("review.compare", &json!({"text": "other keep"})).unwrap();
     let compared = s.doc.body[0].as_para().unwrap();
     assert!(compared.run_ranges().any(|(r, c)| c.del.is_some() && compared.text[r].contains('X')));
+    assert!(compared.run_ranges().any(|(r, c)| c.del.is_some() && c.bold == Some(true) && compared.text[r].contains('X')));
     assert!(compared.run_ranges().any(|(r, c)| c.ins.is_some() && compared.text[r].contains("other")));
 }
