@@ -128,7 +128,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let del = (s.doc.revisions.len() - 1) as u32;
     let mut char_fallbacks = 0usize;
     let mut table_fallbacks = 0usize;
-    let (out, changes) = {
+    let (out, mut changes) = {
         let mut ctx = DiffCtx {
             ins,
             del,
@@ -151,7 +151,8 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     s.doc.ensure_nonempty();
     s.note_body_replaced();
     s.math = None;
-    import_revised_styles(s, &revised, is_text, &mut maps);
+    // Style definitions follow the revised document when comparing files.
+    changes += sync_style_definitions(s, &revised, is_text, opts.formatting, &author, &date, &mut maps);
     if show_in != "original" || p::str(v, "original").is_some() {
         // The result is a new, untitled document: saving it never overwrites either file.
         s.path = None;
@@ -185,20 +186,74 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     }))
 }
 
-/// Import styles present only in `revised`, stripping source tracked changes and remapping
-/// explicit list numbering without importing orphan lists for inheriting styles.
-fn import_revised_styles(s: &mut Session, revised: &Document, is_text: bool, maps: &mut NumberingMaps) {
+/// Synchronize style definitions between the original document in `s` and the revised one, and
+/// return how many differed.
+///
+/// Styles only in the original are preserved untouched. With `formatting`, matching styles get the
+/// formatting delta recorded as tracked changes (pre-existing `fmt_change` revisions on the revised
+/// style are cleared first, and an author's earlier change is recognized), and styles only in the
+/// revised document are imported with their tracked changes stripped. Without `formatting`, only
+/// the new styles are appended. Numbering references that changed or are missing are imported and
+/// remapped in every case. A plain `text` input has no meaningful style sheet of its own, so its
+/// definitions are not applied and the original document's customized styles stay intact.
+fn sync_style_definitions(
+    s: &mut Session,
+    revised: &Document,
+    is_text: bool,
+    formatting: bool,
+    author: &str,
+    date: &str,
+    maps: &mut NumberingMaps,
+) -> usize {
     if is_text {
-        return;
+        return 0;
     }
-    let mut result_styles = (*s.doc.styles).clone();
-    for new_st in &revised.styles.styles {
-        if !result_styles.styles.iter().any(|st| st.id == new_st.id) {
-            result_styles.styles.push(clone_revised_style_for_merge(&mut s.doc, &revised.numbering, new_st, maps));
+    let mut changes = 0usize;
+    if formatting {
+        // The author's existing changes must stay recognizable while the loop appends new ones.
+        let revisions_before = s.doc.revisions.clone();
+        let mut result_styles = (*s.doc.styles).clone();
+        for new_st in &revised.styles.styles {
+            if let Some(target) = result_styles.styles.iter_mut().find(|st| st.id == new_st.id) {
+                let old_st = target.clone();
+                let mut updated = new_st.clone();
+                updated.para_change = None;
+                updated.chr_change = None;
+                updated.para.fmt_change = None;
+                updated.para.num_change = None;
+                updated.chr.fmt_change = None;
+                let needs_remapping = !updated.numbering_from_base
+                    && updated.para.numbering.is_some_and(|n| {
+                        n.num != 0 && (old_st.para.numbering != Some(n) || !same_numbering(&s.doc.numbering, &revised.numbering, n.num))
+                    });
+                if needs_remapping {
+                    remap_style_numbering(&mut s.doc, &revised.numbering, &mut updated.para.numbering, maps);
+                }
+                let fmt_differs = (updated.kind != wordcraft_doc::StyleKind::Character
+                    && (old_st.para.formatting() != updated.para.formatting() || old_st.numbering_from_base != updated.numbering_from_base))
+                    || (updated.kind != wordcraft_doc::StyleKind::Numbering && old_st.chr.formatting() != updated.chr.formatting());
+                let _ = crate::cmd::fmt_revisions::compare_style(&old_st, &mut updated, &revisions_before, &mut s.doc.revisions, author, date);
+                if fmt_differs {
+                    changes += 1;
+                }
+                *target = updated;
+            } else {
+                result_styles.styles.push(clone_revised_style_for_merge(&mut s.doc, &revised.numbering, new_st, maps));
+            }
         }
+        crate::cmd::fmt_revisions::recompute_inherited_numbering(&mut result_styles);
+        s.doc.styles = Arc::new(result_styles);
+    } else {
+        let mut result_styles = (*s.doc.styles).clone();
+        for new_st in &revised.styles.styles {
+            if !result_styles.styles.iter().any(|st| st.id == new_st.id) {
+                result_styles.styles.push(clone_revised_style_for_merge(&mut s.doc, &revised.numbering, new_st, maps));
+            }
+        }
+        crate::cmd::fmt_revisions::recompute_inherited_numbering(&mut result_styles);
+        s.doc.styles = Arc::new(result_styles);
     }
-    crate::cmd::fmt_revisions::recompute_inherited_numbering(&mut result_styles);
-    s.doc.styles = Arc::new(result_styles);
+    changes
 }
 
 /// Clone a revised-only style into the merged stylesheet, clearing any source revisions and

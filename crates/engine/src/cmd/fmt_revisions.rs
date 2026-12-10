@@ -298,6 +298,70 @@ pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions
     r.para(old, new);
 }
 
+/// Compare Documents: record how style `new` is formatted differently from `old` as
+/// tracked formatting changes by `author`.
+///
+/// Paragraph properties are skipped for [`wordcraft_doc::StyleKind::Character`] styles,
+/// and character properties are skipped for [`wordcraft_doc::StyleKind::Numbering`] styles.
+/// `before` is the document's revisions before the comparison, so a change the author already
+/// made keeps the formatting from before their first change. Returns `true` only when at least
+/// one formatting change revision was recorded on `new`.
+pub(crate) fn compare_style(
+    old: &wordcraft_doc::Style,
+    new: &mut wordcraft_doc::Style,
+    before: &[Revision],
+    revisions: &mut Vec<Revision>,
+    author: &str,
+    date: &str,
+) -> bool {
+    let mut r = Recorder { author: author.to_string(), date: date.to_string(), before, revisions, rid: None };
+    let mut changed = false;
+    let old_para_ch = old.para_change.clone().or_else(|| old.para.fmt_change.clone());
+    let new_para_ch = new.para_change.clone().or_else(|| new.para.fmt_change.clone());
+    if new.kind != wordcraft_doc::StyleKind::Character {
+        let fb = old.para.formatting();
+        let fa = new.para.formatting();
+        let same_para = fb == fa && old.numbering_from_base == new.numbering_from_base;
+        let own = old_para_ch.as_ref().filter(|c| r.own(c.rev));
+        let want = if same_para {
+            (new_para_ch.is_none() && old_para_ch.is_some()).then(|| old_para_ch.clone())
+        } else {
+            let old_val = own.map(|c| c.old.clone()).unwrap_or(fb);
+            let old_prov = if own.is_some() { old.old_numbering_from_base } else { old.numbering_from_base };
+            let next = if old_val == fa && old_prov == new.numbering_from_base {
+                None
+            } else {
+                let rev = own.map(|c| c.rev).unwrap_or_else(|| r.rid());
+                PropChange::boxed(rev, old_val)
+            };
+            (next != new_para_ch).then_some(next)
+        };
+        if let Some(want) = want {
+            // The recorded old side is either the original style's earlier change (kept when the
+            // formatting matches or belongs to this author) or its current properties. Carry the
+            // matching provenance so rejecting writes the right list.
+            let from_old_change = old_para_ch.is_some() && (same_para || own.is_some());
+            new.old_numbering_from_base = if from_old_change { old.old_numbering_from_base } else { old.numbering_from_base };
+            new.para_change = want;
+            new.para.fmt_change = None;
+            changed = true;
+        }
+        if same_para && new.para.num_change.is_none() && old.para.num_change.is_some() {
+            new.para.num_change = old.para.num_change.clone();
+        }
+    }
+    let old_chr_ch = old.chr_change.clone().or_else(|| old.chr.fmt_change.clone());
+    let new_chr_ch = new.chr_change.clone().or_else(|| new.chr.fmt_change.clone());
+    if new.kind != wordcraft_doc::StyleKind::Numbering
+        && let Some(Replacement(want)) = r.change_values(old.chr.formatting(), new.chr.formatting(), &old_chr_ch, &new_chr_ch)
+    {
+        new.chr_change = want;
+        new.chr.fmt_change = None;
+        changed = true;
+    }
+    changed
+}
+
 /// The properties a change sets, as the Style Inspector lists them: `[{"prop", "value"}]` in
 /// field order; a switch turned off is `false`, a value removed is `null`.
 pub fn diff<T: Serialize>(old: &T, new: &T) -> Vec<Value> {
