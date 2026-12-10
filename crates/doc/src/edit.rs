@@ -1174,6 +1174,10 @@ impl Document {
                 if para.mark.link.take().is_some() {
                     para.mark.style = style.filter(|s| s != "Hyperlink");
                 }
+                // The mark sets an empty paragraph's height and its ¶'s font, and `format` above
+                // changes nothing (so touches nothing) in an empty paragraph: a cached layout of
+                // it must not outlive the new mark.
+                para.touch();
             }
         }
         Ok(())
