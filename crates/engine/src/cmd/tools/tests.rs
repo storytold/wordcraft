@@ -3587,3 +3587,22 @@ fn para_similarity_scores_bounded_samples_and_single_tokens() {
     assert!(heading_sim >= 700, "heading_sim={heading_sim}");
     assert_eq!(para_similarity(&pre[4], &pre[5], &opts, &mut dp_buf, &mut budget).unwrap(), 0);
 }
+
+/// #5861: Verifies oversize run and budget-exhaustion fallbacks in align_block_run.
+#[test]
+fn align_block_run_oversize_and_budget_fallbacks() {
+    let dummy_para = Arc::new(Block::Para(Paragraph::with_text("Dummy paragraph text.", CharProps::default())));
+    let dummy_table = Arc::new(Block::Table(wordcraft_doc::Table::new(1, 1, 100.0)));
+    let mut old_blocks = vec![dummy_para.clone(); 1001];
+    old_blocks[5] = dummy_table;
+    let new_blocks = vec![dummy_para; 1000];
+    let opts = CompareOptions::default();
+    let mut budget = 50_000_000u64;
+
+    let pairs = super::align_block_run(&old_blocks, &new_blocks, &opts, false, &mut budget);
+    assert_eq!(pairs.len(), 1002);
+    assert_eq!(pairs[0], super::RunPair::Diff(0, 0));
+    assert_eq!(pairs[5], super::RunPair::Del(5));
+    assert_eq!(pairs[6], super::RunPair::Ins(5));
+    assert_eq!(pairs[1001], super::RunPair::Del(1000));
+}
