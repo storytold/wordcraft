@@ -13,6 +13,7 @@ use egui::Ui;
 use serde_json::{Value, json};
 use wordcraft_doc::{Document, StoryRef};
 use wordcraft_engine::Session;
+use wordcraft_engine::cmd::review::discussion_root;
 
 use super::WordApp;
 
@@ -265,18 +266,7 @@ pub(crate) fn commit_open_comment_edit(app: &mut WordApp, target: u32) -> Result
 
 /// Whether comments `a` and `b` are in one discussion: `review.resolveComment` on either resolves both.
 fn same_discussion(doc: &Document, a: u32, b: u32) -> bool {
-    let root = |id: u32| {
-        let mut root = id;
-        let mut seen = std::collections::BTreeSet::new();
-        while seen.insert(root) {
-            match doc.comments.get(&root).and_then(|c| c.parent).filter(|p| doc.comments.contains_key(p)) {
-                Some(parent) => root = parent,
-                None => break,
-            }
-        }
-        root
-    };
-    root(a) == root(b)
+    discussion_root(doc, a) == discussion_root(doc, b)
 }
 
 fn edit_params(doc: &Document, id: u32, text: &str) -> Result<Option<Value>, String> {
