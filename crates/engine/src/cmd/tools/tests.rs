@@ -3504,3 +3504,1681 @@ fn language_document_scope_is_refused_under_protection() {
         assert!(s.prefs.detect_language, "{mode}: the detect preference is untouched");
     }
 }
+
+// ============================================================================================
+// Compare Documents: formatting property changes (`w:tcPrChange`, `w:trPrChange`,
+// `w:tblPrChange`, `w:sectPrChange`, `w:pPrChange`).
+// ============================================================================================
+
+/// Save `revised` and Compare Documents against `original` (in memory), returning the result
+/// session and the command's JSON. `tag` names the temp file (tests run in parallel).
+fn compare_saved(tag: &str, original: Document, revised: &Document, opts: Value) -> (Session, Value) {
+    let path = std::env::temp_dir().join(format!("wc-compare-fmt-{}-{tag}.docx", std::process::id()));
+    crate::io::save_path(&path, revised).unwrap();
+    let mut args = opts;
+    if let Value::Object(o) = &mut args {
+        o.insert("path".into(), json!(path.to_string_lossy()));
+    }
+    let mut s = Session::new(original);
+    let r = s.run("review.compare", &args).unwrap();
+    let _ = std::fs::remove_file(&path);
+    (s, r)
+}
+
+/// A document whose body is one 2×2 table of "A" cells, after `f` adjusts its properties.
+fn table_doc(f: impl FnOnce(&mut wordcraft_doc::table::Table)) -> Document {
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let row = || Row { cells: vec![Cell::with_text("A"), Cell::with_text("A")], ..Default::default() };
+    let mut t = Table { grid: vec![100.0, 100.0], rows: vec![row(), row()], ..Default::default() };
+    f(&mut t);
+    let mut d = Document::from_text("x");
+    // A trailing paragraph, as Word keeps after a table at the end of a document: the round trip
+    // through .docx in these tests preserves it, so it never shows up as a spurious change.
+    d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+    d
+}
+
+/// A cell's shading/width/borders-only change: the table survives as one table, the cell gets a
+/// `w:tcPrChange` (so Reject restores the original properties and Accept keeps the revised ones).
+#[test]
+fn compare_records_cell_property_changes() {
+    use wordcraft_doc::props::{Rgb, VAlign};
+    let original = || table_doc(|_| {});
+    let revised = || {
+        table_doc(|t| {
+            t.rows[0].cells[0].props.shading = Some(Rgb(0xFF, 0, 0));
+            t.rows[0].cells[0].props.width = Some(150.0);
+            t.rows[1].cells[1].props.valign = Some(VAlign::Center);
+        })
+    };
+    let (mut s, r) = compare_saved("cell", original(), &revised(), json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    assert_eq!(s.doc.body.iter().filter(|b| b.as_table().is_some()).count(), 1, "the matched table stays one table");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert!(t.rows[0].cells[0].props.fmt_change.is_some(), "the shaded/widened cell has a w:tcPrChange");
+    assert!(t.rows[1].cells[1].props.fmt_change.is_some(), "the re-aligned cell has a w:tcPrChange");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.rows[0].cells[0].props.shading, None, "reject restores the original shading");
+    assert_eq!(t.rows[0].cells[0].props.width, None, "reject restores the original width");
+    assert_eq!(t.rows[1].cells[1].props.valign, None, "reject restores the original alignment");
+
+    let (mut s, _) = compare_saved("cell", original(), &revised(), json!({}));
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.rows[0].cells[0].props.shading, Some(Rgb(0xFF, 0, 0)), "accept keeps the revised shading");
+    assert_eq!(t.rows[1].cells[1].props.valign, Some(VAlign::Center));
+    assert!(t.rows[0].cells[0].props.fmt_change.is_none(), "accept drops the change record");
+}
+
+/// A row height/alignment-only change: `w:trPrChange` on the row.
+#[test]
+fn compare_records_row_property_changes() {
+    use wordcraft_doc::props::HeightRule;
+    let original = || table_doc(|_| {});
+    let revised = || {
+        table_doc(|t| {
+            t.rows[1].props.height = Some(30.0);
+            t.rows[1].props.height_rule = HeightRule::AtLeast;
+            t.rows[0].props.cant_split = true;
+        })
+    };
+    let (mut s, r) = compare_saved("row", original(), &revised(), json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert!(t.rows[1].props.fmt_change.is_some(), "a row height change yields w:trPrChange");
+    assert!(t.rows[0].props.fmt_change.is_some(), "cantSplit yields w:trPrChange");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.rows[1].props.height, None, "reject restores the original row height");
+    assert!(!t.rows[0].props.cant_split, "reject restores the original cantSplit");
+
+    let (mut s, _) = compare_saved("row", original(), &revised(), json!({}));
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.rows[1].props.height, Some(30.0), "accept keeps the revised row height");
+    assert!(t.rows[0].props.cant_split);
+    assert!(t.rows[1].props.fmt_change.is_none());
+}
+
+/// A table style/alignment-only change: `w:tblPrChange` on the table.
+#[test]
+fn compare_records_table_property_changes() {
+    use wordcraft_doc::props::Align;
+    let original = || table_doc(|_| {});
+    let revised = || {
+        table_doc(|t| {
+            t.props.style = Some("TableGrid".into());
+            t.props.align = Some(Align::Center);
+        })
+    };
+    let (mut s, r) = compare_saved("tbl", original(), &revised(), json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert!(t.props.fmt_change.is_some(), "a table style/alignment change yields w:tblPrChange");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.style, None, "reject restores the original table style");
+    assert_eq!(t.props.align, None, "reject restores the original table alignment");
+
+    let (mut s, _) = compare_saved("tbl", original(), &revised(), json!({}));
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.style.as_deref(), Some("TableGrid"), "accept keeps the revised table style");
+    assert_eq!(t.props.align, Some(Align::Center));
+    assert!(t.props.fmt_change.is_none());
+}
+
+/// A matched table whose `tblLayout` and top cell margin change (fixed → autofit; top margin
+/// 0 → 100 dxa): the live `w:tblPr` carries the revised values and the emitted `w:tblPrChange`
+/// holds the base ones, so Accept keeps revised and Reject restores base.
+#[test]
+fn compare_table_layout_and_margins_keep_live_revised_and_record_base() {
+    let original = || {
+        table_doc(|t| {
+            t.props.fixed = true;
+            t.props.cell_margins = Some([0.0, 108.0, 0.0, 108.0]);
+        })
+    };
+    let revised = || {
+        table_doc(|t| {
+            t.props.fixed = false;
+            t.props.cell_margins = Some([5.0, 108.0, 0.0, 108.0]);
+        })
+    };
+    let (s, r) = compare_saved("tbllayout", original(), &revised(), json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert!(!t.props.fixed, "live tblPr is autofit (revised)");
+    assert_eq!(t.props.cell_margins.map(|m| m[0]), Some(5.0), "live tblPr carries the revised top margin");
+    let ch = t.props.fmt_change.as_ref().expect("a table property change yields w:tblPrChange");
+    assert!(ch.old.fixed, "the record holds the base fixed layout");
+    assert_eq!(ch.old.cell_margins.map(|m| m[0]), Some(0.0), "the record holds the base top margin");
+
+    let (mut s, _) = compare_saved("tbllayout", original(), &revised(), json!({}));
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert!(!t.props.fixed, "accept keeps the revised autofit layout");
+    assert_eq!(t.props.cell_margins.map(|m| m[0]), Some(5.0), "accept keeps the revised top margin");
+    assert!(t.props.fmt_change.is_none());
+
+    let (mut s, _) = compare_saved("tbllayout", original(), &revised(), json!({}));
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert!(t.props.fixed, "reject restores the base fixed layout");
+    assert_eq!(t.props.cell_margins.map(|m| m[0]), Some(0.0), "reject restores the base top margin");
+}
+
+/// A final-section margin/page-size-only difference: exactly one change, the revised section's
+/// properties win with `w:sectPrChange`, and Reject restores the original's.
+#[test]
+fn compare_records_the_final_sections_properties() {
+    let original = || Document::from_text("Same text.");
+    let revised = || {
+        let mut d = Document::from_text("Same text.");
+        d.last_section.margin_left = 144.0;
+        d.last_section.page_w = 595.0;
+        d
+    };
+    let (mut s, r) = compare_saved("sect", original(), &revised(), json!({}));
+    assert_eq!(r["changes"], 1, "a section-only difference is one change: {r}");
+    assert!(s.doc.last_section.fmt_change.is_some(), "the final section carries w:sectPrChange");
+    assert_eq!(s.doc.last_section.margin_left, 144.0, "the revised section properties win");
+    assert_eq!(s.doc.last_section.page_w, 595.0);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert!(s.doc.last_section.fmt_change.is_none(), "reject drops the change record");
+    assert_eq!(s.doc.last_section.margin_left, 72.0, "reject restores the original margin");
+    assert_eq!(s.doc.last_section.page_w, 612.0, "reject restores the original page width");
+
+    let (mut s, _) = compare_saved("sect", original(), &revised(), json!({}));
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.last_section.margin_left, 144.0, "accept keeps the revised margin");
+    assert_eq!(s.doc.last_section.page_w, 595.0);
+    assert!(s.doc.last_section.fmt_change.is_none());
+}
+
+/// Plain-text input carries no section of its own: the section `Document::from_text` builds is
+/// a synthetic default, not an authored page layout. Comparing text against a document whose
+/// final section has nondefault margins/page size must therefore keep the document's section —
+/// no `w:sectPrChange`, no layout reset — whether the text is identical or edited.
+#[test]
+fn compare_plain_text_input_keeps_the_documents_final_section() {
+    let original = || {
+        let mut d = Document::from_text("Same text.");
+        d.last_section.margin_left = 144.0;
+        d.last_section.page_w = 595.0;
+        d
+    };
+    // Identical text: no change at all, and the section is untouched.
+    let mut s = Session::new(original());
+    let r = s.run("review.compare", &json!({"text": "Same text."})).unwrap();
+    assert_eq!(r["changes"], 0, "identical plain text is no change: {r}");
+    assert!(s.doc.last_section.fmt_change.is_none(), "plain-text input records no w:sectPrChange");
+    assert_eq!(s.doc.last_section.margin_left, 144.0, "the original margin survives");
+    assert_eq!(s.doc.last_section.page_w, 595.0, "the original page width survives");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.last_section.margin_left, 144.0, "accept cannot commit a layout reset that was never a change");
+    assert_eq!(s.doc.last_section.page_w, 595.0);
+
+    // Edited text: the text edit is the only change; the section still survives.
+    let mut s = Session::new(original());
+    let r = s.run("review.compare", &json!({"text": "Edited text."})).unwrap();
+    assert_eq!(r["changes"], 1, "only the text edit is a change: {r}");
+    assert!(s.doc.last_section.fmt_change.is_none(), "an edited plain text records no w:sectPrChange either");
+    assert_eq!(s.doc.last_section.margin_left, 144.0, "the original margin survives the edit");
+    assert_eq!(s.doc.last_section.page_w, 595.0, "the original page width survives the edit");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Edited text.");
+    assert_eq!(s.doc.last_section.margin_left, 144.0, "accept keeps the original layout");
+    assert_eq!(s.doc.last_section.page_w, 595.0);
+}
+
+/// A paragraph-embedded section change (`w:sectPr` in `w:pPr`) is tracked as `w:sectPrChange`.
+#[test]
+fn compare_records_a_paragraph_sections_properties() {
+    let doc = |margin: f32| {
+        let mut d = Document::from_text("A\nB");
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let sec = wordcraft_doc::SectionProps { margin_left: margin, ..Default::default() };
+        p.section = Some(Box::new(sec));
+        p.touch();
+        d
+    };
+    let (mut s, r) = compare_saved("parasect", doc(72.0), &doc(144.0), json!({}));
+    assert_eq!(r["changes"], 1, "a paragraph-section-only difference is one change: {r}");
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert!(p.section.as_deref().is_some_and(|x| x.fmt_change.is_some()), "the paragraph's section carries w:sectPrChange");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(p.section.as_deref().map(|x| x.margin_left), Some(72.0), "reject restores the original section");
+
+    let (mut s, _) = compare_saved("parasect", doc(72.0), &doc(144.0), json!({}));
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(p.section.as_deref().map(|x| x.margin_left), Some(144.0), "accept keeps the revised section");
+}
+
+/// A table whose text changed doesn't match as one table, so it still goes through the existing
+/// delete/insert path: no property compare, Accept keeps the revised text, Reject the original.
+#[test]
+fn compare_a_table_whose_text_changed_is_not_property_compared() {
+    let original = table_doc(|_| {});
+    let revised = table_doc(|t| {
+        t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("B", CharProps::default()))];
+    });
+    let (mut s, r) = compare_saved("tabletext", original, &revised, json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    assert!(
+        !s.doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_table())
+            .flat_map(|t| t.rows.iter())
+            .flat_map(|r| r.cells.iter())
+            .any(|c| c.props.fmt_change.is_some()),
+        "a changed-text table must not be property-compared"
+    );
+    // It is a delete/insert pair (the original marked deleted, the revised marked inserted), so
+    // Accept keeps the revised text and Reject the original.
+    let tables: Vec<&wordcraft_doc::table::Table> = s.doc.body.iter().filter_map(|b| b.as_table()).collect();
+    assert_eq!(tables.len(), 2, "the changed-text table is a delete/insert pair, not one matched table");
+    let marked =
+        |t: &wordcraft_doc::table::Table, f: fn(&CharProps) -> bool| t.rows[0].cells[0].blocks[0].as_para().unwrap().runs.iter().any(|r| f(&r.props));
+    assert!(marked(tables[0], |c| c.del.is_some()), "the original table is marked deleted");
+    assert!(marked(tables[1], |c| c.ins.is_some()), "the revised table is marked inserted");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(cell_texts(&s).contains(&"B".to_string()), "accept keeps the revised table text");
+
+    let (mut s, _) = compare_saved("tabletext", table_doc(|_| {}), &revised, json!({}));
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert!(cell_texts(&s).contains(&"A".to_string()), "reject keeps the original table text");
+    assert!(!cell_texts(&s).contains(&"B".to_string()), "reject drops the revised table text");
+}
+
+/// Every cell paragraph's text across all tables in the body.
+fn cell_texts(s: &Session) -> Vec<String> {
+    s.doc
+        .body
+        .iter()
+        .filter_map(|b| b.as_table())
+        .flat_map(|t| t.rows.iter())
+        .flat_map(|r| r.cells.iter())
+        .flat_map(|c| c.blocks.iter())
+        .filter_map(|b| b.as_para())
+        .map(|p| p.plain_text())
+        .collect()
+}
+
+/// A numbering-only difference is a paragraph-format change: recorded as a `w:pPrChange` (whose
+/// stored snapshot keeps the original numbering, so rejecting restores it), exactly as on main,
+/// until a `w:numberingChange` emitter exists.
+#[test]
+fn compare_a_numbering_only_difference_is_a_paragraph_formatting_change() {
+    use wordcraft_doc::props::NumRef;
+    // Unit: the paragraph-format comparison keeps numbering, so the difference records a change
+    // whose stored original carries the original (un-numbered) properties.
+    let old = Paragraph::with_text("A", CharProps::default());
+    let mut new = Paragraph::with_text("A", CharProps::default());
+    new.props.numbering = Some(NumRef { num: 1, level: 0 });
+    let mut revs = Vec::new();
+    crate::cmd::fmt_revisions::compare_formatting(&old, &mut new, &mut revs, "Reviewer", "2026-01-01T00:00:00Z");
+    let ch = new.props.fmt_change.as_ref().expect("a numbering-only difference yields a w:pPrChange");
+    assert!(ch.old.numbering.is_none(), "the stored original keeps the original (un-numbered) properties");
+    assert_eq!(revs.iter().filter(|r| r.kind == RevisionKind::Format).count(), 1, "the change records one formatting revision");
+
+    // End to end: a list applied to otherwise identical text is a formatting change.
+    let mut rev = Session::new(Document::from_text("A"));
+    let r = rev.run("list.define", &json!({"levels": [{"format": "decimal", "text": "%1."}], "apply": false})).unwrap();
+    let num = r["num"].as_u64().unwrap() as u32;
+    rev.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
+    let (mut s, r) = compare_saved("num", Document::from_text("A"), &rev.doc, json!({}));
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert!(p.props.numbering.is_some(), "the revised list survives the comparison");
+    assert!(p.props.fmt_change.is_some(), "a list-only difference is recorded as w:pPrChange");
+    assert_eq!(r["changes"], 1, "numbering is a formatting change: {r}");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert!(p.props.numbering.is_none(), "reject restores the original (un-numbered) paragraph");
+    assert!(p.props.fmt_change.is_none(), "reject drops the change record");
+
+    // End to end, the other way: a list removed records a change and rejecting restores the list.
+    let numbered = |text: &str| {
+        let mut s = Session::new(Document::from_text(text));
+        let r = s.run("list.define", &json!({"levels": [{"format": "decimal", "text": "%1."}], "apply": false})).unwrap();
+        let num = r["num"].as_u64().unwrap() as u32;
+        s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
+        s.doc
+    };
+    let original = numbered("A");
+    let original_num =
+        original.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering.expect("the original paragraph is numbered");
+    let (mut s, r) = compare_saved("numremoved", original, &Document::from_text("A"), json!({}));
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert!(p.props.numbering.is_none(), "the revised (un-numbered) paragraph survives");
+    assert!(p.props.fmt_change.is_some(), "removing a list is recorded as w:pPrChange");
+    let ch = p.props.fmt_change.as_ref().expect("removing a list yields a w:pPrChange");
+    assert_eq!(ch.old.numbering, Some(original_num), "the stored original carries exactly the original numbering");
+    assert_eq!(r["changes"], 1, "removing a list is a formatting change: {r}");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert!(p.props.numbering.is_some(), "reject restores the original numbering");
+    assert_eq!(p.props.numbering, Some(original_num), "reject restores exactly the original numbering");
+    assert!(p.props.fmt_change.is_none(), "reject drops the change record");
+}
+
+/// A document whose body is `text` and whose final section carries a header with `header`: a
+/// reference, which is content rather than a section property.
+fn doc_with_header(header: &str) -> Document {
+    let mut d = Document::from_text("Same text.");
+    let id = d.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text(header, CharProps::default()))]);
+    d.last_section.headers.default = Some(id);
+    d
+}
+
+/// A header/footer-only difference in the final section is content, not a property: it records no
+/// `w:sectPrChange`, and the result keeps the ORIGINAL references (never the revised document's).
+#[test]
+fn compare_a_reference_only_final_section_change_records_nothing() {
+    let original = doc_with_header("Original header.");
+    let original_id = original.last_section.headers.default.unwrap();
+    let revised = doc_with_header("Revised header.");
+    let (s, r) = compare_saved("sectref", original, &revised, json!({}));
+    assert_eq!(r["changes"], 0, "a header-only final-section difference is no change: {r}");
+    assert!(s.doc.last_section.fmt_change.is_none(), "a reference-only change records no w:sectPrChange");
+    assert_eq!(s.doc.last_section.headers.default, Some(original_id), "the result keeps the original header reference");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(original_id)), "Original header.", "the result shows the original header, not the revised one");
+}
+
+/// A reference plus a margin change: exactly one `w:sectPrChange`, the revised margins win, but the
+/// adopted section keeps the ORIGINAL references — so the revised document's stories never leak in
+/// untracked, and Reject still restores the original margins and references.
+#[test]
+fn compare_a_reference_and_property_final_section_change_keeps_the_original_references() {
+    let original = doc_with_header("Original header.");
+    let original_id = original.last_section.headers.default.unwrap();
+    let revised = {
+        let mut d = doc_with_header("Revised header.");
+        d.last_section.margin_left = 144.0;
+        d
+    };
+    let (mut s, r) = compare_saved("sectrefprop", original, &revised, json!({}));
+    assert_eq!(r["changes"], 1, "the margin difference is one change: {r}");
+    assert!(s.doc.last_section.fmt_change.is_some(), "the margin change yields w:sectPrChange");
+    assert_eq!(s.doc.last_section.margin_left, 144.0, "the revised margin wins");
+    assert_eq!(s.doc.last_section.headers.default, Some(original_id), "the adopted section keeps the ORIGINAL header reference");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(original_id)), "Original header.", "the revised header must not leak in untracked");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.last_section.margin_left, 72.0, "reject restores the original margin");
+    assert_eq!(s.doc.last_section.headers.default, Some(original_id), "reject leaves the original header reference in place");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(original_id)), "Original header.");
+}
+
+/// A document whose body is "A\nB" and whose first paragraph carries an embedded section
+/// (`Paragraph.section`) with `margin` and a header story reading `header`. The header reference
+/// is content, not a section property. An unreferenced header part is added first, so the
+/// referenced header's id is not 1 — the id a revised document's own round trip would reuse — and
+/// a reference that leaked the revised document's id would point at a missing part.
+fn para_section_doc(margin: f32, header: &str) -> (Document, u32) {
+    let mut d = Document::from_text("A\nB");
+    let _ = d.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("unused", CharProps::default()))]);
+    let id = d.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text(header, CharProps::default()))]);
+    let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let mut sec = wordcraft_doc::SectionProps { margin_left: margin, ..Default::default() };
+    sec.headers.default = Some(id);
+    p.section = Some(Box::new(sec));
+    p.touch();
+    (d, id)
+}
+
+/// A body paragraph's embedded section whose references differ but whose properties don't: a
+/// reference-only difference records no `w:sectPrChange` and the result keeps the ORIGINAL
+/// references (mirroring the final-section case), so the revised document's stories never leak in.
+#[test]
+fn compare_a_reference_only_paragraph_section_change_records_nothing() {
+    let (original, original_id) = para_section_doc(72.0, "Original header.");
+    let (revised, _) = para_section_doc(72.0, "Revised header.");
+    let (s, r) = compare_saved("parasectref", original, &revised, json!({}));
+    assert_eq!(r["changes"], 0, "a reference-only embedded-section difference is no change: {r}");
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert!(p.section.as_deref().is_some_and(|x| x.fmt_change.is_none()), "a reference-only embedded-section difference records no w:sectPrChange");
+    assert_eq!(p.section.as_deref().and_then(|x| x.headers.default), Some(original_id), "the result keeps the ORIGINAL header reference");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(original_id)), "Original header.", "the result shows the original header, not the revised one");
+    assert!(!s.doc.revisions.iter().any(|r| r.kind == RevisionKind::Format), "a reference-only difference records no formatting revision");
+}
+
+/// A body paragraph's embedded section with a reference plus a margin change: exactly one
+/// `w:sectPrChange`, the revised margin wins, but the adopted section keeps the ORIGINAL
+/// references — so the revised document's stories never leak in untracked, and Reject still
+/// restores the original margin and references.
+#[test]
+fn compare_a_reference_and_property_paragraph_section_change_keeps_the_original_references() {
+    let (original, original_id) = para_section_doc(72.0, "Original header.");
+    let (revised, _) = para_section_doc(144.0, "Revised header.");
+    let (mut s, r) = compare_saved("parasectrefprop", original, &revised, json!({}));
+    assert_eq!(r["changes"], 1, "the margin difference is one change: {r}");
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let sec = p.section.as_deref().expect("the paragraph keeps its embedded section");
+    assert!(sec.fmt_change.is_some(), "the margin change yields w:sectPrChange");
+    assert_eq!(sec.margin_left, 144.0, "the revised margin wins");
+    assert_eq!(sec.headers.default, Some(original_id), "the adopted section keeps the ORIGINAL header reference");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(original_id)), "Original header.", "the revised header must not leak in untracked");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let sec = p.section.as_deref().expect("the paragraph keeps its embedded section");
+    assert!(sec.fmt_change.is_none(), "reject drops the w:sectPrChange");
+    assert_eq!(sec.margin_left, 72.0, "reject restores the original margin");
+    assert_eq!(sec.headers.default, Some(original_id), "reject leaves the ORIGINAL header reference in place");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(original_id)), "Original header.");
+
+    let (original, _) = para_section_doc(72.0, "Original header.");
+    let (revised, _) = para_section_doc(144.0, "Revised header.");
+    let (mut s, _) = compare_saved("parasectrefprop", original, &revised, json!({}));
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let sec = p.section.as_deref().expect("the paragraph keeps its embedded section");
+    assert_eq!(sec.margin_left, 144.0, "accept keeps the revised margin");
+    assert_eq!(sec.headers.default, Some(original_id), "accept keeps the ORIGINAL header reference");
+    assert!(sec.fmt_change.is_none());
+}
+
+/// A table-cell paragraph's embedded section goes through `compare_block` (a matched table's cell
+/// paragraphs): the same invariants hold — one `w:sectPrChange`, the revised margin, the ORIGINAL
+/// references, and Reject restores the original margin and references.
+#[test]
+fn compare_block_keeps_a_cell_paragraphs_original_section_references() {
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let mut original = Document::from_text("x");
+    let _ = original.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("unused", CharProps::default()))]);
+    let original_id =
+        original.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Original header.", CharProps::default()))]);
+    let mut revised = Document::from_text("x");
+    let revised_id =
+        revised.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Revised header.", CharProps::default()))]);
+    assert_ne!(original_id, revised_id, "the ids must differ, or the test can't see a leaked reference");
+    let cell_para = |id: u32, margin: f32| {
+        let mut p = Paragraph::with_text("A", CharProps::default());
+        let mut sec = wordcraft_doc::SectionProps { margin_left: margin, ..Default::default() };
+        sec.headers.default = Some(id);
+        p.section = Some(Box::new(sec));
+        p
+    };
+    let table = |sec_para: Paragraph| {
+        let cell = Cell { blocks: vec![para_block(sec_para)], ..Cell::with_text("A") };
+        Arc::new(Block::Table(Table { grid: vec![100.0], rows: vec![Row { cells: vec![cell], ..Default::default() }], ..Default::default() }))
+    };
+    let cell_section = |b: &Arc<Block>| -> wordcraft_doc::SectionProps {
+        let Block::Table(t) = &**b else { panic!("expected a table") };
+        t.rows[0].cells[0].blocks[0].as_para().unwrap().section.as_deref().expect("the cell paragraph carries an embedded section").clone()
+    };
+    let before = table(cell_para(original_id, 72.0));
+    let mut after = table(cell_para(revised_id, 144.0));
+    let mut revisions = Vec::new();
+    crate::cmd::fmt_revisions::compare_block(&before, &mut after, &mut revisions, "Reviewer", "2026-01-01T00:00:00Z");
+    assert_eq!(revisions.iter().filter(|r| r.kind == RevisionKind::Format).count(), 1, "the margin change records exactly one formatting revision");
+    let sec = cell_section(&after);
+    assert!(sec.fmt_change.is_some(), "the cell paragraph's margin change yields w:sectPrChange");
+    assert_eq!(sec.margin_left, 144.0, "the revised margin wins");
+    assert_eq!(sec.headers.default, Some(original_id), "the adopted section keeps the ORIGINAL header reference");
+    assert_eq!(revised.plain_text(StoryRef::Part(revised_id)), "Revised header.", "the revised header story is untouched");
+
+    let mut blocks: Vec<Arc<Block>> = vec![after.clone()];
+    crate::cmd::fmt_revisions::resolve_containers(&mut blocks, false, 0);
+    let sec = cell_section(&blocks[0]);
+    assert!(sec.fmt_change.is_none(), "reject drops the w:sectPrChange");
+    assert_eq!(sec.margin_left, 72.0, "reject restores the original margin");
+    assert_eq!(sec.headers.default, Some(original_id), "reject leaves the ORIGINAL header reference in place");
+}
+
+/// As [`compare_saved`], for a revised document already packaged as bytes: write it to a temp
+/// `.docx` and Compare Documents against `original` (in memory).
+fn compare_bytes(tag: &str, original: Document, bytes: &[u8], opts: Value) -> (Session, Value) {
+    let path = std::env::temp_dir().join(format!("wc-compare-fmt-{}-{tag}.docx", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let mut args = opts;
+    if let Value::Object(o) = &mut args {
+        o.insert("path".into(), json!(path.to_string_lossy()));
+    }
+    let mut s = Session::new(original);
+    let r = s.run("review.compare", &args).unwrap();
+    let _ = std::fs::remove_file(&path);
+    (s, r)
+}
+
+/// A minimal `.docx` whose one-cell table's cell paragraph carries an embedded section whose only
+/// content is a `w:headerReference` to a header story reading `header`. The `.docx` writer saves
+/// sections only on body-level paragraphs, so an embedded (cell) section can't be produced by a
+/// save/open round trip; the fixture is written by hand to give the revised document one.
+fn revised_cell_section_docx(header: &str) -> Vec<u8> {
+    const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {NS}><w:body><w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rIdHdr"/></w:sectPr></w:pPr><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:body></w:document>"#
+    );
+    let header_part =
+        format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr {NS}><w:p><w:r><w:t>{header}</w:t></w:r></w:p></w:hdr>"#);
+    let types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Types>"#;
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdHdr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>"#;
+    let mut z = craft_zip::Writer::new();
+    for (name, bytes) in [
+        ("[Content_Types].xml", types),
+        ("_rels/.rels", root_rels),
+        ("word/document.xml", document.as_str()),
+        ("word/_rels/document.xml.rels", doc_rels),
+        ("word/header1.xml", header_part.as_str()),
+    ] {
+        z.add(name, bytes.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    }
+    z.finish().unwrap()
+}
+
+/// A matched TABLE whose only difference is a cell paragraph's embedded-section header/footer
+/// reference: end to end through `review.compare`, the reference is content, not formatting, so
+/// the comparison counts no change, records no `w:sectPrChange`, and the result keeps the
+/// ORIGINAL references — the revised document's story never leaks in.
+#[test]
+fn compare_a_reference_only_cell_section_change_records_nothing() {
+    use wordcraft_doc::table::{Cell, Row, Table};
+    // A one-cell table whose cell paragraph carries an embedded section referencing a header. An
+    // unreferenced header is added first, so the referenced header's id differs from the revised
+    // document's own header id: a leaked revised reference would point at the unused story.
+    let mut original = Document::from_text("x");
+    let _ = original.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("unused", CharProps::default()))]);
+    let original_id =
+        original.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Original header.", CharProps::default()))]);
+    let mut sec = wordcraft_doc::SectionProps::default();
+    sec.headers.default = Some(original_id);
+    let mut p = Paragraph::with_text("A", CharProps::default());
+    p.section = Some(Box::new(sec));
+    let cell = Cell { blocks: vec![para_block(p)], ..Cell::with_text("A") };
+    // The imported revised table carries the reader's explicit zero cell margins
+    // (`cell_margins: Some([0.0; 4])`); the in-memory original carries them too, so the
+    // section reference stays the only difference, as the test intends.
+    let props = wordcraft_doc::props::TableProps { cell_margins: Some([0.0; 4]), ..Default::default() };
+    let t = Table { grid: vec![100.0], props, rows: vec![Row { cells: vec![cell], ..Default::default() }], ..Default::default() };
+    original.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+    let (s, r) = compare_bytes("cellsectref", original, &revised_cell_section_docx("Revised header."), json!({}));
+    assert_eq!(r["changes"], 0, "a reference-only cell-section difference is no change: {r}");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).expect("the matched table stays one table");
+    let p = t.rows[0].cells[0].blocks[0].as_para().expect("the cell paragraph");
+    let sec = p.section.as_deref().expect("the cell paragraph keeps its embedded section");
+    assert!(sec.fmt_change.is_none(), "a reference-only difference records no w:sectPrChange");
+    assert_eq!(sec.headers.default, Some(original_id), "the result keeps the ORIGINAL header reference");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(original_id)), "Original header.", "the result shows the original header, not the revised one");
+    assert!(!s.doc.revisions.iter().any(|r| r.kind == RevisionKind::Format), "a reference-only difference records no formatting revision");
+}
+
+/// A nondefault→nondefault cell property change (shading A→B): the recorded original is A, not the
+/// default, and Reject restores A exactly.
+#[test]
+fn compare_records_a_nondefault_to_nondefault_cell_change() {
+    use wordcraft_doc::props::Rgb;
+    let original = || table_doc(|t| t.rows[0].cells[0].props.shading = Some(Rgb(0x00, 0x80, 0x00)));
+    let revised = || table_doc(|t| t.rows[0].cells[0].props.shading = Some(Rgb(0xFF, 0, 0)));
+    let (mut s, r) = compare_saved("cell2", original(), &revised(), json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    let ch = t.rows[0].cells[0].props.fmt_change.as_ref().expect("a nondefault→nondefault shading change yields w:tcPrChange");
+    assert_eq!(ch.old.shading, Some(Rgb(0x00, 0x80, 0x00)), "the recorded original is the first shading, not the default");
+    assert_eq!(t.rows[0].cells[0].props.shading, Some(Rgb(0xFF, 0, 0)), "the revised shading is in place");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.rows[0].cells[0].props.shading, Some(Rgb(0x00, 0x80, 0x00)), "reject restores the original shading exactly");
+}
+
+/// An already-numbered paragraph whose alignment (not its numbering) changes: a `w:pPrChange` is
+/// recorded, its stored original still carries the paragraph's numbering (the compare strip must
+/// not erase it from the snapshot), and rejecting restores both alignment and numbering.
+#[test]
+fn compare_records_a_numbered_paragraphs_formatting_without_losing_its_numbering() {
+    use wordcraft_doc::props::{Align, NumRef};
+    let mut orig = Session::new(Document::from_text("Numbered."));
+    let r = orig.run("list.define", &json!({"levels": [{"format": "decimal", "text": "%1."}], "apply": false})).unwrap();
+    let num = r["num"].as_u64().unwrap() as u32;
+    let original = {
+        let p = orig.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.numbering = Some(NumRef { num, level: 0 });
+        assert!(p.props.align.is_none(), "the original starts left-aligned");
+        orig.doc
+    };
+    let revised = {
+        let mut rev = Session::new(Document::from_text("Numbered."));
+        let r = rev.run("list.define", &json!({"levels": [{"format": "decimal", "text": "%1."}], "apply": false})).unwrap();
+        let rnum = r["num"].as_u64().unwrap() as u32;
+        let p = rev.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.numbering = Some(NumRef { num: rnum, level: 0 });
+        p.props.align = Some(Align::Center);
+        rev.doc
+    };
+    let (mut s, r) = compare_saved("numalign", original, &revised, json!({}));
+    assert_eq!(r["changes"], 1, "the alignment change is one change: {r}");
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let ch = p.props.fmt_change.as_ref().expect("the alignment change yields a w:pPrChange");
+    assert_eq!(ch.old.numbering, Some(NumRef { num, level: 0 }), "w:pPrChange's stored original still carries the paragraph's numbering");
+    assert!(ch.old.align.is_none(), "the stored original keeps the original alignment");
+    assert_eq!(p.props.align, Some(Align::Center), "the revised alignment is in place");
+    assert!(p.props.numbering.is_some(), "the revised numbering survives the comparison");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert!(p.props.fmt_change.is_none(), "reject drops the change record");
+    assert!(p.props.align.is_none(), "reject restores the original alignment");
+    assert_eq!(p.props.numbering, Some(NumRef { num, level: 0 }), "reject restores the original numbering");
+}
+
+/// A document whose body is one table with a 3-column grid: its first row has two "A" cells, its
+/// second row `row1_extra` more (empty) cells, and the first cell can carry shading. The fixed grid
+/// keeps `Table::cols` at 3 either way, so a cell-count difference in one row leaves the grid (and
+/// so the match) intact.
+fn grid_table_doc(row1_extra: usize, shade: bool) -> Document {
+    use wordcraft_doc::props::Rgb;
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let mut row1: Vec<Cell> = vec![Cell::with_text("A"), Cell::with_text("A")];
+    row1.extend((0..row1_extra).map(|_| Cell::with_text("")));
+    let mut t = Table {
+        grid: vec![100.0, 100.0, 100.0],
+        rows: vec![Row { cells: vec![Cell::with_text("A"), Cell::with_text("A")], ..Default::default() }, Row { cells: row1, ..Default::default() }],
+        ..Default::default()
+    };
+    if shade {
+        t.rows[0].cells[0].props.shading = Some(Rgb(0xFF, 0, 0));
+    }
+    let mut d = Document::from_text("x");
+    d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+    d
+}
+
+/// The table gate is per row, not all-or-nothing: a second-row cell-count difference skips only
+/// that row's cells, so the first row's cell property change is still recorded, and the mismatched
+/// row is left as the revised clone.
+#[test]
+fn compare_records_a_matching_rows_property_even_when_another_row_mismatches() {
+    let original = grid_table_doc(0, false);
+    let revised = grid_table_doc(1, true);
+    let (s, r) = compare_saved("rowmismatch", original, &revised, json!({"whiteSpace": false}));
+    assert_eq!(r["changes"], 1, "the first row's cell change is still one change: {r}");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.rows[1].cells.len(), 3, "the mismatched row is kept as the revised clone");
+    assert!(t.rows[0].cells[0].props.fmt_change.is_some(), "the first row's matching cell change is still recorded");
+    assert!(t.rows[1].cells.iter().all(|c| c.props.fmt_change.is_none()), "the mismatched row's cells are not compared");
+}
+
+// ============================================================================================
+// Property-change records: live properties carry the REVISED document's and the record's stored
+// prior properties carry the BASE document's. A record whose stored prior equals the live
+// properties would be vacuous (it attests a change the document does not carry), so every family
+// the Recorder emits gets a discriminating test: a change is recorded, its `old` is the base,
+// the live value is the revised, and Accept/Reject keep/restore the right side.
+// ============================================================================================
+
+/// A run formatting change (`w:rPrChange`): the live run is bold (revised) and the record's stored
+/// original is the base (not bold). Accept keeps bold, Reject restores plain.
+#[test]
+fn compare_run_change_keeps_live_revised_and_record_base() {
+    let original = || Document::from_text("Same words.");
+    let revised = || {
+        let mut d = Document::from_text("Same words.");
+        d.format_range(&d.start_of(StoryRef::Body), &d.end_of(StoryRef::Body), &|c| c.bold = Some(true)).unwrap();
+        d
+    };
+    let (s, r) = compare_saved("runfmt", original(), &revised(), json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    let p = s.doc.body[0].as_para().unwrap();
+    let run = p.runs.iter().find(|run| run.props.fmt_change.is_some()).expect("a run formatting change yields w:rPrChange");
+    assert_eq!(run.props.bold, Some(true), "live run is bold (revised)");
+    let ch = run.props.fmt_change.as_ref().expect("the run carries w:rPrChange");
+    assert_ne!(ch.old.bold, Some(true), "the record does not merely repeat the live (revised) formatting");
+    assert_eq!(ch.old.bold, None, "the record holds the base run formatting (not bold)");
+
+    let (mut s, _) = compare_saved("runfmt", original(), &revised(), json!({}));
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let p = s.doc.body[0].as_para().unwrap();
+    assert!(p.runs.iter().any(|run| run.props.bold == Some(true) && run.props.fmt_change.is_none()), "accept keeps the revised bold run");
+
+    let (mut s, _) = compare_saved("runfmt", original(), &revised(), json!({}));
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let p = s.doc.body[0].as_para().unwrap();
+    assert!(p.runs.iter().all(|run| run.props.bold != Some(true)), "reject restores the base plain run");
+}
+
+/// A paragraph-mark formatting change (`w:rPrChange` on `w:pPr/w:rPr`): the live mark is bold
+/// (revised) and the record's stored original is the base (not bold).
+#[test]
+fn compare_mark_change_keeps_live_revised_and_record_base() {
+    let original = || Document::from_text("Same words.");
+    let revised = || {
+        let mut d = Document::from_text("Same words.");
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().mark.bold = Some(true);
+        d
+    };
+    let (s, r) = compare_saved("markfmt", original(), &revised(), json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.mark.bold, Some(true), "live paragraph mark is bold (revised)");
+    let ch = p.mark.fmt_change.as_ref().expect("a paragraph-mark formatting change yields w:rPrChange");
+    assert_eq!(ch.old.bold, None, "the record holds the base mark formatting (not bold)");
+
+    let (mut s, _) = compare_saved("markfmt", original(), &revised(), json!({}));
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.body[0].as_para().unwrap().mark.bold, Some(true), "accept keeps the revised mark");
+
+    let (mut s, _) = compare_saved("markfmt", original(), &revised(), json!({}));
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.body[0].as_para().unwrap().mark.bold, None, "reject restores the base mark");
+}
+
+/// A paragraph property change (`w:pPrChange`): the live paragraph is centred (revised) and the
+/// record's stored original is the base alignment (unset).
+#[test]
+fn compare_para_change_keeps_live_revised_and_record_base() {
+    use wordcraft_doc::props::Align;
+    let original = || Document::from_text("Same words.");
+    let revised = || {
+        let mut d = Document::from_text("Same words.");
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.align = Some(Align::Center);
+        d
+    };
+    let (s, r) = compare_saved("parafmt", original(), &revised(), json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(p.props.align, Some(Align::Center), "live paragraph is centred (revised)");
+    let ch = p.props.fmt_change.as_ref().expect("a paragraph property change yields w:pPrChange");
+    assert_eq!(ch.old.align, None, "the record holds the base alignment");
+
+    let (mut s, _) = compare_saved("parafmt", original(), &revised(), json!({}));
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.align, Some(Align::Center));
+
+    let (mut s, _) = compare_saved("parafmt", original(), &revised(), json!({}));
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.align, None, "reject restores the base alignment");
+}
+
+/// A row property change (`w:trPrChange`): the live row height is the revised one and the record's
+/// stored original is the base (no height set).
+#[test]
+fn compare_row_change_keeps_live_revised_and_record_base() {
+    use wordcraft_doc::props::HeightRule;
+    let original = || table_doc(|_| {});
+    let revised = || {
+        table_doc(|t| {
+            t.rows[0].props.height = Some(30.0);
+            t.rows[0].props.height_rule = HeightRule::AtLeast;
+        })
+    };
+    let (s, r) = compare_saved("rowfmt", original(), &revised(), json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.rows[0].props.height, Some(30.0), "live row height is revised");
+    let ch = t.rows[0].props.fmt_change.as_ref().expect("a row property change yields w:trPrChange");
+    assert_eq!(ch.old.height, None, "the record holds the base row height");
+
+    let (mut s, _) = compare_saved("rowfmt", original(), &revised(), json!({}));
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.rows[0].props.height, Some(30.0));
+
+    let (mut s, _) = compare_saved("rowfmt", original(), &revised(), json!({}));
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.rows[0].props.height, None, "reject restores the base row height");
+}
+
+/// A cell property change (`w:tcPrChange`): the live cell shading is the revised one and the
+/// record's stored original is the base (no shading).
+#[test]
+fn compare_cell_change_keeps_live_revised_and_record_base() {
+    use wordcraft_doc::props::Rgb;
+    let original = || table_doc(|_| {});
+    let revised = || table_doc(|t| t.rows[0].cells[0].props.shading = Some(Rgb(0xFF, 0, 0)));
+    let (s, r) = compare_saved("cellfmt", original(), &revised(), json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.rows[0].cells[0].props.shading, Some(Rgb(0xFF, 0, 0)), "live cell shading is revised");
+    let ch = t.rows[0].cells[0].props.fmt_change.as_ref().expect("a cell property change yields w:tcPrChange");
+    assert_eq!(ch.old.shading, None, "the record holds the base cell shading");
+
+    let (mut s, _) = compare_saved("cellfmt", original(), &revised(), json!({}));
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.rows[0].cells[0].props.shading, Some(Rgb(0xFF, 0, 0)));
+
+    let (mut s, _) = compare_saved("cellfmt", original(), &revised(), json!({}));
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.rows[0].cells[0].props.shading, None, "reject restores the base cell shading");
+}
+
+/// A table style/alignment change (`w:tblPrChange`), the sibling of the tblLayout/margins case:
+/// live table props are the revised ones, the record's stored original is the base.
+#[test]
+fn compare_table_change_keeps_live_revised_and_record_base() {
+    use wordcraft_doc::props::Align;
+    let original = || table_doc(|_| {});
+    let revised = || {
+        table_doc(|t| {
+            t.props.style = Some("TableGrid".into());
+            t.props.align = Some(Align::Center);
+        })
+    };
+    let (s, r) = compare_saved("tblfmt", original(), &revised(), json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.style.as_deref(), Some("TableGrid"), "live table style is revised");
+    assert_eq!(t.props.align, Some(Align::Center), "live table alignment is revised");
+    let ch = t.props.fmt_change.as_ref().expect("a table property change yields w:tblPrChange");
+    assert_eq!(ch.old.style, None, "the record holds the base table style");
+    assert_eq!(ch.old.align, None, "the record holds the base table alignment");
+
+    let (mut s, _) = compare_saved("tblfmt", original(), &revised(), json!({}));
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.style.as_deref(), Some("TableGrid"));
+
+    let (mut s, _) = compare_saved("tblfmt", original(), &revised(), json!({}));
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.style, None, "reject restores the base table style");
+    assert_eq!(t.props.align, None, "reject restores the base table alignment");
+}
+
+/// The final section's property change (`w:sectPrChange`): live section props are the revised ones,
+/// the record's stored original is the base (default margin/page), and Accept/Reject agree.
+#[test]
+fn compare_final_section_change_keeps_live_revised_and_record_base() {
+    let original = || Document::from_text("Same text.");
+    let revised = || {
+        let mut d = Document::from_text("Same text.");
+        d.last_section.margin_left = 144.0;
+        d
+    };
+    let (s, r) = compare_saved("sectfmt", original(), &revised(), json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    assert_eq!(s.doc.last_section.margin_left, 144.0, "live final section carries the revised margin");
+    let ch = s.doc.last_section.fmt_change.as_ref().expect("a final-section change yields w:sectPrChange");
+    assert_eq!(ch.old.margin_left, 72.0, "the record holds the base final-section margin");
+}
+
+/// A paragraph-embedded section change (`w:sectPrChange` inside `w:pPr`): live section props are
+/// the revised ones, the record's stored original is the base.
+#[test]
+fn compare_paragraph_section_change_keeps_live_revised_and_record_base() {
+    let doc = |margin: f32| {
+        let mut d = Document::from_text("A\nB");
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.section = Some(Box::new(wordcraft_doc::SectionProps { margin_left: margin, ..Default::default() }));
+        p.touch();
+        d
+    };
+    let (s, r) = compare_saved("parasectfmt", doc(72.0), &doc(144.0), json!({}));
+    assert_eq!(r["changes"], 1, "{r}");
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let sec = p.section.as_deref().expect("the paragraph keeps its embedded section");
+    assert_eq!(sec.margin_left, 144.0, "live embedded section carries the revised margin");
+    let ch = sec.fmt_change.as_ref().expect("a paragraph-section change yields w:sectPrChange");
+    assert_eq!(ch.old.margin_left, 72.0, "the record holds the base embedded-section margin");
+}
+
+/// Hostile input: the REVISED table already carries another author's `w:tblPrChange` on a property
+/// whose live value matches the original. Compare must clear the foreign record at adoption (its
+/// `rev` index belongs to the revised document's revision list, not the result's), keep the live
+/// properties untouched, and record zero changes so `review.rejectAll` preserves the original.
+#[test]
+fn compare_clears_a_prior_table_change_record_when_props_match() {
+    use wordcraft_doc::props::{PropChange, TableProps};
+    let original = || table_doc(|_| {});
+    let revised = || {
+        let mut d = table_doc(|t| {
+            t.props.fmt_change = PropChange::boxed(0, TableProps { style: Some("PriorStyle".into()), ..Default::default() });
+        });
+        d.revisions.push(wordcraft_doc::Revision {
+            kind: RevisionKind::Format,
+            author: "Prior Author".into(),
+            date: "2020-01-01T00:00:00Z".into(),
+            move_name: None,
+        });
+        d
+    };
+    let (mut s, r) = compare_saved("hostileprior", original(), &revised(), json!({}));
+    assert_eq!(r["changes"], 0, "matching live props with only a foreign prior record is zero changes: {r}");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert!(t.props.fmt_change.is_none(), "the revised table's foreign w:tblPrChange is cleared at adoption");
+    assert!(t.props.style.is_none(), "the live props are preserved");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert!(t.props.style.is_none(), "rejectAll preserves the original table style");
+}
+
+/// Hostile input: the revised table carries another author's `w:tblPrChange` while a DIFFERENT
+/// property (a cell's shading) is the real difference. The foreign table record is cleared at
+/// adoption, and Compare's own new `w:tcPrChange` is non-vacuous: its `rev` resolves to Compare's
+/// Format revision, its stored original is the BASE, and the live cell carries the revised shading.
+#[test]
+fn compare_new_change_beside_a_prior_change_record_stays_non_vacuous() {
+    use wordcraft_doc::props::{PropChange, Rgb, TableProps};
+    let original = || table_doc(|_| {});
+    let revised = || {
+        let mut d = table_doc(|t| {
+            t.props.fmt_change = PropChange::boxed(0, TableProps { style: Some("PriorStyle".into()), ..Default::default() });
+            t.rows[0].cells[1].props.shading = Some(Rgb(0, 128, 0));
+        });
+        d.revisions.push(wordcraft_doc::Revision {
+            kind: RevisionKind::Format,
+            author: "Prior Author".into(),
+            date: "2020-01-01T00:00:00Z".into(),
+            move_name: None,
+        });
+        d
+    };
+    let (mut s, r) = compare_saved("hostilenew", original(), &revised(), json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 1, "the cell shading is the one new change: {r}");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert!(t.props.fmt_change.is_none(), "the revised table's foreign w:tblPrChange is cleared at adoption");
+    let ch = t.rows[0].cells[1].props.fmt_change.as_ref().expect("the new cell shading yields w:tcPrChange");
+    let rev = s.doc.revisions.get(ch.rev as usize).expect("Compare's fmt_change rev resolves in result.revisions");
+    assert_eq!(rev.kind, RevisionKind::Format);
+    assert_eq!(rev.author, "Comparer");
+    assert_eq!(ch.old.shading, None, "the new record holds the BASE shading, not the live revised one");
+    assert_eq!(t.rows[0].cells[1].props.shading, Some(Rgb(0, 128, 0)), "the live cell carries the revised shading");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert!(t.props.style.is_none(), "rejectAll does not apply the cleared foreign table record");
+    assert_eq!(t.rows[0].cells[1].props.shading, None, "rejectAll restores the base cell shading");
+}
+
+/// Save `revised` in native `.wcraft.json` format (preserving every model field such as
+/// `RowProps::exceptions.fmt_change`, `CellPicture`, and deep nesting) and Compare Documents
+/// against `original`.
+fn compare_saved_json(tag: &str, original: Document, revised: &Document, opts: Value) -> (Session, Value) {
+    let path = std::env::temp_dir().join(format!("wc-compare-fmt-{}-{tag}.wcraft.json", std::process::id()));
+    crate::io::save_path(&path, revised).unwrap();
+    let mut args = opts;
+    if let Value::Object(o) = &mut args {
+        o.insert("path".into(), json!(path.to_string_lossy()));
+    }
+    let mut s = Session::new(original);
+    let r = s.run("review.compare", &args).unwrap();
+    let _ = std::fs::remove_file(&path);
+    (s, r)
+}
+
+/// When Compare itself records a property change on a table element that already carried a
+/// pre-existing revised-side `fmt_change`, Compare's own record replaces the foreign one: its
+/// `rev` resolves to Compare's Format revision and its `old` holds the base properties.
+#[test]
+fn compare_replaces_revised_prior_table_fmt_change_when_property_differs() {
+    use wordcraft_doc::props::{Align, PropChange, TableProps};
+    let original = || table_doc(|t| t.props.align = Some(Align::Left));
+    let revised = || {
+        let mut d = table_doc(|t| {
+            t.props.align = Some(Align::Center);
+            t.props.fmt_change =
+                PropChange::boxed(0, TableProps { align: Some(Align::Right), style: Some("PriorStyle".into()), ..Default::default() });
+        });
+        d.revisions.push(wordcraft_doc::Revision {
+            kind: RevisionKind::Format,
+            author: "Prior".into(),
+            date: "2020-01-01T00:00:00Z".into(),
+            move_name: None,
+        });
+        d
+    };
+    let (s, r) = compare_saved("replace_prior_tbl", original(), &revised(), json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 1, "{r}");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.align, Some(Align::Center), "live alignment is revised");
+    let ch = t.props.fmt_change.as_ref().expect("Compare records w:tblPrChange");
+    let rev = s.doc.revisions.get(ch.rev as usize).expect("rev resolves in result.revisions");
+    assert_eq!(rev.kind, RevisionKind::Format);
+    assert_eq!(rev.author, "Comparer");
+    assert_eq!(ch.old.align, Some(Align::Left), "old holds base align, not Prior's Right");
+    assert!(ch.old.style.is_none(), "old holds base style, not Prior's PriorStyle");
+
+    let mut rejected = Session::new(s.doc.clone());
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    let t_rej = rejected.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t_rej.props.align, Some(Align::Left));
+    assert!(t_rej.props.style.is_none());
+
+    let mut accepted = Session::new(s.doc.clone());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    let t_acc = accepted.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t_acc.props.align, Some(Align::Center));
+    assert!(t_acc.props.fmt_change.is_none());
+}
+
+/// Matched-table keep-revised path (`compare_block`): pre-existing `fmt_change` records on
+/// per-row `exceptions` (`w:tblPrEx`) and on nested tables (including deeper than `MAX_DEPTH`)
+/// are cleared without altering visible properties, and a real change on `exceptions` produces a
+/// clean `w:trPrChange` whose `old.exceptions` has no stale `fmt_change`.
+#[test]
+fn compare_clears_prior_fmt_changes_in_nested_tables_and_row_exceptions() {
+    use wordcraft_doc::props::{Align, CellProps, PropChange, Rgb, RowProps, TableProps};
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let green = Rgb(0, 0x80, 0);
+    let red = Rgb(0xFF, 0, 0);
+    let blue = Rgb(0, 0, 0xFF);
+
+    let build_nested = |depth: usize, with_foreign: bool, ex_shading: Rgb| -> Document {
+        let mut inner = Table {
+            grid: vec![50.0],
+            props: TableProps {
+                align: Some(Align::Center),
+                fmt_change: with_foreign.then(|| PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() })).flatten(),
+                ..Default::default()
+            },
+            rows: vec![Row {
+                props: RowProps {
+                    fmt_change: with_foreign.then(|| PropChange::boxed(0, RowProps { cant_split: true, ..Default::default() })).flatten(),
+                    ..Default::default()
+                },
+                cells: vec![Cell {
+                    props: CellProps {
+                        span: 1,
+                        shading: Some(green),
+                        fmt_change: with_foreign.then(|| PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() })).flatten(),
+                        ..Default::default()
+                    },
+                    blocks: vec![para_block(Paragraph::with_text("leaf", CharProps::default()))],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for _ in 0..depth {
+            inner = Table {
+                grid: vec![100.0],
+                rows: vec![Row {
+                    cells: vec![Cell {
+                        props: CellProps { span: 1, ..Default::default() },
+                        blocks: vec![Arc::new(Block::Table(inner)), para_block(Paragraph::new())],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+        }
+        inner.rows[0].props.exceptions = Some(Box::new(TableProps {
+            shading: Some(ex_shading),
+            fmt_change: with_foreign.then(|| PropChange::boxed(0, TableProps { shading: Some(blue), ..Default::default() })).flatten(),
+            ..Default::default()
+        }));
+        let mut d = Document::from_text("x");
+        d.body = vec![Arc::new(Block::Table(inner)), para_block(Paragraph::new())];
+        if with_foreign {
+            d.revisions.push(wordcraft_doc::Revision {
+                kind: RevisionKind::Format,
+                author: "Prior".into(),
+                date: "2020-01-01T00:00:00Z".into(),
+                move_name: None,
+            });
+        }
+        d
+    };
+
+    // Depth deeper than `MAX_DEPTH` (18 > 16), matching visible properties: zero changes, all cleared.
+    let deep = crate::cmd::fmt_revisions::MAX_DEPTH + 2;
+    let (s, r) =
+        compare_saved_json("deep_nested_clear", build_nested(deep, false, green), &build_nested(deep, true, green), json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 0, "matching visible props with deep foreign records is zero changes: {r}");
+    let mut cur = s.doc.body[0].as_table().unwrap();
+    let ex = cur.rows[0].props.exceptions.as_deref().expect("visible row exceptions survive");
+    assert_eq!(ex.shading, Some(green), "visible row exception shading is untouched");
+    assert!(ex.fmt_change.is_none(), "foreign row exception fmt_change is cleared");
+    assert!(cur.rows[0].props.fmt_change.is_none());
+    for _ in 0..deep {
+        cur = cur.rows[0].cells[0].blocks[0].as_table().unwrap();
+    }
+    assert!(cur.props.fmt_change.is_none(), "deep nested table fmt_change is cleared past MAX_DEPTH");
+    assert!(cur.rows[0].props.fmt_change.is_none(), "deep nested row fmt_change is cleared past MAX_DEPTH");
+    assert!(cur.rows[0].cells[0].props.fmt_change.is_none(), "deep nested cell fmt_change is cleared past MAX_DEPTH");
+    assert_eq!(cur.props.align, Some(Align::Center), "deep nested visible table align is preserved");
+    assert_eq!(cur.rows[0].cells[0].props.shading, Some(green), "deep nested visible cell shading is preserved");
+
+    // Shallow table where row `exceptions` shading actually changes (green -> red): Compare records
+    // a clean `w:trPrChange` with `old.exceptions.fmt_change == None`, and Reject restores green.
+    let (mut s, r) = compare_saved_json("row_ex_change", build_nested(1, false, green), &build_nested(1, true, red), json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 1, "changed row exception shading is one change: {r}");
+    let t = s.doc.body[0].as_table().unwrap();
+    let ex = t.rows[0].props.exceptions.as_deref().unwrap();
+    assert_eq!(ex.shading, Some(red));
+    assert!(ex.fmt_change.is_none(), "live row exception carries no foreign fmt_change");
+    let ch = t.rows[0].props.fmt_change.as_ref().expect("changed row exception yields w:trPrChange");
+    let rev = s.doc.revisions.get(ch.rev as usize).expect("rev resolves");
+    assert_eq!(rev.kind, RevisionKind::Format);
+    assert_eq!(rev.author, "Comparer");
+    let old_ex = ch.old.exceptions.as_deref().expect("old holds original exceptions");
+    assert_eq!(old_ex.shading, Some(green));
+    assert!(old_ex.fmt_change.is_none(), "old.exceptions carries no foreign fmt_change");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t_rej = s.doc.body[0].as_table().unwrap();
+    assert_eq!(t_rej.rows[0].props.exceptions.as_deref().and_then(|e| e.shading), Some(green), "rejectAll restores original exception shading");
+}
+
+/// `diff_table` cell-diff path (triggered when cell media differs): pre-existing `fmt_change`
+/// records on the outer table/row/exceptions/cell AND on a nested table inside an UNCHANGED cell
+/// are cleared, while Compare's own property change on a changed cell is recorded cleanly.
+#[test]
+fn compare_clears_prior_fmt_changes_in_diff_table_including_unchanged_cells() {
+    use wordcraft_doc::props::{Align, CellPicture, CellProps, PropChange, Rgb, RowProps, TableProps};
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let green = Rgb(0, 0x80, 0);
+    let red = Rgb(0xFF, 0, 0);
+    let blue = Rgb(0, 0, 0xFF);
+
+    let make_doc = |pic_bytes: &[u8], cell10_shading: Option<Rgb>, foreign_on_nested: bool, foreign_on_outer: bool| -> Document {
+        let mut d = Document::from_text("x");
+        let media = d.add_media(pic_bytes.to_vec(), "png");
+        let nested = Table {
+            grid: vec![40.0],
+            props: TableProps {
+                align: Some(Align::Center),
+                fmt_change: foreign_on_nested.then(|| PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() })).flatten(),
+                ..Default::default()
+            },
+            rows: vec![Row {
+                props: RowProps {
+                    exceptions: Some(Box::new(TableProps {
+                        shading: Some(green),
+                        fmt_change: foreign_on_nested
+                            .then(|| PropChange::boxed(0, TableProps { shading: Some(blue), ..Default::default() }))
+                            .flatten(),
+                        ..Default::default()
+                    })),
+                    fmt_change: foreign_on_nested.then(|| PropChange::boxed(0, RowProps { cant_split: true, ..Default::default() })).flatten(),
+                    ..Default::default()
+                },
+                cells: vec![Cell {
+                    props: CellProps {
+                        span: 1,
+                        shading: Some(green),
+                        fmt_change: foreign_on_nested
+                            .then(|| PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() }))
+                            .flatten(),
+                        ..Default::default()
+                    },
+                    blocks: vec![para_block(Paragraph::with_text("inner", CharProps::default()))],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut cell00 = Cell::with_text("A");
+        cell00.props.picture = Some(Box::new(CellPicture { media, size: [10.0, 10.0], ..Default::default() }));
+        let cell01 = Cell {
+            props: CellProps { span: 1, ..Default::default() },
+            blocks: vec![Arc::new(Block::Table(nested)), para_block(Paragraph::new())],
+            ..Default::default()
+        };
+        let mut cell10 = Cell::with_text("B");
+        cell10.props.shading = cell10_shading;
+        if foreign_on_outer {
+            cell10.props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
+        }
+        let mut cell11 = Cell::with_text("C");
+        if foreign_on_outer {
+            cell11.props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
+        }
+        let outer = Table {
+            grid: vec![100.0, 100.0],
+            props: TableProps {
+                align: Some(Align::Center),
+                fmt_change: foreign_on_outer.then(|| PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() })).flatten(),
+                ..Default::default()
+            },
+            rows: vec![
+                Row {
+                    props: RowProps {
+                        exceptions: Some(Box::new(TableProps {
+                            shading: Some(green),
+                            fmt_change: foreign_on_outer
+                                .then(|| PropChange::boxed(0, TableProps { shading: Some(blue), ..Default::default() }))
+                                .flatten(),
+                            ..Default::default()
+                        })),
+                        fmt_change: foreign_on_outer.then(|| PropChange::boxed(0, RowProps { cant_split: true, ..Default::default() })).flatten(),
+                        ..Default::default()
+                    },
+                    cells: vec![cell00, cell01],
+                    ..Default::default()
+                },
+                Row { cells: vec![cell10, cell11], ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        d.body = vec![Arc::new(Block::Table(outer)), para_block(Paragraph::new())];
+        if foreign_on_nested || foreign_on_outer {
+            d.revisions.push(wordcraft_doc::Revision {
+                kind: RevisionKind::Format,
+                author: "Prior".into(),
+                date: "2020-01-01T00:00:00Z".into(),
+                move_name: None,
+            });
+        }
+        d
+    };
+
+    // Both original and revised carry the same nested table in cell[0][1] (so `ca.blocks == cb.blocks`,
+    // taking the unchanged-cell branch in `diff_table`) with pre-existing `fmt_change` records.
+    let original = make_doc(b"img-orig", None, true, false);
+    let revised = make_doc(b"img-rev", Some(red), true, true);
+    let (mut s, r) = compare_saved_json("diff_table_unchanged", original, &revised, json!({"author": "Comparer"}));
+    assert!(r["changes"].as_u64().unwrap_or(0) >= 2, "media + cell shading changes recorded: {r}");
+    let t = s.doc.body[0].as_table().unwrap();
+    assert!(t.props.fmt_change.is_none(), "outer table foreign fmt_change cleared");
+    assert!(t.rows[0].props.fmt_change.is_none(), "outer row foreign fmt_change cleared");
+    assert!(t.rows[0].props.exceptions.as_deref().unwrap().fmt_change.is_none(), "outer row exception foreign fmt_change cleared");
+    assert_eq!(t.rows[0].props.exceptions.as_deref().unwrap().shading, Some(green), "outer row exception visible shading kept");
+    assert!(t.rows[1].cells[1].props.fmt_change.is_none(), "unchanged outer cell foreign fmt_change cleared");
+
+    // Cell[1][0] had a real shading change: Compare's record replaced the foreign one.
+    let ch10 = t.rows[1].cells[0].props.fmt_change.as_ref().expect("changed cell[1][0] has Compare w:tcPrChange");
+    let rev = s.doc.revisions.get(ch10.rev as usize).expect("rev resolves");
+    assert_eq!(rev.kind, RevisionKind::Format);
+    assert_eq!(rev.author, "Comparer");
+    assert_eq!(ch10.old.shading, None, "old shading is base None, not Prior's blue");
+
+    // Unchanged cell[0][1]'s nested table must have all foreign records cleared.
+    let nested = t.rows[0].cells[1].blocks[0].as_table().unwrap();
+    assert!(nested.props.fmt_change.is_none(), "unchanged-cell nested table fmt_change cleared");
+    assert!(nested.rows[0].props.fmt_change.is_none(), "unchanged-cell nested row fmt_change cleared");
+    assert!(nested.rows[0].props.exceptions.as_deref().unwrap().fmt_change.is_none(), "unchanged-cell nested row exception fmt_change cleared");
+    assert!(nested.rows[0].cells[0].props.fmt_change.is_none(), "unchanged-cell nested cell fmt_change cleared");
+    assert_eq!(nested.props.align, Some(Align::Center));
+    assert_eq!(nested.rows[0].cells[0].props.shading, Some(green));
+
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t_rej = s.doc.body[0].as_table().unwrap();
+    assert_eq!(t_rej.props.align, Some(Align::Center));
+    assert_eq!(t_rej.rows[1].cells[0].props.shading, None);
+    let nested_rej = t_rej.rows[0].cells[1].blocks[0].as_table().unwrap();
+    assert_eq!(nested_rej.props.align, Some(Align::Center));
+    assert_eq!(nested_rej.rows[0].cells[0].props.shading, Some(green));
+}
+
+/// Base-side (ORIGINAL) pre-existing table/row/cell `fmt_change` records are equally foreign to
+/// Compare's result and must be cleared on every path: matched keep-revised (`compare_block` must
+/// not copy base `fmt_change` onto the result), fallback keep-original (`diff_matched_table` when
+/// media differs with incompatible layout), and deleted/inserted tables (`mark_block`).
+#[test]
+fn compare_clears_base_side_prior_table_fmt_changes_on_matched_fallback_and_deleted_tables() {
+    use wordcraft_doc::props::{Align, CellPicture, CellProps, PropChange, Rgb, RowProps, TableProps};
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let red = Rgb(0xFF, 0, 0);
+    let blue = Rgb(0, 0, 0xFF);
+
+    let add_prior = |d: &mut Document| {
+        d.revisions.push(wordcraft_doc::Revision {
+            kind: RevisionKind::Format,
+            author: "BasePrior".into(),
+            date: "2020-01-01T00:00:00Z".into(),
+            move_name: None,
+        });
+    };
+
+    // 1. Matched table (keep-revised): base has prior fmt_change, revised is clean with same live props.
+    let mut orig_matched = table_doc(|t| {
+        t.props.align = Some(Align::Center);
+        t.props.fmt_change = PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() });
+        t.rows[0].props.fmt_change = PropChange::boxed(0, RowProps { cant_split: true, ..Default::default() });
+        t.rows[0].cells[0].props.shading = Some(red);
+        t.rows[0].cells[0].props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
+    });
+    add_prior(&mut orig_matched);
+    let rev_matched = table_doc(|t| {
+        t.props.align = Some(Align::Center);
+        t.rows[0].cells[0].props.shading = Some(red);
+    });
+    let (s, r) = compare_saved_json("base_matched", orig_matched, &rev_matched, json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 0, "matching visible props with base-only prior records is zero changes: {r}");
+    let t = s.doc.body[0].as_table().unwrap();
+    assert!(t.props.fmt_change.is_none(), "base table fmt_change not copied to result");
+    assert!(t.rows[0].props.fmt_change.is_none(), "base row fmt_change not copied to result");
+    assert!(t.rows[0].cells[0].props.fmt_change.is_none(), "base cell fmt_change not copied to result");
+
+    // 2. Fallback table (kept from ORIGINAL because media differs and grid widths differ):
+    //    base-side prior fmt_change must be cleared on the kept original table.
+    let mut orig_fb = Document::from_text("x");
+    let m1 = orig_fb.add_media(b"pic1".to_vec(), "png");
+    let mut c1 = Cell::with_text("A");
+    c1.props.picture = Some(Box::new(CellPicture { media: m1, size: [10.0, 10.0], ..Default::default() }));
+    c1.props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
+    let t_orig_fb = Table {
+        grid: vec![100.0],
+        props: TableProps {
+            align: Some(Align::Center),
+            fmt_change: PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() }),
+            ..Default::default()
+        },
+        rows: vec![Row {
+            props: RowProps { fmt_change: PropChange::boxed(0, RowProps { cant_split: true, ..Default::default() }), ..Default::default() },
+            cells: vec![c1],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    orig_fb.body = vec![Arc::new(Block::Table(t_orig_fb)), para_block(Paragraph::new())];
+    add_prior(&mut orig_fb);
+
+    let mut rev_fb = Document::from_text("x");
+    let m2 = rev_fb.add_media(b"pic2".to_vec(), "png");
+    let mut c2 = Cell::with_text("A");
+    c2.props.picture = Some(Box::new(CellPicture { media: m2, size: [10.0, 10.0], ..Default::default() }));
+    let t_rev_fb = Table {
+        grid: vec![150.0], // Incompatible grid forces fallback keeping ORIGINAL table.
+        rows: vec![Row { cells: vec![c2], ..Default::default() }],
+        ..Default::default()
+    };
+    rev_fb.body = vec![Arc::new(Block::Table(t_rev_fb)), para_block(Paragraph::new())];
+    let (s, r) = compare_saved_json("base_fallback", orig_fb, &rev_fb, json!({"author": "Comparer"}));
+    assert!(r["notHonoured"].as_array().is_some_and(|a| a.iter().any(|v| v == "tables")), "fallback path was taken: {r}");
+    let t = s.doc.body[0].as_table().unwrap();
+    assert_eq!(t.props.align, Some(Align::Center), "kept original visible align preserved");
+    assert!(t.props.fmt_change.is_none(), "fallback kept-original table fmt_change cleared");
+    assert!(t.rows[0].props.fmt_change.is_none(), "fallback kept-original row fmt_change cleared");
+    assert!(t.rows[0].cells[0].props.fmt_change.is_none(), "fallback kept-original cell fmt_change cleared");
+
+    // 3. Deleted original + inserted revised table (`mark_block` path, triggered by text change):
+    //    both sides' prior fmt_change records must be cleared.
+    let mut orig_del = table_doc(|t| {
+        t.props.fmt_change = PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() });
+        t.rows[0].props.fmt_change = PropChange::boxed(0, RowProps { cant_split: true, ..Default::default() });
+        t.rows[0].cells[0].props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
+    });
+    add_prior(&mut orig_del);
+    let mut rev_ins = table_doc(|t| {
+        t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("CHANGED", CharProps::default()))];
+        t.props.fmt_change = PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() });
+        t.rows[0].props.fmt_change = PropChange::boxed(0, RowProps { cant_split: true, ..Default::default() });
+        t.rows[0].cells[0].props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
+    });
+    add_prior(&mut rev_ins);
+    let (s, _) = compare_saved_json("del_ins_clear", orig_del, &rev_ins, json!({"author": "Comparer"}));
+    let tables: Vec<&Table> = s.doc.body.iter().filter_map(|b| b.as_table()).collect();
+    assert_eq!(tables.len(), 2, "deleted original and inserted revised tables");
+    for (idx, t) in tables.iter().enumerate() {
+        assert!(t.props.fmt_change.is_none(), "table {idx} fmt_change cleared on mark_block");
+        assert!(t.rows[0].props.fmt_change.is_none(), "table {idx} row fmt_change cleared on mark_block");
+        assert!(t.rows[0].cells[0].props.fmt_change.is_none(), "table {idx} cell fmt_change cleared on mark_block");
+    }
+}
+
+// ============================================================================================
+// Probe (#5571): revised-side pre-existing property-change identity and Reject behavior.
+// ============================================================================================
+
+/// Probe (#5571): an ordinary revised document whose table already carries a pre-existing
+/// `w:tblPrChange` from "Prior", while its live (stripped) properties match the original.
+/// Compare must not expose the foreign record with a dangling or misbound revision index,
+/// `review.rejectAll` must preserve the original table properties, and `review.acceptAll`
+/// must keep the revised visible properties.
+#[test]
+fn compare_revised_table_prior_property_change_identity_and_reject() {
+    use wordcraft_doc::props::{Align, PropChange, TableProps};
+    let original = || table_doc(|t| t.props.align = Some(Align::Center));
+    let revised = || {
+        let mut d = table_doc(|t| {
+            t.props.align = Some(Align::Center);
+            t.props.fmt_change =
+                PropChange::boxed(0, TableProps { align: Some(Align::Right), style: Some("PriorStyle".into()), ..Default::default() });
+        });
+        d.revisions.push(wordcraft_doc::Revision {
+            kind: RevisionKind::Format,
+            author: "Prior".into(),
+            date: "2020-01-01T00:00:00Z".into(),
+            move_name: None,
+        });
+        d
+    };
+
+    let (s, r) = compare_saved("probe_tbl_prior", original(), &revised(), json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 0, "stripped properties match original: compare records no change: {r}");
+
+    let mut violations = Vec::new();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if let Some(ch) = t.props.fmt_change.as_ref() {
+        let resolved = s.doc.revisions.get(ch.rev as usize);
+        let valid_prior = resolved.is_some_and(|rev| rev.author == "Prior" && rev.kind == RevisionKind::Format);
+        if !valid_prior {
+            violations.push(format!(
+                "identity: surviving table fmt_change has rev={}, resolving in result.revisions (len={}) to {:?} instead of Format by \"Prior\"",
+                ch.rev,
+                s.doc.revisions.len(),
+                resolved,
+            ));
+        }
+    }
+
+    let mut rejected = Session::new(s.doc.clone());
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    let t_rej = rejected.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if t_rej.props.align != Some(Align::Center) || t_rej.props.style.is_some() {
+        violations.push(format!(
+            "rejectAll: expected original table props (align=Some(Center), style=None), got align={:?}, style={:?}",
+            t_rej.props.align, t_rej.props.style,
+        ));
+    }
+
+    let mut accepted = Session::new(s.doc.clone());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    let t_acc = accepted.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if t_acc.props.align != Some(Align::Center) || t_acc.props.style.is_some() {
+        violations.push(format!(
+            "acceptAll: expected revised table props (align=Some(Center), style=None), got align={:?}, style={:?}",
+            t_acc.props.align, t_acc.props.style,
+        ));
+    }
+
+    assert!(violations.is_empty(), "table prior fmt_change probe failed:\n{}", violations.join("\n"));
+}
+
+/// Probe (#5571): an ordinary revised document whose row already carries a pre-existing
+/// `w:trPrChange` from "Prior", while its live (stripped) properties match the original.
+#[test]
+fn compare_revised_row_prior_property_change_identity_and_reject() {
+    use wordcraft_doc::props::{HeightRule, PropChange, RowProps};
+    let original = || {
+        table_doc(|t| {
+            t.rows[0].props.height = Some(30.0);
+            t.rows[0].props.height_rule = HeightRule::AtLeast;
+        })
+    };
+    let revised = || {
+        let mut d = table_doc(|t| {
+            t.rows[0].props.height = Some(30.0);
+            t.rows[0].props.height_rule = HeightRule::AtLeast;
+            t.rows[0].props.fmt_change =
+                PropChange::boxed(0, RowProps { height: Some(12.0), height_rule: HeightRule::Exact, cant_split: true, ..Default::default() });
+        });
+        d.revisions.push(wordcraft_doc::Revision {
+            kind: RevisionKind::Format,
+            author: "Prior".into(),
+            date: "2020-01-01T00:00:00Z".into(),
+            move_name: None,
+        });
+        d
+    };
+
+    let (s, r) = compare_saved("probe_row_prior", original(), &revised(), json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 0, "stripped properties match original: compare records no change: {r}");
+
+    let mut violations = Vec::new();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if let Some(ch) = t.rows[0].props.fmt_change.as_ref() {
+        let resolved = s.doc.revisions.get(ch.rev as usize);
+        let valid_prior = resolved.is_some_and(|rev| rev.author == "Prior" && rev.kind == RevisionKind::Format);
+        if !valid_prior {
+            violations.push(format!(
+                "identity: surviving row fmt_change has rev={}, resolving in result.revisions (len={}) to {:?} instead of Format by \"Prior\"",
+                ch.rev,
+                s.doc.revisions.len(),
+                resolved,
+            ));
+        }
+    }
+
+    let mut rejected = Session::new(s.doc.clone());
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    let t_rej = rejected.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if t_rej.rows[0].props.height != Some(30.0) || t_rej.rows[0].props.cant_split {
+        violations.push(format!(
+            "rejectAll: expected original row props (height=Some(30.0), cant_split=false), got height={:?}, height_rule={:?}, cant_split={}",
+            t_rej.rows[0].props.height, t_rej.rows[0].props.height_rule, t_rej.rows[0].props.cant_split,
+        ));
+    }
+
+    let mut accepted = Session::new(s.doc.clone());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    let t_acc = accepted.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if t_acc.rows[0].props.height != Some(30.0) || t_acc.rows[0].props.cant_split {
+        violations.push(format!(
+            "acceptAll: expected revised row props (height=Some(30.0), cant_split=false), got height={:?}, cant_split={}",
+            t_acc.rows[0].props.height, t_acc.rows[0].props.cant_split,
+        ));
+    }
+
+    assert!(violations.is_empty(), "row prior fmt_change probe failed:\n{}", violations.join("\n"));
+}
+
+/// Probe (#5571): an ordinary revised document whose cell already carries a pre-existing
+/// `w:tcPrChange` from "Prior" (shading was blue, is now red), while its live (stripped)
+/// properties match the original (red shading).
+#[test]
+fn compare_revised_cell_prior_property_change_identity_and_reject() {
+    use wordcraft_doc::props::{CellProps, PropChange, Rgb};
+    let red = Rgb(0xFF, 0, 0);
+    let blue = Rgb(0, 0, 0xFF);
+    let original = || table_doc(|t| t.rows[0].cells[0].props.shading = Some(red));
+    let revised = || {
+        let mut d = table_doc(|t| {
+            t.rows[0].cells[0].props.shading = Some(red);
+            t.rows[0].cells[0].props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
+        });
+        d.revisions.push(wordcraft_doc::Revision {
+            kind: RevisionKind::Format,
+            author: "Prior".into(),
+            date: "2020-01-01T00:00:00Z".into(),
+            move_name: None,
+        });
+        d
+    };
+
+    let (s, r) = compare_saved("probe_cell_prior", original(), &revised(), json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 0, "stripped properties match original: compare records no change: {r}");
+
+    let mut violations = Vec::new();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if let Some(ch) = t.rows[0].cells[0].props.fmt_change.as_ref() {
+        let resolved = s.doc.revisions.get(ch.rev as usize);
+        let valid_prior = resolved.is_some_and(|rev| rev.author == "Prior" && rev.kind == RevisionKind::Format);
+        if !valid_prior {
+            violations.push(format!(
+                "identity: surviving cell fmt_change has rev={}, resolving in result.revisions (len={}) to {:?} instead of Format by \"Prior\"",
+                ch.rev,
+                s.doc.revisions.len(),
+                resolved,
+            ));
+        }
+    }
+
+    let mut rejected = Session::new(s.doc.clone());
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    let t_rej = rejected.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if t_rej.rows[0].cells[0].props.shading != Some(red) {
+        violations.push(format!(
+            "rejectAll: expected original cell shading Some({red:?}), got {:?} (foreign old was Some({blue:?}))",
+            t_rej.rows[0].cells[0].props.shading,
+        ));
+    }
+
+    let mut accepted = Session::new(s.doc.clone());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    let t_acc = accepted.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if t_acc.rows[0].cells[0].props.shading != Some(red) {
+        violations.push(format!("acceptAll: expected revised cell shading Some({red:?}), got {:?}", t_acc.rows[0].cells[0].props.shading,));
+    }
+
+    assert!(violations.is_empty(), "cell prior fmt_change probe failed:\n{}", violations.join("\n"));
+}
+
+/// Probe (#5571): revised table carrying pre-existing `fmt_change` records at table, row, and
+/// cell levels with distinct revision indices (0, 1, 2 in the revised document), while stripped
+/// properties match the original. Exercises both misbound indices (0, 1 -> Compare's own
+/// Insert/Delete revisions) and an out-of-bounds dangling index (2 -> None).
+#[test]
+fn compare_revised_multiple_prior_property_changes_do_not_dangle_or_misbind() {
+    use wordcraft_doc::props::{Align, CellProps, HeightRule, PropChange, Rgb, RowProps, TableProps};
+    let red = Rgb(0xFF, 0, 0);
+    let blue = Rgb(0, 0, 0xFF);
+    let original = || {
+        table_doc(|t| {
+            t.props.align = Some(Align::Center);
+            t.rows[0].props.height = Some(30.0);
+            t.rows[0].props.height_rule = HeightRule::AtLeast;
+            t.rows[0].cells[0].props.shading = Some(red);
+        })
+    };
+    let revised = || {
+        let mut d = table_doc(|t| {
+            t.props.align = Some(Align::Center);
+            t.props.fmt_change = PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() });
+            t.rows[0].props.height = Some(30.0);
+            t.rows[0].props.height_rule = HeightRule::AtLeast;
+            t.rows[0].props.fmt_change = PropChange::boxed(1, RowProps { height: Some(12.0), height_rule: HeightRule::Exact, ..Default::default() });
+            t.rows[0].cells[0].props.shading = Some(red);
+            t.rows[0].cells[0].props.fmt_change = PropChange::boxed(2, CellProps { shading: Some(blue), ..Default::default() });
+        });
+        for date in ["2020-01-01T00:00:00Z", "2020-01-02T00:00:00Z", "2020-01-03T00:00:00Z"] {
+            d.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Format, author: "Prior".into(), date: date.into(), move_name: None });
+        }
+        d
+    };
+
+    let (s, r) = compare_saved("probe_multi_prior", original(), &revised(), json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 0, "stripped properties match original: compare records no change: {r}");
+
+    let mut violations = Vec::new();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    for (label, rev_opt) in [
+        ("table", t.props.fmt_change.as_ref().map(|c| c.rev)),
+        ("row", t.rows[0].props.fmt_change.as_ref().map(|c| c.rev)),
+        ("cell", t.rows[0].cells[0].props.fmt_change.as_ref().map(|c| c.rev)),
+    ] {
+        if let Some(rev_idx) = rev_opt {
+            let resolved = s.doc.revisions.get(rev_idx as usize);
+            let valid_prior = resolved.is_some_and(|rev| rev.author == "Prior" && rev.kind == RevisionKind::Format);
+            if !valid_prior {
+                violations.push(format!(
+                    "identity ({label}): surviving fmt_change has rev={rev_idx}, resolving in result.revisions (len={}) to {resolved:?} instead of Format by \"Prior\"",
+                    s.doc.revisions.len(),
+                ));
+            }
+        }
+    }
+
+    let mut rejected = Session::new(s.doc.clone());
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    let t_rej = rejected.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if t_rej.props.align != Some(Align::Center) {
+        violations.push(format!("rejectAll (table): expected align=Some(Center), got {:?}", t_rej.props.align));
+    }
+    if t_rej.rows[0].props.height != Some(30.0) {
+        violations.push(format!("rejectAll (row): expected height=Some(30.0), got {:?}", t_rej.rows[0].props.height));
+    }
+    if t_rej.rows[0].cells[0].props.shading != Some(red) {
+        violations.push(format!("rejectAll (cell): expected shading=Some({red:?}), got {:?}", t_rej.rows[0].cells[0].props.shading,));
+    }
+
+    let mut accepted = Session::new(s.doc.clone());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    let t_acc = accepted.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if t_acc.props.align != Some(Align::Center) || t_acc.rows[0].props.height != Some(30.0) || t_acc.rows[0].cells[0].props.shading != Some(red) {
+        violations.push(format!(
+            "acceptAll: expected revised props, got table.align={:?}, row.height={:?}, cell.shading={:?}",
+            t_acc.props.align, t_acc.rows[0].props.height, t_acc.rows[0].cells[0].props.shading,
+        ));
+    }
+
+    assert!(violations.is_empty(), "multi-level prior fmt_change probe failed:\n{}", violations.join("\n"));
+}
