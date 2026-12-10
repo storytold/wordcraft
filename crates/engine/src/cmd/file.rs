@@ -845,7 +845,29 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
                     o["runs"] = json!(runs);
                 }
                 if !p.objects.is_empty() {
-                    o["objects"] = serde_json::to_value(&p.objects).unwrap_or(Value::Null);
+                    // Each with where it is: positions count an object as one placeholder character,
+                    // while `text` has the text it shows instead (a field's result) or nothing, so
+                    // without these nothing says where in the paragraph a piece of `text` is (#9928).
+                    // `off` is its position; `textAt` and `textLen` are the place and length of what
+                    // it shows in `text`. All in UTF-8 bytes, as positions are.
+                    let placeholder = wordcraft_doc::para::OBJ.len_utf8();
+                    let mut shown_before = 0;
+                    let objects: Vec<Value> = p
+                        .objects_with_offsets()
+                        .enumerate()
+                        .map(|(k, (off, ob))| {
+                            let shown = ob.plain_text().len();
+                            let mut j = serde_json::to_value(ob).unwrap_or(Value::Null);
+                            if let Some(m) = j.as_object_mut() {
+                                m.insert("off".into(), json!(off));
+                                m.insert("textAt".into(), json!(off - k * placeholder + shown_before));
+                                m.insert("textLen".into(), json!(shown));
+                            }
+                            shown_before += shown;
+                            j
+                        })
+                        .collect();
+                    o["objects"] = json!(objects);
                 }
                 if p.section.is_some() {
                     o["sectionBreak"] = json!(true);
