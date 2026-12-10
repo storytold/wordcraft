@@ -4959,6 +4959,31 @@ fn a_pilcrow_is_drawn_in_its_paragraph_marks_font() {
 }
 
 #[test]
+fn a_reformatted_empty_paragraphs_pilcrow_takes_its_new_font_in_a_warm_layout() {
+    crate::test_fonts();
+    // Select all of "A", "", "B" and change the font: the empty paragraph's ¶ changes with it,
+    // even when the layout cache still holds the paragraph from before.
+    let mut d = Document::from_text("A\n\nB");
+    let opts = display::DisplayOptions { marks: true, ..Default::default() };
+    let pilcrows = |d: &Document, l: &DocLayout| -> Vec<Option<u32>> {
+        display::page_display(d, &l.pages[0], &opts)
+            .iter()
+            .filter_map(|i| match i {
+                display::Draw::Mark { ch: '¶', font, .. } => Some(font.map(|f| f.face.id())),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut cache = LayoutCache::new();
+    let before = pilcrows(&d, &layout(&d, &mut cache, &LayoutOptions::default()));
+    d.format_range(&Pos::body(0, 0), &Pos::body(2, 1), &|c| c.font = Some("Source Serif 4".into())).unwrap();
+    let warm = pilcrows(&d, &layout(&d, &mut cache, &LayoutOptions::default()));
+    let fresh = pilcrows(&d, &lay(&d));
+    assert_ne!(before[1], fresh[1], "the new font changes the empty paragraph's ¶: {before:?} {fresh:?}");
+    assert_eq!(warm, fresh, "a warm layout draws the marks as a fresh one does");
+}
+
+#[test]
 fn a_tracked_paragraph_mark_shows_in_its_authors_colour() {
     crate::test_fonts();
     let mut d = Document::from_text("Split\nhere");
