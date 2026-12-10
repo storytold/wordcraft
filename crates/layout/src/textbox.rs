@@ -206,30 +206,53 @@ fn shared_boxes<'d>(doc: &'d wordcraft_doc::Document, ids: Option<&BTreeSet<u32>
     let mut out = Vec::new();
     for (bi, b) in doc.body.iter().enumerate() {
         let Block::Para(p) = &**b else { continue };
-        for o in &p.objects {
-            let (InlineObject::Shape { story: Some(id), .. }, Some((w, h, float))) = (o, o.frame()) else { continue };
-            if ids.is_some_and(|ids| !ids.contains(id)) || float.wrap == Wrap::Inline || (float.rel_w.is_none() && float.rel_h.is_none()) {
-                continue;
-            }
-            out.push((*id, w, h, float, bi));
-        }
+        out.extend(p.objects.iter().filter_map(|o| shared_box(o, ids)).map(|(id, w, h, float)| (id, w, h, float, bi)));
     }
     out
 }
 
+/// Object `o` of a story's top-level paragraph, if it is a box of `ids` sized as a share of the
+/// page or a margin and floating: its id, own size and placement.
+fn shared_box<'d>(o: &'d InlineObject, ids: Option<&BTreeSet<u32>>) -> Option<(u32, f32, f32, &'d Float)> {
+    let (InlineObject::Shape { story: Some(id), .. }, Some((w, h, float))) = (o, o.frame()) else { return None };
+    if ids.is_some_and(|ids| !ids.contains(id)) || float.wrap == Wrap::Inline || (float.rel_w.is_none() && float.rel_h.is_none()) {
+        return None;
+    }
+    Some((*id, w, h, float))
+}
+
 /// The sizes a chain's boxes `ids` split its text at: their shapes', or for a floating box in the
-/// body sized as a share of the page or a margin (#6770), that share of its page, as it is drawn
-/// there ([`crate::floats::relative_size`]). The text is split before the boxes are placed, so the
-/// page is the one the pass before drew the box on ([`chain_pages`]), at first an odd one: only
-/// inside and outside margins, and left and right ones with mirror margins, tell the two apart.
+/// body or in a header or footer sized as a share of the page or a margin (#6770), that share of
+/// its page, as it is drawn there ([`crate::floats::relative_size`]). The text is split before the
+/// boxes are placed, so a body box's page is the one the pass before drew it on ([`chain_pages`]),
+/// at first an odd one: only inside and outside margins, and left and right ones with mirror
+/// margins, tell the two apart. A header's or footer's box takes the first section naming its
+/// part, on an even page when that is the even pages' part (#9786).
 fn chain_sizes(ctx: &Ctx, ids: &BTreeSet<u32>) -> std::collections::BTreeMap<u32, (f32, f32)> {
     let mut sizes = ctx.doc.text_box_sizes(ids);
     let sections = ctx.doc.sections();
-    for (id, w, h, float, bi) in shared_boxes(ctx.doc, Some(ids)) {
-        let sect = sections.iter().find(|(end, _)| *end >= bi).map_or(&ctx.doc.last_section, |(_, s)| *s);
-        let number = if ctx.chains.even.contains(&id) { 2 } else { 1 };
+    let mut share = |id: u32, w: f32, h: f32, float: &Float, sect: &wordcraft_doc::SectionProps, even: bool| {
+        let number = if even || ctx.chains.even.contains(&id) { 2 } else { 1 };
         let page = crate::page::PageFrame { sect, margin_area: None, origin: (0.0, 0.0), number, mirror: ctx.mirror };
         sizes.insert(id, crate::floats::relative_size(&page, float, w, h));
+    };
+    for (id, w, h, float, bi) in shared_boxes(ctx.doc, Some(ids)) {
+        let sect = sections.iter().find(|(end, _)| *end >= bi).map_or(&ctx.doc.last_section, |(_, s)| *s);
+        share(id, w, h, float, sect, false);
+    }
+    let mut named = BTreeSet::new();
+    for (_, sect) in &sections {
+        for set in [sect.headers, sect.footers] {
+            for (part, even) in [(set.first, false), (set.default, false), (set.even, true)] {
+                let Some(part) = part.filter(|p| named.insert(*p)).and_then(|p| ctx.doc.parts.get(&p)) else { continue };
+                for b in &part.blocks {
+                    let Block::Para(p) = &**b else { continue };
+                    for (id, w, h, float) in p.objects.iter().filter_map(|o| shared_box(o, Some(ids))) {
+                        share(id, w, h, float, sect, even);
+                    }
+                }
+            }
+        }
     }
     sizes
 }
