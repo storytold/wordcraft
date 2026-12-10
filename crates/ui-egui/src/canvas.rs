@@ -34,7 +34,7 @@ mod balloons;
 mod caret;
 mod column_ruler;
 mod comment_mark;
-pub(crate) use comment_mark::select_pane_comment;
+pub(crate) use comment_mark::{go_to_anchor, select_pane_comment};
 pub(crate) mod context_menu;
 #[cfg(test)]
 pub(crate) use context_menu::issue_heading;
