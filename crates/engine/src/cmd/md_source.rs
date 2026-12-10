@@ -98,7 +98,10 @@ impl FileText {
         let max = u64::try_from(MAX_SOURCE_BYTES).unwrap_or(u64::MAX).saturating_add(1);
         let Ok(head) = crate::io::read_file_head(path, max) else { return Self::default() };
         let text = Self::from_bytes(&head);
-        if head.len() <= MAX_SOURCE_BYTES || text.front.is_some() || !opens_front_matter(&head) {
+        // A cut head may end partway through a longer line that starts like the closing one:
+        // only a line the head ends closes the front matter.
+        let closed = text.front.as_deref().is_some_and(|front| front.ends_with('\n'));
+        if head.len() <= MAX_SOURCE_BYTES || closed || !opens_front_matter(&head) {
             return text;
         }
         crate::io::read_file_head(path, u64::MAX).map(|bytes| Self::from_bytes(&bytes)).unwrap_or(text)
@@ -120,23 +123,30 @@ impl FileText {
     }
 }
 
-/// The front matter at the start of a Markdown file's `bytes`, which may be only its head, read
-/// as the file is: UTF-8 (a character the head cuts off left out), else the encoding it looks like.
+/// The front matter at the start of a Markdown file's `bytes`, which may be only its head.
 fn front_matter_of(bytes: &[u8]) -> Option<String> {
-    let text = match std::str::from_utf8(bytes) {
-        Ok(text) => std::borrow::Cow::Borrowed(text),
-        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&bytes[..e.valid_up_to()]),
-        Err(_) => std::borrow::Cow::Owned(crate::io::decode_text(bytes)),
-    };
+    let text = head_text(bytes);
     let front = wordcraft_formats::markdown::split_front_matter(&text).0;
     (!front.is_empty()).then(|| front.to_string())
 }
 
-/// Whether `bytes` start with the `---` line that opens front matter (after a byte order mark).
+/// A Markdown file's `bytes`, which may be only its head, read as the file is: UTF-8 (a
+/// character the head cuts off left out), else the encoding it looks like (UTF-16 and others).
+fn head_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => std::borrow::Cow::Borrowed(text),
+        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&bytes[..e.valid_up_to()]),
+        Err(_) => std::borrow::Cow::Owned(crate::io::decode_text(bytes)),
+    }
+}
+
+/// Whether `bytes`, read as the file is, start with the `---` line that opens front matter
+/// (after a byte order mark).
 #[cfg(not(target_arch = "wasm32"))]
 fn opens_front_matter(bytes: &[u8]) -> bool {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    bytes.split(|&b| b == b'\n').next().is_some_and(|line| line.trim_ascii_end() == b"---")
+    let text = head_text(bytes);
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    text.split('\n').next().is_some_and(|line| line.trim_end() == "---")
 }
 
 /// The kept text that stands for the document as it is, if one does: the latest first.

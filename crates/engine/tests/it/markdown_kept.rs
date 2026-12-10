@@ -192,3 +192,36 @@ fn a_comment_stays_put_after_a_body_that_starts_like_front_matter() {
     let (heading, keep, end) = (written.find("Heading").unwrap(), written.find("<!-- keep -->").unwrap(), written.find("Edited. End.").unwrap());
     assert!(heading < keep && keep < end, "{written}");
 }
+
+#[test]
+fn a_line_that_only_starts_like_the_closing_one_at_the_end_of_the_head_does_not_close_it() {
+    // The head read for the view ends just after the `---` of `---suffix`, inside the front matter.
+    let start = "---\nnotes: \"";
+    let pad = "A long line of notes for other tools.\n".repeat(2 * 1024 * 1024 / 30);
+    let pad = &pad[..2 * 1024 * 1024 - 3 - start.len()];
+    let front = format!("{start}{pad}\n---suffix\nend\"\n---\n");
+    let file = Scratch::new(format!("{front}\nBody.\n"));
+    let mut s = file.open();
+    assert!(!body_text(&s).contains("suffix"), "front matter is not document text");
+    caret_at(&mut s, "Body.");
+    s.run("text.insert", &json!({"text": "Edited. "})).unwrap();
+    save(&mut s);
+    let written = file.read();
+    assert!(written.starts_with(&front) && written.contains("Edited. "), "{}", written.chars().take(200).collect::<String>());
+}
+
+#[test]
+fn front_matter_longer_than_the_view_takes_is_kept_in_a_utf16_file() {
+    let front = format!("---\nnotes: |\n{}---\n", "  A long line of notes for other tools.\n".repeat(2 * 1024 * 1024 / 60));
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(format!("{front}\nBody.\n").encode_utf16().flat_map(u16::to_le_bytes));
+    let file = Scratch::new(bytes);
+    let mut s = file.open();
+    assert!(!body_text(&s).contains("notes"), "front matter is not document text");
+    caret_at(&mut s, "Body.");
+    s.run("text.insert", &json!({"text": "Edited. "})).unwrap();
+    save(&mut s);
+    let written = file.read();
+    let written = written.trim_start_matches('\u{FEFF}');
+    assert!(written.starts_with(&front) && written.contains("Edited. "), "{}", written.chars().take(200).collect::<String>());
+}
