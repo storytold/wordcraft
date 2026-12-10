@@ -88,28 +88,47 @@ pub(super) fn reply(s: &mut Session, v: &Value) -> CmdResult {
 fn anchor_reply(s: &mut Session, parent: u32, id: u32) -> Result<(), CmdError> {
     let props = Default::default();
     let width = wordcraft_doc::para::OBJ.len_utf8();
+    // Find both of the parent's markers first: a comment over several paragraphs keeps them in
+    // different ones.
+    let mut start: Option<Pos> = None;
+    let mut end: Option<Pos> = None;
     let stories: Vec<StoryRef> = s.doc.shown_stories();
-    for story in stories {
+    'find: for story in stories {
         for path in s.doc.para_paths(story) {
             let Some(para) = s.doc.para(story, &path) else { continue };
-            let mut start = None;
-            let mut end = None;
             for o in para.object_offsets() {
                 match para.object_at(o) {
-                    Some(InlineObject::CommentStart { id: x }) if *x == parent && start.is_none() => start = Some(o),
-                    Some(InlineObject::CommentEnd { id: x }) if *x == parent && end.is_none() => end = Some(o),
+                    Some(InlineObject::CommentStart { id: x }) if *x == parent && start.is_none() => {
+                        start = Some(Pos { story, path: path.clone(), off: o + width });
+                    }
+                    Some(InlineObject::CommentEnd { id: x }) if *x == parent && end.is_none() => {
+                        end = Some(Pos { story, path: path.clone(), off: o + width });
+                    }
                     _ => {}
                 }
             }
-            // The end first: inserting it can't move a start marker that sits before it.
-            if let Some(o) = end {
-                s.doc.insert_object(&Pos { story, path: path.clone(), off: o + width }, InlineObject::CommentEnd { id }, &props)?;
+            if start.is_some() && end.is_some() {
+                break 'find;
             }
-            if let Some(o) = start {
-                s.doc.insert_object(&Pos { story, path: path.clone(), off: o + width }, InlineObject::CommentStart { id }, &props)?;
-            }
-            if start.is_some() || end.is_some() {
-                return Ok(());
+        }
+    }
+    let mut marks: Vec<(Pos, InlineObject)> = Vec::new();
+    if let Some(at) = end {
+        marks.push((at, InlineObject::CommentEnd { id }));
+    }
+    if let Some(at) = start {
+        marks.push((at, InlineObject::CommentStart { id }));
+    }
+    // In one paragraph the later position goes first, so the first insertion can't move the second.
+    if marks.len() == 2 && marks[0].0.story == marks[1].0.story && marks[0].0.path == marks[1].0.path && marks[0].0.off < marks[1].0.off {
+        marks.swap(0, 1);
+    }
+    for (at, object) in marks {
+        s.doc.insert_object(&at, object, &props)?;
+        // Keep the caret or selection on the text it was on: the marker went in before it.
+        for pt in [&mut s.sel.anchor, &mut s.sel.focus] {
+            if pt.story == at.story && pt.path == at.path && pt.off >= at.off {
+                pt.off += width;
             }
         }
     }
