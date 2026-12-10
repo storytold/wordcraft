@@ -435,6 +435,12 @@ fn preview_unused_styles(s: &mut Session, _v: &Value) -> CmdResult {
 }
 
 fn clean_unused_styles(s: &mut Session, v: &Value) -> CmdResult {
+    // Deleting a style is a formatting change. Formatting-only protection stores mode `none`,
+    // where the session's post-check is disabled, so the command must refuse it up front; the
+    // read-only preview stays available (#10127 review).
+    if crate::cmd::protect::enforced(&s.doc) && s.doc.settings.protect_formatting {
+        return Err(CmdError::Disabled("formatting is restricted: stop protection before cleaning unused styles".into()));
+    }
     // Dispatch forwards whatever params it got. An array such as `[{"delete":["GhostA"]}]` has
     // no `keep`/`delete` keys, so `v.get` below would see neither and plan an unrestricted cleanup
     // that deletes every candidate. Require an object so only `{}` means "clean everything".
@@ -1213,5 +1219,22 @@ mod tests {
         for i in 0..64 {
             assert!(s.doc.styles.get(&format!("Ghost{i}")).is_none(), "ghost {i} survived bulk removal");
         }
+    }
+
+    #[test]
+    fn formatting_only_protection_blocks_cleanup_but_keeps_the_preview() {
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("Ghost", "Ghost", StyleKind::Paragraph));
+        s.run("review.restrict", &json!({"mode": "none", "formatting": true})).unwrap();
+
+        let preview = s.run("tools.previewUnusedStyles", &json!({})).unwrap();
+        assert!(
+            preview["candidates"].as_array().unwrap().iter().any(|c| c["id"] == "Ghost"),
+            "the read-only preview still lists the candidate: {preview}"
+        );
+
+        let err = s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap_err().to_string();
+        assert!(err.contains("formatting is restricted"), "{err}");
+        assert!(s.doc.styles.get("Ghost").is_some(), "the style was not deleted");
     }
 }
