@@ -3504,3 +3504,18 @@ fn language_document_scope_is_refused_under_protection() {
         assert!(s.prefs.detect_language, "{mode}: the detect preference is untouched");
     }
 }
+
+/// #5861: Verifies that Op::Del preserves another author's existing deletion revision.
+#[test]
+fn compare_word_diff_put_del_preserves_existing_deletion_author() {
+    let mut orig = Document::from_text("keep gone changed");
+    orig.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Delete, author: "Alice".into(), date: "2026-11-11T00:00:00Z".into(), move_name: None, date_utc: None });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(5, 10, &|c| c.del = Some(0));
+    }
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"text": "keep revised"})).unwrap();
+    let p = s.doc.body[0].as_para().unwrap();
+    let gone = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("gone")).unwrap();
+    assert_eq!(gone.1.del, Some(0));
+}
