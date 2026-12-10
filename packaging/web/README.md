@@ -71,7 +71,7 @@ Local test: `python3 -m http.server 8765` inside the folder, then open http://lo
   existing `allow` list. The example above becomes
   `allow="fullscreen; clipboard-read; clipboard-write; local-fonts"`.
   If the parent page sets a `local-fonts` directive in its `Permissions-Policy` response header,
-  include the WordCraft origin there too, for example
+  include both `self` and the WordCraft origin in its allowlist, for example
   `Permissions-Policy: local-fonts=(self "https://example.com")`.
   The default `self` policy allows same-origin frames.
   Local font import requires a secure context and a browser that supports `queryLocalFonts()`.
