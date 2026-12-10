@@ -218,7 +218,7 @@ fn with_eq<R>(s: &mut Session, at: &Pos, f: impl FnOnce(&mut Math, &mut bool) ->
     let r = f(&mut candidate, &mut next_display);
     // Materializing cached linear text alone deepens nothing: check only a changed tree.
     if candidate.nodes != *nodes_before {
-        check_nesting(&math.nodes, &candidate.nodes, at)?;
+        check_nesting(nodes_before, &candidate.nodes, at)?;
     }
     let new_linear = if candidate.linear { plain(&candidate.nodes) } else { to_linear(&candidate.nodes) };
     let content_changed = candidate.nodes != *nodes_before || candidate.linear != linear_mode_before;
@@ -392,9 +392,11 @@ fn type_text(s: &mut Session, v: &Value) -> CmdResult {
                     pos = p;
                     changed = true;
                 }
-                // As in Word, `\int` + Space leaves ∫ waiting for its limits: `_a^b` and then
-                // Space, or Space alone, builds the operator (#4917).
-                let waits = changed && c == ' ' && me::nary_before(&math.nodes, &pos);
+                // As in Word, a Space that finishes a `\name` only replaces it. `\int` + Space leaves
+                // ∫ waiting for its limits: `_a^b` and then Space, or Space alone, builds the
+                // operator (#4917). `\sqrt` + Space gives √ to type the radicand after, not an empty
+                // radical (#4255).
+                let waits = changed && c == ' ';
                 // Only an operator this build-up makes takes the caret: one already there (from
                 // the gallery, say) keeps it after it.
                 let built_before = me::nary_node_before(&math.nodes, &pos);
@@ -411,7 +413,8 @@ fn type_text(s: &mut Session, v: &Value) -> CmdResult {
             } else if !style.nor && !latex && !c.is_alphanumeric() {
                 // Word corrects `\name` on any character that can't continue it (`\int_`,
                 // `\alpha+`), keeps that character and builds nothing up yet. LaTeX input keeps
-                // its commands (`\sqrt{`).
+                // its commands (`\sqrt{`). The `\` of a next name finishes the one before
+                // (`\alpha\beta`, #4255).
                 if let Some(p) = me::autocorrect(&mut math.nodes, &pos) {
                     pos = p;
                     transformed = true;
@@ -527,10 +530,7 @@ fn move_caret(s: &mut Session, v: &Value) -> CmdResult {
         }
         pos = candidate_pos;
         if changed && candidate != before {
-            let Some(InlineObject::Equation { math, .. }) = s.doc.para_at(&m.at).and_then(|p| p.object_at(m.at.off)) else {
-                return Err(CmdError::Failed("no equation there".into()));
-            };
-            check_nesting(&math.nodes, &candidate, &m.at)?;
+            check_nesting(&before, &candidate, &m.at)?;
             // `equation.move` is a pure command, so record the edit here.
             s.checkpoint("Build Up");
             let (_, effect) = with_eq(s, &m.at, |math, _| math.nodes = candidate.clone())?;

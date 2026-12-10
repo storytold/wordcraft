@@ -1545,3 +1545,20 @@ fn shift_enter_breaks_the_line_and_enter_starts_a_paragraph() {
         assert_eq!(paragraphs(&h), start + 1, "table {in_table}: Enter starts a paragraph");
     }
 }
+
+/// #10307: Ctrl+Space clears direct character formatting on Windows instead of being swallowed by
+/// the canvas's momentary Zoom In (`Cmd+Space`).
+#[test]
+fn ctrl_space_clears_formatting_on_windows() {
+    let mut h = app_harness(new_app());
+    craft::ui::testing::windows::set_os(&h.ctx, craft::host::target::Os::Windows);
+    crate::test_harness::frames(&mut h, 2);
+    batch_frame(&mut h, vec![egui::Event::Text("hello".into())]);
+    run(&mut h, "select.all", json!({}));
+    run(&mut h, "format.bold", json!({}));
+    assert!(is_bold(&mut h), "bold before Ctrl+Space");
+    let mods = Modifiers::CTRL | Modifiers::COMMAND;
+    batch_frame(&mut h, vec![key_event(Key::Space, true, mods), key_event(Key::Space, false, mods)]);
+    crate::test_harness::frames(&mut h, 2);
+    assert!(!is_bold(&mut h), "bold cleared after Ctrl+Space");
+}

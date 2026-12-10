@@ -582,7 +582,7 @@ mod tests {
         crate::test_fonts();
         let chr = CharProps { font: Some("Source Sans 3".into()), size: Some(12.0), ..Default::default() };
         let mut d = Document::new();
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let fields = FieldCtx::default();
         let env = ParaEnv {
             doc: &d,

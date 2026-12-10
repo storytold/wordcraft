@@ -4317,6 +4317,156 @@ fn drawing_ink_keeps_the_view_where_it_is() {
     assert!(a.canvas.scroll_to_caret, "typing still brings the caret into view");
 }
 
+/// #10223: Undo for one ink stroke keeps the drawing in view, even when its
+/// anchor and the text caret live on different pages.
+#[test]
+fn undoing_a_pen_stroke_keeps_the_view_but_undoing_text_reveals_the_caret() {
+    let mut a = typed();
+    a.run("text.newParagraph", json!({})).unwrap();
+    a.run("insert.pageBreak", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Drawing page"})).unwrap();
+    a.run("caret.set", json!({"pos": {"story": "body", "path": [0], "off": 1}})).unwrap();
+    let caret = a.session.sel.clone();
+    for y in [300, 400] {
+        a.run("draw.stroke", json!({"page": 1, "points": [[100, y], [200, y + 20]], "tool": "pen"})).unwrap();
+    }
+    let objects = |a: &WordApp| a.session.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.objects.len()).sum::<usize>();
+    assert_eq!(objects(&a), 2);
+    a.canvas.scroll_to_caret = false;
+    a.run("edit.undo", json!({})).unwrap();
+    assert_eq!(objects(&a), 1, "one Undo removes exactly one stroke");
+    assert_eq!(a.session.sel, caret);
+    assert!(!a.canvas.scroll_to_caret, "stroke Undo must not reveal the off-page text caret");
+
+    let before = body_text(&a);
+    a.run("text.insert", json!({"text": "x"})).unwrap();
+    assert_ne!(body_text(&a), before);
+    a.canvas.scroll_to_caret = false;
+    a.run("edit.undo", json!({})).unwrap();
+    assert_eq!(body_text(&a), before);
+    assert_eq!(objects(&a), 1);
+    assert!(a.canvas.scroll_to_caret, "ordinary text Undo still requests caret reveal");
+
+    a.canvas.scroll_to_caret = false;
+    a.run("edit.redo", json!({})).unwrap();
+    assert_ne!(body_text(&a), before);
+    assert_eq!(objects(&a), 1);
+    assert!(a.canvas.scroll_to_caret, "ordinary text Redo still requests caret reveal");
+    a.run("edit.undo", json!({})).unwrap();
+
+    // The first stroke is still the newest edit. Clicking into page two moves the
+    // selection without adding a history step, so Undo restores the page-one caret.
+    let depth = a.session.undo_depth();
+    a.run("caret.set", json!({"page": 1, "x": 95, "y": 83})).unwrap();
+    let page = a.session.layout().caret_on(&a.session.sel.focus, a.session.page_hint).unwrap().page;
+    assert_eq!(page, 1);
+    assert_ne!(a.session.sel, caret);
+    assert_eq!(a.session.undo_depth(), depth);
+    a.canvas.scroll_to_caret = false;
+    a.run("edit.undo", json!({})).unwrap();
+    assert_eq!(objects(&a), 0, "Undo removes the remaining stroke");
+    assert_eq!(a.session.sel, caret);
+    let page = a.session.layout().caret_on(&a.session.sel.focus, a.session.page_hint).unwrap().page;
+    assert_eq!(page, 0);
+    assert!(a.canvas.scroll_to_caret, "stroke Undo must reveal a restored caret that moved");
+
+    let before = body_text(&a);
+    a.run("text.insert", json!({"text": "x"})).unwrap();
+    a.run("draw.stroke", json!({"page": 1, "points": [[100, 300], [200, 320]], "tool": "pen"})).unwrap();
+    assert_eq!(objects(&a), 1);
+    a.canvas.scroll_to_caret = false;
+    let result = a.run("edit.undoTo", json!({"count": 2})).unwrap();
+    assert_eq!(result["undone"], 2);
+    assert_eq!(objects(&a), 0);
+    assert_eq!(body_text(&a), before);
+    assert_eq!(a.session.sel, caret);
+    assert!(a.canvas.scroll_to_caret, "a mixed Undo-list action still requests caret reveal");
+}
+
+/// A float anchored on page one shifts the caret's byte offset on page two when both
+/// pages share a paragraph. History follows the caret only when its text position changes.
+#[test]
+fn single_stroke_history_compares_caret_positions_across_a_shared_paragraph() {
+    use egui::{Event, Key, Modifiers, PointerButton, vec2};
+    use wordcraft_doc::para::OBJ;
+
+    for move_caret in [false, true] {
+        let mut a = app();
+        a.ui.animations = crate::theme::Animations::Off;
+        a.run("text.insert", json!({"text": "First page"})).unwrap();
+        a.run("layout.break", json!({"kind": "page"})).unwrap();
+        a.run("text.insert", json!({"text": "The same paragraph ends here"})).unwrap();
+        assert_eq!(a.session.doc.body.len(), 1);
+        let saved = a.session.sel.clone();
+        assert_eq!(a.session.layout().caret(&saved.focus).unwrap().page, 1);
+        a.run("draw.pen", json!({})).unwrap();
+
+        let mut h = crate::test_harness::builder().with_size(vec2(1100.0, 750.0)).build_eframe(|_| a);
+        h.run_steps(6);
+        let ctx = h.ctx.clone();
+        h.state_mut().canvas.focus_page(&ctx);
+        h.state_mut().canvas.view.offset.1 = 0.0;
+        h.run_steps(6);
+
+        let start = canvas::page_to_screen(h.state_mut(), 0, 120.0, 255.0).unwrap();
+        let end = start + vec2(100.0, 20.0);
+        assert!(h.state().canvas.canvas_rect().unwrap().contains(end));
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.event(Event::PointerMoved(start));
+        h.step();
+        h.event(button(start, true));
+        h.step();
+        h.event(Event::PointerMoved(end));
+        h.step();
+        h.event(button(end, false));
+        h.run_steps(6);
+
+        let shifted = h.state().session.sel.focus.clone();
+        assert_eq!(shifted.path, saved.focus.path);
+        assert_eq!(shifted.off, saved.focus.off + OBJ.len_utf8());
+        assert_eq!(h.state_mut().session.layout().caret(&shifted).unwrap().page, 1);
+        assert_eq!(h.state().session.doc.para_at(&shifted).unwrap().objects.len(), 1);
+
+        if move_caret {
+            // This byte offset equals the old offset, but points to earlier text
+            // in the document that still has the stroke object.
+            h.state_mut().run("caret.set", json!({"pos": saved.focus})).unwrap();
+            assert_eq!(h.state().session.sel, saved);
+            assert_eq!(h.state_mut().session.layout().caret(&saved.focus).unwrap().page, 1);
+            h.run_steps(6);
+            h.state_mut().canvas.view.offset.1 = 0.0;
+            h.run_steps(6);
+        }
+
+        let redo_selection = h.state().session.sel.clone();
+        for (id, params, selection, objects) in
+            [("edit.undo", json!({}), &saved, 0), ("edit.redo", json!({}), &redo_selection, 1), ("edit.undoTo", json!({"count": 1}), &saved, 0)]
+        {
+            h.state_mut().canvas.view.offset.1 = 0.0;
+            h.run_steps(6);
+            let before = h.state().canvas.view.offset.1;
+            assert!(before.abs() < 1.0, "{id}: the viewport starts on page one");
+            if id == "edit.undo" {
+                press(&mut h, Key::Z, Modifiers::COMMAND);
+            } else {
+                let result = h.state_mut().run(id, params).unwrap();
+                if id == "edit.undoTo" {
+                    assert_eq!(result["undone"], 1);
+                }
+            }
+            h.run_steps(8);
+            assert_eq!(&h.state().session.sel, selection, "{id}: restores the stored selection");
+            assert_eq!(h.state().session.doc.para_at(&selection.focus).unwrap().objects.len(), objects, "{id}: exactly one stroke changes");
+            let scroll = h.state().canvas.view.offset.1 - before;
+            if move_caret {
+                assert!(scroll > 100.0, "{id}: reveal the restored caret after a real move: {scroll}");
+            } else {
+                assert!(scroll.abs() < 1.0, "{id}: stay on the drawing despite the changed offset: {scroll}");
+            }
+        }
+    }
+}
+
 /// #3864: Save (Ctrl+S, the Save button) jumped the view back to the caret, pages away from
 /// where the user was reading. Saving, exporting, printing and the document's properties move
 /// neither the caret nor the text, so the view stays, as in Word; opening another document
@@ -4691,6 +4841,217 @@ fn touchpad_and_mouse_scroll_speed_scaling_and_preferences() {
     restored.apply_prefs(a.prefs());
     assert_eq!(restored.ui.touchpad_scroll_speed, ScrollSpeed::Fast);
     assert_eq!(restored.ui.scroll_speed, ScrollSpeed::Fast);
+}
+
+/// #5580: selecting font or font size from the ribbon returns keyboard focus to the document
+/// and preserves pending formatting for immediate typing.
+#[test]
+fn ribbon_font_and_size_return_focus_and_preserve_typing_font() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, Queryable};
+
+    let mut a = typed();
+    a.run("format.font", json!({"name": "Recent Font Alpha"})).unwrap();
+    a.run("format.font", json!({"name": "Recent Font Beta"})).unwrap();
+    let end = a.session.doc.end_of(wordcraft_doc::StoryRef::Body);
+    a.run("caret.set", json!({"pos": end})).unwrap();
+
+    let catalog = craft::font_manager::Catalog::global();
+    catalog.scan_in_background();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !catalog.is_ready() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(catalog.is_ready(), "font catalog finished scanning");
+
+    let mut h = harness(a);
+    h.run_steps(6);
+
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+
+    // Pick "Recent Font Alpha" from the font combo via the ribbon UI
+    h.get(By::new().role(Role::TextInput).value("Recent Font Beta")).focus();
+    h.step();
+    assert!(!h.state().canvas.focused(&h.ctx), "the font box took keyboard focus");
+
+    h.event(key(egui::Key::A, egui::Modifiers::COMMAND));
+    h.step();
+    h.event(egui::Event::Text("Recent Font Alpha".into()));
+    h.step();
+    h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.run_steps(3);
+
+    // Font combo in home.rs dispatched through run_from_ribbon:
+    assert!(h.state().canvas.focused(&h.ctx), "picking a font from the ribbon returns focus to the document");
+    assert_eq!(h.state().session.pending.as_ref().and_then(|p| p.font.as_deref()), Some("Recent Font Alpha"));
+
+    // Pick a new size from the size combo via the ribbon UI
+    let size = h
+        .state_mut()
+        .session
+        .run("format.state", &json!({}))
+        .unwrap()
+        .get("size")
+        .and_then(Value::as_f64)
+        .map(|s| if s.fract() == 0.0 { format!("{s:.0}") } else { format!("{s}") })
+        .expect("format.state reports a size");
+    h.get(By::new().role(Role::TextInput).value(&size)).focus();
+    h.step();
+    assert!(!h.state().canvas.focused(&h.ctx), "the font size box took keyboard focus");
+
+    h.event(key(egui::Key::A, egui::Modifiers::COMMAND));
+    h.step();
+    h.event(egui::Event::Text("18".into()));
+    h.step();
+    h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.run_steps(3);
+
+    assert!(h.state().canvas.focused(&h.ctx), "committing font size returns focus to the document");
+    assert_eq!(h.state().session.pending.as_ref().and_then(|p| p.size), Some(18.0));
+
+    // Clicking where the caret already rests keeps pending font and size (#5580)
+    let before_pos = h.state().session.sel.focus.clone();
+    let (caret_pos, height) = canvas::caret_screen(h.state_mut()).expect("caret is on screen");
+    let at = caret_pos + egui::vec2(0.0, height / 2.0);
+    h.event(egui::Event::PointerMoved(at));
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(3);
+
+    assert_eq!(h.state().session.sel.focus, before_pos, "caret remains in place after click");
+    assert_eq!(h.state().session.pending.as_ref().and_then(|p| p.font.as_deref()), Some("Recent Font Alpha"));
+    assert_eq!(h.state().session.pending.as_ref().and_then(|p| p.size), Some(18.0));
+
+    // Typing immediately inherits both font and size across the whole inserted run
+    h.state_mut().run("text.insert", json!({"text": " extra"})).unwrap();
+    let p = h.state().session.doc.para_at(&wordcraft_doc::Pos::body(0, 0)).unwrap();
+    let base_len = UNSAVED.len();
+    for i in base_len..p.len() {
+        assert_eq!(p.props_of_char(i).font.as_deref(), Some("Recent Font Alpha"), "char at {i} has font");
+        assert_eq!(p.props_of_char(i).size, Some(18.0), "char at {i} has size");
+    }
+}
+
+/// Stepping Font Size or Font in the ribbon with arrow keys or mouse wheel updates formatting
+/// across repeated steps without returning focus to the page until committed with Enter or picked.
+#[test]
+fn ribbon_font_and_size_stepping_keeps_focus_until_committed() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, Queryable};
+
+    let mut a = typed();
+    a.run("format.font", json!({"name": "Recent Font Alpha"})).unwrap();
+    a.run("format.font", json!({"name": "Recent Font Beta"})).unwrap();
+    let end = a.session.doc.end_of(wordcraft_doc::StoryRef::Body);
+    a.run("caret.set", json!({"pos": end})).unwrap();
+
+    let catalog = craft::font_manager::Catalog::global();
+    catalog.scan_in_background();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !catalog.is_ready() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(catalog.is_ready(), "font catalog finished scanning");
+
+    let mut h = harness(a);
+    h.run_steps(6);
+
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let fmt_size = |s: f64| if s.fract() == 0.0 { format!("{s:.0}") } else { format!("{s}") };
+    let current_size = |h: &mut egui_kittest::Harness<'static, WordApp>| {
+        h.state_mut().session.run("format.state", &json!({})).unwrap().get("size").and_then(Value::as_f64).expect("format.state reports a size")
+    };
+    let current_font = |h: &mut egui_kittest::Harness<'static, WordApp>| {
+        h.state_mut()
+            .session
+            .run("format.state", &json!({}))
+            .unwrap()
+            .get("font")
+            .and_then(Value::as_str)
+            .expect("format.state reports a font")
+            .to_owned()
+    };
+
+    // 1. Font Size: repeated Down arrows step size while keeping focus in the box
+    let initial_size = current_size(&mut h);
+    let initial_text = fmt_size(initial_size);
+    let size_node = h.get(By::new().role(Role::TextInput).value(initial_text.as_str()));
+    let size_center = size_node.rect().center();
+    size_node.focus();
+    h.step();
+    assert!(!h.state().canvas.focused(&h.ctx), "font size box took keyboard focus");
+
+    h.event(key(egui::Key::ArrowDown, egui::Modifiers::NONE));
+    h.run_steps(3);
+    let step1 = current_size(&mut h);
+    assert_ne!(step1, initial_size, "first Down arrow stepped font size");
+    assert!(!h.state().canvas.focused(&h.ctx), "first Down arrow keeps focus in font size box");
+
+    h.event(key(egui::Key::ArrowDown, egui::Modifiers::NONE));
+    h.run_steps(3);
+    let step2 = current_size(&mut h);
+    assert_ne!(step2, step1, "second Down arrow continues stepping font size");
+    assert!(!h.state().canvas.focused(&h.ctx), "second Down arrow keeps focus in font size box");
+
+    // 2. Font Size: mouse wheel over the box continues stepping without returning focus to page
+    let wheel = || egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    h.event(egui::Event::PointerMoved(size_center));
+    h.step();
+    h.event(wheel());
+    h.run_steps(3);
+    let step3 = current_size(&mut h);
+    assert_ne!(step3, step2, "wheel notch stepped font size");
+    assert!(!h.state().canvas.focused(&h.ctx), "wheel step keeps focus in font size box");
+
+    // Enter commits focus back to the document even after stepping
+    h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.run_steps(3);
+    assert!(h.state().canvas.focused(&h.ctx), "Enter in font size box returns focus to the document");
+
+    // 3. Font Size: Tab blur after editing moves focus onward rather than stealing it to page
+    h.get(By::new().role(Role::TextInput).value(&fmt_size(step3))).focus();
+    h.step();
+    h.event(key(egui::Key::A, egui::Modifiers::COMMAND));
+    h.step();
+    h.event(egui::Event::Text("15".into()));
+    h.step();
+    h.event(key(egui::Key::Tab, egui::Modifiers::NONE));
+    h.run_steps(3);
+    assert_eq!(current_size(&mut h), 15.0, "Tab blur commits typed font size");
+    assert!(!h.state().canvas.focused(&h.ctx), "Tab from font size box must not steal focus back to document");
+
+    // 4. Font Size: picking from the dropdown returns focus to the document
+    h.get(By::new().role(Role::TextInput).value("15")).focus();
+    h.step();
+    h.event(key(egui::Key::ArrowDown, egui::Modifiers::ALT));
+    h.run_steps(4);
+    h.get_by_label("24").click();
+    h.run_steps(4);
+    assert_eq!(current_size(&mut h), 24.0, "dropdown pick applies selected font size");
+    assert!(h.state().canvas.focused(&h.ctx), "picking a size from dropdown returns focus to the document");
+
+    // 5. Font box: arrow stepping keeps focus in Font box until Enter
+    let initial_font = current_font(&mut h);
+    h.get(By::new().role(Role::TextInput).value(&initial_font)).focus();
+    h.step();
+    assert!(!h.state().canvas.focused(&h.ctx), "font box took keyboard focus");
+
+    h.event(key(egui::Key::ArrowUp, egui::Modifiers::NONE));
+    h.run_steps(3);
+    let font1 = current_font(&mut h);
+    assert_ne!(font1, initial_font, "first arrow key stepped font");
+    assert!(!h.state().canvas.focused(&h.ctx), "arrow step keeps focus in font box");
+
+    h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.run_steps(3);
+    assert!(h.state().canvas.focused(&h.ctx), "Enter in font box returns focus to the document");
 }
 
 /// #7069: AutoSave doesn't write over a file another program changed after it was saved here: it
