@@ -108,7 +108,15 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
                 }
                 let text = p.shown_text();
                 if depth == 0 {
-                    line.push_str(&text.replace('\n', "\r\n").replace(['\u{000C}', '\u{000E}'], ""));
+                    // The shared flow model turns a form feed into a paragraph boundary with
+                    // `page_break`, so write the break back where the text importer can read it.
+                    // A column break stays in the paragraph's text: keep it too, or the words on
+                    // either side would be glued together on the next open (#9695).
+                    let text = text.replace('\n', "\r\n");
+                    if p.page_break && !text.contains('\u{000C}') {
+                        line.push('\u{000C}');
+                    }
+                    line.push_str(&text);
                 } else {
                     line.push_str(&text.replace('\u{000C}', ""));
                 }
@@ -197,6 +205,18 @@ mod tests {
         assert_eq!(doc.body[1].as_para().map(|p| p.text.as_str()), Some(second.as_str()));
         assert_eq!(doc.body[2].as_para().map(|p| p.text.as_str()), Some("F"));
         assert_eq!(doc.last_section, page);
+    }
+
+    #[test]
+    fn txt_export_keeps_page_and_column_breaks_in_body_text() {
+        let doc = import(b"A\x0CB\nC\x0ED");
+        let out = String::from_utf8(export(&doc)).unwrap();
+        assert!(out.contains('\u{000C}'), "the page break must be written back: {out:?}");
+        assert!(out.contains('\u{000E}'), "the column break must be written back: {out:?}");
+        let reopened = import(out.as_bytes());
+        let texts: Vec<&str> = reopened.body.iter().filter_map(|b| b.as_para().map(|p| p.text.as_str())).collect();
+        assert!(texts.iter().any(|t| t.contains('\u{000C}')), "reopening keeps the page break in the text");
+        assert!(texts.iter().any(|t| t.contains('\u{000E}')), "reopening keeps the column break in the text");
     }
 
     #[test]
