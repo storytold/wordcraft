@@ -131,11 +131,9 @@ fn cli_text_includes_a_linked_story_once_if_a_header_box_is_visible() {
     let header = doc.add_part(PartKind::Header, vec![text_block("Header")]);
     doc.last_section.headers.default = Some(header);
     let header = StoryRef::Part(header);
-    for (text, head_hidden, follower_hidden) in [
-        ("Reachable from follower", true, false),
-        ("Reachable from both", false, false),
-        ("Entirely hidden chain", true, true),
-    ] {
+    for (text, head_hidden, follower_hidden) in
+        [("Reachable from follower", true, false), ("Reachable from both", false, false), ("Entirely hidden chain", true, true)]
+    {
         let head_props = CharProps { hidden: head_hidden.then_some(true), ..Default::default() };
         let follower_props = CharProps { hidden: follower_hidden.then_some(true), ..Default::default() };
         let head = append_box(&mut doc, header, Path::top(0), text, &head_props);
