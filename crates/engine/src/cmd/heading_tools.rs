@@ -1091,7 +1091,10 @@ fn remap_removed_position(mut pos: Pos, story: StoryRef, removed: &[(Path, usize
     if pos.story != story {
         return pos;
     }
-    for (path, start, end) in removed {
+    // `removed` holds original-offset ranges. Apply them from the end so each shift uses the
+    // original offsets of the range being applied; going forward would compare an already-shifted
+    // offset against a later range's original start (#10126 review).
+    for (path, start, end) in removed.iter().rev() {
         if &pos.path == path {
             if pos.off > *end {
                 pos.off -= end - start;
@@ -2132,5 +2135,26 @@ mod tests {
         assert_eq!(r["cleaned"], json!(1), "{r}");
         assert_eq!(s.sel.focus.off, 2, "the caret follows the text backwards over the removed prefix");
         assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().text, "Scope text", "the author's own insertion is physically removed");
+    }
+
+    #[test]
+    fn split_own_insertion_ranges_remap_both_endpoints_from_the_end() {
+        // Two runs of the author's own insertion are removed: [0,1) and [1,4), both using
+        // original offsets. An endpoint just after the prefix must land at byte 0, not byte 1:
+        // applying the ranges forward would compare an already-shifted offset to the next range's
+        // original start (#10126 review).
+        let path = Path::top(0);
+        let removed = vec![(path.clone(), 0, 1), (path.clone(), 1, 4)];
+        for off in [4, 5, 6] {
+            let pos = Pos::new(StoryRef::Body, path.clone(), off);
+            let mapped = super::remap_removed_position(pos, StoryRef::Body, &removed);
+            assert_eq!(mapped.off, off - 4, "byte {off} crosses both removed runs");
+        }
+        let inside = super::remap_removed_position(
+            Pos::new(StoryRef::Body, path.clone(), 2), StoryRef::Body, &removed);
+        assert_eq!(inside.off, 0, "an endpoint inside the second run lands at its start");
+        let other = super::remap_removed_position(
+            Pos::new(StoryRef::Body, Path::top(1), 4), StoryRef::Body, &removed);
+        assert_eq!(other.off, 4, "another paragraph is untouched");
     }
 }
