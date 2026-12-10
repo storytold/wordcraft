@@ -1175,6 +1175,121 @@ fn turned_cell_text_exports_as_text() {
 }
 
 #[test]
+fn pdf_links_follow_both_turns_of_table_cell_text() {
+    use hayro_syntax::object::{Array, Dict, Name, Object, String as PdfString};
+    use wordcraft_doc::props::{HeightRule, TextDirection};
+
+    let link = |text: &str, target: &str| para_block(Paragraph::with_text(text, CharProps { link: Some(target.into()), ..Default::default() }));
+    let mut table = Table::new(1, 3, 348.0);
+    let row = &mut table.rows[0];
+    row.props.height = Some(128.0);
+    row.props.height_rule = HeightRule::Exact;
+    let cells = [
+        (TextDirection::Horizontal, "https://example.invalid/level", "#LevelMark"),
+        (TextDirection::Up, "https://example.invalid/keel", "#KeelMark"),
+        (TextDirection::Down, "https://example.invalid/spire", "#SpireMark"),
+    ];
+    let mut destination = Paragraph::with_text("Bookmark destination", CharProps::default());
+    for (cell, (direction, url, target)) in row.cells.iter_mut().zip(cells) {
+        cell.props.text_direction = direction;
+        cell.blocks = vec![link("Open the site", url), link("Bookmark", target)];
+        if direction == TextDirection::Down {
+            cell.blocks.push(link("Missing bookmark", "#Missing"));
+            cell.blocks.push(link("Disallowed file URI", "file:///excluded"));
+        }
+        destination.insert_object(0, InlineObject::BookmarkStart { name: target[1..].into() }, &CharProps::default()).unwrap();
+    }
+    let body_url = "https://example.invalid/body";
+    let mut doc = Document::new();
+    doc.body = vec![link("Open the body site", body_url), Arc::new(Block::Table(table)), para_block(destination)];
+
+    let opts = PdfOptions::default();
+    let lay = layout(&doc, &mut LayoutCache::new(), &opts.layout_options());
+    let [page] = lay.pages.as_slice() else { panic!("fixture should fit on one page") };
+    for tagged in [false, true] {
+        let bytes = export_layout(&doc, &lay, &PdfOptions { tagged, ..opts.clone() }).unwrap();
+        let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+        let raw = pdf.pages()[0].raw();
+        let annotations = raw.get::<Array>(b"Annots").unwrap();
+        let catalog = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+        let structure = catalog.get::<Dict>(b"StructTreeRoot");
+        assert_eq!(structure.is_some(), tagged);
+        let targets: Vec<_> =
+            annotations.iter::<Dict>().map(|a| String::from_utf8_lossy(a.get::<PdfString>(b"Contents").unwrap().as_ref()).into_owned()).collect();
+        assert_eq!(targets.len(), 1 + 2 * cells.len(), "tagged={tagged}: {targets:?}");
+
+        let check = |target: &str, cell: Option<usize>, direction: TextDirection| {
+            let annotation = annotations
+                .iter::<Dict>()
+                .find(|a| a.get::<PdfString>(b"Contents").is_some_and(|value| value.as_ref() == target.as_bytes()))
+                .unwrap_or_else(|| panic!("missing link to {target}"));
+            assert!(annotation.get::<Name>(b"Subtype").is_some_and(|name| name.as_str() == "Link"));
+            if target.starts_with('#') {
+                let dest = annotation.get::<Array>(b"Dest").unwrap();
+                assert_eq!(dest.raw_iter().next().unwrap().as_obj_ref().map(Into::into), raw.obj_id());
+            } else {
+                let uri = annotation.get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
+                assert_eq!(uri.as_ref(), target.as_bytes());
+            }
+            if let Some(structure) = &structure {
+                let parent = annotation.get::<i32>(b"StructParent").unwrap();
+                let tree = structure.get::<Dict>(b"ParentTree").unwrap();
+                let entries: Vec<_> = tree.get::<Array>(b"Nums").unwrap().iter::<Object>().collect();
+                let group = entries
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .find_map(|entry| match entry {
+                        [Object::Number(key), Object::Dict(group)] if key.as_i64() == i64::from(parent) => Some(group),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(group.get::<Name>(b"S").unwrap().as_ref(), b"Link");
+                let kids: Vec<_> = group.get::<Array>(b"K").unwrap().iter::<Object>().collect();
+                assert!(kids.iter().any(|kid| matches!(kid, Object::Number(_))), "{target} link is missing its marked content");
+                assert!(
+                    kids.iter().any(|kid| matches!(kid, Object::Dict(d)
+                        if d.get::<Name>(b"Type").is_some_and(|kind| kind.as_ref() == b"OBJR")
+                            && d.get::<Dict>(b"Obj").and_then(|obj| obj.obj_id()) == annotation.obj_id()
+                    )),
+                    "{target} tag is missing its own annotation reference"
+                );
+                if cell.is_some() {
+                    let paragraph = group.get::<Dict>(b"P").unwrap();
+                    let owner = paragraph.get::<Dict>(b"P").unwrap();
+                    assert_eq!(owner.get::<Name>(b"S").unwrap().as_ref(), b"TD");
+                }
+            } else {
+                assert!(annotation.get::<i32>(b"StructParent").is_none());
+            }
+            let [x0, y0, x1, y1]: [f32; 4] = annotation.get::<Array>(b"Rect").unwrap().iter::<f32>().collect::<Vec<_>>().try_into().unwrap();
+            assert!(x0 >= 0.0 && y0 >= 0.0 && x1 <= page.w && y1 <= page.h && x0 < x1 && y0 < y1, "{target}: {x0}, {y0}, {x1}, {y1}");
+            assert_eq!(y1 - y0 > x1 - x0, direction.is_turned(), "{target}");
+            if let Some(column) = cell {
+                let owner = page
+                    .items
+                    .iter()
+                    .find_map(|item| match item {
+                        Placed::Cell { rect, row: 0, cell, .. } if *cell == column => Some(rect),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(owner.expand(0.5).contains(wordcraft_geom::Point::new(x0, page.h - y1)), "{target} outside its cell");
+                assert!(owner.expand(0.5).contains(wordcraft_geom::Point::new(x1, page.h - y0)), "{target} outside its cell");
+            }
+        };
+        check(body_url, None, TextDirection::Horizontal);
+        for (column, (direction, url, target)) in cells.into_iter().enumerate() {
+            check(url, Some(column), direction);
+            check(target, Some(column), direction);
+        }
+    }
+    let print = export_layout(&doc, &lay, &PdfOptions { links: false, ..opts }).unwrap();
+    let print = hayro_syntax::Pdf::new(print).unwrap();
+    assert!(print.pages()[0].raw().get::<Array>(b"Annots").is_none());
+}
+
+#[test]
 fn inline_chart_is_a_figure_with_its_text_inside_it() {
     use wordcraft_doc::graphic::{Graphic, GraphicItem, GraphicKind, TextAlign};
     use wordcraft_doc::props::Rgb;

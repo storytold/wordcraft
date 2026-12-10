@@ -227,7 +227,7 @@ impl Exporter<'_> {
         }
     }
 
-    pub(super) fn link_rect(&mut self, face: &FaceRef, size: f32, glyphs: &[(u32, f32, f32)], link: &str) {
+    pub(super) fn link_rect(&mut self, face: &FaceRef, size: f32, glyphs: &[(u32, f32, f32)], link: &str, turn: Option<kurbo::Affine>) {
         let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) else { return };
         let adv = face.advance(last.0) as f32 * size / face.upem.max(1.0) as f32;
         let (x0, x1) = (first.1.min(last.1), first.1.max(last.1) + adv);
@@ -235,12 +235,23 @@ impl Exporter<'_> {
         if ![x0, x1, y0, y1].iter().all(|v| ok(*v)) || x0 >= x1 || y0 >= y1 {
             return;
         }
+        let (x0, y0, x1, y1) = if let Some(transform) = turn {
+            let rect = transform.transform_rect_bbox(kurbo::Rect::new(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1)));
+            let [x0, y0, x1, y1] = [rect.x0, rect.y0, rect.x1, rect.y1].map(|v| v as f32);
+            if ![x0, y0, x1, y1].into_iter().all(ok) || x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            (x0, y0, x1, y1)
+        } else {
+            (x0, y0, x1, y1)
+        };
         if self.link_target(link).is_none() {
             return;
         }
         let continues = self.links.last().is_some_and(|prev| prev.at == self.at && self.link_run_continues(prev.tag));
-        if let Some(prev) = self.links.last_mut()
-            && !prev.picture
+        if turn.is_none()
+            && let Some(prev) = self.links.last_mut()
+            && prev.merge_horizontal
             && prev.target == link
             && (prev.y0 - y0).abs() < 0.5
             && x0 - prev.x1 < size
@@ -252,7 +263,7 @@ impl Exporter<'_> {
             return;
         }
         if self.links.len() < 10_000 {
-            self.links.push(super::LinkRect { x0, y0, x1, y1, target: link.to_string(), picture: false, tag: None, at: self.at });
+            self.links.push(super::LinkRect { x0, y0, x1, y1, target: link.to_string(), merge_horizontal: turn.is_none(), tag: None, at: self.at });
             self.last_link = Some(self.links.len() - 1);
         }
     }

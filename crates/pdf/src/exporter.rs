@@ -35,8 +35,8 @@ pub(crate) struct LinkRect {
     pub(crate) x1: f32,
     pub(crate) y1: f32,
     pub(crate) target: String,
-    /// A picture has its own rectangle even if adjacent linked text uses the same address.
-    pub(crate) picture: bool,
+    /// Adjacent horizontal text can share a rectangle. Pictures and turned runs keep their own.
+    pub(crate) merge_horizontal: bool,
     /// `(para_idx, child_idx)` in `Exporter::tags` for this link's `Tag::Link` group.
     pub(crate) tag: Option<(usize, usize)>,
     /// Reading-order position ([`TagEntry::at`]) where this link was drawn.
@@ -281,14 +281,10 @@ impl Exporter<'_> {
     /// (structure entry `idx`), pictures and figures on their own, anything else an artifact.
     fn line_item(&mut self, s: &mut Surface, d: &Draw, idx: usize, story: StoryRef, path: &DocPath) {
         match d {
-            Draw::Glyphs { link: Some(_), .. } if self.opts.tagged && self.opts.links => {
-                self.last_link = None;
-                let id = s.start_tagged(ContentTag::Span(SpanTag::empty()));
-                self.draw(s, d);
-                s.end_tagged();
-                self.attach_para_link(idx, id);
+            Draw::Glyphs { .. } => self.draw_line_glyphs(s, d, idx, None),
+            Draw::Turned { items, .. } if self.opts.tagged && self.opts.links && items.iter().any(draw::has_linked_glyphs) => {
+                self.draw_tagged_turn(s, d, idx);
             }
-            Draw::Glyphs { .. } => self.draw_glyphs_item(s, d, Some(idx)),
             Draw::Turned { .. } => self.tagged(s, Role::Para(idx), None, |me, s| me.draw(s, d)),
             // A picture marked decorative: an artifact screen readers skip.
             Draw::Image { decorative: true, .. } => self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| me.draw(s, d)),
