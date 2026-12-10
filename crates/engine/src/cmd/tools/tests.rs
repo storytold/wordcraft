@@ -3585,3 +3585,24 @@ fn align_block_run_oversize_and_budget_fallbacks() {
     assert_eq!(pairs[6], super::RunPair::Ins(5));
     assert_eq!(pairs[1001], super::RunPair::Del(1000));
 }
+
+/// #5861: Verifies cheap token-bag alignment fallback when LCS budget is exhausted.
+#[test]
+fn align_block_run_exhausted_budget_pairs_via_cheap_bounded_fallback() {
+    let opts = CompareOptions::default();
+    let target_orig: String = (0..120u32).map(|k| char::from_u32(0x4E00 + (k % 30)).unwrap()).collect();
+    let mut target_rev = target_orig.clone();
+    target_rev.push('新');
+    let inserted_cjk: String = std::iter::repeat_n('界', 120).collect();
+
+    let old_blocks = vec![Arc::new(Block::Para(Paragraph::with_text(&target_orig, CharProps::default())))];
+    let new_blocks = vec![
+        Arc::new(Block::Para(Paragraph::with_text(&inserted_cjk, CharProps::default()))),
+        Arc::new(Block::Para(Paragraph::with_text(&target_rev, CharProps::default()))),
+    ];
+
+    let mut budget = 0u64;
+    let pairs = super::align_block_run(&old_blocks, &new_blocks, &opts, false, &mut budget);
+    assert_eq!(budget, 0);
+    assert_eq!(pairs, vec![super::RunPair::Ins(0), super::RunPair::Diff(0, 1)]);
+}

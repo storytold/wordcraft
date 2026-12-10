@@ -2215,6 +2215,8 @@ pub(super) enum RunPair {
 
 #[cfg_attr(not(test), allow(dead_code))]
 const MAX_RUN_ALIGN_CELLS: usize = 1_000_000;
+#[cfg_attr(not(test), allow(dead_code))]
+const MAX_CHEAP_ALIGN_CELLS: usize = 4_096;
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn section_incompatible(a: &Paragraph, b: &Paragraph, opts: &CompareOptions, plain_revised: bool) -> bool {
@@ -2243,7 +2245,7 @@ fn positional_fallback(n: usize, m: usize, old_b: &[Arc<Block>], new_b: &[Arc<Bl
 }
 
 /// Pairs blocks in an edited run between exact matches using bounded similarity DP,
-/// falling back to positional pairing when limits or budgets are exceeded.
+/// falling back to cheap token-bag overlap or positional pairing when limits are exceeded.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn align_block_run(
     old_blocks: &[Arc<Block>],
@@ -2269,7 +2271,7 @@ pub(super) fn align_block_run(
         return positional_fallback(n, m, old_blocks, new_blocks, opts, plain_revised);
     }
     let Some(scores) = compute_align_scores(old_blocks, new_blocks, opts, plain_revised, budget) else {
-        return positional_fallback(n, m, old_blocks, new_blocks, opts, plain_revised);
+        return cheap_bounded_align(old_blocks, new_blocks, opts, plain_revised);
     };
     dp_align_from_scores(&scores, old_blocks, new_blocks, opts, plain_revised)
 }
@@ -2293,6 +2295,83 @@ fn dp_align_from_scores(scores: &[u32], old_b: &[Arc<Block>], new_b: &[Arc<Block
         return positional_fallback(n, m, old_b, new_b, opts, plain_rev);
     }
     backtrack_align_dp(scores, &dp, n, m)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn sorted_overlap_count<T: Ord>(a: &[T], b: &[T]) -> usize {
+    let (mut i, mut j, mut hits) = (0, 0, 0);
+    while let (Some(va), Some(vb)) = (a.get(i), b.get(j)) {
+        match va.cmp(vb) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                hits += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    hits
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn cheap_token_score<T: Ord>(a: &[T], b: &[T], threshold: u32) -> u32 {
+    if a.is_empty() && b.is_empty() {
+        return 1000;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0;
+    }
+    let total = a.len().saturating_add(b.len());
+    if ((2000u64 * a.len().min(b.len()) as u64) / total as u64) < threshold as u64 {
+        return 0;
+    }
+    let score = ((2000u64 * sorted_overlap_count(a, b) as u64) / total as u64) as u32;
+    if score >= threshold { score } else { 0 }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn cheap_bounded_align(old_b: &[Arc<Block>], new_b: &[Arc<Block>], opts: &CompareOptions, plain_rev: bool) -> Vec<RunPair> {
+    let (n, m) = (old_b.len(), new_b.len());
+    if n.saturating_mul(m) > MAX_CHEAP_ALIGN_CELLS {
+        return positional_fallback(n, m, old_b, new_b, opts, plain_rev);
+    }
+    let prep = |blocks: &[Arc<Block>]| -> Vec<Option<(String, bool, Vec<String>, Vec<char>)>> {
+        blocks
+            .iter()
+            .map(|b| {
+                let Block::Para(p) = &**b else { return None };
+                let key = opts.key(&p.plain_text());
+                let has_cjk = key.chars().any(wordcraft_fonts::is_cjk);
+                let mut chars = sample_chars(&key, MAX_SIM_CHARS);
+                chars.sort_unstable();
+                let mut words: Vec<String> = sample_words(&key, MAX_SIM_WORDS).into_iter().map(str::to_owned).collect();
+                words.sort_unstable();
+                Some((key, has_cjk, words, chars))
+            })
+            .collect()
+    };
+    let (old_p, new_p) = (prep(old_b), prep(new_b));
+    let mut scores = vec![0u32; n.saturating_mul(m)];
+    for (u, (ob, oa)) in old_b.iter().zip(&old_p).enumerate() {
+        let (Block::Para(pa), Some((ka, cjka, wa, cha))) = (&**ob, oa) else { continue };
+        for (v, (nb, nbp)) in new_b.iter().zip(&new_p).enumerate() {
+            let (Block::Para(pb), Some((kb, cjkb, wb, chb))) = (&**nb, nbp) else { continue };
+            if section_incompatible(pa, pb, opts, plain_rev) {
+                continue;
+            }
+            scores[u * m + v] = if ka == kb {
+                1000
+            } else if opts.characters || *cjka || *cjkb {
+                cheap_token_score(cha, chb, SIMILARITY_THRESHOLD).min(999)
+            } else {
+                let ws = cheap_token_score(wa, wb, SIMILARITY_THRESHOLD);
+                let s = if ws == 0 && wa.len() <= 1 && wb.len() <= 1 { cheap_token_score(cha, chb, SINGLE_TOKEN_SIMILARITY_THRESHOLD) } else { ws };
+                s.min(999)
+            };
+        }
+    }
+    dp_align_from_scores(&scores, old_b, new_b, opts, plain_rev)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
