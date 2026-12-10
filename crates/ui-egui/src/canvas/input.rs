@@ -352,6 +352,16 @@ pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages
     if app.session.math.is_some() {
         return;
     }
+    // Text rectangles exclude cell padding. The full secondary handler already keeps a click in
+    // a selected cell's padding; do the same here so Read Mode right-clicks there cannot collapse
+    // the cell selection and disable Copy (#10132 review).
+    if let Some(range) = app.session.cell_range()
+        && wordcraft_engine::cmd::table_mouse::cell_rects(layout, &app.session.doc, range)
+            .iter()
+            .any(|(pi, r)| *pi == page && r.contains(point))
+    {
+        return;
+    }
     if !app.session.sel.is_collapsed() {
         let (from, to) = app.session.sel.ordered();
         if layout.selection_rects(&app.session.doc, &from, &to, page).into_iter().any(|(pi, r)| pi == page && r.contains(point)) {
