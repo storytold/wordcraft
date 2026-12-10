@@ -25,7 +25,6 @@ const BLANK_RUN: usize = 3;
 pub fn check(doc: &Document) -> Vec<Value> {
     let mut c = Checker { doc, issues: Default::default() };
     c.run();
-    c.typed_lists();
     c.issues.into_iter().flatten().collect()
 }
 
@@ -124,8 +123,21 @@ impl Checker<'_> {
         let mut last_level = None;
         let mut tables = Vec::new();
         let mut blank = Vec::new();
+        let mut body_block = None;
+        let mut typed = (story == StoryRef::Body).then(|| typed_list_starts(doc).peekable());
         for path in doc.para_paths(story) {
             let Some(p) = doc.para(story, &path) else { continue };
+            let block = path.0.first().copied();
+            if story == StoryRef::Body && body_block != block {
+                // Finish tables in the preceding body block before checking the next paragraph.
+                self.report_tables(story, &mut tables);
+                body_block = block;
+                if let [index] = path.0.as_slice()
+                    && typed.as_mut().is_some_and(|starts| starts.next_if_eq(&(*index as usize)).is_some())
+                {
+                    self.typed_list_warning(&path);
+                }
+            }
             if let Some((tp, _, _)) = path.cell()
                 && !tables.contains(&tp)
             {
@@ -140,7 +152,12 @@ impl Checker<'_> {
             self.contrast(story, &path, p, rp.shading, background);
         }
         self.blank_run(&blank);
-        for tp in tables {
+        self.report_tables(story, &mut tables);
+    }
+
+    fn report_tables(&mut self, story: StoryRef, tables: &mut Vec<Path>) {
+        let doc = self.doc;
+        for tp in tables.drain(..) {
             if let Some(t) = doc.table(story, &tp) {
                 self.table(story, &tp, t);
             }
@@ -380,32 +397,30 @@ fn typed_list_marker(doc: &Document, para: &Paragraph) -> Option<TypedListMarker
     Some(marker)
 }
 
-impl Checker<'_> {
-    /// Look at adjacent top-level body blocks. A table or any other interruption breaks a run.
-    fn typed_lists(&mut self) {
-        let doc = self.doc;
-        let mut run_start = 0;
-        let mut previous: Option<TypedListMarker> = None;
-        for (index, block) in doc.body.iter().enumerate() {
-            let marker = block.as_para().and_then(|p| typed_list_marker(doc, p));
-            if previous.zip(marker).is_some_and(|(previous, marker)| previous.followed_by(marker)) {
-                if index == run_start + 1 {
-                    let pos = Pos::body(run_start, 0);
-                    self.push(json!({
-                        "kind": "warning", "rule": "typedList", "issue": "These paragraphs look like a typed list",
-                        "where": pos.path.0, "pos": pos,
-                        "fix": "Replace the typed markers with Bullets or Numbering (Home › Paragraph)",
-                    }));
-                }
-            } else {
-                run_start = index;
-            }
-            previous = marker;
-        }
-    }
+/// Find the start of each adjacent run of typed markers in top-level body blocks.
+fn typed_list_starts(doc: &Document) -> impl Iterator<Item = usize> + '_ {
+    let mut markers = doc.body.iter().map(|block| block.as_para().and_then(|p| typed_list_marker(doc, p)));
+    let mut previous = markers.next().flatten();
+    let mut continuing = false;
+    markers.enumerate().filter_map(move |(index, marker)| {
+        let linked = previous.zip(marker).is_some_and(|(prior, current)| prior.followed_by(current));
+        let starts = linked && !continuing;
+        previous = marker;
+        continuing = linked;
+        starts.then_some(index)
+    })
 }
 
 impl Checker<'_> {
+    fn typed_list_warning(&mut self, path: &Path) {
+        let pos = at(StoryRef::Body, path, 0);
+        self.push(json!({
+            "kind": "warning", "rule": "typedList", "issue": "These paragraphs look like a typed list",
+            "where": pos.path.0, "pos": pos,
+            "fix": "Replace the typed markers with Bullets or Numbering (Home › Paragraph)",
+        }));
+    }
+
     /// A hyperlink can cross character-format runs, but a change of target ends it.
     fn links(&mut self, story: StoryRef, path: &Path, para: &Paragraph) {
         let mut end = 0;
@@ -784,6 +799,52 @@ mod tests {
         assert!(findings.iter().all(|i| i["kind"] == "warning" && i["action"].is_null()));
         assert_eq!(findings[0]["pos"], json!({"story": "body", "path": [1], "off": 0}));
         assert_eq!(s.sel, before);
+    }
+
+    #[test]
+    fn accessibility_places_typed_list_warnings_in_document_order() {
+        use std::sync::Arc;
+        use wordcraft_doc::Block;
+
+        let mut doc = Document::from_text("1. Alpha\n2. Beta\nHeading one\nHeading three\nLow contrast");
+        doc.core.title = "Warning order fixture".into();
+        doc.para_mut(StoryRef::Body, &Path::top(2)).unwrap().props.outline_level = Some(0);
+        doc.para_mut(StoryRef::Body, &Path::top(3)).unwrap().props.outline_level = Some(2);
+        doc.para_mut(StoryRef::Body, &Path::top(4)).unwrap().runs[0].props.color = Some(TextColor::Rgb(Rgb(0xcc, 0xcc, 0xcc)));
+        doc.body.insert(0, Arc::new(Block::Table(Table::new(1, 1, 120.0))));
+        doc.body.push(Arc::new(Block::Table(Table::new(1, 1, 120.0))));
+
+        let report = Session::new(doc).run("file.accessibility", &json!({})).unwrap();
+        let issues = report["issues"].as_array().unwrap();
+        let expected = [("tableAltText", 0), ("typedList", 1), ("headingOrder", 4), ("contrast", 5), ("tableAltText", 6)];
+        assert_eq!(issues.len(), expected.len());
+        for (issue, (rule, path)) in issues.iter().zip(expected) {
+            assert_eq!(issue["kind"], "warning");
+            assert_eq!(issue["rule"], rule);
+            assert_eq!(issue["where"], json!([path]));
+        }
+    }
+
+    #[test]
+    fn accessibility_keeps_the_earliest_warnings_when_the_report_fills() {
+        let warnings = super::MAX_ISSUES + 2;
+        let text = String::from("1. Alpha\n2. Beta\n") + &"Low contrast\n".repeat(warnings);
+        let mut doc = Document::from_text(&text);
+        doc.core.title = "Equal severity cap fixture".into();
+        for index in 2..warnings + 2 {
+            doc.para_mut(StoryRef::Body, &Path::top(index)).unwrap().runs[0].props.color = Some(TextColor::Rgb(Rgb(0xcc, 0xcc, 0xcc)));
+        }
+
+        let report = Session::new(doc).run("file.accessibility", &json!({})).unwrap();
+        let issues = report["issues"].as_array().unwrap();
+        assert_eq!(issues.len(), super::MAX_ISSUES);
+        assert!(issues.iter().all(|issue| issue["kind"] == "warning"));
+        assert_eq!(issues[0]["rule"], "typedList");
+        assert_eq!(issues[0]["where"], json!([0]));
+        for (issue, path) in issues[1..].iter().zip(2..=super::MAX_ISSUES) {
+            assert_eq!(issue["rule"], "contrast");
+            assert_eq!(issue["where"], json!([path]));
+        }
     }
 
     #[test]
