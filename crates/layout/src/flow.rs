@@ -100,8 +100,10 @@ fn unjoin(ctx: &mut Ctx, p: &Paragraph) {
 }
 
 /// A body frame anchored to the page, placed at its page position. One with no vertical offset or
-/// alignment (`<w:framePr w:wrap="around"/>` reads as page anchors at 0) stays where its
-/// paragraph is, in the text flow, as Word lays it out (#10287).
+/// alignment and no horizontal placement either (`<w:framePr w:wrap="around"/>` reads as page
+/// anchors at 0) stays where its paragraph is, in the text flow, as Word lays it out (#10287).
+/// A frame that does place itself across (an x offset, an x alignment or a width) is placed at
+/// its x even with no vertical position, as it was before #10287's fix (#10379).
 fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize) -> bool {
     if pb.web {
         return false;
@@ -111,7 +113,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         return false;
     }
     let float = frame_float(&fr);
-    if fr.y.abs() < 0.01 && float.v_align.is_none() {
+    if fr.y.abs() < 0.01 && float.v_align.is_none() && fr.x.abs() < 0.01 && float.h_align.is_none() && fr.w.is_none() {
         return false;
     }
     let width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
