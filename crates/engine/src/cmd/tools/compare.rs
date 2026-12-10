@@ -2160,6 +2160,8 @@ fn mark_inserted_block(b: &Block, ins: u32) -> Block {
                 p.props.fmt_change = None;
                 if let Some(sec) = p.section.as_deref_mut() {
                     sec.fmt_change = None;
+                    sec.headers = Default::default();
+                    sec.footers = Default::default();
                 }
                 p.touch();
             }

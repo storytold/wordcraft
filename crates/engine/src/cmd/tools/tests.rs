@@ -3588,9 +3588,9 @@ fn para_similarity_scores_bounded_samples_and_single_tokens() {
     assert_eq!(para_similarity(&pre[4], &pre[5], &opts, &mut dp_buf, &mut budget).unwrap(), 0);
 }
 
-/// #5861: Verifies oversize run and budget-exhaustion fallbacks in align_block_run.
+/// #5861: Verifies oversize run fallback in align_block_run.
 #[test]
-fn align_block_run_oversize_and_budget_fallbacks() {
+fn align_block_run_oversize_fallback() {
     let dummy_para = Arc::new(Block::Para(Paragraph::with_text("Dummy paragraph text.", CharProps::default())));
     let dummy_table = Arc::new(Block::Table(wordcraft_doc::Table::new(1, 1, 100.0)));
     let mut old_blocks = vec![dummy_para.clone(); 1001];
@@ -3605,6 +3605,24 @@ fn align_block_run_oversize_and_budget_fallbacks() {
     assert_eq!(pairs[5], super::RunPair::Del(5));
     assert_eq!(pairs[6], super::RunPair::Ins(5));
     assert_eq!(pairs[1001], super::RunPair::Del(1000));
+    assert_eq!(budget, 50_000_000);
+}
+
+/// #5861: Verifies below-cap budget exhaustion falls back to positional pairing.
+#[test]
+fn align_block_run_budget_exhaustion_fallback() {
+    let p1 = Arc::new(Block::Para(Paragraph::with_text("alpha beta gamma delta epsilon", CharProps::default())));
+    let p2 = Arc::new(Block::Para(Paragraph::with_text("alpha beta gamma delta zeta", CharProps::default())));
+    let q1 = Arc::new(Block::Para(Paragraph::with_text("alpha beta gamma delta eta", CharProps::default())));
+    let q2 = Arc::new(Block::Para(Paragraph::with_text("alpha beta gamma delta theta", CharProps::default())));
+    let old_blocks = vec![p1, p2];
+    let new_blocks = vec![q1, q2];
+    let opts = CompareOptions::default();
+    let mut budget = 10u64;
+
+    let pairs = super::align_block_run(&old_blocks, &new_blocks, &opts, false, &mut budget);
+    assert_eq!(pairs, vec![super::RunPair::Diff(0, 0), super::RunPair::Diff(1, 1)]);
+    assert!(budget < 10);
 }
 
 /// #5861: Equal-count unrelated paragraphs pair positionally.
@@ -3636,16 +3654,19 @@ fn compare_single_token_headings_paired_across_insertion() {
     assert!(p_heading.run_ranges().any(|(r, c)| c.ins.is_some() && p_heading.text[r].contains("Introductions")));
 }
 
-/// #5861: Long paragraphs sharing a prefix diff cleanly without collapsing.
+/// #5861: Long paragraphs sharing a prefix pair cleanly across an unrelated leading insertion.
 #[test]
 fn compare_long_paragraphs_sharing_prefix_diff_cleanly() {
     let common_prefix = "word ".repeat(500);
     let original = format!("{common_prefix}unique_original_ending");
-    let revised = format!("{common_prefix}unique_revised_ending");
+    let revised = format!("Unrelated leading paragraph.\n{common_prefix}unique_revised_ending");
     let mut s = Session::new(Document::from_text(&original));
     s.run("review.compare", &json!({"text": revised})).unwrap();
-    assert_eq!(s.doc.body.len(), 1);
-    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(s.doc.body.len(), 2);
+    let p_ins = s.doc.body[0].as_para().unwrap();
+    assert!(p_ins.text.contains("Unrelated leading paragraph."));
+    assert!(p_ins.run_ranges().all(|(_, c)| c.ins.is_some()));
+    let p = s.doc.body[1].as_para().unwrap();
     assert!(p.run_ranges().any(|(r, c)| c.del.is_some() && p.text[r].contains("unique_original_ending")));
     assert!(p.run_ranges().any(|(r, c)| c.ins.is_some() && p.text[r].contains("unique_revised_ending")));
 }
