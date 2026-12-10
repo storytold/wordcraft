@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use wordcraft_doc::para::{Float, InlineObject, Wrap};
 use wordcraft_doc::props::{TextDirection, TextVert, VAlign};
+use wordcraft_doc::section::SectionStart;
 use wordcraft_doc::{Block, Blocks, Path, StoryRef, TextBody};
 use wordcraft_geom::Rect;
 
@@ -226,9 +227,11 @@ fn shared_box<'d>(o: &'d InlineObject, ids: Option<&BTreeSet<u32>>) -> Option<(u
 /// its page, as it is drawn there ([`crate::floats::relative_size`]). The text is split before the
 /// boxes are placed, so a body box's page is the one the pass before drew it on ([`chain_pages`]),
 /// at first an odd one: only inside and outside margins, and left and right ones with mirror
-/// margins, tell the two apart. A header's or footer's box takes the first section naming its
-/// part, on an even page when that is the even pages' part, or the first page's part of a section
-/// whose numbers restart at an even one (#9786).
+/// margins, tell the two apart. A first page's part takes the first section that shows it (one
+/// with a different first page, its own part or one it inherits), on an even page when that
+/// section's numbers restart at an even one once its odd- or even-page start has moved them, as
+/// pagination does ([`crate::headers::section_side`]). Other parts take the first section naming
+/// them, on an even page when that is the even pages' part (#9786).
 fn chain_sizes(ctx: &Ctx, ids: &BTreeSet<u32>) -> std::collections::BTreeMap<u32, (f32, f32)> {
     let mut sizes = ctx.doc.text_box_sizes(ids);
     let sections = ctx.doc.sections();
@@ -241,19 +244,35 @@ fn chain_sizes(ctx: &Ctx, ids: &BTreeSet<u32>) -> std::collections::BTreeMap<u32
         let sect = sections.iter().find(|(end, _)| *end >= bi).map_or(&ctx.doc.last_section, |(_, s)| *s);
         share(id, w, h, float, sect, false);
     }
+    let mut size_part = |part: &wordcraft_doc::Part, sect: &wordcraft_doc::SectionProps, even: bool| {
+        for b in &part.blocks {
+            let Block::Para(p) = &**b else { continue };
+            for (id, w, h, float) in p.objects.iter().filter_map(|o| shared_box(o, Some(ids))) {
+                share(id, w, h, float, sect, even);
+            }
+        }
+    };
     let mut named = BTreeSet::new();
+    let header_sets: [fn(&wordcraft_doc::SectionProps) -> wordcraft_doc::section::HeaderSet; 2] = [|s| s.headers, |s| s.footers];
+    for set_of in header_sets {
+        let mut first = None;
+        for (si, (_, sect)) in sections.iter().enumerate() {
+            first = set_of(sect).first.or(first);
+            if !sect.title_page {
+                continue;
+            }
+            let Some(part) = first.filter(|p| named.insert(*p)).and_then(|p| ctx.doc.parts.get(&p)) else { continue };
+            // The first section starts on a new page whatever its start says.
+            let start = if si == 0 { SectionStart::NextPage } else { sect.start };
+            let restart = crate::headers::section_side(start, sect.page_num_start, 0, 0, false, false).1;
+            size_part(part, sect, restart.is_some_and(|n| n.is_multiple_of(2)));
+        }
+    }
     for (_, sect) in &sections {
         for set in [sect.headers, sect.footers] {
-            // The first page's part is drawn on an even page when the section restarts its numbers there.
-            let first_even = sect.page_num_start.is_some_and(|n| n.is_multiple_of(2));
-            for (part, even) in [(set.first, first_even), (set.default, false), (set.even, true)] {
+            for (part, even) in [(set.first, false), (set.default, false), (set.even, true)] {
                 let Some(part) = part.filter(|p| named.insert(*p)).and_then(|p| ctx.doc.parts.get(&p)) else { continue };
-                for b in &part.blocks {
-                    let Block::Para(p) = &**b else { continue };
-                    for (id, w, h, float) in p.objects.iter().filter_map(|o| shared_box(o, Some(ids))) {
-                        share(id, w, h, float, sect, even);
-                    }
-                }
+                size_part(part, sect, even);
             }
         }
     }
