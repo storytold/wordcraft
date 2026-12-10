@@ -598,10 +598,12 @@ fn handle_completed_click(app: &mut WordApp, pointer: &PagePointer<'_>) -> bool 
             return true;
         }
         let _ = app.run("select.word", json!({}));
+        apply_format_painter(app);
         return true;
     }
     if clicks >= 3 {
         let _ = app.run("select.paragraph", json!({"cell": true}));
+        apply_format_painter(app);
         return true;
     }
     false
