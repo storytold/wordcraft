@@ -5401,7 +5401,7 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
         collections: "parser.parse_coreprops_timestamps*1,type.Vec*4";
         scope: "source-local bounded extraction of raw dcterms:W3CDTF element text; no trimming";
         loss: "source unavailable or malformed; XML event/depth/namespace budget; element count cap; per-value capture cap";
-        fallback: "retain completed prefix elements on budget loss; return per-value truncation flag so caller grades truncated modified as overlong (Observed Error, complete) and abstains/marks Incomplete on truncated created";
+        fallback: "retain completed prefix elements on budget loss; return per-value truncation flag so caller grades truncated modified with no nested child as overlong (Observed Error, complete; truncation alone does not reduce modified coverage), grades modified with a nested child as an observed nested-child error (nested child takes precedence over overlong), and abstains/marks Incomplete on truncated created";
         package_loss: "independent";
     }
 
