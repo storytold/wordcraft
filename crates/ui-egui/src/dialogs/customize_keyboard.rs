@@ -94,10 +94,11 @@ const TAB_FILTERS: [fn(&CommandDef) -> bool; TABS.len()] = [
 /// Categories as Word lists them: the ribbon tabs (not the framework's menu and panel ids), the contextual tabs, the
 /// rest, then All Commands.
 fn areas() -> Vec<Area> {
-    let mut areas: Vec<Area> = TABS.iter().copied().zip(TAB_FILTERS).map(|(name, rows)| Area::new(name, tl!(name), rows)).collect();
-    areas.push(Area::new("Contextual Tabs", tl!("Contextual Tabs"), in_context_tab));
-    areas.push(Area::new("Other", tl!("Other"), in_no_tab));
-    areas.push(Area::new("All Commands", tl!("All Commands"), |_| true));
+    // The shortcuts dialog translates each category label when it draws the list.
+    let mut areas: Vec<Area> = TABS.iter().copied().zip(TAB_FILTERS).map(|(name, rows)| Area::new(name, name, rows)).collect();
+    areas.push(Area::new("Contextual Tabs", "Contextual Tabs", in_context_tab));
+    areas.push(Area::new("Other", "Other", in_no_tab));
+    areas.push(Area::new("All Commands", "All Commands", |_| true));
     areas
 }
 
@@ -327,6 +328,36 @@ mod tests {
         assert_eq!(listing(&copy), ["Insert", "All Commands"]);
         assert_eq!(listing(&CommandDef::new(CommandRef::new("format.bold"), "Bold", Scope::app())), ["Other", "All Commands"]);
         assert_eq!(areas.last().map(|a| a.id), Some("All Commands"), "All Commands comes last");
+    }
+
+    /// #8090 item 3: the pseudo locale adds a pair of markers per translation.
+    #[test]
+    fn customize_keyboard_translates_visible_categories_once() {
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+        h.ctx.add_glyph_rasterizer(egui::GlyphRasterizer::new("wordcraft::customize_keyboard::pseudo_markers", |request| {
+            matches!(request.cluster, "⟦" | "⟧").then(|| egui::RasterizedGlyph {
+                bitmap: egui::GlyphBitmap {
+                    image: egui::ColorImage::new([1, 1], vec![egui::Color32::WHITE]),
+                    offset_px: egui::Vec2::ZERO,
+                    is_color: false,
+                },
+                advance_px: request.font_size_px.max(1.0),
+            })
+        }));
+        h.state_mut().ui.language = "pseudo".into();
+        super::open(h.state_mut(), KEY, &json!({}), None).expect("dialog opens");
+        h.run_steps(3);
+        crate::i18n::apply_language(crate::i18n::Lang::EN);
+
+        let list = h.get_by_role_and_label(Role::List, "⟦Categories:⟧").rect();
+        let home_labels: Vec<_> = h
+            .query_all_by_label_contains("Home")
+            .filter(|node| !node.accesskit_node().is_hidden() && node.accesskit_node().bounding_box().is_some())
+            .filter(|node| list.contains_rect(node.rect()))
+            .filter_map(|node| node.accesskit_node().label())
+            .collect();
+        assert!(home_labels.iter().any(|label| label == "⟦Home⟧"), "{home_labels:?}");
+        assert!(!home_labels.iter().any(|label| label == "⟦⟦Home⟧⟧"), "{home_labels:?}");
     }
 
     /// #9401 / #9183: a linked edit command's fallback tab comes from the registry location, so moving

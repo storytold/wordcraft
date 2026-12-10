@@ -1014,8 +1014,9 @@ mod tests {
         assert_eq!(st.table_part(TablePart::FirstRow).chr.size, Some(default_chr.size));
     }
 
-    /// #7692: modifying the default Table Grid style (which has no base style) sends no empty basedOn
-    /// and OK closes successfully without a blank preview or command rejection.
+    /// #7692: modifying the default Table Grid style (based on Normal Table) builds a preview, sends
+    /// only its base and no region changes, and OK closes successfully without a command rejection.
+    /// An empty basedOn is omitted: see `table_style_params_omits_empty_based_on`.
     #[test]
     fn modify_table_grid_style_omits_empty_based_on_and_does_not_fail() {
         use crate::dialogs::host::FormHost;
@@ -1028,14 +1029,14 @@ mod tests {
         steps(&mut h);
         {
             let host = h.state().dialog_host.get_by_id::<FormHost<TableStyleForm>>(dialog_id).expect("form is hosted");
-            assert!(host.form().based_on.is_empty(), "Table Grid has no base style");
-            assert!(host.form().preview.is_some(), "Table Grid preview must build without a base style");
+            assert_eq!(host.form().based_on, "TableNormal", "Table Grid is based on Normal Table, as in Word's files");
+            assert!(host.form().preview.is_some(), "Table Grid preview must build");
             let r = &host.form().regions[host.form().region];
             assert!(r.font.is_empty(), "unset font stays empty (inherited) until edited");
             assert!(r.size.is_empty(), "unset size stays empty (inherited) until edited");
             let params = host.form().params();
             let obj = params.as_object().unwrap();
-            assert!(!obj.contains_key("basedOn"), "empty basedOn must be omitted");
+            assert_eq!(obj.get("basedOn").and_then(Value::as_str), Some("TableNormal"), "the base Table Grid already has is sent unchanged");
             assert!(!obj.contains_key("wholeTable"), "untouched style sends no region changes");
         }
         {
