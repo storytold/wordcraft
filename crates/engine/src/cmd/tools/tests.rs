@@ -4764,3 +4764,348 @@ fn compare_revised_multiple_prior_property_changes_do_not_dangle_or_misbind() {
 
     assert!(violations.is_empty(), "multi-level prior fmt_change probe failed:\n{}", violations.join("\n"));
 }
+
+// ============================================================================================
+// Regression tests (#5570): foreign revised-side revision metadata on matched paragraphs
+// (`Op::Same`), embedded sections, and matched table-cell paragraphs.
+// ============================================================================================
+
+fn assert_no_para_revisions(doc: &Document, p: &Paragraph, label: &str) {
+    for (i, r) in p.runs.iter().enumerate() {
+        assert!(r.props.ins.is_none(), "{label}: runs[{i}].props.ins leaked: {:?}", r.props.ins);
+        assert!(r.props.del.is_none(), "{label}: runs[{i}].props.del leaked: {:?}", r.props.del);
+        assert!(r.props.fmt_change.is_none(), "{label}: runs[{i}].props.fmt_change leaked: {:?}", r.props.fmt_change);
+    }
+    assert!(p.mark.ins.is_none(), "{label}: mark.ins leaked: {:?}", p.mark.ins);
+    assert!(p.mark.del.is_none(), "{label}: mark.del leaked: {:?}", p.mark.del);
+    assert!(p.mark.fmt_change.is_none(), "{label}: mark.fmt_change leaked: {:?}", p.mark.fmt_change);
+    assert!(p.props.fmt_change.is_none(), "{label}: props.fmt_change leaked: {:?}", p.props.fmt_change);
+    assert!(p.props.num_change.is_none(), "{label}: props.num_change leaked: {:?}", p.props.num_change);
+    if let Some(sect) = p.section.as_deref() {
+        assert!(sect.fmt_change.is_none(), "{label}: section.fmt_change leaked: {:?}", sect.fmt_change);
+    }
+    let _ = doc;
+}
+
+/// Matched paragraph (`Op::Same`): foreign revised-side run `fmt_change`/`ins`/`del`, paragraph
+/// mark `fmt_change`/`ins`, paragraph props `fmt_change`/`num_change` are cleared at adoption
+/// across both DOCX and native JSON inputs, with zero false changes and clean Accept/Reject All.
+#[test]
+fn compare_clears_revised_prior_revisions_on_matched_paragraph() {
+    use wordcraft_doc::props::{Align, NumChange, ParaProps, PropChange};
+    let orig_rev =
+        wordcraft_doc::Revision { kind: RevisionKind::Delete, author: "OrigAuthor".into(), date: "2019-01-01T00:00:00Z".into(), move_name: None };
+    let prior_rev = |kind: RevisionKind, day: u8| wordcraft_doc::Revision {
+        kind,
+        author: "RevisedPrior".into(),
+        date: format!("2021-06-{day:02}T00:00:00Z"),
+        move_name: None,
+    };
+    let make_orig = || {
+        let mut p = Paragraph::with_text("Same text", CharProps { bold: Some(true), ..Default::default() });
+        p.mark.italic = Some(true);
+        p.props.align = Some(Align::Center);
+        let mut d = Document::from_text("x");
+        d.body = vec![para_block(p)];
+        d.revisions = vec![orig_rev.clone()];
+        d
+    };
+    let make_rev = || {
+        let mut p = Paragraph::with_text("Same text", CharProps { bold: Some(true), ..Default::default() });
+        p.runs[0].props.fmt_change = PropChange::boxed(0, CharProps { bold: Some(false), ..Default::default() });
+        p.runs[0].props.ins = Some(1);
+        p.mark.italic = Some(true);
+        p.mark.fmt_change = PropChange::boxed(2, CharProps { italic: Some(false), ..Default::default() });
+        p.props.align = Some(Align::Center);
+        p.props.fmt_change = PropChange::boxed(3, ParaProps { align: Some(Align::Right), ..Default::default() });
+        let mut d = Document::from_text("x");
+        d.body = vec![para_block(p)];
+        d.revisions = vec![
+            prior_rev(RevisionKind::Format, 1),
+            prior_rev(RevisionKind::Insert, 2),
+            prior_rev(RevisionKind::Format, 3),
+            prior_rev(RevisionKind::Format, 4),
+        ];
+        d
+    };
+
+    // 1. DOCX round-trip (combined misbind + dangling indices).
+    let (s_docx, r_docx) = compare_saved("para_clear_docx", make_orig(), &make_rev(), json!({"author": "Comparer"}));
+    assert_eq!(r_docx["changes"], 0, "matching live props with foreign para revisions is zero changes: {r_docx}");
+    assert_no_para_revisions(&s_docx.doc, s_docx.doc.body[0].as_para().unwrap(), "docx");
+
+    // 2. Native JSON with run `del`, `mark.ins`, and `props.num_change` at dangling index 5.
+    let mut rev_json = make_rev();
+    if let Block::Para(p) = Arc::make_mut(&mut rev_json.body[0]) {
+        p.runs[0].props.del = Some(4);
+        p.mark.ins = Some(4);
+        p.props.num_change = Some(Box::new(NumChange { rev: 5, original: "1.".into() }));
+    }
+    rev_json.revisions.push(prior_rev(RevisionKind::Delete, 5));
+    rev_json.revisions.push(prior_rev(RevisionKind::Format, 6));
+    let (s_json, r_json) = compare_saved_json("para_clear_json", make_orig(), &rev_json, json!({"author": "Comparer"}));
+    assert_eq!(r_json["changes"], 0, "matching live props (json) is zero changes: {r_json}");
+    assert_no_para_revisions(&s_json.doc, s_json.doc.body[0].as_para().unwrap(), "json");
+
+    let mut rej = Session::new(s_json.doc.clone());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    let p_rej = rej.doc.body[0].as_para().unwrap();
+    assert_eq!(p_rej.plain_text(), "Same text");
+    assert_eq!(p_rej.runs[0].props.bold, Some(true));
+    assert_eq!(p_rej.mark.italic, Some(true));
+    assert_eq!(p_rej.props.align, Some(Align::Center));
+
+    let mut acc = Session::new(s_json.doc.clone());
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    let p_acc = acc.doc.body[0].as_para().unwrap();
+    assert_eq!(p_acc.plain_text(), "Same text");
+    assert_eq!(p_acc.runs[0].props.bold, Some(true));
+    assert_eq!(p_acc.mark.italic, Some(true));
+    assert_eq!(p_acc.props.align, Some(Align::Center));
+}
+
+/// A pre-existing revised-side `run.ins = Some(0)` must not collide with Compare's own `Insert`
+/// revision at index 0 (`own_insert` check in `Recorder::para`) and suppress recording a real
+/// formatting difference on the same run.
+#[test]
+fn compare_matched_paragraph_run_ins_does_not_suppress_real_fmt_diff() {
+    let orig = {
+        let mut d = Document::from_text("x");
+        d.body = vec![para_block(Paragraph::with_text("Same text", CharProps::default()))];
+        d
+    };
+    let rev = {
+        let mut p = Paragraph::with_text("Same text", CharProps { bold: Some(true), ins: Some(0), ..Default::default() });
+        p.runs[0].props.ins = Some(0);
+        let mut d = Document::from_text("x");
+        d.body = vec![para_block(p)];
+        d.revisions = vec![wordcraft_doc::Revision {
+            kind: RevisionKind::Insert,
+            author: "RevisedPrior".into(),
+            date: "2021-06-01T00:00:00Z".into(),
+            move_name: None,
+        }];
+        d
+    };
+
+    let (s, r) = compare_saved("para_ins_no_suppress", orig, &rev, json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 1, "bold diff must be recorded: {r}");
+    let p = s.doc.body[0].as_para().unwrap();
+    assert!(p.runs[0].props.ins.is_none(), "foreign run.ins must be cleared");
+    let ch = p.runs[0].props.fmt_change.as_ref().expect("real bold diff must not be suppressed");
+    let rev_rec = s.doc.revisions.get(ch.rev as usize).expect("rev in range");
+    assert_eq!(rev_rec.kind, RevisionKind::Format);
+    assert_eq!(rev_rec.author, "Comparer");
+
+    let mut rej = Session::new(s.doc.clone());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej.doc.plain_text(StoryRef::Body), "Same text");
+    assert!(rej.doc.body[0].as_para().unwrap().runs[0].props.bold.is_none());
+}
+
+/// Foreign revised-side paragraph revisions are cleared even when `compare_formatting` is skipped
+/// (`formatting: false` or `caseChanges: false` with differing case), and replaced cleanly with
+/// Compare's own Format revision when `formatting: true` with real formatting differences.
+#[test]
+fn compare_clears_revised_prior_revisions_when_formatting_off_or_case_folded() {
+    use wordcraft_doc::props::{Align, ParaProps, PropChange};
+    let make_orig = || {
+        let mut p = Paragraph::with_text("Same text", CharProps::default());
+        p.props.align = Some(Align::Left);
+        let mut d = Document::from_text("x");
+        d.body = vec![para_block(p)];
+        d
+    };
+    let make_rev = |text: &str| {
+        let mut p = Paragraph::with_text(text, CharProps { bold: Some(true), ..Default::default() });
+        p.runs[0].props.fmt_change = PropChange::boxed(0, CharProps { italic: Some(true), ..Default::default() });
+        p.mark.italic = Some(true);
+        p.mark.fmt_change = PropChange::boxed(1, CharProps { bold: Some(true), ..Default::default() });
+        p.props.align = Some(Align::Center);
+        p.props.fmt_change = PropChange::boxed(2, ParaProps { align: Some(Align::Right), ..Default::default() });
+        let mut d = Document::from_text("x");
+        d.body = vec![para_block(p)];
+        for day in 1..=3u8 {
+            d.revisions.push(wordcraft_doc::Revision {
+                kind: RevisionKind::Format,
+                author: "RevisedPrior".into(),
+                date: format!("2021-06-{day:02}T00:00:00Z"),
+                move_name: None,
+            });
+        }
+        d
+    };
+
+    // 1. formatting: false -> all foreign revisions cleared, zero changes.
+    let (s_off, r_off) = compare_saved_json("para_fmt_off", make_orig(), &make_rev("Same text"), json!({"author": "Comparer", "formatting": false}));
+    assert_eq!(r_off["changes"], 0);
+    assert_no_para_revisions(&s_off.doc, s_off.doc.body[0].as_para().unwrap(), "formatting=false");
+
+    // 2. caseChanges: false with differing case -> compare_formatting skipped, foreign revisions cleared.
+    let (s_cf, r_cf) = compare_saved_json(
+        "para_casefold",
+        make_orig(),
+        &make_rev("same text"),
+        json!({"author": "Comparer", "caseChanges": false, "formatting": true}),
+    );
+    assert_eq!(r_cf["changes"], 0);
+    assert_no_para_revisions(&s_cf.doc, s_cf.doc.body[0].as_para().unwrap(), "caseChanges=false");
+
+    // 3. formatting: true -> real formatting differences recorded under Comparer, clean Accept/Reject.
+    let (s_on, r_on) = compare_saved_json("para_fmt_on", make_orig(), &make_rev("Same text"), json!({"author": "Comparer", "formatting": true}));
+    assert_eq!(r_on["changes"], 1);
+    let p_on = s_on.doc.body[0].as_para().unwrap();
+    for rev_idx in [
+        p_on.runs[0].props.fmt_change.as_ref().map(|c| c.rev),
+        p_on.mark.fmt_change.as_ref().map(|c| c.rev),
+        p_on.props.fmt_change.as_ref().map(|c| c.rev),
+    ] {
+        let rev = s_on.doc.revisions.get(rev_idx.expect("Compare recorded fmt_change") as usize).unwrap();
+        assert_eq!(rev.kind, RevisionKind::Format);
+        assert_eq!(rev.author, "Comparer");
+    }
+    let mut rej = Session::new(s_on.doc.clone());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    let p_rej = rej.doc.body[0].as_para().unwrap();
+    assert!(p_rej.runs[0].props.bold.is_none());
+    assert!(p_rej.mark.italic.is_none());
+    assert_eq!(p_rej.props.align, Some(Align::Left));
+}
+
+/// Foreign `section.fmt_change` on a matched paragraph's embedded section is cleared whether both
+/// sides carry a section or only the revised side does, and matching `last_section` with prior
+/// `fmt_change` on either side does not emit a spurious change.
+#[test]
+fn compare_clears_revised_prior_section_fmt_change_on_matched_paragraph() {
+    use wordcraft_doc::props::PropChange;
+    use wordcraft_doc::section::SectionProps;
+    let prior_rev = |day: u8| wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "RevisedPrior".into(),
+        date: format!("2021-06-{day:02}T00:00:00Z"),
+        move_name: None,
+    };
+
+    // 1. Both sides carry an embedded section with matching live landscape=true.
+    let orig_both = {
+        let mut p0 = Paragraph::with_text("Section para", CharProps::default());
+        p0.section = Some(Box::new(SectionProps { landscape: true, ..Default::default() }));
+        let mut d = Document::from_text("x");
+        d.body = vec![para_block(p0), para_block(Paragraph::with_text("Trailing", CharProps::default()))];
+        d
+    };
+    let rev_both = {
+        let mut p0 = Paragraph::with_text("Section para", CharProps::default());
+        p0.section = Some(Box::new(SectionProps {
+            landscape: true,
+            fmt_change: PropChange::boxed(5, SectionProps { landscape: false, ..Default::default() }),
+            ..Default::default()
+        }));
+        let mut d = Document::from_text("x");
+        d.body = vec![para_block(p0), para_block(Paragraph::with_text("Trailing", CharProps::default()))];
+        d.revisions = (1..=6).map(prior_rev).collect();
+        d
+    };
+    let (s1, r1) = compare_saved_json("sect_both_clear", orig_both, &rev_both, json!({"author": "Comparer"}));
+    assert_eq!(r1["changes"], 0);
+    assert_no_para_revisions(&s1.doc, s1.doc.body[0].as_para().unwrap(), "sect_both");
+
+    // 2. Only revised paragraph carries an embedded section with foreign fmt_change.
+    let orig_none = {
+        let mut d = Document::from_text("x");
+        d.body = vec![
+            para_block(Paragraph::with_text("Section para", CharProps::default())),
+            para_block(Paragraph::with_text("Trailing", CharProps::default())),
+        ];
+        d
+    };
+    let (s2, r2) = compare_saved_json("sect_rev_only_clear", orig_none, &rev_both, json!({"author": "Comparer"}));
+    assert_eq!(r2["changes"], 0);
+    assert_no_para_revisions(&s2.doc, s2.doc.body[0].as_para().unwrap(), "sect_rev_only");
+
+    // 3. Final section: original has a pending fmt_change while revised matches live landscape=true.
+    let mut orig_last = Document::from_text("Same");
+    orig_last.last_section.landscape = true;
+    orig_last.last_section.fmt_change = PropChange::boxed(0, SectionProps { landscape: false, ..Default::default() });
+    orig_last.revisions.push(prior_rev(1));
+    let mut rev_last = Document::from_text("Same");
+    rev_last.last_section.landscape = true;
+    let (_, r3) = compare_saved_json("last_sect_orig_prior", orig_last, &rev_last, json!({"author": "Comparer"}));
+    assert_eq!(r3["changes"], 0, "matching final section with original prior fmt_change is zero changes: {r3}");
+}
+
+/// Foreign revised-side paragraph revisions inside table cells are cleared on both the matched-table
+/// (`compare_block`) path and the cell-diff (`diff_table`) path.
+#[test]
+fn compare_clears_revised_prior_para_revisions_inside_table_cells() {
+    use wordcraft_doc::props::{Align, CellPicture, CellProps, ParaProps, PropChange, Rgb};
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let prior_rev = |kind: RevisionKind, day: u8| wordcraft_doc::Revision {
+        kind,
+        author: "RevisedPrior".into(),
+        date: format!("2021-06-{day:02}T00:00:00Z"),
+        move_name: None,
+    };
+
+    // 1. Matched table (`compare_block` path): cell[0][0] paragraph carries foreign revisions.
+    let orig_t = table_doc(|t| {
+        let mut p = Paragraph::with_text("A", CharProps { bold: Some(true), ..Default::default() });
+        p.mark.italic = Some(true);
+        p.props.align = Some(Align::Center);
+        t.rows[0].cells[0].blocks = vec![para_block(p)];
+    });
+    let mut rev_t = table_doc(|t| {
+        let mut p = Paragraph::with_text("A", CharProps { bold: Some(true), ..Default::default() });
+        p.runs[0].props.fmt_change = PropChange::boxed(0, CharProps { bold: Some(false), ..Default::default() });
+        p.runs[0].props.ins = Some(1);
+        p.mark.italic = Some(true);
+        p.mark.fmt_change = PropChange::boxed(2, CharProps { italic: Some(false), ..Default::default() });
+        p.props.align = Some(Align::Center);
+        p.props.fmt_change = PropChange::boxed(3, ParaProps { align: Some(Align::Right), ..Default::default() });
+        t.rows[0].cells[0].blocks = vec![para_block(p)];
+        t.rows[0].cells[0].props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(Rgb(0, 0, 255)), ..Default::default() });
+    });
+    rev_t.revisions = vec![
+        prior_rev(RevisionKind::Format, 1),
+        prior_rev(RevisionKind::Insert, 2),
+        prior_rev(RevisionKind::Format, 3),
+        prior_rev(RevisionKind::Format, 4),
+    ];
+    let (s1, r1) = compare_saved("cell_para_matched", orig_t, &rev_t, json!({"author": "Comparer"}));
+    assert_eq!(r1["changes"], 0, "matched table cell with foreign para revisions is zero changes: {r1}");
+    let t1 = s1.doc.body[0].as_table().unwrap();
+    assert!(t1.rows[0].cells[0].props.fmt_change.is_none());
+    assert_no_para_revisions(&s1.doc, t1.rows[0].cells[0].blocks[0].as_para().unwrap(), "matched_table_cell");
+
+    // 2. Cell-diff table (`diff_table` path triggered by differing media in cell[0][0]).
+    let make_diff_doc = |pic: &[u8], with_foreign: bool| -> Document {
+        let mut d = Document::from_text("x");
+        let media = d.add_media(pic.to_vec(), "png");
+        let mut c0 = Cell::with_text("Pic");
+        c0.props.picture = Some(Box::new(CellPicture { media, size: [10.0, 10.0], ..Default::default() }));
+        let mut p = Paragraph::with_text("Cell matched para", CharProps { bold: Some(true), ..Default::default() });
+        p.mark.italic = Some(true);
+        p.props.align = Some(Align::Center);
+        if with_foreign {
+            p.runs[0].props.fmt_change = PropChange::boxed(0, CharProps { bold: Some(false), ..Default::default() });
+            p.runs[0].props.ins = Some(1);
+            p.mark.fmt_change = PropChange::boxed(2, CharProps { italic: Some(false), ..Default::default() });
+            p.props.fmt_change = PropChange::boxed(3, ParaProps { align: Some(Align::Right), ..Default::default() });
+            d.revisions = vec![
+                prior_rev(RevisionKind::Format, 1),
+                prior_rev(RevisionKind::Insert, 2),
+                prior_rev(RevisionKind::Format, 3),
+                prior_rev(RevisionKind::Format, 4),
+            ];
+        }
+        let c1 = Cell { props: CellProps { span: 1, ..Default::default() }, blocks: vec![para_block(p)], ..Default::default() };
+        let t = Table { grid: vec![100.0, 100.0], rows: vec![Row { cells: vec![c0, c1], ..Default::default() }], ..Default::default() };
+        d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+        d
+    };
+    let (s2, _) =
+        compare_saved_json("cell_para_diff_table", make_diff_doc(b"orig", false), &make_diff_doc(b"rev", true), json!({"author": "Comparer"}));
+    let t2 = s2.doc.body[0].as_table().unwrap();
+    assert!(t2.rows[0].cells[0].props.fmt_change.is_some());
+    assert_no_para_revisions(&s2.doc, t2.rows[0].cells[1].blocks[0].as_para().unwrap(), "diff_table_cell");
+}

@@ -53,11 +53,12 @@ struct Recorder<'a> {
     /// never restore the original's. The compare entry points set this so [`Recorder::para`] keeps
     /// the ORIGINAL references; the editing path leaves it false, unchanged.
     keep_section_refs: bool,
-    /// Compare Documents adopts tables from another document whose revision list does not match
-    /// the result's. When set (only in [`compare_block`]), table, row, and cell comparisons never
-    /// preserve or copy pre-existing `fmt_change` records from either input: a record exists in
-    /// the result only when Compare itself creates one for a stripped-property difference.
-    clear_table_prior: bool,
+    /// Compare Documents adopts content from another document whose revision list does not match
+    /// the result's. When set (in [`compare_formatting`], [`compare_block`], and
+    /// [`compare_section`]), comparisons never preserve or copy pre-existing `fmt_change` records
+    /// from either input: a record exists in the result only when Compare itself creates one for a
+    /// stripped-property difference.
+    clear_prior: bool,
 }
 
 impl Recorder<'_> {
@@ -84,24 +85,18 @@ impl Recorder<'_> {
 
     /// The tracked change `after` should carry, given the props `before` the command (`f` strips
     /// everything that isn't formatting); `None` when it already carries the right one.
+    ///
+    /// In Compare mode (`clear_prior`), pre-existing records from either input are never kept or
+    /// resurrected: a `fmt_change` is written if and only if the stripped properties differ, using
+    /// Compare's own revision id and the stripped original properties as `old`.
     fn change<T: Clone + PartialEq>(&mut self, before: &T, after: &T, f: fn(&T) -> T, get: fn(&T) -> &Slot<T>) -> Option<Replacement<T>> {
         let (fb, fa) = (f(before), f(after));
         let (had, has) = (get(before), get(after));
-        self.change_values(fb, fa, had, has)
-    }
-
-    /// As [`Self::change`], for table/row/cell properties. In Compare mode (`clear_table_prior`),
-    /// pre-existing records from either input are never kept or resurrected: a `fmt_change` is
-    /// written if and only if the stripped properties differ, using Compare's own revision id and
-    /// the stripped original properties as `old`.
-    fn table_change<T: Clone + PartialEq>(&mut self, before: &T, after: &T, f: fn(&T) -> T, get: fn(&T) -> &Slot<T>) -> Option<Replacement<T>> {
-        if !self.clear_table_prior {
-            return self.change(before, after, f, get);
+        if self.clear_prior {
+            let want = if fb == fa { None } else { PropChange::boxed(self.rid(), fb) };
+            return (want != *has).then_some(Replacement(want));
         }
-        let (fb, fa) = (f(before), f(after));
-        let has = get(after);
-        let want = if fb == fa { None } else { PropChange::boxed(self.rid(), fb) };
-        (want != *has).then_some(Replacement(want))
+        self.change_values(fb, fa, had, has)
     }
 
     fn change_values<T: Clone + PartialEq>(&mut self, fb: T, fa: T, had: &Slot<T>, has: &Slot<T>) -> Option<Replacement<T>> {
@@ -217,11 +212,11 @@ impl Recorder<'_> {
             }
             (Block::Table(tb), Block::Table(ta)) if tb.rows.len() == ta.rows.len() && tb.grid == ta.grid => {
                 let Block::Table(ta) = Arc::make_mut(after) else { return };
-                if let Some(Replacement(w)) = self.table_change(&tb.props, &ta.props, strip_table, |t| &t.fmt_change) {
+                if let Some(Replacement(w)) = self.change(&tb.props, &ta.props, strip_table, |t| &t.fmt_change) {
                     ta.props.fmt_change = w;
                 }
                 for (rb, ra) in tb.rows.iter().zip(ta.rows.iter_mut()) {
-                    if let Some(Replacement(w)) = self.table_change(&rb.props, &ra.props, strip_row, |r| &r.fmt_change) {
+                    if let Some(Replacement(w)) = self.change(&rb.props, &ra.props, strip_row, |r| &r.fmt_change) {
                         ra.props.fmt_change = w;
                     }
                     if rb.cells.len() != ra.cells.len() {
@@ -229,7 +224,7 @@ impl Recorder<'_> {
                     }
                     for (cb, ca) in rb.cells.iter().zip(ra.cells.iter_mut()) {
                         // Merges are structure, not formatting: span and vertical merge stay out.
-                        if let Some(Replacement(w)) = self.table_change(&cb.props, &ca.props, strip_cell, |c| &c.fmt_change) {
+                        if let Some(Replacement(w)) = self.change(&cb.props, &ca.props, strip_cell, |c| &c.fmt_change) {
                             ca.props.fmt_change = w;
                         }
                         self.blocks(&cb.blocks, &mut ca.blocks, depth + 1);
@@ -298,7 +293,7 @@ pub(crate) fn record(s: &mut Session, id: &str, before: &Document) {
         revisions: &mut doc.revisions,
         rid: None,
         keep_section_refs: false,
-        clear_table_prior: false,
+        clear_prior: false,
     };
     r.blocks(&before.body, &mut doc.body, 0);
     for (k, pb) in &before.parts {
@@ -335,7 +330,7 @@ impl ParaPropTracker {
             revisions: &mut s.doc.revisions,
             rid: None,
             keep_section_refs: false,
-            clear_table_prior: false,
+            clear_prior: false,
         };
         r.change(before, after, ParaProps::formatting, |p| &p.fmt_change)
             .map(|Replacement(change)| change)
@@ -360,7 +355,7 @@ pub(crate) fn record_para_props(s: &mut Session, story: StoryRef, path: &Path, b
         revisions: &mut s.doc.revisions,
         rid: None,
         keep_section_refs: false,
-        clear_table_prior: false,
+        clear_prior: false,
     };
     if let Some(Replacement(want)) = r.change(before, &after, ParaProps::formatting, |p| &p.fmt_change) {
         let p = s.doc.para_mut(story, path)?;
@@ -370,26 +365,67 @@ pub(crate) fn record_para_props(s: &mut Session, story: StoryRef, path: &Path, b
     Ok(())
 }
 
-/// Whether `b` (a table or any nested table inside its cells, at any depth) carries any
-/// `fmt_change` record on a table, row, per-row exception (`w:tblPrEx`), or cell.
-fn block_has_table_fmt_change(b: &Block) -> bool {
-    let Block::Table(root) = b else { return false };
-    let mut stack = vec![root];
-    while let Some(t) = stack.pop() {
-        if t.props.fmt_change.is_some() {
-            return true;
-        }
-        for row in &t.rows {
-            if row.props.fmt_change.is_some() || row.props.exceptions.as_deref().is_some_and(|e| e.fmt_change.is_some()) {
-                return true;
-            }
-            for cell in &row.cells {
-                if cell.props.fmt_change.is_some() {
+/// Whether `p` carries any tracked revision metadata (run or paragraph-mark `ins`/`del`/`fmt_change`,
+/// paragraph `fmt_change`/`num_change`, or embedded section `fmt_change`).
+fn para_has_revisions(p: &Paragraph) -> bool {
+    p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some() || r.props.fmt_change.is_some())
+        || p.mark.ins.is_some()
+        || p.mark.del.is_some()
+        || p.mark.fmt_change.is_some()
+        || p.props.fmt_change.is_some()
+        || p.props.num_change.is_some()
+        || p.section.as_deref().is_some_and(|s| s.fmt_change.is_some())
+}
+
+/// Clears all tracked revision metadata from `p` (runs, paragraph mark, paragraph props, numbering
+/// change, and embedded section) without altering visible formatting.
+pub(crate) fn clear_para_revisions(p: &mut Paragraph) {
+    if !para_has_revisions(p) {
+        return;
+    }
+    for r in &mut p.runs {
+        r.props.ins = None;
+        r.props.del = None;
+        r.props.fmt_change = None;
+    }
+    p.mark.ins = None;
+    p.mark.del = None;
+    p.mark.fmt_change = None;
+    p.props.fmt_change = None;
+    p.props.num_change = None;
+    if let Some(sect) = p.section.as_deref_mut() {
+        sect.fmt_change = None;
+    }
+    p.normalize();
+    p.touch();
+}
+
+/// Whether `b` (a paragraph, table, or any nested block inside table cells at any depth) carries
+/// any tracked revision record.
+fn block_has_revisions(b: &Block) -> bool {
+    let mut stack = vec![b];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Block::Para(p) => {
+                if para_has_revisions(p) {
                     return true;
                 }
-                for cb in &cell.blocks {
-                    if let Block::Table(nested) = &**cb {
-                        stack.push(nested);
+            }
+            Block::Table(t) => {
+                if t.props.fmt_change.is_some() {
+                    return true;
+                }
+                for row in &t.rows {
+                    if row.props.fmt_change.is_some() || row.props.exceptions.as_deref().is_some_and(|e| e.fmt_change.is_some()) {
+                        return true;
+                    }
+                    for cell in &row.cells {
+                        if cell.props.fmt_change.is_some() {
+                            return true;
+                        }
+                        for cb in &cell.blocks {
+                            stack.push(cb);
+                        }
                     }
                 }
             }
@@ -398,29 +434,31 @@ fn block_has_table_fmt_change(b: &Block) -> bool {
     false
 }
 
-/// Clears every `fmt_change` record on a table, its rows (including per-row `exceptions`), its
-/// cells, and any nested tables at any depth, without altering visible properties or touching
-/// paragraph/run/section records. No-op (without cloning `Arc`) when none are present.
-pub(crate) fn clear_block_table_fmt_changes(b: &mut Arc<Block>) {
-    if !block_has_table_fmt_change(b) {
+/// Clears every tracked revision record in `b` (paragraphs, runs, marks, embedded sections, tables,
+/// rows including per-row `exceptions`, cells, and nested blocks at any depth) without altering
+/// visible properties. No-op (without cloning `Arc`) when none are present.
+pub(crate) fn clear_block_revisions(b: &mut Arc<Block>) {
+    if !block_has_revisions(b) {
         return;
     }
-    let Block::Table(root) = Arc::make_mut(b) else { return };
-    let mut stack = vec![root];
-    while let Some(t) = stack.pop() {
-        t.props.fmt_change = None;
-        for row in &mut t.rows {
-            row.props.fmt_change = None;
-            if let Some(ex) = row.props.exceptions.as_deref_mut() {
-                ex.fmt_change = None;
-            }
-            for cell in &mut row.cells {
-                cell.props.fmt_change = None;
-                for cb in &mut cell.blocks {
-                    if matches!(&**cb, Block::Table(_))
-                        && let Block::Table(nested) = Arc::make_mut(cb)
-                    {
-                        stack.push(nested);
+    let mut stack = vec![Arc::make_mut(b)];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Block::Para(p) => clear_para_revisions(p),
+            Block::Table(t) => {
+                t.props.fmt_change = None;
+                for row in &mut t.rows {
+                    row.props.fmt_change = None;
+                    if let Some(ex) = row.props.exceptions.as_deref_mut() {
+                        ex.fmt_change = None;
+                    }
+                    for cell in &mut row.cells {
+                        cell.props.fmt_change = None;
+                        for cb in &mut cell.blocks {
+                            if block_has_revisions(cb) {
+                                stack.push(Arc::make_mut(cb));
+                            }
+                        }
                     }
                 }
             }
@@ -429,8 +467,10 @@ pub(crate) fn clear_block_table_fmt_changes(b: &mut Arc<Block>) {
 }
 
 /// Compare Documents: record how paragraph `new` (the revised version, same text) is formatted
-/// differently from `old` as tracked formatting changes by `author`.
+/// differently from `old` as tracked formatting changes by `author`. Pre-existing revision records
+/// on `new` are cleared before comparison, and pre-existing records on `old` are never copied over.
 pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions: &mut Vec<Revision>, author: &str, date: &str) {
+    clear_para_revisions(new);
     let mut r = Recorder {
         author: author.to_string(),
         date: date.to_string(),
@@ -438,22 +478,21 @@ pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions
         revisions,
         rid: None,
         keep_section_refs: true,
-        clear_table_prior: false,
+        clear_prior: true,
     };
     r.para(old, new);
 }
 
 /// Compare Documents: record how block `new` (the revised version) is formatted differently from
-/// `old` as tracked formatting changes by `author`: a paragraph's section properties, or a
-/// matched table's, rows' and cells' properties (`w:sectPrChange`, `w:tblPrChange`,
-/// `w:trPrChange`, `w:tcPrChange`). Pre-existing table, row (including per-row exceptions), and
-/// cell `fmt_change` records on `new` (at any nesting depth) are cleared before comparison, and
-/// pre-existing table-family records on `old` are never copied over, so any surviving table-family
-/// `fmt_change` is always one Compare created. A table is compared when its row count and grid
-/// match; each row's properties are compared even when another row's cell count differs (only that
-/// row's cells are then skipped).
+/// `old` as tracked formatting changes by `author`: a paragraph's runs, mark, properties, and
+/// embedded section, or a matched table's, rows' and cells' properties (`w:sectPrChange`,
+/// `w:tblPrChange`, `w:trPrChange`, `w:tcPrChange`). Pre-existing revision records on `new` (at
+/// any nesting depth) are cleared before comparison, and pre-existing records on `old` are never
+/// copied over, so any surviving `fmt_change` is always one Compare created. A table is compared
+/// when its row count and grid match; each row's properties are compared even when another row's
+/// cell count differs (only that row's cells are then skipped).
 pub(crate) fn compare_block(old: &Arc<Block>, new: &mut Arc<Block>, revisions: &mut Vec<Revision>, author: &str, date: &str) {
-    clear_block_table_fmt_changes(new);
+    clear_block_revisions(new);
     let mut r = Recorder {
         author: author.to_string(),
         date: date.to_string(),
@@ -461,7 +500,7 @@ pub(crate) fn compare_block(old: &Arc<Block>, new: &mut Arc<Block>, revisions: &
         revisions,
         rid: None,
         keep_section_refs: true,
-        clear_table_prior: true,
+        clear_prior: true,
     };
     r.block(old, new, 0);
 }
@@ -470,6 +509,11 @@ pub(crate) fn compare_block(old: &Arc<Block>, new: &mut Arc<Block>, revisions: &
 /// differently from `old` as a tracked formatting change by `author`. Returns whether the
 /// section's properties differ (the caller takes the revised section then).
 pub(crate) fn compare_section(old: &SectionProps, new: &mut SectionProps, revisions: &mut Vec<Revision>, author: &str, date: &str) -> bool {
+    let (fb, fa) = (strip_section(old), strip_section(new));
+    if fb == fa {
+        new.fmt_change = None;
+        return false;
+    }
     let mut r = Recorder {
         author: author.to_string(),
         date: date.to_string(),
@@ -477,14 +521,10 @@ pub(crate) fn compare_section(old: &SectionProps, new: &mut SectionProps, revisi
         revisions,
         rid: None,
         keep_section_refs: false,
-        clear_table_prior: false,
+        clear_prior: true,
     };
-    if let Some(Replacement(w)) = r.change(old, new, strip_section, |s| &s.fmt_change) {
-        new.fmt_change = w;
-        true
-    } else {
-        false
-    }
+    new.fmt_change = PropChange::boxed(r.rid(), fb);
+    true
 }
 
 /// The properties a change sets, as the Style Inspector lists them: `[{"prop", "value"}]` in

@@ -4,7 +4,7 @@ use super::{
     Arc, Block, CharProps, CmdError, CmdResult, Document, InlineObject, Paragraph, RevisionKind, Selection, Session, StoryRef, Value, json, p,
     para_block,
 };
-use crate::cmd::fmt_revisions::{MAX_DEPTH, clear_block_table_fmt_changes};
+use crate::cmd::fmt_revisions::{MAX_DEPTH, clear_block_revisions, clear_para_revisions};
 use wordcraft_doc::para::OBJ;
 
 /// Compare and Combine take the same settings.
@@ -105,7 +105,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         }
         for part in frag.parts.values_mut() {
             for b in &mut part.blocks {
-                clear_block_table_fmt_changes(b);
+                clear_block_revisions(b);
                 remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
             }
         }
@@ -434,10 +434,12 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
                         let mut p = pb.clone();
+                        clear_para_revisions(&mut p);
                         if ctx.opts.formatting && pa.text == pb.text {
+                            let baseline = p.clone();
                             let before = doc.revisions.len();
                             crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date);
-                            if doc.revisions.len() > before || para_changed_ignoring_refs(&p, pb) {
+                            if doc.revisions.len() > before || para_changed_ignoring_refs(&p, &baseline) {
                                 ctx.changes = ctx.changes.saturating_add(1);
                             }
                         }
@@ -447,7 +449,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     diff_matched_table(doc, (a, ta), (b, tb), ctx, depth, &mut out);
                 } else if let Some(x) = b.or(a) {
                     let mut kept = x.clone();
-                    clear_block_table_fmt_changes(&mut kept);
+                    clear_block_revisions(&mut kept);
                     out.push(kept);
                 }
                 i += 1;
@@ -1349,7 +1351,7 @@ fn diff_matched_table(
             // `fmt_change` records at adoption, then property-compare so only Compare's
             // own changes are tracked on the kept revised table.
             let mut t = (*bb).clone();
-            clear_block_table_fmt_changes(&mut t);
+            clear_block_revisions(&mut t);
             if ctx.opts.formatting {
                 let baseline = t.clone();
                 let before = doc.revisions.len();
@@ -1361,7 +1363,7 @@ fn diff_matched_table(
             out.push(t);
         } else if let Some(x) = b.or(a) {
             let mut kept = x.clone();
-            clear_block_table_fmt_changes(&mut kept);
+            clear_block_revisions(&mut kept);
             out.push(kept);
         }
     } else if depth < wordcraft_doc::table::MAX_TABLE_DEPTH && same_table_cells(ta, tb, ctx) {
@@ -1369,7 +1371,7 @@ fn diff_matched_table(
     } else {
         if let Some(x) = a.or(b) {
             let mut kept = x.clone();
-            clear_block_table_fmt_changes(&mut kept);
+            clear_block_revisions(&mut kept);
             out.push(kept);
         }
         *ctx.table_fallbacks = ctx.table_fallbacks.saturating_add(1);
@@ -1474,7 +1476,7 @@ fn diff_table(
                 }
             } else {
                 for b in &mut cb.blocks {
-                    clear_block_table_fmt_changes(b);
+                    clear_block_revisions(b);
                 }
             }
         }
