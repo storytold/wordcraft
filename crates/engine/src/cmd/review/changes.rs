@@ -132,8 +132,12 @@ fn resolve_styles_sel(s: &mut Session, whole_body: bool, accept: bool) -> Result
     if !s.doc.styles.styles.iter().any(|st| st.para_change.is_some() || st.chr_change.is_some()) {
         return Ok(false);
     }
-    for st in &mut std::sync::Arc::make_mut(&mut s.doc.styles).styles {
+    let sheet = std::sync::Arc::make_mut(&mut s.doc.styles);
+    for st in &mut sheet.styles {
         fmt_revisions::resolve_style(st, accept);
+    }
+    if !accept {
+        fmt_revisions::recompute_inherited_numbering(sheet);
     }
     Ok(true)
 }
@@ -176,8 +180,12 @@ fn resolve_style_change(s: &mut Session, style: &str, rev: u32, accept: bool) ->
     if !s.doc.styles.styles.iter().any(|st| st.id == style && revs(st).contains(&Some(rev))) {
         return false;
     }
-    for st in std::sync::Arc::make_mut(&mut s.doc.styles).styles.iter_mut().filter(|st| st.id == style) {
+    let sheet = std::sync::Arc::make_mut(&mut s.doc.styles);
+    for st in sheet.styles.iter_mut().filter(|st| st.id == style) {
         fmt_revisions::resolve_style_rev(st, rev, accept);
+    }
+    if !accept {
+        fmt_revisions::recompute_inherited_numbering(sheet);
     }
     true
 }
@@ -408,8 +416,12 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     }
     fmt_revisions::resolve_section(&mut s.doc.last_section, accept);
     if s.doc.styles.styles.iter().any(|st| st.para_change.is_some() || st.chr_change.is_some()) {
-        for st in &mut std::sync::Arc::make_mut(&mut s.doc.styles).styles {
+        let sheet = std::sync::Arc::make_mut(&mut s.doc.styles);
+        for st in &mut sheet.styles {
             fmt_revisions::resolve_style(st, accept);
+        }
+        if !accept {
+            fmt_revisions::recompute_inherited_numbering(sheet);
         }
     }
     // The note separators are block lists of their own, not stories; they must not keep ids of

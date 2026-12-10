@@ -361,19 +361,35 @@ pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value 
         let based_on = st.based_on.as_deref().and_then(|r| resolve(doc, &map, r)).filter(|b| *b != target);
         let next = st.next.as_deref().and_then(|r| resolve(doc, &map, r));
         let linked = st.linked.as_deref().and_then(|r| map.get(r).cloned());
-        let numbering = st.para.numbering.map(|mut n| {
-            if n.num != 0 {
-                n.num = import_num(doc, src, n.num, &map, &mut nums).unwrap_or(0);
+        let (numbering, numbering_from_base) = if st.numbering_from_base {
+            // Inherited numbering resolves against the destination base via recompute below.
+            if based_on.is_some() {
+                (st.para.numbering.map(|n| wordcraft_doc::props::NumRef { num: 0, level: n.level }), true)
+            } else {
+                (None, false)
             }
-            n
-        });
+        } else {
+            let n = st
+                .para
+                .numbering
+                .map(|mut n| {
+                    if n.num != 0 {
+                        n.num = import_num(doc, src, n.num, &map, &mut nums).unwrap_or(0);
+                    }
+                    n
+                })
+                .filter(|n| n.num != 0 || st.para.numbering.is_some_and(|o| o.num == 0));
+            (n, false)
+        };
         if let Some(d) = Arc::make_mut(&mut doc.styles).get_mut(&target) {
             d.based_on = based_on;
             d.next = next;
             d.linked = linked;
-            d.para.numbering = numbering.filter(|n| n.num != 0 || st.para.numbering.is_some_and(|o| o.num == 0));
+            d.para.numbering = numbering;
+            d.numbering_from_base = numbering_from_base;
         }
     }
+    super::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut doc.styles));
     json!({"added": added, "replaced": replaced, "skipped": skipped})
 }
 
@@ -578,5 +594,48 @@ mod tests {
         assert_eq!(local_path("T.dotx", Some(Path::new("//?/C:/docs/Letter.docx"))), Some(PathBuf::from("//?/C:/docs/T.dotx")));
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz%4"), "%zz%4");
+    }
+
+    #[test]
+    fn copy_styles_preserves_inherited_numbering_against_destination_base() {
+        let mut src = Document::new();
+        let src_num = Arc::make_mut(&mut src.numbering).add_list(ListKind::Numbered);
+        let mut base_src = Style { id: "OutlineBase".into(), name: "Outline Base".into(), ..Default::default() };
+        base_src.para.numbering = Some(NumRef { num: src_num, level: 0 });
+        let mut child_src = Style {
+            id: "OutlineChild".into(),
+            name: "Outline Child".into(),
+            based_on: Some("OutlineBase".into()),
+            numbering_from_base: true,
+            ..Default::default()
+        };
+        child_src.para.numbering = Some(NumRef { num: src_num, level: 2 });
+        let mut explicit_src = Style { id: "ExplicitList".into(), name: "Explicit List".into(), ..Default::default() };
+        explicit_src.para.numbering = Some(NumRef { num: src_num, level: 1 });
+        Arc::make_mut(&mut src.styles).upsert(base_src);
+        Arc::make_mut(&mut src.styles).upsert(child_src);
+        Arc::make_mut(&mut src.styles).upsert(explicit_src);
+
+        let mut doc = Document::new();
+        let dst_num = Arc::make_mut(&mut doc.numbering).add_list(ListKind::Bullet);
+        let mut base_dst = Style { id: "OutlineBase".into(), name: "Outline Base".into(), ..Default::default() };
+        base_dst.para.numbering = Some(NumRef { num: dst_num, level: 0 });
+        Arc::make_mut(&mut doc.styles).upsert(base_dst);
+
+        copy_styles(&mut doc, &src, &["OutlineChild".into(), "ExplicitList".into()]);
+
+        let child = doc.styles.get("OutlineChild").unwrap();
+        assert!(child.numbering_from_base, "copied inherited style keeps numbering_from_base");
+        assert_eq!(child.para.numbering, Some(NumRef { num: dst_num, level: 2 }), "resolves against destination base");
+
+        let explicit = doc.styles.get("ExplicitList").unwrap();
+        assert!(!explicit.numbering_from_base, "explicit source numbering stays explicit");
+        assert_ne!(explicit.para.numbering.map(|n| n.num), Some(dst_num));
+
+        // Later base-list edits propagate to the copied inherited child.
+        let new_dst_num = Arc::make_mut(&mut doc.numbering).add_list(ListKind::Numbered);
+        Arc::make_mut(&mut doc.styles).get_mut("OutlineBase").unwrap().para.numbering = Some(NumRef { num: new_dst_num, level: 0 });
+        crate::cmd::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut doc.styles));
+        assert_eq!(doc.styles.get("OutlineChild").unwrap().para.numbering, Some(NumRef { num: new_dst_num, level: 2 }));
     }
 }

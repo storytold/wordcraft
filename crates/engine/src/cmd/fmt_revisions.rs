@@ -8,14 +8,15 @@
 //! Like Word, an author's later changes to the same text keep the formatting before their first
 //! one, and formatting changed back to what it was stops being a change.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use wordcraft_doc::props::VMerge;
-use wordcraft_doc::props::{CellProps, CharProps, ParaProps, PropChange, RowProps, TableProps};
+use wordcraft_doc::props::{CellProps, CharProps, NumRef, ParaProps, PropChange, RowProps, TableProps};
 use wordcraft_doc::section::SectionProps;
-use wordcraft_doc::styles::Style;
+use wordcraft_doc::styles::{Style, StyleSheet};
 use wordcraft_doc::table::{Cell, Row, Table};
 use wordcraft_doc::{Block, Blocks, Document, Paragraph, Path, Revision, RevisionKind, StoryRef};
 
@@ -184,6 +185,37 @@ impl Recorder<'_> {
         }
     }
 
+    /// Record a style's paragraph-property change (including `numbering_from_base` provenance).
+    /// Returns `true` when `new` was updated.
+    fn style_para(&mut self, old: &Style, new: &mut Style, old_ch: &Slot<ParaProps>, new_ch: &Slot<ParaProps>) -> bool {
+        let fb = old.para.formatting();
+        let fa = new.para.formatting();
+        let same_para = fb == fa && old.numbering_from_base == new.numbering_from_base;
+        let own = old_ch.as_ref().filter(|c| self.own(c.rev));
+        let want = if same_para {
+            (new_ch.is_none() && old_ch.is_some()).then(|| old_ch.clone())
+        } else {
+            let old_val = own.map(|c| c.old.clone()).unwrap_or(fb);
+            let old_prov = if own.is_some() { old.old_numbering_from_base } else { old.numbering_from_base };
+            let next = if old_val == fa && old_prov == new.numbering_from_base {
+                None
+            } else {
+                let rev = own.map(|c| c.rev).unwrap_or_else(|| self.rid());
+                PropChange::boxed(rev, old_val)
+            };
+            (next != *new_ch).then_some(next)
+        };
+        let Some(want) = want else { return false };
+        // The recorded old side is either the original style's earlier change (kept when the
+        // formatting matches or belongs to this author) or its current properties. Carry the
+        // matching provenance so rejecting writes the right list.
+        let from_old_change = old_ch.is_some() && (same_para || own.is_some());
+        new.old_numbering_from_base =
+            if want.is_some() { if from_old_change { old.old_numbering_from_base } else { old.numbering_from_base } } else { false };
+        new.para_change = want;
+        true
+    }
+
     /// Record the style-definition changes between `before` and `after` (the same style list):
     /// a style `after` formats differently from `before` carries the style as it was.
     fn styles(&mut self, before: &[Style], after: &mut [Style]) {
@@ -199,9 +231,8 @@ impl Recorder<'_> {
             if let Some(rev) = prior_style_rid {
                 self.rid = Some(rev);
             }
-            if let Some(Replacement(want)) = self.change_values(b.para.formatting(), a.para.formatting(), &b.para_change, &a.para_change) {
-                a.para_change = want;
-            }
+            let after_para_ch = a.para_change.clone();
+            self.style_para(b, a, &b.para_change, &after_para_ch);
             if let Some(Replacement(want)) = self.change_values(b.chr.formatting(), a.chr.formatting(), &b.chr_change, &a.chr_change) {
                 a.chr_change = want;
             }
@@ -295,6 +326,51 @@ pub(crate) fn record_para_props(s: &mut Session, story: StoryRef, path: &Path, b
 pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions: &mut Vec<Revision>, author: &str, date: &str) {
     let mut r = Recorder { author: author.to_string(), date: date.to_string(), before: &[], revisions, rid: None };
     r.para(old, new);
+}
+
+/// Compare Documents: record how style `new` is formatted differently from `old` as
+/// tracked formatting changes by `author`.
+///
+/// Paragraph properties are skipped for [`wordcraft_doc::StyleKind::Character`] styles,
+/// and character properties are skipped for [`wordcraft_doc::StyleKind::Numbering`] styles.
+/// `before` is the document's revisions before the comparison, so a change the author already
+/// made keeps the formatting from before their first change. Returns `true` only when at least
+/// one formatting change revision was recorded on `new`.
+pub(crate) fn compare_style(
+    old: &wordcraft_doc::Style,
+    new: &mut wordcraft_doc::Style,
+    before: &[Revision],
+    revisions: &mut Vec<Revision>,
+    author: &str,
+    date: &str,
+) -> bool {
+    let mut r = Recorder { author: author.to_string(), date: date.to_string(), before, revisions, rid: None };
+    let mut changed = false;
+    let old_para_ch = old.para_change.clone().or_else(|| old.para.fmt_change.clone());
+    let new_para_ch = new.para_change.clone().or_else(|| new.para.fmt_change.clone());
+    if new.kind != wordcraft_doc::StyleKind::Character {
+        if r.style_para(old, new, &old_para_ch, &new_para_ch) {
+            new.para.fmt_change = None;
+            changed = true;
+        }
+        if old.para.formatting() == new.para.formatting()
+            && old.numbering_from_base == new.numbering_from_base
+            && new.para.num_change.is_none()
+            && old.para.num_change.is_some()
+        {
+            new.para.num_change = old.para.num_change.clone();
+        }
+    }
+    let old_chr_ch = old.chr_change.clone().or_else(|| old.chr.fmt_change.clone());
+    let new_chr_ch = new.chr_change.clone().or_else(|| new.chr.fmt_change.clone());
+    if new.kind != wordcraft_doc::StyleKind::Numbering
+        && let Some(Replacement(want)) = r.change_values(old.chr.formatting(), new.chr.formatting(), &old_chr_ch, &new_chr_ch)
+    {
+        new.chr_change = want;
+        new.chr.fmt_change = None;
+        changed = true;
+    }
+    changed
 }
 
 /// The properties a change sets, as the Style Inspector lists them: `[{"prop", "value"}]` in
@@ -408,6 +484,75 @@ pub fn resolve_para(p: &mut ParaProps, accept: bool) {
     }
 }
 
+/// Recompute paragraph list numbering for styles that inherit numbering from a based-on style,
+/// returning the ids of styles whose numbering changed. Runs in `O(S * depth + n log n)` time.
+pub(crate) fn recompute_inherited_numbering(sheet: &mut StyleSheet) -> Vec<String> {
+    let mut inheriting: Vec<usize> =
+        (0..sheet.styles.len()).filter(|&i| sheet.styles[i].numbering_from_base && sheet.styles[i].para.numbering.is_some()).collect();
+    if inheriting.is_empty() {
+        return Vec::new();
+    }
+
+    const MAX_CHAIN: usize = 32;
+    let parent: Vec<Option<usize>> = {
+        let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(sheet.styles.len());
+        for (i, st) in sheet.styles.iter().enumerate() {
+            by_id.entry(st.id.as_str()).or_insert(i);
+        }
+        sheet.styles.iter().map(|st| st.based_on.as_deref().and_then(|b| by_id.get(b).copied())).collect()
+    };
+
+    let depth_of = |start: usize| -> usize {
+        let mut cur = start;
+        let mut visited = [usize::MAX; MAX_CHAIN];
+        visited[0] = cur;
+        let mut seen = 1usize;
+        while let Some(p) = parent.get(cur).copied().flatten() {
+            if seen >= MAX_CHAIN || visited[..seen].contains(&p) {
+                return usize::MAX;
+            }
+            visited[seen] = p;
+            seen += 1;
+            cur = p;
+        }
+        seen
+    };
+    inheriting.sort_by_cached_key(|&i| depth_of(i));
+
+    let mut changed = Vec::new();
+    for i in inheriting {
+        let Some(level) = sheet.styles.get(i).and_then(|s| s.para.numbering).map(|n| n.level) else { continue };
+        let Some(base_idx) = parent.get(i).copied().flatten() else { continue };
+        let mut cur = Some(base_idx);
+        let mut visited = [usize::MAX; MAX_CHAIN];
+        let mut seen = 0usize;
+        let mut found_num = None;
+        while let Some(idx) = cur {
+            if seen >= MAX_CHAIN || visited[..seen].contains(&idx) {
+                break;
+            }
+            visited[seen] = idx;
+            seen += 1;
+            if let Some(st) = sheet.styles.get(idx)
+                && !st.numbering_from_base
+                && let Some(n) = st.para.numbering
+            {
+                found_num = Some(n.num);
+                break;
+            }
+            cur = parent.get(idx).copied().flatten();
+        }
+        let next = found_num.map(|num| NumRef { num, level });
+        if let Some(st) = sheet.styles.get_mut(i)
+            && st.para.numbering != next
+        {
+            st.para.numbering = next;
+            changed.push(st.id.clone());
+        }
+    }
+    changed
+}
+
 /// Accept or reject every table, row, cell and section change in `blocks` (paragraph changes
 /// are resolved with their text).
 pub fn resolve_containers(blocks: &mut Blocks, accept: bool, depth: usize) {
@@ -469,8 +614,12 @@ pub fn resolve_cell(c: &mut Cell, accept: bool) {
 
 /// Accept or reject a style definition change.
 pub fn resolve_style(st: &mut Style, accept: bool) {
-    if let Some(ch) = st.para_change.take().filter(|_| !accept) {
-        st.para = ch.old;
+    if let Some(ch) = st.para_change.take() {
+        let old_prov = std::mem::take(&mut st.old_numbering_from_base);
+        if !accept {
+            st.para = ch.old;
+            st.numbering_from_base = old_prov;
+        }
     }
     if let Some(ch) = st.chr_change.take().filter(|_| !accept) {
         st.chr = ch.old;
@@ -480,8 +629,12 @@ pub fn resolve_style(st: &mut Style, accept: bool) {
 /// Accept or reject one revision's property changes in a style definition (in a file the paragraph
 /// and run properties can carry different revisions).
 pub fn resolve_style_rev(st: &mut Style, rev: u32, accept: bool) {
-    if let Some(ch) = st.para_change.take_if(|ch| ch.rev == rev).filter(|_| !accept) {
-        st.para = ch.old;
+    if let Some(ch) = st.para_change.take_if(|ch| ch.rev == rev) {
+        let old_prov = std::mem::take(&mut st.old_numbering_from_base);
+        if !accept {
+            st.para = ch.old;
+            st.numbering_from_base = old_prov;
+        }
     }
     if let Some(ch) = st.chr_change.take_if(|ch| ch.rev == rev).filter(|_| !accept) {
         st.chr = ch.old;
