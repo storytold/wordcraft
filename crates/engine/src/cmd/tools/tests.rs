@@ -3892,3 +3892,196 @@ fn compare_style_reuses_a_shared_list_for_a_revised_only_style() {
     let _ = std::fs::remove_file(orig_path);
     let _ = std::fs::remove_file(rev_path);
 }
+
+/// #5841: importing into a document whose largest numbering IDs are `u32::MAX` allocates unused
+/// IDs instead of saturating onto an occupied one.
+#[test]
+fn compare_style_import_allocates_free_ids_past_saturation() {
+    let mut original = Document::from_text("Item");
+    let num = 1;
+    {
+        let numbering = Arc::make_mut(&mut original.numbering);
+        numbering.abstracts.push(wordcraft_doc::numbering::AbstractNum { id: 0, ..Default::default() });
+        numbering.abstracts.push(wordcraft_doc::numbering::AbstractNum { id: u32::MAX, ..Default::default() });
+        // List 1 and the maximum list both name abstract 1, which this document does not define:
+        // its ID must still be reserved when an imported definition is allocated.
+        for id in [num, u32::MAX] {
+            numbering.nums.push(wordcraft_doc::numbering::Num { id, abstract_id: 1, start_overrides: Vec::new(), level_overrides: Vec::new() });
+        }
+    }
+    if let Some(h) = Arc::make_mut(&mut original.styles).get_mut("Heading1") {
+        h.para.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+    }
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-free-id-orig-{}.docx", std::process::id()));
+    std::fs::write(&orig_path, wordcraft_docx::write(&original).unwrap()).unwrap();
+
+    let mut revised = Document::from_text("Item");
+    let revised_num = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Bullet);
+    assert_eq!(revised_num, num, "both documents use the same numeric ID");
+    if let Some(h) = Arc::make_mut(&mut revised.styles).get_mut("Heading1") {
+        h.para.numbering = Some(wordcraft_doc::props::NumRef { num: revised_num, level: 0 });
+    }
+    let new_levels = revised.numbering.abstract_of(revised_num).expect("revised list definition").levels.clone();
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-free-id-rev-{}.docx", std::process::id()));
+    std::fs::write(&rev_path, wordcraft_docx::write(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    let r = s
+        .run(
+            "review.compare",
+            &json!({
+                "original": orig_path.to_string_lossy(),
+                "path": rev_path.to_string_lossy(),
+                "author": "Reviewer"
+            }),
+        )
+        .unwrap();
+    assert_eq!(r["changes"], 1, "the differing list is a style change");
+
+    let h1 = s.doc.styles.get("Heading1").expect("Heading1 style exists");
+    let imported = h1.para.numbering.expect("style still numbered").num;
+    assert_ne!(imported, u32::MAX, "the imported instance must not reuse the occupied maximum ID");
+    assert_eq!(s.doc.numbering.nums.iter().filter(|n| n.id == imported).count(), 1, "the imported instance ID is unique");
+    let aid = s.doc.numbering.num(imported).expect("imported list exists").abstract_id;
+    assert_ne!(aid, u32::MAX, "the imported abstract must not reuse the occupied maximum ID");
+    assert_ne!(aid, 1, "the imported abstract must not reuse an ID an existing list references");
+    assert_eq!(s.doc.numbering.abstracts.iter().filter(|a| a.id == aid).count(), 1, "the imported abstract ID is unique");
+    assert!(s.doc.numbering.abstract_of(num).is_none(), "the original list still has no definition of its own");
+    assert_eq!(s.doc.numbering.abstract_of(imported).map(|a| &a.levels), Some(&new_levels));
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
+
+/// #5841: a compare-recorded style change carries the provenance of the old side it recorded,
+/// not a stale flag from the revised style.
+#[test]
+fn compare_style_records_old_numbering_provenance() {
+    let old = wordcraft_doc::Style {
+        id: "Child".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: 7, level: 0 }), ..Default::default() },
+        numbering_from_base: false,
+        old_numbering_from_base: true,
+        ..Default::default()
+    };
+    let mut new = wordcraft_doc::Style {
+        id: "Child".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: 9, level: 0 }), ..Default::default() },
+        numbering_from_base: true,
+        old_numbering_from_base: true,
+        ..Default::default()
+    };
+    let mut revisions = Vec::new();
+    let changed = crate::cmd::fmt_revisions::compare_style(&old, &mut new, &[], &mut revisions, "Reviewer", "2026-01-01T00:00:00Z");
+    assert!(changed);
+    assert_eq!(new.para_change.as_deref().expect("change recorded").old.numbering, Some(wordcraft_doc::props::NumRef { num: 7, level: 0 }));
+    assert!(!new.old_numbering_from_base, "the old side is the original's explicit current list");
+
+    let old = wordcraft_doc::Style {
+        id: "Child".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps {
+            numbering: Some(wordcraft_doc::props::NumRef { num: 7, level: 0 }),
+            fmt_change: wordcraft_doc::props::PropChange::boxed(
+                0,
+                wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: 5, level: 0 }), ..Default::default() },
+            ),
+            ..Default::default()
+        },
+        numbering_from_base: true,
+        old_numbering_from_base: false,
+        ..Default::default()
+    };
+    let before = vec![wordcraft_doc::Revision {
+        kind: wordcraft_doc::RevisionKind::Format,
+        author: "Reviewer".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    }];
+    let mut revisions = before.clone();
+    let mut new = wordcraft_doc::Style {
+        id: "Child".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: 9, level: 0 }), ..Default::default() },
+        numbering_from_base: true,
+        old_numbering_from_base: true,
+        ..Default::default()
+    };
+    let changed = crate::cmd::fmt_revisions::compare_style(&old, &mut new, &before, &mut revisions, "Reviewer", "2026-01-01T00:00:00Z");
+    assert!(changed);
+    assert_eq!(new.para_change.as_deref().expect("change kept").old.numbering, Some(wordcraft_doc::props::NumRef { num: 5, level: 0 }));
+    assert!(!new.old_numbering_from_base, "the earlier change's old side was explicit");
+}
+
+/// #5841: comparing against plain text input skips style synchronization to keep customized styles intact.
+#[test]
+fn compare_text_preserves_customized_styles() {
+    let mut s = Session::new(Document::from_text("Original text"));
+    if let Some(h) = Arc::make_mut(&mut s.doc.styles).get_mut("Heading1") {
+        h.chr.size = Some(28.0);
+        h.para.space_after = Some(14.0);
+    }
+    let _ = s
+        .run(
+            "review.compare",
+            &json!({
+                "text": "Revised text",
+                "formatting": true,
+            }),
+        )
+        .unwrap();
+
+    let h1 = s.doc.styles.get("Heading1").expect("Heading1 style exists");
+    assert_eq!(h1.chr.size, Some(28.0));
+    assert_eq!(h1.para.space_after, Some(14.0));
+    assert!(h1.chr.fmt_change.is_none());
+    assert!(h1.para.fmt_change.is_none());
+}
+
+#[test]
+fn compare_word_diff_preserves_run_formatting_and_records_para_list_change() {
+    let mut original = Document::new();
+    let num1 = Arc::make_mut(&mut original.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    original.body = vec![Arc::new(wordcraft_doc::Block::Para(wordcraft_doc::Paragraph {
+        text: "Old cat.".into(),
+        runs: vec![
+            wordcraft_doc::Run { len: 4, props: wordcraft_doc::props::CharProps { bold: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 4, props: wordcraft_doc::props::CharProps { italic: Some(true), ..Default::default() } },
+        ],
+        props: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: num1, level: 0 }), ..Default::default() },
+        ..Default::default()
+    }))];
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-wdiff-orig-{}.docx", std::process::id()));
+    std::fs::write(&orig_path, wordcraft_docx::write(&original).unwrap()).unwrap();
+
+    let mut revised = Document::new();
+    let num2 = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Bullet);
+    revised.body = vec![Arc::new(wordcraft_doc::Block::Para(wordcraft_doc::Paragraph {
+        text: "Old dog.".into(),
+        runs: vec![
+            wordcraft_doc::Run { len: 4, props: wordcraft_doc::props::CharProps { bold: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 4, props: wordcraft_doc::props::CharProps { italic: Some(true), ..Default::default() } },
+        ],
+        props: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: num2, level: 0 }), ..Default::default() },
+        ..Default::default()
+    }))];
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-wdiff-rev-{}.docx", std::process::id()));
+    std::fs::write(&rev_path, wordcraft_docx::write(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy()})).unwrap();
+    let p = s.doc.body[0].as_para().expect("diffed paragraph");
+    assert!(p.runs.iter().all(|r| r.props.fmt_change.is_none()), "word_diff must not record bogus offset-mismatched run fmt_change");
+    assert!(p.props.fmt_change.is_some(), "paragraph property difference recorded");
+
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let p = s.doc.body[0].as_para().expect("rejected paragraph");
+    assert_eq!(p.plain_text(), "Old cat.");
+    assert_eq!(p.props.numbering, Some(wordcraft_doc::props::NumRef { num: num1, level: 0 }));
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
