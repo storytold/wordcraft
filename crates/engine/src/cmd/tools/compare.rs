@@ -181,6 +181,117 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     }))
 }
 
+/// Builds the comparison output paragraph for an unchanged block pair in `O(runs_a + runs_b)` time,
+/// preserving the original's tracked revision metadata and recording formatting differences when
+/// formatting comparison is enabled.
+fn build_same_para(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &DiffCtx<'_>) -> (Paragraph, bool) {
+    let track_fmt = ctx.opts.formatting && !ctx.plain_revised;
+    if pa.text == pb.text && !track_fmt {
+        return (pa.clone(), false);
+    }
+
+    let mut p = pb.clone();
+    let mut new_fmt = false;
+    let map = if pa.text == pb.text { None } else { Some(map_byte_offsets(&pa.text, &pb.text, ctx.opts)) };
+    let (ra, rb): (Vec<_>, Vec<_>) = (pa.run_ranges().collect(), pb.run_ranges().collect());
+    let mut out_runs: Vec<wordcraft_doc::para::Run> = Vec::with_capacity(ra.len().max(rb.len()));
+    let push_run = |out: &mut Vec<wordcraft_doc::para::Run>, len: usize, props: CharProps| {
+        if len == 0 {
+            return;
+        }
+        match out.last_mut() {
+            Some(last) if last.props == props => last.len += len,
+            _ => out.push(wordcraft_doc::para::Run { len, props }),
+        }
+    };
+    let gap_props = |props_b: &CharProps, props_a: Option<&CharProps>| -> CharProps {
+        if !track_fmt && let Some(pa_props) = props_a {
+            return pa_props.clone();
+        }
+        let mut pr = props_b.clone();
+        pr.ins = props_a.and_then(|p| p.ins);
+        pr.del = props_a.and_then(|p| p.del);
+        pr.fmt_change = props_a.and_then(|p| p.fmt_change.clone());
+        pr
+    };
+    let (mut ia, mut ib, mut cur) = (0usize, 0usize, 0usize);
+    while let (Some((r_a, props_a)), Some((r_b, props_b))) = (ra.get(ia), rb.get(ib)) {
+        let (a_start, a_end) = match &map {
+            Some(m) => (m.get(r_a.start).copied().unwrap_or(pb.text.len()), m.get(r_a.end).copied().unwrap_or(pb.text.len())),
+            None => (r_a.start, r_a.end),
+        };
+        let from = a_start.max(r_b.start).max(cur);
+        let gap_end = from.min(r_b.end);
+        if cur < gap_end {
+            push_run(&mut out_runs, gap_end - cur, gap_props(props_b, Some(props_a)));
+            cur = gap_end;
+        }
+        let to = a_end.min(r_b.end);
+        if from < to {
+            let props = if !track_fmt {
+                (*props_a).clone()
+            } else {
+                let mut pr = (*props_b).clone();
+                pr.ins = props_a.ins;
+                pr.del = props_a.del;
+                if props_a.formatting() != props_b.formatting() {
+                    pr.fmt_change = merge_fmt_change(doc, ctx, props_a.formatting(), &props_b.formatting(), props_a.fmt_change.as_deref());
+                    new_fmt = true;
+                } else {
+                    pr.fmt_change = props_a.fmt_change.clone();
+                }
+                pr
+            };
+            push_run(&mut out_runs, to - from, props);
+            cur = to;
+        }
+        if a_end <= r_b.end { ia += 1; }
+        if r_b.end <= a_end { ib += 1; }
+    }
+    let tail_a = ra.last().map(|(_, p)| *p);
+    while let Some((r_b, props_b)) = rb.get(ib) {
+        let gap_from = r_b.start.max(cur);
+        if gap_from < r_b.end {
+            push_run(&mut out_runs, r_b.end - gap_from, gap_props(props_b, tail_a));
+            cur = r_b.end;
+        }
+        ib += 1;
+    }
+    p.runs = out_runs;
+    p.normalize();
+    p.touch();
+    if !track_fmt {
+        p.mark = pa.mark.clone();
+        p.props = pa.props.clone();
+        p.section = pa.section.clone();
+        return (p, false);
+    }
+    p.mark.ins = pa.mark.ins;
+    p.mark.del = pa.mark.del;
+    if pa.mark.formatting() != pb.mark.formatting() {
+        p.mark.fmt_change = merge_fmt_change(doc, ctx, pa.mark.formatting(), &pb.mark.formatting(), pa.mark.fmt_change.as_deref());
+        new_fmt = true;
+    } else {
+        p.mark.fmt_change = pa.mark.fmt_change.clone();
+    }
+    if pa.props.formatting() != pb.props.formatting() {
+        p.props.fmt_change = merge_fmt_change(doc, ctx, pa.props.formatting(), &pb.props.formatting(), pa.props.fmt_change.as_deref());
+        new_fmt = true;
+    } else {
+        p.props.fmt_change = pa.props.fmt_change.clone();
+    }
+    if let (Some(sa), Some(sb)) = (&pa.section, &mut p.section) {
+        let (old_sec, new_sec) = (strip_section(sa), strip_section(sb));
+        if old_sec != new_sec {
+            sb.fmt_change = merge_fmt_change(doc, ctx, old_sec, &new_sec, sa.fmt_change.as_deref());
+            new_fmt = true;
+        } else {
+            sb.fmt_change = sa.fmt_change.clone();
+        }
+    }
+    (p, new_fmt)
+}
+
 /// Paired, inserted, and deleted footnote/endnote IDs resolved by [`prepare_notes`].
 struct NotePlan {
     paired: Vec<(u32, u32)>,
@@ -416,13 +527,9 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         out.push(para_block(word_diff(doc, pa, pb, ctx)));
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
-                        let mut p = pb.clone();
-                        if ctx.opts.formatting && pa.text == pb.text {
-                            let before = doc.revisions.len();
-                            crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date);
-                            if doc.revisions.len() > before || p != *pb {
-                                ctx.changes = ctx.changes.saturating_add(1);
-                            }
+                        let (p, changed) = build_same_para(doc, pa, pb, ctx);
+                        if changed {
+                            ctx.changes = ctx.changes.saturating_add(1);
                         }
                         out.push(para_block(p));
                     }
