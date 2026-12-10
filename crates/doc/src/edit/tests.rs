@@ -522,8 +522,9 @@ fn self_nested_text_box_paste_is_bounded() {
 }
 
 /// #10051: a linked box's anchor cut and pasted, or moved in one step (taken away, then put back
-/// elsewhere before anything prunes the old story, as a drag move does), keeps its link; a copy
-/// stands alone, and so does a paste the document can't tell is its own once the story is gone.
+/// elsewhere before anything prunes the old story, as a drag move does), keeps its link when the
+/// caller says the fragment is this document's; a copy stands alone, and so does a paste the
+/// document can't tell is its own.
 #[test]
 fn moved_text_box_keeps_its_link() {
     let mut d = doc(&["one", "two", "end"]);
@@ -549,10 +550,10 @@ fn moved_text_box_keeps_its_link() {
     assert_eq!(copied.text_box_chains(), vec![vec![a, b]]);
     assert_eq!(links_to_b(&copied), 1, "the copy stands alone");
 
-    // Moved in one step through the plain insert: linked.
+    // Moved in one step, the old story still here: linked.
     let mut dragged = d.clone();
     dragged.delete_range(&Pos::body(0, 0), &Pos::body(1, 0)).unwrap();
-    dragged.insert_fragment(&Pos::body(1, 3), &f).unwrap();
+    dragged.insert_fragment_linked(&Pos::body(1, 3), &f).unwrap();
     dragged.prune_text_boxes();
     linked(&dragged);
 
@@ -569,6 +570,65 @@ fn moved_text_box_keeps_its_link() {
     d.insert_fragment_linked(&Pos::body(0, 0), &f).unwrap();
     assert_eq!(links_to_b(&d), 1);
     assert_eq!(d.text_box_chains(), vec![vec![moved, b]]);
+}
+
+/// #10051 review: part ids are no proof a fragment is this document's. Another document with
+/// the same boxes and ids, its box pasted plainly over this one's (whose story, linked the same
+/// way, is still here until the prune), stands alone.
+#[test]
+fn same_ids_from_another_document_stay_unlinked() {
+    let build = || {
+        let mut d = doc(&["one", "two", "end"]);
+        let a = text_box(&mut d, &Pos::body(0, 3), "Flows on");
+        let b = text_box(&mut d, &Pos::body(1, 3), "");
+        d.parts.get_mut(&a).unwrap().body.next = Some(b);
+        d
+    };
+    let foreign = build().copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+    let mut d = build();
+    d.delete_range(&Pos::body(0, 0), &Pos::body(1, 0)).unwrap();
+    d.insert_fragment(&Pos::body(0, 0), &foreign).unwrap();
+    d.prune_text_boxes();
+    assert!(d.text_box_chains().is_empty());
+}
+
+/// #10051 review: a box that gained text of its own after the box linking to it was cut isn't
+/// linked to again, which would hide that text; one still empty is.
+#[test]
+fn cut_box_does_not_relink_to_a_box_with_text() {
+    let mut d = doc(&["one", "two", "end"]);
+    let a = text_box(&mut d, &Pos::body(0, 3), "Flows on");
+    let b = text_box(&mut d, &Pos::body(1, 3), "");
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    let f = d.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+    d.delete_range(&Pos::body(0, 0), &Pos::body(1, 0)).unwrap();
+    d.prune_text_boxes();
+    let mut empty = d.clone();
+    empty.insert_fragment_linked(&Pos::body(1, 3), &f).unwrap();
+    assert_eq!(empty.text_box_chains().len(), 1, "an empty box is linked again");
+    d.insert_text(&d.start_of(StoryRef::Part(b)), "Typed in B", &CharProps::default()).unwrap();
+    d.insert_fragment_linked(&Pos::body(1, 3), &f).unwrap();
+    assert!(d.text_box_chains().is_empty());
+    assert_eq!(d.plain_text(StoryRef::Part(b)), "Typed in B");
+}
+
+/// #10051 review: a fragment without its parts, showing this document's own stories, keeps a
+/// moved box's link too.
+#[test]
+fn moved_box_without_its_parts_keeps_its_link() {
+    let mut d = doc(&["one", "two", "end"]);
+    let a = text_box(&mut d, &Pos::body(0, 3), "Flows on");
+    let b = text_box(&mut d, &Pos::body(1, 3), "");
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    let f = d.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+    let bare = Fragment::new(f.blocks.clone(), BTreeMap::new(), BTreeMap::new());
+    d.delete_range(&Pos::body(0, 0), &Pos::body(1, 0)).unwrap();
+    d.insert_fragment_linked(&Pos::body(1, 3), &bare).unwrap();
+    d.prune_text_boxes();
+    let chains = d.text_box_chains();
+    assert_eq!(chains.len(), 1);
+    assert_eq!(chains[0].last(), Some(&b));
+    assert_eq!(d.plain_text(StoryRef::Part(chains[0][0])), "Flows on");
 }
 
 /// A fragment whose body is one paragraph of `refs` text boxes all showing story 1.
