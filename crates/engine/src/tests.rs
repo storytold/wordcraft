@@ -10109,6 +10109,12 @@ fn save_bytes_exports_the_current_document_without_marking_it_saved() {
     assert!(session.document_dirty(id));
     assert!(session.path.is_none());
     assert!(session.run("file.saveBytes", &json!({"format": 1})).is_err());
+    let strict_docx = session.run("file.saveBytes", &json!({"strict": true}));
+    assert!(matches!(strict_docx, Err(crate::CmdError::Params(_))));
+
+    let strict_pdf = run(&mut session, "file.saveBytes", json!({"format": "pdf", "strict": true}));
+    let pdf_bytes = crate::cmd::insert::base64_decode(strict_pdf["data"].as_str().unwrap()).unwrap();
+    assert!(pdf_bytes.starts_with(b"%PDF-"));
 }
 
 #[test]

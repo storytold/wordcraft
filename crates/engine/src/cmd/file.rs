@@ -99,7 +99,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure(),
         CommandSpec::new("file.saveAs", "Save As", "File", save_as).key(super::mac_or("F12 / Mod+Shift+S", "F12 / Alt+F2")).params(r#"{"path": string, "password"?: string, "markup"?: bool, "format"?: string (as file.save), "strict"?: bool (as file.save), "copy"?: bool (as file.save)}"#).pure(),
         CommandSpec::new("file.saveBytes", "Get Document Bytes", "Automation", save_bytes)
-            .params(r#"{"format"?: string (output extension, default docx), "markup"?: bool, "strict"?: bool} → {"data": base64, "bytes": n}"#)
+            .params(r#"{"format"?: string (output extension, default docx), "markup"?: bool, "strict"?: bool (PDF or PNG only)} → {"data": base64, "bytes": n}"#)
             .pure(),
         // Pure: the password must not land in Repeat or a recorded macro, and it isn't an edit
         // to undo; it marks the document as changed itself.
@@ -226,6 +226,7 @@ fn save_bytes(s: &mut Session, v: &Value) -> CmdResult {
     let name = format!("document.{format}");
     check_keeps_password(s, &name).map_err(CmdError::Params)?;
     let opts = export_options(s, v);
+    check_strict_output(opts.strict, &name)?;
     let copy = super::insert::saved_copy(s);
     let password = s.password.as_ref().map(crate::io::Password::as_str);
     let bytes = crate::io::save_bytes_with(&name, copy.as_ref().unwrap_or(&s.doc), password, &opts).map_err(CmdError::Failed)?;
