@@ -761,6 +761,19 @@ mod tests {
         done(&path);
     }
 
+    #[test]
+    fn save_bytes_keeps_the_opened_markdown_source() {
+        let (mut s, path) = open_handed_over("save-bytes", "own.md", OWN.as_bytes());
+        let reply = s.run("file.saveBytes", &json!({"format": "md", "markup": false})).unwrap();
+        let data = crate::cmd::insert::base64_decode(reply["data"].as_str().unwrap()).unwrap();
+        assert_eq!(data, OWN.as_bytes());
+        assert_eq!(reply["bytes"].as_u64(), Some(data.len() as u64));
+        assert_eq!(std::fs::read(&path).unwrap(), b"not the opened text");
+        assert_eq!(s.path.as_deref(), Some(path.as_path()));
+        assert!(!s.document_dirty(s.document_id()));
+        done(&path);
+    }
+
     /// Verifies Markdown Source view displays the file's own unedited text.
     #[test]
     fn the_view_shows_the_files_own_text() {
