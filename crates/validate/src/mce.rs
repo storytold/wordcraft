@@ -262,6 +262,11 @@ pub(crate) enum UnresolvedReason {
     /// attribute could not be completely resolved, leaving an ignorable-strip element's
     /// unwrapping undecided.
     ProcessContentScope,
+    /// A namespace declaration applying to an element in a skipped subtree had a value
+    /// that could not be resolved (for example a general entity reference such as
+    /// `xmlns:q="&ns;"`, whose expansion the reader cannot know), so expanded-name
+    /// attribute uniqueness for that element could not be established.
+    NamespaceBinding,
 }
 
 impl UnresolvedReason {
@@ -274,6 +279,7 @@ impl UnresolvedReason {
             Self::FallbackOrder => "mc:Fallback branch order could not be established",
             Self::IgnorableScope => "mc:Ignorable scope could not be resolved",
             Self::ProcessContentScope => "mc:ProcessContent scope could not be resolved",
+            Self::NamespaceBinding => "namespace declaration value could not be resolved",
         }
     }
 }
@@ -796,7 +802,7 @@ impl<'a> MceProjector<'a> {
     ) -> quick_xml::Result<Option<ProjectedEvent<'a>>> {
         observation_contract! {
             rules: "-";
-            collections: "field.frames*6";
+            collections: "field.frames*5";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
@@ -806,21 +812,7 @@ impl<'a> MceProjector<'a> {
         let pre_open_level = self.reader.resolver_level().saturating_sub(1);
 
         if self.skip_depth > 0 {
-            if !is_empty && self.open_depth >= self.max_depth {
-                self.budget_limit = Some(BudgetLimit::Depth);
-                return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
-            }
-            if let Err(err) = check_element_attributes(&element, self.reader.resolver()) {
-                self.abort_stream(pre_open_level);
-                return Err(err);
-            }
-            if !is_empty {
-                self.skip_depth += 1;
-                self.open_depth += 1;
-                let scope = self.snapshot();
-                self.frames.push(Frame { kind: FrameKind::Skipped, scope });
-            }
-            return Ok(None);
+            return self.handle_skipped_open(&element, is_empty, pre_open_level);
         }
 
         if !is_empty && self.open_depth >= self.max_depth {
@@ -901,6 +893,50 @@ impl<'a> MceProjector<'a> {
                 Ok(Some(ProjectedEvent::BudgetExceeded(limit)))
             }
         }
+    }
+
+    /// Handle an element inside a skipped subtree: validate its attributes, track the
+    /// skipped nesting, and swallow the element. When a namespace declaration applying
+    /// to the element has a value that cannot be resolved, expanded-name uniqueness is
+    /// unestablishable, so the element is withheld as
+    /// [`UnresolvedReason::NamespaceBinding`] instead of passing clean.
+    fn handle_skipped_open(
+        &mut self,
+        element: &BytesStart<'_>,
+        is_empty: bool,
+        pre_open_level: u16,
+    ) -> quick_xml::Result<Option<ProjectedEvent<'a>>> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.frames*1";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        if !is_empty && self.open_depth >= self.max_depth {
+            self.budget_limit = Some(BudgetLimit::Depth);
+            return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
+        }
+        let check = match check_element_attributes(element, self.reader.resolver()) {
+            Ok(check) => check,
+            Err(err) => {
+                self.abort_stream(pre_open_level);
+                return Err(err);
+            }
+        };
+        if !is_empty {
+            self.skip_depth += 1;
+            self.open_depth += 1;
+            let scope = self.snapshot();
+            self.frames.push(Frame { kind: FrameKind::Skipped, scope });
+        }
+        if check == SkippedAttrCheck::Unresolved {
+            self.saw_unresolved = true;
+            return Ok(Some(ProjectedEvent::Unresolved(UnresolvedReason::NamespaceBinding)));
+        }
+        Ok(None)
     }
 
     fn classify_open(
@@ -1423,33 +1459,62 @@ fn check_alt_child_attributes(element: &BytesStart<'_>) -> quick_xml::Result<()>
     Ok(())
 }
 
+/// Outcome of [`check_element_attributes`] for one element in a skipped subtree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkippedAttrCheck {
+    /// Attribute syntax is valid and expanded-name uniqueness is established.
+    Clean,
+    /// A namespace declaration applying to the element has a value that cannot be
+    /// resolved (for example a general entity reference), so expanded-name uniqueness
+    /// cannot be established.
+    Unresolved,
+}
+
 /// Validate attribute syntax, whitespace separation, and uniqueness (both raw QName and
 /// namespace-expanded `(uri, local)` for bound ordinary attributes) on an element inside a
 /// skipped subtree, after its namespace bindings are applied to `resolver`. Projected
 /// elements are not checked here: their attributes are iterated by `push_scope_attrs`
 /// exactly as before, preserving base error precedence (scope budget before duplicates).
-fn check_element_attributes(element: &BytesStart<'_>, resolver: &NamespaceResolver) -> quick_xml::Result<()> {
+///
+/// A namespace declaration whose value fails normalisation (the same test
+/// `push_namespace_bindings` uses to decide a declaration is not a real namespace), or a
+/// prefixed attribute resolving to an empty namespace for the same reason, leaves the
+/// affected expanded names unknowable: rather than passing the element clean, the check
+/// reports [`SkippedAttrCheck::Unresolved`]. Definitive errors (syntax, whitespace,
+/// duplicates among resolvable names) still return `Err` and take precedence.
+fn check_element_attributes(element: &BytesStart<'_>, resolver: &NamespaceResolver) -> quick_xml::Result<SkippedAttrCheck> {
     observation_contract! {
         rules: "-";
         collections: "type.HashMap*1";
-        scope: "expanded-name duplicate attribute check for one element in the active XML scope";
-        loss: "malformed or duplicate XML attribute";
-        fallback: "return read error and abort streaming";
+        scope: "expanded-name duplicate attribute check for one element in a skipped MCE subtree";
+        loss: "malformed or duplicate XML attribute, or namespace declaration that cannot be resolved";
+        fallback: "return read error and abort streaming; report Unresolved when a namespace declaration value cannot be resolved";
         package_loss: "independent";
     }
 
     let raw = element.as_ref();
     let mut first_bound: Option<(&[u8], &[u8], usize)> = None;
     let mut seen_bound = None;
+    let mut binding_obscured = false;
     for attr_res in element.attributes() {
         let attr = attr_res?;
         check_attribute_whitespace(raw, &attr)?;
         if attr.key.as_namespace_binding().is_some() {
+            if attr.normalized_value(XmlVersion::Implicit1_0).is_err() {
+                binding_obscured = true;
+            }
             continue;
         }
         let (ResolveResult::Bound(Namespace(uri)), local) = resolver.resolve_attribute(attr.key) else {
             continue;
         };
+        if uri.is_empty() && attr.key.as_ref().contains(&b':') {
+            // The prefix is bound to an empty namespace, which is how an
+            // unresolvable declaration value surfaces through the resolver:
+            // the attribute's real expanded name cannot be established.
+            binding_obscured = true;
+            continue;
+        }
         let key_pos = attr.key.as_ref().as_ptr().addr().saturating_sub(raw.as_ptr().addr());
         let expanded = (uri, local.into_inner());
         if let Some((first_uri, first_local, first_pos)) = first_bound {
@@ -1468,7 +1533,7 @@ fn check_element_attributes(element: &BytesStart<'_>, resolver: &NamespaceResolv
             first_bound = Some((uri, expanded.1, key_pos));
         }
     }
-    Ok(())
+    Ok(if binding_obscured { SkippedAttrCheck::Unresolved } else { SkippedAttrCheck::Clean })
 }
 
 /// Split an XML attribute value on XML 1.0 whitespace (`S` = SP, HTAB, CR, LF).

@@ -90,6 +90,7 @@ fn reason_label(reason: UnresolvedReason) -> &'static str {
         UnresolvedReason::FallbackOrder => "FallbackOrder",
         UnresolvedReason::IgnorableScope => "IgnorableScope",
         UnresolvedReason::ProcessContentScope => "ProcessContentScope",
+        UnresolvedReason::NamespaceBinding => "NamespaceBinding",
     }
 }
 
@@ -1978,11 +1979,7 @@ fn projector_rejects_duplicate_attributes_by_expanded_name() {
     let inherited_alias = format!(
         r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="urn:a"><mc:AlternateContent><mc:Choice Requires="mac"><x xmlns:q="urn:a" p:id="1" q:id="2"/></mc:Choice></mc:AlternateContent></w:p>"#
     );
-    for (label, xml) in [
-        ("skipped 3+ attrs", skipped_third_dup),
-        ("trailing xmlns", trailing_xmlns),
-        ("inherited alias", inherited_alias),
-    ] {
+    for (label, xml) in [("skipped 3+ attrs", skipped_third_dup), ("trailing xmlns", trailing_xmlns), ("inherited alias", inherited_alias)] {
         let mut p = MceProjector::new(&xml);
         let mut saw_dup = false;
         loop {
@@ -2022,10 +2019,7 @@ fn projector_projected_attribute_behaviour_matches_base() {
     // verified against the pre-round-3 base (27222f5e9), where they project identically.
     let projected_adjacent = format!(r#"<w:p xmlns:w="{NS_W}" a="1"b="2"/>"#);
     let projected_same_uri = format!(r#"<w:p xmlns:w="{NS_W}" xmlns:p="urn:a" xmlns:q="urn:a" p:id="1" q:id="2"/>"#);
-    for (label, xml) in [
-        ("projected adjacent attributes", projected_adjacent),
-        ("projected expanded-name duplicate", projected_same_uri),
-    ] {
+    for (label, xml) in [("projected adjacent attributes", projected_adjacent), ("projected expanded-name duplicate", projected_same_uri)] {
         assert_eq!(
             project(&xml).unwrap_or_else(|err| panic!("{label} must project as at base: {err}")),
             vec![Step::Empty(NS_W.to_string(), "p".to_string())],
@@ -2045,12 +2039,46 @@ fn projector_projected_attribute_behaviour_matches_base() {
         rules.push_str("p:e");
         rules.push_str(&i.to_string());
     }
-    let budget_first = format!(
-        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:rules" mc:ProcessContent="{rules}" a="1" a="2"/>"#
-    );
+    let budget_first = format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:rules" mc:ProcessContent="{rules}" a="1" a="2"/>"#);
     assert_eq!(
         project(&budget_first).expect("scope budget precedence"),
         vec![Step::Budget("Scope")],
         "projected ProcessContent budget exhaustion must precede duplicate-attribute errors"
+    );
+}
+
+#[test]
+fn projector_entity_obscured_namespace_binding_in_skipped_tag_is_unresolved() {
+    // The internal entity `ns` makes `xmlns:q="&ns;"` mean `urn:a` after attribute-value
+    // normalisation, aliasing prefix `p` — but the reader cannot expand a general entity
+    // in a namespace declaration, so the skipped tag's expanded-name uniqueness cannot be
+    // established. The tag must be withheld as Unresolved instead of passing clean and
+    // projecting the Fallback as if no duplicate existed. (Pre-fix, this projected
+    // Start/Empty/End with no Unresolved step.)
+    let xml = format!(
+        "<!DOCTYPE w:p [<!ENTITY ns \"urn:a\">]><w:p xmlns:w=\"{NS_W}\" xmlns:mc=\"{NS_MC}\" xmlns:mac=\"{NS_MAC11}\"><mc:AlternateContent><mc:Choice Requires=\"mac\"><x xmlns:p=\"urn:a\" xmlns:q=\"&ns;\" p:id=\"1\" q:id=\"2\"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"
+    );
+    assert_eq!(
+        project(&xml).expect("entity-obscured skipped tag"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Unresolved("NamespaceBinding"),
+            Step::Empty(NS_W.to_string(), "ok".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+
+    // Control: the same tag with `q` bound to a genuinely different URI resolves
+    // cleanly — no Unresolved step, and the Fallback projects as usual.
+    let control = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><x xmlns:p="urn:a" xmlns:q="urn:b" p:id="1" q:id="2"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    assert_eq!(
+        project(&control).expect("distinct-URI control"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Empty(NS_W.to_string(), "ok".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
     );
 }
