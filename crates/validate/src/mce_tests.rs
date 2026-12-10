@@ -2082,3 +2082,81 @@ fn projector_entity_obscured_namespace_binding_in_skipped_tag_is_unresolved() {
         ]
     );
 }
+
+#[test]
+fn projector_applies_strict_attribute_checks_to_skipped_opening_tags() {
+    // 1. Skipped Choice opening tag (Start) with missing whitespace between attributes must
+    // error instead of projecting Fallback cleanly, without leaking local xmlns bindings.
+    let skipped_choice_ws = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:u="urn:unsupported" xmlns:p="urn:outer"><mc:AlternateContent><mc:Choice Requires="u" xmlns:p="urn:leak" a="1"b="2"><x/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let mut p_choice = MceProjector::new(&skipped_choice_ws);
+    assert!(matches!(p_choice.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(p_choice.next_event().is_err(), "skipped <mc:Choice Requires=\"u\" a=\"1\"b=\"2\"> must error projection");
+    assert!(p_choice.budget_exceeded().is_none());
+    assert_eq!(resolve_element(p_choice.resolver(), QName(b"p:x")).0, ResolveResult::Bound(Namespace(b"urn:outer")));
+    assert!(matches!(p_choice.next_event().expect("fused eof"), ProjectedEvent::Event(Event::Eof)));
+
+    // 2. Skipped empty Fallback after a selected Choice with alias-duplicate attributes must
+    // error with InvalidAttr(Duplicated) instead of passing cleanly.
+    let skipped_empty_fb_dup = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:a" xmlns:q="urn:a"><mc:AlternateContent><mc:Choice Requires="w"><w:ok/></mc:Choice><mc:Fallback p:id="1" q:id="2"/></mc:AlternateContent></w:p>"#
+    );
+    let mut p_fb = MceProjector::new(&skipped_empty_fb_dup);
+    assert!(matches!(p_fb.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(matches!(p_fb.next_event().expect("ok"), ProjectedEvent::Event(Event::Empty(_))));
+    assert!(
+        matches!(p_fb.next_event(), Err(XmlError::InvalidAttr(AttrError::Duplicated(_, _)))),
+        "skipped empty <mc:Fallback p:id=\"1\" q:id=\"2\"/> must reject expanded-name duplicate"
+    );
+    assert!(matches!(p_fb.next_event().expect("fused eof"), ProjectedEvent::Event(Event::Eof)));
+
+    // 3. Ignorable skip root (both Empty and Start, no AlternateContent or entities involved)
+    // must reject missing-whitespace and alias-duplicate attributes.
+    let ignorable_empty_ws =
+        format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:q="urn:unsupported" mc:Ignorable="q"><q:x a="1"b="2"/></w:p>"#);
+    assert!(project(&ignorable_empty_ws).is_err(), "ignorable empty skip root <q:x a=\"1\"b=\"2\"/> must error");
+
+    let ignorable_start_ws =
+        format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:q="urn:unsupported" mc:Ignorable="q"><q:x a="1"b="2"></q:x></w:p>"#);
+    assert!(project(&ignorable_start_ws).is_err(), "ignorable start skip root <q:x a=\"1\"b=\"2\"> must error");
+
+    let ignorable_empty_dup = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:q="urn:unsupported" xmlns:p="urn:a" xmlns:r="urn:a" mc:Ignorable="q"><q:x p:id="1" r:id="2"/></w:p>"#
+    );
+    let mut p_ign = MceProjector::new(&ignorable_empty_dup);
+    assert!(matches!(p_ign.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(
+        matches!(p_ign.next_event(), Err(XmlError::InvalidAttr(AttrError::Duplicated(_, _)))),
+        "ignorable skip root with alias-duplicate attributes must reject expanded-name duplicate"
+    );
+
+    // 4. Withheld opening tags (Unresolved outcome, Start and Empty) also run the strict check
+    // so definitive XML errors take precedence over Unresolved.
+    let withheld_choice_ws =
+        format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice a="1"b="2"/></mc:AlternateContent></w:p>"#);
+    assert!(project(&withheld_choice_ws).is_err(), "withheld <mc:Choice a=\"1\"b=\"2\"/> must error");
+
+    let withheld_fallback_ws = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Fallback a="1"b="2"/><mc:Choice Requires="w"><w:ok/></mc:Choice></mc:AlternateContent></w:p>"#
+    );
+    assert!(project(&withheld_fallback_ws).is_err(), "withheld <mc:Fallback a=\"1\"b=\"2\"/> must error");
+
+    // 5. Controls: selected branch wrappers keep iterator-only (quick-xml) base behaviour.
+    let selected_choice_ws = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:a" xmlns:q="urn:a"><mc:AlternateContent><mc:Choice Requires="w" a="1"b="2" p:id="1" q:id="2"><w:ok/></mc:Choice><mc:Fallback><w:no/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let selected_fallback_ws = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:u="urn:unsupported" xmlns:p="urn:a" xmlns:q="urn:a"><mc:AlternateContent><mc:Choice Requires="u"><w:no/></mc:Choice><mc:Fallback a="1"b="2" p:id="1" q:id="2"><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    for (label, xml) in [("selected Choice wrapper", selected_choice_ws), ("selected Fallback wrapper", selected_fallback_ws)] {
+        assert_eq!(
+            project(&xml).unwrap_or_else(|err| panic!("{label} must keep iterator-only base behaviour: {err}")),
+            vec![
+                Step::Start(NS_W.to_string(), "p".to_string()),
+                Step::Empty(NS_W.to_string(), "ok".to_string()),
+                Step::End(NS_W.to_string(), "p".to_string()),
+            ]
+        );
+    }
+}
