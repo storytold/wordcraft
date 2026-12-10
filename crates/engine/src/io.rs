@@ -557,7 +557,6 @@ pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wor
 }
 
 /// Largest document file opened by path.
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_DOCUMENT: u64 = 2u64 << 30;
 
 /// The bytes of the document at `path`, read as `file.open` reads a path: inside the automation
@@ -737,7 +736,7 @@ fn read_bounded(file: std::fs::File, meta: &std::fs::Metadata, limit: u64) -> st
 
 /// Largest file [`read_file`] reads whole — the same 2 GB ceiling [`open_path_with`] gives a
 /// document.
-pub const MAX_READ_FILE: u64 = 2 << 30;
+pub const MAX_READ_FILE: u64 = MAX_DOCUMENT;
 
 /// The bytes of the file at `path`, for commands that take a path (pictures, mail-merge data).
 /// Every such read goes through here so the automation read root applies ([`crate::file_access`]).

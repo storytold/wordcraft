@@ -12,7 +12,7 @@ const INTERVAL: Duration = Duration::from_secs(10);
 const MAX_BYTES: u64 = 256 << 20;
 const MAX_RECORDS: usize = 128;
 const MAX_FILES: usize = 16;
-const DISK_BUDGET: u64 = 2 << 30;
+const DISK_BUDGET: u64 = 2u64 << 30;
 /// Times a record lock held for a moment (by a process being started) is tried again.
 const LOCK_RETRIES: u32 = 10;
 /// How many times, 10 ms apart, a record's emptied folder is removed again while it isn't empty
