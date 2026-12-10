@@ -3504,3 +3504,53 @@ fn language_document_scope_is_refused_under_protection() {
         assert!(s.prefs.detect_language, "{mode}: the detect preference is untouched");
     }
 }
+
+#[test]
+fn compare_revised_only_inheriting_style_resolves_against_merged_base_without_orphan_list() {
+    let mut original = Document::from_text("Item");
+    let num_orig = Arc::make_mut(&mut original.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    Arc::make_mut(&mut original.styles).styles.push(wordcraft_doc::Style {
+        id: "Base".into(),
+        name: "Base".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: num_orig, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    let orig_nums_before = original.numbering.nums.len();
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-rev-inherit-orig-{}.json", std::process::id()));
+    std::fs::write(&orig_path, serde_json::to_vec(&original).unwrap()).unwrap();
+
+    let mut revised = Document::from_text("Item");
+    let num_rev = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Bullet);
+    {
+        let styles = Arc::make_mut(&mut revised.styles);
+        styles.styles.push(wordcraft_doc::Style {
+            id: "Base".into(),
+            name: "Base".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: num_rev, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+        styles.styles.push(wordcraft_doc::Style {
+            id: "Child".into(),
+            name: "Child".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            based_on: Some("Base".into()),
+            para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: num_rev, level: 1 }), ..Default::default() },
+            numbering_from_base: true,
+            ..Default::default()
+        });
+    }
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-rev-inherit-rev-{}.json", std::process::id()));
+    std::fs::write(&rev_path, serde_json::to_vec(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy(), "formatting": false})).unwrap();
+    let child = s.doc.styles.get("Child").expect("revised-only Child added");
+    assert!(child.numbering_from_base);
+    assert_eq!(child.para.numbering, Some(wordcraft_doc::props::NumRef { num: num_orig, level: 1 }));
+    assert_eq!(s.doc.numbering.nums.len(), orig_nums_before, "inheriting revised-only style must not import an orphan list");
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
