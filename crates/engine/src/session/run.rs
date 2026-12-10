@@ -18,6 +18,7 @@ struct SuccessContext<'a> {
     ime_caret_before: ImeCaretState,
     rev_before: u64,
     sel_before: &'a Selection,
+    edit_after_before: Option<Selection>,
     results_selection_before: Option<(Pos, Pos)>,
 }
 
@@ -228,6 +229,7 @@ impl Session {
             self.pending_move = None;
         }
         let sel_before = self.sel.clone();
+        let edit_after_before = self.edit_after.take();
         let results_selection_before = spec.mutates.then(|| self.find.results_selection.clone()).flatten();
         // A rejected command must not persist a new proofing default, including a rejection
         // by the protected-region check after its handler has succeeded. Undo stays document-only.
@@ -273,6 +275,7 @@ impl Session {
         }
         if elsewhere {
             // No Set As Default switches documents: whatever it queued is dropped.
+            self.edit_after = edit_after_before;
             self.pending_template = template_before;
             return self.finish_elsewhere(
                 ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, move_before },
@@ -301,9 +304,11 @@ impl Session {
                 ime_caret_before,
                 rev_before,
                 sel_before: &sel_before,
+                edit_after_before,
                 results_selection_before,
             }),
             Err(e) => {
+                self.edit_after = edit_after_before;
                 self.ime_edit_outcome = ImeEditOutcome::default();
                 self.pending_ime_application_change = pending_application_change_before;
                 self.autocap = None;
@@ -432,6 +437,7 @@ impl Session {
             ime_caret_before,
             rev_before,
             sel_before,
+            edit_after_before,
             results_selection_before,
         } = context;
         let mut no_op = false;
@@ -494,11 +500,20 @@ impl Session {
             }
         }
         self.clamp_selection();
-        if spec.mutates
+        let edit_after = self.edit_after.take().unwrap_or_else(|| self.sel.clone());
+        self.edit_after = edit_after_before;
+        if spec.mutates && !no_op && !matches!(id, "edit.undo" | "edit.redo" | "view.markdownSourceText") {
+            self.record_edit_location(pushed, id == "document.setText", sel_before, &edit_after);
+        }
+        if id == "document.setText" {
+            if self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
+                self.find.clear_results();
+            }
+        } else if spec.mutates
             && !no_op
             && let Some((before, ..)) = before_doc
         {
-            self.adjust_results_selection(before, sel_before, results_selection_before);
+            self.adjust_results_selection(before, Some(sel_before), Some(&edit_after), results_selection_before);
         }
         let mut ime_outcome = self.ime_edit_outcome;
         if ime_outcome.content_changed {

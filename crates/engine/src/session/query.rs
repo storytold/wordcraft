@@ -122,14 +122,20 @@ impl Session {
 
     /// Move `results_selection` to follow an edit from `before` to `self.doc`, or clear the
     /// scoped results when the selection's range or story can no longer be tracked.
-    pub(super) fn adjust_results_selection(&mut self, before: &Document, sel_before: &Selection, bounds: Option<(Pos, Pos)>) {
+    pub(crate) fn adjust_results_selection(
+        &mut self,
+        before: &Document,
+        sel_before: Option<&Selection>,
+        sel_after: Option<&Selection>,
+        bounds: Option<(Pos, Pos)>,
+    ) {
         let Some((a, b)) = bounds else {
             return;
         };
         if self.find.results_selection.is_none() {
             return;
         }
-        match adjust_selection_bounds(before, &self.doc, sel_before, &self.sel, a, b) {
+        match adjust_selection_bounds(before, &self.doc, sel_before, sel_after, a, b) {
             Some(adjusted) => self.find.results_selection = Some(adjusted),
             None => self.find.clear_results(),
         }
@@ -389,7 +395,14 @@ pub(crate) fn blank_document(region: &wordcraft_geom::Region) -> Document {
     d
 }
 
-fn adjust_selection_bounds(before: &Document, after: &Document, sel_before: &Selection, sel_after: &Selection, a: Pos, b: Pos) -> Option<(Pos, Pos)> {
+fn adjust_selection_bounds(
+    before: &Document,
+    after: &Document,
+    sel_before: Option<&Selection>,
+    sel_after: Option<&Selection>,
+    a: Pos,
+    b: Pos,
+) -> Option<(Pos, Pos)> {
     let story = a.story;
     if b.story != story {
         return None;
@@ -410,28 +423,63 @@ struct EditHint<'a> {
     off: usize,
 }
 
-fn edit_hint<'a>(story: StoryRef, sel_before: &'a Selection, sel_after: &'a Selection) -> Option<EditHint<'a>> {
-    if sel_before.focus.story != story || sel_after.focus.story != story {
+fn edit_hint<'a>(story: StoryRef, sel_before: Option<&'a Selection>, sel_after: Option<&'a Selection>) -> Option<EditHint<'a>> {
+    let (sb, sa) = (sel_before?, sel_after?);
+    if sb.focus.story != story || sa.focus.story != story {
         return None;
     }
-    let (sb_a, _) = sel_before.ordered();
-    let (sa_a, _) = sel_after.ordered();
+    let (sb_a, _) = sb.ordered();
+    let (sa_a, _) = sa.ordered();
     // Only use a single-paragraph offset hint when both selections start in the same story.
-    let before_path = if sel_before.anchor <= sel_before.focus { &sel_before.anchor.path.0 } else { &sel_before.focus.path.0 };
-    let after_path = if sel_after.anchor <= sel_after.focus { &sel_after.anchor.path.0 } else { &sel_after.focus.path.0 };
+    let before_path = if sb.anchor <= sb.focus { &sb.anchor.path.0 } else { &sb.focus.path.0 };
+    let after_path = if sa.anchor <= sa.focus { &sa.anchor.path.0 } else { &sa.focus.path.0 };
     Some(EditHint { before_path, after_path, off: sb_a.off.min(sa_a.off) })
 }
 
-fn common_block_span(before: &[std::sync::Arc<wordcraft_doc::Block>], after: &[std::sync::Arc<wordcraft_doc::Block>]) -> (usize, usize) {
-    let prefix = before.iter().zip(after.iter()).take_while(|(a, b)| std::sync::Arc::ptr_eq(a, b) || a == b).count();
+fn common_span_with<T>(
+    before: &[T],
+    after: &[T],
+    hint_cap: Option<usize>,
+    ptr_eq: impl Fn(&T, &T) -> bool,
+    eq: impl Fn(&T, &T) -> bool,
+) -> Option<(usize, usize)> {
+    if before.len() == after.len() && before.iter().zip(after.iter()).all(|(a, b)| ptr_eq(a, b) || eq(a, b)) {
+        return Some((before.len(), 0));
+    }
+    let cap = hint_cap.unwrap_or(usize::MAX);
+    let mut prefix = 0;
+    for (i, (a, b)) in before.iter().zip(after.iter()).enumerate() {
+        if ptr_eq(a, b) || (i < cap && eq(a, b)) {
+            prefix += 1;
+        } else {
+            break;
+        }
+    }
     let max_suffix = (before.len() - prefix).min(after.len() - prefix);
     let suffix = before[before.len() - max_suffix..]
         .iter()
         .rev()
         .zip(after[after.len() - max_suffix..].iter().rev())
-        .take_while(|(a, b)| std::sync::Arc::ptr_eq(a, b) || a == b)
+        .take_while(|(a, b)| ptr_eq(a, b) || eq(a, b))
         .count();
-    (prefix, suffix)
+    if hint_cap.is_none() {
+        let p_ptr = before.iter().zip(after.iter()).take_while(|(a, b)| ptr_eq(a, b)).count();
+        if prefix > p_ptr {
+            let s_max = before.iter().rev().zip(after.iter().rev()).take_while(|(a, b)| ptr_eq(a, b) || eq(a, b)).count();
+            if prefix + s_max > before.len().min(after.len()) {
+                return None;
+            }
+        }
+    }
+    Some((prefix, suffix))
+}
+
+fn cell_blocks_ptr_eq(a: &wordcraft_doc::Cell, b: &wordcraft_doc::Cell) -> bool {
+    a.blocks.len() == b.blocks.len() && a.blocks.iter().zip(b.blocks.iter()).all(|(x, y)| std::sync::Arc::ptr_eq(x, y))
+}
+
+fn cell_blocks_eq(a: &wordcraft_doc::Cell, b: &wordcraft_doc::Cell) -> bool {
+    a.blocks.len() == b.blocks.len() && a.blocks.iter().zip(b.blocks.iter()).all(|(x, y)| std::sync::Arc::ptr_eq(x, y) || x == y)
 }
 
 fn adjust_pos_in_blocks(
@@ -442,7 +490,11 @@ fn adjust_pos_in_blocks(
     is_end: bool,
     hint: Option<&EditHint<'_>>,
 ) -> Option<(Vec<u32>, usize)> {
-    let (prefix, suffix) = common_block_span(before, after);
+    let hint_cap = hint.and_then(|h| match (h.before_path.first(), h.after_path.first()) {
+        (Some(&b), Some(&a)) => Some(b.min(a) as usize),
+        _ => None,
+    });
+    let (prefix, suffix) = common_span_with(before, after, hint_cap, std::sync::Arc::ptr_eq, |a, b| a == b)?;
     if prefix == before.len() && prefix == after.len() {
         return Some((path.to_vec(), off));
     }
@@ -466,20 +518,20 @@ fn adjust_pos_in_blocks(
         match (before[b_start].as_ref(), after[a_start].as_ref()) {
             (wordcraft_doc::Block::Para(pb), wordcraft_doc::Block::Para(pa)) if path.len() == 1 => {
                 let hint_off = hint.filter(|h| h.before_path == path && h.after_path == [a_start as u32]).map(|h| h.off);
-                let new_off = adjust_offset(&pb.text, &pa.text, off, is_end, hint_off);
+                let new_off = adjust_offset(&pb.text, &pa.text, off, is_end, hint_off)?;
                 Some((vec![a_start as u32], new_off))
             }
             (wordcraft_doc::Block::Table(tb), wordcraft_doc::Block::Table(ta)) if path.len() >= 4 => {
                 let row = path[1] as usize;
                 let cell = path[2] as usize;
-                let r_prefix = tb.rows.iter().zip(ta.rows.iter()).take_while(|(a, b)| a == b).count();
-                let r_max_suf = (tb.rows.len() - r_prefix).min(ta.rows.len() - r_prefix);
-                let r_suffix = tb.rows[tb.rows.len() - r_max_suf..]
-                    .iter()
-                    .rev()
-                    .zip(ta.rows[ta.rows.len() - r_max_suf..].iter().rev())
-                    .take_while(|(a, b)| a == b)
-                    .count();
+                let row_cap = hint.and_then(|h| {
+                    (h.before_path.len() >= 4
+                        && h.after_path.len() >= 4
+                        && h.before_path[0] == path[0]
+                        && h.after_path[0] == a_start as u32)
+                        .then(|| h.before_path[1].min(h.after_path[1]) as usize)
+                });
+                let (r_prefix, r_suffix) = common_span_with(&tb.rows, &ta.rows, row_cap, |_, _| false, |a, b| a == b)?;
                 let rb_end = tb.rows.len() - r_suffix;
                 let ra_end = ta.rows.len() - r_suffix;
                 if row < r_prefix {
@@ -494,34 +546,58 @@ fn adjust_pos_in_blocks(
                     out[1] = (row as isize + delta) as u32;
                     return Some((out, off));
                 }
-                if rb_end - r_prefix == 1
-                    && ra_end - r_prefix == 1
-                    && tb.rows[row].cells.len() == ta.rows[row].cells.len()
-                    && cell < tb.rows[row].cells.len()
-                {
-                    let child_hint = hint.and_then(|h| {
+                if rb_end - r_prefix == 1 && ra_end - r_prefix == 1 {
+                    let cb = &tb.rows[row].cells;
+                    let ca = &ta.rows[row].cells;
+                    let cell_cap = hint.and_then(|h| {
                         (h.before_path.len() >= 4
                             && h.after_path.len() >= 4
                             && h.before_path[0] == path[0]
-                            && h.before_path[1] == path[1]
-                            && h.before_path[2] == path[2]
                             && h.after_path[0] == a_start as u32
-                            && h.after_path[1] == path[1]
-                            && h.after_path[2] == path[2])
-                            .then(|| EditHint { before_path: &h.before_path[3..], after_path: &h.after_path[3..], off: h.off })
+                            && h.before_path[1] == row as u32
+                            && h.after_path[1] == row as u32)
+                            .then(|| h.before_path[2].min(h.after_path[2]) as usize)
                     });
-                    let (sub_path, new_off) = adjust_pos_in_blocks(
-                        &tb.rows[row].cells[cell].blocks,
-                        &ta.rows[row].cells[cell].blocks,
-                        &path[3..],
-                        off,
-                        is_end,
-                        child_hint.as_ref(),
-                    )?;
-                    let mut out = Vec::with_capacity(3 + sub_path.len());
-                    out.extend_from_slice(&[a_start as u32, row as u32, cell as u32]);
-                    out.extend(sub_path);
-                    return Some((out, new_off));
+                    let (c_prefix, c_suffix) = common_span_with(cb, ca, cell_cap, cell_blocks_ptr_eq, cell_blocks_eq)?;
+                    let cb_end = cb.len() - c_suffix;
+                    let ca_end = ca.len() - c_suffix;
+                    if cell < c_prefix {
+                        let mut out = path.to_vec();
+                        out[0] = a_start as u32;
+                        return Some((out, off));
+                    }
+                    if cell >= cb_end {
+                        let delta = ca.len() as isize - cb.len() as isize;
+                        let mut out = path.to_vec();
+                        out[0] = a_start as u32;
+                        out[2] = (cell as isize + delta) as u32;
+                        return Some((out, off));
+                    }
+                    if cb_end - c_prefix == 1 && ca_end - c_prefix == 1 {
+                        let child_hint = hint.and_then(|h| {
+                            (h.before_path.len() >= 4
+                                && h.after_path.len() >= 4
+                                && h.before_path[0] == path[0]
+                                && h.after_path[0] == a_start as u32
+                                && h.before_path[1] == row as u32
+                                && h.after_path[1] == row as u32
+                                && h.before_path[2] == cell as u32
+                                && h.after_path[2] == c_prefix as u32)
+                                .then(|| EditHint { before_path: &h.before_path[3..], after_path: &h.after_path[3..], off: h.off })
+                        });
+                        let (sub_path, new_off) = adjust_pos_in_blocks(
+                            &cb[cell].blocks,
+                            &ca[c_prefix].blocks,
+                            &path[3..],
+                            off,
+                            is_end,
+                            child_hint.as_ref(),
+                        )?;
+                        let mut out = Vec::with_capacity(3 + sub_path.len());
+                        out.extend_from_slice(&[a_start as u32, row as u32, c_prefix as u32]);
+                        out.extend(sub_path);
+                        return Some((out, new_off));
+                    }
                 }
                 None
             }
@@ -568,7 +644,10 @@ fn common_char_suffix(a: &str, b: &str) -> usize {
     n
 }
 
-fn adjust_offset(before: &str, after: &str, off: usize, is_end: bool, hint_off: Option<usize>) -> usize {
+fn adjust_offset(before: &str, after: &str, off: usize, is_end: bool, hint_off: Option<usize>) -> Option<usize> {
+    if before == after {
+        return Some(off);
+    }
     let p_full = common_char_prefix(before, after);
     let s_full = common_char_suffix(&before[p_full..], &after[p_full..]);
     let (prefix, suffix) = match hint_off {
@@ -576,14 +655,24 @@ fn adjust_offset(before: &str, after: &str, off: usize, is_end: bool, hint_off: 
             let s_hint = common_char_suffix(&before[h..], &after[h..]);
             if s_hint > s_full { (h, s_hint) } else { (p_full, s_full) }
         }
-        _ => (p_full, s_full),
+        Some(_) => (p_full, s_full),
+        None => {
+            let s_max = common_char_suffix(before, after);
+            if p_full + s_max > before.len().min(after.len()) {
+                let min_p = before.len().min(after.len()) - s_max;
+                if off >= min_p && off <= before.len() - s_full {
+                    return None;
+                }
+            }
+            (p_full, s_full)
+        }
     };
     let tb_start = prefix;
     let tb_end = before.len() - suffix;
     let ta_start = prefix;
     let ta_end = after.len() - suffix;
     let delta = after.len() as isize - before.len() as isize;
-    if off < tb_start {
+    let mapped = if off < tb_start {
         off
     } else if off > tb_end {
         (off as isize + delta) as usize
@@ -593,5 +682,6 @@ fn adjust_offset(before: &str, after: &str, off: usize, is_end: bool, hint_off: 
         ta_end
     } else {
         ta_start
-    }
+    };
+    Some(mapped)
 }

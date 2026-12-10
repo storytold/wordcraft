@@ -18,6 +18,9 @@ impl Session {
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
             column: self.column.clone(),
+            edit_before: Some(self.sel.clone()),
+            edit_after: None,
+            replaces_body: false,
         }));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
@@ -27,6 +30,28 @@ impl Session {
         // The newest step is what a joined command merges into.
         self.join_anchor = true;
         true
+    }
+
+    /// Record the edit range and body-replacement status on the newest undo step so Undo/Redo
+    /// can map or clear scoped Find results without relying on the live caret position.
+    pub(super) fn record_edit_location(&mut self, pushed: bool, replaces_body: bool, before: &Selection, after: &Selection) {
+        let Some(last) = self.history.last_mut() else { return };
+        let u = Arc::make_mut(last);
+        if pushed {
+            u.edit_before = Some(before.clone());
+            u.edit_after = Some(after.clone());
+            u.replaces_body = replaces_body;
+        } else {
+            if u.edit_before.as_ref().is_some_and(|b| b.focus.story == before.focus.story && b.focus.path == before.focus.path) {
+                u.edit_after = Some(after.clone());
+            } else {
+                u.edit_before = None;
+                u.edit_after = None;
+            }
+            if replaces_body {
+                u.replaces_body = true;
+            }
+        }
     }
 
     /// Take back the newest undo step: a command that joins an earlier step of its own.
@@ -40,6 +65,9 @@ impl Session {
         self.history.push(Arc::new(Undo {
             label: label.to_string(),
             doc,
+            edit_before: Some(sel.clone()),
+            edit_after: Some(self.sel.clone()),
+            replaces_body: false,
             sel,
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
@@ -247,8 +275,15 @@ impl Session {
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
             column: std::mem::replace(&mut self.column, u.column),
+            edit_before: u.edit_after,
+            edit_after: u.edit_before,
+            replaces_body: u.replaces_body,
         };
-        self.adjust_results_selection(&cur.doc, &cur.sel, bounds);
+        if cur.replaces_body && self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
+            self.find.clear_results();
+        } else {
+            self.adjust_results_selection(&cur.doc, cur.edit_before.as_ref(), cur.edit_after.as_ref(), bounds);
+        }
         self.redo.push(Arc::new(cur));
         // Undo swaps the whole body back: a composition belongs to the text it showed.
         self.note_body_replaced();
@@ -276,8 +311,15 @@ impl Session {
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
             column: std::mem::replace(&mut self.column, u.column),
+            edit_before: u.edit_after,
+            edit_after: u.edit_before,
+            replaces_body: u.replaces_body,
         };
-        self.adjust_results_selection(&cur.doc, &cur.sel, bounds);
+        if cur.replaces_body && self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
+            self.find.clear_results();
+        } else {
+            self.adjust_results_selection(&cur.doc, cur.edit_before.as_ref(), cur.edit_after.as_ref(), bounds);
+        }
         self.history.push(Arc::new(cur));
         self.note_body_replaced();
         self.refresh_math_session();
