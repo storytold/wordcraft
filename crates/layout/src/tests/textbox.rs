@@ -755,6 +755,31 @@ fn a_linked_box_in_an_inherited_first_page_header_splits_at_its_size_where_it_sh
     assert_eq!(drawn, own, "the first box takes the text that fits the width it is drawn at in the section showing it");
 }
 
+/// #10411 review: a section with a different first page that starts continuously on the page
+/// before shows no first-page header, so the header it inherits takes its size from the later
+/// section that starts a page and shows it: numbered from 1 there, an odd page (108 pt), not
+/// from 2 as the continuous section.
+#[test]
+fn a_linked_box_in_a_first_page_header_skips_a_continuous_section_that_does_not_show_it() {
+    let place = |d: &mut Document, hid: u32| {
+        d.body = Document::from_text("body\nmore\nend").body;
+        split_section(d, |s| s.headers.first = Some(hid));
+        let mut b = d.last_section.clone();
+        b.start = SectionStart::Continuous;
+        b.title_page = true;
+        b.page_num_start = Some(2);
+        d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().section = Some(Box::new(b));
+        d.last_section.start = SectionStart::NextPage;
+        d.last_section.title_page = true;
+        d.last_section.page_num_start = Some(1);
+    };
+    let (drawn_w, drawn) = first_header_box(true, 0.0, 1, place);
+    let (own_w, own) = first_header_box(false, 108.0, 1, place);
+    assert!((drawn_w - own_w).abs() < 0.01, "{drawn_w} {own_w}");
+    assert!(drawn > 0);
+    assert_eq!(drawn, own, "the first box takes the text that fits the width it is drawn at in the section showing it");
+}
+
 /// #6770 review: a text box that fits its text keeps the height of its text whatever share of a
 /// height it holds (Word for Windows: five lines 120.95 pt high where half the margin is 346.9 pt).
 #[test]

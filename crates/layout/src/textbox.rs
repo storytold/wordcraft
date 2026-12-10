@@ -228,7 +228,8 @@ fn shared_box<'d>(o: &'d InlineObject, ids: Option<&BTreeSet<u32>>) -> Option<(u
 /// boxes are placed, so a body box's page is the one the pass before drew it on ([`chain_pages`]),
 /// at first an odd one: only inside and outside margins, and left and right ones with mirror
 /// margins, tell the two apart. A first page's part takes the first section that shows it (one
-/// with a different first page, its own part or one it inherits), on an even page when that
+/// with a different first page, its own part or one it inherits, that starts a page: a continuous
+/// one only when no such section shows it), on an even page when that
 /// section's numbers restart at an even one once its odd- or even-page start has moved them, as
 /// pagination does ([`crate::headers::section_side`]). Other parts take the first section naming
 /// them, on an even page when that is the even pages' part (#9786).
@@ -254,18 +255,25 @@ fn chain_sizes(ctx: &Ctx, ids: &BTreeSet<u32>) -> std::collections::BTreeMap<u32
     };
     let mut named = BTreeSet::new();
     let header_sets: [fn(&wordcraft_doc::SectionProps) -> wordcraft_doc::section::HeaderSet; 2] = [|s| s.headers, |s| s.footers];
-    for set_of in header_sets {
-        let mut first = None;
-        for (si, (_, sect)) in sections.iter().enumerate() {
-            first = set_of(sect).first.or(first);
-            if !sect.title_page {
-                continue;
+    // A section that starts part-way down a page shows no first page's part
+    // ([`crate::headers::begins_section`]), and whether a continuous one starts at the top of a
+    // page is only known once the pages are laid out: so a part takes such a section only when no
+    // section that starts a page of its own shows it.
+    for may_share_page in [false, true] {
+        for set_of in header_sets {
+            let mut first = None;
+            for (si, (_, sect)) in sections.iter().enumerate() {
+                first = set_of(sect).first.or(first);
+                // The first section starts on a new page whatever its start says.
+                let start = if si == 0 { SectionStart::NextPage } else { sect.start };
+                let shares_page = matches!(start, SectionStart::Continuous | SectionStart::NextColumn);
+                if !sect.title_page || shares_page && !may_share_page {
+                    continue;
+                }
+                let Some(part) = first.filter(|p| named.insert(*p)).and_then(|p| ctx.doc.parts.get(&p)) else { continue };
+                let restart = crate::headers::section_side(start, sect.page_num_start, 0, 0, false, false).1;
+                size_part(part, sect, restart.is_some_and(|n| n.is_multiple_of(2)));
             }
-            let Some(part) = first.filter(|p| named.insert(*p)).and_then(|p| ctx.doc.parts.get(&p)) else { continue };
-            // The first section starts on a new page whatever its start says.
-            let start = if si == 0 { SectionStart::NextPage } else { sect.start };
-            let restart = crate::headers::section_side(start, sect.page_num_start, 0, 0, false, false).1;
-            size_part(part, sect, restart.is_some_and(|n| n.is_multiple_of(2)));
         }
     }
     for (_, sect) in &sections {
