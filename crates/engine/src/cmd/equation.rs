@@ -380,7 +380,7 @@ fn type_text(s: &mut Session, v: &Value) -> CmdResult {
         if math.linear {
             // Linear form is plain text: no build-up.
             let text: String = text.chars().take(crate::MAX_EQUATION_TYPE_CHARS).collect();
-            pos = me::insert_text(&mut math.nodes, &pos, &text, TypeStyle::default());
+            pos = me::insert_text(&mut math.nodes, &pos, &text, TypeStyle { bold: style.bold, ..TypeStyle::default() });
             set_literal(&mut math.nodes);
             return;
         }
@@ -494,12 +494,18 @@ pub(super) fn bold_at_caret(s: &mut Session, v: &Value) -> CmdResult {
     let m = current(s)?;
     let on = match p::bool(v, "value") {
         Some(b) => b,
-        None => !m.bold.unwrap_or_else(|| nodes_of(s, &m.at).is_some_and(|n| bold_before(&n, &m.pos))),
+        None => !bold_shown(s, &m),
     };
     if let Some(m) = s.math.as_mut() {
         m.bold = Some(on);
     }
     result(s)
+}
+
+/// Whether what is typed next at the math caret is bold: the bold waiting there, or else the
+/// run before the caret's. Bold's button shows it.
+pub(crate) fn bold_shown(s: &Session, m: &MathEdit) -> bool {
+    m.bold.unwrap_or_else(|| nodes_of(s, &m.at).is_some_and(|n| bold_before(&n, &m.pos)))
 }
 
 /// Whether the run holding the unit before `pos` is bold.
@@ -559,6 +565,7 @@ fn move_caret(s: &mut Session, v: &Value) -> CmdResult {
     );
     let mut nodes = nodes_of(s, &m.at).ok_or_else(|| CmdError::Failed("no equation there".into()))?;
     let mut pos = m.pos.clone();
+    let mut built = false;
     if !s.math_normal_text && !shown_linear {
         let latex = s.math_latex;
         let before = nodes.clone();
@@ -584,6 +591,7 @@ fn move_caret(s: &mut Session, v: &Value) -> CmdResult {
             // the document for us. A build-up is a real edit: mark it dirty and refresh layout.
             s.touch();
             nodes = candidate;
+            built = true;
         }
     }
     let next = match dir {
@@ -598,9 +606,13 @@ fn move_caret(s: &mut Session, v: &Value) -> CmdResult {
     };
     match next {
         Some(p) => {
+            // Bold waiting at the caret lasts until the caret moves (a move with nowhere to go,
+            // Up on one line, keeps it).
             if let Some(m) = s.math.as_mut() {
+                if p != pos || built {
+                    m.bold = None;
+                }
                 m.pos = p;
-                m.bold = None;
             }
             result(s)
         }

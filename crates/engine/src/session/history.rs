@@ -17,6 +17,7 @@ impl Session {
             sel: self.sel.clone(),
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
+            math_bold: self.math.as_ref().and_then(|m| m.bold),
             column: self.column.clone(),
         }));
         if self.history.len() > MAX_UNDO {
@@ -43,6 +44,7 @@ impl Session {
             sel,
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
+            math_bold: self.math.as_ref().and_then(|m| m.bold),
             column: None,
         }));
         if self.history.len() > MAX_UNDO {
@@ -245,6 +247,7 @@ impl Session {
             sel: std::mem::replace(&mut self.sel, u.sel),
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
+            math_bold: self.swap_math_bold(u.math_bold),
             column: std::mem::replace(&mut self.column, u.column),
         };
         self.redo.push(Arc::new(cur));
@@ -272,6 +275,7 @@ impl Session {
             sel: std::mem::replace(&mut self.sel, u.sel),
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
+            math_bold: self.swap_math_bold(u.math_bold),
             column: std::mem::replace(&mut self.column, u.column),
         };
         self.history.push(Arc::new(cur));
@@ -279,6 +283,12 @@ impl Session {
         self.refresh_math_session();
         self.touch();
         true
+    }
+
+    /// Put back the bold waiting at the math caret from an undo step, returning the one it
+    /// replaces. Outside an equation there is none.
+    fn swap_math_bold(&mut self, bold: Option<bool>) -> Option<bool> {
+        self.math.as_mut().and_then(|m| std::mem::replace(&mut m.bold, bold))
     }
 
     /// An equation's editing session cannot ride across Undo/Redo: the equation tree, or the

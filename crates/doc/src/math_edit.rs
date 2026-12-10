@@ -869,6 +869,30 @@ fn plain(n: &MNode) -> bool {
     }
 }
 
+/// Whether a node's runs are all bold (`Some(true)`), none of them (`Some(false)`), or some
+/// (`None`). A node with no runs counts as not bold.
+fn bold_state(n: &MNode) -> Option<bool> {
+    fn go(n: &MNode, seen: &mut [bool; 2], depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        if let MNode::Run(r) = n {
+            seen[usize::from(is_bold(r))] = true;
+        }
+        for c in 0..child_count(n) {
+            for m in child(n, c).into_iter().flatten() {
+                go(m, seen, depth + 1);
+            }
+        }
+    }
+    let mut seen = [false; 2];
+    go(n, &mut seen, 0);
+    match seen {
+        [true, true] => None,
+        [_, b] => Some(b),
+    }
+}
+
 /// Unclosed brackets (still being typed) or LaTeX braces.
 fn unbalanced(nodes: &[MNode], depth: usize) -> bool {
     if depth > MAX_DEPTH {
@@ -888,7 +912,10 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     let a = arg_at_mut(root, &pos.path)?;
     let at = split_at(a, pos.off);
     // Rewrite from after the last formatted run (its formatting would be lost) to the caret.
-    let start = a.get(..at)?.iter().rposition(|n| !plain(n)).map(|k| k + 1).unwrap_or(0);
+    // Bold is kept: the text rewritten is all bold or all not, as the text before the caret is,
+    // and what it builds takes that bold.
+    let bold = at.checked_sub(1).and_then(|k| a.get(k)).is_some_and(|n| bold_state(n) == Some(true));
+    let start = a.get(..at)?.iter().rposition(|n| !plain(n) || bold_state(n).is_some_and(|b| b != bold)).map(|k| k + 1).unwrap_or(0);
     let region: Arg = a.get(start..at)?.to_vec();
     if region.is_empty() {
         tidy(root);
@@ -906,6 +933,9 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
         && rows.first().is_some_and(|r| has_number_mark(r))
     {
         built = rows.first().cloned().unwrap_or_default();
+    }
+    if bold {
+        each_run_mut(&mut built, &mut |r| set_bold(r, true));
     }
     let built = merge_runs(built);
     let unchanged = merge_runs(region.clone()) == built;

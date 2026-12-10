@@ -1077,3 +1077,78 @@ fn bold_on_a_selection_makes_its_equations_bold() {
     s.run("edit.undo", &json!({})).unwrap();
     assert!(runs_bold(&s.doc, &at).iter().all(|r| !r.1));
 }
+
+/// #10462: Bold waiting at the caret holds for typing in linear form too.
+#[test]
+fn bold_at_the_math_caret_holds_in_linear_form() {
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("equation.convert", &json!({"to": "linear"})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "x"})).unwrap();
+    let runs = runs_bold(&s.doc, &s.math.clone().unwrap().at);
+    assert!(runs.iter().any(|r| r.0 == "x") && runs.iter().all(|r| r.1 || r.0.is_empty()), "{runs:?}");
+}
+
+/// #10462: Bold waiting at the caret lasts until the caret moves: a move with nowhere to go
+/// keeps it, one that moves drops it.
+#[test]
+fn bold_at_the_math_caret_lasts_until_the_caret_moves() {
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("equation.move", &json!({"dir": "up"})).unwrap();
+    s.run("equation.type", &json!({"text": "x"})).unwrap();
+    let at = s.math.clone().unwrap().at;
+    assert!(runs_bold(&s.doc, &at).iter().all(|r| r.1), "{:?}", runs_bold(&s.doc, &at));
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("equation.move", &json!({"dir": "left"})).unwrap();
+    s.run("equation.type", &json!({"text": "y"})).unwrap();
+    let runs = runs_bold(&s.doc, &at);
+    assert!(runs.iter().any(|r| r.0.contains('y') && r.1), "moving drops the waiting bold: {runs:?}");
+}
+
+/// #10462: Bold's button shows the bold of the math typed next.
+#[test]
+fn bold_state_follows_the_math_caret() {
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    let bold = |s: &mut Session| s.run("format.state", &json!({})).unwrap()["bold"] == true;
+    assert!(!bold(&mut s));
+    s.run("format.bold", &json!({})).unwrap();
+    assert!(bold(&mut s), "Bold waiting at the caret shows");
+    s.run("equation.type", &json!({"text": "x"})).unwrap();
+    s.run("equation.move", &json!({"dir": "left"})).unwrap();
+    s.run("equation.move", &json!({"dir": "right"})).unwrap();
+    assert!(bold(&mut s), "after bold math");
+    s.run("format.bold", &json!({})).unwrap();
+    assert!(!bold(&mut s));
+}
+
+/// #10462: Bold at the math caret is an undo step of its own, as in body text.
+#[test]
+fn bold_at_the_math_caret_is_undone() {
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "a"})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    let at = s.math.clone().unwrap().at;
+    assert_eq!(runs_bold(&s.doc, &at), vec![("a".to_string(), false)], "Undo takes back only the bold");
+    s.run("equation.type", &json!({"text": "b"})).unwrap();
+    assert!(runs_bold(&s.doc, &at).iter().all(|r| !r.1), "{:?}", runs_bold(&s.doc, &at));
+}
+
+/// #10462: Bold math stays bold when typing builds it up.
+#[test]
+fn bold_math_stays_bold_through_build_up() {
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "a/b "})).unwrap();
+    let at = s.math.clone().unwrap().at;
+    let Some(InlineObject::Equation { math, .. }) = s.doc.para_at(&at).and_then(|p| p.object_at(at.off)) else { panic!("no equation") };
+    assert!(math.nodes.iter().any(|n| matches!(n, MNode::Frac { .. })), "{:?}", math.nodes);
+    let runs = runs_bold(&s.doc, &at);
+    assert!(runs.len() >= 2 && runs.iter().all(|r| r.1), "{runs:?}");
+}

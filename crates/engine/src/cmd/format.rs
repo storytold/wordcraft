@@ -11,7 +11,7 @@ use wordcraft_doc::{Document, InlineObject, PartKind, Pos, RevisionKind, StoryRe
 
 use super::sel_result;
 use super::tools::{is_turkic, lower_char, upper_char};
-use crate::doc_state::{ColumnBlock, Selection};
+use crate::doc_state::{ColumnBlock, MathEdit, Selection};
 use crate::{CmdError, CmdResult, CommandSpec, Session, p};
 
 #[derive(Clone, PartialEq)]
@@ -23,6 +23,7 @@ struct StateKey {
     pending_at: Option<Pos>,
     column: Option<ColumnBlock>,
     font_gen: u64,
+    math: Option<MathEdit>,
 }
 
 /// Cached result of [`cached_state`] and the session inputs it depends on.
@@ -46,6 +47,7 @@ fn state_key(s: &Session) -> StateKey {
         pending_at: s.pending_at.clone(),
         column: s.column.clone(),
         font_gen: wordcraft_fonts::FontDb::global().generation(),
+        math: s.math.clone(),
     }
 }
 
@@ -1012,7 +1014,8 @@ fn compute_state(s: &Session) -> Value {
         "fontEastAsia": font_ea,
         "namedEastAsianFont": named_east_asian,
         "size": same(&|r| json!(r.size)),
-        "bold": all.iter().all(shown_bold),
+        // In an equation being edited, the math text's bold at the caret (#10462).
+        "bold": s.math.as_ref().map_or_else(|| all.iter().all(shown_bold), |m| super::equation::bold_shown(s, m)),
         "italic": all.iter().all(shown_italic),
         "underline": all.iter().all(|r| r.underline != Underline::None),
         "underlineColor": same(&|r| json!(r.underline_color.map_or_else(|| "auto".to_string(), |c| c.hex()))),

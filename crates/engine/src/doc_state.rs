@@ -226,6 +226,8 @@ pub(super) struct Undo {
     pub(super) pending: Option<CharProps>,
     /// Where that formatting applies, if Backspace carried it over (`Session::pending_at`).
     pub(super) pending_at: Option<Pos>,
+    /// Bold waiting at the math caret (`MathEdit::bold`), which Undo takes back the same way.
+    pub(super) math_bold: Option<bool>,
     /// The column block or whole cells the selection was (undoing brings the selection back as
     /// it was).
     pub(super) column: Option<ColumnBlock>,
