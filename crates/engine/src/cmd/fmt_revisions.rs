@@ -200,10 +200,21 @@ impl Recorder<'_> {
             if let Some(rev) = prior_style_rid {
                 self.rid = Some(rev);
             }
-            if let Some(Replacement(want)) = self.change_values(b.para.formatting(), a.para.formatting(), &b.para_change, &a.para_change) {
-                let own = b.para_change.as_ref().filter(|c| self.own(c.rev));
-                a.old_numbering_from_base = if own.is_some() { b.old_numbering_from_base } else { b.numbering_from_base };
-                a.para_change = want;
+            let para_had = b.para_change.as_ref().map(|c| PropChange { rev: c.rev, old: (c.old.clone(), b.old_numbering_from_base) }).map(Box::new);
+            let para_has = a.para_change.as_ref().map(|c| PropChange { rev: c.rev, old: (c.old.clone(), a.old_numbering_from_base) }).map(Box::new);
+            if let Some(Replacement(want)) =
+                self.change_values((b.para.formatting(), b.numbering_from_base), (a.para.formatting(), a.numbering_from_base), &para_had, &para_has)
+            {
+                match want {
+                    Some(ch) => {
+                        a.old_numbering_from_base = ch.old.1;
+                        a.para_change = PropChange::boxed(ch.rev, ch.old.0);
+                    }
+                    None => {
+                        a.old_numbering_from_base = false;
+                        a.para_change = None;
+                    }
+                }
                 a.para.fmt_change = None;
             }
             if let Some(Replacement(want)) = self.change_values(b.chr.formatting(), a.chr.formatting(), &b.chr_change, &a.chr_change) {

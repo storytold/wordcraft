@@ -5248,6 +5248,51 @@ fn changing_base_style_list_recomputes_inheriting_styles() {
     assert_eq!(h2.para.numbering, Some(wordcraft_doc::props::NumRef { num: other_num, level: 1 }));
 }
 
+/// #5841: Assigning the same `(num, level)` explicitly to an inheriting style clears `numbering_from_base`.
+/// When Track Formatting is on, `Recorder::styles` must still record the provenance change so
+/// `review.rejectAll` restores inheritance; when tracking is off, the explicit assignment stays explicit.
+#[test]
+fn tracked_provenance_only_style_numbering_edit_is_recorded_and_rejected() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "item"}));
+    {
+        let sheet = Arc::make_mut(&mut s.doc.styles);
+        if let Some(h1) = sheet.get_mut("Heading1") {
+            h1.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 0 });
+            h1.numbering_from_base = false;
+        }
+        if let Some(h2) = sheet.get_mut("Heading2") {
+            h2.based_on = Some("Heading1".into());
+            h2.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 2 });
+            h2.numbering_from_base = true;
+        }
+    }
+
+    // Untracked explicit assignment clears inheritance and stays explicit.
+    run(&mut s, "styles.modify", json!({"style": "Heading2", "para": {"numbering": {"num": 1, "level": 2}}}));
+    assert!(!s.doc.styles.get("Heading2").unwrap().numbering_from_base);
+    assert!(s.doc.styles.get("Heading2").unwrap().para_change.is_none());
+
+    // Restore inheritance, enable tracking, and repeat the same (1, 2) assignment.
+    Arc::make_mut(&mut s.doc.styles).get_mut("Heading2").unwrap().numbering_from_base = true;
+    s.doc.settings.track_changes = true;
+    s.prefs.markup.track_formatting = true;
+    run(&mut s, "styles.modify", json!({"style": "Heading2", "para": {"numbering": {"num": 1, "level": 2}}}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert!(!h2.numbering_from_base);
+    assert!(h2.para_change.is_some(), "provenance-only edit must create a tracked para_change");
+    assert!(h2.old_numbering_from_base, "old provenance must be preserved");
+
+    run(&mut s, "review.rejectAll", json!({}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert!(h2.numbering_from_base, "rejectAll must restore numbering_from_base");
+    assert!(h2.para_change.is_none());
+
+    // Subsequent base edits continue to propagate to Heading2.
+    run(&mut s, "styles.modify", json!({"style": "Heading1", "para": {"numbering": {"num": 9, "level": 0}}}));
+    assert_eq!(s.doc.styles.get("Heading2").unwrap().para.numbering, Some(wordcraft_doc::props::NumRef { num: 9, level: 2 }));
+}
+
 /// #5841: Accept/Reject All skips style resolution and `Arc::make_mut` when no style has a change,
 /// and `recompute_inherited_numbering` resolves thousands of inheriting styles in linear time.
 #[test]

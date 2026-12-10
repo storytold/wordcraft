@@ -362,7 +362,7 @@ pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value 
         let next = st.next.as_deref().and_then(|r| resolve(doc, &map, r));
         let linked = st.linked.as_deref().and_then(|r| map.get(r).cloned());
         let numbering = st.para.numbering.map(|mut n| {
-            if n.num != 0 {
+            if (!st.numbering_from_base || based_on.is_none()) && n.num != 0 {
                 n.num = import_num(doc, src, n.num, &map, &mut nums).unwrap_or(0);
             }
             n
@@ -372,7 +372,7 @@ pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value 
             d.next = next;
             d.linked = linked;
             d.para.numbering = numbering.filter(|n| n.num != 0 || st.para.numbering.is_some_and(|o| o.num == 0));
-            if d.para.numbering.is_some() {
+            if d.para.numbering.is_some() && d.based_on.is_none() {
                 d.numbering_from_base = false;
             }
         }
@@ -582,5 +582,60 @@ mod tests {
         assert_eq!(local_path("T.dotx", Some(Path::new("//?/C:/docs/Letter.docx"))), Some(PathBuf::from("//?/C:/docs/T.dotx")));
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz%4"), "%zz%4");
+    }
+
+    #[test]
+    fn copy_styles_preserves_inherited_numbering_against_remapped_base() {
+        let mut src = Document::new();
+        let src_num = Arc::make_mut(&mut src.numbering).add_list(ListKind::Numbered);
+        let src_explicit = Arc::make_mut(&mut src.numbering).add_list(ListKind::Bullet);
+        Arc::make_mut(&mut src.styles).upsert(Style {
+            id: "Base".into(),
+            name: "Base".into(),
+            kind: StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps { numbering: Some(NumRef { num: src_num, level: 0 }), ..Default::default() },
+            numbering_from_base: false,
+            ..Default::default()
+        });
+        Arc::make_mut(&mut src.styles).upsert(Style {
+            id: "Child".into(),
+            name: "Child".into(),
+            kind: StyleKind::Paragraph,
+            based_on: Some("Base".into()),
+            para: wordcraft_doc::props::ParaProps { numbering: Some(NumRef { num: src_num, level: 2 }), ..Default::default() },
+            numbering_from_base: true,
+            ..Default::default()
+        });
+        Arc::make_mut(&mut src.styles).upsert(Style {
+            id: "ExplicitChild".into(),
+            name: "Explicit Child".into(),
+            kind: StyleKind::Paragraph,
+            based_on: Some("Base".into()),
+            para: wordcraft_doc::props::ParaProps { numbering: Some(NumRef { num: src_explicit, level: 1 }), ..Default::default() },
+            numbering_from_base: false,
+            ..Default::default()
+        });
+
+        let mut dst = Document::new();
+        let dst_num = Arc::make_mut(&mut dst.numbering).add_list(ListKind::Legal);
+        Arc::make_mut(&mut dst.styles).upsert(Style {
+            id: "DstBase".into(),
+            name: "Base".into(),
+            kind: StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps { numbering: Some(NumRef { num: dst_num, level: 0 }), ..Default::default() },
+            numbering_from_base: false,
+            ..Default::default()
+        });
+
+        copy_styles(&mut dst, &src, &["Child".into(), "ExplicitChild".into()]);
+
+        let child = dst.styles.get("Child").unwrap();
+        assert_eq!(child.based_on.as_deref(), Some("DstBase"));
+        assert!(child.numbering_from_base, "copied inheriting style must remain inheriting");
+        assert_eq!(child.para.numbering, Some(NumRef { num: dst_num, level: 2 }), "inherited numbering must recompute against remapped base");
+
+        let explicit = dst.styles.get("ExplicitChild").unwrap();
+        assert!(!explicit.numbering_from_base, "explicit source numbering must remain explicit");
+        assert_ne!(explicit.para.numbering.unwrap().num, dst_num);
     }
 }
