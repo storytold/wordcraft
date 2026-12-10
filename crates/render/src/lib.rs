@@ -1021,7 +1021,7 @@ fn widened(path: &BezPath, d: f64) -> BezPath {
 
 fn draw_mark(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     let Draw::Mark { x, baseline, size, ch, color: mark, font } = it else { return };
-    // The mark's own font where it has the character (the ¶ in its paragraph mark's font, weight
+    // The mark's own font where it has the character (¶, · and → in their run's font, weight
     // and slant), otherwise the fixed mark face.
     let own = font.filter(|f| f.face.glyph_for(*ch) != 0);
     let (synth_bold, synth_italic) = own.map_or((false, false), |f| (f.synth_bold, f.synth_italic));

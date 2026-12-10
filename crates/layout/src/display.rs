@@ -117,8 +117,8 @@ pub enum Draw {
     /// tagged PDF). `kind` is the graphic's, `None` for a shape (see [`crate::shape_figure_alt`]).
     Figure { alt: String, kind: Option<GraphicKind>, draws: Vec<Draw> },
     /// A formatting mark (¶ · → ↵) in the UI's mark colour, or in `color` (a tracked
-    /// paragraph mark in its reviser's colour). `font`: the face to draw it in (the ¶ in its
-    /// paragraph mark's font, as Word does); `None` draws it in the fixed mark face.
+    /// paragraph mark in its reviser's colour). `font`: the face to draw it in (¶, · and → in
+    /// their run's font, as Word does); `None` draws it in the fixed mark face.
     Mark { x: f32, baseline: f32, size: f32, ch: char, color: Option<Rgb>, font: Option<MarkFont> },
     /// Turned text (a table cell's text direction): `items` are drawn in a frame turned `turn`
     /// whose origin is page point (`x`, `y`) (see [`crate::turn_point`]).

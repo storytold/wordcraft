@@ -4944,6 +4944,188 @@ fn a_pilcrow_is_drawn_in_its_paragraph_marks_font() {
 }
 
 #[test]
+fn space_and_tab_marks_use_their_runs_font_weight_and_slant() {
+    crate::test_fonts();
+    let mut d = Document::from_text("Serif a\tb\nSans c\td");
+    for (i, (font, len)) in [("Source Serif 4", 9), ("Source Sans 3", 8)].into_iter().enumerate() {
+        d.format_range(&Pos::body(i, 0), &Pos::body(i, len), &|c| {
+            c.font = Some(font.into());
+            c.bold = Some(true);
+            c.italic = Some(true);
+        })
+        .unwrap();
+    }
+    let l = lay(&d);
+    let items = display::page_display(&d, &l.pages[0], &display::DisplayOptions { marks: true, ..Default::default() });
+    let mut run_fonts: Vec<(u32, bool, bool)> = items
+        .iter()
+        .filter_map(|i| match i {
+            display::Draw::Glyphs { face, synth_bold, synth_italic, .. } => Some((face.id(), *synth_bold, *synth_italic)),
+            _ => None,
+        })
+        .collect();
+    run_fonts.dedup();
+    assert_eq!(run_fonts.len(), 2, "one distinct face per paragraph: {run_fonts:?}");
+    assert_ne!(run_fonts[0].0, run_fonts[1].0, "the two paragraphs use different faces");
+    let spaces: Vec<Option<(u32, bool, bool)>> = items
+        .iter()
+        .filter_map(|i| match i {
+            display::Draw::Mark { ch: '·', font, .. } => Some(font.map(|f| (f.face.id(), f.synth_bold, f.synth_italic))),
+            _ => None,
+        })
+        .collect();
+    let tabs: Vec<Option<(u32, bool, bool)>> = items
+        .iter()
+        .filter_map(|i| match i {
+            display::Draw::Mark { ch: '→', font, .. } => Some(font.map(|f| (f.face.id(), f.synth_bold, f.synth_italic))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(spaces, [Some(run_fonts[0]), Some(run_fonts[1])], "each space mark in its run's face");
+    assert_eq!(tabs, [Some(run_fonts[0]), Some(run_fonts[1])], "each tab mark in its run's face");
+}
+
+#[test]
+fn space_and_tab_marks_are_centred_from_their_faces_advance() {
+    crate::test_fonts();
+    let opts = display::DisplayOptions { marks: true, ..Default::default() };
+    let measure = |font: &str| {
+        let mut d = Document::from_text("a b\tc");
+        d.format_range(&Pos::body(0, 0), &Pos::body(0, 5), &|c| {
+            c.font = Some(font.into());
+            c.size = Some(12.0);
+        })
+        .unwrap();
+        let l = lay(&d);
+        let page = &l.pages[0];
+        let (px, pl) = page
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Lines { x, para, .. } => Some((*x, para)),
+                _ => None,
+            })
+            .unwrap();
+        let line = &pl.lines[0];
+        let slot = |kind: para::ClKind| {
+            (line.c0..line.c1)
+                .find_map(|k| (pl.clusters[k].kind == kind).then(|| (px + line.cl_left(k).unwrap(), px + line.cl_right(k).unwrap())))
+                .unwrap()
+        };
+        let sp_slot = slot(para::ClKind::Space);
+        let tab_slot = slot(para::ClKind::Tab);
+        let items = display::page_display(&d, page, &opts);
+        let glyph_base = items
+            .iter()
+            .find_map(|i| match i {
+                display::Draw::Glyphs { glyphs, .. } => glyphs.first().map(|g| g.2),
+                _ => None,
+            })
+            .unwrap();
+        let mark_of = |wanted: char| {
+            items
+                .iter()
+                .find_map(|i| match *i {
+                    display::Draw::Mark { x, baseline, size, ch, font: Some(f), .. } if ch == wanted => {
+                        let gid = f.face.glyph_for(ch);
+                        let adv = f.face.advance(gid) as f32 * (size / f.face.upem.max(1.0) as f32);
+                        Some((x, baseline, adv))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{font}: missing own-font mark {wanted:?}"))
+        };
+        let (sx, sbase, sadv) = mark_of('·');
+        let (tx, tbase, tadv) = mark_of('→');
+        let sp_mid = (sp_slot.0 + sp_slot.1) / 2.0;
+        let tab_mid = (tab_slot.0 + tab_slot.1) / 2.0;
+        assert!(((sx + sadv / 2.0) - sp_mid).abs() < 0.01, "{font}: space dot not centred: x={sx}, adv={sadv}, slot={sp_slot:?}");
+        assert!((sbase - glyph_base).abs() < 0.01, "{font}: space dot baseline {sbase} != text baseline {glyph_base}");
+        assert!(((tx + tadv / 2.0) - tab_mid).abs() < 0.01, "{font}: tab arrow not centred: x={tx}, adv={tadv}, slot={tab_slot:?}");
+        assert!((tbase - glyph_base).abs() < 0.01, "{font}: tab arrow baseline {tbase} != text baseline {glyph_base}");
+        (sp_mid - sx, tab_mid - tx)
+    };
+
+    let (sans_sp_off, sans_tab_off) = measure("Source Sans 3");
+    let _ = measure("Source Serif 4");
+    let (_, inter_tab_off) = measure("Inter");
+    let (mono_sp_off, _) = measure("JetBrains Mono");
+    assert!(mono_sp_off > sans_sp_off + 1.0, "monospace middle dot needs a wider centring offset than sans: {mono_sp_off} vs {sans_sp_off}");
+    assert!(inter_tab_off > sans_tab_off + 1.0, "Inter's wider arrow needs a wider centring offset than sans: {inter_tab_off} vs {sans_tab_off}");
+
+    // Narrow tab slot: an arrow wider than the slot starts at the slot's left edge instead of
+    // protruding left into the text before it.
+    let mut narrow = Document::from_text("a\tb");
+    narrow
+        .format_range(&Pos::body(0, 0), &Pos::body(0, 3), &|c| {
+            c.font = Some("Inter".into());
+            c.size = Some(12.0);
+        })
+        .unwrap();
+    let para = narrow.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    para.props.tabs.get_or_insert_with(Vec::new).push(wordcraft_doc::props::TabStop {
+        pos: 8.0,
+        align: wordcraft_doc::props::TabAlign::Left,
+        leader: wordcraft_doc::props::TabLeader::None,
+    });
+    let nl = lay(&narrow);
+    let npage = &nl.pages[0];
+    let (npx, npl) = npage
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { x, para, .. } => Some((*x, para)),
+            _ => None,
+        })
+        .unwrap();
+    let nline = &npl.lines[0];
+    let tab_left = (nline.c0..nline.c1).find_map(|k| (npl.clusters[k].kind == para::ClKind::Tab).then(|| npx + nline.cl_left(k).unwrap())).unwrap();
+    let tab_x = display::page_display(&narrow, npage, &opts)
+        .iter()
+        .find_map(|i| match *i {
+            display::Draw::Mark { x, ch: '→', .. } => Some(x),
+            _ => None,
+        })
+        .unwrap();
+    assert!((tab_x - tab_left).abs() < 0.01, "narrow tab arrow must clamp to tab left edge: x={tab_x}, left={tab_left}");
+
+    // Superscript run: space and tab marks follow the run's shifted baseline.
+    let mut sup = Document::from_text("x a b\tc");
+    sup.format_range(&Pos::body(0, 2), &Pos::body(0, 7), &|c| {
+        c.vert_align = Some(wordcraft_doc::props::VertAlign::Superscript);
+    })
+    .unwrap();
+    let sl = lay(&sup);
+    let sitems = display::page_display(&sup, &sl.pages[0], &opts);
+    let normal_base = sitems
+        .iter()
+        .find_map(|i| match i {
+            display::Draw::Glyphs { text, glyphs, .. } if text.starts_with('x') => glyphs.first().map(|g| g.2),
+            _ => None,
+        })
+        .unwrap();
+    let sup_base = sitems
+        .iter()
+        .find_map(|i| match i {
+            display::Draw::Glyphs { text, glyphs, .. } if text.starts_with('a') => glyphs.first().map(|g| g.2),
+            _ => None,
+        })
+        .unwrap();
+    assert!(sup_base < normal_base - 1.0, "superscript text sits above the line baseline");
+    for ch in ['·', '→'] {
+        let mb = sitems
+            .iter()
+            .filter_map(|i| match *i {
+                display::Draw::Mark { baseline, ch: c, .. } if c == ch => Some(baseline),
+                _ => None,
+            })
+            .next_back()
+            .unwrap();
+        assert!((mb - sup_base).abs() < 0.01, "superscript {ch:?} mark baseline {mb} != run baseline {sup_base}");
+    }
+}
+
+#[test]
 fn a_reformatted_empty_paragraphs_pilcrow_takes_its_new_font_in_a_warm_layout() {
     crate::test_fonts();
     // Select all of "A", "", "B" and change the font: the empty paragraph's ¶ changes with it,
