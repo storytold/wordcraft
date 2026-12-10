@@ -1100,8 +1100,11 @@ impl Scan {
             || self.x + advance - pl.auto_space_after(j) - line_end_kern(pl, j) <= self.right_edge + shrink + 0.01
             || c.kind == ClKind::Space
             || c.kind == ClKind::Marker;
-        if !fits && pl.is_edit_boundary(c.start) && (c0..j).any(|k| pl.clusters.get(k).is_some_and(takes_room)) {
-            self.wrap(bk, pl);
+        // A cluster that doesn't fit ends the line before it, unless that would leave a note
+        // mark glued to its word first on the next line with nothing of the word to keep it
+        // company: then the line goes on with the cluster past the margin instead (see
+        // `Scan::break_long_word`).
+        if !fits && pl.is_edit_boundary(c.start) && (c0..j).any(|k| pl.clusters.get(k).is_some_and(takes_room)) && self.wrap(bk, pl) {
             return true;
         }
         self.xs.push(self.x);
@@ -1204,8 +1207,10 @@ impl Scan {
     }
 
     /// The cluster at `j` doesn't fit: wrap, backing up to the last break opportunity on the line.
-    fn wrap(&mut self, bk: &mut Breaker, pl: &ParaLayout) {
+    /// False when the line goes on with it past the margin instead (see [`Scan::break_long_word`]).
+    fn wrap(&mut self, bk: &mut Breaker, pl: &ParaLayout) -> bool {
         let c0 = self.c0;
+        let end = self.end;
         self.end = LineEnd::Wrap;
         // Hyphenate only when the plain break leaves more than the hyphenation zone empty.
         if let (Some(bk_i), Some((pj, px))) = (self.last_break, self.last_plain)
@@ -1222,8 +1227,13 @@ impl Scan {
             self.j = b + 1;
             // Recompute x for the kept clusters.
             self.x = self.xs.last().copied().unwrap_or(self.line_start_x) + pl.clusters.get(b).map(|c| c.adv).unwrap_or(0.0);
+            true
         } else {
-            self.break_long_word(bk, pl);
+            let broke = self.break_long_word(bk, pl);
+            if !broke {
+                self.end = end;
+            }
+            broke
         }
     }
 
@@ -1245,7 +1255,12 @@ impl Scan {
     /// No opportunity to break: break here (a long word), unless the span is beside a floating
     /// object and the word fits the full line; then it tries the row's next span, or the next row.
     /// The word runs to the next break that isn't a hyphenation point.
-    fn break_long_word(&mut self, bk: &Breaker, pl: &ParaLayout) {
+    /// False when the break would leave a note mark glued to its word first on the next line
+    /// with nothing of the word to keep it company: the line goes on with the cluster past the
+    /// margin instead. That is only a word of one cluster (an empty line is not a line: settling
+    /// would put that cluster back on this one); a longer word keeps its final text cluster with
+    /// the mark on the next line.
+    fn break_long_word(&mut self, bk: &Breaker, pl: &ParaLayout) -> bool {
         let (c0, j) = (self.c0, self.j);
         let full = bk.base_right - self.row_lo;
         self.skip = self.narrowed && bk.skipped < 50 && bk.widths.get(c0).is_some_and(|w| *w <= full + 0.01);
@@ -1259,6 +1274,22 @@ impl Scan {
         while b > c0 && pl.clusters.get(b).is_some_and(|c| !pl.is_edit_boundary(c.start)) {
             b -= 1;
         }
+        // A note mark glued to its word must not start the next line alone: the word's final
+        // text cluster goes with it. Spaces, tabs and object anchors keep their breaks, so a
+        // boundary of those never backs up here.
+        if b > c0 && pl.clusters.get(b).is_some_and(|c| c.kind == ClKind::Text) && pl.notes.iter().any(|(ci, _)| *ci == b) {
+            let mut t = b;
+            while t > c0 && pl.clusters.get(t - 1).is_some_and(|c| c.kind == ClKind::Marker) {
+                t -= 1;
+            }
+            if t > c0 && pl.clusters.get(t - 1).is_some_and(|c| c.kind == ClKind::Text) {
+                if t - 1 > c0 {
+                    b = t - 1;
+                } else {
+                    return false;
+                }
+            }
+        }
         if b < j
             && b > c0
             && !self.skip
@@ -1268,6 +1299,7 @@ impl Scan {
             self.x = bx;
             self.j = b;
         }
+        true
     }
 }
 

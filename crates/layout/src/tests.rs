@@ -10296,6 +10296,69 @@ fn no_line_starts_with_a_note_mark_after_a_word_and_a_bookmark() {
     }
 }
 
+/// Emergency wrapping keeps a note mark with its word: when a word starts a line and the
+/// word fits but the word and its mark do not, there is no earlier break to back up to, and
+/// the fallback must not leave the mark first on the next line.
+#[test]
+fn no_line_starts_with_a_note_mark_when_only_the_word_fits() {
+    let text = format!("word tail {}", "tail ".repeat(20));
+    let mark_at = "word".len();
+    for w in (10..300).map(|w| w as f32 / 2.0) {
+        let mut d = Document::from_text(&text);
+        d.last_section.page_w = d.last_section.margin_left + d.last_section.margin_right + w;
+        let short = d.add_part(
+            wordcraft_doc::PartKind::Footnote,
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("A short note.", Default::default()).styled("FootnoteText"))],
+        );
+        let noteref = InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: short, custom: String::new() };
+        d.insert_object(&Pos::body(0, mark_at), noteref, &Default::default()).unwrap();
+        let l = lay(&d);
+        for (pi, pg) in l.pages.iter().enumerate() {
+            for it in &pg.items {
+                if let Placed::Lines { para, l0, l1, story: StoryRef::Body, path, .. } = it
+                    && path.0 == [0]
+                {
+                    for li in &para.lines[*l0..*l1] {
+                        assert_ne!(li.start, mark_at, "w={w}: a line on page {pi} starts with the mark after 'word'");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A one-letter word and its mark at a size where the letter fits its line but the letter
+/// and the mark do not: with no earlier cluster to keep the mark company, the mark overflows
+/// past the margin with its word rather than starting the next line alone.
+#[test]
+fn a_note_mark_after_a_single_letter_overflows_with_it() {
+    let text = format!("I tail {}", "tail ".repeat(20));
+    let mark_at = "I".len();
+    for w in (36..80).map(|w| w as f32 / 2.0) {
+        let mut d = Document::from_text(&text);
+        d.format_range(&Pos::body(0, 0), &Pos::body(0, 1), &|c| c.size = Some(72.0)).unwrap();
+        d.last_section.page_w = d.last_section.margin_left + d.last_section.margin_right + w;
+        let short = d.add_part(
+            wordcraft_doc::PartKind::Footnote,
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("A short note.", Default::default()).styled("FootnoteText"))],
+        );
+        let noteref = InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: short, custom: String::new() };
+        d.insert_object(&Pos::body(0, mark_at), noteref, &Default::default()).unwrap();
+        let l = lay(&d);
+        for (pi, pg) in l.pages.iter().enumerate() {
+            for it in &pg.items {
+                if let Placed::Lines { para, l0, l1, story: StoryRef::Body, path, .. } = it
+                    && path.0 == [0]
+                {
+                    for li in &para.lines[*l0..*l1] {
+                        assert_ne!(li.start, mark_at, "w={w}: a line on page {pi} starts with the mark after 'I'");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The glue clears the skipped markers too: a page break is a marker in a cell, and its own
 /// mandatory break would otherwise start the next line with the mark.
 #[test]

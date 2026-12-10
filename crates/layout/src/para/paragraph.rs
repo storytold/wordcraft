@@ -574,18 +574,30 @@ fn glue_note_refs(clusters: &mut [Cluster], notes: &[(usize, u32)]) {
     if starts.is_empty() {
         return;
     }
+    // The nearest non-marker cluster at or before the scan: a backward scan from here stops
+    // at it, or at cluster 0 when every cluster before is a marker. Consecutive marks share
+    // their marker run, so each marker is cleared once: those up to an earlier mark already are.
+    let mut boundary = 0;
+    let mut cleared = 0;
     for i in 0..clusters.len() {
+        if clusters[i].kind != ClKind::Marker {
+            boundary = i;
+        }
         if !starts.contains(&clusters[i].end) {
             continue;
         }
-        let mut j = i;
-        while j > 0 && clusters[j].kind == ClKind::Marker {
-            clusters[j].break_after = false;
-            j -= 1;
+        crate::work::steps(1);
+        let from = boundary.max(cleared).saturating_add(1);
+        if from <= i {
+            crate::work::steps(i + 1 - from);
+            for c in &mut clusters[from..=i] {
+                c.break_after = false;
+            }
         }
-        if !matches!(clusters[j].kind, ClKind::Space | ClKind::Tab | ClKind::Object(_)) {
-            clusters[j].break_after = false;
+        if !matches!(clusters[boundary].kind, ClKind::Space | ClKind::Tab | ClKind::Object(_)) {
+            clusters[boundary].break_after = false;
         }
+        cleared = i;
     }
 }
 

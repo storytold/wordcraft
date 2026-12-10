@@ -9,7 +9,7 @@ use crate::{
     Block, CharProps, DocLayout, Document, HeaderSet, HeightRule, InlineObject, LayoutCache, LayoutOptions, Page, ParaLayout, Paragraph, Path,
     Placed, SectionProps, SectionStart, StoryRef, display, layout, para, work,
 };
-use wordcraft_doc::para::Run;
+use wordcraft_doc::para::{NoteKind, Run};
 use wordcraft_doc::props::Rgb;
 use wordcraft_doc::{Pos, Table};
 
@@ -519,4 +519,30 @@ fn text_after_a_decimal_tab_is_looked_at_once() {
     let (Some(end), Some(start)) = (l.caret(&Pos::body(0, 5)), l.caret(&Pos::body(0, 0))) else { panic!("no carets") };
     assert!((end.x - start.x - 200.0).abs() < 1.0, "the text ends at the stop: {} from {}", end.x, start.x);
     assert_layout_linear("decimal tab", 2000, |n| after_decimal_tab(&format!("1{}", "\u{AD}".repeat(n))), &opts);
+}
+
+/// A word followed by `n` hidden footnote references: consecutive hidden marks are a run of
+/// markers with a note entry each. What the references point at doesn't matter to the glue
+/// walk, so they point at no part.
+fn hidden_note_refs(n: usize) -> Document {
+    let mut d = Document::from_text("word");
+    let at = "word".len();
+    for _ in 0..n {
+        let noteref = InlineObject::NoteRef { kind: NoteKind::Footnote, id: u32::MAX - 1, custom: String::new() };
+        d.insert_object(&Pos::body(0, at), noteref, &CharProps::default()).unwrap();
+    }
+    let end = Pos::body(0, at + n * wordcraft_doc::para::OBJ.len_utf8());
+    d.format_range(&Pos::body(0, at), &end, &|c| c.hidden = Some(true)).unwrap();
+    d
+}
+
+/// Gluing note marks to their words walked back over the hidden markers before every mark, so
+/// consecutive hidden references rescanned the same marker run again per mark.
+#[test]
+fn gluing_consecutive_hidden_note_refs_takes_linear_time() {
+    let opts = LayoutOptions { show_hidden: false, ..Default::default() };
+    let l = lay(&hidden_note_refs(10), &opts);
+    let Some(p) = first_para(&l) else { panic!("no paragraph") };
+    assert_eq!(p.lines.len(), 1, "hidden marks take no room");
+    assert_layout_linear("note-mark glue", 200, hidden_note_refs, &opts);
 }
