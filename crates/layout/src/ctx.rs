@@ -27,6 +27,14 @@ pub(crate) struct Ctx<'a> {
     pub(crate) cache: &'a mut LayoutCache,
     pub(crate) opts: &'a LayoutOptions,
     pub(crate) counters: Counters,
+    /// The body block that starts the latest keep-with-next chain, with the list counters as
+    /// they stood before it was counted: measuring the chain again from its start gives its
+    /// paragraphs the labels they were placed with (#6593).
+    pub(crate) chain_start: Option<(usize, Counters)>,
+    /// The room the table ending that chain needs to start, measured once for all its paragraphs:
+    /// the table's block, the width, the look-ahead's list counters and equation count it was
+    /// measured with, and the room.
+    pub(crate) chain_table: Option<(usize, u32, Counters, u32, f32)>,
     pub(crate) fields: FieldCtx,
     pub(crate) notes_hash: u64,
     pub(crate) numbers: HashMap<u32, Arc<ParaLayout>>,
@@ -611,6 +619,8 @@ mod tests {
             cache: &mut cache,
             opts: &opts,
             counters: Default::default(),
+            chain_start: None,
+            chain_table: None,
             fields: FieldCtx::default(),
             notes_hash: 0,
             numbers: Default::default(),
