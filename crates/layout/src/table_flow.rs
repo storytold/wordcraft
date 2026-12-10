@@ -77,7 +77,7 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
 /// page, so the paragraph keeps with them only.
 pub(crate) fn table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32) -> f32 {
     let headers = t.rows.iter().take_while(|r| r.props.header).count();
-    let legacy_headers_only = headers > 0 && ctx.doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT;
+    let legacy_headers_only = headers > 0 && ctx.doc.settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT;
     let prefix = if legacy_headers_only {
         headers
     } else if let Some(row) = t.rows.get(headers) {
@@ -224,7 +224,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         ctx.fields.page = pb.number;
     }
     let width = pb.col_w();
-    let mut tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1);
+    let mut tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1, false);
     if let Some(f) = t.props.float.filter(|_| !pb.web) {
         // Before Word 2013 layout (compatibility mode 15) an offset places the first cell's text,
         // so the edge sits a cell margin further out (and the indent further); from it the edge,
@@ -355,7 +355,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // 2013 layout (compatibility mode 15) they do (measured in modes 12 and 14).
     let first = header_rows.len();
     if !header_rows.is_empty()
-        && ctx.doc.settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT
+        && ctx.doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT
         && !pb.at_top()
         && let Some(row) = tl.rows.get(first)
     {
@@ -491,7 +491,7 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
         let r = clear_of_float_tables(
             Rect::new(x, align_in(v_area, f.y, h, f.v_align), w, h),
             f,
-            ctx.doc.settings.compat_mode >= 15,
+            ctx.doc.settings.effective_compat_mode() >= 15,
             h_area.0 - legacy,
             &obstacles,
         );
@@ -607,9 +607,9 @@ mod tests {
 
     fn full_table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32) -> f32 {
         let headers = t.rows.iter().take_while(|r| r.props.header).count();
-        let legacy_headers_only = headers > 0 && ctx.doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT;
+        let legacy_headers_only = headers > 0 && ctx.doc.settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT;
         let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
-        let tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1);
+        let tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1, false);
         (ctx.counters, ctx.eq_count) = (counters, eq_count);
         start_need_from_layout(ctx.doc, t, &tl, headers, legacy_headers_only)
     }
@@ -690,7 +690,7 @@ mod tests {
 
         for (i, (compat, t)) in cases.into_iter().enumerate() {
             let mut doc = Document::new();
-            doc.settings.compat_mode = compat;
+            doc.settings.compat_mode = Some(compat);
             doc.body = vec![wordcraft_doc::para_block(Paragraph::with_text("Heading", Default::default())), Arc::new(wordcraft_doc::Block::Table(t))];
             let Some(wordcraft_doc::Block::Table(t)) = doc.body.get(1).map(|b| &**b) else { panic!("no table") };
 

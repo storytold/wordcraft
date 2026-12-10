@@ -165,6 +165,17 @@ wordcraft-cli run --template sample \
 wordcraft-cli run --script job.json                 # the same from a file: commands, then save to docx and pdf
 ```
 
+To start every Heading 1 on a new page, pass camelCase paragraph properties to `styles.modify`.
+Spacing is in points, and omitted properties keep their existing values.
+
+```sh
+wordcraft-cli run --file book.docx \
+  --cmd 'styles.modify={"style":"Heading1","para":{"spaceBefore":12,"pageBreakBefore":true}}' \
+  --save out.docx
+```
+
+See [character and paragraph properties](docs/mcp.md#character-and-paragraph-properties) for the supported field names.
+
 `convert --strict` (a `.pdf` or `.png` output only) and `render --strict` (a PNG of one page) refuse a silently incomplete render: they exit 3
 and write nothing if the output would draw a character no font has (an empty box) or leave out a
 picture. Exit codes are 0 (written), 1 (unreadable input, usage error, or `--strict` with another
@@ -205,17 +216,18 @@ Web: `cd apps/wordcraft-web && trunk serve`, then open <http://127.0.0.1:8771/?s
 
 WordCraft was designed to be driven by people *and* by AI agents.
 
-With ArtCraft Launcher › Settings › AI agents on, AI apps reach the open WordCraft window through
-the launcher's one `ArtCraft` entry: tool calls act in the window, and files go to the agent folder
-(`Documents/ArtCraft/Agents/WordCraft`, or the folders in File › Options › Agents). Without the
-launcher:
+Build the CLI (`cargo build --release -p wordcraft-cli`) and register it with your agent tool as a
+stdio MCP server, by the absolute path of the binary (the build doesn't put it on `PATH`):
 
 ```sh
+# in the open window, after File › Options › Agents › Let AI agents use this window: its agent folder as both roots
+/abs/path/target/release/wordcraft-cli mcp --automation-read-root ~/Documents/ArtCraft/Agents/WordCraft --automation-write-root ~/Documents/ArtCraft/Agents/WordCraft
 # headless documents; the agent reads only inside the first folder and writes only inside the second
-claude mcp add wordcraft -- wordcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
+/abs/path/target/release/wordcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
 ```
 
-A headless server needs both roots.
+The server needs both roots and refuses to start without them. It sends calls to the open window
+only when the roots are WordCraft's agent folders, where the window lets agents read and write.
 
 Tools include `list_commands`, `execute`, `batch`, `type_text`, `select_text`, `inspect_document`,
 `render_page` and `save_document`. Agents

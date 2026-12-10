@@ -2808,6 +2808,16 @@ fn modal_dialog_with_open_popup_does_not_shake_on_inside_click_but_shakes_on_out
     let key = chrome::nudge_id(&h.ctx, id);
     assert!(h.ctx.data(|d| d.get_temp::<f64>(key)).is_none(), "click inside dialog with popup open does not nudge");
     assert!(h.state().dialog_host.get_dyn(id).is_some(), "dialog remains open after inside click");
+    // The click is outside the menu, so it closes the menu (and nothing else); open it again for the next click.
+    let top_rank = |ctx: &egui::Context| {
+        craft::ui::runtime::overlay::top(ctx).and_then(|top| craft::ui::runtime::overlay::entry(ctx, top)).map(|entry| entry.rank)
+    };
+    assert_ne!(top_rank(&h.ctx), Some(craft::ui::runtime::overlay::Rank::Popup), "a click on the dialog closes its open menu");
+    let buttons: Vec<_> =
+        h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Font color: Automatic").filter(|n| !n.accesskit_node().is_hidden()).collect();
+    buttons.last().expect("Font color button exists").click();
+    h.run_steps(3);
+    assert_eq!(top_rank(&h.ctx), Some(craft::ui::runtime::overlay::Rank::Popup), "the menu opens again");
 
     // A click inside the popup itself (or an extension of the popup) must also NOT nudge
     let popup_point = popup_rect.center();
