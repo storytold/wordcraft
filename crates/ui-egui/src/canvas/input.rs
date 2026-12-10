@@ -351,7 +351,7 @@ pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages
             // restore the exact selection afterwards (#10132 review).
             if app.session.math.is_some() {
                 let cells_sel = app.session.sel.clone();
-                let _ = app.run("equation.exit", json!({}));
+                let _ = app.run_keep_view("equation.exit", json!({}));
                 app.session.set_selection(cells_sel);
             }
             return;

@@ -4356,10 +4356,12 @@ fn a_right_click_in_selected_cells_leaves_equation_mode_and_keeps_the_cells() {
     {
         let layout = h.state_mut().session.layout();
         let pages = h.state().canvas.shown.pages.clone();
+        h.state_mut().canvas.scroll_to_caret = false;
         super::input::select_secondary_text(h.state_mut(), &layout, &pages, at);
     }
     assert!(h.state().session.math.is_none(), "equation mode was left before opening the menu");
     assert_eq!(h.state().session.cell_range(), Some(&before), "the selected column survives the equation exit");
+    assert!(!h.state().canvas.scroll_to_caret, "exiting equation mode for the menu keeps the viewport");
 }
 
 /// The framework can absorb the primary press that closes a menu, leaving only its release in
