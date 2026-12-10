@@ -1762,6 +1762,78 @@ fn compare_keeps_the_revised_instruction_of_a_field_whose_result_is_unchanged() 
 }
 
 #[test]
+fn compare_strips_source_revisions_when_keeping_a_revised_field_instruction() {
+    fn with_if(instr: &str) -> Document {
+        let mut d = Document::from_text("Status:  today.");
+        let field = wordcraft_doc::InlineObject::Field {
+            instr: instr.into(),
+            result: "Done".into(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object("Status: ".len(), field, &Default::default()).unwrap();
+        d
+    }
+    let revised_instr = r#"IF 2 = 2 "Done" "Open""#;
+    let orig = with_if(r#"IF 1 = 1 "Done" "Open""#);
+    let mut rev = with_if(revised_instr);
+    rev.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Other", ""));
+    rev.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Other", ""));
+    {
+        let p = rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let len = p.len();
+        p.format(0, "Status: ".len(), &|c| c.ins = Some(0)).unwrap();
+        p.format(len - " today.".len(), len, &|c| c.del = Some(1)).unwrap();
+    }
+
+    let path = std::env::temp_dir().join(format!("wc-compare-if-srcrevs-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let reopened = crate::io::open_path(&path).unwrap();
+    let check_p = reopened.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert!(check_p.props_of_char(0).ins.is_some(), "source insertion on \"Status: \" must survive DOCX round-trip");
+    assert!(check_p.props_of_char(check_p.len() - 1).del.is_some(), "source deletion on \" today.\" must survive DOCX round-trip");
+
+    let mut s = Session::new(orig);
+    let res = s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(res["changes"], 0);
+
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert!(p.runs.iter().all(|r| r.props.ins.is_none() && r.props.del.is_none() && r.props.fmt_change.is_none()));
+    assert!(p.mark.ins.is_none() && p.mark.del.is_none() && p.mark.fmt_change.is_none());
+    assert!(p.props.fmt_change.is_none() && p.props.num_change.is_none());
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Status: Done today.");
+    let field_info: Vec<(String, String)> = p
+        .objects
+        .iter()
+        .filter_map(|o| match o {
+            InlineObject::Field { instr, result, .. } => Some((instr.trim().to_string(), result.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(field_info, vec![(revised_instr.to_string(), "Done".to_string())]);
+
+    let mut accepted = Session::new(s.doc.clone());
+    s.run("review.rejectAll", &json!({})).unwrap();
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    for (label, doc) in [("rejectAll", &s.doc), ("acceptAll", &accepted.doc)] {
+        assert_eq!(doc.plain_text(StoryRef::Body), "Status: Done today.", "{label}");
+        let resolved_p = doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let resolved_fields: Vec<(String, String)> = resolved_p
+            .objects
+            .iter()
+            .filter_map(|o| match o {
+                InlineObject::Field { instr, result, .. } => Some((instr.trim().to_string(), result.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(resolved_fields, vec![(revised_instr.to_string(), "Done".to_string())], "{label}");
+    }
+}
+
+#[test]
 fn compare_marks_a_changed_field_without_a_result() {
     // An XE index entry shows nothing, so its code is all there is to compare: a changed entry
     // stays a tracked change, which Reject All undoes and Accept All keeps.
