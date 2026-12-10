@@ -121,7 +121,15 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     };
     // Its paragraphs name the revised document's lists: they name the result's (the original's
     // where the definitions match), so a copied paragraph keeps its list and its number (#6900).
-    s.doc.adopt_lists(&revised.numbering, &mut new);
+    let (body_num_map, body_abs_map) = s.doc.adopt_lists_mapped(&revised.numbering, &mut new);
+    for (src_id, dst_id) in body_num_map {
+        if dst_id != 0 {
+            maps.num.entry(src_id).or_insert(dst_id);
+        }
+    }
+    for (src_aid, dst_aid) in body_abs_map {
+        maps.abs.entry(src_aid).or_insert(dst_aid);
+    }
     s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Insert, author.clone(), date.clone()));
     let ins = (s.doc.revisions.len() - 1) as u32;
     s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, author.clone(), date.clone()));
@@ -217,11 +225,8 @@ fn sync_style_definitions(
             if let Some(target) = result_styles.styles.iter_mut().find(|st| st.id == new_st.id) {
                 let old_st = target.clone();
                 let mut updated = new_st.clone();
-                updated.para_change = None;
-                updated.chr_change = None;
-                updated.para.fmt_change = None;
-                updated.para.num_change = None;
-                updated.chr.fmt_change = None;
+                updated.based_on = old_st.based_on.clone();
+                strip_style_revisions(&mut updated);
                 let needs_remapping = !updated.numbering_from_base
                     && updated.para.numbering.is_some_and(|n| {
                         n.num != 0 && (old_st.para.numbering != Some(n) || !same_numbering(&s.doc.numbering, &revised.numbering, n.num))
@@ -256,6 +261,31 @@ fn sync_style_definitions(
     changes
 }
 
+fn strip_char_revisions(c: &mut CharProps) {
+    c.ins = None;
+    c.del = None;
+    c.fmt_change = None;
+}
+
+fn strip_style_revisions(st: &mut wordcraft_doc::Style) {
+    st.para_change = None;
+    st.chr_change = None;
+    st.para.fmt_change = None;
+    st.para.num_change = None;
+    strip_char_revisions(&mut st.chr);
+    if let Some(table) = &mut st.table {
+        strip_char_revisions(&mut table.header_chr);
+        strip_char_revisions(&mut table.band_chr);
+        strip_char_revisions(&mut table.first_col_chr);
+        strip_char_revisions(&mut table.total_chr);
+        strip_char_revisions(&mut table.last_col_chr);
+        strip_char_revisions(&mut table.col_band_chr);
+        for part in table.regions.values_mut() {
+            strip_char_revisions(&mut part.chr);
+        }
+    }
+}
+
 /// Clone a revised-only style into the merged stylesheet, clearing any source revisions and
 /// remapping explicit list numbering without importing an orphan list for inheriting styles.
 fn clone_revised_style_for_merge(
@@ -265,11 +295,7 @@ fn clone_revised_style_for_merge(
     maps: &mut NumberingMaps,
 ) -> wordcraft_doc::Style {
     let mut added = new_st.clone();
-    added.para_change = None;
-    added.chr_change = None;
-    added.para.fmt_change = None;
-    added.para.num_change = None;
-    added.chr.fmt_change = None;
+    strip_style_revisions(&mut added);
     if !added.numbering_from_base {
         remap_style_numbering(doc, revised_numbering, &mut added.para.numbering, maps);
     }
@@ -300,12 +326,14 @@ struct NumberingMaps {
 /// Register the lists both documents already hold under the same ID: counters live on the
 /// abstract list, so later imports must keep sharing it instead of cloning it.
 fn register_shared_numbering(doc: &wordcraft_doc::numbering::Numbering, revised: &wordcraft_doc::numbering::Numbering, maps: &mut NumberingMaps) {
+    let doc_idx = wordcraft_doc::numbering::NumberingIndex::new(doc);
+    let rev_idx = wordcraft_doc::numbering::NumberingIndex::new(revised);
     for src in &revised.nums {
-        if same_numbering(doc, revised, src.id) {
+        let Some(doc_abs) = doc_idx.abstract_of(src.id) else { continue };
+        let Some(rev_abs) = rev_idx.abstract_of(src.id) else { continue };
+        if doc_idx.num(src.id) == rev_idx.num(src.id) && doc_abs == rev_abs {
             maps.num.insert(src.id, src.id);
-            if let Some(src_abs) = revised.abstract_of(src.id) {
-                maps.abs.insert(src_abs.id, src_abs.id);
-            }
+            maps.abs.insert(rev_abs.id, rev_abs.id);
         }
     }
 }
@@ -410,6 +438,11 @@ fn referenced_num_ids(doc: &Document) -> std::collections::BTreeSet<u32> {
     let mut ids = std::collections::BTreeSet::new();
     for n in &doc.numbering.nums {
         ids.insert(n.id);
+    }
+    for nr in [doc.styles.default_para.numbering, doc.styles.default_para.fmt_change.as_ref().and_then(|c| c.old.numbering)].into_iter().flatten() {
+        if nr.num != 0 {
+            ids.insert(nr.num);
+        }
     }
     for st in &doc.styles.styles {
         for nr in
