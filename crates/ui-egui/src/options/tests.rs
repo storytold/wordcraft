@@ -179,6 +179,104 @@ fn options_panes_open_and_change_settings() {
     }
 }
 
+#[test]
+fn autosave_option_reflects_document_opt_out_and_reenables_on_tick() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let dir = std::env::temp_dir().join(format!("wc-ui-autosave-optout-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (first_path, second_path) = (dir.join("first.docx"), dir.join("second.docx"));
+
+    let mut seed = app();
+    seed.run("text.insert", json!({"text": "Second document."})).unwrap();
+    seed.run("file.save", json!({"path": second_path.to_string_lossy()})).unwrap();
+
+    let mut a = app();
+    a.run("text.insert", json!({"text": "First document."})).unwrap();
+    a.run("file.save", json!({"path": first_path.to_string_lossy()})).unwrap();
+    let first = a.session.document_id();
+    a.run("file.autosave", json!({"value": false})).unwrap();
+    a.run("file.open", json!({"path": second_path.to_string_lossy()})).unwrap();
+    let second = a.session.document_id();
+    a.run("file.autosave", json!({"value": true})).unwrap();
+    a.show_document(first).unwrap();
+    assert!(!a.autosaves(), "the first document keeps its opt-out");
+
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "save"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+
+    let box_label = "AutoSave documents you have saved in WordCraft";
+    assert_eq!(
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, box_label).accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::False),
+        "Options must show unticked while the active document's own switch is off"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, box_label).click();
+    options_frames(&mut h, 3);
+    assert_eq!(
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, box_label).accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "ticking re-enables AutoSave for the active document"
+    );
+    assert!(h.state().autosaves(), "AutoSave is enabled again for the first document");
+    h.state_mut().show_document(second).unwrap();
+    assert!(h.state().autosaves(), "the second document stays AutoSaved");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn autosave_option_enables_saved_files_without_authorizing_open_only_files() {
+    let dir = std::env::temp_dir().join(format!("wc-ui-autosave-option-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("saved.docx");
+    let path = path.to_string_lossy();
+    let mut a = app();
+    a.run("text.insert", json!({"text": "Saved for the AutoSave test."})).unwrap();
+    a.run("file.save", json!({"path": path})).unwrap();
+    a.run("file.autosave", json!({"value": false})).unwrap();
+    assert!(!a.autosaves());
+    let enable = |m: &mut OptionsModel<'_>| m.set("save.autosave", PrefValue::Bool(true));
+    with_model(&mut a, true, enable);
+    assert!(a.autosaves(), "Options re-enables an explicitly saved file");
+
+    let mut opened = app();
+    opened.run("file.open", json!({"path": path})).unwrap();
+    with_model(&mut opened, true, enable);
+    assert!(!opened.autosaves(), "Options must not grant permission to write an opened file");
+    opened.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(opened.autosaves(), "the document's switch may explicitly grant permission");
+    opened.run("file.autosave", json!({"value": false})).unwrap();
+    with_model(&mut opened, true, enable);
+    assert!(!opened.autosaves(), "Options must not restore a withdrawn grant for an opened file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn autosave_option_retick_keeps_the_switch_approval_of_an_opened_file() {
+    let dir = std::env::temp_dir().join(format!("wc-ui-autosave-retick-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("opened.docx");
+    let mut seed = app();
+    seed.run("text.insert", json!({"text": "Opened for the AutoSave test."})).unwrap();
+    seed.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+
+    let mut opened = app();
+    opened.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+    opened.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(opened.autosaves(), "the document's switch grants permission");
+    with_model(&mut opened, true, |m| m.set("save.autosave", PrefValue::Bool(false)));
+    with_model(&mut opened, true, |m| m.set("save.autosave", PrefValue::Bool(true)));
+    assert!(opened.autosaves(), "ticking the Options box again keeps the approval");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// One table over the Choice rows and the document's privacy options.
 #[test]
 fn save_privacy_checkboxes_set_the_privacy_options() {
@@ -202,8 +300,8 @@ fn save_privacy_checkboxes_set_the_privacy_options() {
     assert_eq!(a.session.prefs.region.as_deref(), Some("pl-PL"));
 }
 
-/// File › Options › Accessibility › Animation effects: the help line follows the runtime's resolved
-/// motion while System is chosen, and an explicit choice overrides it.
+/// File › Options › Accessibility › Animation effects: the help line reports the system setting
+/// while System is chosen and hardware is drawing.
 #[test]
 fn animation_effects_is_an_accessibility_option() {
     use crate::theme::Animations;
@@ -219,6 +317,48 @@ fn animation_effects_is_an_accessibility_option() {
     assert_eq!(h.state().ui.animations, Animations::On);
     options_frames(&mut h, 3);
     assert_eq!(system_help(&h), None, "only said while the system is followed");
+}
+
+/// #8364: Software drawing provides a separate reason when the system allows animations.
+#[test]
+fn animation_help_distinguishes_software_drawing_from_the_system_setting() {
+    use egui_kittest::kittest::Queryable;
+
+    const SOFTWARE_HELP: &str = "Animation effects are turned off because the window is drawn using software rendering.";
+    const GENERAL_HELP: &str = "Smooth scrolling and zooming, and menus and buttons that fade in. Off shows every change at once.";
+    let mut a = app();
+    a.set_software_drawing(true);
+    let mut h = options_harness(a, system_reducing_motion(false));
+    assert!(h.query_by_label_contains(SOFTWARE_HELP).is_some());
+    assert_eq!(system_help(&h), None);
+
+    for choice in ["on", "off"] {
+        h.state_mut().run("ui.animations", json!({"value": choice})).unwrap();
+        options_frames(&mut h, 3);
+        assert!(h.query_by_label_contains(GENERAL_HELP).is_some(), "{choice}: general help");
+        assert!(h.query_by_label_contains(SOFTWARE_HELP).is_none(), "{choice}: no software restriction help");
+        assert_eq!(system_help(&h), None, "{choice}: no system setting help");
+    }
+
+    let mut a = app();
+    a.set_software_drawing(true);
+    let h = options_harness(a, system_reducing_motion(true));
+    assert_eq!(system_help(&h).as_deref(), Some("Your system has animation effects turned off."));
+    assert!(h.query_by_label_contains(SOFTWARE_HELP).is_none());
+}
+
+/// #2221: a window drawn by the processor stops the animations that follow the system; On still plays.
+#[test]
+fn software_drawing_stops_animations_that_follow_the_system() {
+    use crate::theme::Animations;
+    use craft::behavior::MotionMode;
+    let mut a = app();
+    assert_eq!(a.ui.animations, Animations::System);
+    assert_ne!(a.resolved_root().motion, MotionMode::Off, "a graphics card animates");
+    a.set_software_drawing(true);
+    assert_eq!(a.resolved_root().motion, MotionMode::Off);
+    a.ui.animations = Animations::On;
+    assert_eq!(a.resolved_root().motion, MotionMode::Full, "the person's own choice stands");
 }
 
 /// #838: in a Polish region lengths read `2,54 cm` (the region's unit and decimal comma).
@@ -260,6 +400,23 @@ fn length_units_follow_the_interface_language() {
 }
 
 #[test]
+fn screen_text_smoothing_options_round_trip_and_work_without_a_document() {
+    use wordcraft_engine::cmd::view::TextSmoothing;
+    let mut a = app();
+    a.start_screen();
+    a.run("view.textSmoothing", json!({"value":"grayscale"})).unwrap();
+    let saved = serde_json::to_vec(&a.prefs()).unwrap();
+    let mut b = app();
+    b.apply_prefs(serde_json::from_slice::<Prefs>(&saved).unwrap());
+    assert_eq!(b.session.prefs.text_smoothing, TextSmoothing::Grayscale);
+    with_model(&mut b, true, |m| m.set("general.textSmoothing", PrefValue::Choice("subpixel".into())));
+    assert_eq!(b.session.prefs.text_smoothing, TextSmoothing::Subpixel);
+    // A value the option doesn't have changes nothing.
+    with_model(&mut b, true, |m| m.set("general.textSmoothing", PrefValue::Choice("lcd".into())));
+    assert_eq!(b.session.prefs.text_smoothing, TextSmoothing::Subpixel);
+}
+
+#[test]
 fn screen_paper_color_options_round_trip_and_work_without_a_document() {
     use wordcraft_engine::cmd::view::PaperColor;
     let mut a = app();
@@ -281,6 +438,65 @@ fn proofing_custom_dictionary_file_setting_is_visible() {
         m.pages().iter().flat_map(|p| p.groups.iter()).flat_map(|g| g.rows.iter()).any(|r| r.key == "proofing.customDictionaryFile")
     });
     assert!(found);
+}
+
+/// #6721: File › Options › Save applies or clears the default folder, and refuses a path
+/// that does not name a usable folder.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn save_options_default_file_location_applies_and_clears() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let dir = std::env::temp_dir().join(format!(
+        "wordcraft-options-folder-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let mut a = app();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "save"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 4);
+    let label = "Default local file location:";
+    h.get_by_role_and_label(Role::TextInput, label).focus();
+    options_frames(&mut h, 2);
+    h.get_by_role_and_label(Role::TextInput, label).type_text("relative/folder");
+    options_frames(&mut h, 4);
+    h.get_by_label("Apply").click();
+    options_frames(&mut h, 4);
+    assert!(h.state().session.prefs.default_file_location.is_none());
+    let rejection = "isn't a full path";
+    assert!(h.query_by_label_contains(rejection).is_some(), "Options shows why it refused the folder");
+
+    let field = h.get_by_role_and_label(Role::TextInput, label);
+    field.focus();
+    options_frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    options_frames(&mut h, 2);
+    h.get_by_role_and_label(Role::TextInput, label).type_text(dir.to_str().unwrap());
+    options_frames(&mut h, 4);
+    assert!(h.query_by_label_contains(rejection).is_none(), "editing the path clears the error");
+    h.get_by_label("Apply").click();
+    options_frames(&mut h, 4);
+    assert_eq!(h.state().session.prefs.default_file_location.as_deref(), dir.to_str());
+
+    let mut restarted = app();
+    let saved = serde_json::to_value(h.state().prefs()).unwrap();
+    restarted.apply_prefs(serde_json::from_value(saved).unwrap());
+    assert_eq!(restarted.session.prefs.default_file_location.as_deref(), dir.to_str());
+
+    h.get_by_label("Clear").click();
+    options_frames(&mut h, 4);
+    assert!(h.state().session.prefs.default_file_location.is_none());
+    std::fs::remove_dir(&dir).unwrap();
 }
 
 /// #5840: File › Options › Proofing sets, clears and validates the custom dictionary path.
@@ -453,4 +669,340 @@ fn escape_does_not_commit_the_custom_dictionary_path() {
     assert_eq!(h.state().session.prefs.custom_dictionary, None);
     assert_eq!(dictionary_field_text(&h), "", "the field shows the saved (empty) path");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #7987: the Read Aloud speed is a slider, not only a number box.
+#[test]
+fn read_aloud_speed_is_a_slider() {
+    use egui_kittest::kittest::Queryable;
+    let h = options_harness(app(), system_reducing_motion(false));
+    let _ = h.get_by_role_and_label(egui::accesskit::Role::Slider, "Speed");
+}
+
+/// #7987: the Agents page names itself once.
+#[test]
+fn agents_page_has_one_heading() {
+    use egui_kittest::kittest::Queryable;
+    let mut a = app();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "agents"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+    use egui_kittest::kittest::NodeT;
+    // The nav entry is a list item; every other node that carries the name is a title.
+    let titles = h.query_all_by_label("Agents").filter(|n| n.accesskit_node().role() != egui::accesskit::Role::ListItem).count();
+    assert_eq!(titles, 2, "the page's group and its title, no second heading");
+}
+
+/// Without the suite's AI-MCP flag the Agents page carries the person's own consent: a checkbox named
+/// by its label, off until the person turns it on, here by keyboard.
+#[test]
+fn agents_page_lets_the_person_turn_on_agents_without_the_flag() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    const LABEL: &str = "Let AI agents use this window";
+    let mut a = app();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "agents"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+    let toggled = |h: &egui_kittest::Harness<'static, WordApp>| h.get_by_role_and_label(Role::CheckBox, LABEL).accesskit_node().toggled();
+    assert_eq!(toggled(&h), Some(Toggled::False), "off until the person turns it on");
+    assert!(!h.state().ui.integrations.connect_agents);
+    h.get_by_role_and_label(Role::CheckBox, LABEL).focus();
+    options_frames(&mut h, 1);
+    h.key_press(egui::Key::Space);
+    options_frames(&mut h, 3);
+    assert!(h.state().ui.integrations.connect_agents, "Space turns it on");
+    assert_eq!(toggled(&h), Some(Toggled::True));
+}
+
+/// An automation client never lets agents in by itself: a click it sends on Let AI agents use this
+/// window (an agent's `click` over the agent link, a `--control` script's `ui.click`) changes
+/// nothing, and the page says why.
+#[test]
+fn an_injected_click_never_lets_agents_in() {
+    use craft::ui::runtime::windows::WindowHost;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT as _, Queryable};
+    let mut a = app();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "agents"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+    let at = h.get_by_role_and_label(Role::CheckBox, "Let AI agents use this window").rect().center();
+    let ctx = h.ctx.clone();
+    let (req, _reply) = craft::automation::control::ControlRequest::new("ui.click", json!({"x": at.x, "y": at.y}));
+    let _ = crate::control::handle(h.state_mut(), &ctx, &req);
+    let host = WindowHost::of(&ctx);
+    for _ in 0..200 {
+        options_frames(&mut h, 1);
+        if host.injected_idle() {
+            break;
+        }
+    }
+    host.end_injection();
+    options_frames(&mut h, 3);
+    assert!(!h.state().ui.integrations.connect_agents, "the injected click left agents out");
+    let notice = h.query_by_label_contains("Only you can change these settings").expect("and the page says why");
+    assert_ne!(notice.accesskit_node().live(), egui::accesskit::Live::Off, "announced through a live region");
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+    options_frames(&mut h, 3);
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "options", "pane": "agents"})).unwrap();
+    options_frames(&mut h, 3);
+    assert!(h.query_by_label_contains("Only you can change these settings").is_none(), "gone once the person left the page");
+}
+
+/// The Agents page on Let AI agents use this window, with agents let in.
+fn agents_page_let_in() -> egui_kittest::Harness<'static, WordApp> {
+    let mut a = app();
+    a.ui.integrations.connect_agents = true;
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "agents"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+    h
+}
+
+/// An agent can't keep the person from turning agents off: the person's own Space on Let AI agents
+/// use this window while an automation client floods the window with typing (so the person's key
+/// shares a pass with the client's input) still turns it off.
+#[test]
+fn the_person_turns_agents_off_while_an_agent_floods_the_window() {
+    use craft::ui::runtime::windows::WindowHost;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    const LABEL: &str = "Let AI agents use this window";
+    let mut h = agents_page_let_in();
+    h.get_by_role_and_label(Role::CheckBox, LABEL).focus();
+    options_frames(&mut h, 1);
+    let ctx = h.ctx.clone();
+    // One step a frame, so the client's typing outlasts the frames below.
+    let replies: Vec<_> = (0..50)
+        .map(|_| {
+            let (req, reply) = craft::automation::control::ControlRequest::new("ui.type", json!({"text": "x"}));
+            let _ = crate::control::handle(h.state_mut(), &ctx, &req);
+            reply
+        })
+        .collect();
+    options_frames(&mut h, 3);
+    let host = WindowHost::of(&ctx);
+    assert!(!host.injected_idle(), "the client is still typing");
+    h.key_press(egui::Key::Space);
+    options_frames(&mut h, 3);
+    assert!(!h.state().ui.integrations.connect_agents, "the person's Space turned agents off");
+    host.end_injection();
+    drop(replies);
+}
+
+/// Turning agents off applies even from a client's own click (it only gives up its access); what
+/// lets agents in is what an injected click can't change ([`an_injected_click_never_lets_agents_in`]).
+#[test]
+fn an_injected_click_may_turn_agents_off() {
+    use craft::ui::runtime::windows::WindowHost;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut h = agents_page_let_in();
+    let at = h.get_by_role_and_label(Role::CheckBox, "Let AI agents use this window").rect().center();
+    let ctx = h.ctx.clone();
+    let (req, _reply) = craft::automation::control::ControlRequest::new("ui.click", json!({"x": at.x, "y": at.y}));
+    let _ = crate::control::handle(h.state_mut(), &ctx, &req);
+    let host = WindowHost::of(&ctx);
+    for _ in 0..200 {
+        options_frames(&mut h, 1);
+        if host.injected_idle() {
+            break;
+        }
+    }
+    host.end_injection();
+    options_frames(&mut h, 3);
+    assert!(!h.state().ui.integrations.connect_agents, "turned off");
+    assert!(h.query_by_label_contains("Only you can change these settings").is_none(), "and nothing was refused");
+}
+
+/// #7987: a hint sits under the setting it explains, not in a page footnote at the bottom.
+#[test]
+fn display_and_save_hints_sit_under_their_rows() {
+    let mut a = app();
+    let (display, save, privacy) = with_model(&mut a, true, |m| {
+        let pages = m.pages();
+        let help_of = |page: &str, key: &str| {
+            let p = pages.iter().find(|p| p.id == page).expect("page");
+            let r = p.groups.iter().flat_map(|g| g.rows.iter()).find(|r| r.key == key).expect("row");
+            (p.footnote.is_none(), r.help.is_some())
+        };
+        (help_of("display", "display.allMarks"), help_of("save", "save.autosave"), help_of("save", "save.removeDateTime"))
+    });
+    assert_eq!(display, (true, true));
+    assert_eq!(save, (true, true));
+    assert_eq!(privacy, (true, true), "the Privacy hint under its row");
+}
+
+/// #7987: a folder setting has Apply and Clear. Typing alone saves nothing, Apply saves the typed path, and Clear
+/// returns to the default.
+#[test]
+fn folder_settings_have_apply_and_clear() {
+    use egui_kittest::kittest::Queryable;
+    let dir = std::env::temp_dir().join(format!("wc-ui-folder-row-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.to_string_lossy().into_owned();
+    for (pane, label, saved) in [
+        ("advanced", "User templates:", (|a: &WordApp| a.session.prefs.user_templates_folder.clone()) as fn(&WordApp) -> Option<String>),
+        ("language", "Dictionaries folder:", |a: &WordApp| a.session.prefs.dictionaries_folder.clone()),
+    ] {
+        let mut a = app();
+        a.run("ui.backstage", json!({"value": true, "page": "options", "pane": pane})).unwrap();
+        let mut h = crate::test_harness::builder().build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        options_frames(&mut h, 3);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).focus();
+        options_frames(&mut h, 2);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).type_text(&path);
+        options_frames(&mut h, 3);
+        assert_eq!(saved(h.state()), None, "{label} typing alone saved");
+        h.get_by_label("Apply").click();
+        options_frames(&mut h, 3);
+        assert_eq!(saved(h.state()).as_deref(), Some(path.as_str()), "{label} Apply");
+        h.get_by_label("Clear").click();
+        options_frames(&mut h, 3);
+        assert_eq!(saved(h.state()), None, "{label} Clear");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #8018: an empty Initials box paints the initials it falls back to.
+#[test]
+fn empty_initials_box_paints_the_default_initials() {
+    fn painted(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<String>) {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, out)),
+                _ => {}
+            }
+        }
+        shapes.iter().for_each(|c| walk(&c.shape, out));
+    }
+    let shown = || {
+        let mut a = app();
+        a.session.author = "Zora Quentin".into();
+        a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+        let mut h = crate::test_harness::builder().build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        options_frames(&mut h, 3);
+        let mut texts = Vec::new();
+        painted(&h.output().shapes, &mut texts);
+        texts
+    };
+    assert!(shown().iter().any(|t| t == "ZQ"), "empty box paints the default initials");
+}
+
+#[test]
+fn interface_size_accepts_free_number_between_presets() {
+    use egui_kittest::kittest::Queryable;
+    fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+        out
+    }
+
+    let mut a = app();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+    assert!(h.state().ui.interface_size.is_auto());
+
+    let field = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface size:");
+    let auto_val = field.value().expect("Auto interface size should expose a value");
+    assert_eq!(auto_val.matches('%').count(), 1, "Auto face should contain one percent sign: {auto_val:?}");
+    let auto_texts = painted_texts(&h.output().shapes);
+    assert!(auto_texts.iter().any(|t| t == &auto_val), "Auto face should paint its value: {auto_texts:?}");
+    assert!(!auto_texts.iter().any(|t| t == "%"), "Auto face should not paint an extra % unit: {auto_texts:?}");
+
+    field.click();
+    options_frames(&mut h, 2);
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface size:").type_text("110");
+    h.key_press(egui::Key::Enter);
+    options_frames(&mut h, 3);
+
+    assert_eq!(h.state().ui.interface_size.percent(), Some(110), "free interface size 110% between 100% and 125%");
+    let manual_texts = painted_texts(&h.output().shapes);
+    assert!(manual_texts.iter().any(|t| t == "110%"), "manual 110% should paint with inline %: {manual_texts:?}");
+}
+
+#[test]
+fn interface_size_steps_from_auto_percent() {
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut a = app();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+    assert!(h.state().ui.interface_size.is_auto());
+
+    let field = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface size:");
+    field.focus();
+    options_frames(&mut h, 1);
+    h.key_press(egui::Key::ArrowUp);
+    options_frames(&mut h, 3);
+
+    let stepped = h.state().ui.interface_size.percent().expect("stepping from Auto should set a manual percent");
+    assert!(stepped > 51, "stepping up from Auto should start from Auto size, got {stepped}%");
 }

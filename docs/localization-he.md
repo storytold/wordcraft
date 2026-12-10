@@ -1,6 +1,6 @@
 # Hebrew interface
 
-> **Last reviewed:** 2026-10-25 · **Last updated:** 2026-10-25 · **Change:** initial Hebrew (`he`) interface registration (`locales/he/wordcraft.tsv` in storytold/craft-i18n) · **Target:** WordCraft 0.11.0
+> **Last reviewed:** 2026-10-25 · **Last updated:** 2026-12-10 · **Change:** Hebrew (`he`) interface registration (`locales/he/wordcraft.tsv` in storytold/craft-i18n) and terminology alignment · **Target:** WordCraft 0.11.0
 
 Choose **File › Options › Interface language › עברית**, or follow a Hebrew system display language
 (`he-IL`, `he_IL.UTF-8`, or legacy `iw-IL`). The catalog code is `he`; `ui.language` with
@@ -23,19 +23,19 @@ proprietary translation resources were consulted.
 | Footnote / Endnote / Caption | הערת שוליים / הערת סיום / כיתוב |
 | Table of Contents / Index | תוכן עניינים / אינדקס |
 | Citation / Citation Style / Bibliography | ציטוט / סגנון ציטוט / ביבליוגרפיה |
-| Track Changes / Accept / Reject | מעקב אחר שינויים / קבל / דחה |
+| Track Changes / Accept / Reject | מעקב אחר שינויים / קבלה / דחייה |
 | Comment / Markup | הערה / סימון |
 | Mail Merge / Merge Field | מיזוג דואר / שדה מיזוג |
 | Section / Section Break | מקטע / מעבר מקטע |
-| Undo / Redo / Repeat | בטל / בצע שוב / חזור |
-| Ribbon / Pane / Quick Access Toolbar | רצועת כלים / חלונית / סרגל כלים לגישה מהירה |
+| Undo / Redo / Repeat | ביטול פעולה / ביצוע מחדש / חזרה |
+| Ribbon / Pane / Quick Access Toolbar | רצועת הכלים / חלונית / סרגל כלים לגישה מהירה |
 | Bold / Italic / Underline / Strikethrough | מודגש / נטוי / קו תחתון / קו חוצה |
 | Hyphenation / Proofing | מיקוף / הגהה |
-| Character Spacing / Tracking | מרווח בין תווים |
+| Character Spacing / Tracking | ריווח תווים / מעקב |
 | Watermark | סימן מים |
 | Grayscale | גווני אפור |
-| Printer / Print | מדפסת / הדפס |
+| Printer / Print | מדפסת / הדפסה |
 | Reading Mode | מצב קריאה |
 | Full Screen | מסך מלא |
-| Recover | שחזר |
+| Recover | שחזור |
 | Text box / Content control | תיבת טקסט / פקד תוכן |
