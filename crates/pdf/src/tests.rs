@@ -4988,8 +4988,8 @@ fn form_fields_are_fillable() {
         &Default::default(),
     )
     .unwrap();
-    let fields = |opts: PdfOptions| -> Vec<(String, String, Option<Object>, bool)> {
-        let pdf = lopdf::Document::load_mem(&export(&d, &opts).unwrap()).unwrap();
+    let fields_of = |d: &Document, opts: PdfOptions| -> Vec<(String, String, Option<Object>, bool)> {
+        let pdf = lopdf::Document::load_mem(&export(d, &opts).unwrap()).unwrap();
         let root = pdf.trailer.get(b"Root").and_then(Object::as_reference).unwrap();
         let Ok(form) = pdf.get_dictionary(root).unwrap().get(b"AcroForm") else { return Vec::new() };
         let form = form.as_dict().unwrap();
@@ -5008,6 +5008,7 @@ fn form_fields_are_fillable() {
             })
             .collect()
     };
+    let fields = |opts: PdfOptions| fields_of(&d, opts);
     assert!(fields(PdfOptions::default()).is_empty());
     let got = fields(PdfOptions { form_fields: true, ..Default::default() });
     let names: Vec<(&str, &str, bool)> = got.iter().map(|(t, ft, _, mk)| (t.as_str(), ft.as_str(), *mk)).collect();
@@ -5018,9 +5019,17 @@ fn form_fields_are_fillable() {
     assert_eq!(names, ["List", "List_2", "Box", "Box_2"]);
     assert_eq!(got[0].2, Some(Object::string_literal("Beta")));
     assert_eq!(got[1].2, Some(Object::Name(b"Yes".to_vec())));
-    // Print Markup with no comments to show leaves the page as laid out: the fields stay. Another
-    // paper size scales the page: none.
-    assert_eq!(fields(PdfOptions { form_fields: true, include_markup: true, comments: true, ..Default::default() }).len(), 2);
+    // Print Markup with no comments to show leaves the page as laid out: the fields stay. With a
+    // comment the page is scaled down beside its balloon, as is one on another paper size: none.
+    let markup = || PdfOptions { form_fields: true, include_markup: true, comments: true, ..Default::default() };
+    assert_eq!(fields(markup()).len(), 2);
+    let mut commented = d.clone();
+    let part = commented.add_part(wordcraft_doc::PartKind::Comment, vec![para_block(Paragraph::with_text("Note", CharProps::default()))]);
+    commented.comments.insert(0, wordcraft_doc::Comment { part, ..Default::default() });
+    commented.insert_object(&Pos::body(0, 6), InlineObject::CommentEnd { id: 0 }, &CharProps::default()).unwrap();
+    commented.insert_object(&Pos::body(0, 0), InlineObject::CommentStart { id: 0 }, &CharProps::default()).unwrap();
+    assert_eq!(fields_of(&commented, PdfOptions { form_fields: true, ..Default::default() }).len(), 2);
+    assert!(fields_of(&commented, markup()).is_empty());
     // Nor on a print job's sheets: its pages are scaled onto them, or repeated as copies.
     for imposition in [crate::imposition::Imposition::NUp(2), crate::imposition::Imposition::Booklet { reverse: false }] {
         assert!(fields(PdfOptions { form_fields: true, imposition, ..Default::default() }).is_empty(), "{imposition:?}");
@@ -5030,4 +5039,55 @@ fn form_fields_are_fillable() {
     }
     assert_eq!(fields(PdfOptions { form_fields: true, sheet_copies: 1, ..Default::default() }), got);
     assert!(fields(PdfOptions { form_fields: true, paper: Some((842.0, 1191.0)), ..Default::default() }).is_empty());
+}
+
+/// A field value its own appearance can't draw as the page does (wrapping onto another line, or
+/// in letters the standard fonts lack) gets a see-through widget over all its lines, drawing
+/// nothing, so the text drawn below stays in view; a short Latin value gets the opaque one.
+#[test]
+fn form_fields_leave_text_they_cannot_draw_in_view() {
+    use lopdf::Object;
+    use wordcraft_doc::Pos;
+    let text_field = |name: &str, result: &str| InlineObject::Field {
+        instr: "FORMTEXT".into(),
+        result: result.into(),
+        locked: false,
+        dirty: false,
+        code: false,
+        form: format!(r#"<w:ffData><w:name w:val="{name}"/><w:textInput/></w:ffData>"#),
+    };
+    // A text control holding a value that runs over two lines and more.
+    let long = "words that run on ".repeat(12);
+    let mut d = Document::from_text(&format!("A: \nB: \nC: {}", long.trim_end()));
+    d.insert_object(&Pos::body(2, 3 + long.trim_end().len()), InlineObject::ControlEnd, &Default::default()).unwrap();
+    let control = wordcraft_doc::control::ContentControl {
+        tag: "Long".into(),
+        kind: wordcraft_doc::control::ControlKind::Text { multi_line: true },
+        ..Default::default()
+    };
+    d.insert_object(&Pos::body(2, 3), InlineObject::ControlStart { control: Box::new(control) }, &Default::default()).unwrap();
+    d.insert_object(&Pos::body(0, 3), text_field("Short", "Ada"), &Default::default()).unwrap();
+    d.insert_object(&Pos::body(1, 3), text_field("Greek", "Ωμέγα"), &Default::default()).unwrap();
+    let pdf = lopdf::Document::load_mem(&export(&d, &PdfOptions { form_fields: true, ..Default::default() }).unwrap()).unwrap();
+    let root = pdf.trailer.get(b"Root").and_then(Object::as_reference).unwrap();
+    let form = pdf.get_dictionary(root).unwrap().get(b"AcroForm").unwrap().as_dict().unwrap();
+    let mut got = std::collections::BTreeMap::new();
+    for r in form.get(b"Fields").and_then(Object::as_array).unwrap() {
+        let w = pdf.get_dictionary(r.as_reference().unwrap()).unwrap();
+        let name = String::from_utf8_lossy(w.get(b"T").unwrap().as_str().unwrap()).into_owned();
+        let rect: Vec<f32> = w.get(b"Rect").and_then(Object::as_array).unwrap().iter().map(|o| o.as_float().unwrap()).collect();
+        let ap = w.get(b"AP").and_then(Object::as_dict).unwrap().get(b"N").and_then(Object::as_reference).unwrap();
+        let content = String::from_utf8_lossy(&pdf.get_object(ap).and_then(Object::as_stream).unwrap().content).into_owned();
+        let ff = w.get(b"Ff").and_then(Object::as_i64).unwrap_or(0);
+        got.insert(name, ([rect[2] - rect[0], rect[3] - rect[1]], w.has(b"MK"), content, ff));
+    }
+    let (short_size, short_mk, short_ap, short_ff) = &got["Short"];
+    assert!(*short_mk && short_ap.contains("(Ada) Tj") && *short_ff == 0, "{short_ap}");
+    // Greek: the value is kept (as UTF-16), the page's own letters show.
+    let (_, mk, ap, ff) = &got["Greek"];
+    assert!(!mk && ap == "/Tx BMC EMC" && *ff == 0, "{ap}");
+    // Wrapped: one multiline widget as tall as its lines, no wider than the page's text.
+    let (size, mk, ap, ff) = &got["Long"];
+    assert!(!mk && ap == "/Tx BMC EMC" && ff & (1 << 12) != 0, "{ap}");
+    assert!(size[1] > short_size[1] * 1.8 && size[0] < 470.0, "{size:?} vs one line {short_size:?}");
 }

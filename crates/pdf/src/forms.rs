@@ -9,6 +9,9 @@
 //!   named after the field (`w:name`, tag or title), with the document's value as the page shows
 //!   it (no hidden text or tracked deletions). Their widgets are opaque: they cover the field drawn
 //!   below, so a printed or flattened copy shows the value filled in, not the one under it.
+//!   Except where their own appearance couldn't show the value as drawn: a value that wraps onto
+//!   another line, or one with characters the standard fonts lack (Greek, Cyrillic, CJK…). Those
+//!   widgets are see-through and draw nothing, leaving the text layout drew in view.
 //!
 //! The PDF is read and written again with `lopdf`; the page content, fonts and structure tree are
 //! kept as they are.
@@ -130,12 +133,15 @@ pub(crate) struct FormField {
     pub(crate) font: FieldFont,
     /// An opaque white background covering what is drawn below (a field's static value).
     pub(crate) opaque: bool,
+    /// The value wraps onto another line: `rect` holds its lines, and the widget is see-through,
+    /// leaving the text drawn below in view.
+    pub(crate) wrapped: bool,
 }
 
 impl FormField {
     /// A field with an opaque background, its text left-aligned and free.
     pub(crate) fn new(name: String, page: usize, rect: [f32; 4], kind: FieldKind, font: FieldFont) -> FormField {
-        FormField { name, page, rect, kind, font, opaque: true }
+        FormField { name, page, rect, kind, font, opaque: true, wrapped: false }
     }
 }
 
@@ -163,10 +169,10 @@ pub(crate) fn collect(doc: &Document, lay: &DocLayout) -> Vec<FormField> {
             }
             let start = Pos::new(story, path.clone(), off);
             let end = Pos::new(story, path.clone(), off + OBJ.len_utf8());
-            let Some(band) = span(lay, &start, &end) else {
+            let Some(band) = span(doc, lay, &start, &end) else {
                 continue;
             };
-            let (page, rect) = band;
+            let (page, rect, wrapped) = band;
             let (kind, rect) = match &form {
                 LegacyForm::CheckBox { checked, .. } => {
                     // The square the layout drew, for its exact size; else the room inset.
@@ -199,7 +205,7 @@ pub(crate) fn collect(doc: &Document, lay: &DocLayout) -> Vec<FormField> {
                 }
             };
             let base = if form.name().trim().is_empty() { default_name(&kind) } else { form.name().trim().to_string() };
-            out.push(FormField::new(base, page, rect, kind, font_at(doc, p, off)));
+            out.push(FormField { wrapped, ..FormField::new(base, page, rect, kind, font_at(doc, p, off)) });
         }
     }
     // Content controls the user may edit.
@@ -217,7 +223,7 @@ pub(crate) fn collect(doc: &Document, lay: &DocLayout) -> Vec<FormField> {
             continue;
         }
         let from = Pos::new(story, r.start.path.clone(), r.start.off + OBJ.len_utf8());
-        let Some((page, rect)) = span(lay, &from, &r.end) else {
+        let Some((page, rect, wrapped)) = span(doc, lay, &from, &r.end) else {
             continue;
         };
         let text = clean(&visible_text(doc, p, from.off, r.end.off));
@@ -245,7 +251,7 @@ pub(crate) fn collect(doc: &Document, lay: &DocLayout) -> Vec<FormField> {
             .find(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| default_name(&kind));
-        out.push(FormField::new(name, page, rect, kind, font_at(doc, p, from.off)));
+        out.push(FormField { wrapped, ..FormField::new(name, page, rect, kind, font_at(doc, p, from.off)) });
     }
     unique_names(&mut out);
     out
@@ -258,20 +264,26 @@ const CHECK_BOX_STROKE: f32 = 0.72;
 /// position differently.
 const CHECK_BOX_PAD: f32 = 1.0 + CHECK_BOX_STROKE / 2.0;
 
-/// The band from `a` to `b` on one line: (page, [x, top, width, height]); `None` when they are
-/// on different pages or lines, or not laid out.
-fn span(lay: &DocLayout, a: &Pos, b: &Pos) -> Option<(usize, [f32; 4])> {
+/// The band from `a` to `b`: (page, [x, top, width, height], wrapped); `None` when not laid out.
+/// On one line it is the text between them. When the text wraps onto other lines it is the box
+/// around its lines on `a`'s page, and `wrapped` is set.
+fn span(doc: &Document, lay: &DocLayout, a: &Pos, b: &Pos) -> Option<(usize, [f32; 4], bool)> {
     let ca = lay.caret(a)?;
     let cb = lay.caret(b)?;
     if ca.page != cb.page || (ca.top - cb.top).abs() > 2.0 {
-        // Wrapped onto another line: the first line's part, to the line's end is unknown — use a
-        // minimum width from the start.
-        return Some((ca.page, [ca.x, ca.top, 36.0, ca.height.max(8.0)]));
+        let around = lay
+            .selection_rects(doc, a, b, ca.page)
+            .into_iter()
+            .filter(|(pg, r)| *pg == ca.page && r.w > 0.0 && r.h > 0.0)
+            .map(|(_, r)| [r.x, r.y, r.x + r.w, r.y + r.h])
+            .reduce(|u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]);
+        let [x0, y0, x1, y1] = around.unwrap_or([ca.x, ca.top, ca.x + 36.0, ca.top + ca.height]);
+        return Some((ca.page, [x0, y0, (x1 - x0).max(12.0), (y1 - y0).max(8.0)], true));
     }
     let (x0, x1) = (ca.x.min(cb.x), ca.x.max(cb.x));
     let top = ca.top.min(cb.top);
     let h = ca.height.max(cb.height).max(8.0);
-    Some((ca.page, [x0, top, (x1 - x0).max(12.0), h]))
+    Some((ca.page, [x0, top, (x1 - x0).max(12.0), h], false))
 }
 
 /// The check box squares the layout draws on `page` (cached).
@@ -410,12 +422,18 @@ pub(crate) fn add_acroform(pdf: Vec<u8>, fields: &[FormField]) -> Result<Vec<u8>
             FieldKind::Text { value, max_len } => {
                 let size = fit_size(w, h, value, &f.font);
                 let font = (f.font.key, font_obj(&mut doc, &mut fonts, &f.font));
+                // Drawn by our own appearance, else left to the text drawn below.
+                let ours = !f.wrapped && win_ansi_draws(value);
                 d.set("FT", "Tx");
+                if f.wrapped {
+                    // Multiline (bit 13): filled in, the text wraps as it did.
+                    d.set("Ff", 1i64 << 12);
+                }
                 d.set("V", Object::String(pdf_text(value), StringFormat::Literal));
                 // Auto size while filling in; a white background when the viewer redraws it.
                 d.set("DA", Object::String(f.font.da().into_bytes(), StringFormat::Literal));
                 let mut mk = lopdf::Dictionary::new();
-                if f.opaque {
+                if f.opaque && ours {
                     mk.set("BG", vec![1.into(), 1.into(), 1.into()]);
                 }
                 if !mk.is_empty() {
@@ -424,21 +442,26 @@ pub(crate) fn add_acroform(pdf: Vec<u8>, fields: &[FormField]) -> Result<Vec<u8>
                 if let Some(n) = max_len {
                     d.set("MaxLen", i64::from(*n));
                 }
-                let ap = appearance(&mut doc, w, h, &text_stream(w, h, size, value, f.opaque, &f.font), Some(font));
+                let stream = if ours { text_stream(w, h, size, value, f.opaque, &f.font) } else { SEE_THROUGH.to_string() };
+                let ap = appearance(&mut doc, w, h, &stream, Some(font));
                 d.set("AP", dictionary! { "N" => ap });
             }
             FieldKind::Choice { options, selected, editable } => {
                 let shown = selected.and_then(|i| options.get(i)).cloned().unwrap_or_default();
                 let size = fit_size(w, h, &shown, &f.font);
                 let font = (f.font.key, font_obj(&mut doc, &mut fonts, &f.font));
+                let ours = !f.wrapped && win_ansi_draws(&shown);
                 d.set("FT", "Ch");
                 // Combo box (bit 18), editable (bit 19).
                 d.set("Ff", if *editable { (1i64 << 17) | (1 << 18) } else { 1i64 << 17 });
                 d.set("Opt", options.iter().map(|o| Object::String(pdf_text(o), StringFormat::Literal)).collect::<Vec<_>>());
                 d.set("V", Object::String(pdf_text(&shown), StringFormat::Literal));
                 d.set("DA", Object::String(f.font.da().into_bytes(), StringFormat::Literal));
-                d.set("MK", dictionary! { "BG" => vec![1.into(), 1.into(), 1.into()] });
-                let ap = appearance(&mut doc, w, h, &text_stream(w, h, size, &shown, f.opaque, &f.font), Some(font));
+                if ours {
+                    d.set("MK", dictionary! { "BG" => vec![1.into(), 1.into(), 1.into()] });
+                }
+                let stream = if ours { text_stream(w, h, size, &shown, f.opaque, &f.font) } else { SEE_THROUGH.to_string() };
+                let ap = appearance(&mut doc, w, h, &stream, Some(font));
                 d.set("AP", dictionary! { "N" => ap });
             }
         }
@@ -559,9 +582,15 @@ fn helvetica_width(text: &str) -> f32 {
     text.chars().map(|c| (c as u32).checked_sub(32).and_then(|i| W.get(i as usize)).copied().unwrap_or(556) as f32 / 1000.0).sum()
 }
 
-/// A PDF text string: PDFDocEncoding when it fits (Latin-1 range), else UTF-16BE with a BOM.
+/// The appearance of a see-through widget: nothing drawn, the page's own text showing.
+const SEE_THROUGH: &str = "/Tx BMC EMC";
+
+/// A PDF text string: PDFDocEncoding when it fits, else UTF-16BE with a BOM. PDFDocEncoding
+/// matches Latin-1 for printable ASCII, tab and line ends, and 0xA1–0xFF except 0xAD; its 0xA0
+/// is the euro sign, not a no-break space.
 fn pdf_text(s: &str) -> Vec<u8> {
-    if s.chars().all(|c| (c as u32) < 0x80 || ((c as u32) >= 0xA0 && (c as u32) <= 0xFF)) {
+    let doc_encoding = |c: char| matches!(c, '\t' | '\n' | '\r' | ' '..='~' | '\u{A1}'..='\u{AC}' | '\u{AE}'..='\u{FF}');
+    if s.chars().all(doc_encoding) {
         s.chars().map(|c| c as u32 as u8).collect()
     } else {
         let mut v = vec![0xFE, 0xFF];
@@ -572,27 +601,34 @@ fn pdf_text(s: &str) -> Vec<u8> {
     }
 }
 
-/// `s` in WinAnsiEncoding for a Type 1 appearance: Latin-1 plus the usual punctuation; anything
-/// else becomes `?`.
+/// `c` in WinAnsiEncoding: Latin-1 plus the usual punctuation; `None` for anything else.
+fn win_ansi_byte(c: char) -> Option<u8> {
+    Some(match c {
+        '\u{20}'..='\u{7E}' | '\u{A0}'..='\u{FF}' => c as u32 as u8,
+        '€' => 0x80,
+        '‚' => 0x82,
+        '„' => 0x84,
+        '…' => 0x85,
+        '‘' => 0x91,
+        '’' => 0x92,
+        '“' => 0x93,
+        '”' => 0x94,
+        '•' => 0x95,
+        '–' => 0x96,
+        '—' => 0x97,
+        '\u{2002}' | '\u{2003}' => b' ',
+        _ => return None,
+    })
+}
+
+/// Whether a standard Type 1 font (WinAnsiEncoding) can draw all of `s`.
+fn win_ansi_draws(s: &str) -> bool {
+    s.chars().all(|c| win_ansi_byte(c).is_some())
+}
+
+/// `s` in WinAnsiEncoding for a Type 1 appearance; anything else becomes `?`.
 fn win_ansi(s: &str) -> Vec<u8> {
-    s.chars()
-        .map(|c| match c {
-            '\u{20}'..='\u{7E}' | '\u{A0}'..='\u{FF}' => c as u32 as u8,
-            '€' => 0x80,
-            '‚' => 0x82,
-            '„' => 0x84,
-            '…' => 0x85,
-            '‘' => 0x91,
-            '’' => 0x92,
-            '“' => 0x93,
-            '”' => 0x94,
-            '•' => 0x95,
-            '–' => 0x96,
-            '—' => 0x97,
-            '\u{2002}' | '\u{2003}' => b' ',
-            _ => b'?',
-        })
-        .collect()
+    s.chars().map(|c| win_ansi_byte(c).unwrap_or(b'?')).collect()
 }
 
 /// `bytes` as the inside of a PDF literal string: parentheses and backslashes escaped, bytes
@@ -669,6 +705,12 @@ mod tests {
     fn text_encodings() {
         assert_eq!(pdf_text("Città"), b"Citt\xe0".to_vec());
         assert_eq!(&pdf_text("Ω")[..2], &[0xFE, 0xFF]);
+        // PDFDocEncoding's 0xA0 is the euro sign and its 0xAD undefined: a no-break space or a
+        // soft hyphen goes as UTF-16.
+        assert_eq!(pdf_text("a\u{A0}b"), [0xFE, 0xFF, 0, b'a', 0, 0xA0, 0, b'b'].to_vec());
+        assert_eq!(&pdf_text("co\u{AD}op")[..2], &[0xFE, 0xFF]);
+        assert_eq!(pdf_text("a\tb\n"), b"a\tb\n".to_vec());
         assert_eq!(pdf_escape(&win_ansi("a(b)\\ è")), "a\\(b\\)\\\\ \\350");
+        assert!(win_ansi_draws("Città – “ok” €") && !win_ansi_draws("Ωμέγα") && !win_ansi_draws("名前"));
     }
 }
