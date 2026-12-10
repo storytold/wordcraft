@@ -598,7 +598,15 @@ fn automatic_numbering(s: &Session, props: &ParaProps) -> Option<wordcraft_doc::
     for index in referenced {
         match s.doc.numbering.level(n.num, index as u8) {
             None => return Some(n), // renderer still emits a number for an unknown level
-            Some(ref_level) if !matches!(ref_level.format, NumFormat::None | NumFormat::Bullet) => return Some(n),
+            // Legal numbering renders every referenced level as Decimal, including a Bullet
+            // definition; inferring `keep` here would let the default overwrite a real label
+            // (#10126 review). A non-legal Bullet remains nonnumeric.
+            Some(ref_level)
+                if !matches!(ref_level.format, NumFormat::None)
+                    && (!matches!(ref_level.format, NumFormat::Bullet) || level.legal) =>
+            {
+                return Some(n)
+            }
             Some(_) => {}
         }
     }
@@ -1915,6 +1923,36 @@ mod tests {
         ]})).unwrap();
         assert_eq!(style(&s, 0), "Heading2", "an explicit h2 is still allowed");
         assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props.numbering.is_none());
+    }
+
+    #[test]
+    fn preview_keeps_a_legal_number_that_references_a_bullet_level() {
+        // list.define allows a legal Decimal level whose template references a Bullet level;
+        // the renderer turns that reference into a decimal, so it is still a generated label.
+        let mut s = session("1.1 Scope");
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        let levels = json!([
+            {"format": "bullet", "text": "•"},
+            {"format": "decimal", "text": "%1.", "legal": true}
+        ]);
+        let r = s.run("list.define", &json!({"levels": levels, "apply": false})).unwrap();
+        let num = r["num"].as_u64().unwrap() as u32;
+        let numbering = Some(wordcraft_doc::props::NumRef { num, level: 1 });
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = numbering;
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.styles.push(Style {
+                id: "LegalBody".into(), name: "Legal body".into(), kind: StyleKind::Paragraph,
+                para: ParaProps { numbering, ..Default::default() },
+                ..Default::default()
+            });
+        }
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("LegalBody".into());
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = None;
+
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let row = r["styles"].as_array().unwrap().iter().find(|x| x["id"] == "LegalBody").cloned().expect("body row");
+        assert_eq!(row["suggested"], json!("keep"), "a legal Bullet reference still renders a number: {row}");
     }
 
     #[test]
