@@ -75,3 +75,6 @@ fixture are recorded in EVIDENCE.md.
 | `24-deltext.docx` | STRUCT-DELTEXT | w:del containing w:t instead of w:delText | 3367 | `464d59b9c05c31b0d341830d847e94ea36dd370eb694615ba32afc08c03242db` |
 | `25-move-unpaired.docx` | STRUCT-MOVE-UNPAIRED | moveFromRangeStart, no end | 3370 | `aeef0df53e79067fa8701c52c34ec873d504cef806682257c904398bdabd1450` |
 | `26-media-magic.docx` | MEDIA-MAGIC | JPEG bytes in a .png part typed image/png | 3288 | `9c82a9de2e3bc35504e9764e156fd61a574dd706760ddf1ba03228c79a30f165` |
+| `27-dml-integer-control.docx` | — | valid DML custom-geometry arcTo integer-radius control | 14042 | `3aaf5649a5b1d01563d8c886159c6bb41c1a38f1306438ceb28bea3dfae43320` |
+| `28-dml-fractional.docx` | DML-COORDINATE | fractional wR/hR on a:arcTo in Supported-selected branch | 14047 | `01c785e3b86f9ea7f2a8757cd7df84a5f90af0ad092f65c438a5f71ba6e35d24` |
+| `29-dml-fallback-fractional.docx` | DML-COORDINATE | fractional wR/hR on a:arcTo inside mc:Fallback behind Supported mc:Choice | 14087 | `3185c7ce30f8b5f6887bbf8cc162ce016222e47d4ec5d6bbc89b0cc8f17493df` |
