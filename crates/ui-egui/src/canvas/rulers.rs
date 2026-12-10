@@ -422,11 +422,16 @@ fn text_column(app: &WordApp, layout: &DocLayout, page: usize, cg: Option<&super
     }
     let cg = cg?;
     let focus = &app.session.sel.focus;
-    // The left edge of the column the caret's line is in, as the layout placed it.
-    let placed_x = layout.pages.get(page)?.items.iter().find_map(|it| match it {
+    // The left edge of the column the caret's line is in, as the layout placed it. On an even page a paragraph with
+    // mirrored indents is placed over by its indents' difference (the inside indent is on the right there), which can
+    // reach past the next column's edge, so that shift comes off first.
+    let laid = layout.pages.get(page)?;
+    let placed_x = laid.items.iter().find_map(|it| match it {
         Placed::Lines { story, path, para, l0, l1, x, .. } if *story == focus.story && *path == focus.path => {
             let line = para.line_of(focus.off);
-            (*l0 <= line && line < *l1).then_some(*x)
+            let mirrored = para.rp.mirror_indents && laid.number.is_multiple_of(2);
+            let (left, right) = para.rp.visual_indents();
+            (*l0 <= line && line < *l1).then_some(if mirrored { *x - (right - left) } else { *x })
         }
         _ => None,
     })?;
@@ -548,9 +553,46 @@ mod tests {
         assert!((start - (gap.1 + 36.0)).abs() < 0.5, "the text starts half an inch into the second column: {start} after {gap:?}");
     }
 
+    /// #2196: on an even page a paragraph with mirrored indents is placed over by its indents' difference; in the first
+    /// of two columns with a wide right indent that puts its lines nearer the second column's edge, yet its markers stay
+    /// in the first column.
+    #[test]
+    fn mirrored_indents_on_an_even_page_keep_the_markers_in_their_column() {
+        use super::super::column_ruler::column_gaps;
+        use wordcraft_doc::Document;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(Document::new()), Default::default());
+        app.run("layout.columns", json!({ "count": 2, "space": 36.0 })).unwrap();
+        app.run("text.insert", json!({ "text": "Page one" })).unwrap();
+        app.run("layout.break", json!({ "kind": "page" })).unwrap();
+        app.run("text.insert", json!({ "text": "Page two" })).unwrap();
+        app.run("para.set", json!({ "props": { "mirrorIndents": true } })).unwrap();
+        let laid = app.session.layout();
+        let focus = app.session.sel.focus.clone();
+        let pi = laid.caret_on(&focus, 0).unwrap().page;
+        assert!(laid.pages[pi].number.is_multiple_of(2), "the caret is on an even page");
+        let gap = column_ruler_gap_on(&app, &laid, pi);
+        // A right indent that moves the lines past the middle between the two columns' left edges.
+        let body = laid.pages[pi].body;
+        let right = (gap.1 - body.x) * 0.75;
+        app.run("para.indents", json!({ "left": 0.0, "right": right })).unwrap();
+        let laid = app.session.layout();
+        let caret = laid.caret_on(&focus, pi).unwrap();
+        assert!(caret.x < gap.0, "the caret is in the first column: {} before {gap:?}", caret.x);
+        assert!(caret.x - body.x > gap.1 - caret.x, "the lines start nearer the second column's edge: {} in {gap:?}", caret.x);
+
+        let (col_x, w) = text_column(&app, &laid, pi, column_gaps(&app, &laid, pi).as_ref()).unwrap_or((body.x, body.w));
+        assert!(col_x + w <= gap.0 + 0.5, "the markers' column {col_x}+{w} is the first, before {gap:?}");
+    }
+
     /// The (left, right) page x of the only space between the caret section's two columns on the first page.
     fn column_ruler_gap(app: &WordApp, laid: &DocLayout) -> (f32, f32) {
-        let gaps = super::super::column_ruler::column_gaps(app, laid, 0).unwrap().gaps;
+        column_ruler_gap_on(app, laid, 0)
+    }
+
+    /// The (left, right) page x of the only space between the caret section's two columns on page `pi`.
+    fn column_ruler_gap_on(app: &WordApp, laid: &DocLayout, pi: usize) -> (f32, f32) {
+        let gaps = super::super::column_ruler::column_gaps(app, laid, pi).unwrap().gaps;
         assert_eq!(gaps.len(), 1);
         gaps[0]
     }
