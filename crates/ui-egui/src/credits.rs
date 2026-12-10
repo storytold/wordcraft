@@ -65,8 +65,8 @@ pub fn credits() -> Credits {
     Credits::new(contributors, models, TOTAL_COMMITS)
 }
 
-/// The About tab's contents: name, blurb, version and build, and the project links in the old About's order (site,
-/// Discord, source), one to a line. A Nightly window names its channel, its exact feed version
+/// The About tab's contents: name, blurb, version and build, and project links.
+/// A Nightly window names its channel, its exact feed version
 /// and commit, and offers a link to report a problem.
 pub fn about_info() -> AboutInfo {
     about_info_for(crate::os_window::identity(), option_env!("WORDCRAFT_BUILD_SHA"))
@@ -90,9 +90,8 @@ fn about_text(identity: crate::os_window::LaunchIdentity, commit: Option<&str>) 
             // The dialog's own "Version {version}" words the line, so this is the number and the build only.
             let version = crate::i18n::fmt(tl!("{version} ({build})"), &[("version", env!("CARGO_PKG_VERSION")), ("build", build)]);
             (
-                tl!("WordCraft").to_string(),
-                tl!("A free, open-source word processor written from scratch in Rust.\nPart of the Crafting Apps from the ArtCraft team.")
-                    .to_string(),
+                crate::os_window::name_for(identity).to_string(),
+                tl!("A free, open-source word processor from OpenW4, based on WordCraft.").to_string(),
                 version.to_string(),
             )
         }
@@ -113,11 +112,7 @@ fn about_info_for(identity: crate::os_window::LaunchIdentity, commit: Option<&st
             .built_with("MIT OR Apache-2.0. Copyright (c) 2026 ArtCraft Team and the WordCraft contributors.".to_string());
     }
     AboutInfo::new(name, blurb, version)
-        .links([
-            AboutLink::new(tl!("getartcraft.com/apps/wordcraft").to_string(), "https://getartcraft.com/apps/wordcraft"),
-            AboutLink::new(tl!("Join us on Discord: discord.gg/artcraft").to_string(), "https://discord.gg/artcraft"),
-            AboutLink::new(tl!("Source code: github.com/storytold/wordcraft").to_string(), "https://github.com/storytold/wordcraft"),
-        ])
+        .links([AboutLink::new(tl!("Source code: github.com/OpenW4/SigmaWriter").to_string(), "https://github.com/OpenW4/SigmaWriter")])
         .built_with(tl!("MIT OR Apache-2.0. Copyright (c) 2026 ArtCraft Team and the WordCraft contributors.").to_string())
 }
 
@@ -154,13 +149,14 @@ mod nightly_about_tests {
     }
 
     #[test]
-    fn only_the_nightly_about_offers_the_report_link_and_the_stable_name_is_unchanged() {
+    fn about_links_point_to_the_project_for_each_channel() {
         let nightly = super::about_info_for(LaunchIdentity::NightlyV1, Some(COMMIT));
         assert!(nightly.links.iter().any(|link| link.url == "https://github.com/storytold/wordcraft/issues"));
         let stable = super::about_info_for(LaunchIdentity::Stable, Some(COMMIT));
         assert!(!stable.links.iter().any(|link| link.url == "https://github.com/storytold/wordcraft/issues"));
+        assert!(stable.links.iter().any(|link| link.url == "https://github.com/OpenW4/SigmaWriter"));
         let (name, _, _) = super::about_text(LaunchIdentity::Stable, Some(COMMIT));
-        assert_eq!(name, "WordCraft");
+        assert_eq!(name, "SigmaWriter");
     }
 }
 

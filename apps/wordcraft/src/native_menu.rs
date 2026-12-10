@@ -2,7 +2,7 @@
 
 use craft::menu::{CommandRef, Gate, Item, ItemRole, Layout, LayoutOptions, Menu, MenuBar, MenuRole, ModalRules, NativeMenu, mac_layout};
 use serde_json::json;
-use wordcraft_ui_egui::{WordApp, i18n};
+use wordcraft_ui_egui::{WordApp, i18n, os_window};
 
 const APP_NAME: &str = "WordCraft";
 const ABOUT: &str = "About WordCraft";
@@ -10,19 +10,23 @@ const QUIT: &str = "Quit WordCraft";
 
 /// The application menu, with `tr` the translation of an English string.
 pub(super) fn layout(tr: &dyn Fn(&'static str) -> String) -> Layout {
-    let about = Item::new(CommandRef::with_params("ui.dialog", json!({"name": "about"})), tr(ABOUT)).role(ItemRole::About);
+    layout_for(os_window::identity(), tr)
+}
+
+fn layout_for(identity: os_window::LaunchIdentity, tr: &dyn Fn(&'static str) -> String) -> Layout {
+    let app_name = if identity == os_window::LaunchIdentity::Stable { os_window::name_for(identity) } else { APP_NAME };
+    let product_label = |key| tr(key).replace(APP_NAME, app_name);
+    let about = Item::new(CommandRef::with_params("ui.dialog", json!({"name": "about"})), product_label(ABOUT)).role(ItemRole::About);
     // Without its own Quit `mac_layout` adds one whose click only closes the root window: it must ask about every document.
-    let quit = Item::new(CommandRef::new("ui.quit"), tr(QUIT)).role(ItemRole::Quit);
-    let bar = MenuBar::new(vec![Menu::new(APP_NAME, vec![about.into(), quit.into()]).role(MenuRole::App)]);
+    let quit = Item::new(CommandRef::new("ui.quit"), product_label(QUIT)).role(ItemRole::Quit);
+    let bar = MenuBar::new(vec![Menu::new(app_name, vec![about.into(), quit.into()]).role(MenuRole::App)]);
     // `mac_layout` words About as the template; WordCraft's catalogs translate the whole label.
-    let label = |s: &'static str| {
-        tr(match s {
-            "About {app}" => ABOUT,
-            "Quit {app}" => QUIT,
-            s => s,
-        })
+    let label = |s: &'static str| match s {
+        "About {app}" => product_label(ABOUT),
+        "Quit {app}" => product_label(QUIT),
+        _ => tr(s),
     };
-    let mut layout = mac_layout(&bar, &LayoutOptions::new(APP_NAME).label(&label));
+    let mut layout = mac_layout(&bar, &LayoutOptions::new(app_name).label(&label));
     // WordCraft's document menus live in its ribbon; keep only the application menu.
     layout.bar.menus.retain(|menu| menu.role == MenuRole::App);
     layout
@@ -98,9 +102,9 @@ mod tests {
     #[test]
     fn about_shows_the_catalogs_translation() {
         let translate = |s: &'static str| if s == "About WordCraft" { "Über WordCraft".to_owned() } else { s.to_owned() };
-        let layout = layout(&translate);
+        let layout = layout_for(os_window::LaunchIdentity::Stable, &translate);
         let about = layout.bar.items().into_iter().find(|item| item.role == Some(ItemRole::About)).unwrap();
-        assert_eq!(about.label, "Über WordCraft");
+        assert_eq!(about.label, "Über SigmaWriter");
     }
 
     /// ⌘Q and the menu's Quit run `ui.quit`, which asks about unsaved documents; craft's built-in Quit only closes the root window (#8709).

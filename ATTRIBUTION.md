@@ -8,6 +8,10 @@ The UI icons are SVG files in `crates/ui-egui/icons/`, one row each below. Gener
 
 | Asset | Author | Source | Licence | Notes |
 |---|---|---|---|---|
+| `assets/app-icon/sigmawriter.svg` | OpenW4 | Original SigmaWriter icon set supplied by OpenW4 | MIT OR Apache-2.0 | Vector master imported unchanged |
+| `assets/app-icon/sigmawriter-256.png` | OpenW4 | OpenW4 SigmaWriter icon set, `hicolor/256x256/apps/org.openw4.sigmawriter.png` | MIT OR Apache-2.0 | Unmodified 256 px raster for the desktop window and README |
+| `assets/app-icon/sigmawriter-macos-512.png` | OpenW4 | OpenW4 SigmaWriter icon set, `sigmawriter-macos-512.png` | MIT OR Apache-2.0 | Unmodified 512 px raster for the macOS window |
+| `assets/app-icon/sigmawriter.ico` | OpenW4 | OpenW4 SigmaWriter icon set, `sigmawriter.ico` | MIT OR Apache-2.0 | Unmodified icon embedded in the stable Windows executable |
 | `egui` dependency: `epaint_default_fonts/fonts/egui-icons.ttf` | John Slegers (emoji-icon-font) | https://github.com/storytold/egui/blob/173cc7375d35dc5fbc5b5d0994fdf787f547c5d1/crates/epaint_default_fonts/fonts/egui-icons.txt; original https://github.com/jslegers/emoji-icon-font | MIT (full copyright and permission text in NOTICE) | Small egui special-icon subset; embedded by default_fonts, retained in FontDefinitions::default() |
 | `egui` dependency: `epaint_default_fonts/fonts/emoji-icon-font.ttf` | John Slegers | https://github.com/storytold/egui/blob/173cc7375d35dc5fbc5b5d0994fdf787f547c5d1/crates/epaint_default_fonts/fonts/emoji-icon-font-mit-license.txt; original https://github.com/jslegers/emoji-icon-font | MIT (full copyright and permission text in NOTICE) | Parent monochrome icon/emoji face embedded by monochrome_emoji_fonts; separate from the egui-icons subset |
 | `assets/app-icon/wordcraft-1024.png` | WordCraft contributors | original artwork drawn in SVG (`assets/app-icon/wordcraft.svg`), rendered by `packaging/icons.sh` | MIT OR Apache-2.0 | Placeholder app icon until the WordCraft mascot drawing lands |

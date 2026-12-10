@@ -389,9 +389,14 @@ fn decode_png(bytes: &[u8]) -> Option<ClipboardImage> {
 /// Window, Dock and taskbar icon.
 fn app_icon() -> Option<egui::IconData> {
     #[cfg(target_os = "macos")]
-    let png: &[u8] = include_bytes!("../../../assets/app-icon/wordcraft-macos-512.png");
+    let (stable, nightly): (&[u8], &[u8]) =
+        (include_bytes!("../../../assets/app-icon/sigmawriter-macos-512.png"), include_bytes!("../../../assets/app-icon/wordcraft-macos-512.png"));
     #[cfg(not(target_os = "macos"))]
-    let png: &[u8] = include_bytes!("../../../assets/app-icon/hicolor/256x256/apps/ai.storyteller.wordcraft.png");
+    let (stable, nightly): (&[u8], &[u8]) = (
+        include_bytes!("../../../assets/app-icon/sigmawriter-256.png"),
+        include_bytes!("../../../assets/app-icon/hicolor/256x256/apps/ai.storyteller.wordcraft.png"),
+    );
+    let png = if wordcraft_ui_egui::os_window::stable_services_allowed() { stable } else { nightly };
     eframe::icon_data::from_png_bytes(png).map_err(|e| log::warn!("app icon: {e}")).ok()
 }
 
@@ -1417,7 +1422,7 @@ mod smoke {
         run.settle();
         assert!(run.app.app.dialog_host_mut().shows_modal());
         let tree = run.frames.tree();
-        for label in ["WordCraft", "Contributors", "Models", "Language data"] {
+        for label in ["SigmaWriter", "Contributors", "Models", "Language data"] {
             assert!(tree.keys().into_iter().any(|key| craft::ui::testing::access::name(&tree, key) == Some(label)), "About exposes {label}");
         }
         run.step(vec![egui::Event::Key {
