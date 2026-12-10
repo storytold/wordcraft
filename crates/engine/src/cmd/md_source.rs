@@ -82,11 +82,11 @@ pub struct FileText {
 }
 
 impl FileText {
-    /// A file's bytes as its text, if they can be written back as they are: valid UTF-8,
+    /// A file's bytes as its text, if they can be written back as they are: read as UTF-8,
     /// not empty, and no longer than the view takes.
     pub fn from_bytes(bytes: &[u8]) -> Self {
         let keep = !bytes.is_empty() && bytes.len() <= MAX_SOURCE_BYTES;
-        let saved = keep.then(|| std::str::from_utf8(bytes).ok()).flatten().map(str::to_string);
+        let saved = keep.then(|| read_as_utf8(bytes)).flatten().map(str::to_string);
         let front = if saved.is_some() { None } else { front_matter_of(bytes) };
         Self { saved, front, ..Self::default() }
     }
@@ -95,7 +95,8 @@ impl FileText {
     /// runs past the head, so a save still puts all of that back.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn from_file(path: &str) -> Self {
-        let max = u64::try_from(MAX_SOURCE_BYTES).unwrap_or(u64::MAX).saturating_add(1);
+        // Past the view's limit by a whole UTF-16 code unit, so a cut head reads as the file does.
+        let max = u64::try_from(MAX_SOURCE_BYTES).unwrap_or(u64::MAX).saturating_add(2);
         let Ok(head) = crate::io::read_file_head(path, max) else { return Self::default() };
         let text = Self::from_bytes(&head);
         // A cut head may end partway through a longer line that starts like the closing one:
@@ -130,14 +131,24 @@ fn front_matter_of(bytes: &[u8]) -> Option<String> {
     (!front.is_empty()).then(|| front.to_string())
 }
 
-/// A Markdown file's `bytes`, which may be only its head, read as the file is: UTF-8 (a
-/// character the head cuts off left out), else the encoding it looks like (UTF-16 and others).
+/// A Markdown file's `bytes`, which may be only its head, read as the file is: as the reader
+/// reads them (UTF-16 with or without a byte order mark, UTF-8, others), with a character a
+/// UTF-8 head cuts off left out.
 fn head_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => std::borrow::Cow::Borrowed(text),
-        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&bytes[..e.valid_up_to()]),
-        Err(_) => std::borrow::Cow::Owned(crate::io::decode_text(bytes)),
+    if let Err(e) = std::str::from_utf8(bytes)
+        && e.error_len().is_none()
+        && let Some(text) = read_as_utf8(&bytes[..e.valid_up_to()])
+    {
+        return std::borrow::Cow::Borrowed(text);
     }
+    std::borrow::Cow::Owned(crate::io::decode_text(bytes))
+}
+
+/// `bytes` as UTF-8 text, when the reader reads them so: valid UTF-8 that it doesn't take for
+/// UTF-16 without a byte order mark.
+fn read_as_utf8(bytes: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    (crate::io::decode_text(bytes) == text.strip_prefix('\u{FEFF}').unwrap_or(text)).then_some(text)
 }
 
 /// Whether `bytes`, read as the file is, start with the `---` line that opens front matter
