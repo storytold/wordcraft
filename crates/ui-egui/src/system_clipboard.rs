@@ -110,6 +110,17 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     }
     let (Some(clip), Some(o)) = (handle(app), params.as_object_mut()) else { return PasteFill::Continue };
     let explicit = ["text", "html", "rtf", "picture"].iter().any(|k| o.contains_key(*k));
+    if let Some(event_text) = o.get("text").and_then(Value::as_str).map(|t| t.replace("\r\n", "\n")) {
+        let live_text = clip.read_text().ok().flatten().map(|t| t.replace("\r\n", "\n"));
+        if live_text.as_deref() != Some(event_text.as_str()) {
+            // The clipboard changed (e.g. an external tool restored the prior clipboard) after
+            // `Event::Paste` captured `text`: do not attach stale HTML/RTF/ownership from it.
+            if !o.contains_key("privateClipboard") {
+                o.insert("privateClipboard".into(), Value::Bool(false));
+            }
+            return PasteFill::Continue;
+        }
+    }
     // A caller that captured ownership already (Paste Special's dialog) keeps that value.
     if !o.contains_key("privateClipboard") {
         let own = app.clipboard_published && clip.holds_ours();
@@ -693,5 +704,31 @@ mod tests {
         let busy_ctx = busy_app.ctx.clone().unwrap();
         assert!(copied_texts(&busy_ctx).is_empty(), "non-Unavailable error must not fall back to copy_text");
         assert!(!busy_app.clipboard_published);
+    }
+
+    /// When a paste event already carries its text (e.g. an external tool sets the clipboard,
+    /// sends Ctrl+V, and restores the previous clipboard before the frame runs), `fill` must not
+    /// attach stale HTML/RTF or overwrite `text` from the restored clipboard (#6940).
+    #[test]
+    fn paste_event_ignores_stale_rich_formats_after_clipboard_restore() {
+        let html = Flavor::new(HTML, b"<p><b>old restored</b></p>".to_vec());
+        let rtf = Flavor::new(RTF, br"{\rtf1\ansi {\b old restored}}".to_vec());
+        for id in ["edit.paste", "edit.pasteMerge"] {
+            let mut a = app_holding(&[Flavor::text("old restored"), html.clone(), rtf.clone()]);
+            a.run(id, json!({"text": "dictated text"})).unwrap();
+            assert_eq!(first_para(&a), "dictated text", "{id}");
+            assert!(!bold_at(&a, 0), "{id}");
+        }
+
+        // Also when the restored clipboard reports WordCraft ownership: `privateClipboard` must be
+        // false and `text` must not be overwritten with `session.clipboard_text`.
+        let mut a2 = app_holding(&[]);
+        a2.run("document.setText", json!({"text": "own copy"})).unwrap();
+        a2.run("select.all", json!({})).unwrap();
+        a2.run("edit.copy", json!({})).unwrap();
+        assert!(a2.clipboard_published);
+        a2.run("caret.docEnd", json!({})).unwrap();
+        a2.run("edit.paste", json!({"text": "dictated text"})).unwrap();
+        assert_eq!(first_para(&a2), "own copydictated text");
     }
 }
