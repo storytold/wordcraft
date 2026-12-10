@@ -1318,7 +1318,16 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     let mut kept_cells = vec![false; cells.len()];
     let mut cut_through = vec![false; cells.len()];
     for ((((items, splits), m), kept), through) in cells.iter().zip(&splits).zip(&mut moved).zip(&mut kept_cells).zip(&mut cut_through) {
+        let mut moves_turned_text = false;
         for (it, &split) in items.iter().zip(splits) {
+            // An upright nested table in a down-turned cell can sit at the cell's top even
+            // when it follows turned text. Defer the row if the cut would reverse that order.
+            if moves_turned_text
+                && matches!(it, Placed::Cell { upright: true, table, rect, .. }
+                    if own_depth.is_some_and(|depth| table.0.len() == depth + 3) && rect.y < cut)
+            {
+                return None;
+            }
             if background(it) {
                 continue;
             }
@@ -1329,6 +1338,8 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                     *kept = true;
                     None
                 } else {
+                    moves_turned_text |= matches!(it, Placed::Lines { turn: TextDirection::Down, path, .. }
+                        if own_depth.is_some_and(|depth| path.0.len() == depth + 3));
                     runs_over(r.y, r.bottom());
                     Some(r.y)
                 }
