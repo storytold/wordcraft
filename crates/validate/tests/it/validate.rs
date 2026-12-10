@@ -336,7 +336,7 @@ fn ct_dup_default() {
     assert_eq!(report.verdict, Verdict::Fail);
     let f = assert_finding(&report, "CT-DUP-DEFAULT", Some("[Content_Types].xml"));
     assert_eq!(f.severity, Severity::Error);
-    assert_eq!(f.evidence, wordcraft_validate::Evidence::ByConstruction);
+    assert_eq!(f.evidence, wordcraft_validate::Evidence::MsDocumented);
 }
 
 #[test]
@@ -347,7 +347,9 @@ fn ct_dup_override() {
     d.set("[Content_Types].xml", ct);
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Fail);
-    assert_finding(&report, "CT-DUP-OVERRIDE", Some("[Content_Types].xml"));
+    let f = assert_finding(&report, "CT-DUP-OVERRIDE", Some("[Content_Types].xml"));
+    assert_eq!(f.severity, Severity::Error);
+    assert_eq!(f.evidence, wordcraft_validate::Evidence::MsDocumented);
 }
 
 #[test]
@@ -369,10 +371,10 @@ fn xml_doctype_main_part_distinguishes_measured_forms() {
     let internal = r#"<!DOCTYPE w:document [<!ENTITY greeting "hello">]>"#;
     let mut doc = Doc::minimal();
     for (declaration, text, verdict, severity, evidence) in [
-        (internal, "&greeting;", Verdict::Fail, Severity::Error, Evidence::Observed),
-        (internal, "hello", Verdict::Fail, Severity::Error, Evidence::Observed),
-        (r#"<!DOCTYPE w:document [<!ATTLIST w:document probe CDATA #IMPLIED>]>"#, "hello", Verdict::Fail, Severity::Error, Evidence::Observed),
-        (r#"<!DOCTYPE w:document SYSTEM 'wordcraft-test.dtd'>"#, "hello", Verdict::Fail, Severity::Error, Evidence::Observed),
+        (internal, "&greeting;", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
+        (internal, "hello", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
+        (r#"<!DOCTYPE w:document [<!ATTLIST w:document probe CDATA #IMPLIED>]>"#, "hello", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
+        (r#"<!DOCTYPE w:document SYSTEM 'wordcraft-test.dtd'>"#, "hello", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
         ("<!DOCTYPE\tw:document>", "hello", Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
     ] {
         let body = format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
@@ -399,7 +401,7 @@ fn xml_doctype_relationships_and_other_xml_parts_distinguish_evidence() {
 
     for (declaration, severity, evidence) in [
         (r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]>"#, Severity::Warning, Evidence::ByConstruction),
-        (r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]>"#, Severity::Error, Evidence::Observed),
+        (r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]>"#, Severity::Error, Evidence::ByConstruction),
     ] {
         doc.set(part, with_doctype(rels_xml(rel), declaration));
         let report = validate(&doc);
@@ -443,9 +445,9 @@ fn xml_doctype_package_relationships_evidence_uses_the_relationships_role() {
     let part = "_rels/.rels";
     let original = Doc::minimal().get(part).to_vec();
     for (declaration, severity, evidence) in [
-        (r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]>"#, Severity::Error, Evidence::Observed),
-        (r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#, Severity::Error, Evidence::Observed),
-        ("<!DOCTYPE Relationships SYSTEM 'wordcraft-test.dtd'>", Severity::Error, Evidence::Observed),
+        (r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]>"#, Severity::Error, Evidence::ByConstruction),
+        (r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#, Severity::Error, Evidence::ByConstruction),
+        ("<!DOCTYPE Relationships SYSTEM 'wordcraft-test.dtd'>", Severity::Error, Evidence::ByConstruction),
         ("<!DOCTYPE Relationships>", Severity::Warning, Evidence::ByConstruction),
     ] {
         let mut doc = Doc::minimal();
@@ -523,7 +525,7 @@ fn xml_doctype_in_settings_grades_the_same_whatever_the_content_type_casing() {
         let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/settings.xml"));
         (finding.severity, finding.evidence)
     };
-    assert_eq!(grade(exact), (Severity::Error, Evidence::Observed));
+    assert_eq!(grade(exact), (Severity::Error, Evidence::ByConstruction));
     assert_eq!(grade(varied), grade(exact));
 }
 
@@ -600,8 +602,8 @@ fn xml_doctype_batch1_part_roles_grade_error_observed_in_attlist_and_external() 
     ];
     for (part, content_type, root, xml) in cases {
         for (declaration, verdict, severity, evidence) in [
-            (format!(r#"<!DOCTYPE {root} [<!ATTLIST {root} probe CDATA #IMPLIED>]>"#), Verdict::Fail, Severity::Error, Evidence::Observed),
-            (format!(r#"<!DOCTYPE {root} SYSTEM "wordcraft-test.dtd">"#), Verdict::Fail, Severity::Error, Evidence::Observed),
+            (format!(r#"<!DOCTYPE {root} [<!ATTLIST {root} probe CDATA #IMPLIED>]>"#), Verdict::Fail, Severity::Error, Evidence::ByConstruction),
+            (format!(r#"<!DOCTYPE {root} SYSTEM "wordcraft-test.dtd">"#), Verdict::Fail, Severity::Error, Evidence::ByConstruction),
             (format!("<!DOCTYPE {root}>"), Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
         ] {
             let mut doc = Doc::minimal();
@@ -615,8 +617,8 @@ fn xml_doctype_batch1_part_roles_grade_error_observed_in_attlist_and_external() 
 
     // Custom XML item part is identified via a customXml relationship target.
     for (declaration, verdict, severity, evidence) in [
-        (r#"<!DOCTYPE item [<!ATTLIST item probe CDATA #IMPLIED>]>"#, Verdict::Fail, Severity::Error, Evidence::Observed),
-        (r#"<!DOCTYPE item SYSTEM "wordcraft-test.dtd">"#, Verdict::Fail, Severity::Error, Evidence::Observed),
+        (r#"<!DOCTYPE item [<!ATTLIST item probe CDATA #IMPLIED>]>"#, Verdict::Fail, Severity::Error, Evidence::ByConstruction),
+        (r#"<!DOCTYPE item SYSTEM "wordcraft-test.dtd">"#, Verdict::Fail, Severity::Error, Evidence::ByConstruction),
         ("<!DOCTYPE item>", Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
     ] {
         let mut doc = Doc::minimal();
@@ -650,8 +652,8 @@ fn xml_doctype_batch2a_part_roles_grade_error_observed_in_attlist_and_external()
     ];
     for (part, content_type, root, xml) in cases {
         for (declaration, verdict, severity, evidence) in [
-            (format!(r#"<!DOCTYPE {root} [<!ATTLIST {root} probe CDATA #IMPLIED>]>"#), Verdict::Fail, Severity::Error, Evidence::Observed),
-            (format!(r#"<!DOCTYPE {root} SYSTEM "wordcraft-test.dtd">"#), Verdict::Fail, Severity::Error, Evidence::Observed),
+            (format!(r#"<!DOCTYPE {root} [<!ATTLIST {root} probe CDATA #IMPLIED>]>"#), Verdict::Fail, Severity::Error, Evidence::ByConstruction),
+            (format!(r#"<!DOCTYPE {root} SYSTEM "wordcraft-test.dtd">"#), Verdict::Fail, Severity::Error, Evidence::ByConstruction),
             (format!("<!DOCTYPE {root}>"), Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
         ] {
             let mut doc = Doc::minimal();
@@ -670,8 +672,8 @@ fn xml_doctype_batch2b_diagram_data_grades_error_observed_while_definitions_warn
     let data_part = "word/diagrams/data1.xml";
     let data_ct = "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml";
     for (declaration, verdict, severity, evidence) in [
-        (r#"<!DOCTYPE dgm:dataModel [<!ATTLIST dgm:dataModel probe CDATA #IMPLIED>]>"#, Verdict::Fail, Severity::Error, Evidence::Observed),
-        (r#"<!DOCTYPE dgm:dataModel SYSTEM "wordcraft-test.dtd">"#, Verdict::Fail, Severity::Error, Evidence::Observed),
+        (r#"<!DOCTYPE dgm:dataModel [<!ATTLIST dgm:dataModel probe CDATA #IMPLIED>]>"#, Verdict::Fail, Severity::Error, Evidence::ByConstruction),
+        (r#"<!DOCTYPE dgm:dataModel SYSTEM "wordcraft-test.dtd">"#, Verdict::Fail, Severity::Error, Evidence::ByConstruction),
         ("<!DOCTYPE dgm:dataModel>", Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
     ] {
         let mut doc = Doc::minimal();
@@ -711,8 +713,8 @@ fn xml_doctype_batch2a_story_owner_rels_grade_error_observed_in_attlist_and_exte
     ];
     for (owner, rels_part, owner_ct, owner_xml) in cases {
         for (declaration, verdict, severity, evidence) in [
-            (r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#, Verdict::Fail, Severity::Error, Evidence::Observed),
-            (r#"<!DOCTYPE Relationships SYSTEM "wordcraft-test.dtd">"#, Verdict::Fail, Severity::Error, Evidence::Observed),
+            (r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#, Verdict::Fail, Severity::Error, Evidence::ByConstruction),
+            (r#"<!DOCTYPE Relationships SYSTEM "wordcraft-test.dtd">"#, Verdict::Fail, Severity::Error, Evidence::ByConstruction),
             ("<!DOCTYPE Relationships>", Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
         ] {
             let mut doc = Doc::minimal();
@@ -732,7 +734,7 @@ fn xml_doctype_batch2a_external_rels_grade_error_observed_and_unmoved_cells_hold
     let external = r#"<!DOCTYPE Relationships SYSTEM "wordcraft-test.dtd">"#;
     let attlist = r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#;
 
-    // Package rels (_rels/.rels): external moves to Error/Observed.
+    // Package rels (_rels/.rels): external moves to Error/ByConstruction.
     {
         let mut doc = Doc::minimal();
         let original = doc.get("_rels/.rels").to_vec();
@@ -740,13 +742,14 @@ fn xml_doctype_batch2a_external_rels_grade_error_observed_and_unmoved_cells_hold
         let report = validate(&doc);
         assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some("_rels/.rels"));
-        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction));
     }
 
-    // Main-document rels: external moves to Error/Observed; ATTLIST remains Warning/ByConstruction.
-    for (declaration, verdict, severity, evidence) in
-        [(external, Verdict::Fail, Severity::Error, Evidence::Observed), (attlist, Verdict::Incomplete, Severity::Warning, Evidence::ByConstruction)]
-    {
+    // Main-document rels: external moves to Error/ByConstruction; ATTLIST remains Warning/ByConstruction.
+    for (declaration, verdict, severity, evidence) in [
+        (external, Verdict::Fail, Severity::Error, Evidence::ByConstruction),
+        (attlist, Verdict::Incomplete, Severity::Warning, Evidence::ByConstruction),
+    ] {
         let mut doc = Doc::minimal();
         doc.set("word/_rels/document.xml.rels", with_doctype(rels_xml(""), declaration));
         let report = validate(&doc);
@@ -755,7 +758,7 @@ fn xml_doctype_batch2a_external_rels_grade_error_observed_and_unmoved_cells_hold
         assert_eq!((finding.severity, finding.evidence), (severity, evidence));
     }
 
-    // Custom XML item rels: external moves to Error/Observed.
+    // Custom XML item rels: external moves to Error/ByConstruction.
     {
         let mut doc = Doc::minimal();
         doc.set_doc_rels(&format!(r#"<Relationship Id="rCx" Type="{REL_NS}/customXml" Target="../customXml/item1.xml"/>"#));
@@ -764,10 +767,10 @@ fn xml_doctype_batch2a_external_rels_grade_error_observed_and_unmoved_cells_hold
         let report = validate(&doc);
         assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some("customXml/_rels/item1.xml.rels"));
-        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction));
     }
 
-    // Chart-owner rels: external moves to Error/Observed; ATTLIST remains Error/Observed (already measured in 2026-11-22–23).
+    // Chart-owner rels: external moves to Error/ByConstruction; ATTLIST remains Error/ByConstruction (already measured in 2026-11-22–23).
     for declaration in [external, attlist] {
         let mut doc = Doc::minimal();
         doc.add_with_override(
@@ -779,13 +782,14 @@ fn xml_doctype_batch2a_external_rels_grade_error_observed_and_unmoved_cells_hold
         let report = validate(&doc);
         assert_eq!(report.verdict, Verdict::Fail, "chart rels ({declaration}): {report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/charts/_rels/chart1.xml.rels"));
-        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction));
     }
 
-    // Footnotes-owner rels: external moves to Error/Observed; ATTLIST stays Warning/ByConstruction (measured tolerated).
-    for (declaration, verdict, severity, evidence) in
-        [(external, Verdict::Fail, Severity::Error, Evidence::Observed), (attlist, Verdict::Incomplete, Severity::Warning, Evidence::ByConstruction)]
-    {
+    // Footnotes-owner rels: external moves to Error/ByConstruction; ATTLIST stays Warning/ByConstruction (measured tolerated).
+    for (declaration, verdict, severity, evidence) in [
+        (external, Verdict::Fail, Severity::Error, Evidence::ByConstruction),
+        (attlist, Verdict::Incomplete, Severity::Warning, Evidence::ByConstruction),
+    ] {
         let mut doc = Doc::minimal();
         doc.set_doc_rels(&format!(r#"<Relationship Id="rFn" Type="{REL_NS}/footnotes" Target="footnotes.xml"/>"#));
         doc.add_with_override("word/footnotes.xml", CT_FOOTNOTES, format!(r#"<w:footnotes xmlns:w="{W_NS}"/>"#));
@@ -872,7 +876,7 @@ fn xml_doctype_incomplete_identity_rels_owner_grades_warning_by_construction() {
 
     // An unexplained directory-record residual (triggered here by `word/pad.xml` alongside
     // `/word/pad.xml`) leaves package entry-identity discovery incomplete (`identity_incomplete`),
-    // so a single visible header entry must not supply Error/Observed owner evidence.
+    // so a single visible header entry must not supply Error/ByConstruction owner evidence.
     let mut doc = Doc::minimal();
     doc.add_with_override("word/header1.xml", CT_HEADER, header_xml.clone());
     doc.set("word/_rels/header1.xml.rels", with_doctype(rels_xml(""), attlist));
@@ -888,11 +892,11 @@ fn xml_doctype_incomplete_identity_rels_owner_grades_warning_by_construction() {
     let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
     assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
 
-    // Control: the same shape without the unexplained residual has complete discovery and grades Error/Observed.
+    // Control: the same shape without the unexplained residual has complete discovery and grades Error/ByConstruction.
     let report = validate(&doc);
     assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
     let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
-    assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+    assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction));
 }
 
 #[test]
@@ -922,7 +926,7 @@ fn xml_doctype_classificationlabels_external_public_warns_while_system_errors() 
         let report = validate(&doc);
         assert_eq!(report.verdict, Verdict::Fail, "{part} SYSTEM: {report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
-        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction));
     }
 }
 
@@ -953,7 +957,7 @@ fn xml_doctype_webextension_external_public_warns_while_system_errors() {
         let report = validate(&doc);
         assert_eq!(report.verdict, Verdict::Fail, "{part} SYSTEM: {report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
-        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction));
     }
 }
 
@@ -962,7 +966,7 @@ fn xml_doctype_other_promoted_external_public_cells_grade_error_observed() {
     const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     let rels_public = r#"<!DOCTYPE Relationships PUBLIC "-//WordCraft//DTD Test//EN" "wordcraft-test.dtd">"#;
 
-    // Other promoted part roles retain Error/Observed under PUBLIC syntax (batch 3).
+    // Other promoted part roles retain Error/ByConstruction under PUBLIC syntax (batch 3).
     for (part, content_type, root, xml) in [
         ("word/header1.xml", CT_HEADER, "w:hdr", format!(r#"<w:hdr xmlns:w="{W_NS}"><w:p/></w:hdr>"#)),
         ("word/commentsExtended.xml", CT_COMMENTS_EXT, "w15:commentsEx", format!(r#"<w15:commentsEx xmlns:w15="{W15_NS}"/>"#)),
@@ -978,10 +982,10 @@ fn xml_doctype_other_promoted_external_public_cells_grade_error_observed() {
         let report = validate(&doc);
         assert_eq!(report.verdict, Verdict::Fail, "{part} PUBLIC: {report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
-        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed), "{part} PUBLIC");
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction), "{part} PUBLIC");
     }
 
-    // Promoted relationships External PUBLIC cases retain Error/Observed (batch 3).
+    // Promoted relationships External PUBLIC cases retain Error/ByConstruction (batch 3).
     {
         let mut doc = Doc::minimal();
         let original = doc.get("_rels/.rels").to_vec();
@@ -989,7 +993,7 @@ fn xml_doctype_other_promoted_external_public_cells_grade_error_observed() {
         let report = validate(&doc);
         assert_eq!(report.verdict, Verdict::Fail, "_rels/.rels PUBLIC: {report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some("_rels/.rels"));
-        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction));
     }
     {
         let mut doc = Doc::minimal();
@@ -998,7 +1002,7 @@ fn xml_doctype_other_promoted_external_public_cells_grade_error_observed() {
         let report = validate(&doc);
         assert_eq!(report.verdict, Verdict::Fail, "header rels PUBLIC: {report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
-        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction));
     }
     {
         let mut doc = Doc::minimal();
@@ -1008,7 +1012,7 @@ fn xml_doctype_other_promoted_external_public_cells_grade_error_observed() {
         let report = validate(&doc);
         assert_eq!(report.verdict, Verdict::Fail, "footnotes rels PUBLIC: {report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/footnotes.xml.rels"));
-        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction));
     }
 }
 
@@ -1338,7 +1342,11 @@ fn ct_mismatch_glossary_part_typed_as_main_fires_dup_main() {
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Fail);
     let f = assert_finding(&report, "CT-MISMATCH", Some("word/glossary.xml"));
-    assert_eq!(f.evidence, wordcraft_validate::Evidence::Observed, "the glossary pairing carries the Word-web observation");
+    assert_eq!(
+        f.evidence,
+        wordcraft_validate::Evidence::ByConstruction,
+        "the glossary pairing has structural evidence pending a complete attestation"
+    );
     assert_finding(&report, "CT-DUP-MAIN", Some("word/glossary.xml"));
     assert!(
         !report.findings.iter().any(|f| f.rule == "CT-DUP-MAIN" && f.part.as_deref() == Some("word/document.xml")),
@@ -1389,7 +1397,11 @@ fn ct_mismatch_comments_ids_typed_as_comments_extended() {
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Fail);
     let f = assert_finding(&report, "CT-MISMATCH", Some("word/commentsIds.xml"));
-    assert_eq!(f.evidence, wordcraft_validate::Evidence::Observed, "the commentsIds pairing carries the Word-web observation");
+    assert_eq!(
+        f.evidence,
+        wordcraft_validate::Evidence::ByConstruction,
+        "the commentsIds pairing has structural evidence pending a complete attestation"
+    );
 }
 
 /// The commentsExtended part declared with another catalogue type behind a correct
@@ -1406,7 +1418,11 @@ fn ct_mismatch_comments_extended_typed_as_comments() {
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Fail);
     let f = assert_finding(&report, "CT-MISMATCH", Some("word/commentsExtended.xml"));
-    assert_eq!(f.evidence, wordcraft_validate::Evidence::Observed, "the commentsExtended pairing carries the Word-web observation");
+    assert_eq!(
+        f.evidence,
+        wordcraft_validate::Evidence::ByConstruction,
+        "the commentsExtended pairing has structural evidence pending a complete attestation"
+    );
 }
 
 /// The people part declared `application/xml` behind a correct `people` relationship. CT-MISMATCH
@@ -1420,7 +1436,7 @@ fn ct_mismatch_people_typed_as_xml() {
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Fail);
     let f = assert_finding(&report, "CT-MISMATCH", Some("word/people.xml"));
-    assert_eq!(f.evidence, wordcraft_validate::Evidence::Observed, "the people pairing carries the Word-web observation");
+    assert_eq!(f.evidence, wordcraft_validate::Evidence::ByConstruction, "the people pairing has structural evidence pending a complete attestation");
 }
 
 /// An inert second main-typed part produces coverage under a uniquely selected main.
@@ -1691,7 +1707,7 @@ fn id_comment_dup() {
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Fail);
     let f = assert_finding(&report, "ID-COMMENT-DUP", Some("word/comments.xml"));
-    assert_eq!(f.evidence, wordcraft_validate::Evidence::Observed);
+    assert_eq!(f.evidence, wordcraft_validate::Evidence::ByConstruction);
 }
 
 #[test]
@@ -1746,6 +1762,7 @@ fn bookmark_unpaired_in_comments() {
     assert_eq!(report.verdict, Verdict::Pass);
     let f = assert_finding(&report, "BOOKMARK-UNPAIRED", Some("word/comments.xml"));
     assert_eq!(f.severity, Severity::Warning);
+    assert_eq!(f.evidence, wordcraft_validate::Evidence::Inferred);
 }
 
 #[test]
@@ -2127,7 +2144,7 @@ fn struct_end_p_cell_ending_in_nested_table() {
     let report = validate(&d);
     let finding = assert_finding(&report, "STRUCT-END-P", Some("word/document.xml"));
     assert_eq!(finding.severity, Severity::Error);
-    assert_eq!(finding.evidence, wordcraft_validate::Evidence::Observed);
+    assert_eq!(finding.evidence, wordcraft_validate::Evidence::ByConstruction);
     assert_eq!(report.findings.len(), 1);
     assert!(!has(&report, "STRUCT-TC-NO-P"));
 
@@ -3212,7 +3229,7 @@ fn header_source_present_fires() {
     let d = settings_doc(r#"<w:mailMerge><w:mainDocumentType w:val="formLetters"/><w:headerSource r:id="rId1"/></w:mailMerge>"#);
     let report = validate(&d);
     let f = assert_finding(&report, "HEADERSOURCE-PRESENT", Some("word/settings.xml"));
-    assert_eq!(f.evidence, wordcraft_validate::Evidence::Observed);
+    assert_eq!(f.evidence, wordcraft_validate::Evidence::ByConstruction);
 }
 
 /// A mailMerge without headerSource is clean, and a headerSource
@@ -3736,7 +3753,7 @@ fn unused_media_magic_warns() {
     assert_eq!(report.verdict, Verdict::Pass);
     let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
     assert_eq!(f.severity, Severity::Warning);
-    assert_eq!(f.evidence, wordcraft_validate::Evidence::Observed);
+    assert_eq!(f.evidence, wordcraft_validate::Evidence::Inferred);
 }
 
 #[test]
@@ -3758,8 +3775,184 @@ fn media_magic_keeps_the_error_for_a_hyperlink_to_an_image_relationship() {
 fn media_magic_calibration_retains_the_picture_error() {
     let report = validate_bytes(include_bytes!("../../corpus/calibration/26-media-magic.docx"));
     assert_eq!(report.verdict, Verdict::Fail);
-    assert_eq!(assert_finding(&report, "MEDIA-MAGIC", Some("word/media/image1.png")).severity, Severity::Error);
+    let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/image1.png"));
+    assert_eq!(f.severity, Severity::Error);
+    assert_eq!(f.evidence, wordcraft_validate::Evidence::Inferred);
     assert!(has(&report, "NOTE-PR-LISTING"));
+}
+
+#[test]
+fn media_magic_splits_probed_png_from_unprobed_expected_kinds() {
+    let drawn_body = r#"<w:p><w:r><w:drawing><wp:inline><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rIdI"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#;
+
+    // Unprobed expected kind (JPEG declared, unusable text bytes, drawn) keeps Error severity
+    // with an Inferred stamp rather than claiming an Observed probe.
+    let mut drawn_jpg = Doc::minimal();
+    drawn_jpg.set("[Content_Types].xml", content_types_xml(&[("jpg", "image/jpeg")], &[]));
+    drawn_jpg.set_document(drawn_body);
+    drawn_jpg.set("word/media/pic.jpg", b"not a jpeg file".to_vec());
+    drawn_jpg.set_doc_rels(
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.jpg"/>"#,
+    );
+    let report = validate(&drawn_jpg);
+    assert_eq!(report.verdict, Verdict::Fail);
+    let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.jpg"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::Inferred));
+
+    // Unused JPEG keeps Warning severity with an Inferred stamp.
+    let mut unused_jpg = Doc::minimal();
+    unused_jpg.set("[Content_Types].xml", content_types_xml(&[("jpg", "image/jpeg")], &[]));
+    unused_jpg.set("word/media/pic.jpg", b"not a jpeg file".to_vec());
+    unused_jpg.set_doc_rels(
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.jpg"/>"#,
+    );
+    let report = validate(&unused_jpg);
+    assert_eq!(report.verdict, Verdict::Pass);
+    let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.jpg"));
+    assert_eq!((f.severity, f.evidence), (Severity::Warning, wordcraft_validate::Evidence::Inferred));
+
+    // Drawn PNG-declared arbitrary opaque binary (Astra review fixture) keeps Error severity with
+    // Inferred evidence.
+    let mut drawn_opaque = Doc::minimal();
+    drawn_opaque.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
+    drawn_opaque.set_document(drawn_body);
+    drawn_opaque.set("word/media/pic.png", vec![0x00, 0xfe, 0x00, 0x7f, 0x01, 0x02, 0x03, 0x04, 0x80, 0x81, 0x00, 0x05]);
+    drawn_opaque.set_doc_rels(
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>"#,
+    );
+    let report = validate(&drawn_opaque);
+    assert_eq!(report.verdict, Verdict::Fail);
+    let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::Inferred));
+
+    // Drawn PNG-declared fall-through non-stub JPEG (JFIF header + malformed scan data, not a bare
+    // signature stub) keeps Error severity with Inferred evidence.
+    let mut drawn_bad_jpeg = Doc::minimal();
+    drawn_bad_jpeg.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
+    drawn_bad_jpeg.set_document(drawn_body);
+    drawn_bad_jpeg.set(
+        "word/media/pic.png",
+        vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9],
+    );
+    drawn_bad_jpeg.set_doc_rels(
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>"#,
+    );
+    let report = validate(&drawn_bad_jpeg);
+    assert_eq!(report.verdict, Verdict::Fail);
+    let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::Inferred));
+
+    // Positively drawn PNG-declared plain-text payload retains Error severity with Inferred evidence
+    // until drawing target selection is one predicate over resolved relationship state.
+    let mut drawn_text_png = Doc::minimal();
+    drawn_text_png.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
+    drawn_text_png.set_document(drawn_body);
+    drawn_text_png.set("word/media/pic.png", b"plain text payload".to_vec());
+    drawn_text_png.set_doc_rels(
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>"#,
+    );
+    let report = validate(&drawn_text_png);
+    assert_eq!(report.verdict, Verdict::Fail);
+    let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::Inferred));
+
+    // Unused PNG-declared complete valid GIF keeps Warning severity with Inferred evidence.
+    let valid_gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+    let mut unused_gif_png = Doc::minimal();
+    unused_gif_png.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
+    unused_gif_png.set("word/media/pic.png", valid_gif.to_vec());
+    unused_gif_png.set_doc_rels(
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>"#,
+    );
+    let report = validate(&unused_gif_png);
+    assert_eq!(report.verdict, Verdict::Pass);
+    let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
+    assert_eq!((f.severity, f.evidence), (Severity::Warning, wordcraft_validate::Evidence::Inferred));
+}
+
+#[test]
+fn media_magic_remains_inferred_across_reference_and_manifest_cases() {
+    let drawn_body = r#"<w:p><w:r><w:drawing><wp:inline><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rIdI"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#;
+    let hyperlink_body = r#"<w:p><w:hyperlink r:id="rIdI"><w:r><w:t>link</w:t></w:r></w:hyperlink></w:p>"#;
+    let unknown_ref_body = r#"<w:p><w:r><w:t r:other="unrelated">text</w:t></w:r></w:p>"#;
+    let image_rel =
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>"#;
+    let hyperlink_rel =
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="media/pic.png"/>"#;
+
+    let stub = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x00, 0x00, 0x00];
+    let text = b"plain text payload".to_vec();
+    let bad_jpeg =
+        vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9];
+    // Minimal 1x1 baseline JPEG (valid complete image).
+    let valid_jpeg: Vec<u8> = vec![
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00,
+        0x43, 0x00, 0x03, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x04, 0x06, 0x04, 0x04, 0x04, 0x04, 0x04,
+        0x08, 0x06, 0x06, 0x05, 0x06, 0x09, 0x08, 0x0A, 0x0A, 0x09, 0x08, 0x09, 0x09, 0x0A, 0x0C, 0x0F, 0x0C, 0x0A, 0x0B, 0x0E, 0x0B, 0x09, 0x09,
+        0x0D, 0x11, 0x0D, 0x0E, 0x0F, 0x10, 0x10, 0x11, 0x10, 0x0A, 0x0C, 0x12, 0x13, 0x12, 0x10, 0x13, 0x0F, 0x10, 0x10, 0x10, 0xFF, 0xC0, 0x00,
+        0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0xD2, 0xCF, 0x20, 0xFF,
+        0xD9,
+    ];
+
+    let build = |ct: &str, body: &str, rel: &str, payload: &[u8]| {
+        let mut d = Doc::minimal();
+        d.set("[Content_Types].xml", content_types_xml(&[("png", ct)], &[]));
+        d.set_document(body);
+        d.set("word/media/pic.png", payload.to_vec());
+        d.set_doc_rels(rel);
+        validate(&d)
+    };
+
+    // All drawn PNG shapes (stub, text, valid JPEG) downgrade Observed -> Inferred while retaining
+    // their existing Error/Warning severities.
+    for (name, payload, want_sev) in
+        [("drawn-stub", &stub, Severity::Error), ("drawn-text", &text, Severity::Error), ("drawn-valid-jpeg", &valid_jpeg, Severity::Warning)]
+    {
+        let report = build("image/png", drawn_body, image_rel, payload);
+        let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
+        assert_eq!((f.severity, f.evidence), (want_sev, wordcraft_validate::Evidence::Inferred), "{name}: {report:?}");
+    }
+
+    // Hyperlink-only references (no drawing) keep their severity with Inferred evidence.
+    for (name, payload, rel, want_sev) in [
+        ("hyperlink-text-hyperlink-rel", &text, hyperlink_rel, Severity::Error),
+        ("hyperlink-text-image-rel", &text, image_rel, Severity::Error),
+        ("hyperlink-stub", &stub, hyperlink_rel, Severity::Error),
+        ("hyperlink-bad-jpeg", &bad_jpeg, hyperlink_rel, Severity::Error),
+        ("hyperlink-valid-jpeg", &valid_jpeg, hyperlink_rel, Severity::Warning),
+    ] {
+        let report = build("image/png", hyperlink_body, rel, payload);
+        let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
+        assert_eq!((f.severity, f.evidence), (want_sev, wordcraft_validate::Evidence::Inferred), "{name}: {report:?}");
+    }
+
+    // Incomplete reference discovery (unrecognized r:other attr, no drawing) keeps severity with Inferred.
+    for (name, payload, want_sev) in [
+        ("unknown-ref-stub", &stub, Severity::Error),
+        ("unknown-ref-text", &text, Severity::Error),
+        ("unknown-ref-valid-jpeg", &valid_jpeg, Severity::Warning),
+    ] {
+        let report = build("image/png", unknown_ref_body, image_rel, payload);
+        let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
+        assert_eq!((f.severity, f.evidence), (want_sev, wordcraft_validate::Evidence::Inferred), "{name}: {report:?}");
+    }
+
+    // The recognized `.png` extension selects PNG signature checking under both `image/jpeg` and
+    // `application/octet-stream` manifest declarations, pinning Error/Inferred for stub/text and
+    // Warning/Inferred for usable JPEG.
+    for ct in ["image/jpeg", "application/octet-stream"] {
+        for (name, payload, want_sev) in [
+            ("manifest-stub", &stub, Severity::Error),
+            ("manifest-text", &text, Severity::Error),
+            ("manifest-valid-jpeg", &valid_jpeg, Severity::Warning),
+        ] {
+            let report = build(ct, drawn_body, image_rel, payload);
+            let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
+            assert_eq!((f.severity, f.evidence), (want_sev, wordcraft_validate::Evidence::Inferred), "{ct}/{name}: {report:?}");
+        }
+    }
 }
 
 #[test]
@@ -6587,6 +6780,101 @@ fn coderabbit_doctype_entities_and_unresolved_general_refs() {
     assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
 }
 
+#[test]
+fn doctype_overlapping_header_at_diagram_layout_path_preserves_form_precedence() {
+    // Minimal header stored at word/diagrams/layout1.xml (Astra review reproduction):
+    // External SYSTEM and External PUBLIC consult the header content type and fail with the
+    // measured Error/ByConstruction finding and measured-outcomes message suffix, while internal forms
+    // keep the diagram-definition Warning/ByConstruction precedence.
+    let header_rel = r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="diagrams/layout1.xml"/>"#;
+    let body = r#"<w:p/><w:sectPr><w:headerReference w:type="default" r:id="rId3"/></w:sectPr>"#;
+    let ct = content_types_xml(&[], &[("/word/diagrams/layout1.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml")]);
+
+    for (doctype, want_verdict, want_sev, want_ev, want_suffix) in [
+        (r#"<!DOCTYPE w:hdr SYSTEM "urn:astra:test">"#, Verdict::Fail, Severity::Error, wordcraft_validate::Evidence::ByConstruction, true),
+        (
+            r#"<!DOCTYPE w:hdr PUBLIC "-//Review//DTD Example//EN" "urn:astra:test">"#,
+            Verdict::Fail,
+            Severity::Error,
+            wordcraft_validate::Evidence::ByConstruction,
+            true,
+        ),
+        (r#"<!DOCTYPE w:hdr [<!ENTITY unused "x">]>"#, Verdict::Pass, Severity::Warning, wordcraft_validate::Evidence::ByConstruction, false),
+    ] {
+        let mut d = Doc::minimal();
+        d.set("[Content_Types].xml", ct.clone());
+        d.set_doc_rels(header_rel);
+        d.set_document(body);
+        d.set(
+            "word/diagrams/layout1.xml",
+            format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{doctype}<w:hdr xmlns:w="{W_NS}"><w:p/></w:hdr>"#),
+        );
+        let report = validate(&d);
+        assert_eq!(report.verdict, want_verdict, "{doctype}: {report:?}");
+        assert_eq!(report.findings.len(), 1, "{doctype}: {report:?}");
+        assert!(report.coverage_notes.is_empty(), "{doctype}: {report:?}");
+        let f = assert_finding(&report, "XML-DOCTYPE", Some("word/diagrams/layout1.xml"));
+        assert_eq!((f.severity, f.evidence), (want_sev, want_ev), "{doctype}: {f:?}");
+        assert_eq!(f.message.ends_with("; see corpus/EVIDENCE.md for measured outcomes"), want_suffix, "{doctype}: {}", f.message);
+    }
+}
+
+#[test]
+fn doctype_overlapping_customxml_and_tolerated_roles_preserve_form_precedence() {
+    // LabelInfo + customXml target on External PUBLIC: customXml adverse wins over LabelInfo PUBLIC tolerance.
+    let mut label_pub = Doc::minimal();
+    label_pub
+        .set("[Content_Types].xml", content_types_xml(&[], &[("/docMetadata/LabelInfo.xml", "application/vnd.ms-office.classificationlabels+xml")]));
+    label_pub.set_doc_rels(
+        r#"<Relationship Id="rIdC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../docMetadata/LabelInfo.xml"/>"#,
+    );
+    label_pub.set(
+        "docMetadata/LabelInfo.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE clbl:labelList PUBLIC "-//Test//DTD//EN" "urn:test"><clbl:labelList xmlns:clbl="http://schemas.microsoft.com/office/2020/mipLabelMetadata"/>"#,
+    );
+    let report = validate(&label_pub);
+    let f = assert_finding(&report, "XML-DOCTYPE", Some("docMetadata/LabelInfo.xml"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::ByConstruction));
+
+    // XHTML altChunk + customXml target: External PUBLIC keeps altChunk tolerance (Warning/ByConstruction),
+    // while InternalEntity falls through to customXml adverse (Error/ByConstruction).
+    for (doctype, want_sev, want_ev) in [
+        (r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "urn:test">"#, Severity::Warning, wordcraft_validate::Evidence::ByConstruction),
+        (r#"<!DOCTYPE html [<!ENTITY unused "x">]>"#, Severity::Error, wordcraft_validate::Evidence::ByConstruction),
+    ] {
+        let mut alt = Doc::minimal();
+        alt.set("[Content_Types].xml", content_types_xml(&[], &[("/word/chunk.xhtml", "application/xhtml+xml")]));
+        alt.set_doc_rels(concat!(
+            r#"<Relationship Id="rIdA" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk" Target="chunk.xhtml"/>"#,
+            r#"<Relationship Id="rIdC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="chunk.xhtml"/>"#,
+        ));
+        alt.set(
+            "word/chunk.xhtml",
+            format!(r#"<?xml version="1.0" encoding="UTF-8"?>{doctype}<html xmlns="http://www.w3.org/1999/xhtml"><body/></html>"#),
+        );
+        let report = validate(&alt);
+        let f = assert_finding(&report, "XML-DOCTYPE", Some("word/chunk.xhtml"));
+        assert_eq!((f.severity, f.evidence), (want_sev, want_ev), "{doctype}: {f:?}");
+    }
+
+    // Main document also targeted as customXml: document.xml.rels with InternalAttlist falls through
+    // to CustomXmlItemRels adverse (Error/ByConstruction) rather than MainDocumentRels unmeasured Warning.
+    let mut doc_rels = Doc::minimal();
+    doc_rels.set(
+        "word/_rels/document.xml.rels",
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<!DOCTYPE Relationships [<!ATTLIST Relationship extra CDATA #IMPLIED>]>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rIdC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="document.xml"/>"#,
+            r#"</Relationships>"#,
+        ),
+    );
+    let report = validate(&doc_rels);
+    let f = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/document.xml.rels"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::ByConstruction));
+}
+
 /// Generate an original in-memory WordprocessingML fixture with optional compatibility wrapping.
 fn geometry_report(geometry: &str, alternate: bool) -> Report {
     let shape = format!(
@@ -7097,18 +7385,41 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
                     r#"<mc:AlternateContent><mc:Choice Requires="future2099"><mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
                 ),
             ),
+            (
+                "nested: outer Fallback-first wrapping definitively unselected inner Fallback",
+                format!(
+                    r#"<mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback><mc:Choice Requires="wps">{ok}</mc:Choice></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "nested: definitively unselected outer Fallback wrapping inner Fallback-first",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback><mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="w14">{ok}</mc:Choice></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
         ],
         Verdict::Pass,
         Severity::Warning,
         Evidence::Observed,
     );
 
-    // Unresolved mc:AlternateContent branches (unlisted, undeclared, or empty Requires prefix):
-    // an Unresolved Choice makes the whole AlternateContent's selection uncertain, so no branch
-    // in it (that Choice, later Choices, or Fallback) is treated as selected -> Warning / MsDocumented
-    // and Verdict::Pass. In particular, the q1b-shaped case (Fallback behind a foreign-Requires Choice)
-    // is Warning rather than Error because Word refuses that file for the MCE construction, not
-    // measurably for the geometry.
+    // Unresolved mc:AlternateContent branches (unlisted, undeclared, malformed, or empty Requires
+    // prefix; or Fallback-first construction):
+    // - An Unresolved Choice encountered while no selection is established leaves uncertainty
+    //   persisting forward through later branches (even when a later Choice names a supported
+    //   capability), so its own geometry and every later branch grade Warning / MsDocumented in a
+    //   non-Strict part with no definitively unselected enclosing branch (Strict parts and
+    //   definitively unselected enclosing branches grade Warning / Observed), and Verdict::Pass
+    //   when nothing else fails. Uncertainty never reaches back to an earlier definitively
+    //   selected Supported Choice.
+    // - A Fallback encountered before any Choice has no selection established and selection not
+    //   yet determinable at that position: when any Choice (or unresolved branch / second
+    //   Fallback) follows in the block (probes s2/s2b, whose integer control s2-int also refuses
+    //   in Word for Mac), selection is unestablished and both the leading Fallback and trailing
+    //   branches grade Warning / MsDocumented (never Error).
+    // - In particular, the q1b-shaped case (Fallback behind a foreign-Requires Choice) is Warning
+    //   rather than Error because Word refuses that file for the MCE construction, not measurably
+    //   for the geometry.
     assert_mc_cases(
         &[
             (
@@ -7128,19 +7439,19 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
                 format!(r#"<mc:AlternateContent><mc:Choice Requires="sw">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
             ),
             (
-                "FredApps R3 regression: unlisted earlier Choice + bad later Supported Choice",
+                "FredApps R3 regression: unlisted earlier Choice + later Choice naming supported capability bad",
                 format!(
                     r#"<mc:AlternateContent><mc:Choice Requires="future2099">{ok}</mc:Choice><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
                 ),
             ),
             (
-                "FredApps R3 regression: empty unlisted earlier Choice + bad later Supported Choice",
+                "FredApps R3 regression: empty unlisted earlier Choice + later Choice naming supported capability bad",
                 format!(
                     r#"<mc:AlternateContent><mc:Choice Requires="future2099"/><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
                 ),
             ),
             (
-                "later Supported Choice bad after foreign first Choice",
+                "later Choice naming supported capability bad after foreign first Choice",
                 format!(
                     r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
                 ),
@@ -7185,6 +7496,70 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
                 format!(r#"<mc:AlternateContent><mc:Choice Requires="">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
             ),
             (
+                // Malformed non-NCName Requires prefix (`1w` begins with a digit): must remain
+                // Unresolved even when the lenient XML resolver binds `xmlns:1w` to an allowlisted URI.
+                "malformed non-NCName Requires prefix (1w) bound to allowlisted URI in Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice xmlns:1w="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" Requires="1w">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "Fallback bad behind malformed non-NCName Requires prefix (1w) bound to allowlisted URI",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice xmlns:1w="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" Requires="1w">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "mixed allowlisted + malformed non-NCName Requires prefix (wps 1w) in Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice xmlns:1w="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" Requires="wps 1w">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                // Probe s2 / s2-int (Word for Mac): Fallback-first refuses with integer radii too,
+                // so selection is unestablished and geometry grades Warning / MsDocumented.
+                "s2: Fallback-first bad before integer Supported Choice",
+                format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="wps">{ok}</mc:Choice></mc:AlternateContent>"#),
+            ),
+            (
+                // Probe s2b shape: Fallback-first before a trailing foreign Choice also grades
+                // Warning / MsDocumented (selection unestablished).
+                "s2b: Fallback-first bad before integer foreign Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="foreign">{ok}</mc:Choice></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "Fallback-first bad before empty trailing Supported Choice",
+                format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="wps"/></mc:AlternateContent>"#),
+            ),
+            (
+                "Fallback-first with bad geometry in trailing Choice naming supported capability",
+                format!(r#"<mc:AlternateContent><mc:Fallback>{ok}</mc:Fallback><mc:Choice Requires="wps">{bad}</mc:Choice></mc:AlternateContent>"#),
+            ),
+            (
+                "duplicate Fallback before any Choice",
+                format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+            ),
+            (
+                "nested: outer Fallback-first wrapping inner choice-less Fallback",
+                format!(
+                    r#"<mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback><mc:Choice Requires="wps">{ok}</mc:Choice></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "nested: outer Fallback-first wrapping inner Supported Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent></mc:Fallback><mc:Choice Requires="wps">{ok}</mc:Choice></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "nested: outer Supported Choice wrapping inner Fallback-first",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="wps"><mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="w14">{ok}</mc:Choice></mc:AlternateContent></mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+            (
                 "nested: unresolved outer Fallback and unresolved inner Fallback",
                 format!(
                     r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback><mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
@@ -7204,6 +7579,16 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
             (
                 "selected first Choice bad (wps)",
                 format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+            ),
+            (
+                // Probe s1 (over-determined: s1-int also refuses independently for the trailing
+                // foreign Choice): the first Choice's Error rests on its locally definitively
+                // selected Supported-Choice branch state being a measured refusal cause in
+                // isolation, and a trailing foreign Choice does not reach back to downgrade it.
+                "s1: selected Supported Choice bad before foreign Choice and integer Fallback",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
             ),
             (
                 "selected Choice with no Requires bad (r1)",
@@ -7422,6 +7807,8 @@ fn dml_coordinate_unresolved_alternate_content_withholds_error() {
   <!ENTITY mcns "http://schemas.openxmlformats.org/markup-compatibility/2006">
   <!ENTITY wpsns "http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
   <!ENTITY req "wps">
+  <!ENTITY plain " ">
+  <!ENTITY choice '<mc:Choice Requires="wps"><a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="407" hR="407" stAng="0" swAng="cd4"/></a:path></a:pathLst></a:custGeom></mc:Choice>'>
 ]>
 <dgm:layoutDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"
                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -7477,6 +7864,16 @@ fn dml_coordinate_unresolved_alternate_content_withholds_error() {
             "resolved AlternateContent with entity-obscured Requires value before Fallback",
             format!(r#"<mc:AlternateContent><mc:Choice Requires="&req;">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
         ),
+        (
+            "resolved AlternateContent with leading Fallback before unresolved Choice",
+            format!(
+                r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><q:Choice xmlns:q="&mcns;" Requires="wps">{ok}</q:Choice></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "unclosed leading Fallback (malformed before AlternateContent close) flushes Warning without Error",
+            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback>"#),
+        ),
     ] {
         let report = run_diagram(&body);
         assert_ne!(report.verdict, Verdict::Fail, "{label}: {:?}", report.findings);
@@ -7495,6 +7892,23 @@ fn dml_coordinate_unresolved_alternate_content_withholds_error() {
         }
     }
 
+    // Leading mc:Fallback followed by a direct-child named entity whose replacement text contains
+    // an mc:Choice leaves selection unproven: deferred leading-Fallback geometry grades Warning /
+    // MsDocumented (never Error) and the package verdict is Incomplete from the unexamined entity.
+    let entity_choice = run_diagram(&format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback>&choice;</mc:AlternateContent>"#));
+    assert_eq!(entity_choice.verdict, Verdict::Incomplete, "{:?}", entity_choice.findings);
+    assert!(!entity_choice.findings.iter().any(|f| f.severity == Severity::Error), "{:?}", entity_choice.findings);
+    let ent_dml: Vec<_> = entity_choice.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+    assert_eq!(ent_dml.len(), 2, "{ent_dml:?}");
+    assert!(ent_dml.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented), "{ent_dml:?}");
+
+    // Control: the same shape with a fully examined plain-text entity keeps Error / Observed and Fails.
+    let plain_entity = run_diagram(&format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback>&plain;</mc:AlternateContent>"#));
+    assert_eq!(plain_entity.verdict, Verdict::Fail, "{:?}", plain_entity.findings);
+    let plain_dml: Vec<_> = plain_entity.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+    assert_eq!(plain_dml.len(), 2, "{plain_dml:?}");
+    assert!(plain_dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{plain_dml:?}");
+
     // Established selection in the same DOCTYPE-tolerated part still emits Error / Observed and Fails.
     let established = run_diagram(&format!(
         r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
@@ -7503,6 +7917,179 @@ fn dml_coordinate_unresolved_alternate_content_withholds_error() {
     let est_dml: Vec<_> = established.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
     assert_eq!(est_dml.len(), 2, "{est_dml:?}");
     assert!(est_dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{est_dml:?}");
+}
+
+#[test]
+fn dml_coordinate_leading_fallback_then_entity_choice_in_rels_part_is_not_selected() {
+    // A relationships part expands entities for coverage but never evaluates mc: branch selection,
+    // so a leading Fallback followed by an entity that expands to an mc:Choice must stay a
+    // Warning, as the same Choice written inline does.
+    let bad = r#"<a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="407.5" hR="407.5" stAng="0" swAng="cd4"/></a:path></a:pathLst></a:custGeom>"#;
+    let run_rels = |entity: &str| {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE Relationships [
+  <!ENTITY choice '<mc:Choice Requires="wps"/>'>
+]>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"
+               xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+               xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+               xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+  <mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback>{entity}</mc:AlternateContent>
+</Relationships>"#
+        );
+        let mut doc = Doc::minimal();
+        doc.set("word/_rels/footnotes.xml.rels", xml);
+        validate(&doc)
+    };
+    let dml_grades =
+        |report: &Report| report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").map(|f| (f.severity, f.evidence)).collect::<Vec<_>>();
+    let with_entity = dml_grades(&run_rels("&choice;"));
+    let inline = dml_grades(&run_rels(r#"<mc:Choice Requires="wps"/>"#));
+    assert!(!with_entity.is_empty(), "the entity case must reach the DML scanner");
+    assert!(
+        with_entity.iter().all(|&(severity, evidence)| severity == Severity::Warning && evidence == Evidence::MsDocumented),
+        "an entity-expanded Choice must keep the leading Fallback unproven: {with_entity:?}"
+    );
+    assert_eq!(with_entity, inline, "an entity-expanded Choice must grade like the same Choice written inline");
+    // Control: with no entity the same leading Fallback closes alone and reaches Error.
+    let plain = dml_grades(&run_rels(""));
+    assert!(!plain.is_empty() && plain.iter().all(|&(severity, _)| severity == Severity::Error), "control: {plain:?}");
+}
+
+#[test]
+fn dml_coordinate_alternate_content_entity_scope_and_nesting() {
+    let shape = |radius: &str| {
+        format!(
+            r#"<a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+            <a:arcTo wR="{radius}" hR="{radius}" stAng="0" swAng="cd4"/>
+            </a:path></a:pathLst></a:custGeom>"#
+        )
+    };
+    let ok = shape("407");
+    let bad = shape("407.666666666667");
+    let inner_bad = shape("507.5");
+
+    let run_diagram = |doctype: &str, body: &str| {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+{doctype}
+<dgm:layoutDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"
+               xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+               xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+               xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+  {body}
+</dgm:layoutDef>"#
+        );
+        let mut doc = Doc::minimal();
+        doc.set("word/diagrams/layout1.xml", xml);
+        validate(&doc)
+    };
+
+    let internal_dtd = r#"<!DOCTYPE dgm:layoutDef [
+  <!ENTITY choice '<mc:Choice Requires="wps"><a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="407" hR="407" stAng="0" swAng="cd4"/></a:path></a:pathLst></a:custGeom></mc:Choice>'>
+]>"#;
+    let external_dtd = r#"<!DOCTYPE dgm:layoutDef SYSTEM "ext.dtd">"#;
+
+    // Direct-child unexamined entities poison only the open AlternateContent block forward
+    // (never Error; Warning / MsDocumented + Incomplete), including external DOCTYPE subsets,
+    // forward poisoning before a Supported Choice, outer blocks wrapping nested pending Fallbacks,
+    // and repeated unexamined entities after an earlier entity in the part.
+    for (label, dtd, body) in [
+        (
+            "direct-child unexamined entity before Supported Choice",
+            internal_dtd,
+            format!(
+                r#"<mc:AlternateContent>&choice;<mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "nested pending leading Fallback poisoned by outer block's direct-child unexamined entity",
+            internal_dtd,
+            format!(
+                r#"<mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback>&choice;</mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "direct-child unexamined entity after an earlier unexamined entity in the part",
+            internal_dtd,
+            format!(r#"&choice;<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback>&choice;</mc:AlternateContent>"#),
+        ),
+        (
+            "direct-child entity from an unresolvable external DOCTYPE subset after leading Fallback",
+            external_dtd,
+            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback>&extchoice;</mc:AlternateContent>"#),
+        ),
+    ] {
+        let report = run_diagram(dtd, &body);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {:?}", report.findings);
+        assert!(!report.findings.iter().any(|f| f.severity == Severity::Error), "{label}: {:?}", report.findings);
+        let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(dml.len(), 2, "{label}: {dml:?}");
+        assert!(dml.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented), "{label}: {dml:?}");
+    }
+
+    // Controls: unexamined entities outside the AlternateContent block, nested inside mc:Fallback
+    // (not a direct child of AlternateContent), or after an already-established Supported Choice
+    // must keep the measured Error / Observed grading.
+    for (label, body) in [
+        (
+            "unexamined entity before closed leading-Fallback block",
+            format!(r#"&choice;<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "unexamined entity after closed leading-Fallback block",
+            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>&choice;"#),
+        ),
+        (
+            "unexamined entity nested inside leading Fallback",
+            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}&choice;</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "established Supported Choice before direct-child unexamined entity",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice>&choice;<mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+    ] {
+        let report = run_diagram(internal_dtd, &body);
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {:?}", report.findings);
+        let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(dml.len(), 2, "{label}: {dml:?}");
+        assert!(dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{label}: {dml:?}");
+    }
+
+    // Forward-only control: after a definitively selected Supported Choice, a direct-child
+    // unexamined entity does not unset selection, so a trailing mc:Fallback stays definitively
+    // unselected (Warning / Observed, not MsDocumented), with Verdict::Incomplete from the entity.
+    let unselected_after_entity = run_diagram(
+        internal_dtd,
+        &format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice>&choice;<mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
+    );
+    assert_eq!(unselected_after_entity.verdict, Verdict::Incomplete, "{:?}", unselected_after_entity.findings);
+    let unsel_dml: Vec<_> = unselected_after_entity.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+    assert_eq!(unsel_dml.len(), 2, "{unsel_dml:?}");
+    assert!(unsel_dml.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::Observed), "{unsel_dml:?}");
+
+    // Nested-block isolation control: a direct-child unexamined entity inside an inner
+    // AlternateContent affects only the inner block (inner leading-Fallback geometry -> Warning /
+    // MsDocumented) while the outer block's own leading-Fallback geometry still grades Error /
+    // Observed at outer block close.
+    let nested_isolation = run_diagram(
+        internal_dtd,
+        &format!(
+            r#"<mc:AlternateContent><mc:Fallback>{bad}<mc:AlternateContent><mc:Fallback>{inner_bad}</mc:Fallback>&choice;</mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
+        ),
+    );
+    assert_eq!(nested_isolation.verdict, Verdict::Fail, "{:?}", nested_isolation.findings);
+    let nested_dml: Vec<_> = nested_isolation.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+    assert_eq!(nested_dml.len(), 4, "{nested_dml:?}");
+    let outer_dml: Vec<_> = nested_dml.iter().filter(|f| f.message.contains("407.666666666667")).collect();
+    let inner_dml: Vec<_> = nested_dml.iter().filter(|f| f.message.contains("507.5")).collect();
+    assert_eq!(outer_dml.len(), 2, "{nested_dml:?}");
+    assert_eq!(inner_dml.len(), 2, "{nested_dml:?}");
+    assert!(outer_dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{outer_dml:?}");
+    assert!(inner_dml.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented), "{inner_dml:?}");
 }
 
 #[test]
@@ -7655,7 +8242,7 @@ fn dml_coordinate_profile_branch_decision_table() {
             ),
         ),
         (
-            "unresolved: later Supported Choice after unlisted Choice",
+            "unresolved: later Choice naming supported capability after unlisted Choice",
             BranchKind::Unresolved,
             format!(
                 r#"<mc:AlternateContent><mc:Choice Requires="future2099">{ok}</mc:Choice><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
@@ -7667,6 +8254,11 @@ fn dml_coordinate_profile_branch_decision_table() {
             format!(
                 r#"<mc:AlternateContent><mc:Choice Requires="future2099">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
             ),
+        ),
+        (
+            "unresolved: Fallback-first before Supported Choice",
+            BranchKind::Unresolved,
+            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="wps">{ok}</mc:Choice></mc:AlternateContent>"#),
         ),
         (
             "unresolved: entity-obscured AlternateContent",
@@ -7686,11 +8278,10 @@ fn dml_coordinate_profile_branch_decision_table() {
 
             let (want_sev, want_ev) = match (profile_kind, branch_kind) {
                 (ProfileKind::Transitional, BranchKind::SupportedSelected | BranchKind::Bare) => (Severity::Error, Evidence::Observed),
-                (ProfileKind::Strict, _) | (_, BranchKind::Unselected) => (Severity::Warning, Evidence::Observed),
-                (ProfileKind::Transitional, BranchKind::Unresolved)
-                | (ProfileKind::Unresolved, BranchKind::SupportedSelected | BranchKind::Bare | BranchKind::Unresolved) => {
-                    (Severity::Warning, Evidence::MsDocumented)
-                }
+                (ProfileKind::Strict, _)
+                | (_, BranchKind::Unselected)
+                | (ProfileKind::Unresolved, BranchKind::SupportedSelected | BranchKind::Bare) => (Severity::Warning, Evidence::Observed),
+                (ProfileKind::Transitional | ProfileKind::Unresolved, BranchKind::Unresolved) => (Severity::Warning, Evidence::MsDocumented),
             };
 
             if want_sev == Severity::Error {

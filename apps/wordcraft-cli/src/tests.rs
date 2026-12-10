@@ -38,7 +38,7 @@ fn validators_accept_only_the_documented_options() {
     assert!(validate_options("run", &args(&["--cmd", "text.insert={}", "--cmd", "edit.undo", "--print"]), RUN_OPTIONS).is_ok());
     assert!(validate_options("commands", &args(&["--json"]), COMMANDS_OPTIONS).is_ok());
     assert!(validate_options("parity", &args(&["--markdown"]), PARITY_OPTIONS).is_ok());
-    assert!(validate_options("mcp", &args(&["--connect", "127.0.0.1:9000"]), MCP_OPTIONS).is_ok());
+    assert!(validate_options("mcp", &args(&["--headless", "--when-closed", "launch"]), MCP_OPTIONS).is_ok());
     assert!(validate_options("render", &args(&["in.docx", "out.png", "--page"]), RENDER_OPTIONS).is_ok());
     assert!(
         validate_options(
@@ -326,18 +326,47 @@ fn every_agent_entry_point_refuses_to_start_without_both_roots() {
     }
 }
 
-/// The desktop app doesn't confine its control channel to roots yet (#3695, #5819), so the bridge
-/// to it is refused, with roots or without, before anything connects.
+/// `mcp`'s plan never runs anything unconfined (shared rule 18): without the suite's AI-MCP flag
+/// it needs both roots, and goes to the window only while the person lets agents in (File ›
+/// Options › Agents) and the roots are its agent folders (RFC-0015 §6). With the flag the live
+/// client runs without roots only while the launcher's switch lets agents into the window, which
+/// confines them to its agent folders.
 #[test]
-fn mcp_connect_is_refused_until_the_app_confines_its_control_channel() {
-    let dir = std::env::temp_dir().to_string_lossy().into_owned();
-    for line in [
-        args(&["mcp", "--connect", "127.0.0.1:9"]),
-        args(&["mcp", "--connect", "127.0.0.1:9", "--author", "Claude"]),
-        args(&["mcp", "--connect", "127.0.0.1:9", "--automation-read-root", &dir, "--automation-write-root", &dir]),
-    ] {
-        let e = run(&line).unwrap_err().to_string();
-        assert!(e.contains("--connect") && e.contains("#3695") && e.contains("#5819"), "{line:?}: {e}");
+fn mcp_never_plans_an_unconfined_session() {
+    let scratch = Scratch::new("mcp-plan");
+    let root = |read: bool, write: bool| {
+        let (r, w) = (read.then_some(scratch.0.as_path()), write.then_some(scratch.0.as_path()));
+        wordcraft_engine::file_access::AutomationRoots::new(r, w).unwrap()
+    };
+    let both = || root(true, true);
+    // --headless: both roots or nothing, whatever lets agents in.
+    for (flag, switch, same) in [(true, true, true), (true, false, false), (false, true, true), (false, false, false)] {
+        assert!(matches!(mcp_plan(both(), true, flag, switch, same), Ok(McpPlan::Headless(_))));
+        for partial in [None, root(true, false), root(false, true)] {
+            assert_eq!(mcp_plan(partial, true, flag, switch, same).unwrap_err(), MCP_NEEDS_ROOTS);
+        }
+    }
+    // No flag: both roots always (shared rule 18), also with agents let in, or a refusal that says
+    // how to work in the window.
+    for (switch, same) in [(false, false), (false, true), (true, false), (true, true)] {
+        for partial in [None, root(true, false), root(false, true)] {
+            assert_eq!(mcp_plan(partial, false, false, switch, same).unwrap_err(), MCP_NEEDS_ROOTS_OR_CONSENT);
+        }
+    }
+    // No flag: the window only while agents are let in and the roots are its agent folders (RFC-0015
+    // §6); otherwise headless in the roots, as before.
+    assert!(matches!(mcp_plan(both(), false, false, true, true), Ok(McpPlan::Live(Some(_)))));
+    for (switch, same) in [(false, false), (false, true), (true, false)] {
+        assert!(matches!(mcp_plan(both(), false, false, switch, same), Ok(McpPlan::Headless(_))), "switch {switch}, same {same}");
+    }
+    // The flag with the launcher's switch: the window, with or without roots.
+    for roots in [None, root(true, false), both()] {
+        assert!(matches!(mcp_plan(roots, false, true, true, false), Ok(McpPlan::Live(_))));
+    }
+    // The flag without the switch: only with both roots, which confine its headless sessions.
+    assert!(matches!(mcp_plan(both(), false, true, false, false), Ok(McpPlan::Live(Some(_)))));
+    for partial in [None, root(true, false), root(false, true)] {
+        assert_eq!(mcp_plan(partial, false, true, false, false).unwrap_err(), MCP_NEEDS_ROOTS_OR_AGENTS);
     }
 }
 
@@ -352,17 +381,36 @@ fn mcp_headless_session_takes_the_author_flag() {
     assert_eq!(unnamed.session.author, wordcraft_mcp::Headless::default().session.author, "no flag keeps the default author");
 }
 
-/// `--connect` is refused whether or not it has a value, written apart or as `--connect=…`, even with both roots valid.
+/// `mcp --author` without a name is refused, also when another option follows it, instead of
+/// starting with the default author or that option as the name.
 #[test]
-fn mcp_connect_is_refused_without_a_value_too() {
-    let scratch = Scratch::new("connect-bare");
-    let dir = scratch.0.to_string_lossy().into_owned();
-    let roots = ["--automation-read-root", &dir, "--automation-write-root", &dir];
-    for tail in [vec!["--connect"], vec!["--connect", "--author", "Claude"], vec!["--connect=127.0.0.1:9"], vec!["--connect="]] {
-        let line = args(&[&["mcp"][..], &roots, &tail].concat());
-        let e = run(&line).unwrap_err().to_string();
-        assert!(e.contains("--connect") && e.contains("#3695") && e.contains("#5819"), "{line:?}: {e}");
+fn mcp_author_needs_a_name() {
+    assert_eq!(mcp_author(&args(&["--headless", "--author", "Claude"])), Ok(Some("Claude".to_string())));
+    assert_eq!(mcp_author(&args(&["--headless"])), Ok(None));
+    for given in [vec!["--author"], vec!["--author", "--headless"], vec!["--author", "A", "--author", "B"]] {
+        assert!(mcp_author(&args(&given)).is_err(), "{given:?}");
     }
+}
+
+/// The deprecated `--connect` is taken out with its value, whether it has one, written apart or as
+/// `--connect=…`, and leaves the other options as they were.
+#[test]
+fn mcp_connect_is_taken_out_with_its_value() {
+    for (given, left) in [
+        (vec!["--connect", "127.0.0.1:9", "--author", "Claude"], vec!["--author", "Claude"]),
+        (vec!["--connect"], vec![]),
+        (vec!["--connect", "--author", "Claude"], vec!["--author", "Claude"]),
+        (vec!["--headless", "--connect=127.0.0.1:9"], vec!["--headless"]),
+        (vec!["--connect=", "--connect", "x"], vec![]),
+    ] {
+        let mut rest = args(&given);
+        assert!(take_connect(&mut rest), "{given:?}");
+        assert_eq!(rest, args(&left), "{given:?}");
+        assert!(validate_options("mcp", &rest, MCP_OPTIONS).is_ok());
+    }
+    let mut rest = args(&["--author", "Claude"]);
+    assert!(!take_connect(&mut rest));
+    assert_eq!(rest, args(&["--author", "Claude"]));
 }
 
 #[test]
@@ -936,12 +984,17 @@ fn human_report_escapes_document_controlled_text() {
 
 #[test]
 fn invisible_characters_are_escaped_and_json_lines_still_parse_back() {
-    let hidden = "a\u{ad}b\u{200b}c\u{200d}d\u{2060}e\u{2064}f\u{feff}g\u{e0041}h\u{e007f}i\u{85}j\u{202e}k";
+    let hidden = "a\u{ad}b\u{180e}c\u{200b}d\u{200d}e\u{2060}f\u{2064}g\u{206a}h\u{feff}i\u{e0041}j\u{e007f}k\u{85}l\u{202e}m";
     let shown = escape_peer(hidden);
     assert!(!shown.chars().any(is_unsafe_char), "{shown}");
-    assert!(shown.contains("\\u{e0041}") && shown.contains("\\u{ad}"), "{shown}");
+    assert!(shown.contains("\\u{e0041}") && shown.contains("\\u{ad}") && shown.contains("\\u{180e}") && shown.contains("\\u{206a}"), "{shown}");
     // Errors keep a Windows path readable.
     assert_eq!(escape_text("C:\\dir\\a.docx", false), "C:\\dir\\a.docx");
+    // Output confirmations distinguish literal `\n` from newlines on Unix while preserving Windows separators.
+    #[cfg(not(windows))]
+    assert_eq!(escape_output_path("evil\\nline.docx"), "evil\\\\nline.docx");
+    #[cfg(windows)]
+    assert_eq!(escape_output_path("C:\\dir\\a.docx"), "C:\\dir\\a.docx");
 
     let value = json!({"part": hidden, "plain": "ünïcode ok"});
     let line = json_line_safe(&value.to_string());
