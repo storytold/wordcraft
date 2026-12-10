@@ -3525,3 +3525,32 @@ fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
     assert!(runs.iter().any(|(t, ins, del)| t.contains("会议改到周") && ins.is_none() && del.is_none()));
     assert!(runs.iter().any(|(t, ins, del)| t.contains("下午。") && ins.is_none() && del.is_none()));
 }
+
+/// #5861: Verifies oversize run, budget-exhaustion, and DP scoring in align_block_run.
+#[test]
+fn align_block_run_oversize_and_budget_fallbacks() {
+    let dummy_para = Arc::new(Block::Para(Paragraph::with_text("Dummy paragraph text.", CharProps::default())));
+    let dummy_table = Arc::new(Block::Table(wordcraft_doc::Table::new(1, 1, 100.0)));
+    let mut old_blocks = vec![dummy_para.clone(); 1001];
+    old_blocks[5] = dummy_table;
+    let new_blocks = vec![dummy_para; 1000];
+    let opts = CompareOptions::default();
+    let mut budget = 50_000_000u64;
+
+    let pairs = super::align_block_run(&old_blocks, &new_blocks, &opts, false, &mut budget, |_, _, _, _, _| Some(1000));
+    assert_eq!(pairs.len(), 1002);
+    assert_eq!(pairs[0], super::RunPair::Diff(0, 0));
+    assert_eq!(pairs[5], super::RunPair::Del(5));
+    assert_eq!(pairs[6], super::RunPair::Ins(5));
+    assert_eq!(pairs[1001], super::RunPair::Del(1000));
+
+    let small_old = old_blocks[..3].to_vec();
+    let small_new = new_blocks[..3].to_vec();
+    let fallback_pairs = super::align_block_run(&small_old, &small_new, &opts, false, &mut budget, |_, _, _, _, _| None);
+    assert_eq!(fallback_pairs, vec![super::RunPair::Diff(0, 0), super::RunPair::Diff(1, 1), super::RunPair::Diff(2, 2)]);
+
+    let scored_pairs = super::align_block_run(&small_old, &small_new, &opts, false, &mut budget, |u, _, v, _, _| {
+        Some(if (u, v) == (0, 1) || (u, v) == (1, 2) { 900 } else { 0 })
+    });
+    assert_eq!(scored_pairs, vec![super::RunPair::Ins(0), super::RunPair::Diff(0, 1), super::RunPair::Diff(1, 2), super::RunPair::Del(2)]);
+}
