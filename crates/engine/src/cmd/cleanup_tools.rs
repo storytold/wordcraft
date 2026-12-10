@@ -1152,10 +1152,17 @@ mod tests {
             code: false,
             form: String::new(),
         });
-        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("CustomH1", "Heading 1", StyleKind::Paragraph));
+        // Replace the default built-in, not add a second "Heading 1": layout resolves STYLEREF
+        // 1 to the first definition with that name, so leaving Heading1 in place would make the
+        // assertion pass without protecting CustomH1 (#10127 review).
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.styles.retain(|st| st.id != "Heading1");
+            styles.styles.push(style("CustomH1", "Heading 1", StyleKind::Paragraph));
+        }
 
         s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
-        assert!(s.doc.styles.get("CustomH1").is_some(), "STYLEREF 1 must keep the definition named Heading 1");
+        assert!(s.doc.styles.get("CustomH1").is_some(), "STYLEREF 1 must keep the actual field target");
     }
 
     #[test]
