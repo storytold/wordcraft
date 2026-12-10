@@ -73,17 +73,15 @@ impl ModifyStyleForm {
         Some(ModifyStyleForm { start: Some(Box::new(form.clone())), ..form })
     }
 
-    /// The `styles.modify` parameters; `font` is the family as the document stores it. Only what changed since the
-    /// dialog opened: it shows the style's resolved formatting, and sending it all would give the style a font and
-    /// size of its own, in this document and, saved for new documents, in those; and a change made meanwhile (an
-    /// agent) stays on the fields the user left alone (#4237 review).
-    fn params(&self, font: &str) -> Value {
+    /// Builds `(name_changed, chr, para)` diffs against `self.start`; `font` is the family as the document stores it.
+    fn diff_parts(&self, font: &str, font_changed: bool) -> (bool, serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
         let w = self.start.as_deref();
+        let name_changed = w.is_none_or(|w| w.name != self.name);
         let mut chr = serde_json::Map::new();
-        if w.is_none_or(|w| w.font != self.font) {
+        if font_changed {
             chr.insert("font".into(), json!(font));
         }
-        if w.is_none_or(|w| w.size != self.size) {
+        if w.is_none_or(|w| (self.size - w.size).abs() > 1e-3) {
             chr.insert("size".into(), json!(self.size));
         }
         if w.is_none_or(|w| w.bold != self.bold) {
@@ -99,13 +97,42 @@ impl ModifyStyleForm {
             chr.insert("color".into(), c);
         }
         let mut para = serde_json::Map::new();
-        if w.is_none_or(|w| w.before != self.before) {
+        if w.is_none_or(|w| (self.before - w.before).abs() > 1e-3) {
             para.insert("spaceBefore".into(), json!(self.before));
         }
-        if w.is_none_or(|w| w.after != self.after) {
+        if w.is_none_or(|w| (self.after - w.after).abs() > 1e-3) {
             para.insert("spaceAfter".into(), json!(self.after));
         }
+        (name_changed, chr, para)
+    }
+
+    /// The `styles.modify` parameters; `font` is the family as the document stores it. Only what changed since the
+    /// dialog opened: it shows the style's resolved formatting, and sending it all would give the style a font and
+    /// size of its own, in this document and, saved for new documents, in those; and a change made meanwhile (an
+    /// agent) stays on the fields the user left alone (#4237 review).
+    #[cfg(test)]
+    fn params(&self, font: &str) -> Value {
+        let font_changed = self.start.as_deref().is_none_or(|w| w.font != self.font);
+        let (_, chr, para) = self.diff_parts(font, font_changed);
         json!({"style": self.id, "name": self.name, "chr": chr, "para": para})
+    }
+
+    /// The `styles.modify` parameters for fields that changed since `start`, or `None` when nothing changed so an
+    /// untouched OK leaves the style's own properties and base-style inheritance intact (#5833).
+    fn edited_params(&self, font: &str, start_font: &str) -> Option<Value> {
+        let (name_changed, chr, para) = self.diff_parts(font, font != start_font);
+        let mut params = serde_json::Map::new();
+        params.insert("style".into(), json!(self.id));
+        if name_changed {
+            params.insert("name".into(), json!(self.name));
+        }
+        if !chr.is_empty() {
+            params.insert("chr".into(), Value::Object(chr));
+        }
+        if !para.is_empty() {
+            params.insert("para".into(), Value::Object(para));
+        }
+        (params.len() > 1).then_some(Value::Object(params))
     }
 }
 
@@ -283,13 +310,17 @@ fn modify_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
     app.set_font_picker_settings(settings);
     if let Some(form) = filed {
         let font = app.previews.font_stored(&form.font);
+        let start_font = form.start.as_deref().map(|s| app.previews.font_stored(&s.font)).unwrap_or_default();
         // New documents too: in the same step, so a template that can't be saved changes nothing here either and the
         // dialog stays open with the user's edits (#4237 review).
-        let mut commands = vec![("styles.modify".to_string(), form.params(&font))];
+        let mut commands = Vec::new();
+        if let Some(params) = form.edited_params(&font, &start_font) {
+            commands.push(("styles.modify".to_string(), params));
+        }
         if form.new_documents {
             commands.push(("styles.setDefault".to_string(), json!({"style": form.id, "scope": "new"})));
         }
-        let answer = run_as_one_step(app, commands).map_err(label);
+        let answer = if commands.is_empty() { Ok(()) } else { run_as_one_step(app, commands).map_err(label) };
         if answer.is_ok()
             && let Some(parent) = app.dialog_host.stack().parent(id)
             && let Some(manage) = app.dialog_host.get_mut_by_id::<ManageStylesDialog>(parent)
