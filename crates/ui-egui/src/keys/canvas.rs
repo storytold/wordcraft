@@ -599,7 +599,7 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
             }
         }
         EditorInput::Cancel => cancel(app, ctx),
-        EditorInput::Edit(cmd) => edit_command(app, ctx, *cmd),
+        EditorInput::Edit(cmd) => edit_command(app, ctx, *cmd, pass.pasted.as_deref()),
         _ => {}
     }
 }
@@ -616,7 +616,9 @@ fn move_input(app: &mut WordApp, mv: NavMove, m: MoveMods) {
     }
 }
 
-fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
+/// `pasted` is the text of the platform's paste event (`ToolPass::pasted`), so `fill` can tell a
+/// clipboard changed since the event (X11 external-tool paste) from the one it captured (#6940).
+fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand, pasted: Option<&str>) {
     match cmd {
         // The chord runs only what the greyed button would (`command_enabled`): with nothing selected, and for Cut
         // also where protection or Markdown Source greys the button, it does nothing, silently, rather than put
@@ -634,7 +636,8 @@ fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
             }
         }
         EditCommand::Paste => {
-            let _ = app.run("edit.paste", json!({}));
+            let params = pasted.filter(|t| !t.is_empty()).map_or_else(|| json!({}), |t| json!({"text": t}));
+            let _ = app.run("edit.paste", params);
         }
         EditCommand::SelectAll => {
             let _ = app.run("select.all", json!({}));
@@ -828,7 +831,7 @@ mod tests {
         assert!(app.session.sel.is_collapsed());
         let ctx = egui::Context::default();
         for cmd in [EditCommand::Copy, EditCommand::Cut] {
-            edit_command(&mut app, &ctx, cmd);
+            edit_command(&mut app, &ctx, cmd, None);
             assert!(app.status.is_none(), "{cmd:?}: nothing selected, nothing said");
             assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire clay", "{cmd:?}: the text is untouched");
         }
