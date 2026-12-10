@@ -39,8 +39,10 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         .or_else(|| app.session.doc.para_at(&focus).map(|para| app.session.doc.styles.resolve_para(&para.props)));
     let padding = rp.as_ref().map_or((0.0, 0.0), |rp| side_padding(&app.session.doc, rp));
     let rtl = rp.as_ref().is_some_and(|rp| rp.bidi);
-    // The caret paragraph's column: in a table the cell's text, else the body.
-    let (col_x, w) = text_area(app, layout, pi).unwrap_or((page.body.x, page.body.w));
+    let cg = super::column_ruler::column_gaps(app, layout, pi);
+    // The caret paragraph's column: in a table the cell's text, in a section of several columns the caret's column, else
+    // the body.
+    let (col_x, w) = text_column(app, layout, pi, cg.as_ref()).unwrap_or((page.body.x, page.body.w));
     let col_end = col_x + w;
     let to_start = |x: f32| if rtl { col_end - x } else { x - col_x };
     let to_page = |d: f32| if rtl { col_end - d } else { col_x + d };
@@ -56,7 +58,6 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         doc_tabs = rp.tabs.iter().filter(|t| t.align != TabAlign::Clear).copied().collect();
     }
 
-    let cg = super::column_ruler::column_gaps(app, layout, pi);
     let gaps: Vec<(f32, f32)> = cg
         .as_ref()
         .map(|cg| cg.gaps.iter().map(|&(l, r)| if rtl { (col_end - r, col_end - l) } else { (l - col_x, r - col_x) }).collect())
@@ -412,6 +413,27 @@ pub(crate) fn text_area(app: &WordApp, layout: &DocLayout, page: usize) -> Optio
     Some((b.x + left, (b.w - left - right).max(0.0)))
 }
 
+/// The text column the caret paragraph's indents count from on `page`, as (left edge, width) in page points: in a table
+/// the cell's text area; in a section of several columns (`cg`) the column the layout placed the caret's line in, as
+/// wide as the section makes it (#2196). `None` for the whole text area between the margins.
+fn text_column(app: &WordApp, layout: &DocLayout, page: usize, cg: Option<&super::column_ruler::ColumnGaps>) -> Option<(f32, f32)> {
+    if let Some(cell) = text_area(app, layout, page) {
+        return Some(cell);
+    }
+    let cg = cg?;
+    let focus = &app.session.sel.focus;
+    // The left edge of the column the caret's line is in, as the layout placed it.
+    let placed_x = layout.pages.get(page)?.items.iter().find_map(|it| match it {
+        Placed::Lines { story, path, para, l0, l1, x, .. } if *story == focus.story && *path == focus.path => {
+            let line = para.line_of(focus.off);
+            (*l0 <= line && line < *l1).then_some(*x)
+        }
+        _ => None,
+    })?;
+    let distance = |x: f32| (x - placed_x).abs();
+    cg.sect.column_boxes().into_iter().map(|(x, w)| (cg.origin + x, w)).min_by(|a, b| distance(a.0).total_cmp(&distance(b.0)))
+}
+
 /// Each row of the caret's table on `page` with the cell its bottom is taken from: its shortest box, as a vertically
 /// merged cell's box spans all its rows, and of those the leftmost.
 fn row_bottoms(app: &WordApp, layout: &DocLayout, page: usize) -> Vec<(usize, wordcraft_geom::Rect)> {
@@ -485,6 +507,52 @@ mod tests {
         let mut hanging = left_box;
         hanging.first_line_indent = -94.0;
         assert_eq!(indent_params(&shown, &hanging, 0.0, 120.0, (9.0, 27.0)), Some(json!({ "left": 93.0, "firstLine": -84.0 })));
+    }
+
+    /// #2196: with the caret in the second of two columns, the indent markers stand in that column, and a dragged
+    /// indent is set from that column's edge, not the page's text area.
+    #[test]
+    fn in_the_second_column_the_indents_count_from_that_column() {
+        use super::super::column_ruler::column_gaps;
+        use wordcraft_doc::Document;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(Document::from_text("First\nSecond")), Default::default());
+        app.run("layout.columns", json!({ "count": 2, "space": 36.0 })).unwrap();
+        app.run("caret.docEnd", json!({})).unwrap();
+        app.run("layout.break", json!({ "kind": "column" })).unwrap();
+        app.run("para.indents", json!({ "left": 18.0, "right": 18.0 })).unwrap();
+        let laid = app.session.layout();
+        let body = laid.pages[0].body;
+        let gap = column_ruler_gap(&app, &laid);
+        let focus = app.session.sel.focus.clone();
+        let caret = laid.caret_on(&focus, 0).unwrap();
+        assert!(caret.x > gap.1, "the caret is in the second column: {} after {gap:?}", caret.x);
+
+        let (col_x, w) = text_column(&app, &laid, 0, column_gaps(&app, &laid, 0).as_ref()).unwrap_or((body.x, body.w));
+        let rp = laid.para_props_at(&focus, 0).unwrap();
+        let (left, right) = (col_x + rp.indent_left, col_x + w - rp.indent_right);
+        let column2 = gap.1..=body.right();
+        assert!(column2.contains(&left) && column2.contains(&right), "markers {left}..{right} in the second column {column2:?}");
+        assert!(left < right);
+
+        // The left marker dragged to half an inch into the column.
+        let mut shown = RulerValues::default();
+        shown.left_indent = rp.indent_left;
+        shown.right_indent = rp.indent_right;
+        let mut dragged = shown.clone();
+        dragged.left_indent = 36.0;
+        app.run("para.indents", indent_params(&shown, &dragged, col_x, w, (0.0, 0.0)).unwrap()).unwrap();
+        let laid = app.session.layout();
+        // The caret is at the start of the paragraph's line in the second column.
+        let start = laid.caret_on(&focus, 0).unwrap().x;
+        assert!((start - (gap.1 + 36.0)).abs() < 0.5, "the text starts half an inch into the second column: {start} after {gap:?}");
+    }
+
+    /// The (left, right) page x of the only space between the caret section's two columns on the first page.
+    fn column_ruler_gap(app: &WordApp, laid: &DocLayout) -> (f32, f32) {
+        let gaps = super::super::column_ruler::column_gaps(app, laid, 0).unwrap().gaps;
+        assert_eq!(gaps.len(), 1);
+        gaps[0]
     }
 
     fn stop(pos: f32, align: TabAlign, leader: TabLeader) -> TabStop {
