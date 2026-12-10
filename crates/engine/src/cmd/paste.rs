@@ -554,7 +554,10 @@ fn import_style_chain(s: &mut Session, source: &StyleSheet, id: &str, num_map: &
     // and the visited/destination checks keep the old insertion order and results (#10131 review).
     let mut work: Vec<(String, bool)> = vec![(id.to_string(), false)];
     while let Some((current, expanded)) = work.pop() {
-        if !visited.insert(current.clone()) || s.doc.styles.get(&current).is_some() {
+        // Only unexpanded visits mark `visited`: an expanded entry was queued by exactly that
+        // visit, and suppressing it here would drop the style that is actually missing (#10131
+        // review). Destination check and cycle suppression stay in force for both kinds.
+        if (!expanded && !visited.insert(current.clone())) || s.doc.styles.get(&current).is_some() {
             continue;
         }
         let Some(mut st) = source.get(&current).cloned() else { continue };
@@ -949,6 +952,30 @@ mod numbering_tests {
         let id = map.get(&1).copied().unwrap();
         assert_ne!(id, u32::MAX, "{map:?}");
         assert!(s.doc.numbering.nums.iter().any(|n| n.id == id && n.start_overrides == vec![(0, 7)]));
+    }
+
+    #[test]
+    fn missing_styles_in_a_chain_reach_upsert() {
+        let mut doc = Document::from_text("One");
+        {
+            let styles = Arc::make_mut(&mut doc.styles);
+            styles.upsert(wordcraft_doc::Style {
+                id: "Derived".into(), name: "Derived".into(), kind: StyleKind::Paragraph,
+                based_on: Some("Base".into()), ..Default::default()
+            });
+            styles.upsert(wordcraft_doc::Style {
+                id: "Base".into(), name: "Base".into(), kind: StyleKind::Paragraph, ..Default::default()
+            });
+        }
+        let source = doc.styles.clone();
+        let mut s = Session::new(Document::from_text("dest"));
+        assert!(s.doc.styles.get("Derived").is_none());
+        assert!(s.doc.styles.get("Base").is_none());
+
+        let mut visited = HashSet::new();
+        import_style_chain(&mut s, &source, "Derived", &BTreeMap::new(), &mut visited);
+        assert!(s.doc.styles.get("Derived").is_some(), "the expanded entry must not be skipped by visited");
+        assert!(s.doc.styles.get("Base").is_some(), "dependencies still arrive first");
     }
 
     #[test]
