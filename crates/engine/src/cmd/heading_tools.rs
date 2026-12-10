@@ -613,12 +613,21 @@ fn automatic_numbering(s: &Session, props: &ParaProps) -> Option<wordcraft_doc::
     None
 }
 
+/// The list a paragraph actually participates in, even when that list's level has no generated
+/// label (`numFmt="none"`, a literal marker). Such a paragraph still counts for later items:
+/// removing it from the list restarts or continues their numbering (#10126 review).
+fn numbering_participation(s: &Session, props: &ParaProps) -> Option<wordcraft_doc::props::NumRef> {
+    let n = s.doc.styles.resolve_para(props).numbering?;
+    (n.num != 0).then_some(n)
+}
+
 /// Whether submitting `target` would replace or discard a generated label the paragraph already
-/// has. The direct-override check alone misses a custom body style that supplies the number
-/// through its style chain (#10126 review).
+/// has, or change which list it participates in. The direct-override check alone misses a custom
+/// body style that supplies the number through its style chain (#10126 review).
 fn numbering_label_would_change(s: &Session, p: &wordcraft_doc::Paragraph, target: &str) -> bool {
     let current = automatic_numbering(s, &p.props);
-    if current.is_none() {
+    let current_list = numbering_participation(s, &p.props);
+    if current.is_none() && current_list.is_none() {
         return false;
     }
     let mut props = p.props.clone();
@@ -626,7 +635,7 @@ fn numbering_label_would_change(s: &Session, p: &wordcraft_doc::Paragraph, targe
     if numbering_needs_clear(s, p, target) {
         props.numbering = None;
     }
-    current != automatic_numbering(s, &props)
+    current != automatic_numbering(s, &props) || current_list != numbering_participation(s, &props)
 }
 
 /// A style is only really applied when no direct outline or numbering override still wins over it.
@@ -649,6 +658,12 @@ fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bo
                 && cache[*level as usize].is_none()
             {
                 return Err(CmdError::Params(format!("no heading style for level {level}")));
+            }
+            // An explicit `body` mapping cannot demote anything when Normal itself carries an
+            // outline level. Refuse it before writing instead of reporting a silent skip that a
+            // script cannot distinguish from tables and fields (#10126 review).
+            if matches!(target, Target::Body) && resolved_level(s, "Normal").is_some() {
+                return Err(CmdError::Params("body target is unavailable: Normal has an outline level".into()));
             }
         }
     }
@@ -1046,6 +1061,48 @@ fn resolved_numbering_is_automatic(s: &Session, p: &wordcraft_doc::Paragraph) ->
     automatic_numbering(s, &p.props).is_some()
 }
 
+/// The ranges a tracked deletion will physically remove because the author inserted them. Runs
+/// marked deleted are kept in the document, so they must not move the selection (#10126 review).
+fn own_insertion_ranges(s: &Session, from: &Pos, to: &Pos) -> Vec<(Path, usize, usize)> {
+    let mut out = Vec::new();
+    for path in s.doc.paths_between(from, to) {
+        let Some(p) = s.doc.para(from.story, &path) else { continue };
+        let start = if path == from.path { from.off } else { 0 };
+        let end = if path == to.path { to.off } else { p.len() };
+        for (r, c) in p.run_ranges() {
+            if r.end <= start || r.start >= end || c.del.is_some() {
+                continue;
+            }
+            let own = c
+                .ins
+                .and_then(|i| s.doc.revisions.get(i as usize))
+                .is_some_and(|rv| rv.author.as_str() == s.author.as_str());
+            if own {
+                out.push((path.clone(), r.start.max(start), r.end.min(end)));
+            }
+        }
+    }
+    out
+}
+
+/// Move an endpoint across bytes that were physically removed; an endpoint inside such a run
+/// lands at its start, as it does after an ordinary deletion.
+fn remap_removed_position(mut pos: Pos, story: StoryRef, removed: &[(Path, usize, usize)]) -> Pos {
+    if pos.story != story {
+        return pos;
+    }
+    for (path, start, end) in removed {
+        if &pos.path == path {
+            if pos.off > *end {
+                pos.off -= end - start;
+            } else if pos.off > *start {
+                pos.off = *start;
+            }
+        }
+    }
+    pos
+}
+
 fn clean_manual_numbering(s: &mut Session, _v: &Value) -> CmdResult {
     let mut forms = form_counts();
     let mut cleaned = 0u64;
@@ -1086,7 +1143,14 @@ fn clean_manual_numbering(s: &mut Session, _v: &Value) -> CmdResult {
             continue;
         }
         if s.doc.settings.track_changes {
+            let removed = own_insertion_ranges(s, &from, &to);
             crate::cmd::track_delete(s, &from, &to)?;
+            // The author's own insertion is gone now; a caret after it still points at the same
+            // letter only when it moves back by the bytes removed. Runs merely marked deleted
+            // are still there, so their bytes never shift an endpoint.
+            s.sel.anchor = remap_removed_position(s.sel.anchor.clone(), StoryRef::Body, &removed);
+            s.sel.focus = remap_removed_position(s.sel.focus.clone(), StoryRef::Body, &removed);
+            s.clamp_selection();
         } else {
             s.doc.delete_range(&from, &to)?;
         }
@@ -1488,9 +1552,10 @@ mod tests {
     }
 
     #[test]
-    fn body_target_with_outlined_normal_is_reported_as_skipped() {
-        // If Normal itself supplies an outline level, assigning it is not a body conversion
-        // (#10126 review).
+    fn body_target_with_outlined_normal_is_rejected_not_silently_skipped() {
+        // If Normal itself supplies an outline level, assigning it is not a body conversion.
+        // A script must be told why its explicit `body` target failed, not get a generic
+        // `skipped` count indistinguishable from tables and fields (#10126 review).
         let mut s = session("Heading text");
         {
             let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
@@ -1499,9 +1564,13 @@ mod tests {
             }
         }
         s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
-        let r = s.run("tools.applyHeadingStyles", &json!({"map":[{"styleId":"Heading1","target":"body"}]})).unwrap();
-        assert_eq!(r["setBody"], json!(0), "{r}");
-        assert_eq!(r["skipped"], json!(1), "{r}");
+        let before = s.doc.clone();
+        let err = s
+            .run("tools.applyHeadingStyles", &json!({"map":[{"styleId":"Heading1","target":"body"}]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("body target is unavailable"), "{err}");
+        assert_eq!(s.doc, before, "the rejected map must not change any paragraph");
     }
 
     #[test]
@@ -1670,10 +1739,10 @@ mod tests {
     }
 
     #[test]
-    fn preflight_skips_body_lock_check_when_apply_would_skip_it() {
-        // A Heading1 paragraph mapped to `body` would actually be written by Apply. When Normal
-        // carries an outline level Apply skips that row, so a locked Normal must not make preflight
-        // reject the whole map (#10126 review).
+    fn preflight_reports_an_unavailable_body_target_before_any_lock_check() {
+        // An explicit `body` target is refused before the formatting-protection lock checks run,
+        // so a locked Normal cannot mask the real reason. With no outline on Normal the same map
+        // is writable, and a locked Normal must then still be rejected (#10126 review).
         let map = json!({"map": [{"styleId": "Heading1", "target": "body"}]});
         let mut s = session("Plain body text");
         s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
@@ -1683,8 +1752,8 @@ mod tests {
             styles.get_mut("Normal").unwrap().para.outline_level = Some(0);
         }
         s.doc.settings.protect_formatting = true;
-        let r = s.run("tools.applyHeadingStyles", &map);
-        assert!(r.is_ok(), "preflight must skip a body row that Apply also skips: {r:?}");
+        let err = s.run("tools.applyHeadingStyles", &map).unwrap_err().to_string();
+        assert!(err.contains("body target is unavailable"), "the unavailable target must win over the lock check: {err}");
 
         // With no outline on Normal, Apply would write it; a locked Normal must still be rejected.
         let mut s2 = session("Plain body text");
@@ -1998,5 +2067,70 @@ mod tests {
         let levels = r["availableHeadingLevels"].as_array().unwrap();
         assert!(!levels.iter().any(|v| v == &json!(9)), "no h9 target: {r}");
         assert!(levels.iter().any(|v| v == &json!(2)), "h2 remains available: {r}");
+    }
+
+    #[test]
+    fn preview_keeps_a_literal_list_participant_that_restarts_later_items() {
+        // A level with `numFmt="none"` shows no label, but the paragraph still carries the
+        // level-1 restart: turning it into a heading would renumber the level-2 items after it.
+        let mut s = session("1. First\n第一章 Marker\n2. Second");
+        let levels = json!([
+            {"format": "none", "text": ""},
+            {"format": "decimal", "text": "%2."}
+        ]);
+        let num = s.run("list.define", &json!({"levels": levels, "apply": false})).unwrap()["num"].as_u64().unwrap() as u32;
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.styles.push(Style {
+                id: "MarkerBody".into(),
+                name: "Marker body".into(),
+                kind: StyleKind::Paragraph,
+                ..Default::default()
+            });
+        }
+        for (i, path) in s.doc.para_paths(StoryRef::Body).into_iter().enumerate() {
+            let level = if i == 1 { 0 } else { 1 };
+            let p = s.doc.para_mut(StoryRef::Body, &path).unwrap();
+            p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level });
+            if i == 1 {
+                p.props.style = Some("MarkerBody".into());
+            }
+        }
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let row = r["styles"].as_array().unwrap().iter().find(|x| x["id"] == "MarkerBody").cloned().expect("marker row");
+        assert_eq!(row["suggested"], json!("keep"), "{row}");
+    }
+
+    #[test]
+    fn an_unavailable_body_target_fails_before_any_paragraph_changes() {
+        let mut s = session("第一章 概述\n正文内容");
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.get_mut("Normal").unwrap().para.outline_level = Some(1);
+        }
+        let before = s.doc.clone();
+        let err = s
+            .run("tools.applyHeadingStyles", &json!({"map": [{"styleId": "Heading1", "target": "body"}]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("body target is unavailable"), "{err}");
+        assert_eq!(s.doc, before, "preflight refuses before writing");
+    }
+
+    #[test]
+    fn tracked_prefix_removal_remaps_a_caret_after_the_own_insertion() {
+        let mut s = session("Scope text");
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        s.run("para.heading2", &json!({})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        s.run("text.insert", &json!({"text": "1.1 "})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 6}})).unwrap();
+        assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().text, "1.1 Scope text");
+
+        let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
+        assert_eq!(r["cleaned"], json!(1), "{r}");
+        assert_eq!(s.sel.focus.off, 2, "the caret follows the text backwards over the removed prefix");
+        assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().text, "Scope text", "the author's own insertion is physically removed");
     }
 }
