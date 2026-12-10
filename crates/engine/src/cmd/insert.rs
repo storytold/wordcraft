@@ -20,8 +20,8 @@ pub use items::{
     format_date_parts, format_date_parts_in,
 };
 use items::{cover_page, date_time, drop_cap, drop_cap_off, field, page_number, symbol};
-use links::{bookmark, delete_bookmark, link, link_targets};
 pub(crate) use links::bookmark_end_in_paragraph;
+use links::{bookmark, delete_bookmark, link, link_targets};
 pub use links::{bookmark_name_ok, bookmark_range, bookmark_span, selection_is_one_line};
 pub use objects::{MAX_TABLE_ROWS, base64_decode, base64_encode};
 use objects::{icon, shape, table, text_box};

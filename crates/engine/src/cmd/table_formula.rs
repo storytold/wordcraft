@@ -761,9 +761,9 @@ impl Here<'_> {
             return None;
         }
         let para = doc.para(StoryRef::Body, path)?;
-        let start = para.objects_with_offsets().find_map(|(off, obj)| {
-            matches!(obj, InlineObject::BookmarkStart { name: found } if found == name).then_some(off)
-        })?;
+        let start = para
+            .objects_with_offsets()
+            .find_map(|(off, obj)| matches!(obj, InlineObject::BookmarkStart { name: found } if found == name).then_some(off))?;
         let end = super::insert::bookmark_end_in_paragraph(para, name, Some(start))?;
         let from = Pos::new(StoryRef::Body, path.clone(), start + wordcraft_doc::para::OBJ.len_utf8());
         let to = Pos::new(StoryRef::Body, path.clone(), end);
