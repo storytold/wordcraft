@@ -415,6 +415,33 @@ fn tab_in_bullet_item_refuses_locked_content_control() {
         assert!(s.run("text.tab", &json!({})).is_err(), "Tab at offset {off} must be refused inside locked content");
         assert_eq!(s.doc, before, "locked paragraph numbering must remain unchanged");
     }
+
+    // Inline locked control around part of a list item must not block Tab outside the control.
+    let mut s_num = typed("1. One\nTwo three");
+    run(&mut s_num, "select.range", json!({"anchor": {"story": "body", "path": [1], "off": 4}, "focus": {"story": "body", "path": [1], "off": 9}}));
+    run(&mut s_num, "developer.richText", json!({"tag": "locked"}));
+    run(&mut s_num, "developer.properties", json!({"control": "locked", "lockEdit": true}));
+    s_num.sel = crate::Selection::caret(Pos::body(1, 0));
+    typ(&mut s_num, "\t");
+    assert_eq!(
+        s_num.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path(vec![1])).and_then(|p| p.props.numbering).map(|n| n.level),
+        Some(1)
+    );
+
+    let mut s_bul = typed("* One\nTwo three");
+    run(&mut s_bul, "select.range", json!({"anchor": {"story": "body", "path": [1], "off": 4}, "focus": {"story": "body", "path": [1], "off": 9}}));
+    run(&mut s_bul, "developer.richText", json!({"tag": "locked"}));
+    run(&mut s_bul, "developer.properties", json!({"control": "locked", "lockEdit": true}));
+    let bul_before = s_bul.doc.clone();
+    s_bul.sel = crate::Selection::caret(Pos::body(1, 4 + w + 2));
+    assert!(s_bul.run("text.tab", &json!({})).is_err(), "Tab inside inline locked control must be refused");
+    assert_eq!(s_bul.doc, bul_before);
+    s_bul.sel = crate::Selection::caret(Pos::body(1, 0));
+    typ(&mut s_bul, "\t");
+    assert_eq!(
+        s_bul.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path(vec![1])).and_then(|p| p.props.numbering).map(|n| n.level),
+        Some(1)
+    );
 }
 
 #[test]
