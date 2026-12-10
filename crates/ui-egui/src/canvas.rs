@@ -98,6 +98,15 @@ impl Default for ShownPages {
     }
 }
 
+/// The page a context menu is for, with the document and revision its number was counted in: an
+/// edit since then can give the number to another page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ContextPage {
+    pub page: usize,
+    pub document: u64,
+    pub rev: u64,
+}
+
 pub struct CanvasState {
     /// The page view's state: zoom, fit, offset and current page. The session's view settings are copied in at the
     /// start of each pass and the zoom the framework changed is written back after it.
@@ -208,7 +217,7 @@ pub struct CanvasState {
     pub(crate) context_menu_at: Option<Pos2>,
     /// The page the open context menu is for (0-based): the right-clicked page, or the caret's for
     /// the Menu key. Its page actions act on it. `None` outside Print Layout.
-    pub(crate) context_page: Option<usize>,
+    pub(crate) context_page: Option<ContextPage>,
     /// Screen rect of the selection's first line, for the floating mini toolbar.
     pub mini_anchor: Option<Rect>,
     /// The selection the mini toolbar was put away for by a click outside the document (the

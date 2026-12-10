@@ -93,6 +93,8 @@ fn blank_para(s: &mut Session, brk: bool) -> Paragraph {
 
 /// Puts a blank page before the top-level block at `block` and the caret on it.
 fn blank_before(s: &mut Session, block: usize) -> CmdResult {
+    // Between two paragraphs of a block-level control the new paragraph would be its content.
+    crate::cmd::controls::check_insert(s, &Pos::body(block, 0))?;
     let para = blank_para(s, true);
     s.doc.insert_block(StoryRef::Body, &Path::top(block), Block::Para(para))?;
     s.sel = Selection::caret(Pos::body(block, 0));
@@ -177,8 +179,14 @@ pub(super) fn delete(s: &mut Session, v: &Value) -> CmdResult {
         None => {
             // The last page: the page break, Page Break Before or section break that made it goes
             // with its text, joining it to the page before (#6432).
-            if k > 0 && !table_start {
-                start = break_before(s, start);
+            if k > 0 {
+                // A page starting with a table: back from the table's own block, when a
+                // paragraph comes before it to take the break from.
+                let from = if table_start { Pos::body(start.path.0.first().copied().unwrap_or(0) as usize, 0) } else { start.clone() };
+                let back = break_before(s, from.clone());
+                if back != from {
+                    start = back;
+                }
             }
             last = true;
             let end = s.doc.end_of(StoryRef::Body);

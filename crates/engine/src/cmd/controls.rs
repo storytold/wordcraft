@@ -392,6 +392,13 @@ pub fn check_deletions<'a>(s: &mut Session, story: StoryRef, deletions: impl Int
     Ok(())
 }
 
+/// Before inserting at `at` (a paragraph put in before `at`'s, or text): refuse inside the content
+/// of a control that can't be edited, either edge included.
+pub fn check_insert(s: &mut Session, at: &Pos) -> Result<(), CmdError> {
+    let refused = s.doc.control_ranges(at.story).iter().any(|r| !r.control.lock.can_edit() && r.contains(at));
+    if refused { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
+}
+
 /// Before an edit that rewrites the text of `a..b` in place (Change Case, unlinking a field):
 /// refuse when it touches the content of a control that can't be edited. Unlike a deletion,
 /// the control itself stays, so a control locked only against deletion takes the edit.

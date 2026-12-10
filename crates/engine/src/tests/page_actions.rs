@@ -166,3 +166,32 @@ fn page_actions_name_a_page_that_isnt_there() {
     }
     assert_eq!(texts(&mut s), ["Alpha", "Bravo"]);
 }
+
+#[test]
+fn insert_blank_page_above_refuses_inside_a_control_that_cant_be_edited() {
+    // A rich text control over both paragraphs, its second starting page 2: a paragraph put in
+    // before it would be the locked control's content.
+    let mut s = broken_pages(&["Alpha", "Bravo"]);
+    s.sel = Selection { anchor: s.doc.start_of(StoryRef::Body), focus: s.doc.end_of(StoryRef::Body) };
+    s.run("developer.richText", &json!({"tag": "locked"})).unwrap();
+    s.run("developer.properties", &json!({"control": "locked", "lockEdit": true})).unwrap();
+    let body = s.doc.plain_text(StoryRef::Body);
+    assert!(s.run("page.insertBlankAbove", &json!({"page": 1})).is_err(), "refused, not put inside the control");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), body);
+    assert_eq!(pages(&mut s), 2);
+    // Outside the control a blank page still goes in.
+    s.run("page.insertBlankBelow", &json!({"page": 1})).unwrap();
+    assert_eq!(pages(&mut s), 3);
+}
+
+#[test]
+fn delete_page_on_a_last_page_that_starts_with_a_table_removes_the_page() {
+    let mut d = Document::from_text("Alpha\u{c}");
+    d.body.push(std::sync::Arc::new(Block::Table(Table::new(2, 2, 468.0))));
+    d.body.push(para_block(wordcraft_doc::Paragraph::new()));
+    let mut s = Session::new(d);
+    assert_eq!(pages(&mut s), 2, "the page break puts the table on page 2");
+    s.run("page.delete", &json!({"page": 1})).unwrap();
+    assert_eq!(texts(&mut s), ["Alpha"], "the break that made the page goes with it");
+    assert!(!s.doc.body.iter().any(|b| matches!(&**b, Block::Table(_))));
+}
