@@ -24,7 +24,8 @@ only part of it, so a default font kept there would be missing in some builds.
 - Layout measured with the default font changes: Inter is wider than the substitutes used before.
 - Documents that name Aptos (most Word files from 2024 on) are drawn in Inter where Aptos is missing, not in
   Carlito as before. Inter is wider, so their lines wrap earlier and page counts can grow.
-- A DOCX that names no font anywhere opens with its text in Inter. Only its theme font slots still say Aptos,
-  from craft-wordmodel's own defaults; changing those is a craft-libs change.
+- A DOCX that names no font anywhere opens with its text in Times New Roman, as in Word, not in Inter: Inter is the
+  default of new documents only (#10367). Its theme font slots still say Aptos, from craft-wordmodel's own
+  defaults; changing those is a craft-libs change.
 - Aptos Narrow is drawn in Inter too, which is not condensed, so such text comes out wider still.
 - Every build is about 1.2 MB larger, from Inter Bold, Italic and Bold Italic.

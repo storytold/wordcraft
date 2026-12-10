@@ -367,6 +367,74 @@ fn select_balloon_card(h: &mut H, id: u32) {
     assert_eq!(h.state().canvas.selected_balloon(), Some(id), "the click selected the balloon");
 }
 
+/// Selecting either comment on the same line marks just that range, while the ordinary page
+/// shading stays and the document selection remains a caret. Turning markup off hides both.
+#[test]
+fn selecting_a_balloon_emphasizes_its_own_commented_range() {
+    use wordcraft_layout::display::{Draw, page_display};
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Amber and Violet")), Default::default());
+    let mut ids = Vec::new();
+    for word in ["Amber", "Violet"] {
+        app.run("select.text", json!({"text": word})).unwrap();
+        ids.push(app.run("review.newComment", json!({"text": word})).unwrap()["id"].as_u64().unwrap() as u32);
+    }
+    app.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = window(app);
+    let anchors = wordcraft_engine::cmd::review::comment_list(&h.state().session);
+    let backgrounds = |app: &WordApp, layout: &DocLayout| {
+        let opts = page_render_options(app, false);
+        page_display(&app.session.doc, &layout.pages[0], &opts.display)
+            .into_iter()
+            .filter_map(|draw| if let Draw::Fill { rect, color, .. } = draw { Some((rect, color)) } else { None })
+            .collect::<Vec<_>>()
+    };
+    fn outlined(shape: &egui::Shape, target: Rect) -> bool {
+        match shape {
+            egui::Shape::Vec(children) => children.iter().any(|shape| outlined(shape, target)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().any(|child| outlined(&child.shape, target)),
+            egui::Shape::Rect(rect) => {
+                rect.stroke.width > 0.0
+                    && rect.fill == Color32::TRANSPARENT
+                    && (rect.rect.min - target.min).length() < 1.0
+                    && (rect.rect.max - target.max).length() < 1.0
+            }
+            _ => false,
+        }
+    }
+    let has_outline = |h: &H, page_rect: (usize, wordcraft_geom::Rect)| {
+        let target = screen_rects(&[page_rect], &h.state().canvas.shown.pages)[0];
+        h.output().shapes.iter().any(|shape| outlined(&shape.shape, target))
+    };
+    let layout = h.state_mut().session.layout();
+    let ordinary = backgrounds(h.state(), &layout);
+    assert!(comment_mark::ranges(h.state(), &layout).is_empty());
+    assert_eq!(ordinary.len(), 2, "both commented words have ordinary shading");
+    assert!(ordinary.iter().all(|(rect, _)| !has_outline(&h, (0, *rect))));
+    for (index, id) in ids.into_iter().enumerate() {
+        select_balloon_card(&mut h, id);
+        let layout = h.state_mut().session.layout();
+        let session = &h.state().session;
+        assert!(session.sel.is_collapsed());
+        assert_eq!(Some(&session.sel.focus), anchors.iter().find(|(comment, _)| *comment == id).and_then(|(_, pos)| pos.as_ref()));
+        let marks = comment_mark::ranges(h.state(), &layout);
+        assert_eq!(marks.len(), 1);
+        let mark = marks[0].1;
+        let center = |r: wordcraft_geom::Rect| wordcraft_geom::Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
+        assert!(mark.contains(center(ordinary[index].0)));
+        assert!(!mark.contains(center(ordinary[1 - index].0)));
+        assert!(has_outline(&h, marks[0]), "the selected range is outlined in the canvas frame");
+        assert!(!has_outline(&h, (0, ordinary[1 - index].0)));
+        assert_eq!(backgrounds(h.state(), &layout), ordinary);
+    }
+    h.state_mut().session.view.show_markup = false;
+    h.app_frame();
+    let layout = h.state_mut().session.layout();
+    assert!(comment_mark::ranges(h.state(), &layout).is_empty());
+    assert!(backgrounds(h.state(), &layout).is_empty());
+    assert!(ordinary.iter().all(|(rect, _)| !has_outline(&h, (0, *rect))));
+}
+
 /// Types `text` into the field that has the keyboard.
 fn type_in(h: &mut H, text: &str) {
     h.event(egui::Event::Text(text.into()));
