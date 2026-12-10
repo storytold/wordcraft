@@ -355,6 +355,11 @@ impl Document {
         self.story_text(s, TextMode::Final)
     }
 
+    /// Like [`Self::final_text`], with symbol-font characters mapped to their displayed Unicode equivalents.
+    pub fn shown_final_text(&self, s: StoryRef) -> String {
+        self.story_text(s, TextMode::ShownFinal)
+    }
+
     fn story_text(&self, s: StoryRef, mode: TextMode) -> String {
         let mut out = String::new();
         if let Some(bl) = self.story(s) {

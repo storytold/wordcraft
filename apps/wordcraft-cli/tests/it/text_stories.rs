@@ -2,7 +2,9 @@
 use std::process::Command;
 use std::sync::Arc;
 use wordcraft_doc::para::ShapeKind;
-use wordcraft_doc::{CharProps, Comment, Document, InlineObject, ListKind, Paragraph, PartKind, Path, Pos, StoryRef, para_block, props::NumRef};
+use wordcraft_doc::{
+    CharProps, Comment, Document, InlineObject, ListKind, Paragraph, PartKind, Path, Pos, Revision, RevisionKind, StoryRef, para_block, props::NumRef,
+};
 
 #[test]
 fn cli_text_includes_marked_stories_only_when_requested() {
@@ -13,22 +15,31 @@ fn cli_text_includes_marked_stories_only_when_requested() {
     let num = Arc::make_mut(&mut doc.numbering).add_list(ListKind::Numbered);
     doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
 
-    let blocks = |text| vec![para_block(Paragraph::with_text(text, Default::default()))];
-    let header = doc.add_part(PartKind::Header, blocks("Document code"));
-    let first = doc.add_part(PartKind::Header, blocks("Unused first page"));
-    let footer = doc.add_part(PartKind::Footer, blocks("Controlled copy"));
+    let wingdings = CharProps { font: Some("Wingdings".into()), ..Default::default() };
+    let blocks = |text, symbol| {
+        let mut paragraph = Paragraph::with_text(text, Default::default());
+        if symbol {
+            paragraph.insert_text(paragraph.len(), " ", &Default::default()).unwrap();
+            paragraph.insert_text(paragraph.len(), "J", &wingdings).unwrap();
+        }
+        vec![para_block(paragraph)]
+    };
+    let header = doc.add_part(PartKind::Header, blocks("Document code", true));
+    let first = doc.add_part(PartKind::Header, blocks("Unused first page", false));
+    let footer = doc.add_part(PartKind::Footer, blocks("Controlled copy", true));
     doc.last_section.headers.default = Some(header);
     doc.last_section.headers.first = Some(first);
     doc.last_section.footers.default = Some(footer);
-    for (owner, off, text, hidden) in [
-        (StoryRef::Part(header), "Document code".len(), "Visible header box", false),
-        (StoryRef::Part(header), "Document code".len() + wordcraft_doc::para::OBJ.len_utf8(), "Second header box", false),
-        (StoryRef::Part(footer), "Controlled copy".len(), "Visible footer box", false),
-        (StoryRef::Part(first), "Unused first page".len(), "Inactive header box", false),
-        (StoryRef::Part(footer), 0, "Hidden footer box", true),
-        (StoryRef::Body, "Body item".len(), "Body box", false),
+    for (owner, text, hidden, symbol) in [
+        (StoryRef::Part(header), "Visible header box", false, true),
+        (StoryRef::Part(header), "Second header box", false, false),
+        (StoryRef::Part(footer), "Visible footer box", false, true),
+        (StoryRef::Part(first), "Inactive header box", false, false),
+        (StoryRef::Part(footer), "Hidden footer box", true, false),
+        (StoryRef::Body, "Body box", false, false),
     ] {
-        let story = doc.add_part(PartKind::TextBox, blocks(text));
+        let off = if hidden { 0 } else { doc.para(owner, &Path::top(0)).unwrap().len() };
+        let story = doc.add_part(PartKind::TextBox, blocks(text, symbol));
         let shape = InlineObject::Shape {
             kind: ShapeKind::TextBox,
             w: 144.0,
@@ -44,11 +55,20 @@ fn cli_text_includes_marked_stories_only_when_requested() {
         };
         doc.insert_object(&Pos::new(owner, Path::top(0), off), shape, &CharProps { hidden: hidden.then_some(true), ..Default::default() }).unwrap();
     }
-    let part = doc.add_part(PartKind::Comment, blocks("Verify the code"));
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Reviewer", "2026-05-02T10:00:00Z"));
+    let paragraph = doc.para_mut(StoryRef::Part(header), &Path::top(0)).unwrap();
+    paragraph.insert_text(paragraph.len(), " deleted J", &CharProps { del: Some(0), ..Default::default() }).unwrap();
+
+    let part = doc.add_part(PartKind::Comment, blocks("V\u{00e9}rify the code J", true));
     doc.comments.insert(0, Comment { part, author: "Reviewer".into(), ..Default::default() });
     doc.insert_object(&Pos::body(0, "Body item".len()), InlineObject::CommentEnd { id: 0 }, &Default::default()).unwrap();
     doc.insert_object(&Pos::body(0, 0), InlineObject::CommentStart { id: 0 }, &Default::default()).unwrap();
-    std::fs::write(&path, wordcraft_engine::io::save_bytes("report.docx", &doc).unwrap()).unwrap();
+    let bytes = wordcraft_engine::io::save_bytes("report.docx", &doc).unwrap();
+    let reopened = wordcraft_engine::io::open_bytes("report.docx", &bytes).unwrap();
+    let header = StoryRef::Part(reopened.last_section.headers.default.unwrap());
+    assert!(reopened.plain_text(header).contains(" deleted J"));
+    assert!(!reopened.final_text(header).contains(" deleted J"));
+    std::fs::write(&path, bytes).unwrap();
 
     let plain = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).arg("text").arg(&path).output().unwrap();
     let marked = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).args(["text", "--include-stories"]).arg(&path).output().unwrap();
@@ -63,12 +83,12 @@ fn cli_text_includes_marked_stories_only_when_requested() {
     assert_eq!(lines[0], "[body]");
     assert_eq!(lines[1].as_bytes(), &plain.stdout[..plain.stdout.len() - 1]);
     for (pair, kind, contents) in [
-        (2, "header", "Document code"),
-        (4, "header-text-box", "Visible header box"),
+        (2, "header", "Document code \u{263a}"),
+        (4, "header-text-box", "Visible header box \u{263a}"),
         (6, "header-text-box", "Second header box"),
-        (8, "footer", "Controlled copy"),
-        (10, "footer-text-box", "Visible footer box"),
-        (12, "comment", "Verify the code"),
+        (8, "footer", "Controlled copy \u{263a}"),
+        (10, "footer-text-box", "Visible footer box \u{263a}"),
+        (12, "comment", "V\u{00e9}rify the code J \u{263a}"),
     ] {
         assert!(lines[pair].starts_with(&format!("[{kind} ")) && lines[pair].ends_with(']'), "{marked}");
         assert_eq!(lines[pair + 1], contents);

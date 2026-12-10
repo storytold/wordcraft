@@ -237,16 +237,16 @@ fn text_with_stories(doc: &Document, body: &str) -> String {
             Some(PartKind::Footer) => ("footer", "footer-text-box"),
             _ => continue,
         };
-        append_story(&mut output, kind, id, &doc.final_text(story));
+        append_story(&mut output, kind, id, &doc.shown_final_text(story));
         for story in boxes {
             if let StoryRef::Part(id) = story {
-                append_story(&mut output, box_kind, id, &doc.final_text(story));
+                append_story(&mut output, box_kind, id, &doc.shown_final_text(story));
             }
         }
     }
     for (&id, comment) in &doc.comments {
         if doc.parts.get(&comment.part).is_some_and(|part| part.kind == PartKind::Comment) {
-            append_story(&mut output, "comment", id, &doc.final_text(StoryRef::Part(comment.part)));
+            append_story(&mut output, "comment", id, &doc.shown_final_text(StoryRef::Part(comment.part)));
         }
     }
     output

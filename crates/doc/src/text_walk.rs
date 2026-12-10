@@ -135,6 +135,8 @@ pub(crate) enum TextMode {
     Shown,
     /// Without tracked deletions ([`Paragraph::final_text`]).
     Final,
+    /// Displayed characters without tracked deletions ([`Paragraph::shown_final_text`]).
+    ShownFinal,
 }
 
 pub(crate) fn text_of(bl: &Blocks, out: &mut String, depth: usize, mode: TextMode) {
@@ -148,6 +150,7 @@ pub(crate) fn text_of(bl: &Blocks, out: &mut String, depth: usize, mode: TextMod
                     TextMode::Plain => p.plain_text(),
                     TextMode::Shown => p.shown_text(),
                     TextMode::Final => p.final_text(),
+                    TextMode::ShownFinal => p.shown_final_text(),
                 });
                 out.push('\n');
             }
