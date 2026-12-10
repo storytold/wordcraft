@@ -3645,3 +3645,250 @@ fn compare_style_definition_changes() {
     let _ = std::fs::remove_file(orig_path);
     let _ = std::fs::remove_file(rev_path);
 }
+
+/// #5841: style comparison imports numbering definitions and remaps style numbering references.
+#[test]
+fn compare_style_numbering_remapped() {
+    let original = Document::from_text("Original text");
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-num-orig-{}.docx", std::process::id()));
+    std::fs::write(&orig_path, wordcraft_docx::write(&original).unwrap()).unwrap();
+
+    let mut revised = Document::from_text("Original text");
+    let list_id = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    if let Some(h) = Arc::make_mut(&mut revised.styles).get_mut("Heading1") {
+        h.para.numbering = Some(wordcraft_doc::props::NumRef { num: list_id, level: 0 });
+    }
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-num-rev-{}.docx", std::process::id()));
+    std::fs::write(&rev_path, wordcraft_docx::write(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    let r = s
+        .run(
+            "review.compare",
+            &json!({
+                "original": orig_path.to_string_lossy(),
+                "path": rev_path.to_string_lossy(),
+                "author": "Reviewer"
+            }),
+        )
+        .unwrap();
+
+    assert_eq!(r["changes"], 1);
+    let h1 = s.doc.styles.get("Heading1").expect("Heading1 style exists");
+    let num_ref = h1.para.numbering.expect("Heading1 has numbering");
+    assert_ne!(num_ref.num, 0);
+    // Numbering definition must exist in s.doc.numbering (imported and not dangling)
+    assert!(s.doc.numbering.num(num_ref.num).is_some());
+    assert!(s.doc.numbering.abstract_of(num_ref.num).is_some());
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
+
+/// #5841: a revised style whose list is missing from its own document imports without a numbering
+/// reference instead of binding to this document's unrelated list with that ID.
+#[test]
+fn compare_style_drops_numbering_missing_from_the_revised_document() {
+    let original = Document::from_text("Original text");
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-orphan-num-orig-{}.docx", std::process::id()));
+    std::fs::write(&orig_path, wordcraft_docx::write(&original).unwrap()).unwrap();
+
+    let mut revised = Document::from_text("Original text");
+    Arc::make_mut(&mut revised.styles).styles.push(wordcraft_doc::Style {
+        id: "OrphanList".into(),
+        name: "Orphan List".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: 9999, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-orphan-num-rev-{}.docx", std::process::id()));
+    std::fs::write(&rev_path, wordcraft_docx::write(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    let _ = s
+        .run(
+            "review.compare",
+            &json!({
+                "original": orig_path.to_string_lossy(),
+                "path": rev_path.to_string_lossy(),
+                "author": "Reviewer"
+            }),
+        )
+        .unwrap();
+
+    let st = s.doc.styles.get("OrphanList").expect("OrphanList style imported");
+    assert_eq!(st.para.numbering, None, "a list missing from the revised document is not kept");
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
+
+/// #5841: a revised numbering instance whose abstract definition is missing imports without a
+/// numbering reference, rather than reusing an unrelated abstract with that ID or dangling.
+#[test]
+fn compare_style_drops_numbering_with_missing_abstract() {
+    let original = Document::from_text("Original text");
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-orphan-abs-orig-{}.docx", std::process::id()));
+    std::fs::write(&orig_path, wordcraft_docx::write(&original).unwrap()).unwrap();
+
+    let mut revised = Document::from_text("Original text");
+    Arc::make_mut(&mut revised.numbering).nums.push(wordcraft_doc::numbering::Num {
+        id: 9999,
+        abstract_id: 8888,
+        start_overrides: Vec::new(),
+        level_overrides: Vec::new(),
+    });
+    Arc::make_mut(&mut revised.styles).styles.push(wordcraft_doc::Style {
+        id: "OrphanAbstract".into(),
+        name: "Orphan Abstract".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: 9999, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-orphan-abs-rev-{}.docx", std::process::id()));
+    std::fs::write(&rev_path, wordcraft_docx::write(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    let _ = s
+        .run(
+            "review.compare",
+            &json!({
+                "original": orig_path.to_string_lossy(),
+                "path": rev_path.to_string_lossy(),
+                "author": "Reviewer"
+            }),
+        )
+        .unwrap();
+
+    let st = s.doc.styles.get("OrphanAbstract").expect("OrphanAbstract style imported");
+    assert_eq!(st.para.numbering, None, "an instance without its abstract list is not kept");
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
+
+/// #5841: numbering IDs are document-local. The same numeric ID with a different list definition
+/// is still a style difference, and Accept All/Reject All must switch between the two lists.
+#[test]
+fn compare_style_remaps_same_id_with_different_list_definition() {
+    let mut original = Document::from_text("Item");
+    let num = Arc::make_mut(&mut original.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    if let Some(h) = Arc::make_mut(&mut original.styles).get_mut("Heading1") {
+        h.para.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+    }
+    let old_abstract = original.numbering.abstract_of(num).cloned().expect("original list definition");
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-same-id-orig-{}.docx", std::process::id()));
+    std::fs::write(&orig_path, wordcraft_docx::write(&original).unwrap()).unwrap();
+
+    let mut revised = Document::from_text("Item");
+    let revised_num = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Bullet);
+    assert_eq!(revised_num, num, "both documents use the same numeric ID");
+    if let Some(h) = Arc::make_mut(&mut revised.styles).get_mut("Heading1") {
+        h.para.numbering = Some(wordcraft_doc::props::NumRef { num: revised_num, level: 0 });
+    }
+    let new_abstract = revised.numbering.abstract_of(revised_num).cloned().expect("revised list definition");
+    assert_ne!(new_abstract.levels, old_abstract.levels, "the definitions differ");
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-same-id-rev-{}.docx", std::process::id()));
+    std::fs::write(&rev_path, wordcraft_docx::write(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    let r = s
+        .run(
+            "review.compare",
+            &json!({
+                "original": orig_path.to_string_lossy(),
+                "path": rev_path.to_string_lossy(),
+                "author": "Reviewer"
+            }),
+        )
+        .unwrap();
+
+    assert_eq!(r["changes"], 1, "the differing list is a style change");
+    let h1 = s.doc.styles.get("Heading1").expect("Heading1 style exists");
+    let imported = h1.para.numbering.expect("style still numbered").num;
+    assert_ne!(imported, num, "the revised list is imported under its own ID");
+    assert_eq!(s.doc.numbering.abstract_of(imported).map(|a| &a.levels), Some(&new_abstract.levels));
+    let ch = h1.para_change.as_deref().expect("style change recorded");
+    assert_eq!(ch.old.numbering, Some(wordcraft_doc::props::NumRef { num, level: 0 }));
+
+    let accepted = s.doc.clone();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let rej = s.doc.styles.get("Heading1").expect("Heading1 style exists");
+    assert_eq!(rej.para.numbering, Some(wordcraft_doc::props::NumRef { num, level: 0 }));
+    assert_eq!(s.doc.numbering.abstract_of(num).map(|a| &a.levels), Some(&old_abstract.levels));
+
+    let mut acc = Session::new(accepted);
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    let acc_h = acc.doc.styles.get("Heading1").expect("Heading1 style exists");
+    assert_eq!(acc_h.para.numbering, Some(wordcraft_doc::props::NumRef { num: imported, level: 0 }));
+    assert_eq!(acc.doc.numbering.abstract_of(imported).map(|a| &a.levels), Some(&new_abstract.levels));
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
+
+/// #5841: an unchanged matching style and a revised-only style that share a list keep sharing it
+/// after the import, so their counters stay one sequence.
+#[test]
+fn compare_style_reuses_a_shared_list_for_a_revised_only_style() {
+    let mut original = Document::from_text("Item");
+    let num = Arc::make_mut(&mut original.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    if let Some(h) = Arc::make_mut(&mut original.styles).get_mut("Heading1") {
+        h.para.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+    }
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-shared-list-orig-{}.docx", std::process::id()));
+    std::fs::write(&orig_path, wordcraft_docx::write(&original).unwrap()).unwrap();
+
+    let mut revised = Document::from_text("Item");
+    let revised_num = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    assert_eq!(revised_num, num, "both documents use the same numeric ID");
+    assert_eq!(revised.numbering.abstract_of(revised_num), original.numbering.abstract_of(num), "same list definition");
+    if let Some(h) = Arc::make_mut(&mut revised.styles).get_mut("Heading1") {
+        h.para.numbering = Some(wordcraft_doc::props::NumRef { num: revised_num, level: 0 });
+    }
+    Arc::make_mut(&mut revised.styles).styles.push(wordcraft_doc::Style {
+        id: "RevisedOnly".into(),
+        name: "Revised Only".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: revised_num, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-shared-list-rev-{}.docx", std::process::id()));
+    std::fs::write(&rev_path, wordcraft_docx::write(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    let r = s
+        .run(
+            "review.compare",
+            &json!({
+                "original": orig_path.to_string_lossy(),
+                "path": rev_path.to_string_lossy(),
+                "author": "Reviewer"
+            }),
+        )
+        .unwrap();
+    assert_eq!(r["changes"], 0, "the shared list itself is not a formatting difference");
+
+    let numberings = |doc: &wordcraft_doc::Document| {
+        let h = doc.styles.get("Heading1").and_then(|st| st.para.numbering);
+        let ro = doc.styles.get("RevisedOnly").and_then(|st| st.para.numbering);
+        (h, ro)
+    };
+    let (h1, ro) = numberings(&s.doc);
+    assert_eq!(h1, Some(wordcraft_doc::props::NumRef { num, level: 0 }));
+    assert_eq!(ro, Some(wordcraft_doc::props::NumRef { num, level: 0 }), "the revised-only style reuses the shared list");
+    let h1_aid = s.doc.numbering.num(num).expect("shared list exists").abstract_id;
+    let ro_aid = s.doc.numbering.num(num).expect("shared list exists").abstract_id;
+    assert_eq!(h1_aid, ro_aid, "both styles count on one abstract list");
+
+    let accepted = s.doc.clone();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(numberings(&s.doc), numberings(&accepted));
+
+    let mut acc = Session::new(accepted);
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(numberings(&acc.doc), numberings(&s.doc));
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
