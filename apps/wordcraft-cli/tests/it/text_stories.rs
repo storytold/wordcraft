@@ -2,6 +2,7 @@
 use std::process::Command;
 use std::sync::Arc;
 use wordcraft_doc::para::ShapeKind;
+use wordcraft_doc::props::VMerge;
 use wordcraft_doc::styles::TableStyleParts;
 use wordcraft_doc::{
     Block, CharProps, Comment, Document, InlineObject, ListKind, Paragraph, PartKind, Path, Pos, Revision, RevisionKind, StoryRef, Style, StyleKind,
@@ -112,7 +113,7 @@ fn cli_text_resolves_table_style_visibility_for_text_box_anchors() {
         append_box(&mut doc, StoryRef::Part(header), Path(vec![1, row, 0, 0]), text, &props);
     }
 
-    let (reopened, plain, marked) = export_story_fixture(&doc, "table-style");
+    let (reopened, plain, marked) = export_story_fixture(&doc, "table-style", "report.docx");
     let header = StoryRef::Part(reopened.last_section.headers.default.unwrap());
     let first_cell = reopened.para(header, &Path(vec![1, 0, 0, 0])).unwrap();
     assert_eq!(first_cell.objects.len(), 3);
@@ -142,7 +143,7 @@ fn cli_text_includes_a_linked_story_once_if_a_header_box_is_visible() {
     }
     append_box(&mut doc, header, Path::top(0), "Ordinary unlinked box", &CharProps::default());
 
-    let (reopened, plain, marked) = export_story_fixture(&doc, "linked-boxes");
+    let (reopened, plain, marked) = export_story_fixture(&doc, "linked-boxes", "report.docx");
     let chains = reopened.text_box_chains();
     assert_eq!(chains.len(), 3);
     for chain in chains {
@@ -158,6 +159,43 @@ fn cli_text_includes_a_linked_story_once_if_a_header_box_is_visible() {
     assert_eq!(plain, b"Body\n");
 }
 
+#[test]
+fn cli_text_skips_boxes_anchored_in_vertical_merge_continuations() {
+    let mut doc = Document::from_text("Body");
+    let visible = CharProps { hidden: Some(false), ..Default::default() };
+    Arc::make_mut(&mut doc.styles).upsert(Style {
+        id: "VisibleFirstColumn".into(),
+        name: "Visible first column".into(),
+        kind: StyleKind::Table,
+        chr: CharProps { hidden: Some(true), ..Default::default() },
+        table: Some(TableStyleParts { first_col_chr: visible.clone(), ..Default::default() }),
+        ..Default::default()
+    });
+    let mut table = Table::new(2, 3, 216.0);
+    table.props.style = Some("VisibleFirstColumn".into());
+    table.props.look.first_column = true;
+    table.merge(0, 1, 1, 2);
+    let header = doc.add_part(PartKind::Header, vec![text_block("Header"), Arc::new(Block::Table(table))]);
+    doc.last_section.headers.default = Some(header);
+    let header = StoryRef::Part(header);
+    append_box(&mut doc, header, Path(vec![1, 0, 1, 0]), "Merge start box", &visible);
+    let covered = append_box(&mut doc, header, Path(vec![1, 1, 1, 0]), "Continuation box", &visible);
+    // The ordinary cell is visible only if the skipped cell's full span still counts.
+    append_box(&mut doc, header, Path(vec![1, 1, 0, 0]), "First-column box", &CharProps::default());
+
+    let (reopened, plain, marked) = export_story_fixture(&doc, "vertical-merge", "report.json");
+    let header = StoryRef::Part(reopened.last_section.headers.default.unwrap());
+    let table = reopened.table(header, &Path::top(1)).unwrap();
+    let continuation = &table.rows[1].cells[1];
+    assert_eq!(continuation.props.vmerge, VMerge::Continue);
+    assert_eq!(continuation.span(), 2);
+    assert_eq!(continuation.blocks[0].as_para().unwrap().objects[0].text_box(), Some(covered));
+    assert_eq!(plain, b"Body\n");
+    let lines: Vec<_> = marked.lines().collect();
+    let boxes: Vec<_> = lines.windows(2).filter(|pair| pair[0].starts_with("[header-text-box ")).map(|pair| pair[1]).collect();
+    assert_eq!(boxes, ["Merge start box", "First-column box"], "{marked}");
+}
+
 fn text_block(text: &str) -> Arc<Block> {
     para_block(Paragraph::with_text(text, CharProps::default()))
 }
@@ -169,12 +207,12 @@ fn append_box(doc: &mut Document, owner: StoryRef, path: Path, text: &str, props
     story
 }
 
-fn export_story_fixture(doc: &Document, fixture: &str) -> (Document, Vec<u8>, String) {
+fn export_story_fixture(doc: &Document, fixture: &str, name: &str) -> (Document, Vec<u8>, String) {
     let dir = std::env::temp_dir().join(format!("wc-cli-text-stories-{fixture}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("report.docx");
-    let bytes = wordcraft_engine::io::save_bytes("report.docx", doc).unwrap();
-    let reopened = wordcraft_engine::io::open_bytes("report.docx", &bytes).unwrap();
+    let path = dir.join(name);
+    let bytes = wordcraft_engine::io::save_bytes(name, doc).unwrap();
+    let reopened = wordcraft_engine::io::open_bytes(name, &bytes).unwrap();
     std::fs::write(&path, bytes).unwrap();
     let plain = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).arg("text").arg(&path).output().unwrap();
     let marked = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).args(["text", "--include-stories"]).arg(&path).output().unwrap();

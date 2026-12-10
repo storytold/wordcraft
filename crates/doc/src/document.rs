@@ -3,6 +3,7 @@ use super::compare::{para_block, same_blocks, same_bytes, same_glossary, same_pa
 use super::error::{DocError, Result};
 use super::parts::{MAX_LINKED_BOXES, NoteSeparators, Part, PartKind, PermRange, TextBody, free_id};
 use super::position::{Path, Pos, StoryRef};
+use super::props::VMerge;
 use super::settings::{CoreProps, CustomProp, Settings};
 use super::styles::{PartSet, TableStyleProps};
 use super::text_walk::{TextMode, notes_and_boxes, story_word_count_of, text_of, walk};
@@ -777,6 +778,9 @@ impl Document {
                         for cell in row.cells.iter().rev() {
                             let span = cell.span();
                             col -= span;
+                            if cell.props.vmerge == VMerge::Continue {
+                                continue;
+                            }
                             let cell_style = style.as_ref().map(|style| {
                                 let bands = (style.parts.band_size.unwrap_or(0), style.parts.col_band_size.unwrap_or(0));
                                 let region = PartSet::of_cell(&t.props.look, bands, (ri, t.rows.len()), (col, span, ncols));
