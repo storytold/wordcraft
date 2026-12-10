@@ -94,6 +94,8 @@ pub fn import_on(bytes: &[u8], page: &wordcraft_doc::SectionProps) -> Document {
 }
 
 fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter, depth: usize) {
+    // The last line written is a body paragraph's, which a page break continues.
+    let mut after_para = false;
     for b in blocks {
         match b {
             FBlock::Para(p) => {
@@ -108,7 +110,18 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
                 }
                 let text = p.shown_text();
                 if depth == 0 {
-                    line.push_str(&text.replace('\n', "\r\n").replace(['\u{000C}', '\u{000E}'], ""));
+                    // A column break stays the U+000E `import` reads as one (#9695).
+                    line.push_str(&text.replace('\n', "\r\n").replace('\u{000C}', ""));
+                    // A page break is the form feed `import` reads as one, inside the line it ends
+                    // rather than after a line end, so the paragraph it split comes back whole.
+                    if p.page_break {
+                        line.insert(0, '\u{000C}');
+                        if after_para && let Some(prev) = out.last_mut() {
+                            prev.push_str(&line);
+                            continue;
+                        }
+                    }
+                    after_para = true;
                 } else {
                     line.push_str(&text.replace('\u{000C}', ""));
                 }
@@ -116,6 +129,7 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
             }
             FBlock::Table(t) => {
                 lists.reset();
+                after_para = false;
                 let cols = t.cols();
                 for row in &t.rows {
                     let mut cells: Vec<String> = Vec::new();
@@ -146,7 +160,7 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
     }
 }
 
-/// UTF-8 text, CRLF line ends.
+/// UTF-8 text, CRLF line ends; a page break is a form feed and a column break U+000E.
 pub fn export(doc: &Document) -> Vec<u8> {
     let Ok(shared) = wordcraft_docx::to_shared_model(doc) else {
         return Vec::new();
@@ -208,6 +222,16 @@ mod tests {
         assert_eq!(reopened.body[0].as_para().map(|p| p.text.as_str()), Some(first.as_str()));
         assert_eq!(reopened.body[1].as_para().map(|p| p.text.as_str()), Some("C"));
         Ok(())
+    }
+
+    /// #9695: a page break was saved as a paragraph end and a column break was dropped, so a
+    /// .txt opened and saved lost both breaks.
+    #[test]
+    fn page_and_column_breaks_survive_a_plain_text_save_and_reopen() {
+        let doc = import(b"A\x0CB\nC\x0ED\nE");
+        let reopened = import(&export(&doc));
+        let texts = |d: &Document| d.body.iter().filter_map(|b| b.as_para().map(|p| p.text.clone())).collect::<Vec<_>>();
+        assert_eq!(texts(&reopened), texts(&doc));
     }
 
     #[test]
