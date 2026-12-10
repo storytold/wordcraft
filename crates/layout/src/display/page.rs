@@ -173,9 +173,7 @@ fn stories_display(
                 && let Some(rect) = cell_clip(clips, *story, &path.0)
                 && turned_frame(&frames, it).is_none()
             {
-                let mut inner = Vec::new();
-                item(doc, it, opts, authors, a, &mut inner);
-                out.push(Draw::Clip { rect, items: inner });
+                clipped_line(doc, it, opts, authors, a, rect, out);
                 continue;
             }
             match it {
@@ -206,9 +204,7 @@ fn stories_display(
                                 if let Placed::Lines { story, path, .. } = line
                                     && let Some(rect) = cell_clip(clips, *story, &path.0)
                                 {
-                                    let mut clipped = Vec::new();
-                                    item(doc, line, opts, authors, a, &mut clipped);
-                                    inner.push(Draw::Clip { rect, items: clipped });
+                                    clipped_line(doc, line, opts, authors, a, rect, &mut inner);
                                 } else {
                                     item(doc, line, opts, authors, a, &mut inner);
                                 }
@@ -272,9 +268,8 @@ pub fn object_display(doc: &Document, page: &Page, o: &InlineObject, rect: Rect,
 }
 
 /// The cells among `items` whose content is cut off at their edge (see [`Placed::Cell`]'s
-/// `clip`), by story and the path of their content (table, row, cell): their area, and the
-/// order they come in (the first of two that hold a line clips it).
-type Clips = HashMap<StoryRef, HashMap<Vec<u32>, (usize, Rect)>>;
+/// `clip`), by story and the path of their content (table, row, cell).
+type Clips = HashMap<StoryRef, HashMap<Vec<u32>, Rect>>;
 
 fn clipped_cells(items: &[Placed]) -> Clips {
     let mut clips = Clips::new();
@@ -286,15 +281,15 @@ fn clipped_cells(items: &[Placed]) -> Clips {
         }
         _ => None,
     });
-    for (i, (story, prefix, rect)) in cells.enumerate() {
+    for (story, prefix, rect) in cells {
         crate::work::steps(1);
-        clips.entry(story).or_default().entry(prefix).or_insert((i, rect));
+        clips.entry(story).or_default().entry(prefix).or_insert(rect);
     }
     clips
 }
 
-/// The area to clip a line at `path` of `story` to: its cell's, when that cell is clipped. Only
-/// the cells holding the line are looked up, not every clipped cell on the page.
+/// Intersect the clips of all cells holding a line at `path` in `story`. A zero-area result
+/// means the line is wholly clipped. Only the containing cell paths are looked up.
 fn cell_clip(clips: &Clips, story: StoryRef, path: &[u32]) -> Option<Rect> {
     let cells = clips.get(&story)?;
     (0..=path.len())
@@ -302,8 +297,19 @@ fn cell_clip(clips: &Clips, story: StoryRef, path: &[u32]) -> Option<Rect> {
             crate::work::steps(1);
             cells.get(path.get(..n)?)
         })
-        .min_by_key(|(i, _)| *i)
-        .map(|(_, r)| *r)
+        .copied()
+        .reduce(|a, b| {
+            let (left, top) = (a.x.max(b.x), a.y.max(b.y));
+            Rect::new(left, top, a.right().min(b.right()) - left, a.bottom().min(b.bottom()) - top)
+        })
+}
+
+fn clipped_line(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors, alpha: f32, rect: Rect, out: &mut Vec<Draw>) {
+    if rect.w > 0.0 && rect.h > 0.0 {
+        let mut items = Vec::new();
+        item(doc, it, opts, authors, alpha, &mut items);
+        out.push(Draw::Clip { rect, items });
+    }
 }
 
 /// A warped text box of a page ([`ItemDisplay`]): its frame, its warp and its lines on the page.
@@ -615,14 +621,15 @@ mod tests_clips {
             items: vec![cell(StoryRef::Body, vec![0], 0, 1, false, 1.0), cell(StoryRef::Body, vec![2], 1, 0, true, 2.0)],
             ..Default::default()
         };
-        // A nested clipped cell inside the second one; the outer one comes first in the page.
+        // A nested clipped cell disjoint from its parent.
         page.items.push(cell(StoryRef::Body, vec![2, 1, 0, 3], 0, 0, true, 3.0));
         page.footer.push(cell(StoryRef::Part(7), vec![0], 0, 0, true, 4.0));
         // The page's cells in header, footer, items order, as the PDF export and layout see them.
         let all: Vec<Placed> = page.header.iter().chain(&page.footer).chain(&page.items).cloned().collect();
         let clips = clipped_cells(&all);
         assert_eq!(found(&clips, StoryRef::Body, &[2, 1, 0, 0]), Some(2.0));
-        assert_eq!(found(&clips, StoryRef::Body, &[2, 1, 0, 3, 0, 0, 1]), Some(2.0), "the first cell in page order wins, as in layout");
+        let nested = cell_clip(&clips, StoryRef::Body, &[2, 1, 0, 3, 0, 0, 1]).unwrap();
+        assert_eq!(nested.w, 0.0, "disjoint ancestor clips leave no visible area");
         assert_eq!(found(&clips, StoryRef::Body, &[0, 0, 1, 0]), None, "that cell isn't clipped");
         assert_eq!(found(&clips, StoryRef::Body, &[2, 0, 0, 0]), None, "another row");
         assert_eq!(found(&clips, StoryRef::Part(7), &[0, 0, 0, 2]), Some(4.0));

@@ -1,6 +1,7 @@
-use super::arrange::{MAX_OFFSET, move_object, unalign};
+use super::arrange::{MAX_OFFSET, is_unclamped_view, move_object, unalign, unaligned_v_rel};
 use super::select::{FROZEN, INK_GROUP, holds_ink, min_size, movable_story, object_ref, object_selection, picked_objects, selected, shown_members};
-use super::{CmdError, CmdResult, Float, InlineObject, Pos, Selection, Session, Spin, Value, Wrap, json, sel_result};
+use super::{CmdError, CmdResult, Float, InlineObject, Pos, Selection, Session, Spin, StoryRef, Value, Wrap, json, sel_result};
+use wordcraft_doc::para::Anchor;
 
 /// Add objects to the selection (Shift+click): the first one is selected if no object is yet;
 /// one already selected is taken out again.
@@ -142,6 +143,20 @@ pub(super) fn group(s: &mut Session, _: &Value) -> CmdResult {
     Ok(json!({"object": serde_json::to_value(o).unwrap_or(Value::Null), "pos": crate::cmd::pos_json(&pos)}))
 }
 
+/// The displayed origin for a group whose explicit vertical anchor is subject to body clamping.
+fn wrapping_group_origin(s: &mut Session, pos: &Pos, float: &Float) -> Option<(usize, f32, f32, f32)> {
+    if is_unclamped_view(s)
+        || pos.story != StoryRef::Body
+        || pos.path.depth() != 0
+        || !wordcraft_layout::clamps_body_para_float(s.doc.settings.compat_mode, unaligned_v_rel(float), float.wrap)
+    {
+        return None;
+    }
+    let layout = s.layout();
+    let hit = layout.object(pos, s.page_hint)?;
+    Some((hit.page, hit.rect.y, hit.origin.y, layout.pages.get(hit.page)?.body.y))
+}
+
 /// Split the selected group back into its pictures and shapes (Layout › Arrange › Ungroup), in
 /// the places and sizes the group shows them, anchored where the group was. They stay
 /// selected, so Group puts them back together.
@@ -151,32 +166,34 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
     if holds_ink(&obj) {
         return Err(CmdError::Disabled(INK_GROUP.into()));
     }
-    // Its offsets, explicit: the members are placed from the same anchor.
+    // Read where the group is displayed before unalign can clamp it to the body edge.
     // In line with text it is drawn at its own size, whatever share it holds.
     let was_inline = float.wrap == Wrap::Inline;
-    let pos = if was_inline {
-        if pos.path.depth() > 0 || !movable_story(s, pos.story) {
-            return Err(CmdError::Disabled("only groups in the body text, headers and footers can be ungrouped in line with text".into()));
-        }
-        let hit = s.layout().object(&pos, s.page_hint).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?;
-        move_object(s, pos, Some(hit.page as u64), hit.rect.x, hit.rect.y, (*w, *h))?
-    } else {
-        unalign(s)?;
-        pos
-    };
-    let obj = s.doc.para_at(&pos).and_then(|p| p.object_at(pos.off)).cloned().ok_or_else(|| CmdError::Failed("object vanished".into()))?;
-    let Some((w, h, float)) = obj.frame() else { return Err(CmdError::Failed("object vanished".into())) };
-    // A floating group sized as a share of the page or a margin shows its members at the size it
-    // is drawn at; they take their places and sizes there, not the share (each would be all of it).
-    // One that was in line with text was drawn at its own size.
+    let clamp_ctx = wrapping_group_origin(s, &pos, float);
     let shared = !was_inline && (float.rel_w.is_some() || float.rel_h.is_some());
-    // Where the group is drawn: its size there, and the page whose width, height or margin its
-    // share is a share of.
+    // Keep the displayed size and its page together: an alignment change can repaginate.
     let lay = shared.then(|| s.layout());
     let drawn = lay.as_ref().and_then(|lay| {
         let hit = lay.object(&pos, s.page_hint)?;
         Some((hit.rect.w, hit.rect.h, lay.pages.get(hit.page)?))
     });
+    // Its offsets, explicit: the members are placed from the same anchor.
+    let pos = if was_inline {
+        if pos.path.depth() > 0 || !movable_story(s, pos.story) {
+            return Err(CmdError::Disabled("only groups in the body text, headers and footers can be ungrouped in line with text".into()));
+        }
+        if float.rel_w.is_some() || float.rel_h.is_some() {
+            // The temporary floating group must use the inline size when finding its anchor.
+            super::select::edit_float(s, &pos, |f| (f.rel_w, f.rel_h) = (None, None))?;
+        }
+        let hit = s.layout().object(&pos, s.page_hint).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?;
+        move_object(s, pos, Some(hit.page as u64), hit.rect.x, hit.rect.y, (*w, *h))?
+    } else {
+        unalign(s, &pos, float)?;
+        pos
+    };
+    let obj = s.doc.para_at(&pos).and_then(|p| p.object_at(pos.off)).cloned().ok_or_else(|| CmdError::Failed("object vanished".into()))?;
+    let Some((w, h, float)) = obj.frame() else { return Err(CmdError::Failed("object vanished".into())) };
     let (w, h) = drawn.map_or((w, h), |(dw, dh, _)| (dw, dh));
     let group_share = (float.rel_w, float.rel_h);
     let float = Float { rel_w: None, rel_h: None, ..float.clone() };
@@ -202,39 +219,75 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
             pct: (f64::from(member) / f64::from(base) * 100_000.0).round().clamp(1.0, f64::from(u32::MAX)) as u32,
             ..r
         })
-    }; // Each member where the group shows it: the group's turn moves its centre about the group's
+    };
+    // Members above the body edge need page anchoring to stay where the group showed them.
+    let clamp_ctx = if was_inline { wrapping_group_origin(s, &pos, &float) } else { clamp_ctx };
+    // Each member where the group shows it: the group's turn moves its centre about the group's
     // centre and adds to its own turn.
-    let members: Vec<InlineObject> = shown_members(&obj, [0.0, 0.0, w, h])
-        .into_iter()
-        .map(|([x, y, cw, ch], spin, c)| {
-            let mut c = c.clone();
-            let (mw, mh) = (cw.max(min_size(&c)), ch.max(min_size(&c)));
-            c.set_size(mw, mh);
-            // Grown to its smallest size about its centre, so it stays centred where it was.
-            let (x, y) = (x - (mw - cw) / 2.0, y - (mh - ch) / 2.0);
-            if let Some(f) = c.float_mut() {
-                // Each member keeps its own alt text; the group's placement is shared out.
-                let alt = std::mem::take(&mut f.alt);
-                *f = Float { x: (float.x + x).clamp(-MAX_OFFSET, MAX_OFFSET), y: (float.y + y).clamp(-MAX_OFFSET, MAX_OFFSET), alt, ..float.clone() };
-                f.set_spin(spin);
-                (f.rel_w, f.rel_h) = (part(group_share.0, mw, true), part(group_share.1, mh, false));
-            }
-            c
-        })
-        .collect();
+    let members = shown_members(&obj, [0.0, 0.0, w, h]);
     if members.is_empty() {
         return Err(CmdError::Failed("the group is empty".into()));
     }
+    let members = members.into_iter().map(|([x, y, cw, ch], spin, c)| {
+        let mut c = c.clone();
+        let (mw, mh) = (cw.max(min_size(&c)), ch.max(min_size(&c)));
+        c.set_size(mw, mh);
+        // Grown to its smallest size about its centre, so it stays centred where it was.
+        let (x, y) = (x - (mw - cw) / 2.0, y - (mh - ch) / 2.0);
+        let mut target = None;
+        if let Some(f) = c.float_mut() {
+            // Each member keeps its own alt text; the group's placement is shared out.
+            let alt = std::mem::take(&mut f.alt);
+            let (v_rel, fy) = match clamp_ctx {
+                Some((_, group_y, _, page_top)) if group_y + y < page_top => (Anchor::Page, group_y + y),
+                Some((_, group_y, origin_y, _)) => {
+                    let y = group_y + y;
+                    target = Some(y);
+                    (float.v_rel, y - origin_y)
+                }
+                None => (float.v_rel, float.y + y),
+            };
+            *f = Float { v_rel, x: (float.x + x).clamp(-MAX_OFFSET, MAX_OFFSET), y: fy.clamp(-MAX_OFFSET, MAX_OFFSET), alt, ..float.clone() };
+            f.set_spin(spin);
+            (f.rel_w, f.rel_h) = (part(group_share.0, mw, true), part(group_share.1, mh, false));
+        }
+        (c, target)
+    });
     let len = wordcraft_doc::para::OBJ.len_utf8();
     s.doc.delete_range(&pos, &Pos { off: pos.off + len, ..pos.clone() })?;
     let mut at = s.doc.clamp(&pos);
     let mut placed = Vec::new();
-    for m in members {
-        placed.push(at.clone());
+    for (m, target) in members {
+        placed.push((at.clone(), target));
         at = s.doc.insert_object(&at, m, &wordcraft_doc::CharProps::default())?;
     }
-    let first = placed.first().cloned().unwrap_or(pos);
+    if let Some((page, _, origin_y, _)) = clamp_ctx
+        && placed.iter().any(|(_, target)| target.is_some())
+    {
+        // The group may use the pushed first line as its origin, while a member that would
+        // overlap that line uses the paragraph top instead. Correct only the members that moved.
+        s.touch();
+        let layout = s.layout();
+        let para = s.doc.para_mut(pos.story, &pos.path)?;
+        let mut changed = false;
+        for (at, target) in &placed {
+            if let Some(y) = target
+                && let Some(hit) = layout.object(at, page)
+                && hit.page == page
+                && (hit.rect.y - y).abs() > 0.01
+                && (hit.origin.y - origin_y).abs() > 0.01
+                && let Some(f) = para.object_at_mut(at.off).and_then(InlineObject::float_mut)
+            {
+                f.y = (y - hit.origin.y).clamp(-MAX_OFFSET, MAX_OFFSET);
+                changed = true;
+            }
+        }
+        if changed {
+            para.touch();
+        }
+    }
+    let first = placed.first().map(|(at, _)| at.clone()).unwrap_or(pos);
     s.sel = Selection { anchor: first.clone(), focus: Pos { off: first.off + len, ..first } };
-    s.also_selected = placed.into_iter().skip(1).collect();
+    s.also_selected = placed.into_iter().skip(1).map(|(at, _)| at).collect();
     sel_result(s)
 }
