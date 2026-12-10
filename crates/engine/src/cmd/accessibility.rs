@@ -202,19 +202,25 @@ impl Checker<'_> {
             }
             let titled = o.frame().is_some_and(|(_, _, f)| !f.alt.title.trim().is_empty());
             let description = o.alt_text().trim();
-            let issue = if matches!(o, InlineObject::Image { ole: None, .. }) && looks_like_image_filename(description) {
-                Some("Alternative text is a file name")
+            let picture = matches!(o, InlineObject::Image { ole: None, .. });
+            let issue = if picture && looks_like_image_filename(description) {
+                Some(("error", "Alternative text is a file name"))
+            } else if picture && is_picture_placeholder(description) {
+                Some(("warning", "Alternative text may not describe the picture"))
             } else if description.is_empty() && !titled && !self.speaks_for_itself(o) {
-                Some(match o {
-                    InlineObject::Graphic { .. } => "Chart or diagram has no alternative text",
-                    _ => "Missing alternative text",
-                })
+                Some((
+                    "error",
+                    match o {
+                        InlineObject::Graphic { .. } => "Chart or diagram has no alternative text",
+                        _ => "Missing alternative text",
+                    },
+                ))
             } else {
                 None
             };
-            if let Some(issue) = issue {
+            if let Some((kind, issue)) = issue {
                 self.push(json!({
-                    "kind": "error", "rule": "altText", "issue": issue, "what": kind_of(o), "where": path.0, "pos": pos, "select": select,
+                    "kind": kind, "rule": "altText", "issue": issue, "what": kind_of(o), "where": path.0, "pos": pos, "select": select,
                     "fix": "Describe it in the Alt Text pane (object.altText), or mark it decorative",
                     "action": {"label": "Mark as decorative", "command": "object.altText", "params": {"decorative": true}},
                 }));
@@ -313,6 +319,18 @@ impl Checker<'_> {
     }
 }
 
+/// Generic picture labels sometimes include an automatically assigned number.
+fn is_picture_placeholder(description: &str) -> bool {
+    if description.chars().count() == 1 {
+        return true;
+    }
+    let mut words = description.split_whitespace();
+    let Some(label) = words.next() else { return false };
+    ["picture", "image", "graphic"].iter().any(|name| label.eq_ignore_ascii_case(name))
+        && words.next().is_none_or(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        && words.next().is_none()
+}
+
 /// Flag a bare image file name, while allowing descriptions that mention one.
 fn looks_like_image_filename(description: &str) -> bool {
     let Some((stem, extension)) = description.rsplit_once('.') else { return false };
@@ -395,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn picture_alt_text_reports_standalone_filenames_only() {
+    fn picture_alt_text_reports_filenames_and_placeholders() {
         use wordcraft_doc::para::{AltText, Float, InlineObject};
         use wordcraft_doc::{Path, StoryRef};
 
@@ -413,6 +431,12 @@ mod tests {
             ("HIDDEN.png", "", false, true),
             ("_DSC2041.JPG", "", false, false),
             ("__--.JPG", "", false, false),
+            (" Picture 12 ", "", false, false),
+            ("image", "", false, false),
+            ("Graphic", "", false, false),
+            ("Picture 1 of the harbour", "", false, false),
+            ("λ", "", false, true),
+            ("Image 5", "", true, false),
         ];
         let body = cases.map(|_| "Drawing").join("\n");
         let mut doc = Document::from_text(&body);
@@ -446,6 +470,11 @@ mod tests {
                 (&json!([1]), &json!("error"), &json!("Alternative text is a file name")),
                 (&json!([2]), &json!("error"), &json!("Alternative text is a file name")),
                 (&json!([11]), &json!("error"), &json!("Alternative text is a file name")),
+                (&json!([5]), &json!("warning"), &json!("Alternative text may not describe the picture")),
+                (&json!([6]), &json!("warning"), &json!("Alternative text may not describe the picture")),
+                (&json!([13]), &json!("warning"), &json!("Alternative text may not describe the picture")),
+                (&json!([14]), &json!("warning"), &json!("Alternative text may not describe the picture")),
+                (&json!([15]), &json!("warning"), &json!("Alternative text may not describe the picture")),
             ]
         );
     }
