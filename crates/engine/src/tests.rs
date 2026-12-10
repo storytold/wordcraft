@@ -5208,6 +5208,52 @@ fn changing_base_style_list_recomputes_inheriting_styles() {
     assert_eq!(h2.para.numbering, Some(wordcraft_doc::props::NumRef { num: other_num, level: 1 }));
 }
 
+/// #5841: With Track Changes and Track Formatting enabled, making an inherited style explicit
+/// (even with its existing resolved `NumRef`) records a style revision with `old_numbering_from_base`
+/// so Reject All restores inheritance.
+#[test]
+fn tracked_style_edit_clearing_numbering_from_base_restores_on_reject() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "item"}));
+    {
+        let sheet = Arc::make_mut(&mut s.doc.styles);
+        if let Some(h1) = sheet.get_mut("Heading1") {
+            h1.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 0 });
+            h1.numbering_from_base = false;
+        }
+        if let Some(h2) = sheet.get_mut("Heading2") {
+            h2.based_on = Some("Heading1".into());
+            h2.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 1 });
+            h2.numbering_from_base = true;
+        }
+    }
+    s.doc.settings.track_changes = true;
+    s.prefs.markup.track_formatting = true;
+
+    run(&mut s, "styles.modify", json!({"style": "Heading2", "para": {"numbering": {"num": 1, "level": 1}}}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert!(!h2.numbering_from_base);
+    assert!(h2.para_change.is_some(), "provenance change must be recorded even when NumRef is unchanged");
+    assert!(h2.old_numbering_from_base, "old provenance must be preserved");
+
+    run(&mut s, "review.reject", json!({"all": true}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert!(h2.numbering_from_base, "Reject All restores inheritance");
+    assert!(h2.para_change.is_none());
+
+    // Same for `list.define` clearing `numbering_from_base`.
+    run(&mut s, "list.define", json!({"levels": [{"format": "decimal", "text": "%1.", "style": "Heading2"}]}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert!(!h2.numbering_from_base);
+    assert!(h2.para_change.is_some());
+    assert!(h2.old_numbering_from_base);
+
+    run(&mut s, "review.reject", json!({"all": true}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert!(h2.numbering_from_base, "Reject All restores inheritance after list.define");
+    assert_eq!(h2.para.numbering, Some(wordcraft_doc::props::NumRef { num: 1, level: 1 }));
+}
+
 /// #2697 review: every style change sits at the same collapsed anchor, so Accept or Reject of
 /// the navigated one must resolve that revision only, not another author's style change. A caret
 /// put at the document start by other means resolves none of them; Accept/Reject All still
