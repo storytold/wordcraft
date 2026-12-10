@@ -117,14 +117,14 @@ fn blank_at(s: &mut Session, l: &DocLayout, k: usize, at: Pos) -> CmdResult {
     // The page starts partway through a paragraph: two page breaks there end the page before
     // where it ended and leave a page of their own. The paragraph is not split, so its lines and
     // indents stay as they were.
-    // Formatting picked at the old caret is not for them, and they are never hidden: a hidden
-    // page break makes no page.
+    // Formatting picked at the old caret is not for them, and they are never hidden, whatever the
+    // style says: a hidden page break makes no page.
     s.pending = None;
     s.pending_at = None;
     s.sel = Selection::caret(at.clone());
     super::super::type_text(s, &format!("{BREAK}{BREAK}"))?;
     let end = s.sel.focus.clone();
-    s.doc.para_mut(StoryRef::Body, &end.path)?.format(end.off.saturating_sub(2 * BREAK.len_utf8()), end.off, &|c| c.hidden = None)?;
+    s.doc.para_mut(StoryRef::Body, &end.path)?.format(end.off.saturating_sub(2 * BREAK.len_utf8()), end.off, &|c| c.hidden = Some(false))?;
     s.sel = Selection::caret(Pos { off: at.off + BREAK.len_utf8(), ..at });
     sel_result(s)
 }
@@ -213,7 +213,9 @@ pub(super) fn delete(s: &mut Session, v: &Value) -> CmdResult {
             end
         }
     };
-    if start >= end {
+    // An empty last paragraph after a table: only its Page Break Before goes.
+    let only_break = drop_break && start == end && !s.doc.settings.track_changes;
+    if start >= end && !only_break {
         return Err(CmdError::Failed(format!("page {} has no text of its own to delete", k + 1)));
     }
     // Whole paragraphs going: the paragraph after them keeps its own properties, as when their
@@ -226,8 +228,13 @@ pub(super) fn delete(s: &mut Session, v: &Value) -> CmdResult {
     } else {
         last_kept
     };
-    s.sel = Selection { anchor: start, focus: end };
-    let at = delete_selection(s)?;
+    let at = if only_break {
+        crate::cmd::controls::check_insert(s, &start)?;
+        start
+    } else {
+        s.sel = Selection { anchor: start, focus: end };
+        delete_selection(s)?
+    };
     if let Some((props, mark)) = keep
         && let Ok(p) = s.doc.para_mut(StoryRef::Body, &at.path)
     {
@@ -239,7 +246,8 @@ pub(super) fn delete(s: &mut Session, v: &Value) -> CmdResult {
         && !s.doc.settings.track_changes
         && let Ok(p) = s.doc.para_mut(StoryRef::Body, &at.path)
     {
-        p.props.page_break_before = None;
+        // Off, not unset: the paragraph's style may start a page too.
+        p.props.page_break_before = Some(false);
         p.touch();
     }
     s.sel = Selection::caret(at);

@@ -240,3 +240,58 @@ fn delete_page_on_a_last_page_after_a_table_removes_the_page() {
     s.run("page.delete", &json!({"page": 1})).unwrap();
     assert_eq!(texts(&mut s), ["Alpha"], "the page goes with its text");
 }
+
+/// A copy of the Normal style named `id`, changed by `f`.
+fn add_style(d: &mut Document, id: &str, f: impl Fn(&mut wordcraft_doc::styles::Style)) {
+    let styles = std::sync::Arc::make_mut(&mut d.styles);
+    let mut st = styles.get("Normal").cloned().expect("Normal");
+    st.id = id.into();
+    st.name = id.into();
+    f(&mut st);
+    styles.upsert(st);
+}
+
+#[test]
+fn insert_blank_page_above_is_not_hidden_by_a_hidden_style() {
+    // The style hides its text, the text itself is shown: the page breaks that make the blank
+    // page are shown too, or the page wouldn't be there.
+    let long = "Words that run on and on across the page. ".repeat(200);
+    let mut d = Document::from_text("");
+    add_style(&mut d, "Quiet", |st| st.chr.hidden = Some(true));
+    let mut p = wordcraft_doc::Paragraph::with_text(&long, wordcraft_doc::props::CharProps { hidden: Some(false), ..Default::default() });
+    p.props.style = Some("Quiet".into());
+    d.body = vec![para_block(p)];
+    let mut s = Session::new(d);
+    let before = pages(&mut s);
+    assert!(before > 1, "the text runs onto a second page");
+    s.run("page.insertBlankAbove", &json!({"page": 1})).unwrap();
+    assert_eq!(pages(&mut s), before + 1, "one page more");
+    assert!(page_text(&mut s, 1).is_empty(), "page 2 is blank");
+}
+
+#[test]
+fn delete_page_on_an_empty_last_page_after_a_table_removes_the_page() {
+    let mut d = Document::from_text("Alpha");
+    d.body.push(std::sync::Arc::new(Block::Table(Table::new(2, 2, 468.0))));
+    let mut last = wordcraft_doc::Paragraph::new();
+    last.props.page_break_before = Some(true);
+    d.body.push(para_block(last));
+    let mut s = Session::new(d);
+    assert_eq!(pages(&mut s), 2, "Page Break Before makes an empty page 2");
+    s.run("page.delete", &json!({"page": 1})).unwrap();
+    assert_eq!(pages(&mut s), 1, "the empty page goes");
+}
+
+#[test]
+fn delete_page_on_a_last_page_after_a_table_removes_a_break_its_style_gives() {
+    let mut d = Document::from_text("Alpha");
+    add_style(&mut d, "Starts", |st| st.para.page_break_before = Some(true));
+    d.body.push(std::sync::Arc::new(Block::Table(Table::new(2, 2, 468.0))));
+    let mut last = wordcraft_doc::Paragraph::with_text("Bravo", Default::default());
+    last.props.style = Some("Starts".into());
+    d.body.push(para_block(last));
+    let mut s = Session::new(d);
+    assert_eq!(pages(&mut s), 2, "the style puts Bravo on page 2");
+    s.run("page.delete", &json!({"page": 1})).unwrap();
+    assert_eq!(texts(&mut s), ["Alpha"], "the page goes with its text");
+}
