@@ -255,6 +255,9 @@ pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
     s.merge.filter.clear();
     s.merge.sort.clear();
     s.merge.record = 0;
+    if s.merge.rows.is_empty() {
+        s.merge.preview = false;
+    }
     refresh_shown(s);
     let mut r = json!({"fields": s.merge.headers, "records": s.merge.rows.len()});
     if !sheet.is_null() {

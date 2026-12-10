@@ -351,6 +351,21 @@ fn recipients_from_a_workbook_ask_for_the_sheet_when_there_are_several() {
 }
 
 #[test]
+fn empty_recipient_list_ends_preview() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.insertField", &json!({"field": "Name"})).unwrap();
+    s.run("mailings.recipients", &json!({"csv": "Name\nAna"})).unwrap();
+    s.run("mailings.first", &json!({})).unwrap();
+    s.run("mailings.recipients", &json!({"csv": "Name\nBea"})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Bea");
+    s.run("mailings.recipients", &json!({"csv": "Name\n"})).unwrap();
+    assert!(!s.merge.preview);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "«Name»");
+    s.run("mailings.recipients", &json!({"csv": "Name\nCy"})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "«Name»");
+}
+
+#[test]
 fn recipients_from_fields_and_array_rows() {
     let mut s = Session::new(Document::new());
     let r = s
