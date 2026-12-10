@@ -1086,7 +1086,7 @@ pub(super) fn set_visibility(s: &mut Session, v: &Value) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MathEdit;
+    use crate::Selection;
     use wordcraft_doc::Pos;
 
     #[test]
@@ -1754,8 +1754,16 @@ mod tests {
     fn select_all_leaves_equation_editing_when_it_moves_the_selection() {
         let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha\nBeta"));
         s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
-        let caret = Pos { story: StoryRef::Body, path: Path::top(0), off: 1 };
-        s.math = Some(MathEdit { at: caret, pos: Default::default(), session: 1 });
+        // Use a real equation session in Beta. A fabricated MathEdit over plain text would be
+        // cleared by `clamp_selection` regardless of the explicit exit in Select All, so the
+        // regression test could pass with the fix removed (#10123 round-10 review).
+        s.sel = Selection::caret(Pos {
+            story: StoryRef::Body,
+            path: Path::top(1),
+            off: 0,
+        });
+        s.run("insert.equation", &json!({"linear": "x", "edit": true})).unwrap();
+        assert!(s.math.is_some(), "a real equation editing session must be active");
 
         let found = s.run("styles.selectAll", &json!({"style": "Heading1"})).unwrap();
         assert_eq!(found["count"], json!(1));

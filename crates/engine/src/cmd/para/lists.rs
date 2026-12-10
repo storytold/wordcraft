@@ -176,7 +176,13 @@ pub fn style_use_counts(s: &Session) -> BTreeMap<String, usize> {
             match &**b {
                 Block::Para(p) => {
                     let id = p.props.style.clone().unwrap_or_else(|| sheet.resolve_para(&p.props).style);
-                    add_para_count(counts, sheet, &id);
+                    // `para.set` can store a character-style id in paragraph properties. That is a
+                    // raw reference, not an actionable instance: Select All / Reapply for character
+                    // styles only match runs. Counting it here makes Manage Styles report `inUse`
+                    // and `useCount` for a style no action can find (#10123 round-10 review).
+                    if !sheet.find(&id).is_some_and(|st| st.kind == StyleKind::Character) {
+                        add_para_count(counts, sheet, &id);
+                    }
                     for r in &p.runs {
                         if let Some(id) = &r.props.style {
                             add_run_count(counts, sheet, id);
@@ -352,7 +358,7 @@ mod tests {
     use wordcraft_doc::{Path, StoryRef, Style, StyleKind};
 
     #[test]
-    fn a_character_style_in_paragraph_props_is_counted_as_itself() {
+    fn a_character_style_in_paragraph_props_is_not_an_actionable_use() {
         let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha"));
         {
             let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
@@ -370,6 +376,8 @@ mod tests {
 
         let counts = style_use_counts(&s);
         assert_eq!(counts.get("Heading1"), None, "a paragraph-property character reference is not a paragraph use");
-        assert_eq!(counts.get("Heading1Char"), Some(&1), "it stays a use of the character style");
+        assert_eq!(counts.get("Heading1Char"), None, "it is not a selectable character-style instance either");
+        let picked = s.run("styles.selectAll", &serde_json::json!({"style": "Heading1Char"})).unwrap();
+        assert_eq!(picked["count"], serde_json::json!(0), "Manage Styles must not advertise an action that finds nothing");
     }
 }
