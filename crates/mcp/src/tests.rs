@@ -2,7 +2,11 @@
 
 use serde_json::{Value, json};
 
+use crate::server::MAX_REQUEST_LINE;
 use crate::{Headless, Server};
+
+mod differential;
+mod oracle;
 
 fn call(s: &mut Server, id: u64, method: &str, params: Value) -> Value {
     let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
@@ -57,6 +61,53 @@ fn agent_writes_a_formatted_document() {
     assert_eq!(r["result"]["isError"], true);
     let p = tool(&mut s, "parity", json!({}));
     assert!(p["percent"].as_f64().unwrap() > 50.0);
+}
+
+/// A top-level argument the tool's schema does not declare is ignored, as it was before the
+/// server moved to the shared core (#6972): the advertised schemas leave the object open, so a
+/// client that follows them may send one, and the call it made before must still run.
+/// Arguments the schema does declare are still checked: one of the wrong type is refused before
+/// the tool runs.
+#[test]
+fn unknown_top_level_arguments_are_ignored() {
+    let mut s = Server::new(Box::new(Headless::default()));
+    tool(&mut s, "new_document", json!({}));
+    tool(&mut s, "type_text", json!({"text": "Hello", "bogus": 1}));
+    let text = tool(&mut s, "get_text", json!({"extra": true}));
+    assert_eq!(text["text"], json!("Hello"));
+    // A declared argument of the wrong type is still an error before the tool runs.
+    let r = call(&mut s, 9, "tools/call", json!({"name": "get_text", "arguments": {"doc": "1"}}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("must be of type"), "{r}");
+    // The shared core trims the line before parsing (a no-break space is whitespace to Rust's
+    // `trim`), so a call it would accept is filtered rather than answered with a parse error.
+    let line = json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "get_text", "arguments": {"extra": true}}});
+    let r: Value = serde_json::from_str(&s.handle_line(&format!("\u{a0}{line}")).expect("reply")).expect("json");
+    assert_eq!(r["result"]["isError"], false, "{r}");
+}
+
+/// The limit applies to the received line, not to a message re-serialised from it: `serde_json`
+/// writes a parsed `1e2` back as `100.0`, two bytes longer, so a line at the limit would grow past
+/// it. The call still runs, whether or not filtering drops an argument (#6972 review).
+#[test]
+fn a_line_within_the_limit_runs_even_when_filtering_makes_it_longer() {
+    let mut s = Server::new(Box::new(Headless::default()));
+    tool(&mut s, "new_document", json!({}));
+    let run = |s: &mut Server, id: u64, unknown: &str| {
+        let head = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"execute","arguments":{{{unknown}"command":"caret.docEnd","params":{{"pad":[""#
+        );
+        let tail = r#"",1e2,1e2,1e2,1e2,1e2,1e2]}}}}"#;
+        let filler = "a".repeat(MAX_REQUEST_LINE - head.len() - tail.len());
+        let line = format!("{head}{filler}{tail}");
+        assert_eq!(line.len(), MAX_REQUEST_LINE);
+        let r: Value = serde_json::from_str(&s.handle_line(&line).expect("reply")).expect("json");
+        assert!(r["result"].is_object(), "{r}");
+    };
+    // Nothing dropped, and the message re-serialises twelve bytes longer than the line.
+    run(&mut s, 1, "");
+    // An argument dropped (ten bytes), and the message still re-serialises longer.
+    run(&mut s, 2, r#""bogus":1,"#);
 }
 
 /// The document's paragraphs as (text, in a list) from `inspect_document`.
@@ -169,7 +220,9 @@ fn render_and_screenshot_through_the_app_use_no_temp_file() {
     let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut s = Server::new(Box::new(FakeApp { calls: calls.clone() }));
     for (tool, method) in [("render_page", "ui.render"), ("screenshot", "ui.screenshot")] {
-        let r = call(&mut s, 10, "tools/call", json!({"name": tool, "arguments": {"page": 1}}));
+        // `screenshot` takes no arguments (the shared check refuses ones its schema does not list).
+        let args = if tool == "render_page" { json!({"page": 1}) } else { json!({}) };
+        let r = call(&mut s, 10, "tools/call", json!({"name": tool, "arguments": args}));
         let content = &r["result"]["content"];
         assert_eq!(r["result"]["isError"], false, "{tool}: {r}");
         assert_eq!(content[0]["type"], "image", "{tool}");
@@ -310,7 +363,8 @@ fn over_long_request_line_is_rejected_and_serving_continues() {
     let text = String::from_utf8(out).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 2, "{text}");
-    assert!(lines[0].contains("too long"), "{}", lines[0]);
+    // The shared core words it "request too large" (was "request line too long"); same -32600.
+    assert!(lines[0].contains("too large") && lines[0].contains("-32600"), "{}", lines[0]);
     assert!(lines[1].contains(r#""id":5"#), "{}", lines[1]);
 }
 
