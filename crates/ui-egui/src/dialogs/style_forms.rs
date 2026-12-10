@@ -51,6 +51,8 @@ pub(crate) struct ModifyStyleForm {
     first: f64,
     /// True if this is a character style (paragraph formatting hidden).
     is_char: bool,
+    /// True if the style resolves to right-to-left paragraph direction.
+    bidi: bool,
     /// Current tab index: 0 Font, 1 Paragraph.
     tab: u8,
     /// Interface measurement unit for length fields.
@@ -75,6 +77,7 @@ impl ModifyStyleForm {
         );
         let rp = app.session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some(id.into()), ..Default::default() });
         let is_char = st.kind == wordcraft_doc::StyleKind::Character;
+        let (left, right) = rp.visual_indents();
         let form = ModifyStyleForm {
             id: id.into(),
             name: st.name.clone(),
@@ -88,11 +91,12 @@ impl ModifyStyleForm {
             },
             before: f64::from(rp.space_before),
             after: f64::from(rp.space_after),
-            align: format!("{:?}", rp.align).to_lowercase(),
-            left: f64::from(rp.indent_left),
-            right: f64::from(rp.indent_right),
+            align: format!("{:?}", rp.align.visual(rp.bidi)).to_lowercase(),
+            left: f64::from(left),
+            right: f64::from(right),
             first: f64::from(rp.indent_first),
             is_char,
+            bidi: rp.bidi,
             tab: 0,
             unit: app.session.units(),
             new_documents: false,
@@ -127,16 +131,33 @@ impl ModifyStyleForm {
         let mut para = serde_json::Map::new();
         if !self.is_char {
             if w.is_none_or(|w| w.align != self.align) {
-                para.insert("align".into(), json!(self.align));
+                let logical_align = if self.bidi {
+                    match self.align.as_str() {
+                        "left" => "right",
+                        "right" => "left",
+                        other => other,
+                    }
+                } else {
+                    self.align.as_str()
+                };
+                para.insert("align".into(), json!(logical_align));
             }
+            let (left_key, left_chars, right_key, right_chars) = if self.bidi {
+                ("indentRight", "indentRightChars", "indentLeft", "indentLeftChars")
+            } else {
+                ("indentLeft", "indentLeftChars", "indentRight", "indentRightChars")
+            };
             if w.is_none_or(|w| (self.left - w.left).abs() > 1e-3) {
-                para.insert("indentLeft".into(), json!(self.left));
+                para.insert(left_key.into(), json!(self.left));
+                para.insert(left_chars.into(), json!(0.0));
             }
             if w.is_none_or(|w| (self.right - w.right).abs() > 1e-3) {
-                para.insert("indentRight".into(), json!(self.right));
+                para.insert(right_key.into(), json!(self.right));
+                para.insert(right_chars.into(), json!(0.0));
             }
             if w.is_none_or(|w| (self.first - w.first).abs() > 1e-3) {
                 para.insert("indentFirst".into(), json!(self.first));
+                para.insert("indentFirstChars".into(), json!(0.0));
             }
             if w.is_none_or(|w| (self.before - w.before).abs() > 1e-3) {
                 para.insert("spaceBefore".into(), json!(self.before));
@@ -381,6 +402,7 @@ impl StackDialog for ModifyStyleDialog {
             "font" => f.font = value.as_str().ok_or_else(wrong)?.to_string(),
             "color" => f.color = value.as_str().ok_or_else(wrong)?.to_string(),
             "size" => f.size = value.as_f64().ok_or_else(wrong)?,
+            "before" | "after" | "align" | "left" | "right" | "first" if f.is_char => return Err(wrong()),
             "before" => f.before = value.as_f64().ok_or_else(wrong)?,
             "after" => f.after = value.as_f64().ok_or_else(wrong)?,
             "bold" => f.bold = value.as_bool().ok_or_else(wrong)?,
@@ -582,5 +604,57 @@ mod tests {
         a.run("styles.modify", form.params("Calibri")).unwrap();
         let st = a.session.doc.styles.get("Strong").expect("Strong");
         assert_eq!((st.chr.italic, st.chr.size), (Some(true), Some(30.0)), "the size set meanwhile stays");
+    }
+
+    #[test]
+    fn modify_style_clears_only_edited_indent_chars_override() {
+        let mut a = app();
+        a.run(
+            "styles.modify",
+            json!({
+                "style": "Heading1",
+                "para": {"indentLeftChars": 2.0, "indentRightChars": 1.5, "indentFirstChars": 1.0}
+            }),
+        )
+        .unwrap();
+        let mut form = ModifyStyleForm::read(&a, "Heading1").expect("Heading1");
+        form.left = 36.0;
+        let params = form.params("Calibri");
+        assert_eq!(params["para"]["indentLeft"], json!(36.0));
+        assert_eq!(params["para"]["indentLeftChars"], json!(0.0));
+        assert!(params["para"].get("indentRightChars").is_none());
+        assert!(params["para"].get("indentFirstChars").is_none());
+
+        a.run("styles.modify", params).unwrap();
+        let st = a.session.doc.styles.get("Heading1").expect("Heading1");
+        assert_eq!(st.para.indent_left, Some(36.0));
+        assert_eq!(st.para.indent_left_chars, Some(0.0));
+        assert_eq!(st.para.indent_right_chars, Some(1.5));
+        assert_eq!(st.para.indent_first_chars, Some(1.0));
+    }
+
+    #[test]
+    fn modify_style_rtl_reads_visual_and_submits_logical() {
+        let mut a = app();
+        a.run(
+            "styles.modify",
+            json!({
+                "style": "Heading1",
+                "para": {"bidi": true, "align": "left", "indentLeft": 18.0, "indentRight": 36.0, "indentRightChars": 2.0}
+            }),
+        )
+        .unwrap();
+        let mut form = ModifyStyleForm::read(&a, "Heading1").expect("Heading1");
+        assert_eq!(form.align, "right", "visual alignment swaps left->right for RTL");
+        assert_eq!((form.left, form.right), (40.0, 18.0), "visual_indents swaps left and right for RTL");
+
+        form.align = "left".into();
+        form.left = 54.0;
+        let params = form.params("Calibri");
+        assert_eq!(params["para"]["align"], json!("right"), "visual left submits logical right for RTL");
+        assert_eq!(params["para"]["indentRight"], json!(54.0), "visual left submits logical indentRight for RTL");
+        assert_eq!(params["para"]["indentRightChars"], json!(0.0));
+        assert!(params["para"].get("indentLeft").is_none(), "unedited visual right leaves logical indentLeft alone");
+        assert!(params["para"].get("indentLeftChars").is_none());
     }
 }
