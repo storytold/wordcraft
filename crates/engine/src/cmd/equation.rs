@@ -535,7 +535,7 @@ pub(super) fn bold_selected_equations(s: &mut Session, on: bool) -> Result<(), C
         }
     }
     for pos in at {
-        edit_eq(s, &pos, true, |math, _| me::each_run_mut(&mut math.nodes, &mut |r| me::set_bold(r, on)))?;
+        edit_eq(s, &pos, true, |math, _| me::set_bold_all(&mut math.nodes, on))?;
     }
     Ok(())
 }

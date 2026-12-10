@@ -41,21 +41,87 @@ pub fn is_bold(r: &MRun) -> bool {
     matches!(r.sty, Some(MSty::Bold | MSty::BoldItalic))
 }
 
+/// How the math default style sets character `c` of `r`: `Some(true)` a slanted letter,
+/// `Some(false)` an upright one (a capital Greek letter, a script or literal letter), `None`
+/// not a letter.
+fn default_slant(r: &MRun, c: char) -> Option<bool> {
+    c.is_alphabetic().then(|| !r.lit && r.scr == MScr::Roman && !('\u{391}'..='\u{3A9}').contains(&c))
+}
+
 /// Set a math run bold or not, keeping its italic as it was. A run in the math default style
-/// (letters italic) becomes bold italic (`m:sty` `bi`, as Word writes it) and goes back to the
-/// default, unless the default would set some of it upright (a capital Greek letter): then it
-/// stays italic. Normal text is upright unless it says italic.
+/// becomes bold italic (`m:sty` `bi`, as Word writes it) when its letters are slanted and bold
+/// (`b`) when they are upright (a capital Greek letter), and goes back to the default. A run
+/// that mixes the two is set as its first letter is; [`bolded`] splits it first. Normal text is
+/// upright unless it says italic.
 pub fn set_bold(r: &mut MRun, on: bool) {
-    let default_italic = !r.nor && !r.lit && r.scr == MScr::Roman && !r.text.chars().any(|c| ('\u{391}'..='\u{3A9}').contains(&c));
+    let slants: Vec<bool> = r.text.chars().filter_map(|c| default_slant(r, c)).collect();
+    let any_slanted = slants.contains(&true);
+    let any_upright = slants.contains(&false);
     r.sty = match (r.sty, on) {
         (Some(MSty::Plain), true) => Some(MSty::Bold),
         (None, true) if r.nor => Some(MSty::Bold),
+        (None, true) if slants.first() == Some(&false) => Some(MSty::Bold),
         (None | Some(MSty::Italic), true) => Some(MSty::BoldItalic),
+        // Upright bold on letters the default sets upright: back to the default.
+        (Some(MSty::Bold), false) if !r.nor && !any_slanted => None,
         (Some(MSty::Bold), false) => Some(MSty::Plain),
-        (Some(MSty::BoldItalic), false) if default_italic => None,
+        (Some(MSty::BoldItalic), false) if !r.nor && !any_upright => None,
         (Some(MSty::BoldItalic), false) => Some(MSty::Italic),
         (sty, _) => sty,
     };
+}
+
+/// `r` set bold or not by [`set_bold`], split first where it is in the math default style and
+/// mixes slanted and upright letters (`xΓ`), so each part keeps its own italic.
+pub fn bolded(r: MRun, on: bool) -> Vec<MRun> {
+    let mut parts: Vec<(MRun, Option<bool>)> = Vec::new();
+    if on && r.sty.is_none() && !r.nor {
+        for c in r.text.chars() {
+            let s = default_slant(&r, c);
+            match parts.last_mut() {
+                Some((p, ps)) if s.is_none() || ps.is_none() || *ps == s => {
+                    p.text.push(c);
+                    if ps.is_none() {
+                        *ps = s;
+                    }
+                }
+                _ => {
+                    let brk = if parts.is_empty() { r.brk } else { None };
+                    parts.push((MRun { text: c.to_string(), brk, ..r.clone() }, s));
+                }
+            }
+        }
+    }
+    let mut out: Vec<MRun> = if parts.len() > 1 { parts.into_iter().map(|(p, _)| p).collect() } else { vec![r] };
+    for p in &mut out {
+        set_bold(p, on);
+    }
+    out
+}
+
+/// Set every run in `root`, at any depth, bold or not (see [`bolded`]).
+pub fn set_bold_all(root: &mut Arg, on: bool) {
+    fn go(a: &mut Arg, on: bool, depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let mut out = Vec::with_capacity(a.len());
+        for mut n in std::mem::take(a) {
+            if let MNode::Run(r) = n {
+                out.extend(bolded(r, on).into_iter().map(MNode::Run));
+                continue;
+            }
+            for c in 0..child_count(&n) {
+                if let Some(ch) = child_mut(&mut n, c) {
+                    go(ch, on, depth + 1);
+                }
+            }
+            out.push(n);
+        }
+        *a = out;
+    }
+    go(root, on, 0);
+    *root = merge_runs(std::mem::take(root));
 }
 
 /// Whether text typed at `pos` in `style` goes into a bold run: the run [`insert_text`] adds it
@@ -930,6 +996,7 @@ fn restyle_bold(a: &mut Arg, src: &[(char, bool)], i: &mut usize, depth: usize) 
             out.push(n);
             continue;
         }
+        let push_part = |out: &mut Arg, p: MRun, b: bool| out.extend(if b { bolded(p, true) } else { vec![p] }.into_iter().map(MNode::Run));
         let mut part: Option<(MRun, bool)> = None;
         for c in r.text.chars() {
             let Some(k) = src.get(*i..).and_then(|s| s.iter().position(|&(sc, _)| sc == c)) else { return false };
@@ -938,19 +1005,15 @@ fn restyle_bold(a: &mut Arg, src: &[(char, bool)], i: &mut usize, depth: usize) 
             match part.as_mut() {
                 Some((p, pb)) if *pb == b => p.text.push(c),
                 _ => {
-                    if let Some((p, _)) = part.take() {
-                        out.push(MNode::Run(p));
+                    if let Some((p, pb)) = part.take() {
+                        push_part(&mut out, p, pb);
                     }
-                    let mut p = MRun { text: c.to_string(), ..r.clone() };
-                    if b {
-                        set_bold(&mut p, true);
-                    }
-                    part = Some((p, b));
+                    part = Some((MRun { text: c.to_string(), ..r.clone() }, b));
                 }
             }
         }
-        if let Some((p, _)) = part {
-            out.push(MNode::Run(p));
+        if let Some((p, pb)) = part {
+            push_part(&mut out, p, pb);
         }
     }
     *a = out;
@@ -1000,7 +1063,7 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     let mut src = Vec::new();
     bold_chars(&region, &mut src, 0);
     if !src.is_empty() && src.iter().all(|&(_, b)| b) {
-        each_run_mut(&mut built, &mut |r| set_bold(r, true));
+        set_bold_all(&mut built, true);
     } else if src.iter().any(|&(_, b)| b) && !restyle_bold(&mut built, &src, &mut 0, 0) {
         tidy(root);
         return None;
@@ -1501,6 +1564,29 @@ mod tests {
         set_bold(&mut r, true);
         set_bold(&mut r, false);
         assert_eq!(r.sty, None, "the math default comes back");
+    }
+
+    #[test]
+    fn bold_round_trip_keeps_each_letters_default_italic() {
+        // #10462: Γ is upright by default; Bold must not slant it, and Bold off must give each
+        // letter of `x`, `Γ` and `xΓ` back its own style.
+        fn chars(eq: &Arg) -> Vec<(char, Option<MSty>)> {
+            let mut eq = eq.clone();
+            let mut out = Vec::new();
+            each_run_mut(&mut eq, &mut |r| out.extend(r.text.chars().map(|c| (c, r.sty))));
+            out
+        }
+        for text in ["x", "Γ", "xΓ"] {
+            let mut eq: Arg = vec![MNode::Run(MRun::new(text))];
+            let before = chars(&eq);
+            set_bold_all(&mut eq, true);
+            for (c, sty) in chars(&eq) {
+                assert!(matches!(sty, Some(MSty::Bold | MSty::BoldItalic)), "{text}: {c} is bold");
+                assert_eq!(sty == Some(MSty::BoldItalic), c == 'x', "{text}: {c} keeps its slant");
+            }
+            set_bold_all(&mut eq, false);
+            assert_eq!(chars(&eq), before, "{text}");
+        }
     }
 
     #[test]
