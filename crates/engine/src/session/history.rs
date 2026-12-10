@@ -17,7 +17,7 @@ impl Session {
             sel: self.sel.clone(),
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
-            math_bold: self.math.as_ref().and_then(|m| m.bold),
+            math_bold: self.math.as_ref().and_then(|m| Some((m.at.clone(), m.bold?))),
             column: self.column.clone(),
         }));
         if self.history.len() > MAX_UNDO {
@@ -44,7 +44,7 @@ impl Session {
             sel,
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
-            math_bold: self.math.as_ref().and_then(|m| m.bold),
+            math_bold: self.math.as_ref().and_then(|m| Some((m.at.clone(), m.bold?))),
             column: None,
         }));
         if self.history.len() > MAX_UNDO {
@@ -286,9 +286,12 @@ impl Session {
     }
 
     /// Put back the bold waiting at the math caret from an undo step, returning the one it
-    /// replaces. Outside an equation there is none.
-    fn swap_math_bold(&mut self, bold: Option<bool>) -> Option<bool> {
-        self.math.as_mut().and_then(|m| std::mem::replace(&mut m.bold, bold))
+    /// replaces. Outside an equation there is none, and bold waiting in another equation does
+    /// not carry over to the one being edited now.
+    fn swap_math_bold(&mut self, bold: Option<(Pos, bool)>) -> Option<(Pos, bool)> {
+        let m = self.math.as_mut()?;
+        let bold = bold.filter(|(at, _)| *at == m.at).map(|(_, b)| b);
+        Some((m.at.clone(), std::mem::replace(&mut m.bold, bold)?))
     }
 
     /// An equation's editing session cannot ride across Undo/Redo: the equation tree, or the

@@ -196,6 +196,13 @@ fn check_nesting(before: &[MNode], after: &[MNode], at: &Pos) -> Result<(), CmdE
 /// The logical before-state is captured *after* lazy `nodes` materialization: an imported
 /// equation that only gets normalized is a state change, never an IME content change.
 fn with_eq<R>(s: &mut Session, at: &Pos, f: impl FnOnce(&mut Math, &mut bool) -> R) -> Result<(R, EquationEffect), CmdError> {
+    edit_eq(s, at, false, f)
+}
+
+/// [`with_eq`]; `restyle`: `f` only changes the runs' properties, never the tree's shape, so an
+/// equation already deeper than the nesting limit may take it (the limit still holds for one
+/// first built from its linear text).
+fn edit_eq<R>(s: &mut Session, at: &Pos, restyle: bool, f: impl FnOnce(&mut Math, &mut bool) -> R) -> Result<(R, EquationEffect), CmdError> {
     let para = s.doc.para_mut(at.story, &at.path)?;
     let Some(InlineObject::Equation { linear, display, math }) = para.object_at_mut(at.off) else {
         return Err(CmdError::Failed("no equation there".into()));
@@ -217,7 +224,7 @@ fn with_eq<R>(s: &mut Session, at: &Pos, f: impl FnOnce(&mut Math, &mut bool) ->
     let omml_before_nonempty = !math.omml.is_empty();
     let r = f(&mut candidate, &mut next_display);
     // Materializing cached linear text alone deepens nothing: check only a changed tree.
-    if candidate.nodes != *nodes_before {
+    if candidate.nodes != *nodes_before && !(restyle && !normalized) {
         check_nesting(nodes_before, &candidate.nodes, at)?;
     }
     let new_linear = if candidate.linear { plain(&candidate.nodes) } else { to_linear(&candidate.nodes) };
@@ -502,16 +509,11 @@ pub(super) fn bold_at_caret(s: &mut Session, v: &Value) -> CmdResult {
     result(s)
 }
 
-/// Whether what is typed next at the math caret is bold: the bold waiting there, or else the
-/// run before the caret's. Bold's button shows it.
+/// Whether what is typed next at the math caret is bold: the bold waiting there, or else that
+/// of the run the typing continues. Bold's button shows it.
 pub(crate) fn bold_shown(s: &Session, m: &MathEdit) -> bool {
-    m.bold.unwrap_or_else(|| nodes_of(s, &m.at).is_some_and(|n| bold_before(&n, &m.pos)))
-}
-
-/// Whether the run holding the unit before `pos` is bold.
-fn bold_before(nodes: &Arg, pos: &MathPos) -> bool {
-    let Some(a) = me::arg_at(nodes, &pos.path) else { return false };
-    (0..a.len()).rev().find(|&i| me::node_start(a, i) < pos.off).is_some_and(|i| matches!(a.get(i), Some(MNode::Run(r)) if me::is_bold(r)))
+    let style = TypeStyle { nor: s.math_normal_text, bold: m.bold };
+    nodes_of(s, &m.at).map_or(m.bold == Some(true), |n| me::typing_bold(&n, &m.pos, style))
 }
 
 /// Make every equation the selection holds bold or not, all its runs, as Word does when a
@@ -533,7 +535,7 @@ pub(super) fn bold_selected_equations(s: &mut Session, on: bool) -> Result<(), C
         }
     }
     for pos in at {
-        with_eq(s, &pos, |math, _| me::each_run_mut(&mut math.nodes, &mut |r| me::set_bold(r, on)))?;
+        edit_eq(s, &pos, true, |math, _| me::each_run_mut(&mut math.nodes, &mut |r| me::set_bold(r, on)))?;
     }
     Ok(())
 }

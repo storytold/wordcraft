@@ -1152,3 +1152,60 @@ fn bold_math_stays_bold_through_build_up() {
     let runs = runs_bold(&s.doc, &at);
     assert!(runs.len() >= 2 && runs.iter().all(|r| r.1), "{runs:?}");
 }
+
+/// #10462: Bold's button shows the bold the next character takes, also where typing joins the
+/// bold run after the caret.
+#[test]
+fn bold_state_shows_the_run_typing_joins() {
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "x"})).unwrap();
+    s.run("equation.move", &json!({"dir": "left"})).unwrap();
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["bold"], true, "typing here joins the bold x");
+}
+
+/// #10462: Bold on a selection takes in an equation already nested deeper than editing allows:
+/// it changes no structure.
+#[test]
+fn bold_on_a_selection_takes_in_a_deep_equation() {
+    let mut s = session();
+    for _ in 0..31 {
+        s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).unwrap();
+    }
+    s.run("equation.type", &json!({"text": "x"})).unwrap();
+    let m = s.math.clone().unwrap();
+    let Some(InlineObject::Equation { math, .. }) = s.doc.para_mut(m.at.story, &m.at.path).unwrap().object_at_mut(m.at.off) else { panic!() };
+    me::insert_nodes(&mut math.nodes, &m.pos, parse_linear("⬚/⬚"));
+    assert!(check_nesting(&[], &math.nodes, &m.at).is_err());
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("select.all", &json!({})).unwrap();
+    s.run("format.bold", &json!({"value": true})).unwrap();
+    let runs = runs_bold(&s.doc, &m.at);
+    assert!(runs.iter().any(|r| r.0 == "x") && runs.iter().all(|r| r.1), "{runs:?}");
+}
+
+/// #10462: Undo puts bold waiting at the math caret back only in the equation it was set in.
+#[test]
+fn undo_keeps_waiting_bold_in_its_own_equation() {
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear": "a"})).unwrap();
+    let a = s.math.clone().unwrap().at;
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " and "})).unwrap();
+    s.run("insert.equation", &json!({"linear": "b"})).unwrap();
+    let b = s.math.clone().unwrap().at;
+    s.run("equation.exit", &json!({})).unwrap();
+    s.sel = Selection::caret(a);
+    s.run("equation.edit", &json!({})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "x"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    s.sel = Selection::caret(b.clone());
+    s.run("equation.edit", &json!({})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.math.as_ref().map(|m| &m.at), Some(&b), "still editing the second equation");
+    s.run("equation.type", &json!({"text": "y"})).unwrap();
+    let runs = runs_bold(&s.doc, &b);
+    assert!(runs.iter().any(|r| r.0.contains('y')) && runs.iter().all(|r| !r.1), "{runs:?}");
+}

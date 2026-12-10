@@ -43,16 +43,38 @@ pub fn is_bold(r: &MRun) -> bool {
 
 /// Set a math run bold or not, keeping its italic as it was. A run in the math default style
 /// (letters italic) becomes bold italic (`m:sty` `bi`, as Word writes it) and goes back to the
-/// default; normal text is upright unless it says italic.
+/// default, unless the default would set some of it upright (a capital Greek letter): then it
+/// stays italic. Normal text is upright unless it says italic.
 pub fn set_bold(r: &mut MRun, on: bool) {
-    r.sty = match (r.sty, on, r.nor) {
-        (Some(MSty::Plain), true, _) | (None, true, true) => Some(MSty::Bold),
-        (None | Some(MSty::Italic), true, _) => Some(MSty::BoldItalic),
-        (Some(MSty::Bold), false, _) => Some(MSty::Plain),
-        (Some(MSty::BoldItalic), false, true) => Some(MSty::Italic),
-        (Some(MSty::BoldItalic), false, false) => None,
-        (sty, _, _) => sty,
+    let default_italic = !r.nor && !r.lit && r.scr == MScr::Roman && !r.text.chars().any(|c| ('\u{391}'..='\u{3A9}').contains(&c));
+    r.sty = match (r.sty, on) {
+        (Some(MSty::Plain), true) => Some(MSty::Bold),
+        (None, true) if r.nor => Some(MSty::Bold),
+        (None | Some(MSty::Italic), true) => Some(MSty::BoldItalic),
+        (Some(MSty::Bold), false) => Some(MSty::Plain),
+        (Some(MSty::BoldItalic), false) if default_italic => None,
+        (Some(MSty::BoldItalic), false) => Some(MSty::Italic),
+        (sty, _) => sty,
     };
+}
+
+/// Whether text typed at `pos` in `style` goes into a bold run: the run [`insert_text`] adds it
+/// to (with `style.bold` unset, the one it continues).
+pub fn typing_bold(root: &Arg, pos: &MathPos, style: TypeStyle) -> bool {
+    if let Some(b) = style.bold {
+        return b;
+    }
+    let pos = clamp(root, pos);
+    let Some(a) = arg_at(root, &pos.path) else { return false };
+    let run = |i: usize| match a.get(i) {
+        Some(MNode::Run(r)) if compatible(r, style) => Some(r),
+        _ => None,
+    };
+    let r = match locate(a, pos.off) {
+        Loc::Inside(i, _) => run(i),
+        Loc::Before(i) => i.checked_sub(1).and_then(run).or_else(|| run(i)),
+    };
+    r.is_some_and(is_bold)
 }
 
 /// Units in an argument.
@@ -869,28 +891,70 @@ fn plain(n: &MNode) -> bool {
     }
 }
 
-/// Whether a node's runs are all bold (`Some(true)`), none of them (`Some(false)`), or some
-/// (`None`). A node with no runs counts as not bold.
-fn bold_state(n: &MNode) -> Option<bool> {
-    fn go(n: &MNode, seen: &mut [bool; 2], depth: usize) {
-        if depth > MAX_DEPTH {
-            return;
-        }
+/// Each character of the runs in `a`, in reading order, with whether it is bold.
+fn bold_chars(a: &[MNode], out: &mut Vec<(char, bool)>, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    for n in a {
         if let MNode::Run(r) = n {
-            seen[usize::from(is_bold(r))] = true;
+            out.extend(r.text.chars().map(|c| (c, is_bold(r))));
         }
-        for c in 0..child_count(n) {
-            for m in child(n, c).into_iter().flatten() {
-                go(m, seen, depth + 1);
+        for c in nav_children(n) {
+            if let Some(ch) = child(n, c) {
+                bold_chars(ch, out, depth + 1);
             }
         }
     }
-    let mut seen = [false; 2];
-    go(n, &mut seen, 0);
-    match seen {
-        [true, true] => None,
-        [_, b] => Some(b),
+}
+
+/// Set the runs of `a`, built up from the characters `src` (from `*i` on), bold as the
+/// characters they came from were, splitting a run built from bold and plain text. False when
+/// a character is not found in `src`.
+fn restyle_bold(a: &mut Arg, src: &[(char, bool)], i: &mut usize, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
     }
+    let mut out = Vec::with_capacity(a.len());
+    for mut n in std::mem::take(a) {
+        let MNode::Run(r) = &n else {
+            for c in nav_children(&n) {
+                if !child_mut(&mut n, c).is_some_and(|ch| restyle_bold(ch, src, i, depth + 1)) {
+                    return false;
+                }
+            }
+            out.push(n);
+            continue;
+        };
+        if r.text.is_empty() {
+            out.push(n);
+            continue;
+        }
+        let mut part: Option<(MRun, bool)> = None;
+        for c in r.text.chars() {
+            let Some(k) = src.get(*i..).and_then(|s| s.iter().position(|&(sc, _)| sc == c)) else { return false };
+            let b = src.get(*i + k).is_some_and(|&(_, b)| b);
+            *i += k + 1;
+            match part.as_mut() {
+                Some((p, pb)) if *pb == b => p.text.push(c),
+                _ => {
+                    if let Some((p, _)) = part.take() {
+                        out.push(MNode::Run(p));
+                    }
+                    let mut p = MRun { text: c.to_string(), ..r.clone() };
+                    if b {
+                        set_bold(&mut p, true);
+                    }
+                    part = Some((p, b));
+                }
+            }
+        }
+        if let Some((p, _)) = part {
+            out.push(MNode::Run(p));
+        }
+    }
+    *a = out;
+    true
 }
 
 /// Unclosed brackets (still being typed) or LaTeX braces.
@@ -912,10 +976,7 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     let a = arg_at_mut(root, &pos.path)?;
     let at = split_at(a, pos.off);
     // Rewrite from after the last formatted run (its formatting would be lost) to the caret.
-    // Bold is kept: the text rewritten is all bold or all not, as the text before the caret is,
-    // and what it builds takes that bold.
-    let bold = at.checked_sub(1).and_then(|k| a.get(k)).is_some_and(|n| bold_state(n) == Some(true));
-    let start = a.get(..at)?.iter().rposition(|n| !plain(n) || bold_state(n).is_some_and(|b| b != bold)).map(|k| k + 1).unwrap_or(0);
+    let start = a.get(..at)?.iter().rposition(|n| !plain(n)).map(|k| k + 1).unwrap_or(0);
     let region: Arg = a.get(start..at)?.to_vec();
     if region.is_empty() {
         tidy(root);
@@ -934,8 +995,15 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     {
         built = rows.first().cloned().unwrap_or_default();
     }
-    if bold {
+    // Bold is kept: what is built takes the bold of the characters it was typed as. Bold and
+    // plain text that can't be matched up that way is left as typed rather than lose its bold.
+    let mut src = Vec::new();
+    bold_chars(&region, &mut src, 0);
+    if !src.is_empty() && src.iter().all(|&(_, b)| b) {
         each_run_mut(&mut built, &mut |r| set_bold(r, true));
+    } else if src.iter().any(|&(_, b)| b) && !restyle_bold(&mut built, &src, &mut 0, 0) {
+        tidy(root);
+        return None;
     }
     let built = merge_runs(built);
     let unchanged = merge_runs(region.clone()) == built;
@@ -1412,5 +1480,56 @@ mod tests {
             }
         }
         assert_eq!(p, MathPos::default());
+    }
+
+    /// Each run with whether it is bold, in reading order.
+    fn bold_runs(eq: &Arg) -> Vec<(String, bool)> {
+        let mut eq = eq.clone();
+        let mut out = Vec::new();
+        each_run_mut(&mut eq, &mut |r| out.push((r.text.clone(), is_bold(r))));
+        out
+    }
+
+    #[test]
+    fn bold_off_keeps_an_explicit_italic() {
+        // #10462: an italic capital Greek letter (upright by default) stays italic.
+        let mut r = MRun { sty: Some(MSty::Italic), ..MRun::new("Γ") };
+        set_bold(&mut r, true);
+        set_bold(&mut r, false);
+        assert_eq!(r.sty, Some(MSty::Italic));
+        let mut r = MRun::new("x");
+        set_bold(&mut r, true);
+        set_bold(&mut r, false);
+        assert_eq!(r.sty, None, "the math default comes back");
+    }
+
+    #[test]
+    fn build_up_keeps_bold_and_plain_operands_together() {
+        // #10462: `a`, then Bold, then `/b`: one fraction a/b, its denominator bold.
+        let mut eq: Arg = Vec::new();
+        let p = insert_text(&mut eq, &MathPos::default(), "a", TypeStyle::default());
+        let p = insert_text(&mut eq, &p, "/b", TypeStyle { bold: Some(true), ..Default::default() });
+        build_up(&mut eq, &p, false).unwrap();
+        assert!(matches!(eq.as_slice(), [MNode::Frac { .. }]), "{eq:#?}");
+        assert_eq!(bold_runs(&eq), vec![("a".to_string(), false), ("b".to_string(), true)]);
+        // A fraction with bold in it keeps it when typing after it builds up.
+        let p = insert_text(&mut eq, &MathPos::new(vec![], 1), "+c/d", TypeStyle::default());
+        build_up(&mut eq, &p, false).unwrap();
+        assert!(eq.iter().filter(|n| matches!(n, MNode::Frac { .. })).count() == 2, "{eq:#?}");
+        assert!(bold_runs(&eq).iter().any(|r| r == &("b".to_string(), true)), "{:?}", bold_runs(&eq));
+        assert!(bold_runs(&eq).iter().any(|r| r.0.contains('d') && !r.1));
+    }
+
+    #[test]
+    fn typing_bold_follows_the_run_typing_joins() {
+        // #10462: before a bold run at the start, typing joins it.
+        let mut eq: Arg = Vec::new();
+        let p = insert_text(&mut eq, &MathPos::default(), "x", TypeStyle { bold: Some(true), ..Default::default() });
+        let home = MathPos::default();
+        assert!(typing_bold(&eq, &home, TypeStyle::default()));
+        let p2 = insert_text(&mut eq, &home, "y", TypeStyle::default());
+        assert!(bold_runs(&eq).iter().all(|r| r.1), "{:?}", bold_runs(&eq));
+        assert!(typing_bold(&eq, &p2, TypeStyle::default()) && typing_bold(&eq, &p, TypeStyle::default()));
+        assert!(!typing_bold(&eq, &home, TypeStyle { bold: Some(false), ..Default::default() }));
     }
 }
