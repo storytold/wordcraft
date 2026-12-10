@@ -7,7 +7,6 @@ use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
 use craft::ui::pickers::Select;
 use egui::{Align2, Color32, CornerRadius, Key, Modifiers, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::json;
-use wordcraft_doc::PartKind;
 use wordcraft_doc::props::Align;
 use wordcraft_engine::cmd::references::note_separator_state;
 use wordcraft_engine::doc::StoryRef;
@@ -18,9 +17,7 @@ use crate::WordApp;
 
 /// Whether the Draft/Outline Notes pane should be shown in the current view.
 pub(crate) fn is_open(app: &WordApp) -> bool {
-    app.session.view.notes_pane
-        && !app.session.view.read_mode
-        && matches!(app.session.view.mode, ViewMode::Draft | ViewMode::Outline)
+    app.session.view.notes_pane && !app.session.view.read_mode && matches!(app.session.view.mode, ViewMode::Draft | ViewMode::Outline)
 }
 
 /// Draw the Notes pane at the bottom of the document area when open in Draft/Outline view.
@@ -33,82 +30,76 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
         handle_separator_keys(app, ui, endnote, slot);
     }
 
-    egui::Panel::bottom("notes_pane")
-        .resizable(true)
-        .default_size(150.0)
-        .min_size(96.0)
-        .show(ui, |ui| {
-            let mut view = app.session.view.notes_pane_view;
-            ui.horizontal(|ui| {
-                ui.label(tl!("Notes:"));
-                let entries = [
-                    Entry::new(NotesPaneView::AllFootnotes, tl!("All Footnotes").to_string()),
-                    Entry::new(NotesPaneView::FootnoteSeparator, tl!("Footnote Separator").to_string()),
-                    Entry::new(NotesPaneView::FootnoteContinuationSeparator, tl!("Footnote Continuation Separator").to_string()),
-                    Entry::new(NotesPaneView::FootnoteContinuationNotice, tl!("Footnote Continuation Notice").to_string()),
-                    Entry::new(NotesPaneView::AllEndnotes, tl!("All Endnotes").to_string()),
-                    Entry::new(NotesPaneView::EndnoteSeparator, tl!("Endnote Separator").to_string()),
-                    Entry::new(NotesPaneView::EndnoteContinuationSeparator, tl!("Endnote Continuation Separator").to_string()),
-                    Entry::new(NotesPaneView::EndnoteContinuationNotice, tl!("Endnote Continuation Notice").to_string()),
-                ];
-                if let Some(&picked) = Select::new(tl!("Notes").to_string(), Bind::bound(&mut view), &entries).show(ui).value()
-                    && picked != app.session.view.notes_pane_view
-                {
-                    let _ = app.run("references.notes", json!({"view": picked.name()}));
-                }
-
-                if let Some((endnote, slot)) = app.session.view.notes_pane_view.separator_slot() {
-                    ui.separator();
-                    let kind = if endnote { "endnote" } else { "footnote" };
-                    let (custom, align, rtl) = note_separator_state(&app.session.doc, endnote, slot);
-                    let visual = align.unwrap_or(if rtl { Align::Right } else { Align::Left });
-
-                    if Button::new(tl!("Left")).selected(visual == Align::Left).show(ui).clicked() {
-                        let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "rtl": false}));
-                    }
-                    if Button::new(tl!("Center")).selected(visual == Align::Center).show(ui).clicked() {
-                        let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "align": "center"}));
-                    }
-                    if Button::new(tl!("Right")).selected(visual == Align::Right).show(ui).clicked() {
-                        let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "rtl": true}));
-                    }
-                    if Button::new(tl!("Reset")).enabled(custom).show(ui).clicked() {
-                        let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "reset": true}));
-                    }
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if Button::new(tl!("Close")).show(ui).clicked() {
-                        let _ = app.run("references.notes", json!({"open": false}));
-                    }
-                });
-            });
-
-            ui.separator();
-
-            match app.session.view.notes_pane_view.separator_slot() {
-                Some((endnote, slot)) => show_separator_preview(app, ui, endnote, slot),
-                None => show_notes_list(app, ui, app.session.view.notes_pane_view == NotesPaneView::AllEndnotes),
+    egui::Panel::bottom("notes_pane").resizable(true).default_size(150.0).min_size(96.0).show(ui, |ui| {
+        let mut view = app.session.view.notes_pane_view;
+        ui.horizontal(|ui| {
+            ui.label(tl!("Notes:"));
+            let entries = [
+                Entry::new(NotesPaneView::AllFootnotes, tl!("All Footnotes").to_string()),
+                Entry::new(NotesPaneView::FootnoteSeparator, tl!("Footnote Separator").to_string()),
+                Entry::new(NotesPaneView::FootnoteContinuationSeparator, tl!("Footnote Continuation Separator").to_string()),
+                Entry::new(NotesPaneView::FootnoteContinuationNotice, tl!("Footnote Continuation Notice").to_string()),
+                Entry::new(NotesPaneView::AllEndnotes, tl!("All Endnotes").to_string()),
+                Entry::new(NotesPaneView::EndnoteSeparator, tl!("Endnote Separator").to_string()),
+                Entry::new(NotesPaneView::EndnoteContinuationSeparator, tl!("Endnote Continuation Separator").to_string()),
+                Entry::new(NotesPaneView::EndnoteContinuationNotice, tl!("Endnote Continuation Notice").to_string()),
+            ];
+            if let Some(&picked) = Select::new(tl!("Notes").to_string(), Bind::bound(&mut view), &entries).show(ui).value()
+                && picked != app.session.view.notes_pane_view
+            {
+                let _ = app.run("references.notes", json!({"view": picked.name()}));
             }
+
+            if let Some((endnote, slot)) = app.session.view.notes_pane_view.separator_slot() {
+                ui.separator();
+                let kind = if endnote { "endnote" } else { "footnote" };
+                let (custom, align, rtl) = note_separator_state(&app.session.doc, endnote, slot);
+                let visual = align.unwrap_or(if rtl { Align::Right } else { Align::Left });
+
+                if Button::new(tl!("Left")).selected(visual == Align::Left).show(ui).clicked() {
+                    let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "align": "left", "rtl": false}));
+                }
+                if Button::new(tl!("Center")).selected(visual == Align::Center).show(ui).clicked() {
+                    let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "align": "center"}));
+                }
+                if Button::new(tl!("Right")).selected(visual == Align::Right).show(ui).clicked() {
+                    let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "align": "right", "rtl": true}));
+                }
+                if Button::new(tl!("Reset")).enabled(custom).show(ui).clicked() {
+                    let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "reset": true}));
+                }
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if Button::new(tl!("Close")).show(ui).clicked() {
+                    let _ = app.run("references.notes", json!({"open": false}));
+                }
+            });
         });
+
+        ui.separator();
+
+        match app.session.view.notes_pane_view.separator_slot() {
+            Some((endnote, slot)) => show_separator_preview(app, ui, endnote, slot),
+            None => show_notes_list(app, ui, app.session.view.notes_pane_view == NotesPaneView::AllEndnotes),
+        }
+    });
 }
 
 fn handle_separator_keys(app: &mut WordApp, ui: &mut Ui, endnote: bool, slot: NoteSeparatorSlot) {
     let kind = if endnote { "endnote" } else { "footnote" };
     let move_left = ui.input_mut(|i| {
-        i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::ArrowLeft)
-            || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowLeft)
+        i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::ArrowLeft) || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowLeft)
     });
     if move_left {
-        let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "rtl": false}));
+        let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "align": "left", "rtl": false}));
         return;
     }
     let move_right = ui.input_mut(|i| {
-        i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::ArrowRight)
-            || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowRight)
+        i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::ArrowRight) || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowRight)
     });
     if move_right {
-        let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "rtl": true}));
+        let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "align": "right", "rtl": true}));
     }
 }
 
@@ -130,11 +121,7 @@ fn show_separator_preview(app: &WordApp, ui: &mut Ui, endnote: bool, slot: NoteS
 
         match slot {
             NoteSeparatorSlot::Separator | NoteSeparatorSlot::ContinuationSeparator => {
-                let line_w = if slot == NoteSeparatorSlot::ContinuationSeparator {
-                    inner_w
-                } else {
-                    (inner_w * 0.32).clamp(48.0, 180.0)
-                };
+                let line_w = if slot == NoteSeparatorSlot::ContinuationSeparator { inner_w } else { (inner_w * 0.32).clamp(48.0, 180.0) };
                 let x0 = match visual {
                     Align::Center => rect.center().x - line_w * 0.5,
                     Align::Right => rect.right() - pad - line_w,
@@ -167,15 +154,9 @@ fn show_separator_preview(app: &WordApp, ui: &mut Ui, endnote: bool, slot: NoteS
 }
 
 fn show_notes_list(app: &WordApp, ui: &mut Ui, endnotes: bool) {
-    let want = if endnotes { PartKind::Endnote } else { PartKind::Footnote };
-    let notes: Vec<(usize, String)> = app
-        .session
-        .doc
-        .parts
-        .iter()
-        .filter(|(_, p)| p.kind == want)
-        .enumerate()
-        .map(|(idx, (id, _))| (idx + 1, app.session.doc.plain_text(StoryRef::Part(*id))))
+    let notes: Vec<(String, String)> = wordcraft_layout::note_labels(&app.session.doc, endnotes)
+        .into_iter()
+        .map(|(id, label)| (label, app.session.doc.plain_text(StoryRef::Part(id))))
         .collect();
 
     if notes.is_empty() {
@@ -185,9 +166,9 @@ fn show_notes_list(app: &WordApp, ui: &mut Ui, endnotes: bool) {
     }
 
     egui::ScrollArea::vertical().show(ui, |ui| {
-        for (num, text) in notes {
+        for (label, text) in notes {
             ui.horizontal(|ui| {
-                ui.strong(format!("{num}."));
+                ui.strong(format!("{label}."));
                 ui.label(text);
             });
         }
@@ -246,5 +227,42 @@ mod tests {
 
         app.run("view.printLayout", json!({})).unwrap();
         assert!(!is_open(&app), "leaving Draft closes the Notes pane");
+    }
+
+    #[test]
+    fn center_then_arrow_shortcuts_replace_center_and_note_labels_follow_reading_order() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("First. Second.")), Services::default());
+        app.run("view.draft", json!({})).unwrap();
+        app.run("references.notes", json!({"view": "footnoteSeparator"})).unwrap();
+        app.run("references.noteSeparator", json!({"kind": "footnote", "slot": "separator", "align": "center"})).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key: Key::ArrowLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL | Modifiers::SHIFT,
+        });
+        let mut out = ctx.run_ui(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(&mut app, ui));
+        });
+        out.textures_delta.clear();
+        let (_, align, rtl) = note_separator_state(&app.session.doc, false, NoteSeparatorSlot::Separator);
+        assert_eq!(align, Some(Align::Left));
+        assert!(!rtl);
+
+        // Insert endnote at end first, then at start: reading order must put the start note first as "i", then "ii".
+        app.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 14));
+        app.run("references.endnote", json!({"text": "Later in doc"})).unwrap();
+        app.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 5));
+        app.run("references.endnote", json!({"text": "Earlier in doc"})).unwrap();
+        let labels = wordcraft_layout::note_labels(&app.session.doc, true);
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels[0].1, "i");
+        assert_eq!(labels[1].1, "ii");
+        assert!(app.session.doc.plain_text(StoryRef::Part(labels[0].0)).contains("Earlier in doc"));
+        assert!(app.session.doc.plain_text(StoryRef::Part(labels[1].0)).contains("Later in doc"));
     }
 }

@@ -85,7 +85,8 @@ pub fn specs() -> Vec<CommandSpec> {
         .key(super::non_mac("Alt+Shift+> / Alt+Shift+."))
         .pure(),
         CommandSpec::new("references.notes", "Show Notes", "References › Footnotes", show_notes)
-            .params(r#"{"open"?: bool, "view"?: "allFootnotes|footnoteSeparator|footnoteContinuationSeparator|footnoteContinuationNotice|allEndnotes|endnoteSeparator|endnoteContinuationSeparator|endnoteContinuationNotice"}"#),
+            .params(r#"{"open"?: bool, "view"?: "allFootnotes|footnoteSeparator|footnoteContinuationSeparator|footnoteContinuationNotice|allEndnotes|endnoteSeparator|endnoteContinuationSeparator|endnoteContinuationNotice"}"#)
+            .pure(),
         CommandSpec::new("references.noteSeparator", "Note Separator", "References › Footnotes", edit_note_separator)
             .params(r#"{"kind"?: "footnote|endnote", "slot"?: "separator|continuationSeparator|continuationNotice", "align"?: "left|center|right", "rtl"?: bool, "reset"?: bool}"#),
         CommandSpec::new("references.caption", "Insert Caption", "References › Captions", caption)
@@ -214,6 +215,14 @@ fn edit_note_separator(s: &mut Session, v: &Value) -> CmdResult {
         Some(other) => return Err(CmdError::Params(format!("unknown alignment `{other}`"))),
     };
     let rtl = p::bool(v, "rtl");
+    let existing = separator_slot_ref(if endnote { &s.doc.endnote_separators } else { &s.doc.footnote_separators }, slot);
+    if existing.is_some_and(|b| b.first().is_some_and(|first| first.as_para().is_none())) {
+        return Err(CmdError::Failed(format!(
+            "cannot align {} {}: first block is not a paragraph",
+            if endnote { "endnote" } else { "footnote" },
+            slot.name()
+        )));
+    }
     let blocks = separator_slot_mut(separator_group_mut(&mut s.doc, endnote), slot).get_or_insert_with(|| default_separator_blocks(slot));
     if blocks.is_empty() {
         *blocks = default_separator_blocks(slot);
@@ -290,6 +299,26 @@ mod note_separator_tests {
         assert!(
             (back_x0 - left_x0).abs() < 1.0 && (back_x1 - left_x1).abs() < 1.0,
             "expected separator back on left ({left_x0}..{left_x1}), got ({back_x0}..{back_x1})"
+        );
+    }
+
+    #[test]
+    fn show_notes_is_pure_and_table_separator_returns_error() {
+        let specs = specs();
+        let notes_spec = specs.iter().find(|s| s.id == "references.notes").unwrap();
+        let sep_spec = specs.iter().find(|s| s.id == "references.noteSeparator").unwrap();
+        assert!(!notes_spec.mutates, "references.notes should be pure");
+        assert!(sep_spec.mutates, "references.noteSeparator should remain mutating");
+
+        let mut doc = Document::from_text("Body.");
+        let table = wordcraft_doc::Table::new(1, 1, 100.0);
+        doc.footnote_separators.separator = Some(vec![std::sync::Arc::new(Block::Table(table))]);
+        let mut s = Session::new(doc);
+        let err = s.run("references.noteSeparator", &json!({"kind": "footnote", "slot": "separator", "align": "center"})).unwrap_err();
+        assert!(err.to_string().contains("not a paragraph"), "unexpected error: {err}");
+        assert!(
+            matches!(s.doc.footnote_separators.separator.as_deref(), Some([b]) if b.as_table().is_some()),
+            "table-first separator should not be replaced"
         );
     }
 }
