@@ -195,9 +195,6 @@ pub struct CanvasState {
     /// Highlighter mode is on with this colour (`ui.highlighter`): text selected with the
     /// pointer is highlighted, as in Word, until the button is clicked again or Esc (#6461).
     pub highlighter: Option<String>,
-    /// The selection when the page's current press began: in highlighter mode the release
-    /// highlights only a selection that press made or changed.
-    pub(crate) press_sel: Option<wordcraft_engine::Selection>,
     pub open_url: Option<String>,
     /// The page being looked at (0-based), for the status bar (#3880): the caret's page while the
     /// caret is on screen, else the page at the top of the window. None until the canvas is drawn.
@@ -481,7 +478,6 @@ impl Default for CanvasState {
             last_font_color: "C00000".into(),
             last_shading: "FFF2CC".into(),
             highlighter: None,
-            press_sel: None,
             open_url: None,
             viewed_page: None,
             ime_preedit: String::new(),

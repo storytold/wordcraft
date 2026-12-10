@@ -52,17 +52,16 @@ impl CanvasState {
 
 /// Paint the selection with the Format Painter's formatting, when it is armed and something is
 /// selected.
-fn apply_format_painter(app: &mut WordApp) {
+fn apply_format_painter(app: &mut WordApp, selected: bool) {
     if app.session.painter.is_some() {
         let _ = app.run("edit.pasteFormat", json!({}));
     }
-    // Highlighter mode highlights what the pointer selected and stays on, as in Word (#6461): only
-    // a selection this press and release made or changed, so a click that leaves an earlier
+    // Highlighter mode highlights what the pointer selected and stays on, as in Word (#6461):
+    // only when this press and release ran a text selection, so a click that leaves an earlier
     // selection alone (one in the header or footer band) highlights nothing.
-    let pressed_from = app.canvas.press_sel.take();
-    if let Some(color) = app.canvas.highlighter.clone()
+    if selected
+        && let Some(color) = app.canvas.highlighter.clone()
         && !app.session.sel.is_collapsed()
-        && pressed_from.as_ref() != Some(&app.session.sel)
     {
         let _ = app.run("format.highlight", json!({"color": color}));
     }
@@ -264,7 +263,6 @@ impl CanvasTool for PageTextTool<'_> {
         }
         let hf_zone = self.hf_zone(page, y);
         let hf_enter = enters_header_footer(self.app, story, hf_zone);
-        self.app.canvas.press_sel = Some(self.app.session.sel.clone());
         handle_primary_press(self.app, &pp, mods, hf_zone, hf_enter);
         // A press in the header or footer band keeps the gesture: its release decides a double-click there
         // (`handle_completed_click` enters the header or footer), and a tool that is done gets no release.
@@ -298,6 +296,7 @@ impl CanvasTool for PageTextTool<'_> {
                 return;
             }
         }
+        let selected = self.app.canvas.dragging;
         if let Some((page, x, y, clicks)) = self.pointer_at(pointer.pos, pointer.clicks) {
             let story = self.app.session.sel.focus.story;
             let pp = PagePointer { layout: &layout, page, x, y, story, clicks };
@@ -312,7 +311,7 @@ impl CanvasTool for PageTextTool<'_> {
         self.app.canvas.dragging = false;
         self.app.canvas.column_drag = None;
         self.app.canvas.unit_drag = None;
-        apply_format_painter(self.app);
+        apply_format_painter(self.app, selected);
     }
 
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
@@ -439,6 +438,7 @@ fn handle_primary_press(
     hf_enter: bool,
 ) -> bool {
     let PagePointer { layout, page, x, y, story, clicks, .. } = *pointer;
+    app.canvas.dragging = false;
     app.canvas.unit_drag = None;
     if clicks <= 1 {
         app.canvas.hf_press_switched = false;
@@ -595,11 +595,12 @@ fn handle_completed_click(app: &mut WordApp, pointer: &PagePointer<'_>) -> bool 
     let PagePointer { layout, page, x, y, story, clicks, .. } = *pointer;
     let released_clicks = if clicks >= 2 { clicks } else { 0 };
     if released_clicks > 0 && app.canvas.unit_drag.as_ref().is_some_and(|d| d.clicks == released_clicks) {
+        let selected = app.canvas.dragging;
         app.canvas.unit_drag = None;
         app.canvas.dragging = false;
         // Double-clicking a word (or triple-clicking a paragraph) with the Format Painter armed
         // paints it, as dragging across it does (#4410).
-        apply_format_painter(app);
+        apply_format_painter(app, selected);
         return true;
     }
     // Double-click in the header/footer area edits it (creating it when the page has none, #960);

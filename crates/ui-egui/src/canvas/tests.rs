@@ -960,6 +960,77 @@ fn the_highlight_button_turns_highlighter_mode_on_and_off() {
     assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), text);
 }
 
+/// #6461: in highlighter mode, clicking the header band leaves an earlier body selection plain,
+/// while dragging across that same selection highlights it.
+#[test]
+fn highlighter_highlights_same_range_drag_and_ignores_header_band_click() {
+    use egui::{Event, PointerButton};
+    use wordcraft_doc::props::Highlight;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let text = "Alpha Beta";
+    a.run("text.insert", json!({"text": text})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    h.state_mut().run("select.text", json!({"text": "Beta"})).unwrap();
+    h.state_mut().run("ui.highlighter", json!({"value": true})).unwrap();
+    h.app_frame();
+
+    let hl = |h: &egui_kittest::Harness<'_, WordApp>, off: usize| {
+        h.state().session.doc.para_at(&Pos::body(0, 0)).expect("paragraph").props_of_char(off).highlight
+    };
+    assert!(!h.state().session.sel.is_collapsed());
+    assert_eq!(hl(&h, "Alpha ".len()), None);
+
+    // Single-clicking the header band keeps the body selection intact and does not highlight it.
+    let page = h.state_mut().session.layout().pages[0].clone();
+    let (x, top) = (page.body.x + 20.0, page.body.y / 2.0);
+    assert!(h.state_mut().session.layout().header_footer_zone(0, top).is_some());
+    let header = page_to_screen(h.state_mut(), 0, x, top).expect("header band on screen");
+    assert!(h.state().canvas.view_rect().expect("canvas view").contains(header));
+    h.event(Event::PointerMoved(header));
+    h.app_frame();
+    h.event(Event::PointerButton { pos: header, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    h.event(Event::PointerButton { pos: header, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert!(!h.state().session.sel.is_collapsed(), "header-band click leaves body selection intact");
+    assert_eq!(hl(&h, "Alpha ".len()), None, "header-band click does not highlight body selection");
+
+    // Dragging across the exact range that was already selected highlights it.
+    let at = |h: &mut egui_kittest::Harness<'_, WordApp>, off: usize| {
+        let c = h.state_mut().session.layout().caret(&Pos::body(0, off)).expect("caret");
+        page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).expect("on screen")
+    };
+    let (from, to) = (at(&mut h, "Alpha ".len()), at(&mut h, text.len()));
+    h.event(Event::PointerMoved(from));
+    h.app_frame();
+    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    for i in 1..=4 {
+        h.event(Event::PointerMoved(from + (to - from) * (i as f32 / 4.0)));
+        h.app_frame();
+    }
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert_eq!((hl(&h, "Alpha ".len()), hl(&h, text.len() - 1)), (Some(Highlight::Yellow), Some(Highlight::Yellow)));
+    assert_eq!(hl(&h, 0), None);
+    assert_eq!(h.state().canvas.highlighter.as_deref(), Some("yellow"));
+}
+
 /// #6461: the Format Painter and highlighter mode can both be on; one Escape turns off both,
 /// rather than leaving highlighter mode on for a second press.
 #[test]
