@@ -115,8 +115,11 @@ fn condition(s: &Session, t: &str, row: usize) -> (bool, Vec<String>) {
     let field = rule_field(t).unwrap_or_default();
     let rest = t.split_once('}').map(|(_, r)| r).unwrap_or("");
     let op: String = rest.trim_start().chars().take_while(|c| matches!(c, '<'..='>')).collect();
-    let mut texts = field_words(rest).into_iter().filter(|(_, q)| *q).map(|(w, _)| w);
-    let cmp = texts.next().unwrap_or_default();
+    // The value can be bare (e.g. >= 18). Consume it before looking for quoted branches.
+    let operands = rest.trim_start().strip_prefix(&op).unwrap_or_default();
+    let mut words = field_words(operands).into_iter();
+    let cmp = words.next().map(|(w, _)| w).unwrap_or_default();
+    let texts = words.filter(|(_, q)| *q).map(|(w, _)| w);
     let tested = t.split_once('{').and_then(|(_, r)| r.split('}').next()).unwrap_or("");
     let v = wordcraft_layout::fields::apply_case_switch(tested, value(s, row, &field));
     // Numbers compare as numbers (Word: "7" = "7.0"), everything else as text.
