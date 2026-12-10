@@ -1075,14 +1075,8 @@ mod tests {
         let fields = [("=r1c2", "3"), ("=B1", "3"), ("=SUM(R1C1:R2C2)", "17"), ("=SUM(A1:B2)", "17")];
         for (col, (instr, _)) in fields.iter().enumerate() {
             let at = Pos::new(StoryRef::Body, Path(vec![0, 2, col as u32, 0]), 0);
-            let field = InlineObject::Field {
-                instr: (*instr).into(),
-                result: "stale".into(),
-                locked: false,
-                dirty: true,
-                code: false,
-                form: String::new(),
-            };
+            let field =
+                InlineObject::Field { instr: (*instr).into(), result: "stale".into(), locked: false, dirty: true, code: false, form: String::new() };
             doc.insert_object(&at, field, &Default::default()).unwrap();
         }
         let round_trip = |doc: &Document| {
