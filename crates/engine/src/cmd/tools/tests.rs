@@ -4085,3 +4085,201 @@ fn compare_word_diff_preserves_run_formatting_and_records_para_list_change() {
     let _ = std::fs::remove_file(orig_path);
     let _ = std::fs::remove_file(rev_path);
 }
+
+/// #5841: carried-forward fmt_change markers do not increment the change count when formatting is identical.
+#[test]
+fn compare_style_carried_forward_fmt_change_no_extra_count() {
+    let mut original = Document::from_text("Same text");
+    // Simulate original style already carrying a fmt_change
+    original.revisions.push(wordcraft_doc::Revision {
+        kind: wordcraft_doc::RevisionKind::Format,
+        author: "PriorAuthor".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Some(h) = Arc::make_mut(&mut original.styles).get_mut("Heading1") {
+        h.chr.size = Some(20.0);
+        h.chr.fmt_change = wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::CharProps { size: Some(16.0), ..Default::default() });
+    }
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-carried-orig-{}.docx", std::process::id()));
+    std::fs::write(&orig_path, wordcraft_docx::write(&original).unwrap()).unwrap();
+
+    // Revised document has the exact same style formatting (size 20.0) without revisions
+    let mut revised = Document::from_text("Same text");
+    if let Some(h) = Arc::make_mut(&mut revised.styles).get_mut("Heading1") {
+        h.chr.size = Some(20.0);
+    }
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-carried-rev-{}.docx", std::process::id()));
+    std::fs::write(&rev_path, wordcraft_docx::write(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    let r = s
+        .run(
+            "review.compare",
+            &json!({
+                "original": orig_path.to_string_lossy(),
+                "path": rev_path.to_string_lossy(),
+                "author": "Reviewer"
+            }),
+        )
+        .unwrap();
+
+    // No formatting difference between original and revised for Heading1, so changes must be 0
+    assert_eq!(r["changes"], 0);
+    let h1 = s.doc.styles.get("Heading1").expect("Heading1 style exists");
+    assert_eq!(h1.chr.size, Some(20.0));
+    // Carried-forward revision marker is preserved
+    assert!(h1.chr_change.is_some());
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
+
+/// #5841: a style change the same author already made keeps the formatting from before their first
+/// change, so rejecting the comparison restores that rather than the original's current formatting.
+#[test]
+fn compare_style_same_author_keeps_the_first_old_value() {
+    let mut original = Document::from_text("Same text");
+    original.revisions.push(wordcraft_doc::Revision {
+        kind: wordcraft_doc::RevisionKind::Format,
+        author: "Reviewer".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Some(h) = Arc::make_mut(&mut original.styles).get_mut("Heading1") {
+        h.chr.size = Some(20.0);
+        h.chr.fmt_change = wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::CharProps { size: Some(16.0), ..Default::default() });
+    }
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-own-orig-{}.docx", std::process::id()));
+    std::fs::write(&orig_path, wordcraft_docx::write(&original).unwrap()).unwrap();
+
+    let mut revised = Document::from_text("Same text");
+    if let Some(h) = Arc::make_mut(&mut revised.styles).get_mut("Heading1") {
+        h.chr.size = Some(18.0);
+    }
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-own-rev-{}.docx", std::process::id()));
+    std::fs::write(&rev_path, wordcraft_docx::write(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    let r = s
+        .run(
+            "review.compare",
+            &json!({
+                "original": orig_path.to_string_lossy(),
+                "path": rev_path.to_string_lossy(),
+                "author": "Reviewer"
+            }),
+        )
+        .unwrap();
+
+    assert_eq!(r["changes"], 1);
+    let h1 = s.doc.styles.get("Heading1").expect("Heading1 style exists");
+    assert_eq!(h1.chr.size, Some(18.0));
+    let ch = h1.chr_change.as_deref().expect("Heading1 change recorded");
+    assert_eq!(ch.old.size, Some(16.0), "keeps the value before the author's first change");
+    assert_eq!(ch.rev, 0, "reuses the author's existing revision");
+    assert_eq!(s.doc.revisions[ch.rev as usize].author, "Reviewer");
+
+    let mut rejected = Session::new(s.doc.clone());
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rejected.doc.styles.get("Heading1").unwrap().chr.size, Some(16.0));
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
+
+/// #5841: compare records the original current list as the old side of a style change, and
+/// rejecting it writes that list explicitly rather than as inherited.
+#[test]
+fn compare_style_rejected_change_keeps_the_original_list_explicit() {
+    let mut original = Document::from_text("Item");
+    let num = Arc::make_mut(&mut original.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    Arc::make_mut(&mut original.styles).styles.push(wordcraft_doc::Style {
+        id: "Child".into(),
+        name: "Child".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-old-prov-orig-{}.docx", std::process::id()));
+    std::fs::write(&orig_path, wordcraft_docx::write(&original).unwrap()).unwrap();
+
+    let mut revised = Document::from_text("Item");
+    let revised_num = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Bullet);
+    Arc::make_mut(&mut revised.styles).styles.push(wordcraft_doc::Style {
+        id: "Child".into(),
+        name: "Child".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: revised_num, level: 0 }), ..Default::default() },
+        numbering_from_base: true,
+        old_numbering_from_base: true,
+        ..Default::default()
+    });
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-old-prov-rev-{}.docx", std::process::id()));
+    std::fs::write(&rev_path, wordcraft_docx::write(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    let _ = s
+        .run(
+            "review.compare",
+            &json!({
+                "original": orig_path.to_string_lossy(),
+                "path": rev_path.to_string_lossy(),
+                "author": "Reviewer"
+            }),
+        )
+        .unwrap();
+    let child = s.doc.styles.get("Child").expect("Child style");
+    assert!(!child.old_numbering_from_base, "the recorded old side is the original's current list");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let child = s.doc.styles.get("Child").expect("Child style after reject");
+    assert_eq!(child.para.numbering, Some(wordcraft_doc::props::NumRef { num, level: 0 }));
+    assert!(!child.numbering_from_base);
+
+    let reloaded = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).expect("reload");
+    let child = reloaded.styles.get("Child").expect("Child style after reload");
+    assert_eq!(child.para.numbering, Some(wordcraft_doc::props::NumRef { num, level: 0 }));
+    assert!(!child.numbering_from_base);
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
+
+#[test]
+fn resolve_style_and_style_diffs_handle_num_change() {
+    for accept in [true, false] {
+        let mut st = wordcraft_doc::Style {
+            id: "Direct".into(),
+            name: "Direct".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps {
+                num_change: Some(Box::new(wordcraft_doc::props::NumChange { rev: 3, original: "1.".into() })),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(crate::cmd::fmt_revisions::style_diffs(&st).len(), 1, "style_diffs must expose standalone num_change");
+        crate::cmd::fmt_revisions::resolve_style(&mut st, accept);
+        assert!(st.para.num_change.is_none(), "resolve_style(accept={accept}) must clear num_change");
+
+        let mut st_rev = wordcraft_doc::Style {
+            id: "DirectRev".into(),
+            name: "DirectRev".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            para_change: wordcraft_doc::props::PropChange::boxed(4, wordcraft_doc::props::ParaProps { space_after: Some(8.0), ..Default::default() }),
+            para: wordcraft_doc::props::ParaProps {
+                space_after: Some(16.0),
+                num_change: Some(Box::new(wordcraft_doc::props::NumChange { rev: 9, original: "1.".into() })),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(crate::cmd::fmt_revisions::style_diffs(&st_rev).len(), 2, "distinct para_change and num_change revs are separate diffs");
+        crate::cmd::fmt_revisions::resolve_style_rev(&mut st_rev, 4, accept);
+        assert_eq!(st_rev.para.num_change.as_deref().map(|nc| nc.rev), Some(9), "resolving rev 4 must keep distinct num_change rev 9");
+        crate::cmd::fmt_revisions::resolve_style_rev(&mut st_rev, 9, accept);
+        assert!(st_rev.para.num_change.is_none(), "resolve_style_rev(accept={accept}) must clear matching rev");
+    }
+}
