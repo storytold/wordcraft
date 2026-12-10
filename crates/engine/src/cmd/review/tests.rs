@@ -2881,6 +2881,118 @@ fn accept_all_dropping_earlier_section_break_before_table_remaps_hf_section() {
     assert!((secs[2].1.margin_top - 72.0).abs() < 0.01, "control: section 2 must keep top=72");
 }
 
+/// #8093 (#8152, thread 4871746092): gating `section_index_of` in `remove_resolved_mark` on
+/// `hf_section.is_some()` must still drop tracked section breaks before tables and prune their
+/// orphan header/footer parts when no header/footer is open, and still remap `hf_section`
+/// accurately across multiple earlier dropped section breaks when one is open.
+#[test]
+fn remove_resolved_mark_drops_section_breaks_with_and_without_open_hf() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind, SectionProps, StoryRef, para_block};
+
+    let build_doc = || {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+        let h0 = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Sec0 Orphan", CharProps::default()))]);
+        let h1 = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Sec1 Orphan", CharProps::default()))]);
+        let h2 = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Sec2 Live", CharProps::default()))]);
+
+        let mut sec0 = SectionProps::default();
+        sec0.headers.default = Some(h0);
+        let mut p0 = Paragraph::new();
+        p0.mark.del = Some(0);
+        p0.section = Some(Box::new(sec0));
+
+        let mut sec1 = SectionProps::default();
+        sec1.headers.default = Some(h1);
+        let mut p2 = Paragraph::new();
+        p2.mark.del = Some(0);
+        p2.section = Some(Box::new(sec1));
+
+        let mut sec2 = SectionProps { margin_top: 72.0, ..Default::default() };
+        sec2.headers.default = Some(h2);
+        let mut p4 = Paragraph::with_text("Sec2 body", CharProps::default());
+        p4.section = Some(Box::new(sec2));
+
+        let p5 = Paragraph::with_text("Sec3 body", CharProps::default());
+        doc.last_section = SectionProps { margin_top: 72.0, ..Default::default() };
+
+        doc.body = vec![
+            Arc::new(Block::Para(p0)),
+            Arc::new(Block::Table(sample_table_2x2())),
+            Arc::new(Block::Para(p2)),
+            Arc::new(Block::Table(sample_table_2x2())),
+            Arc::new(Block::Para(p4)),
+            Arc::new(Block::Para(p5)),
+        ];
+        (doc, h0, h1, h2)
+    };
+
+    // No header/footer open (`hf_section == None`): both deleted section breaks before tables still
+    // drop and prune their orphan headers (while the separator between the two tables survives).
+    let (doc_closed, h0, h1, h2) = build_doc();
+    let mut s_closed = Session::new(doc_closed);
+    assert_eq!(s_closed.hf_section, None);
+    s_closed.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s_closed.hf_section, None);
+    assert!(!s_closed.doc.parts.contains_key(&h0), "sec0 orphan header must be pruned when hf_section is None");
+    assert!(s_closed.doc.parts.contains_key(&h1), "sec1 separator between two tables stays, keeping h1");
+    assert!(s_closed.doc.parts.contains_key(&h2), "live sec2 header must survive");
+    assert_eq!(s_closed.doc.sections().len(), 3, "sec0 break before table dropped, sec1 separator between tables kept");
+
+    // With header open on section 2 (`hf_section == Some(2)`), dropping two earlier section breaks
+    // before tables (separated by a body paragraph so both are removable) remaps `hf_section` 2 -> 0.
+    let mut doc_open = Document::new();
+    doc_open.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    let oh0 = doc_open.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Orphan0", CharProps::default()))]);
+    let oh1 = doc_open.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Orphan1", CharProps::default()))]);
+    let oh2 = doc_open.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Live2", CharProps::default()))]);
+
+    let mut s0 = SectionProps::default();
+    s0.headers.default = Some(oh0);
+    let mut op0 = Paragraph::new();
+    op0.mark.del = Some(0);
+    op0.section = Some(Box::new(s0));
+
+    let mut s1 = SectionProps::default();
+    s1.headers.default = Some(oh1);
+    let mut op3 = Paragraph::new();
+    op3.mark.del = Some(0);
+    op3.section = Some(Box::new(s1));
+
+    let mut s2 = SectionProps { margin_top: 72.0, ..Default::default() };
+    s2.headers.default = Some(oh2);
+    let mut op5 = Paragraph::with_text("Sec2 body", CharProps::default());
+    op5.section = Some(Box::new(s2));
+
+    let op6 = Paragraph::with_text("Sec3 body", CharProps::default());
+    doc_open.last_section = SectionProps { margin_top: 72.0, ..Default::default() };
+    doc_open.body = vec![
+        Arc::new(Block::Para(op0)),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(Paragraph::with_text("Between", CharProps::default()))),
+        Arc::new(Block::Para(op3)),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(op5)),
+        Arc::new(Block::Para(op6)),
+    ];
+
+    let mut s_open = Session::new(doc_open);
+    s_open.run("insert.editHeader", &json!({"page": 2})).unwrap();
+    assert_eq!(s_open.sel.focus.story, StoryRef::Part(oh2));
+    assert_eq!(s_open.hf_section, Some(2));
+    s_open.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s_open.doc.sections().len(), 2, "both earlier section breaks before tables dropped");
+    assert!(!s_open.doc.parts.contains_key(&oh0));
+    assert!(!s_open.doc.parts.contains_key(&oh1));
+    assert!(s_open.doc.parts.contains_key(&oh2));
+    assert_eq!(s_open.hf_section, Some(0), "hf_section must remap 2 -> 0 across two dropped breaks");
+    s_open.run("layout.margins", &json!({"top": 108.0})).unwrap();
+    let secs = s_open.doc.sections();
+    assert!((secs[0].1.margin_top - 108.0).abs() < 0.01);
+    assert!((secs[1].1.margin_top - 72.0).abs() < 0.01);
+}
+
 /// #8093 (#8152, thread 4830744380): accepting or rejecting a tracked move via either linked
 /// endpoint must apply the same empty-paragraph removal rules before a table as resolving a range
 /// covering the paragraph mark directly, preserve a separating paragraph between two tables, and

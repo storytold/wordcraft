@@ -50,10 +50,11 @@ pub(crate) fn remove_resolved_mark(
     prefix_len: usize,
     hf_candidates: &mut std::collections::HashSet<u32>,
 ) -> Result<Option<MarkRemoval>, CmdError> {
-    let removed_section = (story == StoryRef::Body && path.0.len() == 1 && s.doc.para(story, path).is_some_and(|p| p.section.is_some()))
-        .then(|| s.doc.section_index_of(path.last()));
-    let sectioned =
-        removed_section.is_some() && s.doc.para(story, path).is_some_and(|p| p.is_empty()) && crate::cmd::can_remove_before_next(s, story, path);
+    let top_section = story == StoryRef::Body && path.0.len() == 1 && s.doc.para(story, path).is_some_and(|p| p.section.is_some());
+    // The section index is only used to remap `hf_section`, so skip the body scan when no
+    // header/footer is open; keep the lookup before removals shift block indices.
+    let removed_section = (top_section && s.hf_section.is_some()).then(|| s.doc.section_index_of(path.last()));
+    let sectioned = top_section && s.doc.para(story, path).is_some_and(|p| p.is_empty()) && crate::cmd::can_remove_before_next(s, story, path);
     if sectioned {
         if crate::cmd::has_next_para(s, story, path) {
             s.doc.remove_section_break(path.last());
