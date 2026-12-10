@@ -2205,14 +2205,18 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                         let mut off_b = 0;
                         for &(len, _) in &runs_b {
                             off_b += len;
-                            if off_b < text_b.len() { splits.push(off_b); }
+                            if off_b < text_b.len() {
+                                splits.push(off_b);
+                            }
                         }
                         let mut off_a = 0;
                         for &(len, _) in &runs_a {
                             off_a += len;
                             if off_a < text_a.len() {
                                 let b_split = map_a_to_b.get(off_a).copied().unwrap_or(text_b.len());
-                                if b_split < text_b.len() { splits.push(b_split); }
+                                if b_split < text_b.len() {
+                                    splits.push(b_split);
+                                }
                             }
                         }
                         splits.sort_unstable();
@@ -2221,7 +2225,9 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                         for w in splits.windows(2) {
                             let (b0, b1) = (w[0], w[1]);
                             let slice = text_b.get(b0..b1).unwrap_or("");
-                            if slice.is_empty() { continue; }
+                            if slice.is_empty() {
+                                continue;
+                            }
                             let a0 = map_b_to_a.get(b0).copied().unwrap_or(0);
                             let old_props = strip_char_props(advance_run(&runs_a, &mut idx_a, &mut acc_a, a0, &fallback));
                             let props = if plain_revised {

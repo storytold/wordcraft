@@ -3509,7 +3509,13 @@ fn language_document_scope_is_refused_under_protection() {
 #[test]
 fn compare_maps_revision_ranges_across_lowercase_expansions() {
     let mut orig = Document::from_text("i\u{0307} keep");
-    orig.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Insert, author: "Author".into(), date: "2026-11-11T00:00:00Z".into(), move_name: None, date_utc: None });
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Insert,
+        author: "Author".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
     if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
         let _ = p.format(0, 4, &|c| c.ins = Some(0));
     }
@@ -3528,7 +3534,13 @@ fn compare_maps_revision_ranges_across_lowercase_expansions() {
 #[test]
 fn compare_maps_revision_ranges_across_greek_final_sigma() {
     let mut orig = Document::from_text("ΟΣ        keep");
-    orig.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Insert, author: "Author".into(), date: "2026-11-11T00:00:00Z".into(), move_name: None, date_utc: None });
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Insert,
+        author: "Author".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
     if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
         let _ = p.format(0, 12, &|c| c.ins = Some(0));
     }
