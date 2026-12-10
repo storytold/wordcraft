@@ -711,6 +711,20 @@ impl FormulaBookmarks {
     }
 }
 
+/// Read the language of the first meaningful contribution to the bookmark's plain text.
+fn bookmark_operand_lang(doc: &Document, para: &wordcraft_doc::Paragraph) -> Option<String> {
+    let mut objects = para.objects.iter();
+    let off = para.text.char_indices().find_map(|(off, ch)| {
+        let contributes = if ch == wordcraft_doc::para::OBJ {
+            objects.next().is_some_and(|object| !object.plain_text().trim().is_empty())
+        } else {
+            !ch.is_whitespace()
+        };
+        contributes.then_some(off)
+    })?;
+    doc.styles.resolve_char(para.props.style.as_deref(), para.props_of_char(off)).lang
+}
+
 /// Where the formula's cell sits.
 struct Here<'a> {
     t: &'a Table,
@@ -768,8 +782,7 @@ impl Here<'_> {
         let from = Pos::new(StoryRef::Body, path.clone(), start + wordcraft_doc::para::OBJ.len_utf8());
         let to = Pos::new(StoryRef::Body, path.clone(), end);
         let marked = doc.copy_range(&from, &to);
-        // Only the bookmarked text supplies the operand's language, including through its styles.
-        let lang = marked.blocks.first().and_then(wordcraft_doc::Block::as_para).and_then(|p| super::para_lang(doc, p));
+        let lang = marked.blocks.first().and_then(wordcraft_doc::Block::as_para).and_then(|p| bookmark_operand_lang(doc, p));
         parse_number(&marked.plain_text(), lang.as_deref().or(self.default_lang))
     }
 
@@ -1284,6 +1297,57 @@ mod tests {
         assert_eq!(crate::cmd::para_lang(&doc, para).as_deref(), Some("en-US"), "the leading marker uses the document default");
         let t = doc.table(StoryRef::Body, &Path::top(0)).unwrap();
         assert_eq!(evaluate_with(t, Some(&doc), Some("en-US"), 0, 2, "=gross_income*2"), Ok(7.0));
+    }
+
+    #[test]
+    fn table_formula_bookmarks_ignore_invisible_markers_for_operand_language() {
+        use serde_json::json;
+        use wordcraft_doc::para::OBJ;
+        use wordcraft_doc::{CharProps, Style, StyleKind};
+
+        for (text, use_field) in [(" 3,50", false), ("", true)] {
+            let mut doc = bookmarked_cells(text);
+            std::sync::Arc::make_mut(&mut doc.styles).upsert(Style {
+                id: "PolishOperand".into(),
+                name: "Polish operand".into(),
+                kind: StyleKind::Character,
+                chr: CharProps { lang: Some("pl-PL".into()), ..Default::default() },
+                ..Default::default()
+            });
+
+            let start = Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), OBJ.len_utf8());
+            let props = CharProps { style: Some("PolishOperand".into()), ..Default::default() };
+            let end = if use_field {
+                let field = InlineObject::Field {
+                    instr: "=7/2".into(),
+                    result: "3,50".into(),
+                    locked: true,
+                    dirty: false,
+                    code: false,
+                    form: String::new(),
+                };
+                doc.insert_object(&start, field, &props).unwrap()
+            } else {
+                let end = Pos { off: start.off + text.len(), ..start.clone() };
+                let para = doc.para_mut(StoryRef::Body, &start.path).unwrap();
+                para.format(start.off + 1, end.off, &|p| p.style.clone_from(&props.style)).unwrap();
+                end
+            };
+            doc.insert_object(&end, InlineObject::BookmarkEnd { name: "Inner".into() }, &CharProps::default()).unwrap();
+            doc.insert_object(&start, InlineObject::BookmarkStart { name: "Inner".into() }, &CharProps::default()).unwrap();
+
+            let end = Pos { off: end.off + 2 * OBJ.len_utf8(), ..end };
+            let marked = doc.copy_range(&start, &end);
+            assert_eq!(marked.plain_text(), if use_field { "3,50" } else { text });
+            let para = marked.blocks[0].as_para().unwrap();
+            assert_eq!(crate::cmd::para_lang(&doc, para).as_deref(), Some("en-US"), "the inner marker uses the document default");
+
+            let mut session = crate::Session::new(doc);
+            for (col, formula, expected) in [(2, "=gross_income*2", "7"), (3, "=DEFINED(gross_income)", "1")] {
+                session.sel = crate::Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 0, col, 0]), 0));
+                assert_eq!(session.run("table.formula", &json!({ "formula": formula })).unwrap()["result"], expected);
+            }
+        }
     }
 
     #[test]
