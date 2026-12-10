@@ -132,11 +132,19 @@ struct Scan {
     line_carry: Option<f32>,
     /// Where a tab that ran behind a float went.
     behind_float: Option<f32>,
-    /// Where the backscan across preceding reference clusters stopped
-    /// ([`Scan::break_long_word`]), by the cluster it started from: one line's declined wraps
-    /// start at consecutive marks of a chain, so each later scan reuses the earlier walk
-    /// instead of rescanning the chain back to the word.
-    note_chain: std::collections::HashMap<usize, usize>,
+    /// Where the backscan across preceding reference clusters stopped, and the word's final
+    /// grapheme moved to the next line with the mark ([`Scan::break_long_word`]), by the
+    /// cluster the backscan started from: one line's declined wraps start at consecutive marks
+    /// of a chain, so each later scan reuses the earlier walk instead of rescanning the chain
+    /// back to the word, and reuses its grapheme boundary instead of walking the final
+    /// segment's drawing segments again. `None` where the mark keeps no word cluster (the
+    /// walk stopped at the line's start or before a non-text cluster).
+    note_chain: std::collections::HashMap<usize, (usize, Option<usize>)>,
+    /// The line's first cluster that takes room ([`takes_room`]), if any: the wrap guard
+    /// ([`Scan::cluster`]) and the note-glue overflow check ([`Scan::break_long_word`]) both
+    /// ask whether anything before a boundary takes room, and each declined wrap would rescan
+    /// the line's leading markers for both. `None` until first asked.
+    first_room: Option<Option<usize>>,
 }
 
 /// Whether anything but markers (a bookmark, say) is among the clusters `c0..j`: an empty line
@@ -415,6 +423,7 @@ impl<'e> Breaker<'e> {
             line_carry,
             behind_float: None,
             note_chain: std::collections::HashMap::new(),
+            first_room: None,
         }
     }
 
@@ -1136,7 +1145,7 @@ impl Scan {
         // mark glued to its word first on the next line with nothing of the word to keep it
         // company: then the line goes on with the cluster past the margin instead (see
         // `Scan::break_long_word`).
-        if !fits && pl.is_edit_boundary(c.start) && (c0..j).any(|k| pl.clusters.get(k).is_some_and(takes_room)) && self.wrap(bk, pl) {
+        if !fits && pl.is_edit_boundary(c.start) && self.first_room_taking(pl).is_some_and(|f| f < j) && self.wrap(bk, pl) {
             return true;
         }
         self.xs.push(self.x);
@@ -1284,6 +1293,26 @@ impl Scan {
         }
     }
 
+    /// The line's first cluster that takes room ([`takes_room`]), if any: scanned once no
+    /// matter how many wraps ask, so the line's leading markers cost one walk rather than one
+    /// per declined wrap. A cluster keeps its room for the line: the scan only ever changes a
+    /// tab's advance, and a tab takes room whatever it is.
+    fn first_room_taking(&mut self, pl: &ParaLayout) -> Option<usize> {
+        if let Some(found) = self.first_room {
+            return found;
+        }
+        let mut found = None;
+        for (k, c) in pl.clusters.iter().enumerate().skip(self.c0) {
+            crate::work::steps(1);
+            if takes_room(c) {
+                found = Some(k);
+                break;
+            }
+        }
+        self.first_room = Some(found);
+        found
+    }
+
     /// No opportunity to break: break here (a long word), unless the span is beside a floating
     /// object and the word fits the full line; then it tries the row's next span, or the next row.
     /// The word runs to the next break that isn't a hyphenation point.
@@ -1307,12 +1336,14 @@ impl Scan {
             // Each position the walk passes is memoized: the walk only moves down and stops
             // the same way from the same cluster on this line, so a later declined wrap at
             // another mark of the chain reuses it instead of rescanning back to the word.
+            // The word's final grapheme boundary is memoized with it: every declined wrap at
+            // the chain's marks would otherwise walk the final segment's drawing segments again.
             let mut t = b;
             let mut walked = Vec::new();
-            loop {
-                if let Some(&s) = self.note_chain.get(&t) {
+            let glue = loop {
+                if let Some(&(s, g)) = self.note_chain.get(&t) {
                     t = s;
-                    break;
+                    break g;
                 }
                 walked.push(t);
                 while t > c0 && pl.clusters.get(t - 1).is_some_and(|c| c.kind == ClKind::Marker) {
@@ -1323,21 +1354,26 @@ impl Scan {
                 if t > c0 && pl.clusters.get(t - 1).is_some_and(|c| c.kind == ClKind::Text) && note_at(pl, t - 1) {
                     t -= 1;
                 } else {
-                    break;
+                    // That cluster may be a grapheme's later drawing segment (a separately
+                    // formatted accent, a ligature's glyphless letter): the whole grapheme
+                    // goes with the mark. Normalized once per chain, not once per declined
+                    // wrap at its marks.
+                    break if t > c0 && pl.clusters.get(t - 1).is_some_and(|c| c.kind == ClKind::Text) {
+                        Some(grapheme_start(pl, c0, t - 1))
+                    } else {
+                        None
+                    };
                 }
-            }
+            };
             for k in walked {
-                self.note_chain.insert(k, t);
+                self.note_chain.insert(k, (t, glue));
             }
-            if t > c0 && pl.clusters.get(t - 1).is_some_and(|c| c.kind == ClKind::Text) {
-                // That cluster may be a grapheme's later drawing segment (a separately
-                // formatted accent, a ligature's glyphless letter): the whole grapheme goes
-                // with the mark.
-                b = grapheme_start(pl, c0, t - 1);
+            if let Some(gb) = glue {
+                b = gb;
                 // With only markers before it, nothing that takes room would stay on this
                 // line: the mark overflows past the margin with its word instead, as a
                 // one-cluster word does.
-                if !(c0..b).any(|k| pl.clusters.get(k).is_some_and(takes_room)) {
+                if self.first_room_taking(pl).is_none_or(|f| f >= b) {
                     return false;
                 }
             }

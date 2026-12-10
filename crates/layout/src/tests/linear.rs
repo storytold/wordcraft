@@ -604,3 +604,43 @@ fn declined_note_mark_wraps_take_linear_time() {
     assert_eq!(p.lines.len(), 1, "the letter and its marks share the one line");
     assert_layout_linear("declined note-mark wraps", 200, letter_with_visible_note_refs, &opts);
 }
+
+/// `n` bookmarks, one letter and `n` visible footnote references, on a line the letter
+/// fits but the letter and its first reference do not: every declined wrap asks twice
+/// whether anything before a boundary takes room, so without caching that first cluster
+/// each ask rescans the leading bookmarks. The references share the one note; what it
+/// says doesn't matter to the glue walk.
+fn letter_with_leading_markers_and_note_refs(n: usize) -> Document {
+    let mut d = Document::from_text("I");
+    d.format_range(&Pos::body(0, 0), &Pos::body(0, 1), &|c| c.size = Some(72.0)).unwrap();
+    d.last_section.page_w = d.last_section.margin_left + d.last_section.margin_right + 30.0;
+    let short = d.add_part(
+        wordcraft_doc::PartKind::Footnote,
+        vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("A short note.", Default::default()).styled("FootnoteText"))],
+    );
+    let mut at = Pos::body(0, 0);
+    for i in 0..n {
+        at = d.insert_object(&at, InlineObject::BookmarkStart { name: format!("m{i}") }, &CharProps::default()).unwrap();
+    }
+    let after_letter = Pos::body(0, at.off + 1);
+    for _ in 0..n {
+        let noteref = InlineObject::NoteRef { kind: NoteKind::Footnote, id: short, custom: String::new() };
+        d.insert_object(&after_letter, noteref, &CharProps::default()).unwrap();
+    }
+    d
+}
+
+/// Declining a wrap at a note mark asked twice whether anything before a boundary takes
+/// room, rescanning the line's leading markers for each ask, so one letter with many
+/// leading bookmarks and many visible references rescanned the bookmarks once per
+/// reference per ask.
+#[test]
+fn declined_note_mark_wraps_with_leading_markers_take_linear_time() {
+    let opts = LayoutOptions::default();
+    let l = lay(&letter_with_leading_markers_and_note_refs(10), &opts);
+    let Some(p) = first_para(&l) else { panic!("no paragraph") };
+    assert_eq!(p.lines.len(), 1, "the letter and its marks share the one line");
+    let markers = p.clusters.iter().take_while(|c| c.kind == para::ClKind::Marker).count();
+    assert_eq!(markers, 10, "the bookmarks lead the line as markers");
+    assert_layout_linear("declined note-mark wraps past leading markers", 200, letter_with_leading_markers_and_note_refs, &opts);
+}
