@@ -344,7 +344,9 @@ fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
 /// Merge Formatting: the pasted text takes the destination's formatting, keeping its emphasis.
 fn paste_merge(s: &mut Session, v: &Value) -> CmdResult {
     let frag = super::paste::merge_fragment(s, v)?;
-    super::paste::insert(s, frag)?;
+    if !super::paste_cells::paste_cells_merging_formatting(s, &frag)? {
+        super::paste::insert_as_is(s, frag)?;
+    }
     sel_result(s)
 }
 
