@@ -18,9 +18,35 @@ use crate::{CmdError, CmdResult, CommandSpec, ColumnBlock, Selection, Session, c
 /// display name look used (#10127 round-9 review).
 const FIELD_NAME_PREFIX: &str = "\u{0001}field:";
 
+/// A candidate carries both its id and display name so bulk removal can filter by id and report
+/// the captured name without rescanning the stylesheet for every deletion (#10127 review).
+struct StyleCandidate {
+    id: String,
+    name: String,
+}
+
+/// Shared guard for the command spec and handler. Putting it in `.when(...)` makes dispatch refuse
+/// the command before macro recording or command discovery marks it enabled; the handler keeps the
+/// same check for direct calls. Preview deliberately has no guard and stays read-only available.
+fn cleanup_protection_reason(s: &Session) -> Option<&'static str> {
+    if !crate::cmd::protect::enforced(&s.doc) {
+        return None;
+    }
+    if s.doc.settings.protect_formatting {
+        return Some("formatting is restricted: stop protection before cleaning unused styles");
+    }
+    if s.doc.settings.protection.as_deref() == Some("trackedChanges") {
+        // Style deletion removes the definition before the formatting recorder can compare it,
+        // so Review would have no revision to accept or reject.
+        return Some("tracked changes are enforced: stop protection before cleaning unused styles");
+    }
+    None
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("tools.cleanUnusedStyles", "Clean Unused Styles", "View › Macros", clean_unused_styles)
+            .when(cleanup_protection_reason)
             .params("{keep?: [styleId], delete?: [styleId]} → {before, after, deleted, kept, protected, failed, deletedStyles}"),
         CommandSpec::new("tools.previewUnusedStyles", "Preview Unused Styles", "View › Macros", preview_unused_styles)
             .params("{} → {candidates: [{id, name}], kept, protected}")
@@ -243,14 +269,16 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
     // Copy Formatting and the active format painter hold a paragraph/character style that no
     // paragraph may use any more: applying the buffer later would name a deleted definition.
     collect_run_props_style(s.copied_format.as_ref().map(|(c, _)| c), &mut used);
-    if let Some((_, para)) = &s.copied_format
+    if let Some((_, Some(para))) = &s.copied_format
         && let Some(id) = &para.style
     {
         used.insert(id.clone());
     }
     if let Some((c, para, _)) = &s.painter {
         collect_run_props_style(Some(c), &mut used);
-        if let Some(id) = &para.style {
+        if let Some(para) = para
+            && let Some(id) = &para.style
+        {
             used.insert(id.clone());
         }
     }
@@ -323,10 +351,15 @@ fn deletion_plan(
     s: &Session,
     keep: &BTreeSet<String>,
     approved: Option<&BTreeSet<String>>,
-) -> (Vec<String>, Vec<String>, BTreeSet<String>) {
+) -> (Vec<StyleCandidate>, Vec<String>, BTreeSet<String>) {
     let used = collect_used_styles(s);
     let index = StyleIndex::new(s);
-    let mut to_delete: Vec<String> = Vec::new();
+    // Count ids once: a per-candidate scan was quadratic with thousands of custom styles.
+    let mut id_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for st in &s.doc.styles.styles {
+        *id_counts.entry(st.id.as_str()).or_default() += 1;
+    }
+    let mut to_delete: Vec<StyleCandidate> = Vec::new();
     let mut kept: Vec<String> = Vec::new();
 
     // Classify: built-ins and referenced custom styles stay; unused custom styles go.
@@ -344,7 +377,7 @@ fn deletion_plan(
         }
         // A duplicated id is ambiguous: `get` and `remove` both select the first definition, so
         // deleting by this id could remove a built-in or another style the user did not target.
-        if s.doc.styles.styles.iter().filter(|other| other.id == st.id).count() > 1 {
+        if id_counts.get(st.id.as_str()).copied().unwrap_or(0) > 1 {
             kept.push(format!("{}（ID 重复）", st.name));
             continue;
         }
@@ -369,18 +402,17 @@ fn deletion_plan(
             kept.push(format!("{}（使用中）", st.name));
             continue;
         }
-        to_delete.push(st.id.clone());
+        to_delete.push(StyleCandidate { id: st.id.clone(), name: st.name.clone() });
     }
 
     // Unticked in the preview dialog: keep this time but still let it protect its parents.
     if !keep.is_empty() {
         let mut remaining = Vec::new();
-        for id in to_delete {
-            if keep.contains(&id) {
-                let name = s.doc.styles.get(&id).map(|x| x.name.clone()).unwrap_or_else(|| id.clone());
-                kept.push(format!("{name}（手动保留）"));
+        for candidate in to_delete {
+            if keep.contains(&candidate.id) {
+                kept.push(format!("{}（手动保留）", candidate.name));
             } else {
-                remaining.push(id);
+                remaining.push(candidate);
             }
         }
         to_delete = remaining;
@@ -389,13 +421,13 @@ fn deletion_plan(
     // The dialog sends the exact IDs it reviewed. Filter before protection: an unapproved style
     // is retained, so its parents must be protected even if they were otherwise unused.
     if let Some(approved) = approved {
-        to_delete.retain(|id| approved.contains(id));
+        to_delete.retain(|candidate| approved.contains(&candidate.id));
     }
 
     // Protect every dependency of every style that stays (VBA step 3). A retained style may
     // reach an unused style through `next` or `linked`, not only through `based_on`; the visited
     // set terminates cycles.
-    let deleting: BTreeSet<&str> = to_delete.iter().map(String::as_str).collect();
+    let deleting: BTreeSet<&str> = to_delete.iter().map(|candidate| candidate.id.as_str()).collect();
     let mut protected: BTreeSet<String> = BTreeSet::new();
     let mut pending: Vec<String> = Vec::new();
     for st in &s.doc.styles.styles {
@@ -413,12 +445,11 @@ fn deletion_plan(
         }
     }
     let mut final_list = Vec::new();
-    for id in to_delete {
-        if protected.contains(&id) {
-            let name = s.doc.styles.get(&id).map(|x| x.name.clone()).unwrap_or(id.clone());
-            kept.push(format!("{name}（被继承）"));
+    for candidate in to_delete {
+        if protected.contains(&candidate.id) {
+            kept.push(format!("{}（被继承）", candidate.name));
         } else {
-            final_list.push(id);
+            final_list.push(candidate);
         }
     }
     (final_list, kept, protected)
@@ -426,20 +457,21 @@ fn deletion_plan(
 
 /// Read-only preview for the UI: the candidate list the user may untick. Nothing is removed.
 fn preview_unused_styles(s: &mut Session, _v: &Value) -> CmdResult {
-    let (ids, kept, protected) = deletion_plan(s, &BTreeSet::new(), None);
-    let candidates: Vec<Value> = ids
+    let (planned, kept, protected) = deletion_plan(s, &BTreeSet::new(), None);
+    let candidates: Vec<Value> = planned
         .iter()
-        .filter_map(|id| s.doc.styles.get(id).map(|st| json!({"id": id, "name": st.name.clone()})))
+        .map(|candidate| json!({"id": candidate.id, "name": candidate.name}))
         .collect();
     Ok(json!({"candidates": candidates, "kept": kept.len(), "protected": protected.len()}))
 }
 
 fn clean_unused_styles(s: &mut Session, v: &Value) -> CmdResult {
     // Deleting a style is a formatting change. Formatting-only protection stores mode `none`,
-    // where the session's post-check is disabled, so the command must refuse it up front; the
-    // read-only preview stays available (#10127 review).
-    if crate::cmd::protect::enforced(&s.doc) && s.doc.settings.protect_formatting {
-        return Err(CmdError::Disabled("formatting is restricted: stop protection before cleaning unused styles".into()));
+    // where the session's post-check is disabled, and enforced Track Changes cannot record a
+    // definition deletion, so both are refused up front; the read-only preview stays available
+    // (#10127 review).
+    if let Some(why) = cleanup_protection_reason(s) {
+        return Err(CmdError::Disabled(why.into()));
     }
     // Dispatch forwards whatever params it got. An array such as `[{"delete":["GhostA"]}]` has
     // no `keep`/`delete` keys, so `v.get` below would see neither and plan an unrestricted cleanup
@@ -496,10 +528,8 @@ fn clean_unused_styles(s: &mut Session, v: &Value) -> CmdResult {
     // every remaining definition for link repairs; with thousands of unused styles that becomes
     // quadratic. Build the rebase map first, retain once, then repair links once (#10127 review).
     let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
-    let removing: BTreeSet<&str> = final_list.iter().map(String::as_str).collect();
-    let deleted_names: Vec<String> = final_list.iter()
-        .filter_map(|id| styles.styles.iter().find(|st| st.id == *id).map(|st| st.name.clone()))
-        .collect();
+    let removing: BTreeSet<&str> = final_list.iter().map(|candidate| candidate.id.as_str()).collect();
+    let deleted_names: Vec<String> = final_list.iter().map(|candidate| candidate.name.clone()).collect();
     let mut rebases: BTreeMap<String, Option<String>> = BTreeMap::new();
     for st in &styles.styles {
         if removing.contains(st.id.as_str()) {
@@ -1110,7 +1140,7 @@ mod tests {
         s.run("document.setText", &json!({"text": "x"})).unwrap();
         std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("MyBody", "My Body", StyleKind::Paragraph));
         // Buffer the copied style directly; no paragraph currently uses it (#10127 review).
-        s.copied_format = Some((CharProps::default(), ParaProps { style: Some("MyBody".into()), ..Default::default() }));
+        s.copied_format = Some((CharProps::default(), Some(ParaProps { style: Some("MyBody".into()), ..Default::default() })));
         s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
         assert!(s.doc.styles.get("MyBody").is_some(), "copy-formatting buffer still references this style");
     }
@@ -1208,14 +1238,22 @@ mod tests {
         // real rebase is not reachable here. What must be covered is the one-pass removal itself:
         // every approved ghost goes and no deletion is silently counted as failed (#10127 review).
         let mut s = session();
+        let expected_names: Vec<String> = (0..64).map(|i| format!("Ghost {i}")).collect();
         {
             let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
-            for i in 0..64 {
-                styles.styles.push(style(&format!("Ghost{i}"), &format!("Ghost {i}"), StyleKind::Paragraph));
+            for (i, name) in expected_names.iter().enumerate() {
+                styles.styles.push(style(&format!("Ghost{i}"), name, StyleKind::Paragraph));
             }
         }
         let r = s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
         assert_eq!(r["failed"], json!(0), "{r}");
+        let reported: Vec<String> = r["deletedStyles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(reported, expected_names, "the plan must carry display names into the result");
         for i in 0..64 {
             assert!(s.doc.styles.get(&format!("Ghost{i}")).is_none(), "ghost {i} survived bulk removal");
         }
@@ -1233,8 +1271,31 @@ mod tests {
             "the read-only preview still lists the candidate: {preview}"
         );
 
+        let spec = s.registry.get("tools.cleanUnusedStyles").unwrap();
+        assert!((spec.enabled)(&s).is_some(), "discovery must report cleanup as disabled");
+
+        s.run("tools.recordMacro", &json!({"name": "blocked"})).unwrap();
         let err = s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap_err().to_string();
         assert!(err.contains("formatting is restricted"), "{err}");
+        let saved = s.run("tools.recordMacro", &json!({})).unwrap();
+        assert_eq!(saved["steps"], json!(0), "a refused cleanup must not enter a saved macro");
+        assert!(s.doc.styles.get("Ghost").is_some(), "the style was not deleted");
+    }
+
+    #[test]
+    fn enforced_tracked_changes_blocks_cleanup_but_keeps_the_preview() {
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("Ghost", "Ghost", StyleKind::Paragraph));
+        s.run("review.restrict", &json!({"mode": "trackedChanges"})).unwrap();
+
+        let preview = s.run("tools.previewUnusedStyles", &json!({})).unwrap();
+        assert!(
+            preview["candidates"].as_array().unwrap().iter().any(|c| c["id"] == "Ghost"),
+            "the read-only preview still lists the candidate: {preview}"
+        );
+
+        let err = s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap_err().to_string();
+        assert!(err.contains("tracked changes are enforced"), "{err}");
         assert!(s.doc.styles.get("Ghost").is_some(), "the style was not deleted");
     }
 }
