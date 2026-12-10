@@ -211,3 +211,32 @@ fn page_actions_are_off_while_a_header_is_edited() {
     s.run("page.delete", &json!({"page": 0})).unwrap();
     assert_ne!(s.doc.plain_text(StoryRef::Body), body, "back in the main text, the page goes");
 }
+
+#[test]
+fn insert_blank_page_above_is_not_hidden_by_formatting_waiting_at_the_caret() {
+    // Hidden picked with a collapsed caret on page 1: the page breaks that make the blank page on
+    // page 2 don't take it, or the page wouldn't be there.
+    let long = "Words that run on and on across the page. ".repeat(200);
+    let mut s = Session::new(Document::from_text(&long));
+    let before = pages(&mut s);
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.pending = Some(wordcraft_doc::props::CharProps { hidden: Some(true), ..Default::default() });
+    s.run("page.insertBlankAbove", &json!({"page": 1})).unwrap();
+    assert_eq!(pages(&mut s), before + 1, "one page more");
+    assert!(page_text(&mut s, 1).is_empty(), "page 2 is blank");
+}
+
+#[test]
+fn delete_page_on_a_last_page_after_a_table_removes_the_page() {
+    // A short table, then the last paragraph starting a page of its own (Page Break Before): no
+    // paragraph comes before it to take the break, so the paragraph loses it.
+    let mut d = Document::from_text("Alpha");
+    d.body.push(std::sync::Arc::new(Block::Table(Table::new(2, 2, 468.0))));
+    let mut last = wordcraft_doc::Paragraph::with_text("Bravo", Default::default());
+    last.props.page_break_before = Some(true);
+    d.body.push(para_block(last));
+    let mut s = Session::new(d);
+    assert_eq!(pages(&mut s), 2, "Page Break Before puts Bravo on page 2");
+    s.run("page.delete", &json!({"page": 1})).unwrap();
+    assert_eq!(texts(&mut s), ["Alpha"], "the page goes with its text");
+}

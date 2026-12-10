@@ -117,8 +117,14 @@ fn blank_at(s: &mut Session, l: &DocLayout, k: usize, at: Pos) -> CmdResult {
     // The page starts partway through a paragraph: two page breaks there end the page before
     // where it ended and leave a page of their own. The paragraph is not split, so its lines and
     // indents stay as they were.
+    // Formatting picked at the old caret is not for them, and they are never hidden: a hidden
+    // page break makes no page.
+    s.pending = None;
+    s.pending_at = None;
     s.sel = Selection::caret(at.clone());
     super::super::type_text(s, &format!("{BREAK}{BREAK}"))?;
+    let end = s.sel.focus.clone();
+    s.doc.para_mut(StoryRef::Body, &end.path)?.format(end.off.saturating_sub(2 * BREAK.len_utf8()), end.off, &|c| c.hidden = None)?;
     s.sel = Selection::caret(Pos { off: at.off + BREAK.len_utf8(), ..at });
     sel_result(s)
 }
@@ -166,6 +172,8 @@ pub(super) fn delete(s: &mut Session, v: &Value) -> CmdResult {
     }
     let mut last_kept = None;
     let mut last = false;
+    // The last page's own Page Break Before, when no paragraph comes before it to take the break.
+    let mut drop_break = false;
     let end = match next_start(&l, k + 1) {
         Some((j, at)) => {
             let (at, table) = page_edge(&l, j, at)?;
@@ -192,6 +200,9 @@ pub(super) fn delete(s: &mut Session, v: &Value) -> CmdResult {
                 let back = break_before(s, from.clone());
                 if back != from {
                     start = back;
+                } else {
+                    // A table before it: the paragraph stays, without the break that made the page.
+                    drop_break = !table_start && from.off == 0;
                 }
             }
             last = true;
@@ -222,6 +233,13 @@ pub(super) fn delete(s: &mut Session, v: &Value) -> CmdResult {
     {
         p.props = props;
         p.mark = mark;
+        p.touch();
+    }
+    if drop_break
+        && !s.doc.settings.track_changes
+        && let Ok(p) = s.doc.para_mut(StoryRef::Body, &at.path)
+    {
+        p.props.page_break_before = None;
         p.touch();
     }
     s.sel = Selection::caret(at);
