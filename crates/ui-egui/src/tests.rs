@@ -3070,6 +3070,45 @@ fn web_failed_save_keeps_markdown_source_text_typed_since_unsaved() {
     assert!(a.document_unsaved());
 }
 
+/// Two Saves of the same text, then another document is shown before either is answered: when
+/// one of them writes the file, the document waiting behind is saved, whichever answer comes
+/// first (#8349 review).
+#[test]
+fn web_save_that_writes_a_document_shown_behind_another_saves_it() {
+    for write_answered_first in [true, false] {
+        let (mut a, saves) = web_picker_app();
+        let saved = a.session.document_id();
+        a.execute("file.save", json!({})).unwrap();
+        let first = saves.last();
+        a.execute("file.save", json!({})).unwrap();
+        let second = saves.last();
+        a.execute("file.new", json!({})).unwrap();
+        assert_ne!(a.session.document_id(), saved, "another document is shown");
+        let answers = [(second, Ended::Saved), (first, Ended::Failed("the disk is full".into()))];
+        let order = if write_answered_first { [0, 1] } else { [1, 0] };
+        for i in order {
+            saves.finish(answers[i].0, answers[i].1.clone());
+            a.settle_saves();
+        }
+        assert!(!a.document_unsaved_by_id(saved), "a save wrote the file, answered first: {write_answered_first}");
+    }
+}
+
+/// A password set while a Save is in the picker isn't in the file that Save writes: the
+/// document stays unsaved (#8349 review).
+#[test]
+fn web_password_set_during_a_save_stays_unsaved() {
+    let (mut a, saves) = web_picker_app();
+    a.execute("file.save", json!({})).unwrap();
+    assert!(!a.session.dirty);
+    a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+    assert!(a.session.dirty);
+    saves.finish(saves.last(), Ended::Saved);
+    a.settle_saves();
+    assert!(a.session.dirty, "the password is in no file");
+    assert!(a.document_unsaved());
+}
+
 /// #1315 review: edited while the picker was open, then the save ends: those edits aren't
 /// in the file, so the prompt asks again instead of running Close.
 #[test]

@@ -4,7 +4,7 @@ use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
 use craft::ui::dialog::{DialogId, DialogResult, HostedUnsavedChangesDialog, UnsavedChangesDialog};
 use craft::ui::shell::embed::CloseDecision;
 
-use super::{AutoSaveBlock, PromptSave, Value, WordApp, file_dialogs, i18n, json, keeps_everything, panes, printing};
+use super::{AutoSaveBlock, PromptSave, Session, Value, WordApp, file_dialogs, i18n, json, keeps_everything, panes, printing};
 
 /// The close operation in progress: the unsaved-changes guard, the command it holds back and the
 /// prompt it has open.
@@ -411,6 +411,15 @@ impl WordApp {
         message
     }
 
+    /// Runs `f` on open document `id`, whether it is shown or waits behind another.
+    fn on_document(&mut self, id: u64, f: impl FnOnce(&mut Session)) {
+        if id == self.session.document_id() {
+            f(&mut self.session);
+        } else {
+            let _ = self.session.with_document(id, f);
+        }
+    }
+
     /// Read how the saves that finished later ended (#1315). Called every frame.
     /// A save that didn't write the file leaves the document it was for unsaved again (only that
     /// document: one that has replaced it since is left alone). A close operation waiting on the
@@ -433,7 +442,7 @@ impl WordApp {
             {
                 undo(&mut self.session);
                 // Text typed in Markdown Source since sets `dirty` without a new revision: it isn't saved.
-                self.session.dirty = save.dirty_before || self.session.md_source.as_ref().is_some_and(|src| src.is_pending());
+                self.session.dirty = save.dirty_before || source_pending(&self.session);
                 undone = true;
             }
             // A download the browser accepted is a finished save too: the page holds no file of it.
@@ -445,11 +454,13 @@ impl WordApp {
                         other.dirty_before = false;
                     }
                     // An earlier save of the same text that failed put `dirty` back: this one wrote it.
-                    if save.document == current
-                        && save.rev == self.session.rev()
-                        && !self.session.md_source.as_ref().is_some_and(|src| src.is_pending())
-                    {
-                        self.session.dirty = false;
+                    // Only then: a change made since that leaves the revision alone (a password) isn't in it.
+                    if save.after_failed {
+                        self.on_document(save.document, |s| {
+                            if s.rev() == save.rev && !source_pending(s) {
+                                s.dirty = false;
+                            }
+                        });
                     }
                 }
                 // The page now holds the document as that file (a hosted Save As or first Save, S-L159):
@@ -470,8 +481,18 @@ impl WordApp {
                     self.session.dirty = true;
                 }
             } else if save.marked_saved {
-                // Another document is shown: the one saved is unsaved again where it waits.
-                let _ = self.session.with_document(save.document, |s| s.dirty = true);
+                // Another document is shown: the one saved is unsaved again where it waits, as it
+                // was before the save when nothing changed since (a later save that wrote the same
+                // text cleared `dirty_before`).
+                let _ = self.session.with_document(save.document, |s| {
+                    s.dirty = s.rev() != save.rev || save.dirty_before || source_pending(s);
+                });
+            }
+            // A failed save of this text marked it unsaved again: a later one that writes it saves it.
+            if save.marked_saved && !matches!(picked, Picked::Paths(_) | Picked::Saved { .. } | Picked::Downloaded(_)) {
+                for other in self.saves_in_flight.iter_mut().filter(|s| s.document == save.document && s.rev == save.rev) {
+                    other.after_failed = true;
+                }
             }
             if let Picked::Failed(error) = &picked {
                 let msg = i18n::fmt(tl!("Couldn't download {name}: {error}"), &[("name", &save.name), ("error", error)]);
@@ -905,6 +926,12 @@ impl WordApp {
         }
         r
     }
+}
+
+/// Text typed in Markdown Source and not applied yet: it sets `dirty` without a new revision,
+/// so no save has it.
+fn source_pending(s: &Session) -> bool {
+    s.md_source.as_ref().is_some_and(|src| src.is_pending())
 }
 
 /// The most characters a name taken from the text keeps ([`suggested_stem`]).

@@ -377,7 +377,16 @@ impl WordApp {
             let document = self.session.document_id();
             let rev = self.session.rev();
             let pending = ticket.0;
-            self.saves_in_flight.push(SaveInFlight { ticket, name: name.clone(), document, marked_saved, rev, dirty_before, undo_stamp });
+            self.saves_in_flight.push(SaveInFlight {
+                ticket,
+                name: name.clone(),
+                document,
+                marked_saved,
+                rev,
+                dirty_before,
+                after_failed: false,
+                undo_stamp,
+            });
             return Ok(json!({"downloaded": name, "bytes": len, "pendingSave": pending}));
         }
         let document = self.session.document_id();

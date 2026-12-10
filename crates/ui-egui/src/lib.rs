@@ -142,6 +142,10 @@ struct SaveInFlight {
     /// Whether the document had unsaved changes before this save, or before an earlier save of
     /// the same text still unanswered when this one began: what a failed save puts back.
     dirty_before: bool,
+    /// An earlier save of the same text failed and marked the document unsaved again: when this
+    /// one writes the file, the document is saved. Otherwise a written save leaves `dirty` as it
+    /// is, since a change that doesn't advance the revision (a new password) isn't in the file.
+    after_failed: bool,
     /// Puts back what a Save stamped (zoom, author, dates, revision), with `dirty_before`, when the
     /// save doesn't reach its destination and nothing was edited since. `None` for an export.
     undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>>,
