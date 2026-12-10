@@ -23,6 +23,7 @@ mod home_borders_cells;
 mod ime_noop;
 mod linked_styles;
 mod normal_template;
+mod page_actions;
 mod page_number_formats_in_lists;
 mod para_tools;
 mod paragraph_sort;

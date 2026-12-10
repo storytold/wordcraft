@@ -1,0 +1,168 @@
+//! The page's own actions (#10431): Delete Page, Insert Blank Page Above and Below, each on the
+//! page it names, whatever page the caret is on, and each one undo step.
+
+use serde_json::json;
+use wordcraft_doc::{Block, Document, StoryRef, Table, para_block};
+use wordcraft_layout::Placed;
+
+use crate::{CmdError, Selection, Session};
+
+/// The main text laid out on page `k`, without page breaks or white space.
+fn page_text(s: &mut Session, k: usize) -> String {
+    let l = s.layout();
+    let mut out = String::new();
+    for it in l.pages.get(k).map(|p| p.items.as_slice()).unwrap_or_default() {
+        if let Placed::Lines { story: StoryRef::Body, path, para, l0, l1, .. } = it
+            && let Some(p) = s.doc.para(StoryRef::Body, path)
+        {
+            for ln in para.lines.get(*l0..*l1).unwrap_or_default() {
+                out.push_str(p.text.get(ln.start..ln.stop).unwrap_or_default());
+            }
+        }
+    }
+    out.chars().filter(|c| !c.is_whitespace() && *c != '\u{c}').collect()
+}
+
+fn pages(s: &mut Session) -> usize {
+    s.layout().pages.len()
+}
+
+fn texts(s: &mut Session) -> Vec<String> {
+    (0..pages(s)).map(|k| page_text(s, k)).collect()
+}
+
+/// Paragraphs of text, each ending its page with a page break but the last.
+fn broken_pages(texts: &[&str]) -> Session {
+    let n = texts.len();
+    let text: Vec<String> = texts.iter().enumerate().map(|(i, t)| if i + 1 < n { format!("{t}\u{c}") } else { (*t).to_string() }).collect();
+    Session::new(Document::from_text(&text.join("\n")))
+}
+
+fn undo(s: &mut Session) {
+    s.run("edit.undo", &json!({})).unwrap();
+}
+
+#[test]
+fn insert_blank_page_above_the_handbooks_second_page() {
+    // The issue's example: The Open Studio Handbook, page 2 right-clicked, the caret on page 1.
+    let mut s = Session::new(crate::sample::sample_document());
+    let before = texts(&mut s);
+    assert!(before.len() >= 2, "the sample runs onto a second page: {before:?}");
+    let body = s.doc.plain_text(StoryRef::Body);
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("page.insertBlankAbove", &json!({"page": 1})).unwrap();
+    let after = texts(&mut s);
+    assert_eq!(after.len(), before.len() + 1, "one page more: {after:?}");
+    assert_eq!(after[0], before[0], "page 1 keeps all its text");
+    assert!(after[1].is_empty(), "page 2 is blank: {:?}", after[1]);
+    assert_eq!(after[2], before[1], "the old page 2 is page 3");
+    // The caret is on the new blank page, ready to type there.
+    let caret_page = s.layout().caret_on(&s.sel.focus, 1).map(|c| c.page);
+    assert_eq!(caret_page, Some(1));
+    undo(&mut s);
+    assert_eq!(texts(&mut s), before, "one undo step puts it back");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), body);
+}
+
+#[test]
+fn insert_blank_page_above_and_below_the_first_and_last_pages() {
+    let mut s = broken_pages(&["Alpha", "Bravo"]);
+    s.run("page.insertBlankAbove", &json!({"page": 0})).unwrap();
+    assert_eq!(texts(&mut s), ["", "Alpha", "Bravo"]);
+    undo(&mut s);
+    s.run("page.insertBlankBelow", &json!({"page": 0})).unwrap();
+    assert_eq!(texts(&mut s), ["Alpha", "", "Bravo"]);
+    undo(&mut s);
+    s.run("page.insertBlankBelow", &json!({"page": 1})).unwrap();
+    assert_eq!(texts(&mut s), ["Alpha", "Bravo", ""]);
+    let caret_page = s.layout().caret_on(&s.sel.focus, 2).map(|c| c.page);
+    assert_eq!(caret_page, Some(2), "the caret goes to the new last page");
+    undo(&mut s);
+    assert_eq!(texts(&mut s), ["Alpha", "Bravo"]);
+}
+
+#[test]
+fn insert_blank_page_above_a_page_that_starts_partway_through_a_paragraph() {
+    let long = "Words that run on and on across the page. ".repeat(200);
+    let mut s = Session::new(Document::from_text(&long));
+    let before = texts(&mut s);
+    assert!(before.len() >= 2, "one paragraph over two pages");
+    s.run("page.insertBlankAbove", &json!({"page": 1})).unwrap();
+    let after = texts(&mut s);
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(after[0], before[0], "page 1 keeps its lines");
+    assert!(after[1].is_empty(), "page 2 is blank: {:?}", after[1]);
+    assert_eq!(after[2], before[1], "the old page 2 follows the blank page");
+    assert_eq!(s.doc.body.len(), 1, "the paragraph is not split");
+}
+
+#[test]
+fn delete_page_deletes_the_right_clicked_page_and_its_page_break() {
+    let mut s = broken_pages(&["Alpha", "Bravo", "Charlie"]);
+    // The caret on page 1; page 2 is the one deleted.
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("page.delete", &json!({"page": 1})).unwrap();
+    assert_eq!(texts(&mut s), ["Alpha", "Charlie"]);
+    undo(&mut s);
+    assert_eq!(texts(&mut s), ["Alpha", "Bravo", "Charlie"]);
+    s.run("page.delete", &json!({"page": 0})).unwrap();
+    assert_eq!(texts(&mut s), ["Bravo", "Charlie"]);
+}
+
+#[test]
+fn delete_page_on_the_last_page_removes_the_page_too() {
+    // #6432: the page break ending page 1 made the last page; deleting the page takes it.
+    let mut s = broken_pages(&["Alpha", "Bravo"]);
+    s.run("page.delete", &json!({"page": 1})).unwrap();
+    assert_eq!(texts(&mut s), ["Alpha"]);
+    // A blank page at the end goes the same way.
+    s.run("page.insertBlankBelow", &json!({"page": 0})).unwrap();
+    assert_eq!(pages(&mut s), 2);
+    s.run("page.delete", &json!({"page": 1})).unwrap();
+    assert_eq!(texts(&mut s), ["Alpha"]);
+    assert_ne!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).and_then(|p| p.props.page_break_before), Some(true));
+}
+
+#[test]
+fn delete_page_keeps_the_next_pages_paragraph_formatting() {
+    let mut s = broken_pages(&["Alpha", "Bravo", "Charlie"]);
+    let last = wordcraft_doc::Path::top(2);
+    s.doc.para_mut(StoryRef::Body, &last).unwrap().props.style = Some("Heading1".into());
+    s.run("page.delete", &json!({"page": 1})).unwrap();
+    let styles: Vec<Option<String>> =
+        s.doc.para_paths(StoryRef::Body).iter().map(|p| s.doc.para(StoryRef::Body, p).and_then(|p| p.props.style.clone())).collect();
+    assert_eq!(styles.last().cloned().flatten().as_deref(), Some("Heading1"), "{styles:?}");
+}
+
+#[test]
+fn page_actions_refuse_a_page_that_starts_inside_a_split_table() {
+    let mut d = Document::from_text("Before the table");
+    let mut t = Table::new(80, 2, 468.0);
+    for (r, row) in t.rows.iter_mut().enumerate() {
+        for cell in &mut row.cells {
+            cell.blocks = vec![para_block(wordcraft_doc::Paragraph::with_text(&format!("Row {r}"), Default::default()))];
+        }
+    }
+    d.body.push(std::sync::Arc::new(Block::Table(t)));
+    d.body.push(para_block(wordcraft_doc::Paragraph::new()));
+    let mut s = Session::new(d);
+    assert!(pages(&mut s) >= 2, "the table runs onto a second page");
+    let body = s.doc.plain_text(StoryRef::Body);
+    for id in ["page.delete", "page.insertBlankAbove"] {
+        assert!(matches!(s.run(id, &json!({"page": 1})), Err(CmdError::Failed(_))), "{id} is refused, not done half way");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), body);
+    }
+    // Page 1 starts outside the table: a blank page goes in before it whole.
+    s.run("page.insertBlankAbove", &json!({"page": 0})).unwrap();
+    assert!(page_text(&mut s, 0).is_empty());
+}
+
+#[test]
+fn page_actions_name_a_page_that_isnt_there() {
+    let mut s = broken_pages(&["Alpha", "Bravo"]);
+    for id in ["page.delete", "page.insertBlankAbove", "page.insertBlankBelow"] {
+        assert!(matches!(s.run(id, &json!({"page": 2})), Err(CmdError::Params(_))), "{id}");
+        assert!(matches!(s.run(id, &json!({})), Err(CmdError::Params(_))), "{id}");
+    }
+    assert_eq!(texts(&mut s), ["Alpha", "Bravo"]);
+}
