@@ -525,10 +525,7 @@ fn adjust_pos_in_blocks(
                 let row = path[1] as usize;
                 let cell = path[2] as usize;
                 let row_cap = hint.and_then(|h| {
-                    (h.before_path.len() >= 4
-                        && h.after_path.len() >= 4
-                        && h.before_path[0] == path[0]
-                        && h.after_path[0] == a_start as u32)
+                    (h.before_path.len() >= 4 && h.after_path.len() >= 4 && h.before_path[0] == path[0] && h.after_path[0] == a_start as u32)
                         .then(|| h.before_path[1].min(h.after_path[1]) as usize)
                 });
                 let (r_prefix, r_suffix) = common_span_with(&tb.rows, &ta.rows, row_cap, |_, _| false, |a, b| a == b)?;
@@ -585,14 +582,8 @@ fn adjust_pos_in_blocks(
                                 && h.after_path[2] == c_prefix as u32)
                                 .then(|| EditHint { before_path: &h.before_path[3..], after_path: &h.after_path[3..], off: h.off })
                         });
-                        let (sub_path, new_off) = adjust_pos_in_blocks(
-                            &cb[cell].blocks,
-                            &ca[c_prefix].blocks,
-                            &path[3..],
-                            off,
-                            is_end,
-                            child_hint.as_ref(),
-                        )?;
+                        let (sub_path, new_off) =
+                            adjust_pos_in_blocks(&cb[cell].blocks, &ca[c_prefix].blocks, &path[3..], off, is_end, child_hint.as_ref())?;
                         let mut out = Vec::with_capacity(3 + sub_path.len());
                         out.extend_from_slice(&[a_start as u32, row as u32, c_prefix as u32]);
                         out.extend(sub_path);
