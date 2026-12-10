@@ -284,6 +284,13 @@ closer pagination fidelity, a stability sweep and native printing. Details and e
 
 **Download WordCraft** from GitHub: the [latest release](https://github.com/storytold/wordcraft/releases/latest) has every build listed below, and [all releases](https://github.com/storytold/wordcraft/releases) has earlier versions and their notes. `<ver>` in the file names is the version number, and `SHA256SUMS.txt` lists a checksum for every file.
 
+**With [Homebrew](https://brew.sh)** on macOS or Linux, which keeps them current with `brew upgrade`:
+
+```sh
+brew install --cask wordcraft    # the app
+brew install wordcraft-cli       # the command-line tool
+```
+
 ### Windows
 
 | Build | Installer | Portable |
