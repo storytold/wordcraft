@@ -2160,3 +2160,135 @@ fn projector_applies_strict_attribute_checks_to_skipped_opening_tags() {
         );
     }
 }
+
+#[test]
+fn projector_inherited_obscured_namespace_binding_in_skipped_tag_is_unresolved() {
+    // 1. Entity-obscured prefix inherited from the document element: `<x p:id="1" q:id="2"/>`
+    // inside an unsupported Choice cannot establish expanded-name uniqueness and must emit
+    // Unresolved(NamespaceBinding) with saw_unresolved() == true.
+    let inherited_doc_entity = format!(
+        "<!DOCTYPE w:p [<!ENTITY ns \"urn:a\">]><w:p xmlns:w=\"{NS_W}\" xmlns:mc=\"{NS_MC}\" xmlns:mac=\"{NS_MAC11}\" xmlns:p=\"urn:a\" xmlns:q=\"&ns;\"><mc:AlternateContent><mc:Choice Requires=\"mac\"><x p:id=\"1\" q:id=\"2\"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"
+    );
+    let mut p_doc = MceProjector::new(&inherited_doc_entity);
+    assert!(matches!(p_doc.next_event().expect("doctype"), ProjectedEvent::Event(Event::DocType(_))));
+    assert!(matches!(p_doc.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(
+        matches!(p_doc.next_event().expect("unresolved"), ProjectedEvent::Unresolved(UnresolvedReason::NamespaceBinding)),
+        "inherited entity-obscured prefix must yield Unresolved(NamespaceBinding)"
+    );
+    assert!(p_doc.saw_unresolved());
+    assert!(matches!(p_doc.next_event().expect("ok"), ProjectedEvent::Event(Event::Empty(_))));
+    assert!(matches!(p_doc.next_event().expect("end p"), ProjectedEvent::Event(Event::End(_))));
+    assert!(matches!(p_doc.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
+
+    // 2. Entity-obscured prefix declared on the skipped Choice wrapper: `<mc:Choice>` itself
+    // has no colliding prefixed attributes, while its child `<x p:id="1" q:id="2"/>` inherits
+    // the obscured `q` binding and reports Unresolved(NamespaceBinding) at `<x/>` (raw event 4:
+    // DocType=1, w:p=2, mc:AlternateContent=3, mc:Choice=4, x=5).
+    let choice_wrapper_entity = format!(
+        "<!DOCTYPE w:p [<!ENTITY ns \"urn:a\">]><w:p xmlns:w=\"{NS_W}\" xmlns:mc=\"{NS_MC}\" xmlns:mac=\"{NS_MAC11}\" xmlns:p=\"urn:a\"><mc:AlternateContent><mc:Choice Requires=\"mac\" xmlns:q=\"&ns;\"><x p:id=\"1\" q:id=\"2\"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"
+    );
+    let mut p_choice = MceProjector::new(&choice_wrapper_entity);
+    assert!(matches!(p_choice.next_event().expect("doctype"), ProjectedEvent::Event(Event::DocType(_))));
+    assert!(matches!(p_choice.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(
+        matches!(p_choice.next_event().expect("unresolved at x"), ProjectedEvent::Unresolved(UnresolvedReason::NamespaceBinding)),
+        "Choice-wrapper entity-obscured prefix must yield Unresolved(NamespaceBinding) at <x/>"
+    );
+    assert_eq!(p_choice.raw_events(), 5, "Unresolved must trigger on <x p:id q:id/>, not on <mc:Choice>");
+    assert!(p_choice.saw_unresolved());
+    assert!(matches!(p_choice.next_event().expect("ok"), ProjectedEvent::Event(Event::Empty(_))));
+    assert!(matches!(p_choice.next_event().expect("end p"), ProjectedEvent::Event(Event::End(_))));
+    assert!(matches!(p_choice.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
+
+    // 3. Inherited malformed numeric character reference (`&#x110000;` is outside Unicode) fails
+    // normalization just like an unexpanded general entity and must withhold `<x p:id q:id/>`.
+    let inherited_malformed_numref = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="urn:a" xmlns:q="urn:&#x110000;"><mc:AlternateContent><mc:Choice Requires="mac"><x p:id="1" q:id="2"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    assert_eq!(
+        project(&inherited_malformed_numref).expect("inherited malformed numeric ref"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Unresolved("NamespaceBinding"),
+            Step::Empty(NS_W.to_string(), "ok".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+
+    // 4. Valid numeric character reference (`urn:&#x61;` -> `urn:a`) resolves cleanly and
+    // catches the expanded-name duplicate as a definitive error.
+    let valid_numref_dup = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="urn:a" xmlns:q="urn:&#x61;"><mc:AlternateContent><mc:Choice Requires="mac"><x p:id="1" q:id="2"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let mut p_num = MceProjector::new(&valid_numref_dup);
+    assert!(matches!(p_num.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(
+        matches!(p_num.next_event(), Err(XmlError::InvalidAttr(AttrError::Duplicated(_, _)))),
+        "valid numeric reference urn:&#x61; must resolve to urn:a and catch the duplicate"
+    );
+
+    // 5. Additional shapes: obscured-before-bound order, two obscured prefixes sharing a local
+    // name, obscured prefix used directly on a skipped opening tag, and shadowing + pop restore.
+    let reversed_order = format!(
+        "<!DOCTYPE w:p [<!ENTITY ns \"urn:a\">]><w:p xmlns:w=\"{NS_W}\" xmlns:mc=\"{NS_MC}\" xmlns:mac=\"{NS_MAC11}\" xmlns:p=\"urn:a\" xmlns:q=\"&ns;\"><mc:AlternateContent><mc:Choice Requires=\"mac\"><x q:id=\"1\" p:id=\"2\"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"
+    );
+    let both_obscured = format!(
+        "<!DOCTYPE w:p [<!ENTITY ns1 \"urn:a\"><!ENTITY ns2 \"urn:a\">]><w:p xmlns:w=\"{NS_W}\" xmlns:mc=\"{NS_MC}\" xmlns:mac=\"{NS_MAC11}\" xmlns:q=\"&ns1;\" xmlns:r=\"&ns2;\"><mc:AlternateContent><mc:Choice Requires=\"mac\"><x q:id=\"1\" r:id=\"2\"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"
+    );
+    let on_skipped_open = format!(
+        "<!DOCTYPE w:p [<!ENTITY ns \"urn:a\">]><w:p xmlns:w=\"{NS_W}\" xmlns:mc=\"{NS_MC}\" xmlns:mac=\"{NS_MAC11}\" xmlns:p=\"urn:a\" xmlns:q=\"&ns;\"><mc:AlternateContent><mc:Choice Requires=\"mac\" p:id=\"1\" q:id=\"2\"/><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"
+    );
+    let shadow_then_restore = format!(
+        "<!DOCTYPE w:p [<!ENTITY ns \"urn:a\">]><w:p xmlns:w=\"{NS_W}\" xmlns:mc=\"{NS_MC}\" xmlns:mac=\"{NS_MAC11}\" xmlns:p=\"urn:a\" xmlns:q=\"&ns;\"><mc:AlternateContent><mc:Choice Requires=\"mac\"><x xmlns:q=\"urn:b\" p:id=\"1\" q:id=\"2\"/><y p:id=\"1\" q:id=\"2\"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"
+    );
+    for (label, xml) in [
+        ("reversed order", reversed_order),
+        ("two obscured prefixes", both_obscured),
+        ("skipped opening tag", on_skipped_open),
+        ("inner rebind then restore", shadow_then_restore),
+    ] {
+        assert_eq!(
+            project(&xml).unwrap_or_else(|err| panic!("{label}: unexpected error {err}")),
+            vec![
+                Step::Start(NS_W.to_string(), "p".to_string()),
+                Step::Unresolved("NamespaceBinding"),
+                Step::Empty(NS_W.to_string(), "ok".to_string()),
+                Step::End(NS_W.to_string(), "p".to_string()),
+            ],
+            "{label} must emit exactly one Unresolved(NamespaceBinding)"
+        );
+    }
+
+    // 6. Definitive duplicate takes precedence over obscured-prefix Unresolved.
+    let def_dup_wins = format!(
+        "<!DOCTYPE w:p [<!ENTITY ns \"urn:a\">]><w:p xmlns:w=\"{NS_W}\" xmlns:mc=\"{NS_MC}\" xmlns:mac=\"{NS_MAC11}\" xmlns:p=\"urn:a\" xmlns:r=\"urn:a\" xmlns:q=\"&ns;\"><mc:AlternateContent><mc:Choice Requires=\"mac\"><x q:id=\"1\" p:id=\"2\" r:id=\"3\"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"
+    );
+    let mut p_dup = MceProjector::new(&def_dup_wins);
+    assert!(matches!(p_dup.next_event().expect("doctype"), ProjectedEvent::Event(Event::DocType(_))));
+    assert!(matches!(p_dup.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(
+        matches!(p_dup.next_event(), Err(XmlError::InvalidAttr(AttrError::Duplicated(_, _)))),
+        "definitive duplicate must take precedence over obscured-prefix Unresolved"
+    );
+
+    // 7. Controls: an obscured binding that does NOT prevent an expanded-name comparison
+    // (unused prefix or distinct local names) projects cleanly without Unresolved.
+    let unused_obscured = format!(
+        "<!DOCTYPE w:p [<!ENTITY ns \"urn:a\">]><w:p xmlns:w=\"{NS_W}\" xmlns:mc=\"{NS_MC}\" xmlns:mac=\"{NS_MAC11}\" xmlns:p=\"urn:a\"><mc:AlternateContent><mc:Choice Requires=\"mac\" xmlns:q=\"&ns;\"><x a=\"1\"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"
+    );
+    let distinct_locals = format!(
+        "<!DOCTYPE w:p [<!ENTITY ns \"urn:a\">]><w:p xmlns:w=\"{NS_W}\" xmlns:mc=\"{NS_MC}\" xmlns:mac=\"{NS_MAC11}\" xmlns:p=\"urn:a\" xmlns:q=\"&ns;\"><mc:AlternateContent><mc:Choice Requires=\"mac\"><x p:id=\"1\" q:other=\"2\"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"
+    );
+    for (label, xml) in [("unused obscured prefix", unused_obscured), ("distinct local names", distinct_locals)] {
+        assert_eq!(
+            project(&xml).unwrap_or_else(|err| panic!("{label}: unexpected error {err}")),
+            vec![
+                Step::Start(NS_W.to_string(), "p".to_string()),
+                Step::Empty(NS_W.to_string(), "ok".to_string()),
+                Step::End(NS_W.to_string(), "p".to_string()),
+            ],
+            "{label} must project cleanly without Unresolved"
+        );
+    }
+}
