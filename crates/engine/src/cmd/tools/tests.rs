@@ -3606,3 +3606,46 @@ fn align_block_run_oversize_and_budget_fallbacks() {
     assert_eq!(pairs[6], super::RunPair::Ins(5));
     assert_eq!(pairs[1001], super::RunPair::Del(1000));
 }
+
+/// #5861: Equal-count unrelated paragraphs pair positionally.
+#[test]
+fn compare_equal_count_unrelated_paragraphs_pairs_positionally() {
+    let original = "Alpha bravo charlie.\nDelta echo foxtrot.";
+    let revised = "Golf hotel india.\nJuliet kilo lima.";
+    let mut s = Session::new(Document::from_text(original));
+    s.run("review.compare", &json!({"text": revised})).unwrap();
+    assert_eq!(s.doc.body.len(), 2);
+    let mut s_accept = Session::new(s.doc.clone());
+    s_accept.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s_accept.doc.plain_text(StoryRef::Body), revised);
+    let mut s_reject = Session::new(s.doc.clone());
+    s_reject.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s_reject.doc.plain_text(StoryRef::Body), original);
+}
+
+/// #5861: Single-token headings pair across insertions via character similarity.
+#[test]
+fn compare_single_token_headings_paired_across_insertion() {
+    let original = "Introduction\nKeep anchor.";
+    let revised = "Preamble note.\nIntroductions\nKeep anchor.";
+    let mut s = Session::new(Document::from_text(original));
+    s.run("review.compare", &json!({"text": revised})).unwrap();
+    assert_eq!(s.doc.body.len(), 3);
+    let p_heading = s.doc.body[1].as_para().unwrap();
+    assert!(p_heading.run_ranges().any(|(r, c)| c.del.is_some() && p_heading.text[r].contains("Introduction")));
+    assert!(p_heading.run_ranges().any(|(r, c)| c.ins.is_some() && p_heading.text[r].contains("Introductions")));
+}
+
+/// #5861: Long paragraphs sharing a prefix diff cleanly without collapsing.
+#[test]
+fn compare_long_paragraphs_sharing_prefix_diff_cleanly() {
+    let common_prefix = "word ".repeat(500);
+    let original = format!("{common_prefix}unique_original_ending");
+    let revised = format!("{common_prefix}unique_revised_ending");
+    let mut s = Session::new(Document::from_text(&original));
+    s.run("review.compare", &json!({"text": revised})).unwrap();
+    assert_eq!(s.doc.body.len(), 1);
+    let p = s.doc.body[0].as_para().unwrap();
+    assert!(p.run_ranges().any(|(r, c)| c.del.is_some() && p.text[r].contains("unique_original_ending")));
+    assert!(p.run_ranges().any(|(r, c)| c.ins.is_some() && p.text[r].contains("unique_revised_ending")));
+}

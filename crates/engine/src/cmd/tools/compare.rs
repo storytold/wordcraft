@@ -38,6 +38,7 @@ struct DiffCtx<'a> {
     author: &'a str,
     date: &'a str,
     budget: &'a mut u64,
+    sim_budget: &'a mut u64,
     char_fallbacks: &'a mut usize,
     table_fallbacks: &'a mut usize,
     changes: usize,
@@ -124,6 +125,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let ins = (s.doc.revisions.len() - 1) as u32;
     s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, author.clone(), date.clone()));
     let del = (s.doc.revisions.len() - 1) as u32;
+    let mut sim_budget = MAX_SIM_BUDGET;
     let mut char_fallbacks = 0usize;
     let mut table_fallbacks = 0usize;
     let (out, changes) = {
@@ -134,6 +136,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
             author: &author,
             date: &date,
             budget: &mut budget,
+            sim_budget: &mut sim_budget,
             char_fallbacks: &mut char_fallbacks,
             table_fallbacks: &mut table_fallbacks,
             changes: 0,
@@ -411,7 +414,22 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 let (a, b) = (old.get(i), new.get(j));
                 // The revised block, with its formatting and object changes tracked.
                 if let (Some(Block::Para(pa)), Some(Block::Para(pb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
-                    if !same_objects(&doc.parts, ctx.opts, pa, pb) {
+                    if section_incompatible(pa, pb, ctx.opts, ctx.plain_revised) {
+                        if let Some(x) = a {
+                            out.push(Arc::new(mark_block(
+                                x,
+                                &|c| {
+                                    c.del.get_or_insert(ctx.del);
+                                },
+                                &|_| {},
+                            )));
+                            ctx.changes = ctx.changes.saturating_add(1);
+                        }
+                        if let Some(x) = b {
+                            out.push(Arc::new(mark_inserted_block(x, ctx.ins)));
+                            ctx.changes = ctx.changes.saturating_add(1);
+                        }
+                    } else if !same_objects(&doc.parts, ctx.opts, pa, pb) {
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
                         out.push(para_block(word_diff(doc, pa, pb, ctx)));
@@ -437,34 +455,20 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 k += 1;
             }
             Some(_) => {
-                // A run of deletions and insertions: changed paragraphs pair up and are diffed
-                // word by word (or by character); the rest are deleted or inserted whole.
+                // A run of deletions and insertions: changed paragraphs pair up by text similarity
+                // and are diffed word by word (or by character); unpartnered blocks are deleted
+                // or inserted whole.
                 let run = ops.get(k..).unwrap_or_default().iter().take_while(|o| **o != Op::Same).count();
                 let dels = ops.get(k..k + run).unwrap_or_default().iter().filter(|o| **o == Op::Del).count();
                 let inss = run - dels;
-                for x in 0..dels.max(inss) {
-                    let (a, b) = (if x < dels { old.get(i + x) } else { None }, if x < inss { new.get(j + x) } else { None });
-                    match (a.map(|x| &**x), b.map(|x| &**x)) {
-                        (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
-                        _ => {
-                            if let Some(x) = a {
-                                out.push(Arc::new(mark_block(
-                                    x,
-                                    &|c| {
-                                        // An existing deletion is another author's: keep their revision
-                                        // stamp instead of re-attributing the paragraph to this compare.
-                                        c.del.get_or_insert(ctx.del);
-                                    },
-                                    &|_| {},
-                                )));
-                            }
-                            if let Some(x) = b {
-                                out.push(Arc::new(mark_block(x, &|c| c.ins = Some(ctx.ins), &|c| c.del = None)));
-                            }
-                        }
-                    }
-                    ctx.changes = ctx.changes.saturating_add(1);
-                }
+                let old_slice = old.get(i..i + dels).unwrap_or_default();
+                let new_slice = new.get(j..j + inss).unwrap_or_default();
+                let run_cap = MAX_RUN_SIM_BUDGET.min(*ctx.sim_budget);
+                let mut run_budget = run_cap;
+                let pairs = align_block_run(old_slice, new_slice, ctx.opts, ctx.plain_revised, &mut run_budget);
+                *ctx.sim_budget = ctx.sim_budget.saturating_sub(run_cap.saturating_sub(run_budget));
+                let added = emit_run_pairs(doc, &pairs, old_slice, new_slice, ctx, &mut out);
+                ctx.changes = ctx.changes.saturating_add(added);
                 i += dels;
                 j += inss;
                 k += run.max(1);
@@ -2129,6 +2133,103 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         }
     }
     p
+}
+
+/// Per-run similarity LCS cell allowance.
+const MAX_RUN_SIM_BUDGET: u64 = 5_000_000;
+/// Aggregate document-wide similarity LCS cell budget across all edit runs.
+const MAX_SIM_BUDGET: u64 = 25_000_000;
+
+/// Returns a copy of `b` with all text runs and paragraph marks marked as inserted under `ins`,
+/// clearing foreign revision metadata including paragraph-level and section formatting changes.
+fn mark_inserted_block(b: &Block, ins: u32) -> Block {
+    let mut out = b.clone();
+    let mut todo = vec![&mut out];
+    while let Some(blk) = todo.pop() {
+        match blk {
+            Block::Para(p) => {
+                let len = p.len();
+                let _ = p.format(0, len, &|c| {
+                    c.ins = Some(ins);
+                    c.del = None;
+                    c.fmt_change = None;
+                });
+                p.mark.ins = Some(ins);
+                p.mark.del = None;
+                p.mark.fmt_change = None;
+                p.props.fmt_change = None;
+                if let Some(sec) = p.section.as_deref_mut() {
+                    sec.fmt_change = None;
+                }
+                p.touch();
+            }
+            Block::Table(t) => {
+                for c in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+                    todo.extend(c.blocks.iter_mut().map(Arc::make_mut));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Emits alignment pairs within an edit run, diffing paired paragraphs or emitting whole-block
+/// deletions and insertions.
+fn emit_run_pairs(
+    doc: &mut Document,
+    pairs: &[RunPair],
+    old_s: &[Arc<Block>],
+    new_s: &[Arc<Block>],
+    ctx: &mut DiffCtx<'_>,
+    out: &mut Vec<Arc<Block>>,
+) -> usize {
+    let mut changes = 0usize;
+    for &pair in pairs {
+        match pair {
+            RunPair::Diff(u, v) => {
+                if let (Some(Block::Para(pa)), Some(Block::Para(pb))) = (old_s.get(u).map(|x| &**x), new_s.get(v).map(|x| &**x)) {
+                    if section_incompatible(pa, pb, ctx.opts, ctx.plain_revised) {
+                        if let Some(x) = old_s.get(u) {
+                            out.push(Arc::new(mark_block(
+                                x,
+                                &|c| {
+                                    c.del.get_or_insert(ctx.del);
+                                },
+                                &|_| {},
+                            )));
+                            changes += 1;
+                        }
+                        if let Some(x) = new_s.get(v) {
+                            out.push(Arc::new(mark_inserted_block(x, ctx.ins)));
+                            changes += 1;
+                        }
+                    } else {
+                        out.push(para_block(word_diff(doc, pa, pb, ctx)));
+                        changes += 1;
+                    }
+                }
+            }
+            RunPair::Del(u) => {
+                if let Some(x) = old_s.get(u) {
+                    out.push(Arc::new(mark_block(
+                        x,
+                        &|c| {
+                            c.del.get_or_insert(ctx.del);
+                        },
+                        &|_| {},
+                    )));
+                    changes += 1;
+                }
+            }
+            RunPair::Ins(v) => {
+                if let Some(x) = new_s.get(v) {
+                    out.push(Arc::new(mark_inserted_block(x, ctx.ins)));
+                    changes += 1;
+                }
+            }
+        }
+    }
+    changes
 }
 
 /// Minimum word-level similarity score (out of 1000) to pair two differing paragraphs.
