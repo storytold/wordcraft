@@ -40,6 +40,9 @@ pub enum Access {
 pub struct AutomationRoots {
     read: Option<Root>,
     write: Option<Root>,
+    /// Folders an agent may never read or write, even when a granted root contains them:
+    /// the app's settings and the launcher's agent configuration (#10028).
+    protected: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -64,22 +67,45 @@ impl Root {
     }
 }
 
+/// The app's settings folder and the launcher's agent configuration folder, which a confined
+/// agent must not change even when a granted root contains them (#10028). On the desktop the
+/// launcher's folder is a sibling of the app's settings folder; the lowercase spelling covers
+/// case-sensitive platforms.
+fn protected_dirs() -> Vec<PathBuf> {
+    let Some(settings) = wordcraft_control_key::settings_dir() else {
+        return Vec::new();
+    };
+    let mut out = vec![settings.clone()];
+    if let Some(parent) = settings.parent() {
+        for name in ["ArtCraft", "artcraft"] {
+            out.push(parent.join(name).join("mcp"));
+        }
+    }
+    out
+}
+
 impl AutomationRoots {
     /// The roots `read` and `write`, which must be existing folders; `None` when neither is given
     /// (nothing is confined then).
     pub fn new(read: Option<&Path>, write: Option<&Path>) -> Result<Option<Arc<Self>>, String> {
+        Self::new_with_protected(read, write, protected_dirs())
+    }
+
+    /// `new` with the protected folders supplied, so a test can use its own temporary folders.
+    fn new_with_protected(read: Option<&Path>, write: Option<&Path>, protected: Vec<PathBuf>) -> Result<Option<Arc<Self>>, String> {
         if read.is_none() && write.is_none() {
             return Ok(None);
         }
         let read = read.map(|p| Root::open(p, Access::Read)).transpose()?;
         let write = write.map(|p| Root::open(p, Access::Write)).transpose()?;
-        Ok(Some(Arc::new(Self { read, write })))
+        let protected = protected.iter().filter_map(|p| resolve(&p.to_string_lossy()).ok()).collect();
+        Ok(Some(Arc::new(Self { read, write, protected })))
     }
 
     /// Roots that grant no access at all: what an agent gets when its folders can't be used, so it
     /// is refused rather than left unconfined.
     pub fn none() -> Arc<Self> {
-        Arc::new(Self { read: None, write: None })
+        Arc::new(Self { read: None, write: None, protected: Vec::new() })
     }
 
     /// The read root, absolute with its links followed.
@@ -104,6 +130,12 @@ impl AutomationRoots {
                 Access::Write => Err(format!("automation filesystem access is not granted: write authority is absent: {path}")),
             };
         };
+        let resolved = resolve(path)?;
+        // A broad root must not give an agent the app's own settings or the launcher's agent
+        // configuration: writing them would widen what agents may do on the next launch (#10028).
+        if self.protected.iter().any(|folder| inside(&resolved, folder)) {
+            return Err(format!("automation path rejected: the app's settings and launcher folders are not available to agents: {path}"));
+        }
         // Writing replaces or removes the directory entry `path` names (a safe save renames its
         // temporary file over it, a rename removes it): that entry must be inside the root too,
         // not only what a link there leads to (#3735).
@@ -111,7 +143,7 @@ impl AutomationRoots {
             Access::Read => Ok(true),
             Access::Write => resolve_entry(path).map(|entry| inside(&entry, folder)),
         };
-        if inside(&resolve(path)?, folder) && entry_inside()? {
+        if inside(&resolved, folder) && entry_inside()? {
             return Ok(());
         }
         let root = shown.display();
@@ -361,6 +393,30 @@ mod tests {
         let e = roots.check(&s(base.join("in/a.docx")), Access::Write).unwrap_err();
         assert!(e.contains("outside the write root"), "{e}");
         assert!(roots.check(&s(base.join("out/x.png")), Access::Read).unwrap_err().contains("outside the read root"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// #10028: a home folder as the write root must not let an agent change the app's settings or
+    /// the launcher's agent configuration, even though those folders are inside the root.
+    #[test]
+    fn settings_and_launcher_folders_are_refused_inside_a_home_root() {
+        let base = std::env::temp_dir().join(format!("wc-file-access-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let settings = base.join("WordCraft");
+        let launcher = base.join("ArtCraft/mcp");
+        std::fs::create_dir_all(&settings).unwrap();
+        std::fs::create_dir_all(&launcher).unwrap();
+        std::fs::write(settings.join("config.toml"), "connectAgents = false").unwrap();
+        std::fs::write(launcher.join("apps.json"), "{}").unwrap();
+        std::fs::write(base.join("Notes.docx"), "x").unwrap();
+        let roots = AutomationRoots::new_with_protected(Some(&base), Some(&base), vec![settings.clone(), launcher.clone()]).unwrap().unwrap();
+        let config = s(settings.join("config.toml"));
+        let e = roots.check(&config, Access::Write).unwrap_err();
+        assert!(e.contains("config.toml") && e.contains("settings and launcher"), "{e}");
+        assert!(roots.check(&config, Access::Read).is_err(), "reading the settings is refused too");
+        let e = roots.check(&s(launcher.join("apps.json")), Access::Write).unwrap_err();
+        assert!(e.contains("apps.json"), "{e}");
+        assert_eq!(roots.check(&s(base.join("Notes.docx")), Access::Write), Ok(()), "ordinary files in the same root still work");
         let _ = std::fs::remove_dir_all(base);
     }
 
