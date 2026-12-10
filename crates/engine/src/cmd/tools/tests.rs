@@ -3504,3 +3504,89 @@ fn language_document_scope_is_refused_under_protection() {
         assert!(s.prefs.detect_language, "{mode}: the detect preference is untouched");
     }
 }
+
+/// #5861: Verifies revision range mapping across lowercase expansions (e.g. İ -> i\u{0307}).
+#[test]
+fn compare_maps_revision_ranges_across_lowercase_expansions() {
+    let mut orig = Document::from_text("i\u{0307}x keep old");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Insert,
+        author: "Author".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(0, 3, &|c| {
+            c.bold = Some(true);
+            c.ins = Some(0);
+        });
+        let _ = p.format(3, 5, &|c| {
+            c.italic = Some(true);
+            c.ins = Some(0);
+        });
+    }
+    let mut rev = Document::from_text("İx keep new");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        let _ = p.format(0, 2, &|c| c.bold = Some(true));
+        let _ = p.format(2, 4, &|c| c.italic = Some(true));
+    }
+    let mut s = Session::new(orig);
+    let path = std::env::temp_dir().join(format!("wc-compare-case-exp-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "caseChanges": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let p = s.doc.body[0].as_para().unwrap();
+    let expanded_run = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "İ").unwrap();
+    assert_eq!(expanded_run.1.bold, Some(true));
+    assert_eq!(expanded_run.1.fmt_change, None);
+    let suffix_run = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "x ").unwrap();
+    assert_eq!(suffix_run.1.bold, None);
+    assert_eq!(suffix_run.1.italic, Some(true));
+    assert_eq!(suffix_run.1.fmt_change, None);
+    let keep_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("keep")).unwrap();
+    assert_eq!(keep_run.1.ins, None);
+}
+
+/// #5861: Verifies revision range mapping across Greek final sigma and whitespace normalization.
+#[test]
+fn compare_maps_revision_ranges_across_greek_final_sigma() {
+    let mut orig = Document::from_text("ΟΣ\t\tx keep old");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Insert,
+        author: "Author".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(0, 4, &|c| {
+            c.bold = Some(true);
+            c.ins = Some(0);
+        });
+        let _ = p.format(4, 6, &|c| c.ins = Some(0));
+        let _ = p.format(6, 8, &|c| {
+            c.italic = Some(true);
+            c.ins = Some(0);
+        });
+    }
+    let mut rev = Document::from_text("ος\tx keep new");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        let _ = p.format(0, 4, &|c| c.bold = Some(true));
+        let _ = p.format(5, 7, &|c| c.italic = Some(true));
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-greek-sigma-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "caseChanges": false, "whiteSpace": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let p = s.doc.body[0].as_para().unwrap();
+    let sigma_run = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "ος").unwrap();
+    assert_eq!(sigma_run.1.bold, Some(true));
+    assert_eq!(sigma_run.1.fmt_change, None);
+    let suffix_run = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "x ").unwrap();
+    assert_eq!(suffix_run.1.italic, Some(true));
+    assert_eq!(suffix_run.1.fmt_change, None);
+    let keep_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("keep")).unwrap();
+    assert_eq!(keep_run.1.ins, None);
+}
