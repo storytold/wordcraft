@@ -215,8 +215,9 @@ impl Recorder<'_> {
                 if let Some(Replacement(w)) = self.change(&tb.props, &ta.props, strip_table, |t| &t.fmt_change) {
                     ta.props.fmt_change = w;
                 }
+                let row_strip = if self.clear_prior { strip_row_compare } else { strip_row };
                 for (rb, ra) in tb.rows.iter().zip(ta.rows.iter_mut()) {
-                    if let Some(Replacement(w)) = self.change(&rb.props, &ra.props, strip_row, |r| &r.fmt_change) {
+                    if let Some(Replacement(w)) = self.change(&rb.props, &ra.props, row_strip, |r| &r.fmt_change) {
                         ra.props.fmt_change = w;
                     }
                     if rb.cells.len() != ra.cells.len() {
@@ -263,13 +264,24 @@ impl Recorder<'_> {
     }
 }
 
-/// The formatting-comparison strips: what isn't formatting in these properties. A cell's merge
-/// is structure, a section's headers and footers are content.
+/// The formatting-comparison strips: what isn't formatting in these properties. A row's grid
+/// offsets and a cell's merge are structure, and a section's headers and footers are content.
 fn strip_table(t: &TableProps) -> TableProps {
     TableProps { fmt_change: None, ..t.clone() }
 }
 fn strip_row(r: &RowProps) -> RowProps {
-    RowProps { fmt_change: None, exceptions: r.exceptions.as_deref().map(|e| Box::new(strip_table(e))), ..r.clone() }
+    RowProps { fmt_change: None, grid_before: 0, w_before: None, grid_after: 0, w_after: None, ..r.clone() }
+}
+fn strip_row_compare(r: &RowProps) -> RowProps {
+    RowProps {
+        fmt_change: None,
+        exceptions: r.exceptions.as_deref().map(|e| Box::new(strip_table(e))),
+        grid_before: 0,
+        w_before: None,
+        grid_after: 0,
+        w_after: None,
+        ..r.clone()
+    }
 }
 fn strip_cell(c: &CellProps) -> CellProps {
     CellProps { fmt_change: None, span: 0, vmerge: VMerge::None, ..c.clone() }
@@ -491,7 +503,7 @@ pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions
 /// copied over, so any surviving `fmt_change` is always one Compare created. A table is compared
 /// when its row count and grid match; each row's properties are compared even when another row's
 /// cell count differs (only that row's cells are then skipped).
-pub(crate) fn compare_block(old: &Arc<Block>, new: &mut Arc<Block>, revisions: &mut Vec<Revision>, author: &str, date: &str) {
+pub(crate) fn compare_block(old: &Arc<Block>, new: &mut Arc<Block>, depth: usize, revisions: &mut Vec<Revision>, author: &str, date: &str) {
     clear_block_revisions(new);
     let mut r = Recorder {
         author: author.to_string(),
@@ -502,7 +514,7 @@ pub(crate) fn compare_block(old: &Arc<Block>, new: &mut Arc<Block>, revisions: &
         keep_section_refs: true,
         clear_prior: true,
     };
-    r.block(old, new, 0);
+    r.block(old, new, depth);
 }
 
 /// Compare Documents: record how the final section `new` (the revised version) is formatted
@@ -680,10 +692,18 @@ pub fn resolve_table(t: &mut Table, accept: bool) {
     }
 }
 
-/// Accept or reject a row's change.
+/// Accept or reject a row's change. Grid offsets are the table's structure, not formatting: they
+/// stay.
 pub fn resolve_row(r: &mut Row, accept: bool) {
     if let Some(ch) = r.props.fmt_change.take().filter(|_| !accept) {
-        r.props = RowProps { fmt_change: None, ..ch.old };
+        r.props = RowProps {
+            fmt_change: None,
+            grid_before: r.props.grid_before,
+            w_before: r.props.w_before,
+            grid_after: r.props.grid_after,
+            w_after: r.props.w_after,
+            ..ch.old
+        };
     }
 }
 
@@ -732,10 +752,7 @@ pub fn table_diff(t: &TableProps) -> Vec<Value> {
         .unwrap_or_default()
 }
 pub fn row_diff(r: &RowProps) -> Vec<Value> {
-    r.fmt_change
-        .as_ref()
-        .map(|ch| diff(&RowProps { fmt_change: None, ..ch.old.clone() }, &RowProps { fmt_change: None, ..r.clone() }))
-        .unwrap_or_default()
+    r.fmt_change.as_ref().map(|ch| diff(&strip_row(&ch.old), &strip_row(r))).unwrap_or_default()
 }
 pub fn cell_diff(c: &CellProps) -> Vec<Value> {
     c.fmt_change

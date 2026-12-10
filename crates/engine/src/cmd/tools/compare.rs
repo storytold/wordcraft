@@ -449,7 +449,9 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     diff_matched_table(doc, (a, ta), (b, tb), ctx, depth, &mut out);
                 } else if let Some(x) = b.or(a) {
                     let mut kept = x.clone();
-                    clear_block_revisions(&mut kept);
+                    if b.is_some() {
+                        clear_block_revisions(&mut kept);
+                    }
                     out.push(kept);
                 }
                 i += 1;
@@ -471,7 +473,9 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                                 out.push(Arc::new(mark_block(x, &|c| c.del = Some(ctx.del))));
                             }
                             if let Some(x) = b {
-                                out.push(Arc::new(mark_block(x, &|c| c.ins = Some(ctx.ins))));
+                                let mut clean = (**x).clone();
+                                strip_block_revisions(&mut clean);
+                                out.push(Arc::new(mark_block(&clean, &|c| c.ins = Some(ctx.ins))));
                             }
                         }
                     }
@@ -1355,15 +1359,17 @@ fn diff_matched_table(
             if ctx.opts.formatting {
                 let baseline = t.clone();
                 let before = doc.revisions.len();
-                crate::cmd::fmt_revisions::compare_block(ab, &mut t, &mut doc.revisions, ctx.author, ctx.date);
-                if doc.revisions.len() > before || block_changed_ignoring_refs(&t, &baseline) {
+                crate::cmd::fmt_revisions::compare_block(ab, &mut t, depth, &mut doc.revisions, ctx.author, ctx.date);
+                if doc.revisions.len() > before || block_changed_ignoring_refs(&t, &baseline, depth) {
                     ctx.changes = ctx.changes.saturating_add(1);
                 }
             }
             out.push(t);
         } else if let Some(x) = b.or(a) {
             let mut kept = x.clone();
-            clear_block_revisions(&mut kept);
+            if b.is_some() {
+                clear_block_revisions(&mut kept);
+            }
             out.push(kept);
         }
     } else if depth < wordcraft_doc::table::MAX_TABLE_DEPTH && same_table_cells(ta, tb, ctx) {
@@ -1371,7 +1377,9 @@ fn diff_matched_table(
     } else {
         if let Some(x) = a.or(b) {
             let mut kept = x.clone();
-            clear_block_revisions(&mut kept);
+            if a.is_none() {
+                clear_block_revisions(&mut kept);
+            }
             out.push(kept);
         }
         *ctx.table_fallbacks = ctx.table_fallbacks.saturating_add(1);
@@ -1475,9 +1483,7 @@ fn diff_table(
                     cb.blocks.push(para_block(Paragraph::new()));
                 }
             } else {
-                for b in &mut cb.blocks {
-                    clear_block_revisions(b);
-                }
+                cb.blocks = ca.blocks.clone();
             }
         }
     }
@@ -1676,16 +1682,8 @@ fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
                 p.touch();
             }
             Block::Table(t) => {
-                t.props.fmt_change = None;
-                for r in &mut t.rows {
-                    r.props.fmt_change = None;
-                    if let Some(ex) = r.props.exceptions.as_deref_mut() {
-                        ex.fmt_change = None;
-                    }
-                    for c in &mut r.cells {
-                        c.props.fmt_change = None;
-                        todo.extend(c.blocks.iter_mut().map(Arc::make_mut));
-                    }
+                for c in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+                    todo.extend(c.blocks.iter_mut().map(Arc::make_mut));
                 }
             }
         }
@@ -1970,11 +1968,11 @@ fn block_without_section_refs(b: &Block, depth: usize) -> Block {
 
 /// Whether `after` differs from `before` in anything but restored embedded-section references;
 /// without a section anywhere (the common case) it compares directly, no clone.
-fn block_changed_ignoring_refs(after: &Block, before: &Block) -> bool {
-    if !block_has_section(after, 0) && !block_has_section(before, 0) {
+fn block_changed_ignoring_refs(after: &Block, before: &Block, depth: usize) -> bool {
+    if !block_has_section(after, depth) && !block_has_section(before, depth) {
         after != before
     } else {
-        block_without_section_refs(after, 0) != block_without_section_refs(before, 0)
+        block_without_section_refs(after, depth) != block_without_section_refs(before, depth)
     }
 }
 

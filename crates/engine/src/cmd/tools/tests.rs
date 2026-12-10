@@ -3595,7 +3595,7 @@ fn compare_block_keeps_a_cell_paragraphs_original_section_references() {
     let before = table(cell_para(original_id, 72.0));
     let mut after = table(cell_para(revised_id, 144.0));
     let mut revisions = Vec::new();
-    crate::cmd::fmt_revisions::compare_block(&before, &mut after, &mut revisions, "Reviewer", "2026-01-01T00:00:00Z");
+    crate::cmd::fmt_revisions::compare_block(&before, &mut after, 0, &mut revisions, "Reviewer", "2026-01-01T00:00:00Z");
     assert_eq!(revisions.iter().filter(|r| r.kind == RevisionKind::Format).count(), 1, "the margin change records exactly one formatting revision");
     let sec = cell_section(&after);
     assert!(sec.fmt_change.is_some(), "the cell paragraph's margin change yields w:sectPrChange");
@@ -4341,11 +4341,13 @@ fn compare_clears_prior_fmt_changes_in_diff_table_including_unchanged_cells() {
         d
     };
 
-    // Both original and revised carry the same nested table in cell[0][1] (so `ca.blocks == cb.blocks`,
-    // taking the unchanged-cell branch in `diff_table`) with pre-existing `fmt_change` records.
-    let original = make_doc(b"img-orig", None, true, false);
+    // Case 1: Only the revised side carries foreign `fmt_change` records on the nested table in
+    // cell[0][1] (`ca.blocks != cb.blocks`, routing through `diff_blocks` -> `diff_matched_table`).
+    // All foreign records on both outer and nested tables must be cleared while cell[1][0]'s real
+    // shading change is recorded cleanly.
+    let original = make_doc(b"img-orig", None, false, false);
     let revised = make_doc(b"img-rev", Some(red), true, true);
-    let (mut s, r) = compare_saved_json("diff_table_unchanged", original, &revised, json!({"author": "Comparer"}));
+    let (mut s, r) = compare_saved_json("diff_table_rev_foreign", original, &revised, json!({"author": "Comparer"}));
     assert!(r["changes"].as_u64().unwrap_or(0) >= 2, "media + cell shading changes recorded: {r}");
     let t = s.doc.body[0].as_table().unwrap();
     assert!(t.props.fmt_change.is_none(), "outer table foreign fmt_change cleared");
@@ -4361,12 +4363,12 @@ fn compare_clears_prior_fmt_changes_in_diff_table_including_unchanged_cells() {
     assert_eq!(rev.author, "Comparer");
     assert_eq!(ch10.old.shading, None, "old shading is base None, not Prior's blue");
 
-    // Unchanged cell[0][1]'s nested table must have all foreign records cleared.
+    // Revised-only foreign records on cell[0][1]'s nested table must be cleared.
     let nested = t.rows[0].cells[1].blocks[0].as_table().unwrap();
-    assert!(nested.props.fmt_change.is_none(), "unchanged-cell nested table fmt_change cleared");
-    assert!(nested.rows[0].props.fmt_change.is_none(), "unchanged-cell nested row fmt_change cleared");
-    assert!(nested.rows[0].props.exceptions.as_deref().unwrap().fmt_change.is_none(), "unchanged-cell nested row exception fmt_change cleared");
-    assert!(nested.rows[0].cells[0].props.fmt_change.is_none(), "unchanged-cell nested cell fmt_change cleared");
+    assert!(nested.props.fmt_change.is_none(), "revised-only nested table fmt_change cleared");
+    assert!(nested.rows[0].props.fmt_change.is_none(), "revised-only nested row fmt_change cleared");
+    assert!(nested.rows[0].props.exceptions.as_deref().unwrap().fmt_change.is_none(), "revised-only nested row exception fmt_change cleared");
+    assert!(nested.rows[0].cells[0].props.fmt_change.is_none(), "revised-only nested cell fmt_change cleared");
     assert_eq!(nested.props.align, Some(Align::Center));
     assert_eq!(nested.rows[0].cells[0].props.shading, Some(green));
 
@@ -4377,12 +4379,33 @@ fn compare_clears_prior_fmt_changes_in_diff_table_including_unchanged_cells() {
     let nested_rej = t_rej.rows[0].cells[1].blocks[0].as_table().unwrap();
     assert_eq!(nested_rej.props.align, Some(Align::Center));
     assert_eq!(nested_rej.rows[0].cells[0].props.shading, Some(green));
+
+    // Case 2: Both original and revised carry the EXACT same nested table in cell[0][1]
+    // (`ca.blocks == cb.blocks`), including a valid original-side pending formatting record at
+    // rev=0 ("Prior"). Compare reuses `ca.blocks` so that valid original record is preserved and
+    // Reject All restores its prior formatting.
+    let orig_shared = make_doc(b"img-orig", None, true, false);
+    let rev_shared = make_doc(b"img-rev", Some(red), true, true);
+    let (mut s_eq, _) = compare_saved_json("diff_table_equal_cell", orig_shared, &rev_shared, json!({"author": "Comparer"}));
+    let nested_eq = s_eq.doc.body[0].as_table().unwrap().rows[0].cells[1].blocks[0].as_table().unwrap();
+    let ch_tbl = nested_eq.props.fmt_change.as_ref().expect("unchanged cell reuses ca.blocks and keeps original table fmt_change");
+    assert_eq!(s_eq.doc.revisions.get(ch_tbl.rev as usize).map(|r| r.author.as_str()), Some("Prior"));
+    assert!(nested_eq.rows[0].props.fmt_change.is_some(), "original nested row fmt_change preserved");
+    assert!(nested_eq.rows[0].cells[0].props.fmt_change.is_some(), "original nested cell fmt_change preserved");
+
+    s_eq.run("review.rejectAll", &json!({})).unwrap();
+    let nested_eq_rej = s_eq.doc.body[0].as_table().unwrap().rows[0].cells[1].blocks[0].as_table().unwrap();
+    assert_eq!(nested_eq_rej.props.align, Some(Align::Right), "rejectAll restores original nested table's pending prior alignment");
+    assert_eq!(nested_eq_rej.rows[0].cells[0].props.shading, Some(blue), "rejectAll restores original nested cell's pending prior shading");
 }
 
-/// Base-side (ORIGINAL) pre-existing table/row/cell `fmt_change` records are equally foreign to
-/// Compare's result and must be cleared on every path: matched keep-revised (`compare_block` must
-/// not copy base `fmt_change` onto the result), fallback keep-original (`diff_matched_table` when
-/// media differs with incompatible layout), and deleted/inserted tables (`mark_block`).
+/// Original-side pending table/row/cell `fmt_change` records:
+/// 1. Matched keep-revised (`compare_block`): not copied onto the result when live props match.
+/// 2. Fallback keep-original (`diff_matched_table` incompatible grid): preserved on the kept
+///    original table because its `rev` indices still index `result.revisions`.
+/// 3. Deleted original + inserted revised (`mark_block`): preserved on the deleted original table
+///    so Reject All can restore both the table and its prior formatting, while cleared on the
+///    inserted revised table so foreign revision indices never leak.
 #[test]
 fn compare_clears_base_side_prior_table_fmt_changes_on_matched_fallback_and_deleted_tables() {
     use wordcraft_doc::props::{Align, CellPicture, CellProps, PropChange, Rgb, RowProps, TableProps};
@@ -4390,10 +4413,10 @@ fn compare_clears_base_side_prior_table_fmt_changes_on_matched_fallback_and_dele
     let red = Rgb(0xFF, 0, 0);
     let blue = Rgb(0, 0, 0xFF);
 
-    let add_prior = |d: &mut Document| {
+    let add_prior = |d: &mut Document, author: &str| {
         d.revisions.push(wordcraft_doc::Revision {
             kind: RevisionKind::Format,
-            author: "BasePrior".into(),
+            author: author.into(),
             date: "2020-01-01T00:00:00Z".into(),
             move_name: None,
         });
@@ -4407,7 +4430,7 @@ fn compare_clears_base_side_prior_table_fmt_changes_on_matched_fallback_and_dele
         t.rows[0].cells[0].props.shading = Some(red);
         t.rows[0].cells[0].props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
     });
-    add_prior(&mut orig_matched);
+    add_prior(&mut orig_matched, "BasePrior");
     let rev_matched = table_doc(|t| {
         t.props.align = Some(Align::Center);
         t.rows[0].cells[0].props.shading = Some(red);
@@ -4420,7 +4443,7 @@ fn compare_clears_base_side_prior_table_fmt_changes_on_matched_fallback_and_dele
     assert!(t.rows[0].cells[0].props.fmt_change.is_none(), "base cell fmt_change not copied to result");
 
     // 2. Fallback table (kept from ORIGINAL because media differs and grid widths differ):
-    //    base-side prior fmt_change must be cleared on the kept original table.
+    //    original-side pending fmt_change records remain intact and rejectable.
     let mut orig_fb = Document::from_text("x");
     let m1 = orig_fb.add_media(b"pic1".to_vec(), "png");
     let mut c1 = Cell::with_text("A");
@@ -4441,7 +4464,7 @@ fn compare_clears_base_side_prior_table_fmt_changes_on_matched_fallback_and_dele
         ..Default::default()
     };
     orig_fb.body = vec![Arc::new(Block::Table(t_orig_fb)), para_block(Paragraph::new())];
-    add_prior(&mut orig_fb);
+    add_prior(&mut orig_fb, "BasePrior");
 
     let mut rev_fb = Document::from_text("x");
     let m2 = rev_fb.add_media(b"pic2".to_vec(), "png");
@@ -4453,36 +4476,59 @@ fn compare_clears_base_side_prior_table_fmt_changes_on_matched_fallback_and_dele
         ..Default::default()
     };
     rev_fb.body = vec![Arc::new(Block::Table(t_rev_fb)), para_block(Paragraph::new())];
-    let (s, r) = compare_saved_json("base_fallback", orig_fb, &rev_fb, json!({"author": "Comparer"}));
+    let (mut s, r) = compare_saved_json("base_fallback", orig_fb, &rev_fb, json!({"author": "Comparer"}));
     assert!(r["notHonoured"].as_array().is_some_and(|a| a.iter().any(|v| v == "tables")), "fallback path was taken: {r}");
     let t = s.doc.body[0].as_table().unwrap();
     assert_eq!(t.props.align, Some(Align::Center), "kept original visible align preserved");
-    assert!(t.props.fmt_change.is_none(), "fallback kept-original table fmt_change cleared");
-    assert!(t.rows[0].props.fmt_change.is_none(), "fallback kept-original row fmt_change cleared");
-    assert!(t.rows[0].cells[0].props.fmt_change.is_none(), "fallback kept-original cell fmt_change cleared");
+    let fb_tbl_ch = t.props.fmt_change.as_ref().expect("fallback kept-original table fmt_change preserved");
+    assert_eq!(s.doc.revisions.get(fb_tbl_ch.rev as usize).map(|r| r.author.as_str()), Some("BasePrior"));
+    assert!(t.rows[0].props.fmt_change.is_some(), "fallback kept-original row fmt_change preserved");
+    assert!(t.rows[0].cells[0].props.fmt_change.is_some(), "fallback kept-original cell fmt_change preserved");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t_fb_rej = s.doc.body[0].as_table().unwrap();
+    assert_eq!(t_fb_rej.props.align, Some(Align::Right), "rejectAll restores original fallback table's pending align");
+    assert_eq!(t_fb_rej.rows[0].cells[0].props.shading, Some(blue), "rejectAll restores original fallback cell's pending shading");
 
     // 3. Deleted original + inserted revised table (`mark_block` path, triggered by text change):
-    //    both sides' prior fmt_change records must be cleared.
+    //    deleted original preserves its valid pending records; inserted revised clears its foreign ones.
     let mut orig_del = table_doc(|t| {
+        t.props.align = Some(Align::Center);
         t.props.fmt_change = PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() });
         t.rows[0].props.fmt_change = PropChange::boxed(0, RowProps { cant_split: true, ..Default::default() });
         t.rows[0].cells[0].props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
     });
-    add_prior(&mut orig_del);
+    add_prior(&mut orig_del, "BasePrior");
     let mut rev_ins = table_doc(|t| {
         t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("CHANGED", CharProps::default()))];
         t.props.fmt_change = PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() });
         t.rows[0].props.fmt_change = PropChange::boxed(0, RowProps { cant_split: true, ..Default::default() });
         t.rows[0].cells[0].props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
     });
-    add_prior(&mut rev_ins);
-    let (s, _) = compare_saved_json("del_ins_clear", orig_del, &rev_ins, json!({"author": "Comparer"}));
+    add_prior(&mut rev_ins, "RevPrior");
+    let (mut s, _) = compare_saved_json("del_ins_clear", orig_del, &rev_ins, json!({"author": "Comparer"}));
     let tables: Vec<&Table> = s.doc.body.iter().filter_map(|b| b.as_table()).collect();
     assert_eq!(tables.len(), 2, "deleted original and inserted revised tables");
-    for (idx, t) in tables.iter().enumerate() {
-        assert!(t.props.fmt_change.is_none(), "table {idx} fmt_change cleared on mark_block");
-        assert!(t.rows[0].props.fmt_change.is_none(), "table {idx} row fmt_change cleared on mark_block");
-        assert!(t.rows[0].cells[0].props.fmt_change.is_none(), "table {idx} cell fmt_change cleared on mark_block");
+    // tables[0] is the deleted ORIGINAL table: its valid BasePrior records are preserved.
+    let del_ch = tables[0].props.fmt_change.as_ref().expect("deleted original table keeps pending fmt_change");
+    assert_eq!(s.doc.revisions.get(del_ch.rev as usize).map(|r| r.author.as_str()), Some("BasePrior"));
+    assert!(tables[0].rows[0].props.fmt_change.is_some(), "deleted original row keeps pending fmt_change");
+    assert!(tables[0].rows[0].cells[0].props.fmt_change.is_some(), "deleted original cell keeps pending fmt_change");
+    // tables[1] is the inserted REVISED table: its foreign RevPrior records are cleared.
+    assert!(tables[1].props.fmt_change.is_none(), "inserted revised table fmt_change cleared");
+    assert!(tables[1].rows[0].props.fmt_change.is_none(), "inserted revised row fmt_change cleared");
+    assert!(tables[1].rows[0].cells[0].props.fmt_change.is_none(), "inserted revised cell fmt_change cleared");
+
+    // Reject All restores the deleted original table's content AND rejects its pending BasePrior
+    // formatting, while the inserted revised table's foreign records do not apply.
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let rej_tables: Vec<&Table> = s.doc.body.iter().filter_map(|b| b.as_table()).collect();
+    assert_eq!(rej_tables[0].rows[0].cells[0].blocks[0].as_para().unwrap().plain_text(), "A");
+    assert_eq!(rej_tables[0].props.align, Some(Align::Right), "rejectAll also restores original table's pending prior alignment");
+    assert_eq!(rej_tables[0].rows[0].cells[0].props.shading, Some(blue));
+    if let Some(ins_t) = rej_tables.get(1) {
+        assert_eq!(ins_t.rows[0].cells[0].blocks[0].as_para().unwrap().plain_text(), "");
+        assert!(ins_t.props.align.is_none(), "cleared foreign fmt_change on inserted table must not apply on rejectAll");
+        assert!(ins_t.rows[0].cells[0].props.shading.is_none());
     }
 }
 
@@ -5108,4 +5154,190 @@ fn compare_clears_revised_prior_para_revisions_inside_table_cells() {
     let t2 = s2.doc.body[0].as_table().unwrap();
     assert!(t2.rows[0].cells[0].props.fmt_change.is_some());
     assert_no_para_revisions(&s2.doc, t2.rows[0].cells[1].blocks[0].as_para().unwrap(), "diff_table_cell");
+}
+
+/// Structural row grid offsets (`grid_before`/`w_before`/`grid_after`/`w_after`) must not be
+/// captured in `w:trPrChange` or restored independently of cell spans on Reject.
+#[test]
+fn compare_does_not_record_row_grid_offsets_independently_of_cell_spans() {
+    use wordcraft_doc::props::{CellProps, RowProps};
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let make_doc = |grid_before: u32, w_before: Option<f32>, span0: u32, cant_split: bool| -> Document {
+        let mut d = Document::from_text("x");
+        let t = Table {
+            grid: vec![100.0, 100.0, 100.0],
+            rows: vec![Row {
+                props: RowProps { grid_before, w_before, cant_split, ..Default::default() },
+                cells: vec![
+                    Cell {
+                        props: CellProps { span: span0, ..Default::default() },
+                        blocks: vec![para_block(Paragraph::with_text("A", CharProps::default()))],
+                        ..Default::default()
+                    },
+                    Cell {
+                        props: CellProps { span: 1, ..Default::default() },
+                        blocks: vec![para_block(Paragraph::with_text("B", CharProps::default()))],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+        d
+    };
+
+    // 1. Only grid_before + span0 differ (both rows occupy 3 grid columns): zero formatting changes.
+    let orig = make_doc(1, Some(100.0), 1, false);
+    let rev = make_doc(0, None, 2, false);
+    let (s, r) = compare_saved_json("row_grid_offsets_only", orig, &rev, json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 0, "structural grid_before/span shift is not a formatting change: {r}");
+    let t = s.doc.body[0].as_table().unwrap();
+    assert!(t.rows[0].props.fmt_change.is_none(), "no w:trPrChange recorded for grid_before alone");
+
+    // 2. When a real row formatting property (`cant_split`) also changes, Reject restores
+    //    `cant_split` while preserving live grid offsets so column count stays 3 (not 4),
+    //    and `row_diff` does not report `gridBefore` or `wBefore`.
+    let orig2 = make_doc(1, Some(100.0), 1, false);
+    let rev2 = make_doc(0, None, 2, true);
+    let (mut s2, r2) = compare_saved_json("row_grid_offsets_with_fmt", orig2, &rev2, json!({"author": "Comparer"}));
+    assert_eq!(r2["changes"], 1);
+    let t2 = s2.doc.body[0].as_table().unwrap();
+    let props_diff = crate::cmd::fmt_revisions::row_diff(&t2.rows[0].props);
+    assert!(
+        props_diff.iter().all(|d| !matches!(d["prop"].as_str(), Some("gridBefore" | "wBefore" | "gridAfter" | "wAfter"))),
+        "row_diff must not list structural grid offsets: {props_diff:?}"
+    );
+    s2.run("review.rejectAll", &json!({})).unwrap();
+    let r_rej = &s2.doc.body[0].as_table().unwrap().rows[0];
+    assert!(!r_rej.props.cant_split, "rejectAll restores cant_split");
+    assert_eq!(r_rej.props.grid_before, 0, "rejectAll keeps live grid_before aligned with live spans");
+    assert_eq!(r_rej.props.w_before, None, "rejectAll keeps live w_before aligned with live spans");
+    assert_eq!(r_rej.props.grid_before as usize + r_rej.cells.iter().map(|c| c.span()).sum::<usize>(), 3, "row still spans 3 grid columns");
+}
+
+/// Ordinary tracked edits (`fmt_revisions::record`) must not strip pre-existing `w:tblPrExChange`
+/// (`row.props.exceptions.fmt_change`) from the row snapshot, so rejecting a tracked `cant_split`
+/// edit restores `cant_split` without dropping the unrelated row-exception formatting record.
+#[test]
+fn compare_tracked_row_edit_preserves_unrelated_row_exception_fmt_change_on_reject() {
+    use wordcraft_doc::props::{PropChange, Rgb, TableProps};
+    let green = Rgb(0, 0x80, 0);
+    let blue = Rgb(0, 0, 0xFF);
+
+    let mut d = table_doc(|t| {
+        t.rows[0].props.exceptions = Some(Box::new(TableProps {
+            shading: Some(green),
+            fmt_change: PropChange::boxed(0, TableProps { shading: Some(blue), ..Default::default() }),
+            ..Default::default()
+        }));
+    });
+    d.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "Earlier".into(),
+        date: "2020-01-01T00:00:00Z".into(),
+        move_name: None,
+    });
+    d.settings.track_changes = true;
+
+    let mut s = Session::new(d);
+    s.prefs.markup.track_formatting = true;
+    s.author = "Editor".into();
+    let before = s.doc.clone();
+    if let Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) {
+        t.rows[0].props.cant_split = true;
+    }
+    crate::cmd::fmt_revisions::record(&mut s, "table.rowProps", &before);
+
+    // Reject only the row's cant_split formatting change (`resolve_row`).
+    if let Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) {
+        assert!(t.rows[0].props.fmt_change.is_some(), "cant_split edit recorded w:trPrChange");
+        crate::cmd::fmt_revisions::resolve_row(&mut t.rows[0], false);
+        assert!(!t.rows[0].props.cant_split, "reject restored cant_split=false");
+        let ex = t.rows[0].props.exceptions.as_deref().expect("row exceptions kept");
+        let ex_ch = ex.fmt_change.as_ref().expect("unrelated row-exception fmt_change survived row reject");
+        assert_eq!(ex_ch.rev, 0);
+        assert_eq!(ex_ch.old.shading, Some(blue));
+    } else {
+        panic!("expected table");
+    }
+}
+
+/// `compare_block` must pass the matched table's actual nesting depth to `Recorder::block` so it
+/// shares the exact `MAX_DEPTH` (16) boundary with `resolve_containers`: a nested table at document
+/// depth 17 (`> MAX_DEPTH`) inside a `diff_table` cell must not receive a `fmt_change` record that
+/// Accept All / Reject All cannot reach.
+#[test]
+fn compare_block_honours_table_nesting_depth_boundary() {
+    use wordcraft_doc::props::{CellPicture, CellProps, Rgb};
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let green = Rgb(0, 0x80, 0);
+    let red = Rgb(0xFF, 0, 0);
+
+    // Build an outer table (depth 0) with a cell picture difference in cell[0][0] (entering
+    // `diff_table` -> `diff_blocks(..., depth=1)`) and a matched nested chain in cell[0][1]
+    // reaching document depth `MAX_DEPTH + 1` (17), with a shading change at depth 17.
+    let inner_nesting = crate::cmd::fmt_revisions::MAX_DEPTH; // outer(0) -> matched(1) -> ... -> leaf(17)
+    let make_doc = |pic: &[u8], leaf_shading: Rgb| -> Document {
+        let mut cur = Table {
+            grid: vec![40.0],
+            rows: vec![Row {
+                cells: vec![Cell {
+                    props: CellProps { span: 1, shading: Some(leaf_shading), ..Default::default() },
+                    blocks: vec![para_block(Paragraph::with_text("deep", CharProps::default()))],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for _ in 0..inner_nesting {
+            cur = Table {
+                grid: vec![60.0],
+                rows: vec![Row {
+                    cells: vec![Cell {
+                        props: CellProps { span: 1, ..Default::default() },
+                        blocks: vec![Arc::new(Block::Table(cur)), para_block(Paragraph::new())],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+        }
+        let mut d = Document::from_text("x");
+        let media = d.add_media(pic.to_vec(), "png");
+        let mut c0 = Cell::with_text("Pic");
+        c0.props.picture = Some(Box::new(CellPicture { media, size: [10.0, 10.0], ..Default::default() }));
+        let c1 = Cell {
+            props: CellProps { span: 1, ..Default::default() },
+            blocks: vec![Arc::new(Block::Table(cur)), para_block(Paragraph::new())],
+            ..Default::default()
+        };
+        let outer = Table { grid: vec![100.0, 100.0], rows: vec![Row { cells: vec![c0, c1], ..Default::default() }], ..Default::default() };
+        d.body = vec![Arc::new(Block::Table(outer)), para_block(Paragraph::new())];
+        d
+    };
+
+    let (mut s, _) = compare_saved_json("depth_boundary", make_doc(b"orig", green), &make_doc(b"rev", red), json!({"author": "Comparer"}));
+    let mut cur = s.doc.body[0].as_table().unwrap().rows[0].cells[1].blocks[0].as_table().unwrap();
+    for _ in 0..inner_nesting {
+        cur = cur.rows[0].cells[0].blocks[0].as_table().unwrap();
+    }
+    assert!(
+        cur.rows[0].cells[0].props.fmt_change.is_none(),
+        "table at document depth {} (> MAX_DEPTH={}) must not receive an unresolvable fmt_change",
+        inner_nesting + 1,
+        crate::cmd::fmt_revisions::MAX_DEPTH
+    );
+
+    // Accept All clears revisions cleanly without leaving any dangling revision index.
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(s.doc.revisions.is_empty());
+    let mut cur_acc = s.doc.body[0].as_table().unwrap().rows[0].cells[1].blocks[0].as_table().unwrap();
+    for _ in 0..inner_nesting {
+        cur_acc = cur_acc.rows[0].cells[0].blocks[0].as_table().unwrap();
+    }
+    assert!(cur_acc.rows[0].cells[0].props.fmt_change.is_none());
 }
