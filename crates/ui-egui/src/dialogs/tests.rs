@@ -3343,6 +3343,180 @@ fn modify_style_character_indents_survive_font_only_edit() {
     assert_eq!(st_left_edit.para.indent_first_chars, Some(2.0), "untouched indent_first_chars must stay");
 }
 
+/// #5833: editing a style with non-multiple line spacing (e.g., Exactly or At Least) preserves
+/// that non-multiple line spacing when the user does not change the line spacing box in Modify Style.
+#[test]
+fn modify_style_preserves_non_multiple_line_spacing_when_unchanged() {
+    use wordcraft_doc::props::LineSpacing;
+
+    let mut app = app_with("Sample text.");
+    app.run(
+        "styles.modify",
+        json!({
+            "style": "FootnoteText",
+            "para": {
+                "lineSpacing": {"rule": "exactly", "value": 24.0}
+            }
+        }),
+    )
+    .unwrap();
+
+    let rp0 = app.session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some("FootnoteText".into()), ..Default::default() });
+    assert_eq!(rp0.line_spacing, LineSpacing::Exactly(24.0));
+
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+
+    // Open Modify Style for FootnoteText: line is None while non-multiple line spacing is active.
+    open_named(&mut h, "modifyStyle", json!({"style": "FootnoteText"}));
+    assert!(fields_of(h.state(), "modifyStyle")["line"].is_null());
+
+    // Modify only alignment without touching line spacing.
+    set_field(&mut h, "modifyStyle", "align", json!("center"));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    // Verify alignment updated but Exactly(24.0) line spacing was preserved.
+    let rp1 = h.state().session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some("FootnoteText".into()), ..Default::default() });
+    assert_eq!(rp1.align, wordcraft_doc::Align::Center);
+    assert_eq!(rp1.line_spacing, LineSpacing::Exactly(24.0));
+
+    // When line spacing IS explicitly edited, multiple line spacing replaces the fixed spacing.
+    open_named(&mut h, "modifyStyle", json!({"style": "FootnoteText"}));
+    set_field(&mut h, "modifyStyle", "line", json!(1.5));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let rp2 = h.state().session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some("FootnoteText".into()), ..Default::default() });
+    assert_eq!(rp2.line_spacing, LineSpacing::Multiple(1.5));
+}
+
+/// #5833: when a style has non-multiple line spacing (Exactly or At least), Modify Style shows a labelled readout
+/// of the active rule and point value and requires an explicit action to switch to a Multiple multiplier.
+#[test]
+fn modify_style_can_switch_non_multiple_to_single_line_spacing() {
+    use egui::accesskit::Role;
+    use wordcraft_doc::props::LineSpacing;
+
+    let mut h = app_harness(app_with("Sample text."));
+    crate::test_harness::frames(&mut h, 2);
+
+    for (rule, value, expected_readout, target_mult, text_input) in
+        [("exactly", 24.0, "Exactly 24 pt", 1.0, None), ("atLeast", 14.5, "At least 14.5 pt", 2.0, Some("2"))]
+    {
+        h.state_mut()
+            .run(
+                "styles.modify",
+                json!({
+                    "style": "FootnoteText",
+                    "para": {
+                        "lineSpacing": {"rule": rule, "value": value}
+                    }
+                }),
+            )
+            .unwrap();
+
+        open_named(&mut h, "modifyStyle", json!({"style": "FootnoteText"}));
+        h.get_by_role_and_label(Role::Tab, "Paragraph").click();
+        crate::test_harness::frames(&mut h, 2);
+
+        // Readout exposes active rule and value both visually (Label) and via AccessKit group value.
+        let spacing_group = h.get_by_role_and_label(Role::Group, "Line spacing:");
+        assert_eq!(spacing_group.accesskit_node().value().as_deref(), Some(expected_readout), "{rule}: AccessKit group value");
+        assert!(!h.get_by_role_and_label(Role::Label, expected_readout).accesskit_node().is_hidden(), "{rule}: rendered readout label");
+        assert!(
+            h.query_by_role_and_label(Role::SpinButton, "Line spacing:").is_none(),
+            "{rule}: multiplier box stays hidden until explicitly switched"
+        );
+
+        // Explicitly switch to Multiple, optionally edit the multiplier, and confirm.
+        h.get_by_role_and_label(Role::Button, "Change to multiple").click();
+        crate::test_harness::frames(&mut h, 2);
+        let spin = h.get_by_role_and_label(Role::SpinButton, "Line spacing:");
+        assert!(!spin.accesskit_node().is_hidden(), "{rule}: multiplier SpinButton appears after explicit switch");
+        if let Some(typed) = text_input {
+            spin.click();
+            crate::test_harness::frames(&mut h, 2);
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            crate::test_harness::frames(&mut h, 1);
+            h.get_by_role_and_label(Role::SpinButton, "Line spacing:").type_text(typed);
+            crate::test_harness::frames(&mut h, 2);
+            h.key_press(egui::Key::Tab);
+            crate::test_harness::frames(&mut h, 2);
+        }
+        press(&mut h, "OK");
+        assert!(!is_open(h.state(), "modifyStyle"));
+
+        let rp = h.state().session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some("FootnoteText".into()), ..Default::default() });
+        assert_eq!(rp.line_spacing, LineSpacing::Multiple(target_mult), "{rule}: deliberate switch saves Multiple({target_mult})");
+    }
+}
+
+/// #5833 / AGENTS 21: Modify Style's Paragraph tab exposes labelled AccessKit controls and supports
+/// Tab keyboard traversal without focus traps for both RTL and non-multiple line-spacing styles.
+#[test]
+fn modify_style_paragraph_tab_accessibility_and_keyboard_navigation() {
+    use egui::accesskit::Role;
+
+    let mut app = app_with("نص عربي");
+    app.run("styles.create", json!({"name": "RtlStyle", "basedOn": "Normal"})).unwrap();
+    app.run(
+        "styles.modify",
+        json!({
+            "style": "RtlStyle",
+            "para": {"bidi": true, "indentLeft": 18.0, "indentRight": 36.0, "align": "left"}
+        }),
+    )
+    .unwrap();
+    app.run("styles.modify", json!({"style": "FootnoteText", "para": {"lineSpacing": {"rule": "exactly", "value": 24.0}}})).unwrap();
+
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+
+    for (style, expected_align) in [("RtlStyle", "Right"), ("FootnoteText", "Left")] {
+        open_named(&mut h, "modifyStyle", json!({"style": style}));
+        h.get_by_role_and_label(Role::Tab, "Paragraph").click();
+        crate::test_harness::frames(&mut h, 2);
+
+        let align = h.get_by_role_and_label(Role::ComboBox, "Alignment:");
+        assert!(!align.accesskit_node().is_hidden(), "{style}: Alignment combo must be visible");
+        assert_eq!(align.accesskit_node().value().as_deref(), Some(expected_align), "{style}: Alignment value");
+
+        for field_label in ["Left:", "Right:", "First line:", "Before:", "After:"] {
+            let node = h.get_by_role_and_label(Role::SpinButton, field_label);
+            assert!(!node.accesskit_node().is_hidden(), "{style}: {field_label} must be visible");
+        }
+        if style == "FootnoteText" {
+            let spacing_group = h.get_by_role_and_label(Role::Group, "Line spacing:");
+            assert_eq!(spacing_group.accesskit_node().value().as_deref(), Some("Exactly 24 pt"));
+            assert!(!h.get_by_role_and_label(Role::Button, "Change to multiple").accesskit_node().is_hidden());
+        } else {
+            let node = h.get_by_role_and_label(Role::SpinButton, "Line spacing:");
+            assert!(!node.accesskit_node().is_hidden(), "{style}: Line spacing: must be visible");
+        }
+        assert!(!h.get_by_role_and_label(Role::Button, "OK").accesskit_node().is_hidden());
+        assert!(!h.get_by_role_and_label(Role::Button, "Cancel").accesskit_node().is_hidden());
+
+        // Keyboard Tab traversal from Left: moves focus forward across controls without trapping.
+        h.get_by_role_and_label(Role::SpinButton, "Left:").click();
+        crate::test_harness::frames(&mut h, 1);
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            if let Some(id) = h.ctx.memory(|m| m.focused())
+                && !seen.contains(&id)
+            {
+                seen.push(id);
+            }
+            h.key_press(egui::Key::Tab);
+            crate::test_harness::frames(&mut h, 1);
+        }
+        assert!(seen.len() >= 5, "{style}: Tab should advance focus through multiple controls, saw {seen:?}");
+
+        press(&mut h, "Cancel");
+        assert!(!is_open(h.state(), "modifyStyle"));
+    }
+}
+
 /// #5833: opening Modify Style and clicking OK with no edits preserves the style's own properties
 /// without saving unedited values, so derived styles continue inheriting updates from their base style.
 #[test]
