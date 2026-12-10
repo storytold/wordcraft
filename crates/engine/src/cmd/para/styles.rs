@@ -256,7 +256,7 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
         }
     }
 
-    fn text_fill_variants() -> Vec<(String, Vec<String>)> {
+    fn text_fill_variants() -> Result<Vec<(String, Vec<String>, wordcraft_doc::wordart::TextFill)>, serde_json::Error> {
         use serde::Serialize;
         use serde::ser::{Impossible, SerializeMap};
         use wordcraft_doc::props::Rgb;
@@ -532,17 +532,39 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
                 TextFill::Gradient { stops: _, angle: _ } => {}
             }
         }
-        samples.into_iter().filter_map(|sample| sample.serialize(FieldOrderSer).ok()).collect()
+        samples
+            .into_iter()
+            .map(|sample| {
+                let (tag, keys) = sample
+                    .serialize(FieldOrderSer)
+                    .map_err(|e| serde::de::Error::custom(format!("failed to build TextFill schema: {e}")))?;
+                if tag.is_empty() {
+                    return Err(serde::de::Error::custom("failed to build TextFill schema: missing tag"));
+                }
+                Ok((tag, keys, sample))
+            })
+            .collect()
     }
 
     // Internally tagged enums buffer their fields before decoding them, bypassing StrictMap.
     fn validate_text_fill(path: &str, fill: &Value) -> Result<(), serde_json::Error> {
         let fill_path = format!("{path}.fill");
-        let variants = text_fill_variants();
+        let variants = text_fill_variants()?;
         let tag = fill.get("type").or_else(|| fill.get(0));
         let fields = match (tag.and_then(Value::as_str), tag.and_then(Value::as_u64)) {
-            (Some(name), _) => variants.iter().find(|(tag, _)| tag == name).map(|(_, keys)| keys),
-            (_, Some(index)) => variants.get(index as usize).map(|(_, keys)| keys),
+            (Some(name), _) => variants.iter().find(|(tag, _, _)| tag == name).map(|(_, keys, _)| keys),
+            (_, Some(index)) => variants
+                .iter()
+                .find(|(_, _, sample)| {
+                    let Ok(Value::Object(mut obj)) = serde_json::to_value(sample) else {
+                        return false;
+                    };
+                    obj.insert("type".to_string(), Value::from(index));
+                    let val = Value::Object(obj);
+                    <wordcraft_doc::wordart::TextFill as serde::Deserialize>::deserialize(StrictDe { value: &val, path: String::new() })
+                        .is_ok_and(|decoded| std::mem::discriminant(&decoded) == std::mem::discriminant(sample))
+                })
+                .map(|(_, keys, _)| keys),
             _ => None,
         };
         let Some(fields) = fields else {
