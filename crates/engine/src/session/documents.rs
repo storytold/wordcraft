@@ -294,6 +294,7 @@ impl Session {
             protect_facts: _,
             format_state: _,
             text_box_anchor_reads: _,
+            text_box_anchor_epoch: _,
             // The input method talks to the window, whichever document it shows; the IME
             // context is keyed by `document_id`.
             ime_state_revision: _,
