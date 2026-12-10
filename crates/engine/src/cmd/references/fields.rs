@@ -449,8 +449,8 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
                     // CREATEDATE shows when the document was created (ECMA-376 §17.16.5.11). A new
                     // document, never saved, has no creation date yet and saving stamps now. A
                     // file opened without one, or with one that can't be read, keeps any result
-                    // it already has; when inserted with none, it shows today's date (the date
-                    // a save would stamp).
+                    // it already has. An empty result shows today's date. Saving stamps a
+                    // creation date only when the stored value is empty, preserving malformed values.
                     let text = if name == "CREATEDATE"
                         && let Some((unix, offset)) = created_at(created)
                     {
