@@ -5141,15 +5141,48 @@ fn paragraphs_with_the_same_borders_join_in_one_shaded_box() {
     let fills: Vec<Rect> = items.iter().filter_map(|i| if let Placed::Fill { rect, .. } = i { Some(*rect) } else { None }).collect();
     let bars: Vec<(f32, f32)> =
         items.iter().filter_map(|i| if let Placed::Rule { x0, x1, y0, y1, .. } = i { (x0 == x1).then_some((*y0, *y1)) } else { None }).collect();
-    assert_eq!(fills.len(), 3, "{fills:?}");
+    // The title's shading, and one band for One and Two (#10496).
+    assert_eq!(fills.len(), 2, "{fills:?}");
     // The title: shaded from the top border's outer edge, its line below the border's room.
     assert!((line_y[1] - fills[0].y - 6.25).abs() < 0.01, "{line_y:?} {fills:?}");
     assert!((bars[0].0 - fills[0].y).abs() < 0.01, "{bars:?}");
     // Its box ends at its text: the space below it is not shaded (the next paragraph's borders differ).
     assert!(fills[1].y - fills[0].bottom() > 5.9, "{fills:?}");
-    // One and Two are one box: no gap between their shading or their bars.
-    assert!((fills[2].y - fills[1].bottom()).abs() < 0.01, "{fills:?}");
+    // One and Two are one box: one fill under both their lines, and no gap between their bars.
+    assert!(fills[1].y <= line_y[2] && fills[1].bottom() > line_y[3], "{line_y:?} {fills:?}");
     assert!((bars[2].0 - bars[1].1).abs() < 0.01, "{bars:?}");
+}
+
+#[test]
+fn consecutive_shaded_paragraphs_are_one_band() {
+    // #10496: each paragraph's shading was a fill of its own; where two met, a faint line showed.
+    let (black, grey) = (wordcraft_doc::props::Rgb(0, 0, 0), wordcraft_doc::props::Rgb(0x19, 0x19, 0x19));
+    let shaded = |middle| {
+        let mut d = Document::from_text("Before\nfirst shaded paragraph\nsecond shaded paragraph\nthird shaded paragraph\nAfter");
+        for i in 1..4 {
+            let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+            p.props.shading = Some(if i == 2 { middle } else { black });
+            (p.props.space_before, p.props.space_after) = (Some(0.0), Some(0.0));
+        }
+        let l = lay(&d);
+        let items = &l.pages[0].items;
+        let lines: Vec<(f32, f32)> = items
+            .iter()
+            .filter_map(|i| {
+                if let Placed::Lines { y, para, l0, l1, .. } = i { crate::page::item_bottom(*y, para, *l0, *l1).map(|b| (*y, b)) } else { None }
+            })
+            .collect();
+        let fills: Vec<Rect> = items.iter().filter_map(|i| if let Placed::Fill { rect, .. } = i { Some(*rect) } else { None }).collect();
+        (lines, fills)
+    };
+    let (lines, fills) = shaded(black);
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    // The band runs under all three paragraphs, and not under the ones around them.
+    assert!(fills[0].y <= lines[1].0 + 0.01 && fills[0].bottom() >= lines[3].1 - 0.01, "{lines:?} {fills:?}");
+    assert!(fills[0].y >= lines[0].1 - 0.01 && fills[0].bottom() <= lines[4].0 + 0.01, "{lines:?} {fills:?}");
+    // A paragraph shaded in another colour breaks the band.
+    let (_, fills) = shaded(grey);
+    assert_eq!(fills.len(), 3, "{fills:?}");
 }
 
 #[test]

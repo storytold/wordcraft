@@ -953,6 +953,54 @@ pub(crate) fn push_para(
     y + h
 }
 
+/// Neighbouring paragraphs with the same shading are one band, as Word draws them (#10496): a
+/// paragraph's shading ([`push_para`]: a fill just before its lines, in their shading colour)
+/// that starts where the one above it ends, with the same colour and sides, is joined to that one,
+/// which reaches down over it. Drawn as two, their anti-aliased edges would meet part way across a
+/// pixel row and leave a faint line. Only lines and border rules may come between the two; the
+/// items of a clip are joined among themselves. `reading` ([`crate::Page::reading`]) loses the
+/// entries of the fills taken out, keeping the order of the rest.
+pub(crate) fn join_shading(items: &mut Vec<Placed>, reading: &mut Vec<usize>) {
+    let shading = |items: &[Placed], k: usize| match (items.get(k), items.get(k + 1)) {
+        (Some(Placed::Fill { rect, color }), Some(Placed::Lines { para, .. })) if para.rp.shading == Some(*color) => Some((*rect, *color)),
+        _ => None,
+    };
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    // The paragraph shading that the next one may join.
+    let mut open: Option<usize> = None;
+    let mut k = 0;
+    while k < items.len() {
+        if let Some((rect, color)) = shading(items, k) {
+            if let Some(o) = open
+                && let Some(Placed::Fill { rect: above, color: c }) = items.get_mut(o)
+                && *c == color
+                && near(above.x, rect.x)
+                && near(above.w, rect.w)
+                && near(above.bottom(), rect.y)
+            {
+                *above = Rect::new(above.x, above.y, above.w, rect.bottom() - above.y);
+                items.remove(k);
+                if k < reading.len() {
+                    let gone = reading.remove(k);
+                    reading.iter_mut().filter(|r| **r > gone).for_each(|r| *r -= 1);
+                }
+                continue;
+            }
+            open = Some(k);
+        } else {
+            match items.get_mut(k) {
+                Some(Placed::Lines { .. } | Placed::Rule { .. }) => {}
+                Some(Placed::Clip { items: inner, .. }) => {
+                    join_shading(inner, &mut Vec::new());
+                    open = None;
+                }
+                _ => open = None,
+            }
+        }
+        k += 1;
+    }
+}
+
 /// The visible lines of a border box with corners `(x0, y0)` and `(x1, y1)` (`[top, bottom, left,
 /// right]`), ending square as Word draws them: a top or bottom line runs on over half the side
 /// line it meets, or half its own width where there is none, so single-line boxes close at the
