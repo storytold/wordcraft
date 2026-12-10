@@ -199,11 +199,17 @@ pub(crate) fn rewrite(s: &Session, doc: &Document, path: &std::path::Path) -> Op
         return Some(rewrite_with(s, doc, front, "", &[]));
     };
     let (front, body) = wordcraft_formats::markdown::split_front_matter(kept);
+    // Without front matter to take it, a byte order mark is set aside, so the first line is read
+    // as the line it is, and put back first.
+    let (bom, body) = match body.strip_prefix('\u{FEFF}') {
+        Some(rest) if front.is_empty() => ("\u{FEFF}", rest),
+        _ => ("", body),
+    };
     let comments = block_comments(body);
     if front.is_empty() && comments.is_empty() {
         return None;
     }
-    Some(rewrite_with(s, doc, front, body, &comments))
+    Some(rewrite_with(s, doc, front, body, &comments).map(|text| format!("{bom}{text}")))
 }
 
 /// [`rewrite`] once the kept text is split.

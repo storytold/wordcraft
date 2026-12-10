@@ -149,6 +149,29 @@ fn a_comment_after_a_line_that_only_looks_like_a_fence_is_kept() {
 }
 
 #[test]
+fn a_comment_on_the_first_line_after_a_byte_order_mark_is_kept_with_the_mark() {
+    let file = Scratch::new("\u{FEFF}<!-- top -->\n\nPara.\n");
+    let mut s = file.open();
+    caret_at(&mut s, "Para.");
+    s.run("text.insert", &json!({"text": "Edited. "})).unwrap();
+    save(&mut s);
+    let written = file.read();
+    assert!(written.starts_with('\u{FEFF}') && written.contains("<!-- top -->") && written.contains("Edited. "), "{written:?}");
+}
+
+#[test]
+fn a_fence_on_the_first_line_after_a_byte_order_mark_opens_code() {
+    // A comment inside the code is code, not a comment to put back beside it.
+    let file = Scratch::new("\u{FEFF}```\n<!-- code -->\n```\n\nPara.\n");
+    let mut s = file.open();
+    caret_at(&mut s, "Para.");
+    s.run("text.insert", &json!({"text": "Edited. "})).unwrap();
+    save(&mut s);
+    let written = file.read();
+    assert!(written.contains("Edited. ") && written.matches("<!-- code -->").count() == 1, "{written:?}");
+}
+
+#[test]
 fn front_matter_is_kept_when_the_file_text_is_not() {
     // Not UTF-8, or longer than the view takes: the file's text is not kept to write back, but
     // its front matter is.
