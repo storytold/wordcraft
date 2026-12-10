@@ -20,7 +20,8 @@ mod build_flavor;
 mod control_server;
 mod default_apps;
 mod launch_profile;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod native_menu;
 mod nightly_session;
 mod prefs;

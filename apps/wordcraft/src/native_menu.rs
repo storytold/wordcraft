@@ -1,6 +1,9 @@
-//! The macOS application menu uses the same About dialog as File › About.
+//! The macOS application and Edit menus. About uses the same dialog as File › About; the Edit
+//! menu exposes standard clipboard and editing actions so system tools like PopClip detect
+//! Copy/Cut/Paste and macOS panels keep working (#7712).
 
-use craft::menu::{CommandRef, Gate, Item, ItemRole, Layout, LayoutOptions, Menu, MenuBar, MenuRole, ModalRules, NativeMenu, mac_layout};
+use craft::keymap::{Chord, Key, Keymap, Mods};
+use craft::menu::{CommandRef, Gate, Item, ItemRole, Layout, LayoutOptions, Menu, MenuBar, MenuRole, ModalRules, NativeMenu, Node, mac_layout};
 use serde_json::json;
 use wordcraft_ui_egui::{WordApp, i18n};
 
@@ -8,12 +11,72 @@ const APP_NAME: &str = "WordCraft";
 const ABOUT: &str = "About WordCraft";
 const QUIT: &str = "Quit WordCraft";
 
-/// The application menu, with `tr` the translation of an English string.
+/// Edit menu entries: `(command id, English label, default macOS chord)`.
+const EDIT_ITEMS: [Option<(&str, &str, Option<Chord>)>; 9] = [
+    Some(("edit.undo", "Undo", Some(Chord::new(Mods::CMD, Key::Z)))),
+    Some(("edit.redo", "Redo", Some(Chord::new(Mods { shift: true, ..Mods::CMD }, Key::Z)))),
+    None,
+    Some(("edit.cut", "Cut", Some(Chord::new(Mods::CMD, Key::X)))),
+    Some(("edit.copy", "Copy", Some(Chord::new(Mods::CMD, Key::C)))),
+    Some(("edit.paste", "Paste", Some(Chord::new(Mods::CMD, Key::V)))),
+    Some(("text.delete", "Delete", None)),
+    None,
+    Some(("select.all", "Select All", Some(Chord::new(Mods::CMD, Key::A)))),
+];
+
+/// Bitmask of enabled states for the 7 commands in [`EDIT_ITEMS`].
+const ALL_EDIT_ENABLED: u8 = (1 << 7) - 1;
+
+fn edit_enabled_mask(app: &WordApp, text_editing: bool) -> u8 {
+    if text_editing {
+        return ALL_EDIT_ENABLED;
+    }
+    let mut mask = 0_u8;
+    for (bit, (id, _, _)) in EDIT_ITEMS.into_iter().flatten().enumerate() {
+        if app.command_enabled(id) {
+            mask |= 1 << bit;
+        }
+    }
+    mask
+}
+
+fn edit_chords(keymap: Option<&Keymap>) -> [Option<Chord>; 7] {
+    let mut chords = [None; 7];
+    for (i, (id, _, default)) in EDIT_ITEMS.into_iter().flatten().enumerate() {
+        chords[i] = keymap.map_or(default, |km| km.shown_chord(&CommandRef::new(id)));
+    }
+    chords
+}
+
+/// The application and Edit menus, with `tr` the translation of an English string.
 pub(super) fn layout(tr: &dyn Fn(&'static str) -> String) -> Layout {
+    layout_with(tr, ALL_EDIT_ENABLED, &edit_chords(None))
+}
+
+fn layout_with(tr: &dyn Fn(&'static str) -> String, enabled_mask: u8, chords: &[Option<Chord>; 7]) -> Layout {
     let about = Item::new(CommandRef::with_params("ui.dialog", json!({"name": "about"})), tr(ABOUT)).role(ItemRole::About);
     // Without its own Quit `mac_layout` adds one whose click only closes the root window: it must ask about every document.
     let quit = Item::new(CommandRef::new("ui.quit"), tr(QUIT)).role(ItemRole::Quit);
-    let bar = MenuBar::new(vec![Menu::new(APP_NAME, vec![about.into(), quit.into()]).role(MenuRole::App)]);
+    let app_menu = Menu::new(APP_NAME, vec![about.into(), quit.into()]).role(MenuRole::App);
+
+    let mut edit_children = Vec::with_capacity(EDIT_ITEMS.len());
+    let mut bit = 0_usize;
+    for entry in EDIT_ITEMS {
+        match entry {
+            None => edit_children.push(Node::Separator),
+            Some((id, name, _)) => {
+                let mut item = Item::new(CommandRef::new(id), tr(name)).enabled((enabled_mask & (1 << bit)) != 0);
+                if let Some(chord) = chords[bit] {
+                    item = item.shortcut(chord);
+                }
+                edit_children.push(item.into());
+                bit += 1;
+            }
+        }
+    }
+    let edit_menu = Menu::new(tr("Edit"), edit_children).role(MenuRole::Edit);
+
+    let bar = MenuBar::new(vec![app_menu, edit_menu]);
     // `mac_layout` words About as the template; WordCraft's catalogs translate the whole label.
     let label = |s: &'static str| {
         tr(match s {
@@ -23,8 +86,8 @@ pub(super) fn layout(tr: &dyn Fn(&'static str) -> String) -> Layout {
         })
     };
     let mut layout = mac_layout(&bar, &LayoutOptions::new(APP_NAME).label(&label));
-    // WordCraft's document menus live in its ribbon; keep only the application menu.
-    layout.bar.menus.retain(|menu| menu.role == MenuRole::App);
+    // WordCraft's document menus live in its ribbon; keep only the application and Edit menus.
+    layout.bar.menus.retain(|menu| matches!(menu.role, MenuRole::App | MenuRole::Edit));
     layout
 }
 
@@ -32,8 +95,8 @@ fn lang(app: &WordApp) -> i18n::Lang {
     i18n::Lang::from_pref(&app.ui.language)
 }
 
-fn layout_in(lang: i18n::Lang) -> Layout {
-    layout(&|s| i18n::tr(lang, s).to_owned())
+fn layout_in(lang: i18n::Lang, enabled_mask: u8, chords: &[Option<Chord>; 7]) -> Layout {
+    layout_with(&|s| i18n::tr(lang, s).to_owned(), enabled_mask, chords)
 }
 
 /// Commands that still run from the application menu while a modal dialog is open: `ui.quit` asks
@@ -43,7 +106,10 @@ fn modal_rules() -> ModalRules {
 }
 
 pub(super) fn install(ctx: &egui::Context, app: &WordApp) -> Option<NativeMenu> {
-    let mut menu = craft::menu::mac::install(ctx, &layout_in(lang(app)).bar);
+    let keymap = craft::ui::runtime::commands::keymap(ctx);
+    let enabled = edit_enabled_mask(app, ctx.egui_wants_keyboard_input());
+    let chords = edit_chords(keymap.as_deref());
+    let mut menu = craft::menu::mac::install(ctx, &layout_in(lang(app), enabled, &chords).bar);
     if let Some(menu) = &mut menu {
         menu.set_modal_rules(modal_rules());
     } else {
@@ -54,15 +120,19 @@ pub(super) fn install(ctx: &egui::Context, app: &WordApp) -> Option<NativeMenu> 
 
 pub(super) fn update(menu: &mut NativeMenu, app: &mut WordApp, ctx: &egui::Context) {
     menu.set_modal_rules(modal_rules());
-    menu.set_gate(Gate::default().modal(app.dialog_host_mut().shows_modal()));
+    let gate = |app: &mut WordApp| Gate::default().modal(app.dialog_host_mut().shows_modal()).text_editing(ctx.egui_wants_keyboard_input());
+    menu.set_gate(gate(app));
     for command in menu.take_clicks(ctx) {
         if let Err(error) = app.run(&command.id, command.params) {
             log::warn!("application menu: {error}");
         }
     }
-    menu.set_gate(Gate::default().modal(app.dialog_host_mut().shows_modal()));
+    menu.set_gate(gate(app));
     let lang = lang(app);
-    for clash in menu.sync_with(lang.code(), || layout_in(lang)) {
+    let enabled = edit_enabled_mask(app, ctx.egui_wants_keyboard_input());
+    let keymap = craft::ui::runtime::commands::keymap(ctx);
+    let chords = edit_chords(keymap.as_deref());
+    for clash in menu.sync_with(&(lang.code(), enabled, chords), || layout_in(lang, enabled, &chords)) {
         log::warn!("application menu: {clash:?}");
     }
 }
@@ -142,5 +212,52 @@ mod tests {
         ]);
         menu.poll(&ctx);
         assert_eq!(menu.take_clicks(&ctx), vec![quit.command.clone(), quit.command]);
+    }
+
+    /// The macOS menu bar exposes an Edit menu with standard clipboard/editing actions so system
+    /// tools like PopClip detect Copy/Cut/Paste (#7712).
+    #[test]
+    fn edit_menu_exposes_clipboard_and_editing_actions() {
+        let layout = layout(&|s| s.to_owned());
+        let roles: Vec<_> = layout.bar.menus.iter().map(|m| m.role).collect();
+        assert_eq!(roles, [MenuRole::App, MenuRole::Edit]);
+        let edit = layout.bar.menus.iter().find(|m| m.role == MenuRole::Edit).unwrap();
+        let ids: Vec<_> = edit.children.iter().filter_map(|n| match n {
+            Node::Item(it) => Some(it.command.id.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(ids, ["edit.undo", "edit.redo", "edit.cut", "edit.copy", "edit.paste", "text.delete", "select.all"]);
+    }
+
+    /// Edit › Cut and Copy follow selection state and dispatch clicks to `WordApp::run` (#7712).
+    #[test]
+    fn edit_menu_tracks_selection_and_dispatches_copy() {
+        let fake = FakeBackend::default();
+        let synced = fake.synced.clone();
+        let events = fake.events.clone();
+        let dispatch_cell = fake.dispatch.clone();
+        let mut menu = NativeMenu::new(Box::new(fake));
+        let ctx = egui::Context::default();
+        let chords = edit_chords(None);
+
+        // With Cut (bit 2) and Copy (bit 3) disabled (no selection):
+        let no_sel = ALL_EDIT_ENABLED & !(1 << 2) & !(1 << 3);
+        menu.sync_with(&("en", no_sel, chords), || layout_with(&|s| s.to_owned(), no_sel, &chords));
+        let bar = synced.borrow();
+        let copy_off = bar.last().unwrap().items().into_iter().find(|it| it.command.id == "edit.copy").unwrap().clone();
+        assert!(!copy_off.enabled);
+        drop(bar);
+
+        // With Cut and Copy enabled (text selected):
+        menu.sync_with(&("en", ALL_EDIT_ENABLED, chords), || layout_with(&|s| s.to_owned(), ALL_EDIT_ENABLED, &chords));
+        let bar = synced.borrow();
+        let copy_on = bar.last().unwrap().items().into_iter().find(|it| it.command.id == "edit.copy").unwrap().clone();
+        assert!(copy_on.enabled);
+        drop(bar);
+
+        let dispatch = dispatch_cell.borrow().as_ref().unwrap().clone();
+        events.borrow_mut().push(dispatch.chosen(&copy_on.command, copy_on.shortcut.as_ref(), copy_on.layout_shortcut, false, Default::default(), None));
+        menu.poll(&ctx);
+        assert_eq!(menu.take_clicks(&ctx), vec![CommandRef::new("edit.copy")]);
     }
 }
