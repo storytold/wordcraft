@@ -109,6 +109,28 @@ fn track_spacing(input: TrackSpacing<'_>) {
     *previous_style = Some((pl.rp.style.clone(), contextual));
 }
 
+/// Whether `q` will lay out as gone (left out whole): its mark is left out and its text is
+/// empty or all left out too. Same test as `layout_para`'s `gone`, on the runs alone, so the
+/// flow knows the last visible paragraph before laying the ones after it out.
+fn omitted(ctx: &Ctx, table: Option<&para::CellText>, q: &Paragraph) -> bool {
+    let chr = table.map(|t| &t.chr);
+    let style = q.props.style.as_deref();
+    let out = |c: &wordcraft_doc::props::CharProps| {
+        para::left_out(ctx.doc, &ctx.doc.styles.resolve_char_in(style, chr, c), ctx.opts.show_hidden, ctx.hide_deleted)
+    };
+    if !out(&q.mark) {
+        return false;
+    }
+    if q.text.is_empty() {
+        return true;
+    }
+    let mut end = 0;
+    q.run_ranges().all(|(r, props)| {
+        end = r.end;
+        out(props)
+    }) && end == q.text.len()
+}
+
 fn paragraph_spacing(input: ParagraphSpacing<'_>) -> (bool, f32) {
     let ParagraphSpacing {
         first_visible,
@@ -309,6 +331,13 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     // Where the last paragraph, whose mark is hidden, ended: the next one goes on from there.
     let mut joint: Option<Joint> = None;
     let outer_joined = ctx.joined;
+    // The last block that shows: a table always does, a paragraph does unless it will lay
+    // out as gone. The last visible paragraph gets the last paragraph's spacing, however
+    // many omitted ones come after it.
+    let last_shown = blocks.iter().rposition(|b| match &**b {
+        Block::Para(q) => !omitted(ctx, table, q),
+        _ => true,
+    });
     for (i, b) in blocks.iter().enumerate() {
         last_top = y;
         let mut path = prefix.to_vec();
@@ -472,7 +501,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 // Automatic space after: none after the last paragraph of a cell or box. Nor
                 // contextual spacing after a cell's last paragraph in the default style (or an
                 // undefined one, formatted as Normal): the end-of-cell mark is a Normal paragraph.
-                let last = i + 1 == blocks.len();
+                let last = Some(i) == last_shown;
                 let normal = || pl.rp.style == "Normal" || ctx.doc.styles.get(&pl.rp.style).is_none();
                 let after = if last && (pl.rp.after_auto || (in_cell && ctxl && normal())) { 0.0 } else { pl.rp.space_after };
                 y += edges.top + pl.height + edges.bottom;

@@ -734,6 +734,65 @@ fn a_cell_starting_with_an_omitted_paragraph_keeps_no_top_gap() {
     assert!((with_gone - baseline).abs() < 0.01, "the first visible paragraph starts at the cell top either way: {with_gone} vs {baseline}");
 }
 
+/// A cell ending with a paragraph left out whole (an empty numbered paragraph whose mark is a
+/// hidden tracked deletion): the last visible paragraph keeps the cell-bottom treatment it
+/// would have without the omitted one, with no automatic space after it. The text after the
+/// table starts at the same height either way.
+#[test]
+fn a_cell_ending_with_an_omitted_paragraph_keeps_no_bottom_gap() {
+    crate::test_fonts();
+    use wordcraft_doc::props::NumRef;
+    let after_top = |trailing_gone: bool| {
+        let mut d = Document::new();
+        let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+        let mut p = wordcraft_doc::Paragraph::with_text("Item", Default::default());
+        p.props.numbering = Some(NumRef { num, level: 0 });
+        p.props.space_before_auto = Some(true);
+        p.props.space_after_auto = Some(true);
+        let mut paras = vec![wordcraft_doc::para_block(p)];
+        if trailing_gone {
+            let mut g = wordcraft_doc::Paragraph::with_text("", Default::default());
+            g.props.numbering = Some(NumRef { num, level: 0 });
+            g.props.space_before_auto = Some(true);
+            g.props.space_after_auto = Some(true);
+            g.mark.del = Some(0);
+            paras.push(wordcraft_doc::para_block(g));
+        }
+        let mut table = Table::new(1, 1, 400.0);
+        table.props.style = None;
+        table.props.cell_margins = Some([0.0; 4]);
+        table.rows[0].cells[0].blocks = paras;
+        d.body = vec![
+            std::sync::Arc::new(wordcraft_doc::Block::Table(table)),
+            wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("After", Default::default())),
+        ];
+        d.revisions.push(wordcraft_doc::Revision {
+            kind: wordcraft_doc::RevisionKind::Delete,
+            author: "Ana".into(),
+            date: String::new(),
+            move_name: None,
+            date_utc: None,
+        });
+        let fin = LayoutOptions { hide_deleted: true, ..Default::default() };
+        let l = layout(&d, &mut LayoutCache::new(), &fin);
+        let mut boxes: Vec<(f32, f32)> = Vec::new();
+        for it in &l.pages[0].items {
+            if let Placed::Lines { para, l0, l1, y, .. } = it
+                && let Some(bottom) = item_bottom(*y, para, *l0, *l1)
+            {
+                let top = *y + para.lines[*l0..*l1].iter().map(|li| li.top).fold(f32::INFINITY, f32::min);
+                if bottom - top > 0.01 {
+                    boxes.push((top, bottom));
+                }
+            }
+        }
+        assert_eq!(boxes.len(), 2, "only the visible paragraphs draw: {boxes:?}");
+        boxes[1].0
+    };
+    let (with_gone, baseline) = (after_top(true), after_top(false));
+    assert!((with_gone - baseline).abs() < 0.01, "the text after the table starts at the same height either way: {with_gone} vs {baseline}");
+}
+
 fn lines_of(l: &DocLayout) -> usize {
     l.pages.iter().flat_map(|p| p.items.iter()).map(|it| if let Placed::Lines { l0, l1, .. } = it { l1 - l0 } else { 0 }).sum()
 }
