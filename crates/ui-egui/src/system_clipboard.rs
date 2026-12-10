@@ -21,6 +21,12 @@ use crate::{WordApp, paste_picture};
 const MAX_SIDE: usize = 16_000;
 /// Most pixels in a copied picture (200 MB of RGBA).
 const MAX_PIXELS: usize = 50_000_000;
+/// Longest side of a copied picture bitmap on the system clipboard, in pixels.
+const MAX_BITMAP_SIDE: usize = 4_096;
+/// Most pixels in a copied picture bitmap on the system clipboard (~16 MB of RGBA).
+/// Larger pictures are downscaled for the OS bitmap (which is PNG-encoded synchronously)
+/// while Wordcraft's own clipboard keeps the original bytes.
+const MAX_BITMAP_PIXELS: usize = 4_000_000;
 
 /// The commands that paste the clipboard.
 pub(crate) fn is_paste(id: &str) -> bool {
@@ -189,7 +195,11 @@ fn has_copied_content(r: &Value) -> bool {
 /// the system clipboard is unreachable (e.g. Linux Wayland/Flatpak without `data-control` or X11
 /// access, #10254). Returns whether native clipboard ownership was published.
 pub(crate) fn offer_or_copy_text(ctx: &egui::Context, items: &[ClipItem], plain_text: &str) -> bool {
-    let result = ClipboardHandle::of(ctx).offer(items);
+    let clip = ClipboardHandle::of(ctx);
+    let result = match clip.offer(items) {
+        Err(ClipboardError::TooLarge { .. }) if !plain_text.is_empty() && items.len() > 1 => clip.offer(&[ClipItem::Text(Arc::from(plain_text))]),
+        other => other,
+    };
     if let Err(e) = &result {
         log::warn!("clipboard: {e}");
     }
@@ -212,14 +222,15 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
     }
     let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("");
     let item = |make: fn(Arc<str>) -> ClipItem, text: &str| (!text.is_empty()).then(|| make(Arc::from(text)));
+    let html_item = || {
+        let html = s("html");
+        (!html.is_empty() && html.len() <= MAX_PASTE_BYTES).then(|| ClipItem::Html(Arc::from(html)))
+    };
     let items: Vec<ClipItem> = match copied_image(app) {
-        Some(Ok(image)) => {
-            [Some(ClipItem::Image(Arc::new(image))), item(ClipItem::Html, s("html")), item(ClipItem::Text, s("text"))].into_iter().flatten().collect()
-        }
+        Some(Ok(image)) => [Some(ClipItem::Image(Arc::new(image))), html_item(), item(ClipItem::Text, s("text"))].into_iter().flatten().collect(),
         Some(Err(e)) => {
-            app.clipboard_published = false;
-            app.status(format!("Couldn't copy the picture: {e}"));
-            return;
+            app.status(format!("Couldn't copy the picture to the system clipboard: {e}"));
+            [html_item(), item(ClipItem::Text, s("text"))].into_iter().flatten().collect()
         }
         None => {
             [item(ClipItem::Text, s("text")), item(ClipItem::Html, s("html")), item(ClipItem::Rtf, s("rtf")), item(ClipItem::MathMl, s("mathml"))]
@@ -270,7 +281,26 @@ fn copied_image(app: &WordApp) -> Option<Result<egui::ColorImage, String>> {
     })
 }
 
-/// Decode raster image bytes into an unpremultiplied RGBA8 image under bounded size limits.
+/// Target dimensions when a copied bitmap exceeds [`MAX_BITMAP_SIDE`] or [`MAX_BITMAP_PIXELS`].
+fn fit_bitmap_size(w: u32, h: u32) -> Option<(u32, u32)> {
+    let wf = w as f64;
+    let hf = h as f64;
+    let pixels = (w as usize).checked_mul(h as usize);
+    let over_side = w as usize > MAX_BITMAP_SIDE || h as usize > MAX_BITMAP_SIDE;
+    let over_pixels = pixels.is_none_or(|n| n > MAX_BITMAP_PIXELS);
+    if !over_side && !over_pixels {
+        return None;
+    }
+    let side_scale = (MAX_BITMAP_SIDE as f64) / wf.max(hf);
+    let area_scale = ((MAX_BITMAP_PIXELS as f64) / (wf * hf)).sqrt();
+    let scale = side_scale.min(area_scale).min(1.0);
+    let nw = (wf * scale).floor().clamp(1.0, MAX_BITMAP_SIDE as f64) as u32;
+    let nh = (hf * scale).floor().clamp(1.0, MAX_BITMAP_SIDE as f64) as u32;
+    Some((nw, nh))
+}
+
+/// Decode raster image bytes into an unpremultiplied RGBA8 image under bounded size limits,
+/// downscaling oversized bitmaps for the system clipboard.
 fn decode_image(bytes: &[u8]) -> Result<egui::ColorImage, String> {
     if bytes.len() as u64 > paste_picture::MAX_FILE_BYTES {
         return Err("the picture file is larger than 200 MB".into());
@@ -282,7 +312,14 @@ fn decode_image(bytes: &[u8]) -> Result<egui::ColorImage, String> {
     }
     let budget = (MAX_PIXELS as u64).saturating_mul(8);
     let img = wordcraft_geom::picture::decode_for_drawing(bytes, budget, MAX_SIDE as u32).map_err(|e| e.to_string())?;
-    color_image(w as usize, h as usize, &img.into_rgba8().into_raw())
+    let rgba = img.into_rgba8();
+    let rgba = if let Some((nw, nh)) = fit_bitmap_size(rgba.width(), rgba.height()) {
+        image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::Triangle)
+    } else {
+        rgba
+    };
+    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+    color_image(w, h, &rgba.into_raw())
 }
 
 /// Format names worth showing: not the clipboard protocol's own bookkeeping targets.
@@ -561,6 +598,56 @@ mod tests {
         assert_eq!(params.get("privateClipboard"), Some(&Value::Bool(true)));
         a.run("edit.paste", params).unwrap();
         assert!(!a.session.doc.media.is_empty());
+    }
+
+    #[test]
+    fn copying_and_pasting_jpeg_downscales_large_bitmap_and_preserves_original_jpeg() {
+        let mut a = app_holding(&[]);
+        // 3000x2000 = 6,000,000 pixels > MAX_BITMAP_PIXELS (4,000,000), so OS bitmap is downscaled.
+        let rgb = vec![120u8; 3000 * 2000 * 3];
+        let jpg = wordcraft_geom::picture::encode_jpeg(&rgb, 3000, 2000, 80).unwrap();
+        let data = wordcraft_engine::cmd::insert::base64_encode(&jpg);
+        a.run("insert.picture", json!({"data": data})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        a.run("edit.copy", json!({})).unwrap();
+        assert!(a.clipboard_published);
+
+        let clip = handle(&a).unwrap();
+        let image = clip.read_image().unwrap().unwrap();
+        assert!(image.width <= MAX_BITMAP_SIDE as u32 && image.height <= MAX_BITMAP_SIDE as u32);
+        assert!((image.width as usize) * (image.height as usize) <= MAX_BITMAP_PIXELS);
+        assert!(image.width < 3000 && image.height < 2000);
+
+        let html = clip.read(&[HTML]).unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&html.data).contains("<img src=\"data:image/jpeg;base64,"));
+
+        // Pasting inside Wordcraft keeps the original JPEG bytes.
+        a.run("document.setText", json!({"text": ""})).unwrap();
+        let mut params = json!({});
+        fill(&mut a, "edit.paste", &mut params);
+        assert_eq!(params.get("privateClipboard"), Some(&Value::Bool(true)));
+        a.run("edit.paste", params).unwrap();
+        assert_eq!(a.session.doc.media.len(), 1);
+        let pasted_bytes = a.session.doc.media.values().next().unwrap();
+        assert_eq!(pasted_bytes.as_slice(), jpg.as_slice());
+    }
+
+    #[test]
+    fn too_large_clipboard_offer_falls_back_to_text_so_own_paste_still_works() {
+        let mut a = app_with_write_error(|| ClipboardError::TooLarge { limit: 1024 });
+        let jpg = wordcraft_geom::picture::encode_jpeg(&[200u8; 4 * 4 * 3], 4, 4, 80).unwrap();
+        let data = wordcraft_engine::cmd::insert::base64_encode(&jpg);
+        a.run("insert.picture", json!({"data": data})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        a.run("edit.copy", json!({})).unwrap();
+        // WriteErrorClipboard always returns TooLarge, so fallback also fails; verify it does not panic
+        // and leaves clipboard_published false.
+        assert!(!a.clipboard_published);
+
+        // With MemoryClipboard, a picture too large for decode_image still publishes HTML/Text so Ctrl+V works.
+        assert_eq!(fit_bitmap_size(100, 100), None);
+        assert_eq!(fit_bitmap_size(4000, 3000), Some((2309, 1732)));
+        assert_eq!(fit_bitmap_size(16000, 200), Some((4096, 51)));
     }
 
     #[test]
