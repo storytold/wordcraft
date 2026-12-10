@@ -8,13 +8,15 @@
 //! Like Word, an author's later changes to the same text keep the formatting before their first
 //! one, and formatting changed back to what it was stops being a change.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use wordcraft_doc::props::VMerge;
-use wordcraft_doc::props::{CellProps, CharProps, ParaProps, PropChange, RowProps, TableProps};
+use wordcraft_doc::props::{CellProps, CharProps, NumRef, ParaProps, PropChange, RowProps, TableProps};
 use wordcraft_doc::section::SectionProps;
+use wordcraft_doc::styles::{Style, StyleSheet};
 use wordcraft_doc::table::{Cell, Row, Table};
 use wordcraft_doc::{Block, Blocks, Document, Paragraph, Path, Revision, RevisionKind, StoryRef};
 
@@ -52,11 +54,11 @@ impl Recorder<'_> {
         if let Some(r) = self.rid {
             return r;
         }
-        let found = self.revisions.iter().rposition(|r| r.kind == RevisionKind::Format && r.author == self.author && r.date == self.date);
+        let found = self.revisions.iter().rposition(|r| r.kind == RevisionKind::Format && r.author == self.author && r.instant() == self.date);
         let r = match found {
             Some(i) => i as u32,
             None => {
-                self.revisions.push(Revision { kind: RevisionKind::Format, author: self.author.clone(), date: self.date.clone(), move_name: None });
+                self.revisions.push(crate::cmd::made_revision(RevisionKind::Format, self.author.clone(), self.date.clone()));
                 self.revisions.len().saturating_sub(1) as u32
             }
         };
@@ -73,6 +75,10 @@ impl Recorder<'_> {
     fn change<T: Clone + PartialEq>(&mut self, before: &T, after: &T, f: fn(&T) -> T, get: fn(&T) -> &Slot<T>) -> Option<Replacement<T>> {
         let (fb, fa) = (f(before), f(after));
         let (had, has) = (get(before), get(after));
+        self.change_values(fb, fa, had, has)
+    }
+
+    fn change_values<T: Clone + PartialEq>(&mut self, fb: T, fa: T, had: &Slot<T>, has: &Slot<T>) -> Option<Replacement<T>> {
         let want = if fb == fa {
             // Not formatted by this command: keep the change it carries (or carried).
             if has.is_some() {
@@ -178,6 +184,33 @@ impl Recorder<'_> {
             }
         }
     }
+
+    /// Record the style-definition changes between `before` and `after` (the same style list):
+    /// a style `after` formats differently from `before` carries the style as it was.
+    fn styles(&mut self, before: &[Style], after: &mut [Style]) {
+        for (b, a) in before.iter().zip(after.iter_mut()) {
+            if b.id != a.id || b == &*a {
+                continue;
+            }
+            // A later property edit by the same author remains one style change, even when the
+            // first command changed only run properties and the next only paragraph properties.
+            let command_rid = self.rid;
+            let prior_style_rid =
+                [b.para_change.as_ref().map(|ch| ch.rev), b.chr_change.as_ref().map(|ch| ch.rev)].into_iter().flatten().find(|rev| self.own(*rev));
+            if let Some(rev) = prior_style_rid {
+                self.rid = Some(rev);
+            }
+            if let Some(Replacement(want)) = self.change_values(b.para.formatting(), a.para.formatting(), &b.para_change, &a.para_change) {
+                a.para_change = want;
+            }
+            if let Some(Replacement(want)) = self.change_values(b.chr.formatting(), a.chr.formatting(), &b.chr_change, &a.chr_change) {
+                a.chr_change = want;
+            }
+            if prior_style_rid.is_some() {
+                self.rid = command_rid;
+            }
+        }
+    }
 }
 
 /// The formatting-comparison strips: what isn't formatting in these properties. A cell's merge
@@ -189,7 +222,7 @@ fn strip_row(r: &RowProps) -> RowProps {
     RowProps { fmt_change: None, ..r.clone() }
 }
 fn strip_cell(c: &CellProps) -> CellProps {
-    CellProps { fmt_change: None, span: 0, vmerge: VMerge::None, ..c.clone() }
+    CellProps { fmt_change: None, merge_change: None, span: 0, vmerge: VMerge::None, ..c.clone() }
 }
 fn strip_section(s: &SectionProps) -> SectionProps {
     SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..s.clone() }
@@ -210,6 +243,7 @@ pub(crate) fn record(s: &mut Session, id: &str, before: &Document) {
             r.blocks(&pb.blocks, &mut pa.blocks, 0);
         }
     }
+    r.styles(&before.styles.styles, &mut std::sync::Arc::make_mut(&mut doc.styles).styles);
 }
 
 /// Builds the tracked paragraph-property change for a command that also changes the paragraph's
@@ -292,6 +326,27 @@ pub fn para_diff(p: &ParaProps) -> Vec<Value> {
     p.fmt_change.as_ref().map(|ch| diff(&ch.old.formatting(), &p.formatting())).unwrap_or_default()
 }
 
+/// A style's paragraph/run property changes, grouped by revision. A single style edit normally
+/// shares one revision; foreign DOCX may attribute the two property carriers independently.
+pub fn style_diffs(st: &Style) -> Vec<(u32, Vec<Value>)> {
+    let mut out: Vec<(u32, Vec<Value>)> = Vec::new();
+    for (rev, prop, value) in [
+        st.para_change.as_ref().map(|ch| (ch.rev, "para", diff(&ch.old.formatting(), &st.para.formatting()))),
+        st.chr_change.as_ref().map(|ch| (ch.rev, "chr", diff(&ch.old.formatting(), &st.chr.formatting()))),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let item = json!({"prop": prop, "value": value});
+        if let Some((_, props)) = out.iter_mut().find(|(r, _)| *r == rev) {
+            props.push(item);
+        } else {
+            out.push((rev, vec![item]));
+        }
+    }
+    out
+}
+
 /// A section's change: the properties it set.
 pub fn section_diff(s: &SectionProps) -> Vec<Value> {
     let strip = |s: &SectionProps| SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..s.clone() };
@@ -354,6 +409,75 @@ pub fn resolve_para(p: &mut ParaProps, accept: bool) {
     }
 }
 
+/// Recompute paragraph list numbering for styles that inherit numbering from a based-on style,
+/// returning the ids of styles whose numbering changed. Runs in `O(S * depth + n log n)` time.
+pub(crate) fn recompute_inherited_numbering(sheet: &mut StyleSheet) -> Vec<String> {
+    let mut inheriting: Vec<usize> =
+        (0..sheet.styles.len()).filter(|&i| sheet.styles[i].numbering_from_base && sheet.styles[i].para.numbering.is_some()).collect();
+    if inheriting.is_empty() {
+        return Vec::new();
+    }
+
+    const MAX_CHAIN: usize = 32;
+    let parent: Vec<Option<usize>> = {
+        let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(sheet.styles.len());
+        for (i, st) in sheet.styles.iter().enumerate() {
+            by_id.entry(st.id.as_str()).or_insert(i);
+        }
+        sheet.styles.iter().map(|st| st.based_on.as_deref().and_then(|b| by_id.get(b).copied())).collect()
+    };
+
+    let depth_of = |start: usize| -> usize {
+        let mut cur = start;
+        let mut visited = [usize::MAX; MAX_CHAIN];
+        visited[0] = cur;
+        let mut seen = 1usize;
+        while let Some(p) = parent.get(cur).copied().flatten() {
+            if seen >= MAX_CHAIN || visited[..seen].contains(&p) {
+                return usize::MAX;
+            }
+            visited[seen] = p;
+            seen += 1;
+            cur = p;
+        }
+        seen
+    };
+    inheriting.sort_by_cached_key(|&i| depth_of(i));
+
+    let mut changed = Vec::new();
+    for i in inheriting {
+        let Some(level) = sheet.styles.get(i).and_then(|s| s.para.numbering).map(|n| n.level) else { continue };
+        let Some(base_idx) = parent.get(i).copied().flatten() else { continue };
+        let mut cur = Some(base_idx);
+        let mut visited = [usize::MAX; MAX_CHAIN];
+        let mut seen = 0usize;
+        let mut found_num = None;
+        while let Some(idx) = cur {
+            if seen >= MAX_CHAIN || visited[..seen].contains(&idx) {
+                break;
+            }
+            visited[seen] = idx;
+            seen += 1;
+            if let Some(st) = sheet.styles.get(idx)
+                && !st.numbering_from_base
+                && let Some(n) = st.para.numbering
+            {
+                found_num = Some(n.num);
+                break;
+            }
+            cur = parent.get(idx).copied().flatten();
+        }
+        let next = found_num.map(|num| NumRef { num, level });
+        if let Some(st) = sheet.styles.get_mut(i)
+            && st.para.numbering != next
+        {
+            st.para.numbering = next;
+            changed.push(st.id.clone());
+        }
+    }
+    changed
+}
+
 /// Accept or reject every table, row, cell and section change in `blocks` (paragraph changes
 /// are resolved with their text).
 pub fn resolve_containers(blocks: &mut Blocks, accept: bool, depth: usize) {
@@ -403,10 +527,34 @@ pub fn resolve_row(r: &mut Row, accept: bool) {
     }
 }
 
-/// Accept or reject a cell's change. Merges are the table's structure, not formatting: they stay.
+/// Accept or reject a cell's changes. Merges are the table's structure, not formatting: they stay.
+/// A tracked merge or split of the cell is dropped either way, its cells left as they are (Word
+/// for Windows).
 pub fn resolve_cell(c: &mut Cell, accept: bool) {
+    c.props.merge_change = None;
     if let Some(ch) = c.props.fmt_change.take().filter(|_| !accept) {
-        c.props = CellProps { fmt_change: None, span: c.props.span, vmerge: c.props.vmerge, ..ch.old };
+        c.props = CellProps { fmt_change: None, merge_change: None, span: c.props.span, vmerge: c.props.vmerge, ..ch.old };
+    }
+}
+
+/// Accept or reject a style definition change.
+pub fn resolve_style(st: &mut Style, accept: bool) {
+    if let Some(ch) = st.para_change.take().filter(|_| !accept) {
+        st.para = ch.old;
+    }
+    if let Some(ch) = st.chr_change.take().filter(|_| !accept) {
+        st.chr = ch.old;
+    }
+}
+
+/// Accept or reject one revision's property changes in a style definition (in a file the paragraph
+/// and run properties can carry different revisions).
+pub fn resolve_style_rev(st: &mut Style, rev: u32, accept: bool) {
+    if let Some(ch) = st.para_change.take_if(|ch| ch.rev == rev).filter(|_| !accept) {
+        st.para = ch.old;
+    }
+    if let Some(ch) = st.chr_change.take_if(|ch| ch.rev == rev).filter(|_| !accept) {
+        st.chr = ch.old;
     }
 }
 
@@ -435,6 +583,11 @@ pub fn row_diff(r: &RowProps) -> Vec<Value> {
 pub fn cell_diff(c: &CellProps) -> Vec<Value> {
     c.fmt_change
         .as_ref()
-        .map(|ch| diff(&CellProps { fmt_change: None, ..ch.old.clone() }, &CellProps { fmt_change: None, ..c.clone() }))
+        .map(|ch| {
+            diff(
+                &CellProps { fmt_change: None, merge_change: None, ..ch.old.clone() },
+                &CellProps { fmt_change: None, merge_change: None, ..c.clone() },
+            )
+        })
         .unwrap_or_default()
 }

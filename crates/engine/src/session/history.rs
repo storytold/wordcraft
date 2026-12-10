@@ -1,5 +1,7 @@
 use super::doc_state::{MAX_UNDO, Selection, UNDO_LIST_MAX, Undo, next_math_session};
-use super::{Arc, Document, Session};
+use super::{Arc, Document, Pos, Session, StoryRef};
+use wordcraft_doc::para::OBJ;
+use wordcraft_doc::{InlineObject, Paragraph};
 
 impl Session {
     /// Snapshot for undo before a change. Returns whether it took a step: typing that is
@@ -14,6 +16,7 @@ impl Session {
             doc: self.doc.clone(),
             sel: self.sel.clone(),
             pending: self.pending.clone(),
+            pending_at: self.pending_at.clone(),
             column: self.column.clone(),
         }));
         if self.history.len() > MAX_UNDO {
@@ -34,7 +37,14 @@ impl Session {
     /// Record `doc`/`sel` as their own undo step after the fact and close the typing group, so
     /// Undo right after an automatic change (AutoFormat, AutoCorrect) reverts only that change.
     pub fn push_undo(&mut self, label: &str, doc: Document, sel: Selection) {
-        self.history.push(Arc::new(Undo { label: label.to_string(), doc, sel, pending: self.pending.clone(), column: None }));
+        self.history.push(Arc::new(Undo {
+            label: label.to_string(),
+            doc,
+            sel,
+            pending: self.pending.clone(),
+            pending_at: self.pending_at.clone(),
+            column: None,
+        }));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
             self.undo_evicted += 1;
@@ -72,6 +82,12 @@ impl Session {
         self.ime_text_join = Some(self.sel.clone());
     }
 
+    /// Whether a body `DeleteSurrounding`'s replacement join is still promised: no command has
+    /// consumed it since. The page keeps the erased text's formatting only while this holds.
+    pub fn ime_text_join_pending(&self) -> bool {
+        self.ime_text_join.is_some()
+    }
+
     /// Discard a body replacement join that received no replacement (an empty or refused
     /// commit, a new request or a refusal), so it cannot join a later composition.
     pub fn clear_ime_text_join(&mut self) {
@@ -92,7 +108,7 @@ impl Session {
     pub fn stamp_save(&mut self) {
         self.doc.settings.zoom = crate::cmd::view::saved_zoom(&self.view);
         let core = &mut self.doc.core;
-        core.modified = crate::cmd::now_iso();
+        core.modified = crate::cmd::saved_iso();
         if core.created.is_empty() {
             core.created = core.modified.clone();
         }
@@ -130,6 +146,30 @@ impl Session {
         self.history.last().map(|u| u.label.as_str())
     }
 
+    /// Whether a single stroke Undo restores the same selection in document text.
+    /// A stroke can put an object character in front of a selection without moving it.
+    pub fn stroke_undo_keeps_selection(&self) -> bool {
+        self.stroke_history_keeps_selection(false)
+    }
+
+    /// Whether a single stroke Redo restores the same selection in document text.
+    pub fn stroke_redo_keeps_selection(&self) -> bool {
+        self.stroke_history_keeps_selection(true)
+    }
+
+    fn stroke_history_keeps_selection(&self, redo: bool) -> bool {
+        let steps = if redo { &self.redo } else { &self.history };
+        let (Some(step), Some(stroke)) = (steps.last(), self.registry.get("draw.stroke")) else { return false };
+        if step.label != stroke.label {
+            return false;
+        }
+        // Map from the snapshot without the stroke to the snapshot with it in both directions.
+        let ((before_doc, before), (after_doc, after)) =
+            if redo { ((&self.doc, &self.sel), (&step.doc, &step.sel)) } else { ((&step.doc, &step.sel), (&self.doc, &self.sel)) };
+        let same = |before, after| stroke_endpoint_matches(before_doc, after_doc, before, after);
+        same(&before.anchor, &after.anchor) && ((before.is_collapsed() && after.is_collapsed()) || same(&before.focus, &after.focus))
+    }
+
     pub fn redo_label(&self) -> Option<&str> {
         self.redo.last().map(|u| u.label.as_str())
     }
@@ -154,6 +194,16 @@ impl Session {
     pub fn merge_undo_since(&mut self, mark: u64) {
         let keep = mark.saturating_sub(self.undo_evicted).saturating_add(1);
         self.history.truncate(usize::try_from(keep).unwrap_or(usize::MAX));
+    }
+
+    /// Takes back every step recorded since `mark` and drops them from redo, so a cancelled gesture leaves no trace.
+    /// Does nothing when `mark` has already left the history (evicted steps cannot be undone).
+    pub fn revert_since(&mut self, mark: u64) {
+        if mark < self.undo_evicted {
+            return;
+        }
+        while self.undo_mark() > mark && self.undo() {}
+        self.redo.clear();
     }
 
     pub fn undo_labels(&self) -> Vec<String> {
@@ -194,6 +244,7 @@ impl Session {
             doc: std::mem::replace(&mut self.doc, u.doc),
             sel: std::mem::replace(&mut self.sel, u.sel),
             pending: std::mem::replace(&mut self.pending, u.pending),
+            pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
             column: std::mem::replace(&mut self.column, u.column),
         };
         self.redo.push(Arc::new(cur));
@@ -220,6 +271,7 @@ impl Session {
             doc: std::mem::replace(&mut self.doc, u.doc),
             sel: std::mem::replace(&mut self.sel, u.sel),
             pending: std::mem::replace(&mut self.pending, u.pending),
+            pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
             column: std::mem::replace(&mut self.column, u.column),
         };
         self.history.push(Arc::new(cur));
@@ -260,4 +312,40 @@ impl Session {
     pub fn clear_versions(&mut self) {
         self.versions.clear();
     }
+}
+
+/// Compare in the document with the stroke, using the same strict boundary rule as draw::place.
+fn stroke_endpoint_matches(before_doc: &Document, after_doc: &Document, before: &Pos, after: &Pos) -> bool {
+    if before.story != after.story || before.path != after.path {
+        return false;
+    }
+    if before.story != StoryRef::Body {
+        return before.off == after.off;
+    }
+    let (Some(before_para), Some(after_para)) = (before_doc.para_at(before), after_doc.para_at(after)) else { return false };
+    if before_para.text == after_para.text && before_para.objects == after_para.objects {
+        return before.off == after.off;
+    }
+    let Some(at) = inserted_stroke_offset(before_para, after_para) else { return false };
+    let shift = if before.off > at { OBJ.len_utf8() } else { 0 };
+    before.off + shift == after.off
+}
+
+/// Locate a single inserted drawing in the two snapshots. Compare both object order and the
+/// stored paragraph text so an equal or shifted raw offset alone cannot stand for a caret move.
+fn inserted_stroke_offset(before: &Paragraph, after: &Paragraph) -> Option<usize> {
+    if after.objects.len() != before.objects.len() + 1 || after.text.len() != before.text.len() + OBJ.len_utf8() {
+        return None;
+    }
+    let index = before.objects.iter().zip(&after.objects).position(|(before, after)| before != after).unwrap_or(before.objects.len());
+    let (at, inserted) = after.objects_with_offsets().nth(index)?;
+    if !matches!(inserted, InlineObject::Shape { .. })
+        || (index > 0 && &after.objects[index - 1] == inserted)
+        || before.objects[index..] != after.objects[index + 1..]
+    {
+        return None;
+    }
+    let (before_head, before_tail) = before.text.split_at_checked(at)?;
+    let (after_head, after_tail) = after.text.split_at(at);
+    (before_head == after_head && after_tail.strip_prefix(OBJ) == Some(before_tail)).then_some(at)
 }
