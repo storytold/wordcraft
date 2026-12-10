@@ -767,9 +767,10 @@ impl Here<'_> {
         let end = super::insert::bookmark_end_in_paragraph(para, name, Some(start))?;
         let from = Pos::new(StoryRef::Body, path.clone(), start + wordcraft_doc::para::OBJ.len_utf8());
         let to = Pos::new(StoryRef::Body, path.clone(), end);
-        let text = doc.copy_range(&from, &to).plain_text();
-        let lang = super::para_lang(doc, para);
-        parse_number(&text, lang.as_deref().or(self.default_lang))
+        let marked = doc.copy_range(&from, &to);
+        // Only the bookmarked text supplies the operand's language, including through its styles.
+        let lang = marked.blocks.first().and_then(wordcraft_doc::Block::as_para).and_then(|p| super::para_lang(doc, p));
+        parse_number(&marked.plain_text(), lang.as_deref().or(self.default_lang))
     }
 
     /// The number in the cell covering grid column `g` of row `r`, counted against the budget.
@@ -1247,7 +1248,13 @@ mod tests {
 
     #[test]
     fn table_formula_bookmarks_use_the_numeric_scalar_and_its_locale() {
-        let doc = bookmarked_cells("3,50");
+        let mut doc = bookmarked_cells("3,50");
+        let t = doc.table(StoryRef::Body, &Path::top(0)).unwrap();
+        assert!(evaluate_with(t, Some(&doc), Some("pl-PL"), 0, 2, "=gross_income*2").is_err());
+        assert!(evaluate_with(t, Some(&doc), Some("pl-PL"), 0, 2, "=A1*2").is_err());
+
+        // A new document has an English default. Clear it here to exercise the Polish fallback.
+        std::sync::Arc::make_mut(&mut doc.styles).default_chr.lang = None;
         let t = doc.table(StoryRef::Body, &Path::top(0)).unwrap();
         let eval = |f| evaluate_with(t, Some(&doc), Some("pl-PL"), 0, 2, f);
         assert_eq!(eval("=gross_income*2"), Ok(7.0));
@@ -1258,6 +1265,25 @@ mod tests {
         assert!(eval("=SUM(gross_income:B1)").is_err(), "bookmark operands do not denote ranges");
         assert_eq!(eval("=SUM(A1:B1)"), Ok(3.5));
         assert_eq!(evaluate_with(t, Some(&doc), Some("pl-PL"), 0, 0, "=DEFINED(gross_income)"), Ok(0.0));
+    }
+
+    #[test]
+    fn table_formula_bookmarks_take_language_from_the_marked_run() {
+        let mut doc = bookmarked_cells("3,50");
+        let path = Path(vec![0, 0, 0, 0]);
+        let para = doc.para_mut(StoryRef::Body, &path).unwrap();
+        let start = wordcraft_doc::para::OBJ.len_utf8();
+        let end = start + "3,50".len();
+        assert_eq!(para.text.get(start..end), Some("3,50"));
+        para.format(start, end, &|props| props.lang = Some("pl-PL".into())).unwrap();
+
+        let from = Pos::new(StoryRef::Body, path.clone(), start);
+        let to = Pos::new(StoryRef::Body, path.clone(), end);
+        assert_eq!(doc.copy_range(&from, &to).plain_text(), "3,50");
+        let para = doc.para(StoryRef::Body, &path).unwrap();
+        assert_eq!(crate::cmd::para_lang(&doc, para).as_deref(), Some("en-US"), "the leading marker uses the document default");
+        let t = doc.table(StoryRef::Body, &Path::top(0)).unwrap();
+        assert_eq!(evaluate_with(t, Some(&doc), Some("en-US"), 0, 2, "=gross_income*2"), Ok(7.0));
     }
 
     #[test]
