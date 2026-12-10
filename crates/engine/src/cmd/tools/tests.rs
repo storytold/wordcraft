@@ -3504,3 +3504,237 @@ fn language_document_scope_is_refused_under_protection() {
         assert!(s.prefs.detect_language, "{mode}: the detect preference is untouched");
     }
 }
+
+fn build_raw_docx(body: &str) -> Vec<u8> {
+    const W_NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+    const ROOT_RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let xml = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {W_NS}><w:body>{body}</w:body></w:document>"#);
+    let mut zw = craft_zip::Writer::new();
+    zw.add("_rels/.rels", ROOT_RELS.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    zw.add("word/document.xml", xml.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    zw.finish().unwrap()
+}
+
+fn read_docx_document_xml(path: &std::path::Path) -> String {
+    let bytes = std::fs::read(path).unwrap();
+    let mut ar = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 1000, max_total_bytes: 16 << 20 }).unwrap();
+    String::from_utf8(ar.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap()
+}
+
+fn block_structure_summary(blocks: &[Arc<Block>]) -> Vec<String> {
+    blocks
+        .iter()
+        .map(|b| match &**b {
+            Block::Para(p) => {
+                let mut sdts = Vec::new();
+                let one = vec![b.clone()];
+                wordcraft_doc::control::walk_controls(&one, &mut |c| {
+                    sdts.push(format!("{:?}:{}:{}", c.id, c.tag, c.title));
+                });
+                format!("P({:?}, sdts={sdts:?})", p.plain_text())
+            }
+            Block::Table(t) => {
+                let rows: Vec<Vec<Vec<String>>> =
+                    t.rows.iter().map(|r| r.cells.iter().map(|c| block_structure_summary(&c.blocks)).collect()).collect();
+                format!("T({rows:?})")
+            }
+        })
+        .collect()
+}
+
+fn assert_compare_accept_reject_round_trip(tmp: &TempTestDir, label: &str, base_body: &str, rev_body: &str, expect_tables: usize) -> Document {
+    let base_path = tmp.path(&format!("{label}-base.docx"));
+    let rev_path = tmp.path(&format!("{label}-rev.docx"));
+    std::fs::write(&base_path, build_raw_docx(base_body)).unwrap();
+    std::fs::write(&rev_path, build_raw_docx(rev_body)).unwrap();
+
+    let orig_doc = crate::io::open_path(&base_path).unwrap();
+    let rev_doc = crate::io::open_path(&rev_path).unwrap();
+
+    let mut s = Session::new(orig_doc.clone());
+    let r = s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+    assert_eq!(r["changes"], 1, "{label}: expected 1 change, got {r}");
+    assert_eq!(s.doc.body.iter().filter(|b| b.as_table().is_some()).count(), expect_tables, "{label}: table count");
+
+    let cmp_path = tmp.path(&format!("{label}-cmp.docx"));
+    crate::io::save_path(&cmp_path, &s.doc).unwrap();
+    let out_xml = read_docx_document_xml(&cmp_path);
+    assert!(!out_xml.contains("<w:t><w:p") && !out_xml.contains(r#"<w:t xml:space="preserve"><w:p"#), "{label}: {out_xml}");
+    let reopened = crate::io::open_path(&cmp_path).unwrap();
+
+    let mut acc = Session::new(reopened.clone());
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(acc.doc.plain_text(StoryRef::Body), rev_doc.plain_text(StoryRef::Body), "{label}: acceptAll text");
+    assert_eq!(block_structure_summary(&acc.doc.body), block_structure_summary(&rev_doc.body), "{label}: acceptAll block structure");
+
+    let mut rej = Session::new(reopened);
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej.doc.plain_text(StoryRef::Body), orig_doc.plain_text(StoryRef::Body), "{label}: rejectAll text");
+    assert_eq!(block_structure_summary(&rej.doc.body), block_structure_summary(&orig_doc.body), "{label}: rejectAll block structure");
+
+    s.doc
+}
+
+/// Issue #6291: SDT content wrapped inside `<w:p><w:r><w:t><w:p>...</w:p></w:t></w:r></w:p>`
+/// survives Compare in both table cells and body-level SDTs, marks the change in place,
+/// emits schema-valid DOCX, and satisfies Accept All ≡ revised and Reject All ≡ original.
+#[test]
+fn compare_preserves_sdt_wrapped_content_in_cell_and_body() {
+    let tmp = TempTestDir::new("wc-compare-6291");
+    let cell_body = |sentence: &str, wrapped: bool| -> String {
+        let inner = format!(r#"<w:p><w:r><w:t xml:space="preserve">{sentence}</w:t></w:r></w:p>"#);
+        let sdt_inner = if wrapped { format!(r#"<w:p><w:r><w:t xml:space="preserve">{inner}</w:t></w:r></w:p>"#) } else { inner };
+        format!(
+            r#"<w:p><w:r><w:t xml:space="preserve">Intro.</w:t></w:r></w:p><w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t xml:space="preserve">Terms</w:t></w:r></w:p></w:tc><w:tc><w:sdt><w:sdtPr><w:id w:val="101"/><w:tag w:val="clause"/><w:alias w:val="Clause"/></w:sdtPr><w:sdtContent>{sdt_inner}</w:sdtContent></w:sdt></w:tc></w:tr></w:tbl><w:p><w:r><w:t xml:space="preserve">Closing.</w:t></w:r></w:p>"#
+        )
+    };
+
+    for (label, wrapped) in [("wrapped-cell", true), ("clean-cell", false)] {
+        let cmp = assert_compare_accept_reject_round_trip(
+            &tmp,
+            label,
+            &cell_body("Payment is due within thirty days.", wrapped),
+            &cell_body("Payment is due within forty-five days.", wrapped),
+            1,
+        );
+        let tbl = cmp.body.iter().find_map(|b| b.as_table()).unwrap();
+        let cell_p = tbl.rows[0].cells[1].blocks[0].as_para().unwrap();
+        assert!(cell_p.runs.iter().any(|r| r.props.del.is_some()), "{label}: deleted run marked");
+        assert!(cell_p.runs.iter().any(|r| r.props.ins.is_some()), "{label}: inserted run marked");
+        let cell_text = cell_p.plain_text();
+        assert!(
+            cell_text.contains("Payment is due within ") && cell_text.contains("thirty") && cell_text.contains("forty-five"),
+            "{label}: {cell_text}"
+        );
+    }
+
+    let body_sdt = |sentence: &str| -> String {
+        format!(
+            r#"<w:p><w:r><w:t xml:space="preserve">Before.</w:t></w:r></w:p><w:sdt><w:sdtPr><w:id w:val="201"/><w:tag w:val="notice"/><w:alias w:val="Notice"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t xml:space="preserve"><w:p><w:r><w:t xml:space="preserve">{sentence}</w:t></w:r></w:p></w:t></w:r></w:p></w:sdtContent></w:sdt><w:p><w:r><w:t xml:space="preserve">After.</w:t></w:r></w:p>"#
+        )
+    };
+    let body_cmp = assert_compare_accept_reject_round_trip(
+        &tmp,
+        "wrapped-body",
+        &body_sdt("Notice period is thirty days."),
+        &body_sdt("Notice period is sixty days."),
+        0,
+    );
+    let body_p = body_cmp.body[1].as_para().unwrap();
+    assert!(body_p.runs.iter().any(|r| r.props.del.is_some()), "wrapped-body: deleted run marked");
+    assert!(body_p.runs.iter().any(|r| r.props.ins.is_some()), "wrapped-body: inserted run marked");
+}
+
+/// Finding 4 (#6291): outer tables with matching dimensions/grid/spans/merges but incompatible
+/// cell block topology (e.g. paragraph vs nested table + empty paragraph, or mismatched nested
+/// table dimensions) must not pair cell by cell; they fall back to whole-table deletion and
+/// insertion as on base, while matching nested table layouts still pair cleanly.
+#[test]
+fn compare_falls_back_to_whole_table_when_cell_nested_table_topology_differs() {
+    let tmp = TempTestDir::new("wc-compare-6291-f4");
+    let para_cell = r#"<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+    let nested_1x1 = |txt: &str| {
+        format!(
+            r#"<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>{txt}</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:tc></w:tr></w:tbl>"#
+        )
+    };
+    let nested_1x2 = r#"<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:tbl><w:tblGrid><w:gridCol w:w="1000"/><w:gridCol w:w="1000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>C</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:tc></w:tr></w:tbl>"#;
+
+    // 1. Paragraph cell vs nested-table cell -> whole-table del+ins fallback (2 outer tables).
+    let base_path = tmp.path("f4-base.docx");
+    let rev_path = tmp.path("f4-rev.docx");
+    std::fs::write(&base_path, build_raw_docx(para_cell)).unwrap();
+    std::fs::write(&rev_path, build_raw_docx(&nested_1x1("B"))).unwrap();
+
+    let orig_doc = crate::io::open_path(&base_path).unwrap();
+    let mut s = Session::new(orig_doc);
+    let r = s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+    assert_eq!(r["changes"], 1, "whole-table replacement counts as 1 change, got {r}");
+
+    let tables: Vec<&wordcraft_doc::table::Table> = s.doc.body.iter().filter_map(|b| b.as_table()).collect();
+    assert_eq!(tables.len(), 2, "incompatible cell nested-table topology must fall back to whole-table del+ins");
+    let del_p = tables[0].rows[0].cells[0].blocks[0].as_para().expect("deleted outer table holds paragraph A");
+    assert_eq!(del_p.plain_text(), "A");
+    assert!(del_p.runs.iter().all(|run| run.props.del.is_some()));
+    let ins_nested = tables[1].rows[0].cells[0].blocks[0].as_table().expect("inserted outer table holds nested table B");
+    let ins_p = ins_nested.rows[0].cells[0].blocks[0].as_para().expect("nested table holds paragraph B");
+    assert_eq!(ins_p.plain_text(), "B");
+    assert!(ins_p.runs.iter().all(|run| run.props.ins.is_some()));
+
+    // 2. Incompatible nested-table dimensions (1x1 vs 1x2) -> whole-table del+ins fallback.
+    let n1_path = tmp.path("f4-n1.docx");
+    let n2_path = tmp.path("f4-n2.docx");
+    std::fs::write(&n1_path, build_raw_docx(&nested_1x1("A"))).unwrap();
+    std::fs::write(&n2_path, build_raw_docx(nested_1x2)).unwrap();
+    let mut s_dim = Session::new(crate::io::open_path(&n1_path).unwrap());
+    let r_dim = s_dim.run("review.compare", &json!({"path": n2_path.to_string_lossy(), "showIn": "new"})).unwrap();
+    assert_eq!(r_dim["changes"], 1, "incompatible nested dimensions count as 1 whole-table change");
+    assert_eq!(s_dim.doc.body.iter().filter(|b| b.as_table().is_some()).count(), 2, "incompatible nested dimensions emit 2 outer tables");
+
+    // 3. Matching nested-table topology (1x1 -> 1x1 text edit) pairs cleanly and round-trips.
+    let cmp_same_nested = assert_compare_accept_reject_round_trip(&tmp, "f4-same-nested", &nested_1x1("Old value"), &nested_1x1("New value"), 1);
+    let outer = cmp_same_nested.body.iter().find_map(|b| b.as_table()).unwrap();
+    let inner = outer.rows[0].cells[0].blocks[0].as_table().unwrap();
+    let inner_p = inner.rows[0].cells[0].blocks[0].as_para().unwrap();
+    assert!(inner_p.runs.iter().any(|run| run.props.del.is_some()));
+    assert!(inner_p.runs.iter().any(|run| run.props.ins.is_some()));
+}
+
+/// Nested tables whose cell paragraphs have identical collapsed `block_text` keys (e.g. `["A", "B"]`
+/// vs `["A\tB"]`) must not take the media-equality shortcut; their paragraph differences are tracked
+/// cell by cell so Reject All restores the original paragraph structure.
+#[test]
+fn compare_tracks_nested_table_paragraph_split_despite_matching_block_text_key() {
+    let tmp = TempTestDir::new("wc-compare-6291-nested-key");
+    let build_outer = |label: &str, inner_cell_xml: &str| {
+        format!(
+            r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>{label}</w:t></w:r></w:p></w:tc><w:tc><w:tbl><w:tblGrid><w:gridCol w:w="2500"/></w:tblGrid><w:tr><w:tc>{inner_cell_xml}</w:tc></w:tr></w:tbl><w:p/></w:tc></w:tr></w:tbl>"#
+        )
+    };
+
+    // Two paragraphs ["A", "B"] vs one paragraph ["A\tB"] (matching collapsed block_text key).
+    let base_body = build_outer("Before", "<w:p><w:r><w:t>A</w:t></w:r></w:p><w:p><w:r><w:t>B</w:t></w:r></w:p>");
+    let rev_body = build_outer("After", "<w:p><w:r><w:t>A</w:t><w:tab/><w:t>B</w:t></w:r></w:p>");
+    let base_path = tmp.path("nested-key-base.docx");
+    let rev_path = tmp.path("nested-key-rev.docx");
+    std::fs::write(&base_path, build_raw_docx(&base_body)).unwrap();
+    std::fs::write(&rev_path, build_raw_docx(&rev_body)).unwrap();
+
+    let orig_doc = crate::io::open_path(&base_path).unwrap();
+    let mut s = Session::new(orig_doc.clone());
+    let r = s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+    assert!(r["changes"].as_u64().unwrap_or(0) >= 2, "must track both outer edit and nested paragraph edit, got {r}");
+
+    let mut rej = Session::new(s.doc.clone());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    let rej_outer = rej.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    let rej_inner = rej_outer.rows[0].cells[1].blocks[0].as_table().unwrap();
+    let rej_paras: Vec<String> = rej_inner.rows[0].cells[0].blocks.iter().map(|b| b.as_para().unwrap().plain_text()).collect();
+    assert_eq!(rej_paras, vec!["A", "B"], "Reject All must restore the original two paragraphs");
+
+    // With a trailing paragraph ["A", "B", "C"] vs ["A\tB", "C"], both Accept All and Reject All match block-for-block.
+    let base_3 = build_outer("Before", "<w:p><w:r><w:t>A</w:t></w:r></w:p><w:p><w:r><w:t>B</w:t></w:r></w:p><w:p><w:r><w:t>C</w:t></w:r></w:p>");
+    let rev_2 = build_outer("After", "<w:p><w:r><w:t>A</w:t><w:tab/><w:t>B</w:t></w:r></w:p><w:p><w:r><w:t>C</w:t></w:r></w:p>");
+    let b3_path = tmp.path("nested-key-3-base.docx");
+    let r2_path = tmp.path("nested-key-3-rev.docx");
+    std::fs::write(&b3_path, build_raw_docx(&base_3)).unwrap();
+    std::fs::write(&r2_path, build_raw_docx(&rev_2)).unwrap();
+    let orig_3 = crate::io::open_path(&b3_path).unwrap();
+    let rev_3 = crate::io::open_path(&r2_path).unwrap();
+    let mut s3 = Session::new(orig_3.clone());
+    let res3 = s3.run("review.compare", &json!({"path": r2_path.to_string_lossy(), "showIn": "new"})).unwrap();
+    assert!(res3["changes"].as_u64().unwrap_or(0) >= 2, "must track outer and nested changes, got {res3}");
+    let cmp3_path = tmp.path("nested-key-3-cmp.docx");
+    crate::io::save_path(&cmp3_path, &s3.doc).unwrap();
+    let reopened3 = crate::io::open_path(&cmp3_path).unwrap();
+
+    let mut acc3 = Session::new(reopened3.clone());
+    acc3.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(acc3.doc.plain_text(StoryRef::Body), rev_3.plain_text(StoryRef::Body));
+    assert_eq!(block_structure_summary(&acc3.doc.body), block_structure_summary(&rev_3.body));
+
+    let mut rej3 = Session::new(reopened3);
+    rej3.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej3.doc.plain_text(StoryRef::Body), orig_3.plain_text(StoryRef::Body));
+    assert_eq!(block_structure_summary(&rej3.doc.body), block_structure_summary(&orig_3.body));
+}

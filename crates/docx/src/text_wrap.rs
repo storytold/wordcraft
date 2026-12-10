@@ -1,0 +1,3790 @@
+//! Recovery for Word-tolerated schema-invalid markup where WordprocessingML elements
+//! (such as `<w:p>`) are nested inside `<w:t>` or `<w:delText>`.
+//!
+//! `craft-docx` reads `<w:t>` / `<w:delText>` with direct-text extraction only, which drops
+//! any nested element children. Microsoft Word tolerates this wrapped shape and surfaces the
+//! nested content. Before delegating to `craft-docx`, we pre-scan XML parts for elements
+//! nested inside text tags and, only when found, normalize the XML tree into schema-valid
+//! WordprocessingML structure.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+
+use base64::Engine as _;
+use craft_xml::{Doctype, El, Limits, Names, Node, Options, UnknownEntity, Writer};
+use craft_zip::{Archive, Compression, Limits as ZipLimits, Writer as ZipWriter};
+use zeroize::{Zeroize, Zeroizing};
+
+const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const W_NS_STRICT: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
+const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+const PKG_NS: &str = "http://schemas.microsoft.com/office/2006/xmlPackage";
+
+/// Package limits matching `craft-docx`.
+const MAX_ENTRIES: u64 = 20_000;
+pub(crate) const MAX_PART: u64 = 256 * 1024 * 1024;
+const MAX_TOTAL: u64 = 512 * 1024 * 1024;
+const MAX_DEPTH: usize = 256;
+const MAX_ATTRS: usize = 1024;
+/// Maximum total attributes across a single parsed XML story part.
+///
+/// In `craft-xml`, `Builder::event` counts every attribute retained on `Event::Start`: all
+/// attributes (including `xmlns` declarations) when `ns_decls` is `true` (`Limits::DEFAULT`
+/// and `parse_options_for_limit`, cap `4_000_000`), and non-`xmlns` attributes only when
+/// `ns_decls` is `false` (`craft-docx`'s `Options::canonical`, cap `2 * MAX_ELEMENTS = 16_000_000`).
+/// Bounding all attributes (plus hoisted Flat OPC `xmlns` declarations) by `4_000_000` guarantees
+/// repaired output stays within both limits.
+const MAX_ATTRS_TOTAL: usize = 4_000_000;
+
+/// Namespace URIs whose `mc:Choice/@Requires` prefixes `craft-docx` understands.
+/// Mirrors `KNOWN` in `craft_docx::read::story::children_of_choice` plus `xml::requirement_prefix`.
+const KNOWN_MC_REQUIRES_URIS: &[&str] = &[
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingInk",
+    "http://schemas.microsoft.com/office/word/2010/wordml",
+    "http://schemas.microsoft.com/office/word/2012/wordml",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing",
+    "http://schemas.microsoft.com/office/drawing/2010/main",
+    "http://schemas.microsoft.com/office/word/2015/wordml/symex",
+    "http://schemas.microsoft.com/office/word/2016/wordml/cid",
+    "http://schemas.microsoft.com/office/word/2018/wordml",
+    "http://schemas.microsoft.com/office/word/2018/wordml/cex",
+    "http://schemas.microsoft.com/office/word/2020/wordml/sdtdatahash",
+    "urn:schemas-microsoft-com:vml",
+    "http://schemas.openxmlformats.org/officeDocument/2006/math",
+    "http://purl.oclc.org/ooxml/officeDocument/math",
+];
+
+/// Combined package and normalization limits for ZIP repair.
+#[derive(Clone, Copy)]
+struct PackageLimits {
+    max_entries: u64,
+    max_part: u64,
+    max_total: u64,
+    max_added_nodes: usize,
+    max_added_bytes: usize,
+    max_attrs_total: usize,
+}
+
+impl PackageLimits {
+    const DEFAULT: Self = Self {
+        max_entries: MAX_ENTRIES,
+        max_part: MAX_PART,
+        max_total: MAX_TOTAL,
+        max_added_nodes: MAX_ADDED_NODES,
+        max_added_bytes: MAX_ADDED_BYTES,
+        max_attrs_total: MAX_ATTRS_TOTAL,
+    };
+}
+
+/// Output budget for newly materialized nodes and string bytes during XML normalization.
+/// Guards against quadratic amplification when a large `w:rPr` / `w:pPr` subtree or namespace
+/// declaration list is cloned across many emitted runs or paragraphs.
+const MAX_ADDED_NODES: usize = 250_000;
+const MAX_ADDED_BYTES: usize = 16 * 1024 * 1024;
+const NODE_BYTES_OVERHEAD: usize = 64;
+const ATTR_BYTES_OVERHEAD: usize = 48;
+
+#[derive(Clone, Copy, Default)]
+struct Cost {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl Cost {
+    fn add(self, other: Cost) -> Cost {
+        Cost { nodes: self.nodes.saturating_add(other.nodes), bytes: self.bytes.saturating_add(other.bytes) }
+    }
+}
+
+struct Budget {
+    max_nodes: usize,
+    max_bytes: usize,
+    used_nodes: usize,
+    used_bytes: usize,
+    exhausted: bool,
+}
+
+impl Budget {
+    fn new(max_nodes: usize, max_bytes: usize) -> Self {
+        Self { max_nodes, max_bytes, used_nodes: 0, used_bytes: 0, exhausted: false }
+    }
+
+    fn charge(&mut self, cost: Cost) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        let next_nodes = self.used_nodes.saturating_add(cost.nodes);
+        let next_bytes = self.used_bytes.saturating_add(cost.bytes);
+        if next_nodes > self.max_nodes || next_bytes > self.max_bytes {
+            self.exhausted = true;
+            return false;
+        }
+        self.used_nodes = next_nodes;
+        self.used_bytes = next_bytes;
+        true
+    }
+
+    fn fail(&mut self) {
+        self.exhausted = true;
+    }
+}
+
+struct NormCtx {
+    ns: NsScope,
+    budget: Budget,
+    changed: bool,
+}
+
+impl NormCtx {
+    fn with_budget(budget: Budget) -> Self {
+        Self { ns: NsScope::default(), budget, changed: false }
+    }
+}
+
+fn attrs_cost(attrs: &[(String, String)]) -> Cost {
+    let mut bytes = 0usize;
+    for (k, v) in attrs {
+        bytes = bytes.saturating_add(k.len()).saturating_add(v.len()).saturating_add(ATTR_BYTES_OVERHEAD);
+    }
+    Cost { nodes: 0, bytes }
+}
+
+fn el_shell_cost(name: &str, attrs: &[(String, String)]) -> Cost {
+    Cost { nodes: 1, bytes: NODE_BYTES_OVERHEAD.saturating_add(name.len()) }.add(attrs_cost(attrs))
+}
+
+fn subtree_cost(el: &El) -> Option<Cost> {
+    fn walk(el: &El, depth: usize, acc: &mut Cost) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        *acc = acc.add(el_shell_cost(&el.name, &el.attrs));
+        for n in &el.children {
+            match n {
+                Node::El(c) => {
+                    if !walk(c, depth + 1, acc) {
+                        return false;
+                    }
+                }
+                Node::Text(s) | Node::CData(s) | Node::Comment(s) => {
+                    acc.nodes = acc.nodes.saturating_add(1);
+                    acc.bytes = acc.bytes.saturating_add(NODE_BYTES_OVERHEAD).saturating_add(s.len());
+                }
+                Node::Pi { target, data } => {
+                    acc.nodes = acc.nodes.saturating_add(1);
+                    acc.bytes = acc.bytes.saturating_add(NODE_BYTES_OVERHEAD).saturating_add(target.len()).saturating_add(data.len());
+                }
+            }
+        }
+        true
+    }
+    let mut acc = Cost::default();
+    walk(el, 0, &mut acc).then_some(acc)
+}
+
+fn fallback_text_len(ns: &mut NsScope, el: &El) -> Option<usize> {
+    fn walk(ns: &mut NsScope, el: &El, depth: usize, acc: &mut usize) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        if ns.mc_local_el(el) == Some("AlternateContent") {
+            let Some(branch) = select_mc_branch(ns, el) else {
+                return true;
+            };
+            ns.push(el);
+            let ok = walk(ns, branch, depth + 1, acc);
+            ns.pop();
+            return ok;
+        }
+        ns.push(el);
+        for n in &el.children {
+            match n {
+                Node::El(c) => {
+                    if !walk(ns, c, depth + 1, acc) {
+                        ns.pop();
+                        return false;
+                    }
+                }
+                Node::Text(s) | Node::CData(s) => *acc = acc.saturating_add(s.len()),
+                Node::Pi { .. } | Node::Comment(_) => {}
+            }
+        }
+        ns.pop();
+        true
+    }
+    let mut acc = 0usize;
+    walk(ns, el, 0, &mut acc).then_some(acc)
+}
+
+fn collect_fallback_text(ns: &mut NsScope, el: &El) -> String {
+    fn walk(ns: &mut NsScope, el: &El, depth: usize, out: &mut String) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        if ns.mc_local_el(el) == Some("AlternateContent") {
+            let Some(branch) = select_mc_branch(ns, el) else {
+                return;
+            };
+            ns.push(el);
+            walk(ns, branch, depth + 1, out);
+            ns.pop();
+            return;
+        }
+        ns.push(el);
+        for n in &el.children {
+            match n {
+                Node::El(c) => walk(ns, c, depth + 1, out),
+                Node::Text(s) | Node::CData(s) => out.push_str(s),
+                Node::Pi { .. } | Node::Comment(_) => {}
+            }
+        }
+        ns.pop();
+    }
+    let mut out = String::new();
+    walk(ns, el, 0, &mut out);
+    out
+}
+
+/// Owned byte buffer that zeroizes itself on drop when holding decrypted plaintext.
+struct MaybeWipe {
+    bytes: Vec<u8>,
+    wipe: bool,
+}
+
+impl MaybeWipe {
+    fn new(bytes: Vec<u8>, wipe: bool) -> Self {
+        Self { bytes, wipe }
+    }
+}
+
+impl Drop for MaybeWipe {
+    fn drop(&mut self) {
+        if self.wipe {
+            self.bytes.zeroize();
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WipePhase {
+    BeforeGrow,
+    AfterGrow,
+    BeforeDrop,
+    AfterDrop,
+}
+
+#[cfg(test)]
+type WipeObserver = Rc<dyn Fn(WipePhase, &[u8])>;
+
+fn wipe_vec_bytes(buf: &mut Vec<u8>) {
+    buf.spare_capacity_mut().zeroize();
+    buf.as_mut_slice().zeroize();
+}
+
+/// Seekable in-memory byte sink that zeroizes its buffer on drop and wipes superseded
+/// allocations before releasing them on buffer growth (including partial ZIP output when
+/// encrypted package repair aborts or falls back to the original decrypted bytes).
+struct ZeroizingCursor {
+    inner: std::io::Cursor<Vec<u8>>,
+    #[cfg(test)]
+    observer: Option<WipeObserver>,
+}
+
+impl ZeroizingCursor {
+    fn new() -> Self {
+        Self {
+            inner: std::io::Cursor::new(Vec::new()),
+            #[cfg(test)]
+            observer: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_observer(observer: WipeObserver) -> Self {
+        Self { inner: std::io::Cursor::new(Vec::new()), observer: Some(observer) }
+    }
+
+    #[cfg(test)]
+    fn notify(&self, phase: WipePhase, bytes: &[u8]) {
+        if let Some(obs) = &self.observer {
+            obs(phase, bytes);
+        }
+    }
+
+    fn grow_for(&mut self, required: usize) -> std::io::Result<()> {
+        let vec = self.inner.get_mut();
+        if required <= vec.capacity() {
+            return Ok(());
+        }
+        let new_cap = vec.capacity().saturating_mul(2).max(required).max(64);
+        let mut next = Vec::new();
+        if next.try_reserve_exact(new_cap).is_err() {
+            next.try_reserve_exact(required)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::OutOfMemory, "encrypted ZIP buffer allocation failed"))?;
+        }
+        next.extend_from_slice(vec);
+        let mut old = std::mem::replace(vec, next);
+        if old.capacity() > 0 {
+            #[cfg(test)]
+            self.notify(WipePhase::BeforeGrow, &old);
+            wipe_vec_bytes(&mut old);
+            #[cfg(test)]
+            self.notify(WipePhase::AfterGrow, &old);
+            old.clear();
+        }
+        Ok(())
+    }
+
+    fn wipe(&mut self) {
+        let buf = self.inner.get_mut();
+        if buf.capacity() > 0 {
+            #[cfg(test)]
+            if let Some(obs) = &self.observer {
+                obs(WipePhase::BeforeDrop, buf);
+            }
+            wipe_vec_bytes(buf);
+            #[cfg(test)]
+            if let Some(obs) = &self.observer {
+                obs(WipePhase::AfterDrop, buf);
+            }
+            buf.clear();
+        }
+    }
+
+    fn into_zeroizing(mut self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(std::mem::take(self.inner.get_mut()))
+    }
+}
+
+impl std::io::Write for ZeroizingCursor {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let pos =
+            usize::try_from(self.inner.position()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "cursor position overflow"))?;
+        let end = pos.checked_add(buf.len()).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "cursor write overflow"))?;
+        self.grow_for(end)?;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl std::io::Seek for ZeroizingCursor {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+impl Drop for ZeroizingCursor {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+/// Normalize a `.docx` ZIP package if any XML story part has WordprocessingML elements nested
+/// inside `<w:t>` or `<w:delText>`. Returns `None` when nothing needed normalization (or if
+/// the archive cannot be safely rewritten), letting `craft-docx` read the original bytes.
+pub(crate) fn normalize_package(bytes: &[u8]) -> Option<Vec<u8>> {
+    normalize_package_with_limits(bytes, PackageLimits::DEFAULT)
+}
+
+/// Same as [`normalize_package`], wrapping the resulting plaintext package in [`Zeroizing`] and
+/// wiping intermediate decrypted part buffers and in-progress ZIP output on drop (including error
+/// and budget-exhaustion paths).
+pub(crate) fn normalize_package_encrypted(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    normalize_package_encrypted_with_limits(bytes, PackageLimits::DEFAULT)
+}
+
+fn normalize_package_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Option<Vec<u8>> {
+    normalize_package_into(bytes, false, pkg_limits, ZipWriter::new).map(std::io::Cursor::into_inner)
+}
+
+fn normalize_package_encrypted_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Option<Zeroizing<Vec<u8>>> {
+    normalize_package_into(bytes, true, pkg_limits, || ZipWriter::to_writer(ZeroizingCursor::new())).map(ZeroizingCursor::into_zeroizing)
+}
+
+fn normalize_package_into<W: std::io::Write + std::io::Seek>(
+    bytes: &[u8],
+    wipe: bool,
+    pkg_limits: PackageLimits,
+    make_writer: impl FnOnce() -> ZipWriter<W>,
+) -> Option<W> {
+    let zip_limits = ZipLimits { max_entries: pkg_limits.max_entries, max_total_bytes: pkg_limits.max_total };
+    let mut scan = Archive::open(bytes, zip_limits).ok()?;
+    if scan.has_duplicate_names() {
+        return None;
+    }
+
+    let mut by_lower: HashMap<String, usize> = HashMap::new();
+    for i in 0..scan.len() {
+        if scan.entry_is_dir(i).ok()? == Some(true) {
+            continue;
+        }
+        let Some(name) = scan.virtual_entry_name(i).ok()? else {
+            continue;
+        };
+        let norm = normalize_opc_path(&name).to_ascii_lowercase();
+        if !norm.is_empty() {
+            by_lower.entry(norm).or_insert(i);
+        }
+    }
+
+    let story_parts = select_zip_story_parts(&mut scan, &by_lower, wipe, pkg_limits.max_part);
+    // Pass 1: find candidate story parts without retaining any replacement buffers in memory.
+    let mut candidates: HashSet<usize> = HashSet::new();
+    for key in &story_parts {
+        let Some(&i) = by_lower.get(key) else {
+            continue;
+        };
+        let Ok(Some(raw)) = scan.read_virtual_index(i, pkg_limits.max_part) else {
+            continue;
+        };
+        let data = MaybeWipe::new(raw, wipe);
+        if might_have_element_inside_text_tag(&data.bytes) {
+            candidates.insert(i);
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Pass 2: stream entries one at a time with a single package-wide repair budget and exact
+    // uncompressed byte accounting against the reader's per-part and total limits.
+    let mut src = Archive::open(bytes, zip_limits).ok()?;
+    let mut dst = make_writer();
+    let mut budget = Budget::new(pkg_limits.max_added_nodes, pkg_limits.max_added_bytes);
+    let mut written_total: u64 = 0;
+    let mut any_changed = false;
+
+    for i in 0..src.len() {
+        if src.entry_is_dir(i).ok()? == Some(true) {
+            continue;
+        }
+        let name = src.virtual_entry_name(i).ok()??;
+        let remaining = pkg_limits.max_total.checked_sub(written_total)?;
+        if candidates.contains(&i) {
+            let data = MaybeWipe::new(src.read_virtual_index(i, pkg_limits.max_part).ok()??, wipe);
+            if let Some(fixed) = normalize_xml_into_budget(&data.bytes, &mut budget, pkg_limits.max_part, pkg_limits.max_attrs_total) {
+                let fixed = MaybeWipe::new(fixed, wipe);
+                let len = fixed.bytes.len() as u64;
+                if len > pkg_limits.max_part || len > remaining {
+                    return None;
+                }
+                written_total = written_total.checked_add(len)?;
+                dst.add(&name, &fixed.bytes, Compression::Deflated).ok()?;
+                any_changed = true;
+            } else {
+                if budget.exhausted {
+                    return None;
+                }
+                let len = data.bytes.len() as u64;
+                if len > pkg_limits.max_part || len > remaining {
+                    return None;
+                }
+                written_total = written_total.checked_add(len)?;
+                let comp = if src.is_stored(&name) == Some(true) { Compression::Stored } else { Compression::Deflated };
+                dst.add(&name, &data.bytes, comp).ok()?;
+            }
+        } else {
+            let room = pkg_limits.max_part.min(remaining);
+            let data = MaybeWipe::new(src.read_virtual_index(i, room).ok()??, wipe);
+            let len = data.bytes.len() as u64;
+            if len > pkg_limits.max_part || len > remaining {
+                return None;
+            }
+            written_total = written_total.checked_add(len)?;
+            let comp = if src.is_stored(&name) == Some(true) { Compression::Stored } else { Compression::Deflated };
+            dst.add(&name, &data.bytes, comp).ok()?;
+        }
+    }
+    if !any_changed || budget.exhausted {
+        return None;
+    }
+    dst.finish_into().ok()
+}
+
+fn parse_options_for_limit(max_part: u64, max_attrs_total: usize) -> Options<'static> {
+    Options {
+        limits: Limits {
+            max_input: usize::try_from(max_part).unwrap_or(usize::MAX).min(MAX_PART as usize),
+            max_depth: MAX_DEPTH,
+            max_nodes: 2_000_000,
+            max_elements: 8_000_000,
+            max_attrs: MAX_ATTRS,
+            max_attrs_total,
+        },
+        names: Names::AsWritten,
+        ns_decls: true,
+        strict: true,
+        strict_end_tags: true,
+        unknown_entity: UnknownEntity::Error,
+        doctype: Doctype::RejectInternalSubset,
+        cdata: true,
+        pis: true,
+        comments: true,
+        drop_blank_text: false,
+        split_depth: 2,
+    }
+}
+
+/// Normalize a single WordprocessingML XML story part if any WordprocessingML `<w:t>` or
+/// `<w:delText>` contains element children.
+/// Returns `None` when nothing changed, when the XML is malformed, when the output budget is
+/// exceeded, or if namespace validity cannot be guaranteed (so `craft-docx` still reads or
+/// reports errors on the original bytes).
+#[cfg(test)]
+pub(crate) fn normalize_xml(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut budget = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+    normalize_xml_into_budget(bytes, &mut budget, MAX_PART, MAX_ATTRS_TOTAL)
+}
+
+fn normalize_xml_into_budget(bytes: &[u8], budget: &mut Budget, max_part: u64, max_attrs_total: usize) -> Option<Vec<u8>> {
+    if budget.exhausted || bytes.len() as u64 > max_part || !might_have_element_inside_text_tag(bytes) {
+        return None;
+    }
+    let mut root = parse_options_for_limit(max_part, max_attrs_total).parse(bytes).ok()?;
+    let shared = std::mem::replace(budget, Budget::new(0, 0));
+    let mut ctx = NormCtx::with_budget(shared);
+    normalize_el(&mut root, &mut ctx, false, 0);
+    *budget = ctx.budget;
+    if budget.exhausted || !ctx.changed || !is_tree_ns_well_formed_with_limit(&root, max_attrs_total) {
+        return None;
+    }
+    let mut w = Writer::document();
+    w.tree(&root);
+    let out = w.finish().into_bytes();
+    if out.len() as u64 > max_part {
+        budget.fail();
+        return None;
+    }
+    Some(out)
+}
+
+fn flat_opc_scan_options() -> Options<'static> {
+    Options {
+        limits: Limits {
+            max_input: MAX_PART as usize,
+            // Match `craft_docx::flat::MAX_NESTING` (package/part/xmlData + MAX_DEPTH + 1).
+            max_depth: MAX_DEPTH + 4,
+            max_nodes: 2_000_000,
+            max_elements: 8_000_000,
+            max_attrs: MAX_ATTRS,
+            max_attrs_total: MAX_ATTRS_TOTAL,
+        },
+        names: Names::AsWritten,
+        ns_decls: true,
+        strict: false,
+        strict_end_tags: true,
+        unknown_entity: UnknownEntity::Drop,
+        doctype: Doctype::RejectInternalSubset,
+        cdata: false,
+        pis: false,
+        comments: false,
+        drop_blank_text: false,
+        split_depth: 2,
+    }
+}
+
+enum PendingFlatSpan {
+    Xml { range: std::ops::Range<usize>, xml_data_ns: NsFrame, preserve_space: bool },
+    Binary { range: std::ops::Range<usize> },
+}
+
+struct FlatPartState {
+    key: String,
+    keep: bool,
+    xml_data_start: Option<usize>,
+    binary_data_start: Option<usize>,
+    got_data: bool,
+    pending_span: Option<PendingFlatSpan>,
+}
+
+/// Descriptor for a candidate Flat OPC XML part.
+/// Retains only part-specific bindings (`<pkg:part>` and `<pkg:xmlData>`); inherited
+/// `<pkg:package>` bindings are stored once and combined only after story selection.
+struct FlatOpcPartSpan {
+    key: String,
+    range: std::ops::Range<usize>,
+    part_ns: NsFrame,
+    xml_data_ns: NsFrame,
+    preserve_space: bool,
+}
+
+impl FlatOpcPartSpan {
+    fn materialize_scope(&self, pkg_ns: &NsFrame) -> [NsFrame; 3] {
+        [pkg_ns.clone(), self.part_ns.clone(), self.xml_data_ns.clone()]
+    }
+}
+
+enum FlatOpcCandidate {
+    Xml(FlatOpcPartSpan),
+    Binary { key: String, range: std::ops::Range<usize> },
+}
+
+/// Longest base64 text (whitespace excluded) that decodes to at most `bytes`, matching
+/// `craft_docx::flat::max_base64`.
+fn max_base64_len(bytes: u64) -> u64 {
+    (bytes / 3).saturating_add(1).saturating_mul(4)
+}
+
+/// Decode `<pkg:binaryData>` content within `max_decoded` bytes, mirroring `craft_docx::flat`
+/// (stripping ASCII whitespace, handling CDATA and numeric character references, rejecting
+/// named entities and oversized payloads).
+fn decode_flat_binary_data(raw: &[u8], max_decoded: u64) -> Option<Vec<u8>> {
+    let max_b64 = max_base64_len(max_decoded);
+    let mut b64: Vec<u8> = Vec::new();
+    let push_slice = |b64: &mut Vec<u8>, slice: &[u8]| -> bool {
+        let more = slice.iter().filter(|b| !b.is_ascii_whitespace()).count();
+        if (b64.len().saturating_add(more)) as u64 > max_b64 {
+            return false;
+        }
+        b64.extend(slice.iter().copied().filter(|b| !b.is_ascii_whitespace()));
+        true
+    };
+    let mut i = 0usize;
+    while let Some(&b) = raw.get(i) {
+        if b == b'<' {
+            let rest = raw.get(i..)?;
+            if rest.starts_with(b"<!--") {
+                let end = find_slice(raw, i + 4, b"-->")?;
+                i = end + 3;
+            } else if rest.starts_with(b"<?") {
+                let end = find_slice(raw, i + 2, b"?>")?;
+                i = end + 2;
+            } else if rest.starts_with(b"<![CDATA[") {
+                let end = find_slice(raw, i + 9, b"]]>")?;
+                if !push_slice(&mut b64, raw.get(i + 9..end)?) {
+                    return None;
+                }
+                i = end + 3;
+            } else {
+                return None;
+            }
+        } else if b == b'&' {
+            let semi = find_byte(raw, i + 1, b';')?;
+            let ent = std::str::from_utf8(raw.get(i + 1..semi)?).ok()?;
+            let code = if let Some(hex) = ent.strip_prefix("#x") {
+                u32::from_str_radix(hex, 16).ok()?
+            } else {
+                let dec = ent.strip_prefix('#')?;
+                dec.parse::<u32>().ok()?
+            };
+            let ch = char::from_u32(code)?;
+            let mut buf = [0u8; 4];
+            if !push_slice(&mut b64, ch.encode_utf8(&mut buf).as_bytes()) {
+                return None;
+            }
+            i = semi + 1;
+        } else {
+            if !b.is_ascii_whitespace() {
+                if (b64.len() as u64) >= max_b64 {
+                    return None;
+                }
+                b64.push(b);
+            }
+            i += 1;
+        }
+    }
+    let mut end = b64.len();
+    while end > 0 && b64.get(end - 1) == Some(&b'=') {
+        end -= 1;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64.get(..end)?).ok()?;
+    (decoded.len() as u64 <= max_decoded).then_some(decoded)
+}
+
+/// Normalize only the WordprocessingML story parts inside a Flat OPC (`pkg:package`) XML file,
+/// splicing only repaired story `<pkg:xmlData>` and `<pkg:binaryData>` ranges so unmodified parts
+/// (such as `/customXml/*` or binary media) remain byte-for-byte identical to the source.
+pub(crate) fn normalize_flat_opc(bytes: &[u8]) -> Option<Vec<u8>> {
+    normalize_flat_opc_with_limits(bytes, PackageLimits::DEFAULT)
+}
+
+struct FlatPartAccounting {
+    range: std::ops::Range<usize>,
+    raw_len: u64,
+    unpacked_len: u64,
+}
+
+struct FlatOpcReplacement {
+    range: std::ops::Range<usize>,
+    bytes: Vec<u8>,
+    raw_len: u64,
+    unpacked_len: u64,
+}
+
+struct FlatOpcScan {
+    pkg_ns: NsFrame,
+    seen: HashSet<String>,
+    ct_stories: Vec<String>,
+    rels_map: HashMap<String, Vec<RelEntry>>,
+    part_spans: Vec<FlatOpcCandidate>,
+    part_accounting: Vec<FlatPartAccounting>,
+}
+
+/// Offset of the `<` of the first element in `frag` (after ASCII whitespace, comments, and
+/// processing instructions), matching `craft_docx::flat::root_tag_start`.
+fn flat_root_tag_start(frag: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    loop {
+        while frag.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        let rest = frag.get(i..)?;
+        if rest.starts_with(b"<!--") {
+            let end = find_slice(frag, i + 4, b"-->")?;
+            i = end + 3;
+        } else if rest.starts_with(b"<?") {
+            let end = find_slice(frag, i + 2, b"?>")?;
+            i = end + 2;
+        } else if rest.first() == Some(&b'<') {
+            return Some(i);
+        } else {
+            return None;
+        }
+    }
+}
+
+/// Collect `xmlns` / `xmlns:*` prefixes already declared on the root start tag at `rest`.
+fn root_tag_declared_ns_prefixes(rest: &[u8]) -> HashSet<&str> {
+    let mut declared = HashSet::new();
+    if rest.first() != Some(&b'<') {
+        return declared;
+    }
+    let mut i = 1usize;
+    while let Some(&b) = rest.get(i) {
+        if b.is_ascii_whitespace() || b == b'>' || b == b'/' {
+            break;
+        }
+        i += 1;
+    }
+    while let Some(&b) = rest.get(i) {
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'>' || b == b'/' {
+            break;
+        }
+        let name_start = i;
+        while let Some(&c) = rest.get(i) {
+            if c.is_ascii_whitespace() || matches!(c, b'=' | b'>' | b'/') {
+                break;
+            }
+            i += 1;
+        }
+        let attr_name = rest.get(name_start..i).unwrap_or_default();
+        while rest.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        if rest.get(i) == Some(&b'=') {
+            i += 1;
+            while rest.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            if let Some(&q) = rest.get(i).filter(|&&c| c == b'"' || c == b'\'') {
+                i += 1;
+                while let Some(&c) = rest.get(i) {
+                    i += 1;
+                    if c == q {
+                        break;
+                    }
+                }
+            } else {
+                while let Some(&c) = rest.get(i) {
+                    if c.is_ascii_whitespace() || c == b'>' || c == b'/' {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        if attr_name == b"xmlns" {
+            declared.insert("");
+        } else if let Some(prefix) = attr_name.strip_prefix(b"xmlns:").and_then(|p| std::str::from_utf8(p).ok()) {
+            declared.insert(prefix);
+        }
+    }
+    declared
+}
+
+/// Unpacked byte length of an inline `<pkg:xmlData>` fragment after `craft_docx::flat::with_scope`
+/// strips leading prolog/whitespace and hoists inherited `xmlns` declarations onto the root tag.
+fn flat_xml_unpacked_len(frag: &[u8], outer_frames: &[NsFrame]) -> u64 {
+    let Some(open) = flat_root_tag_start(frag) else {
+        return frag.len() as u64;
+    };
+    let rest = frag.get(open..).unwrap_or_default();
+    let declared = root_tag_declared_ns_prefixes(rest);
+    let hoisted = outer_hoisted_ns_bytes_with(|prefix| declared.contains(prefix), outer_frames);
+    (rest.len() as u64).saturating_add(hoisted as u64)
+}
+
+/// Decoded byte length of `<pkg:binaryData>` without allocating the payload, matching
+/// `craft_docx::flat::{add_base64, finish_part}` on valid base64 (including comments, processing
+/// instructions, CDATA sections, and numeric character references).
+fn flat_binary_decoded_len(raw: &[u8]) -> u64 {
+    let mut total_chars = 0u64;
+    let mut trailing_eq = 0u64;
+    let mut push_slice = |slice: &[u8]| {
+        for &b in slice {
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            total_chars = total_chars.saturating_add(1);
+            if b == b'=' {
+                trailing_eq = trailing_eq.saturating_add(1);
+            } else {
+                trailing_eq = 0;
+            }
+        }
+    };
+    let mut i = 0usize;
+    while let Some(&b) = raw.get(i) {
+        if b == b'<' {
+            let rest = raw.get(i..).unwrap_or_default();
+            if rest.starts_with(b"<!--")
+                && let Some(end) = find_slice(raw, i + 4, b"-->")
+            {
+                i = end + 3;
+                continue;
+            }
+            if rest.starts_with(b"<?")
+                && let Some(end) = find_slice(raw, i + 2, b"?>")
+            {
+                i = end + 2;
+                continue;
+            }
+            if rest.starts_with(b"<![CDATA[")
+                && let Some(end) = find_slice(raw, i + 9, b"]]>")
+            {
+                if let Some(body) = raw.get(i + 9..end) {
+                    push_slice(body);
+                }
+                i = end + 3;
+                continue;
+            }
+            break;
+        } else if b == b'&'
+            && let Some(semi) = find_byte(raw, i + 1, b';')
+            && let Some(ent) = raw.get(i + 1..semi).and_then(|s| std::str::from_utf8(s).ok())
+        {
+            let code = if let Some(hex) = ent.strip_prefix("#x") {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                ent.strip_prefix('#').and_then(|dec| dec.parse::<u32>().ok())
+            };
+            if let Some(ch) = code.and_then(char::from_u32) {
+                let mut buf = [0u8; 4];
+                push_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            i = semi + 1;
+        } else {
+            push_slice(&[b]);
+            i += 1;
+        }
+    }
+    let effective = total_chars.saturating_sub(trailing_eq);
+    (effective / 4).saturating_mul(3).saturating_add((effective % 4).saturating_sub(1))
+}
+
+fn record_flat_part_accounting(
+    p: &FlatPartState,
+    src: &[u8],
+    end_pos: usize,
+    outer_frames: &[NsFrame],
+    part_accounting: &mut Vec<FlatPartAccounting>,
+) {
+    if let Some(start) = p.xml_data_start
+        && start <= end_pos
+        && let Some(frag) = src.get(start..end_pos)
+    {
+        part_accounting.push(FlatPartAccounting {
+            range: start..end_pos,
+            raw_len: frag.len() as u64,
+            unpacked_len: flat_xml_unpacked_len(frag, outer_frames),
+        });
+    } else if let Some(start) = p.binary_data_start
+        && start <= end_pos
+        && let Some(frag) = src.get(start..end_pos)
+    {
+        part_accounting.push(FlatPartAccounting { range: start..end_pos, raw_len: 0, unpacked_len: flat_binary_decoded_len(frag) });
+    }
+}
+
+fn finish_flat_data_end(
+    p: &mut FlatPartState,
+    src: &[u8],
+    end_pos: usize,
+    popped_ns: NsFrame,
+    preserve_space: bool,
+    pkg_limits: PackageLimits,
+    rels_map: &mut HashMap<String, Vec<RelEntry>>,
+) {
+    if let Some(start) = p.xml_data_start.take()
+        && p.keep
+        && start <= end_pos
+        && let Some(frag) = src.get(start..end_pos)
+    {
+        if p.key.ends_with(".rels") {
+            if let Ok(root) = metadata_parse_options(pkg_limits.max_part).parse(frag) {
+                rels_map.insert(p.key.clone(), parse_rels_from_el(&root));
+            }
+        } else if frag.len() as u64 <= pkg_limits.max_part && might_have_element_inside_text_tag_utf8(frag) {
+            p.pending_span = Some(PendingFlatSpan::Xml { range: start..end_pos, xml_data_ns: popped_ns, preserve_space });
+        }
+    } else if let Some(start) = p.binary_data_start.take()
+        && p.keep
+        && start <= end_pos
+        && let Some(frag) = src.get(start..end_pos)
+    {
+        if p.key.ends_with(".rels") {
+            if let Some(decoded) = decode_flat_binary_data(frag, pkg_limits.max_part)
+                && let Ok(root) = metadata_parse_options(pkg_limits.max_part).parse(&decoded)
+            {
+                rels_map.insert(p.key.clone(), parse_rels_from_el(&root));
+            }
+        } else {
+            p.pending_span = Some(PendingFlatSpan::Binary { range: start..end_pos });
+        }
+    }
+}
+
+fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
+    let mut events = flat_opc_scan_options().events(src);
+    let mut depth = 0usize;
+    let mut part_entries = 0u64;
+    let mut ns = NsScope::default();
+    let mut pkg_ns = NsFrame::default();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut ct_stories: Vec<String> = Vec::new();
+    let mut rels_map: HashMap<String, Vec<RelEntry>> = HashMap::new();
+    let mut part_spans: Vec<FlatOpcCandidate> = Vec::new();
+    let mut part_accounting: Vec<FlatPartAccounting> = Vec::new();
+    let mut cur_part: Option<FlatPartState> = None;
+
+    while let Some(ev) = events.next().ok()? {
+        match ev {
+            craft_xml::Event::Start { name, attrs } => {
+                depth += 1;
+                let span = events.span();
+                if depth <= 3 {
+                    ns.push_attrs(&attrs);
+                }
+                match depth {
+                    1 => {
+                        if !is_pkg_name(&ns, &name, "package") {
+                            return None;
+                        }
+                    }
+                    2 => {
+                        part_entries += 1;
+                        if part_entries > pkg_limits.max_entries {
+                            return None;
+                        }
+                        if is_pkg_name(&ns, &name, "part") {
+                            let (key, keep) = match attrs_local(&attrs, "name").map(normalize_opc_path).filter(|n| !n.is_empty()) {
+                                Some(norm) => {
+                                    let key = norm.to_ascii_lowercase();
+                                    // First part with a given name wins, matching `craft_docx::flat::store`.
+                                    let keep = seen.insert(key.clone());
+                                    if keep && attrs_local(&attrs, "contentType").is_some_and(is_story_content_type) {
+                                        ct_stories.push(norm);
+                                    }
+                                    (key, keep)
+                                }
+                                None => (String::new(), false),
+                            };
+                            cur_part =
+                                Some(FlatPartState { key, keep, xml_data_start: None, binary_data_start: None, got_data: false, pending_span: None });
+                        }
+                    }
+                    3 => {
+                        if let Some(p) = cur_part.as_mut()
+                            && !p.got_data
+                        {
+                            if is_pkg_name(&ns, &name, "xmlData") {
+                                p.got_data = true;
+                                p.xml_data_start = Some(span.end);
+                            } else if is_pkg_name(&ns, &name, "binaryData") {
+                                p.got_data = true;
+                                p.binary_data_start = Some(span.end);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            craft_xml::Event::End { .. } => {
+                let span = events.span();
+                let preserve_space = ns.preserve_space();
+                if depth == 3
+                    && let Some(p) = cur_part.as_ref()
+                {
+                    record_flat_part_accounting(p, src, span.start, &ns.frames, &mut part_accounting);
+                }
+                let popped_ns = if depth <= 3 { ns.pop_frame().unwrap_or_default() } else { NsFrame::default() };
+                if depth == 3
+                    && let Some(p) = cur_part.as_mut()
+                {
+                    finish_flat_data_end(p, src, span.start, popped_ns, preserve_space, pkg_limits, &mut rels_map);
+                } else if depth == 2 {
+                    if let Some(p) = cur_part.take()
+                        && let Some(pending) = p.pending_span
+                    {
+                        match pending {
+                            PendingFlatSpan::Xml { range, xml_data_ns, preserve_space } => {
+                                part_spans.push(FlatOpcCandidate::Xml(FlatOpcPartSpan {
+                                    key: p.key,
+                                    range,
+                                    part_ns: popped_ns,
+                                    xml_data_ns,
+                                    preserve_space,
+                                }));
+                            }
+                            PendingFlatSpan::Binary { range } => {
+                                part_spans.push(FlatOpcCandidate::Binary { key: p.key, range });
+                            }
+                        }
+                    }
+                } else if depth == 1 {
+                    pkg_ns = popped_ns;
+                }
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some(FlatOpcScan { pkg_ns, seen, ct_stories, rels_map, part_spans, part_accounting })
+}
+
+fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Option<Vec<u8>> {
+    if bytes.len() as u64 > MAX_PART {
+        return None;
+    }
+    let utf8 = craft_xml::to_utf8(bytes);
+    let src = utf8.as_ref();
+    if !might_have_element_inside_text_tag_utf8(src) && find_slice(src, 0, b"binaryData").is_none() {
+        return None;
+    }
+
+    let mut scan = scan_flat_opc(src, pkg_limits)?;
+    let story_parts = discover_story_parts(
+        |part| scan.rels_map.remove(&rels_path_for(part).to_ascii_lowercase()).unwrap_or_default(),
+        |part| scan.seen.contains(&opc_lookup_key(part)),
+        &scan.ct_stories,
+    );
+
+    let mut budget = Budget::new(pkg_limits.max_added_nodes, pkg_limits.max_added_bytes);
+    let mut replacements: Vec<FlatOpcReplacement> = Vec::new();
+    for candidate in scan.part_spans {
+        if budget.exhausted {
+            return None;
+        }
+        match candidate {
+            FlatOpcCandidate::Xml(part_span) => {
+                if !story_parts.contains(&part_span.key) {
+                    continue;
+                }
+                let Some(frag) = src.get(part_span.range.clone()) else {
+                    continue;
+                };
+                let Ok(mut story_root) = parse_options_for_limit(pkg_limits.max_part, pkg_limits.max_attrs_total).parse(frag) else {
+                    continue;
+                };
+                let outer_frames = part_span.materialize_scope(&scan.pkg_ns);
+                let shared = std::mem::replace(&mut budget, Budget::new(0, 0));
+                let mut ctx = NormCtx::with_budget(shared);
+                ctx.ns.frames = outer_frames.to_vec();
+                ctx.ns.preserve_space = vec![part_span.preserve_space; ctx.ns.frames.len()];
+                normalize_el(&mut story_root, &mut ctx, false, 0);
+                budget = ctx.budget;
+                if budget.exhausted {
+                    return None;
+                }
+                if !ctx.changed || !is_tree_ns_well_formed_in_scope_with_limit(&story_root, &outer_frames, pkg_limits.max_attrs_total) {
+                    continue;
+                }
+                let mut w = Writer::new();
+                w.tree(&story_root);
+                let fixed = w.finish().into_bytes();
+                let hoisted_bytes = outer_hoisted_ns_bytes(&story_root, &outer_frames);
+                let unpacked_len = (fixed.len() as u64).saturating_add(hoisted_bytes as u64);
+                if unpacked_len > pkg_limits.max_part {
+                    continue;
+                }
+                let raw_len = fixed.len() as u64;
+                replacements.push(FlatOpcReplacement { range: part_span.range, bytes: fixed, raw_len, unpacked_len });
+            }
+            FlatOpcCandidate::Binary { key, range } => {
+                if !story_parts.contains(&key) {
+                    continue;
+                }
+                let Some(frag) = src.get(range.clone()) else {
+                    continue;
+                };
+                let Some(decoded) = decode_flat_binary_data(frag, pkg_limits.max_part) else {
+                    continue;
+                };
+                let Some(fixed) = normalize_xml_into_budget(&decoded, &mut budget, pkg_limits.max_part, pkg_limits.max_attrs_total) else {
+                    if budget.exhausted {
+                        return None;
+                    }
+                    continue;
+                };
+                let unpacked_len = fixed.len() as u64;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&fixed).into_bytes();
+                replacements.push(FlatOpcReplacement { range, bytes: encoded, raw_len: 0, unpacked_len });
+            }
+        }
+    }
+
+    if replacements.is_empty() || budget.exhausted {
+        return None;
+    }
+
+    // Mirror `craft_docx::flat::unpack` sequential unpacked accounting across every part
+    // (including unchanged, duplicate-name, hoisted XML, and decoded binary parts).
+    let mut unpacked_total: u64 = 0;
+    let mut rep_idx = 0usize;
+    for part in &scan.part_accounting {
+        let (raw_len, unpacked_len) = if let Some(rep) = replacements.get(rep_idx)
+            && rep.range == part.range
+        {
+            rep_idx += 1;
+            (rep.raw_len, rep.unpacked_len)
+        } else {
+            (part.raw_len, part.unpacked_len)
+        };
+        let room = pkg_limits.max_part.min(pkg_limits.max_total.saturating_sub(unpacked_total));
+        if raw_len > room || unpacked_len > room {
+            return None;
+        }
+        unpacked_total = unpacked_total.checked_add(unpacked_len)?;
+        if unpacked_total > pkg_limits.max_total {
+            return None;
+        }
+    }
+    if rep_idx != replacements.len() {
+        return None;
+    }
+
+    let mut total_len = src.len();
+    for rep in &replacements {
+        total_len = total_len.checked_sub(rep.range.end - rep.range.start)?.checked_add(rep.bytes.len())?;
+    }
+    if total_len > crate::MAX_XML_FILE {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(total_len);
+    let mut cursor = 0usize;
+    for rep in replacements {
+        out.extend_from_slice(src.get(cursor..rep.range.start)?);
+        out.extend_from_slice(&rep.bytes);
+        cursor = rep.range.end;
+    }
+    out.extend_from_slice(src.get(cursor..)?);
+    Some(out)
+}
+
+struct RelEntry {
+    kind_tail: String,
+    target: String,
+}
+
+fn normalize_opc_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+fn opc_lookup_key(path: &str) -> String {
+    path.replace('\\', "/").trim_start_matches('/').to_ascii_lowercase()
+}
+
+/// Decode `%hh` escapes (two ASCII hex digits); any other `%` stays literal.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        if c == b'%'
+            && let Some(h) = b
+                .get(i + 1..i + 3)
+                .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(h);
+            i += 3;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn resolve_rel_target(source_part: &str, target: &str) -> String {
+    let target = target.trim().split('#').next().unwrap_or("");
+    if target.starts_with('/') || target.starts_with('\\') {
+        return normalize_opc_path(target);
+    }
+    let base_dir = match source_part.rfind('/') {
+        Some(slash) => &source_part[..slash],
+        None => "",
+    };
+    if base_dir.is_empty() { normalize_opc_path(target) } else { normalize_opc_path(&format!("{base_dir}/{target}")) }
+}
+
+/// Match `craft-opc`: try the literal resolved target first, then percent-decode if absent.
+fn resolve_stored_target(source_part: &str, target: &str, has_part: &impl Fn(&str) -> bool) -> String {
+    let literal = resolve_rel_target(source_part, target);
+    if literal.is_empty() || has_part(&literal) {
+        return literal;
+    }
+    percent_decode(&literal)
+}
+
+fn rels_path_for(part: &str) -> String {
+    if part.is_empty() {
+        return "_rels/.rels".to_string();
+    }
+    match part.rfind('/') {
+        Some(slash) => format!("{}/_rels/{}.rels", &part[..slash], &part[slash + 1..]),
+        None => format!("_rels/{part}.rels"),
+    }
+}
+
+fn rel_tail(kind: &str) -> &str {
+    kind.rsplit('/').next().unwrap_or(kind)
+}
+
+fn is_story_rel_tail(tail: &str) -> bool {
+    matches!(tail, "header" | "footer" | "footnotes" | "endnotes" | "comments" | "glossaryDocument")
+}
+
+fn is_story_content_type(ct: &str) -> bool {
+    let lower = ct.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+            | "application/vnd.ms-word.document.macroenabled.main+xml"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml"
+            | "application/vnd.ms-word.template.macroenabledtemplate.main+xml"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document.glossary+xml"
+    )
+}
+
+fn local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+fn attrs_local<'a>(attrs: &'a [(String, String)], local: &str) -> Option<&'a str> {
+    attrs.iter().find(|(k, _)| local_name(k) == local).map(|(_, v)| v.as_str())
+}
+
+fn attr_local<'a>(el: &'a El, local: &str) -> Option<&'a str> {
+    attrs_local(&el.attrs, local)
+}
+
+fn parse_rels_from_el(root: &El) -> Vec<RelEntry> {
+    let mut out = Vec::new();
+    for child in &root.children {
+        let Node::El(c) = child else {
+            continue;
+        };
+        if local_name(&c.name) != "Relationship" {
+            continue;
+        }
+        if attr_local(c, "TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("external")) {
+            continue;
+        }
+        let (Some(ty), Some(target)) = (attr_local(c, "Type"), attr_local(c, "Target")) else {
+            continue;
+        };
+        if !ty.is_empty() && !target.is_empty() {
+            out.push(RelEntry { kind_tail: rel_tail(ty).to_string(), target: target.to_string() });
+        }
+    }
+    out
+}
+
+fn metadata_parse_options(max_part: u64) -> Options<'static> {
+    Options::local().with_limits(Limits {
+        max_input: usize::try_from(max_part).unwrap_or(usize::MAX).min(MAX_PART as usize),
+        max_depth: 16,
+        max_nodes: 200_000,
+        max_elements: 200_000,
+        max_attrs: MAX_ATTRS,
+        max_attrs_total: 400_000,
+    })
+}
+
+fn select_zip_story_parts(scan: &mut Archive<'_>, by_lower: &HashMap<String, usize>, wipe: bool, max_part: u64) -> HashSet<String> {
+    let mut ct_stories: Vec<String> = Vec::new();
+    if let Some(&ct_idx) = by_lower.get("[content_types].xml")
+        && let Ok(Some(raw)) = scan.read_virtual_index(ct_idx, max_part)
+    {
+        let buf = MaybeWipe::new(raw, wipe);
+        if let Ok(root) = metadata_parse_options(max_part).parse(&buf.bytes) {
+            for child in &root.children {
+                if let Node::El(c) = child
+                    && c.name == "Override"
+                    && let (Some(part), Some(ct)) = (attr_local(c, "PartName"), attr_local(c, "ContentType"))
+                    && is_story_content_type(ct)
+                {
+                    let norm = normalize_opc_path(part);
+                    if !norm.is_empty() {
+                        ct_stories.push(norm);
+                    }
+                }
+            }
+        }
+    }
+
+    discover_story_parts(
+        |part| {
+            let rels_key = rels_path_for(part).to_ascii_lowercase();
+            let Some(&idx) = by_lower.get(&rels_key) else {
+                return Vec::new();
+            };
+            let Ok(Some(raw)) = scan.read_virtual_index(idx, max_part) else {
+                return Vec::new();
+            };
+            let buf = MaybeWipe::new(raw, wipe);
+            metadata_parse_options(max_part).parse(&buf.bytes).map(|root| parse_rels_from_el(&root)).unwrap_or_default()
+        },
+        |part| by_lower.contains_key(&opc_lookup_key(part)),
+        &ct_stories,
+    )
+}
+
+fn is_pkg_name(ns: &NsScope, name: &str, local: &str) -> bool {
+    let (prefix, el_local) = name.split_once(':').unwrap_or(("", name));
+    el_local == local && ns.uri_of(prefix) == Some(PKG_NS)
+}
+
+fn discover_story_parts(
+    mut get_rels: impl FnMut(&str) -> Vec<RelEntry>,
+    has_part: impl Fn(&str) -> bool,
+    content_type_stories: &[String],
+) -> HashSet<String> {
+    let mut stories: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let enqueue = |path: String, stories: &mut HashSet<String>, queue: &mut VecDeque<String>| {
+        if stories.len() >= MAX_ENTRIES as usize || path.is_empty() {
+            return;
+        }
+        let key = opc_lookup_key(&path);
+        if !key.is_empty() && stories.insert(key) {
+            queue.push_back(path);
+        }
+    };
+
+    let root_rels = get_rels("");
+    let main = root_rels
+        .iter()
+        .find(|r| r.kind_tail == "officeDocument")
+        .map(|r| resolve_stored_target("", &r.target, &has_part))
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "word/document.xml".to_string());
+    let main_is_default = main.eq_ignore_ascii_case("word/document.xml");
+    enqueue(main, &mut stories, &mut queue);
+    if main_is_default {
+        enqueue("word/footnotes.xml".to_string(), &mut stories, &mut queue);
+        enqueue("word/endnotes.xml".to_string(), &mut stories, &mut queue);
+    }
+    for p in content_type_stories {
+        enqueue(p.clone(), &mut stories, &mut queue);
+    }
+
+    while let Some(part) = queue.pop_front() {
+        for rel in get_rels(&part) {
+            if is_story_rel_tail(&rel.kind_tail) {
+                enqueue(resolve_stored_target(&part, &rel.target, &has_part), &mut stories, &mut queue);
+            }
+        }
+    }
+    stories
+}
+
+/// Fast byte pre-scan: returns `true` only when some `<t>` / `<*:t>` / `<delText>` / `<*:delText>`
+/// open tag is followed by a nested `<...>` markup construct other than its closing tag, a comment,
+/// CDATA, or a processing instruction. Comments, CDATA sections, and processing instructions are
+/// skipped as lexical units so literal `<` or quotes inside them never disrupt the scan.
+fn might_have_element_inside_text_tag(raw: &[u8]) -> bool {
+    let utf8 = craft_xml::to_utf8(raw);
+    might_have_element_inside_text_tag_utf8(utf8.as_ref())
+}
+
+fn might_have_element_inside_text_tag_utf8(b: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some(rel) = find_byte(b, i, b'<') {
+        let Some(&next) = b.get(rel + 1) else {
+            return false;
+        };
+        if next == b'!' {
+            if b.get(rel..).is_some_and(|s| s.starts_with(b"<!--")) {
+                let Some(end) = find_slice(b, rel + 4, b"-->") else {
+                    return false;
+                };
+                i = end + 3;
+                continue;
+            }
+            if b.get(rel..).is_some_and(|s| s.starts_with(b"<![CDATA[")) {
+                let Some(end) = find_slice(b, rel + 9, b"]]>") else {
+                    return false;
+                };
+                i = end + 3;
+                continue;
+            }
+            i = rel + 2;
+            continue;
+        }
+        if next == b'?' {
+            let Some(end) = find_slice(b, rel + 2, b"?>") else {
+                return false;
+            };
+            i = end + 2;
+            continue;
+        }
+        let start = rel + 1;
+        let Some(after_name) = match_text_tag_name(b, start) else {
+            i = start;
+            continue;
+        };
+        let Some((gt, self_closing)) = scan_start_tag_end(b, after_name) else {
+            return false;
+        };
+        i = gt + 1;
+        if self_closing {
+            continue;
+        }
+        if scan_for_nested_element(b, &mut i) {
+            return true;
+        }
+    }
+    false
+}
+
+/// If `b[start..]` starts with `t`, `delText`, `<prefix>:t`, or `<prefix>:delText` followed by
+/// tag-name terminator (whitespace, `>`, or `/`), return the index right after the tag name.
+fn match_text_tag_name(b: &[u8], start: usize) -> Option<usize> {
+    let first = *b.get(start)?;
+    if matches!(first, b'/' | b'!' | b'?' | b'<' | b'>' | b' ' | b'\t' | b'\r' | b'\n') {
+        return None;
+    }
+    let mut end = start;
+    while let Some(&c) = b.get(end) {
+        if matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/') {
+            break;
+        }
+        if c == b'<' {
+            return None;
+        }
+        end += 1;
+    }
+    let name = b.get(start..end)?;
+    let local = match name.iter().rposition(|&c| c == b':') {
+        Some(colon) => name.get(colon + 1..)?,
+        None => name,
+    };
+    (local == b"t" || local == b"delText").then_some(end)
+}
+
+/// Advance from just after a start-tag name to its closing `>`, respecting quoted attribute values.
+/// Returns `(gt_index, is_self_closing)`.
+fn scan_start_tag_end(b: &[u8], mut i: usize) -> Option<(usize, bool)> {
+    let mut quote: Option<u8> = None;
+    while let Some(&c) = b.get(i) {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = Some(c);
+        } else if c == b'>' {
+            let self_closing = i > 0 && b.get(i - 1) == Some(&b'/');
+            return Some((i, self_closing));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Scan inside an open `<w:t>` / `<w:delText>` element until its closing tag.
+/// Returns `true` if a child element (or non-comment/CDATA/PI `<`) appears before `</`.
+fn scan_for_nested_element(b: &[u8], i: &mut usize) -> bool {
+    while let Some(lt) = find_byte(b, *i, b'<') {
+        let next = match b.get(lt + 1) {
+            Some(&c) => c,
+            None => return false,
+        };
+        if next == b'/' {
+            *i = find_byte(b, lt + 2, b'>').map_or(b.len(), |gt| gt + 1);
+            return false;
+        }
+        if next == b'!' {
+            if b.get(lt..).is_some_and(|s| s.starts_with(b"<!--")) {
+                *i = find_slice(b, lt + 4, b"-->").map_or(b.len(), |end| end + 3);
+                continue;
+            }
+            if b.get(lt..).is_some_and(|s| s.starts_with(b"<![CDATA[")) {
+                *i = find_slice(b, lt + 9, b"]]>").map_or(b.len(), |end| end + 3);
+                continue;
+            }
+            return true;
+        }
+        if next == b'?' {
+            *i = find_slice(b, lt + 2, b"?>").map_or(b.len(), |end| end + 2);
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn find_byte(b: &[u8], from: usize, needle: u8) -> Option<usize> {
+    b.get(from..)?.iter().position(|&c| c == needle).map(|o| from + o)
+}
+
+fn find_slice(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    let hay = b.get(from..)?;
+    hay.windows(needle.len()).position(|w| w == needle).map(|o| from + o)
+}
+
+/// Shared, immutable namespace declaration frame for one XML element level.
+/// Empty frames stay `None` (no heap allocation), while non-empty frames share one `Rc` buffer.
+#[derive(Clone, Default)]
+struct NsFrame(Option<Rc<[(String, String)]>>);
+
+impl NsFrame {
+    fn from_vec(bindings: Vec<(String, String)>) -> Self {
+        if bindings.is_empty() { Self(None) } else { Self(Some(Rc::from(bindings))) }
+    }
+
+    fn as_slice(&self) -> &[(String, String)] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+}
+
+/// Active XML namespace declarations and `xml:space` state as we walk the element tree.
+#[derive(Default)]
+struct NsScope {
+    frames: Vec<NsFrame>,
+    preserve_space: Vec<bool>,
+}
+
+impl NsScope {
+    fn push(&mut self, el: &El) {
+        self.push_attrs(&el.attrs);
+    }
+
+    fn push_attrs(&mut self, attrs: &[(String, String)]) {
+        let mut bindings = Vec::new();
+        let mut space = self.preserve_space.last().copied().unwrap_or(false);
+        for (k, v) in attrs {
+            if k == "xmlns" {
+                bindings.push((String::new(), v.clone()));
+            } else if let Some(prefix) = k.strip_prefix("xmlns:") {
+                bindings.push((prefix.to_string(), v.clone()));
+            } else if k == "xml:space" {
+                if v == "preserve" {
+                    space = true;
+                } else if v == "default" {
+                    space = false;
+                }
+            }
+        }
+        self.frames.push(NsFrame::from_vec(bindings));
+        self.preserve_space.push(space);
+    }
+
+    fn pop(&mut self) {
+        let _ = self.pop_frame();
+    }
+
+    fn pop_frame(&mut self) -> Option<NsFrame> {
+        let _ = self.preserve_space.pop();
+        self.frames.pop()
+    }
+
+    fn depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    fn preserve_space(&self) -> bool {
+        self.preserve_space.last().copied().unwrap_or(false)
+    }
+
+    fn uri_of(&self, prefix: &str) -> Option<&str> {
+        self.uri_of_at_depth(prefix, self.frames.len())
+    }
+
+    fn uri_of_at_depth(&self, prefix: &str, depth: usize) -> Option<&str> {
+        for frame in self.frames.get(..depth).unwrap_or(&self.frames).iter().rev() {
+            for (p, u) in frame.as_slice().iter().rev() {
+                if p == prefix {
+                    return (!u.is_empty()).then_some(u.as_str());
+                }
+            }
+        }
+        None
+    }
+
+    fn uri_of_with_at_depth<'a>(&'a self, el: &'a El, prefix: &str, depth: usize) -> Option<&'a str> {
+        for (k, v) in el.attrs.iter().rev() {
+            let p = if k == "xmlns" {
+                ""
+            } else if let Some(p) = k.strip_prefix("xmlns:") {
+                p
+            } else {
+                continue;
+            };
+            if p == prefix {
+                return (!v.is_empty()).then_some(v.as_str());
+            }
+        }
+        self.uri_of_at_depth(prefix, depth)
+    }
+
+    /// Local name if `name` is in the WordprocessingML namespace (Transitional or Strict)
+    /// within the currently pushed scope.
+    fn w_local<'a>(&self, name: &'a str) -> Option<&'a str> {
+        let (prefix, local) = name.split_once(':').unwrap_or(("", name));
+        let uri = self.uri_of(prefix)?;
+        (uri == W_NS || uri == W_NS_STRICT).then_some(local)
+    }
+
+    /// Local name if `el` is in the WordprocessingML namespace, taking any `xmlns` declarations
+    /// on `el` itself into account.
+    fn w_local_el<'a>(&self, el: &'a El) -> Option<&'a str> {
+        self.w_local_el_at_depth(el, self.frames.len())
+    }
+
+    /// Local name if `el` is in the WordprocessingML namespace at namespace scope `depth`,
+    /// taking any `xmlns` declarations on `el` itself into account.
+    fn w_local_el_at_depth<'a>(&self, el: &'a El, depth: usize) -> Option<&'a str> {
+        let (prefix, local) = el.name.split_once(':').unwrap_or(("", el.name.as_str()));
+        let uri = self.uri_of_with_at_depth(el, prefix, depth)?;
+        (uri == W_NS || uri == W_NS_STRICT).then_some(local)
+    }
+
+    /// Whether `name` is an `mc:AlternateContent`, `mc:Choice`, or `mc:Fallback` element
+    /// (prefixed or in the default namespace).
+    fn is_mc_transparent(&self, name: &str) -> bool {
+        let (prefix, local) = name.split_once(':').unwrap_or(("", name));
+        matches!(local, "AlternateContent" | "Choice" | "Fallback") && self.uri_of(prefix) == Some(MC_NS)
+    }
+
+    /// Local name if `el` is in the Markup Compatibility namespace, taking any `xmlns`
+    /// declarations on `el` itself into account.
+    fn mc_local_el<'a>(&self, el: &'a El) -> Option<&'a str> {
+        let (prefix, local) = el.name.split_once(':').unwrap_or(("", el.name.as_str()));
+        (self.uri_of_with_at_depth(el, prefix, self.frames.len()) == Some(MC_NS)).then_some(local)
+    }
+}
+
+fn choice_requires_known(ns: &NsScope, choice: &El) -> bool {
+    let req_val = choice.attrs.iter().find(|(k, _)| k == "Requires").map(|(_, v)| v.as_str()).unwrap_or("");
+    let reqs: Vec<&str> = req_val.split_whitespace().take(65).collect();
+    if reqs.len() > 64 || reqs.iter().any(|p| p.len() > 128) {
+        return false;
+    }
+    reqs.into_iter().all(|p| ns.uri_of_with_at_depth(choice, p, ns.frames.len()).is_some_and(|uri| KNOWN_MC_REQUIRES_URIS.contains(&uri)))
+}
+
+/// Return the child index of the single selected branch of an `mc:AlternateContent` element
+/// using the same precedence as `craft_docx::read::story::children_of_choice`: first supported
+/// `mc:Choice`, else `mc:Fallback`, else first `mc:Choice`.
+fn select_mc_branch_index(ns: &mut NsScope, ac: &El) -> Option<usize> {
+    ns.push(ac);
+    let mut first_choice: Option<usize> = None;
+    let mut fallback: Option<usize> = None;
+    let mut matched_choice: Option<usize> = None;
+    for (idx, node) in ac.children.iter().enumerate() {
+        let Node::El(child) = node else {
+            continue;
+        };
+        match ns.mc_local_el(child) {
+            Some("Choice") => {
+                if first_choice.is_none() {
+                    first_choice = Some(idx);
+                }
+                if matched_choice.is_none() && choice_requires_known(ns, child) {
+                    matched_choice = Some(idx);
+                }
+            }
+            Some("Fallback") if fallback.is_none() => {
+                fallback = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    ns.pop();
+    matched_choice.or(fallback).or(first_choice)
+}
+
+fn select_mc_branch<'a>(ns: &mut NsScope, ac: &'a El) -> Option<&'a El> {
+    let idx = select_mc_branch_index(ns, ac)?;
+    match ac.children.get(idx) {
+        Some(Node::El(branch)) => Some(branch),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum McBranchKind {
+    Block,
+    Inline,
+    RunChild,
+    FallbackText,
+}
+
+fn classify_mc_alternate_content(ns: &mut NsScope, ac: &El, depth: usize) -> McBranchKind {
+    if depth > MAX_DEPTH {
+        return McBranchKind::FallbackText;
+    }
+    let Some(branch) = select_mc_branch(ns, ac) else {
+        return McBranchKind::FallbackText;
+    };
+    ns.push(ac);
+    ns.push(branch);
+    let mut has_el = false;
+    let mut has_text = false;
+    let mut all_block = true;
+    let mut all_run_child = true;
+    let mut all_inline = true;
+    for node in &branch.children {
+        match node {
+            Node::El(c) => {
+                has_el = true;
+                let (c_block, c_run_child, c_inline) = if ns.mc_local_el(c) == Some("AlternateContent") {
+                    let sub = classify_mc_alternate_content(ns, c, depth + 1);
+                    (sub == McBranchKind::Block, sub == McBranchKind::RunChild, sub == McBranchKind::Inline)
+                } else {
+                    (is_block_element_at_depth(ns, c, depth + 1), is_run_child_element(ns, c), is_inline_element(ns, c))
+                };
+                all_block &= c_block;
+                all_run_child &= c_run_child;
+                all_inline &= c_inline;
+            }
+            Node::Text(s) | Node::CData(s) if !is_xml_blank(s) => {
+                has_text = true;
+            }
+            _ => {}
+        }
+    }
+    ns.pop();
+    ns.pop();
+    if !has_el || has_text {
+        McBranchKind::FallbackText
+    } else if all_block {
+        McBranchKind::Block
+    } else if all_run_child {
+        McBranchKind::RunChild
+    } else if all_inline {
+        McBranchKind::Inline
+    } else {
+        McBranchKind::FallbackText
+    }
+}
+
+/// XML 1.0 §2.3 whitespace (`S`): space, tab, carriage return, line feed only.
+/// Non-breaking spaces (U+00A0) and other Unicode spaces are content, not XML indentation.
+fn is_xml_blank(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+}
+
+fn is_ns_decl_attr(k: &str) -> bool {
+    k == "xmlns" || k.starts_with("xmlns:")
+}
+
+/// Materialize namespace declarations from `frames` (outer-to-inner) onto `el` when not already
+/// declared on `el`, letting innermost bindings win and charging `budget` before allocating each
+/// copied attribute.
+fn apply_ns_frames(el: &mut El, frames: &[NsFrame], budget: &mut Budget) -> bool {
+    if frames.iter().all(|f| f.as_slice().is_empty()) {
+        return true;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for frame in frames.iter().rev() {
+        for (prefix, uri) in frame.as_slice().iter().rev() {
+            if !seen.insert(prefix.as_str()) {
+                continue;
+            }
+            let already = if prefix.is_empty() {
+                el.attrs.iter().any(|(ek, _)| ek == "xmlns")
+            } else {
+                el.attrs.iter().any(|(ek, _)| ek.strip_prefix("xmlns:") == Some(prefix.as_str()))
+            };
+            if already {
+                continue;
+            }
+            if el.attrs.len() >= MAX_ATTRS {
+                budget.fail();
+                return false;
+            }
+            let key_len = if prefix.is_empty() { "xmlns".len() } else { "xmlns:".len().saturating_add(prefix.len()) };
+            let cost = Cost { nodes: 0, bytes: key_len.saturating_add(uri.len()).saturating_add(ATTR_BYTES_OVERHEAD) };
+            if !budget.charge(cost) {
+                return false;
+            }
+            let key = if prefix.is_empty() { "xmlns".to_string() } else { format!("xmlns:{prefix}") };
+            el.attrs.push((key, uri.clone()));
+        }
+    }
+    true
+}
+
+/// Restore any namespace binding active in `ns` at `orig_depth` that frames in
+/// `ns.frames[shadow_start..]` override with a different URI, so a cloned property element
+/// (`pPr`/`rPr`/`sectPr`) keeps its original bindings.
+fn restore_shadowed_ns_frames(target: &mut El, ns: &NsScope, orig_depth: usize, shadow_start: usize, budget: &mut Budget) -> bool {
+    let shadow_frames = ns.frames.get(shadow_start..).unwrap_or_default();
+    if shadow_frames.iter().all(|f| f.as_slice().is_empty()) {
+        return true;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for frame in shadow_frames.iter().rev() {
+        for (prefix, new_uri) in frame.as_slice().iter().rev() {
+            if !seen.insert(prefix.as_str()) {
+                continue;
+            }
+            let orig_uri = ns.uri_of_at_depth(prefix, orig_depth).unwrap_or("");
+            if orig_uri == new_uri.as_str() || (!prefix.is_empty() && orig_uri.is_empty()) {
+                continue;
+            }
+            let already = if prefix.is_empty() {
+                target.attrs.iter().any(|(ek, _)| ek == "xmlns")
+            } else {
+                target.attrs.iter().any(|(ek, _)| ek.strip_prefix("xmlns:") == Some(prefix.as_str()))
+            };
+            if already {
+                continue;
+            }
+            if target.attrs.len() >= MAX_ATTRS {
+                budget.fail();
+                return false;
+            }
+            let key_len = if prefix.is_empty() { "xmlns".len() } else { "xmlns:".len().saturating_add(prefix.len()) };
+            let cost = Cost { nodes: 0, bytes: key_len.saturating_add(orig_uri.len()).saturating_add(ATTR_BYTES_OVERHEAD) };
+            if !budget.charge(cost) {
+                return false;
+            }
+            let key = if prefix.is_empty() { "xmlns".to_string() } else { format!("xmlns:{prefix}") };
+            target.attrs.push((key, orig_uri.to_string()));
+        }
+    }
+    true
+}
+
+/// Count distinct outer `xmlns` declarations (excluding `xmlns:pkg`) that Flat OPC unpacking will
+/// hoist onto the part's root element when absent from `root.attrs`.
+fn outer_hoisted_ns_count(root: &El, outer_frames: &[NsFrame]) -> usize {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut extra = 0usize;
+    for frame in outer_frames.iter().rev() {
+        for (prefix, _) in frame.as_slice().iter().rev() {
+            if prefix == "pkg" || !seen.insert(prefix.as_str()) {
+                continue;
+            }
+            let declared = if prefix.is_empty() {
+                root.attrs.iter().any(|(k, _)| k == "xmlns")
+            } else {
+                root.attrs.iter().any(|(k, _)| k.strip_prefix("xmlns:") == Some(prefix.as_str()))
+            };
+            if !declared {
+                extra += 1;
+            }
+        }
+    }
+    extra
+}
+
+/// Compute the byte overhead that Flat OPC unpacking (`craft_docx::flat::ns_decls` + `with_scope`)
+/// adds when hoisting inherited `xmlns` declarations (capped at the first 256 `xmlns*` attributes
+/// per outer element, including `xmlns:pkg`, then excluding `xmlns:pkg`) onto `root`.
+fn outer_hoisted_ns_bytes(root: &El, outer_frames: &[NsFrame]) -> usize {
+    outer_hoisted_ns_bytes_with(
+        |prefix| {
+            if prefix.is_empty() {
+                root.attrs.iter().any(|(k, _)| k == "xmlns")
+            } else {
+                root.attrs.iter().any(|(k, _)| k.strip_prefix("xmlns:") == Some(prefix))
+            }
+        },
+        outer_frames,
+    )
+}
+
+fn outer_hoisted_ns_bytes_with(is_declared: impl Fn(&str) -> bool, outer_frames: &[NsFrame]) -> usize {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut extra = 0usize;
+    for frame in outer_frames.iter().rev() {
+        for (prefix, uri) in frame.as_slice().iter().take(256).rev() {
+            if prefix == "pkg" || uri.contains('"') || !seen.insert(prefix.as_str()) {
+                continue;
+            }
+            if !is_declared(prefix) {
+                let key_len = if prefix.is_empty() { "xmlns".len() } else { "xmlns:".len().saturating_add(prefix.len()) };
+                let val_len: usize = uri
+                    .bytes()
+                    .map(|b| match b {
+                        b'&' => 5,
+                        b'<' | b'>' => 4,
+                        _ => 1,
+                    })
+                    .sum();
+                // ` {k}="{v}"`
+                extra = extra.saturating_add(key_len).saturating_add(val_len).saturating_add(4);
+            }
+        }
+    }
+    extra
+}
+
+/// Verify that every prefixed element and attribute name in `root` resolves to an in-scope
+/// namespace declaration, no element carries duplicate attribute names, no element exceeds
+/// `MAX_ATTRS`, and total attributes across the tree do not exceed `max_attrs_total`.
+#[cfg(test)]
+fn is_tree_ns_well_formed(root: &El) -> bool {
+    is_tree_ns_well_formed_with_limit(root, MAX_ATTRS_TOTAL)
+}
+
+fn is_tree_ns_well_formed_with_limit(root: &El, max_attrs_total: usize) -> bool {
+    is_tree_ns_well_formed_in_scope_with_limit(root, &[], max_attrs_total)
+}
+
+fn is_tree_ns_well_formed_in_scope_with_limit(root: &El, outer_frames: &[NsFrame], max_attrs_total: usize) -> bool {
+    fn check(el: &El, ns: &mut NsScope, depth: usize, total_attrs: &mut usize, max_attrs_total: usize) -> bool {
+        if depth > MAX_DEPTH || el.attrs.len() > MAX_ATTRS {
+            return false;
+        }
+        *total_attrs = total_attrs.saturating_add(el.attrs.len());
+        if *total_attrs > max_attrs_total {
+            return false;
+        }
+        for (i, (k, _)) in el.attrs.iter().enumerate() {
+            if el.attrs.get(i + 1..).is_some_and(|rest| rest.iter().any(|(ok, _)| ok == k)) {
+                return false;
+            }
+        }
+        ns.push(el);
+        let name_ok = match el.name.split_once(':') {
+            Some((prefix, local)) => !prefix.is_empty() && !local.is_empty() && (prefix == "xml" || ns.uri_of(prefix).is_some()),
+            None => !el.name.is_empty(),
+        };
+        let attrs_ok = name_ok
+            && el.attrs.iter().all(|(k, _)| match k.split_once(':') {
+                Some(("xmlns" | "xml", local)) => !local.is_empty(),
+                Some((prefix, local)) => !prefix.is_empty() && !local.is_empty() && ns.uri_of(prefix).is_some(),
+                None => !k.is_empty(),
+            });
+        let children_ok = attrs_ok
+            && el.children.iter().all(|n| match n {
+                Node::El(c) => check(c, ns, depth + 1, total_attrs, max_attrs_total),
+                _ => true,
+            });
+        ns.pop();
+        children_ok
+    }
+    let hoisted = outer_hoisted_ns_count(root, outer_frames);
+    if root.attrs.len().saturating_add(hoisted) > MAX_ATTRS {
+        return false;
+    }
+    let mut total_attrs = hoisted;
+    let mut ns = NsScope { frames: outer_frames.to_vec(), preserve_space: vec![false; outer_frames.len()] };
+    check(root, &mut ns, 0, &mut total_attrs, max_attrs_total)
+}
+
+fn is_block_root(local: &str) -> bool {
+    matches!(local, "body" | "tc" | "hdr" | "ftr" | "footnote" | "endnote" | "comment" | "txbxContent" | "docPartBody")
+}
+
+fn is_transparent_container(local: &str) -> bool {
+    matches!(local, "sdt" | "sdtContent" | "customXml" | "smartTag" | "ins" | "del" | "moveTo" | "moveFrom")
+}
+
+fn is_text_tag(ns: &NsScope, el: &El) -> bool {
+    matches!(ns.w_local_el(el), Some("t" | "delText"))
+}
+
+fn has_element_child(el: &El) -> bool {
+    el.children.iter().any(|n| matches!(n, Node::El(_)))
+}
+
+fn is_block_element(ns: &mut NsScope, el: &El) -> bool {
+    is_block_element_at_depth(ns, el, 0)
+}
+
+fn is_block_element_at_depth(ns: &mut NsScope, el: &El, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    if ns.mc_local_el(el) == Some("AlternateContent") {
+        return classify_mc_alternate_content(ns, el, depth) == McBranchKind::Block;
+    }
+    ns.push(el);
+    let res = match ns.w_local(&el.name) {
+        Some("p" | "tbl") => true,
+        Some("sdt") => el.children.iter().any(|n| match n {
+            Node::El(c) if ns.w_local_el(c) == Some("sdtContent") => {
+                ns.push(c);
+                let has_blk = c.children.iter().any(|cn| matches!(cn, Node::El(b) if matches!(ns.w_local_el(b), Some("p" | "tbl" | "sdt"))));
+                ns.pop();
+                has_blk
+            }
+            _ => false,
+        }),
+        _ => false,
+    };
+    ns.pop();
+    res
+}
+
+fn is_marker_element_at_depth(ns: &NsScope, el: &El, depth: usize) -> bool {
+    matches!(
+        ns.w_local_el_at_depth(el, depth),
+        Some(
+            "bookmarkStart"
+                | "bookmarkEnd"
+                | "commentRangeStart"
+                | "commentRangeEnd"
+                | "permStart"
+                | "permEnd"
+                | "moveFromRangeStart"
+                | "moveFromRangeEnd"
+                | "moveToRangeStart"
+                | "moveToRangeEnd"
+        )
+    )
+}
+
+fn is_run_child_element(ns: &NsScope, el: &El) -> bool {
+    matches!(
+        ns.w_local_el(el),
+        Some(
+            "t" | "delText"
+                | "instrText"
+                | "delInstrText"
+                | "tab"
+                | "ptab"
+                | "br"
+                | "cr"
+                | "noBreakHyphen"
+                | "softHyphen"
+                | "sym"
+                | "fldChar"
+                | "drawing"
+                | "pict"
+                | "object"
+                | "contentPart"
+                | "footnoteReference"
+                | "endnoteReference"
+                | "footnoteRef"
+                | "endnoteRef"
+                | "commentReference"
+                | "pgNum"
+                | "separator"
+                | "continuationSeparator"
+                | "ruby"
+                | "lastRenderedPageBreak"
+        )
+    )
+}
+
+fn is_inline_element(ns: &NsScope, el: &El) -> bool {
+    matches!(
+        ns.w_local_el(el),
+        Some(
+            "r" | "hyperlink"
+                | "ins"
+                | "del"
+                | "moveTo"
+                | "moveFrom"
+                | "fldSimple"
+                | "sdt"
+                | "smartTag"
+                | "customXml"
+                | "dir"
+                | "bdo"
+                | "bookmarkStart"
+                | "bookmarkEnd"
+                | "commentRangeStart"
+                | "commentRangeEnd"
+                | "permStart"
+                | "permEnd"
+                | "moveFromRangeStart"
+                | "moveFromRangeEnd"
+                | "moveToRangeStart"
+                | "moveToRangeEnd"
+        )
+    )
+}
+
+fn run_has_block_in_text(ns: &mut NsScope, run: &El) -> bool {
+    if ns.w_local_el(run) != Some("r") {
+        return false;
+    }
+    ns.push(run);
+    let found = run.children.iter().any(|n| match n {
+        Node::El(t) if is_text_tag(ns, t) => {
+            ns.push(t);
+            let has_blk = t.children.iter().any(|cn| matches!(cn, Node::El(b) if is_block_element(ns, b)));
+            ns.pop();
+            has_blk
+        }
+        _ => false,
+    });
+    ns.pop();
+    found
+}
+
+fn para_has_block_in_text(ns: &mut NsScope, para: &El) -> bool {
+    if ns.w_local_el(para) != Some("p") {
+        return false;
+    }
+    ns.push(para);
+    let found = para.children.iter().any(|n| matches!(n, Node::El(r) if run_has_block_in_text(ns, r)));
+    ns.pop();
+    found
+}
+
+fn run_has_element_in_text(ns: &mut NsScope, run: &El) -> bool {
+    if ns.w_local_el(run) != Some("r") {
+        return false;
+    }
+    ns.push(run);
+    let found = run.children.iter().any(|n| matches!(n, Node::El(t) if is_text_tag(ns, t) && has_element_child(t)));
+    ns.pop();
+    found
+}
+
+fn normalize_el(el: &mut El, ctx: &mut NormCtx, in_block_container: bool, depth: usize) {
+    if ctx.budget.exhausted || depth > MAX_DEPTH {
+        return;
+    }
+    if ctx.ns.mc_local_el(el) == Some("AlternateContent") {
+        let Some(branch_idx) = select_mc_branch_index(&mut ctx.ns, el) else {
+            return;
+        };
+        ctx.ns.push(el);
+        if let Some(Node::El(branch)) = el.children.get_mut(branch_idx) {
+            normalize_el(branch, ctx, in_block_container, depth + 1);
+        }
+        ctx.ns.pop();
+        return;
+    }
+    ctx.ns.push(el);
+    let child_block_ctx = match ctx.ns.w_local(&el.name) {
+        Some(local) if is_block_root(local) => true,
+        Some(local) if is_transparent_container(local) => in_block_container,
+        Some(_) => false,
+        None if ctx.ns.is_mc_transparent(&el.name) => in_block_container,
+        None => false,
+    };
+
+    if child_block_ctx {
+        normalize_block_children(el, ctx);
+    } else {
+        normalize_inline_children(el, ctx);
+    }
+
+    for child in &mut el.children {
+        if ctx.budget.exhausted {
+            break;
+        }
+        if let Node::El(c) = child {
+            normalize_el(c, ctx, child_block_ctx, depth + 1);
+        }
+    }
+    ctx.ns.pop();
+}
+
+fn normalize_block_children(el: &mut El, ctx: &mut NormCtx) {
+    let mut passes = 0;
+    while !ctx.budget.exhausted
+        && passes < MAX_DEPTH
+        && el.children.iter().any(|n| matches!(n, Node::El(p) if para_has_block_in_text(&mut ctx.ns, p)))
+    {
+        let old = std::mem::take(&mut el.children);
+        for node in old {
+            if ctx.budget.exhausted {
+                return;
+            }
+            match node {
+                Node::El(p) if para_has_block_in_text(&mut ctx.ns, &p) => {
+                    el.children.extend(lift_blocks_from_para(p, ctx));
+                    ctx.changed = true;
+                }
+                other => el.children.push(other),
+            }
+        }
+        passes += 1;
+    }
+}
+
+fn normalize_inline_children(el: &mut El, ctx: &mut NormCtx) {
+    let mut passes = 0;
+    while !ctx.budget.exhausted
+        && passes < MAX_DEPTH
+        && el.children.iter().any(|n| matches!(n, Node::El(r) if run_has_element_in_text(&mut ctx.ns, r)))
+    {
+        let old = std::mem::take(&mut el.children);
+        for node in old {
+            if ctx.budget.exhausted {
+                return;
+            }
+            match node {
+                Node::El(r) if run_has_element_in_text(&mut ctx.ns, &r) => {
+                    el.children.extend(flatten_inline_run(r, ctx));
+                    ctx.changed = true;
+                }
+                other => el.children.push(other),
+            }
+        }
+        passes += 1;
+    }
+}
+
+struct ParaTemplate {
+    name: String,
+    attrs: Vec<(String, String)>,
+    ns_depth: usize,
+    ppr: Option<El>,
+    shell_cost: Cost,
+    ppr_cost: Cost,
+}
+
+struct RunTemplate {
+    name: String,
+    attrs: Vec<(String, String)>,
+    ns_depth: usize,
+    rpr: Option<El>,
+    shell_cost: Cost,
+    rpr_cost: Cost,
+}
+
+struct TextTag<'a> {
+    name: &'a str,
+    attrs: &'a [(String, String)],
+    shell_cost: Cost,
+}
+
+fn extract_first_prop(children: Vec<Node>, ns: &NsScope, prop_local: &str) -> (Option<El>, Vec<Node>) {
+    let mut prop: Option<El> = None;
+    let mut rest = Vec::with_capacity(children.len());
+    for node in children {
+        match node {
+            Node::El(c) if ns.w_local_el(&c) == Some(prop_local) => {
+                if prop.is_none() {
+                    prop = Some(c);
+                }
+            }
+            other => rest.push(other),
+        }
+    }
+    (prop, rest)
+}
+
+struct PprShell {
+    name: String,
+    attrs: Vec<(String, String)>,
+}
+
+fn split_sect_pr(ppr: Option<El>, ctx: &mut NormCtx) -> (Option<El>, Option<(El, PprShell)>) {
+    let Some(mut pr) = ppr else {
+        return (None, None);
+    };
+    let ppr_start = ctx.ns.depth();
+    ctx.ns.push(&pr);
+    let mut sect_pr: Option<El> = None;
+    let mut kept = Vec::with_capacity(pr.children.len());
+    for child in pr.children {
+        match child {
+            Node::El(mut s) if ctx.ns.w_local_el(&s) == Some("sectPr") => {
+                if sect_pr.is_none() {
+                    if !apply_ns_frames(&mut s, ctx.ns.frames.get(ppr_start..).unwrap_or_default(), &mut ctx.budget) {
+                        ctx.ns.pop();
+                        return (None, None);
+                    }
+                    sect_pr = Some(s);
+                }
+            }
+            other => kept.push(other),
+        }
+    }
+    ctx.ns.pop();
+    pr.children = kept;
+    let Some(sect) = sect_pr else {
+        return (Some(pr), None);
+    };
+    let shell = PprShell { name: pr.name.clone(), attrs: pr.attrs.clone() };
+    let has_other_props = !pr.children.is_empty() || pr.attrs.iter().any(|(k, _)| !is_ns_decl_attr(k));
+    (has_other_props.then_some(pr), Some((sect, shell)))
+}
+
+fn attach_sect_pr(out: &mut Vec<Node>, mut sect_pr: El, ppr_shell: PprShell, ptpl: &ParaTemplate, ctx: &mut NormCtx) {
+    if ctx.budget.exhausted {
+        return;
+    }
+    let last_idx = out.iter().rposition(|n| match n {
+        Node::El(e) => !is_marker_element_at_depth(&ctx.ns, e, ptpl.ns_depth),
+        _ => false,
+    });
+    if let Some(idx) = last_idx
+        && let Some(Node::El(last_p)) = out.get_mut(idx)
+        && ctx.ns.w_local_el_at_depth(last_p, ptpl.ns_depth) == Some("p")
+    {
+        let shadow_start = ctx.ns.depth();
+        ctx.ns.push(last_p);
+        let existing_ppr_idx = last_p.children.iter().position(|n| matches!(n, Node::El(c) if ctx.ns.w_local_el(c) == Some("pPr")));
+        if let Some(ppr_idx) = existing_ppr_idx {
+            if let Some(Node::El(existing_ppr)) = last_p.children.get_mut(ppr_idx) {
+                ctx.ns.push(existing_ppr);
+                let already_has_sect = existing_ppr.children.iter().any(|n| matches!(n, Node::El(c) if ctx.ns.w_local_el(c) == Some("sectPr")));
+                if !already_has_sect {
+                    if restore_shadowed_ns_frames(&mut sect_pr, &ctx.ns, ptpl.ns_depth, shadow_start, &mut ctx.budget) {
+                        existing_ppr.children.push(Node::El(sect_pr));
+                    }
+                    ctx.ns.pop();
+                    ctx.ns.pop();
+                    return;
+                }
+                ctx.ns.pop();
+            }
+        } else {
+            let ppr_cost = el_shell_cost(&ppr_shell.name, &ppr_shell.attrs);
+            if ctx.budget.charge(ppr_cost) {
+                let mut new_ppr = El { name: ppr_shell.name, attrs: ppr_shell.attrs, children: vec![Node::El(sect_pr)] };
+                if restore_shadowed_ns_frames(&mut new_ppr, &ctx.ns, ptpl.ns_depth, shadow_start, &mut ctx.budget) {
+                    last_p.children.insert(0, Node::El(new_ppr));
+                }
+            }
+            ctx.ns.pop();
+            return;
+        }
+        ctx.ns.pop();
+    }
+
+    let cost = ptpl.shell_cost.add(el_shell_cost(&ppr_shell.name, &ppr_shell.attrs));
+    if !ctx.budget.charge(cost) {
+        return;
+    }
+    let ppr_el = El { name: ppr_shell.name, attrs: ppr_shell.attrs, children: vec![Node::El(sect_pr)] };
+    let trailing = El { name: ptpl.name.clone(), attrs: ptpl.attrs.clone(), children: vec![Node::El(ppr_el)] };
+    let insert_at = last_idx.map_or(0, |i| i + 1);
+    out.insert(insert_at, Node::El(trailing));
+}
+
+/// Split a `<w:p>` whose direct `<w:r>/<w:t>` contains block elements (`w:p`, `w:tbl`, `w:sdt`)
+/// into sibling block elements, keeping leading/trailing inline content in its own `<w:p>` only
+/// when non-empty.
+fn lift_blocks_from_para(para: El, ctx: &mut NormCtx) -> Vec<Node> {
+    ctx.ns.push(&para);
+    let para_ns_depth = ctx.ns.depth();
+    let shell_cost = el_shell_cost(&para.name, &para.attrs);
+    let (raw_ppr, children) = extract_first_prop(para.children, &ctx.ns, "pPr");
+    let (ppr, sect_pr) = split_sect_pr(raw_ppr, ctx);
+    if ctx.budget.exhausted {
+        ctx.ns.pop();
+        return Vec::new();
+    }
+    let ppr_cost = match ppr.as_ref() {
+        Some(pr) => match subtree_cost(pr) {
+            Some(c) => c,
+            None => {
+                ctx.budget.fail();
+                ctx.ns.pop();
+                return Vec::new();
+            }
+        },
+        None => Cost::default(),
+    };
+    let ptpl = ParaTemplate { name: para.name, attrs: para.attrs, ns_depth: para_ns_depth, ppr, shell_cost, ppr_cost };
+
+    let mut out: Vec<Node> = Vec::new();
+    let mut cur_inline: Vec<Node> = Vec::new();
+
+    for node in children {
+        if ctx.budget.exhausted {
+            break;
+        }
+        match node {
+            Node::El(r) if run_has_block_in_text(&mut ctx.ns, &r) => {
+                lift_blocks_from_run(r, &ptpl, ctx, &mut cur_inline, &mut out);
+            }
+            other => cur_inline.push(other),
+        }
+    }
+    if !ctx.budget.exhausted {
+        flush_inline_to_blocks(&mut cur_inline, &ptpl, ctx, &mut out);
+        if let Some((sect, shell)) = sect_pr {
+            attach_sect_pr(&mut out, sect, shell, &ptpl, ctx);
+        }
+    }
+    ctx.ns.pop();
+    out
+}
+
+fn build_run_template(run: El, ctx: &mut NormCtx) -> Option<(RunTemplate, Vec<Node>)> {
+    let run_ns_depth = ctx.ns.depth();
+    let shell_cost = el_shell_cost(&run.name, &run.attrs);
+    let (rpr, children) = extract_first_prop(run.children, &ctx.ns, "rPr");
+    let rpr_cost = match rpr.as_ref() {
+        Some(pr) => match subtree_cost(pr) {
+            Some(c) => c,
+            None => {
+                ctx.budget.fail();
+                return None;
+            }
+        },
+        None => Cost::default(),
+    };
+    Some((RunTemplate { name: run.name, attrs: run.attrs, ns_depth: run_ns_depth, rpr, shell_cost, rpr_cost }, children))
+}
+
+fn lift_blocks_from_run(run: El, ptpl: &ParaTemplate, ctx: &mut NormCtx, cur_inline: &mut Vec<Node>, out: &mut Vec<Node>) {
+    ctx.ns.push(&run);
+    let Some((rtpl, children)) = build_run_template(run, ctx) else {
+        ctx.ns.pop();
+        return;
+    };
+
+    for child in children {
+        if ctx.budget.exhausted {
+            break;
+        }
+        match child {
+            Node::El(t) if is_text_tag(&ctx.ns, &t) => {
+                lift_blocks_from_text_tag(t, ptpl, &rtpl, ctx, cur_inline, out);
+            }
+            Node::El(other) => {
+                if let Some(wrapped) = wrap_in_run(&rtpl, other, &mut ctx.budget) {
+                    cur_inline.push(Node::El(wrapped));
+                }
+            }
+            _ => {}
+        }
+    }
+    ctx.ns.pop();
+}
+
+fn lift_blocks_from_text_tag(t: El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ctx: &mut NormCtx, cur_inline: &mut Vec<Node>, out: &mut Vec<Node>) {
+    ctx.ns.push(&t);
+    let has_blk = t.children.iter().any(|cn| matches!(cn, Node::El(b) if is_block_element(&mut ctx.ns, b)));
+    if !has_blk {
+        ctx.ns.pop();
+        if let Some(wrapped) = wrap_in_run(rtpl, t, &mut ctx.budget) {
+            cur_inline.push(Node::El(wrapped));
+        }
+        return;
+    }
+    let shell_cost = el_shell_cost(&t.name, &t.attrs);
+    let tag = TextTag { name: &t.name, attrs: &t.attrs, shell_cost };
+    let preserve_space = ctx.ns.preserve_space();
+    let para_ns_start = ptpl.ns_depth.saturating_sub(1);
+    let run_ns_start = rtpl.ns_depth.saturating_sub(1);
+    for item in t.children {
+        if ctx.budget.exhausted {
+            break;
+        }
+        match item {
+            Node::El(mut blk) if is_block_element(&mut ctx.ns, &blk) => {
+                flush_inline_to_blocks(cur_inline, ptpl, ctx, out);
+                if !apply_ns_frames(&mut blk, ctx.ns.frames.get(para_ns_start..).unwrap_or_default(), &mut ctx.budget) {
+                    break;
+                }
+                inherit_para_and_run_props(&mut blk, ptpl, rtpl, ctx);
+                if !ctx.budget.exhausted {
+                    out.push(Node::El(blk));
+                }
+            }
+            Node::Text(s) | Node::CData(s) => {
+                if !s.is_empty()
+                    && (preserve_space || !is_xml_blank(&s))
+                    && let Some(run_el) = make_text_run(rtpl, &tag, s, &mut ctx.budget)
+                {
+                    cur_inline.push(Node::El(run_el));
+                }
+            }
+            Node::El(inner) => push_nested_inline_node(inner, rtpl, &tag, run_ns_start, ctx, cur_inline),
+            Node::Pi { .. } | Node::Comment(_) => {}
+        }
+    }
+    ctx.ns.pop();
+}
+
+fn flush_inline_to_blocks(cur_inline: &mut Vec<Node>, ptpl: &ParaTemplate, ctx: &mut NormCtx, out: &mut Vec<Node>) {
+    if cur_inline.is_empty() || ctx.budget.exhausted {
+        return;
+    }
+    let has_content = cur_inline.iter().any(|n| match n {
+        Node::El(e) => !is_marker_element_at_depth(&ctx.ns, e, ptpl.ns_depth),
+        Node::Text(s) | Node::CData(s) => !is_xml_blank(s),
+        _ => false,
+    });
+    if !has_content {
+        let para_frame_start = ptpl.ns_depth.saturating_sub(1);
+        for n in cur_inline.drain(..) {
+            if let Node::El(mut e) = n
+                && is_marker_element_at_depth(&ctx.ns, &e, ptpl.ns_depth)
+            {
+                if !apply_ns_frames(&mut e, ctx.ns.frames.get(para_frame_start..ptpl.ns_depth).unwrap_or_default(), &mut ctx.budget) {
+                    return;
+                }
+                out.push(Node::El(e));
+            }
+        }
+        return;
+    }
+    if !ctx.budget.charge(ptpl.shell_cost.add(ptpl.ppr_cost)) {
+        return;
+    }
+    let mut children = Vec::with_capacity(cur_inline.len() + usize::from(ptpl.ppr.is_some()));
+    if let Some(pr) = &ptpl.ppr {
+        children.push(Node::El(pr.clone()));
+    }
+    children.append(cur_inline);
+    out.push(Node::El(El { name: ptpl.name.clone(), attrs: ptpl.attrs.clone(), children }));
+}
+
+/// Flatten a `<w:r>` whose `<w:t>` or `<w:delText>` contains element children in an inline
+/// context (where lifting block elements is not possible or only inline elements were nested).
+fn flatten_inline_run(run: El, ctx: &mut NormCtx) -> Vec<Node> {
+    ctx.ns.push(&run);
+    let Some((rtpl, children)) = build_run_template(run, ctx) else {
+        ctx.ns.pop();
+        return Vec::new();
+    };
+    let run_ns_start = rtpl.ns_depth.saturating_sub(1);
+
+    let mut out: Vec<Node> = Vec::new();
+    for child in children {
+        if ctx.budget.exhausted {
+            break;
+        }
+        match child {
+            Node::El(t) if is_text_tag(&ctx.ns, &t) && has_element_child(&t) => {
+                ctx.ns.push(&t);
+                let shell_cost = el_shell_cost(&t.name, &t.attrs);
+                let tag = TextTag { name: &t.name, attrs: &t.attrs, shell_cost };
+                flatten_text_children(t.children, &rtpl, &tag, run_ns_start, ctx, &mut out);
+                ctx.ns.pop();
+            }
+            Node::El(other) => {
+                if let Some(wrapped) = wrap_in_run(&rtpl, other, &mut ctx.budget) {
+                    out.push(Node::El(wrapped));
+                }
+            }
+            _ => {}
+        }
+    }
+    ctx.ns.pop();
+    out
+}
+
+struct InlineFlatten<'a> {
+    rtpl: &'a RunTemplate,
+    tag: &'a TextTag<'a>,
+    scope_ns_start: usize,
+    ctx: &'a mut NormCtx,
+    out: &'a mut Vec<Node>,
+    seen_para: bool,
+}
+
+impl InlineFlatten<'_> {
+    fn flatten_nodes(&mut self, children: Vec<Node>, emit_text: bool, depth: usize) {
+        for item in children {
+            if self.ctx.budget.exhausted {
+                break;
+            }
+            match item {
+                Node::Text(s) | Node::CData(s) if emit_text => {
+                    if !s.is_empty()
+                        && let Some(run_el) = make_text_run(self.rtpl, self.tag, s, &mut self.ctx.budget)
+                    {
+                        self.out.push(Node::El(run_el));
+                    }
+                }
+                Node::El(p) if self.ctx.ns.w_local_el(&p) == Some("p") => {
+                    if self.seen_para {
+                        let br_name = match self.rtpl.name.split_once(':') {
+                            Some((prefix, _)) => format!("{prefix}:br"),
+                            None => "br".to_string(),
+                        };
+                        let br_cost = Cost { nodes: 1, bytes: NODE_BYTES_OVERHEAD.saturating_add(br_name.len()) };
+                        if !self.ctx.budget.charge(br_cost) {
+                            break;
+                        }
+                        let Some(wrapped) = wrap_in_run(self.rtpl, El::new(br_name), &mut self.ctx.budget) else {
+                            break;
+                        };
+                        self.out.push(Node::El(wrapped));
+                    }
+                    self.seen_para = true;
+                    flatten_nested_para(p, self.rtpl, self.tag, self.scope_ns_start, self.ctx, self.out);
+                }
+                Node::El(ac)
+                    if depth <= MAX_DEPTH
+                        && self.ctx.ns.mc_local_el(&ac) == Some("AlternateContent")
+                        && classify_mc_alternate_content(&mut self.ctx.ns, &ac, depth) == McBranchKind::Block =>
+                {
+                    self.flatten_mc_block(ac, depth);
+                }
+                Node::El(inner) => push_nested_inline_node(inner, self.rtpl, self.tag, self.scope_ns_start, self.ctx, self.out),
+                _ => {}
+            }
+        }
+    }
+
+    fn flatten_mc_block(&mut self, ac: El, depth: usize) {
+        let Some(branch_idx) = select_mc_branch_index(&mut self.ctx.ns, &ac) else {
+            return;
+        };
+        self.ctx.ns.push(&ac);
+        if let Some(Node::El(branch)) = ac.children.into_iter().nth(branch_idx) {
+            self.ctx.ns.push(&branch);
+            self.flatten_nodes(branch.children, false, depth + 1);
+            self.ctx.ns.pop();
+        }
+        self.ctx.ns.pop();
+    }
+}
+
+fn flatten_text_children(children: Vec<Node>, rtpl: &RunTemplate, tag: &TextTag<'_>, scope_ns_start: usize, ctx: &mut NormCtx, out: &mut Vec<Node>) {
+    let mut state = InlineFlatten { rtpl, tag, scope_ns_start, ctx, out, seen_para: false };
+    state.flatten_nodes(children, true, 0);
+}
+
+fn flatten_nested_para(p: El, rtpl: &RunTemplate, tag: &TextTag<'_>, scope_ns_start: usize, ctx: &mut NormCtx, out: &mut Vec<Node>) {
+    ctx.ns.push(&p);
+    let preserve_space = ctx.ns.preserve_space();
+    for pc in p.children {
+        if ctx.budget.exhausted {
+            break;
+        }
+        match pc {
+            Node::El(c) if ctx.ns.w_local_el(&c) == Some("pPr") => {}
+            Node::El(mut c) => {
+                if !apply_ns_frames(&mut c, ctx.ns.frames.get(scope_ns_start..).unwrap_or_default(), &mut ctx.budget) {
+                    break;
+                }
+                inherit_run_props(&mut c, rtpl, ctx);
+                if !ctx.budget.exhausted {
+                    out.push(Node::El(c));
+                }
+            }
+            Node::Text(s) | Node::CData(s) if !s.is_empty() && (preserve_space || !is_xml_blank(&s)) => {
+                if let Some(run_el) = make_text_run(rtpl, tag, s, &mut ctx.budget) {
+                    out.push(Node::El(run_el));
+                }
+            }
+            _ => {}
+        }
+    }
+    ctx.ns.pop();
+}
+
+fn push_nested_inline_node(mut inner: El, rtpl: &RunTemplate, tag: &TextTag<'_>, scope_ns_start: usize, ctx: &mut NormCtx, out: &mut Vec<Node>) {
+    if ctx.budget.exhausted {
+        return;
+    }
+    let mc_kind = (ctx.ns.mc_local_el(&inner) == Some("AlternateContent")).then(|| classify_mc_alternate_content(&mut ctx.ns, &inner, 0));
+    if is_run_child_element(&ctx.ns, &inner) {
+        if apply_ns_frames(&mut inner, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget)
+            && let Some(wrapped) = wrap_in_run(rtpl, inner, &mut ctx.budget)
+        {
+            out.push(Node::El(wrapped));
+        }
+    } else if mc_kind == Some(McBranchKind::RunChild) {
+        if mc_run_child_has_wrapped_text(&mut ctx.ns, &inner, 0) {
+            flatten_mc_run_child(inner, rtpl, scope_ns_start, ctx, out, 0);
+        } else if apply_ns_frames(&mut inner, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget)
+            && let Some(wrapped) = wrap_in_run(rtpl, inner, &mut ctx.budget)
+        {
+            out.push(Node::El(wrapped));
+        }
+    } else if is_inline_element(&ctx.ns, &inner) || mc_kind == Some(McBranchKind::Inline) {
+        if apply_ns_frames(&mut inner, ctx.ns.frames.get(scope_ns_start..).unwrap_or_default(), &mut ctx.budget) {
+            inherit_run_props(&mut inner, rtpl, ctx);
+            if !ctx.budget.exhausted {
+                out.push(Node::El(inner));
+            }
+        }
+    } else {
+        let Some(len) = fallback_text_len(&mut ctx.ns, &inner) else {
+            ctx.budget.fail();
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        if ctx.budget.used_bytes.saturating_add(len) > ctx.budget.max_bytes {
+            ctx.budget.fail();
+            return;
+        }
+        let fallback = collect_fallback_text(&mut ctx.ns, &inner);
+        if !fallback.is_empty()
+            && let Some(run_el) = make_text_run(rtpl, tag, fallback, &mut ctx.budget)
+        {
+            out.push(Node::El(run_el));
+        }
+    }
+}
+
+fn mc_run_child_has_wrapped_text(ns: &mut NsScope, ac: &El, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let Some(branch) = select_mc_branch(ns, ac) else {
+        return false;
+    };
+    ns.push(ac);
+    ns.push(branch);
+    let found = branch.children.iter().any(|n| match n {
+        Node::El(c) if ns.mc_local_el(c) == Some("AlternateContent") => mc_run_child_has_wrapped_text(ns, c, depth + 1),
+        Node::El(c) => is_text_tag(ns, c) && has_element_child(c),
+        _ => false,
+    });
+    ns.pop();
+    ns.pop();
+    found
+}
+
+fn flatten_mc_run_child(ac: El, rtpl: &RunTemplate, scope_ns_start: usize, ctx: &mut NormCtx, out: &mut Vec<Node>, depth: usize) {
+    if ctx.budget.exhausted || depth > MAX_DEPTH {
+        return;
+    }
+    let Some(branch_idx) = select_mc_branch_index(&mut ctx.ns, &ac) else {
+        return;
+    };
+    ctx.ns.push(&ac);
+    if let Some(Node::El(branch)) = ac.children.into_iter().nth(branch_idx) {
+        ctx.ns.push(&branch);
+        for item in branch.children {
+            if ctx.budget.exhausted {
+                break;
+            }
+            let Node::El(mut c) = item else {
+                continue;
+            };
+            if ctx.ns.mc_local_el(&c) == Some("AlternateContent")
+                && classify_mc_alternate_content(&mut ctx.ns, &c, depth + 1) == McBranchKind::RunChild
+            {
+                if mc_run_child_has_wrapped_text(&mut ctx.ns, &c, depth + 1) {
+                    flatten_mc_run_child(c, rtpl, scope_ns_start, ctx, out, depth + 1);
+                } else if apply_ns_frames(&mut c, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget)
+                    && let Some(wrapped) = wrap_in_run(rtpl, c, &mut ctx.budget)
+                {
+                    out.push(Node::El(wrapped));
+                }
+            } else if is_text_tag(&ctx.ns, &c) && has_element_child(&c) {
+                if !apply_ns_frames(&mut c, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget) {
+                    break;
+                }
+                ctx.ns.push(&c);
+                let shell_cost = el_shell_cost(&c.name, &c.attrs);
+                let inner_tag = TextTag { name: &c.name, attrs: &c.attrs, shell_cost };
+                flatten_text_children(c.children, rtpl, &inner_tag, scope_ns_start, ctx, out);
+                ctx.ns.pop();
+            } else if is_run_child_element(&ctx.ns, &c)
+                && apply_ns_frames(&mut c, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget)
+                && let Some(wrapped) = wrap_in_run(rtpl, c, &mut ctx.budget)
+            {
+                out.push(Node::El(wrapped));
+            }
+        }
+        ctx.ns.pop();
+    }
+    ctx.ns.pop();
+}
+
+fn inherit_para_and_run_props(blk: &mut El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ctx: &mut NormCtx) {
+    let shadow_start = ctx.ns.depth();
+    inherit_para_and_run_props_at_depth(blk, ptpl, rtpl, ctx, shadow_start, 0);
+}
+
+fn inherit_para_and_run_props_at_depth(blk: &mut El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ctx: &mut NormCtx, shadow_start: usize, depth: usize) {
+    if ctx.budget.exhausted || depth > MAX_DEPTH {
+        return;
+    }
+    if ctx.ns.mc_local_el(blk) == Some("AlternateContent") {
+        let Some(branch_idx) = select_mc_branch_index(&mut ctx.ns, blk) else {
+            return;
+        };
+        ctx.ns.push(blk);
+        if let Some(Node::El(branch)) = blk.children.get_mut(branch_idx) {
+            ctx.ns.push(branch);
+            for grand in &mut branch.children {
+                if ctx.budget.exhausted {
+                    break;
+                }
+                if let Node::El(g) = grand {
+                    inherit_para_and_run_props_at_depth(g, ptpl, rtpl, ctx, shadow_start, depth + 1);
+                }
+            }
+            ctx.ns.pop();
+        }
+        ctx.ns.pop();
+        return;
+    }
+    if ctx.ns.w_local_el(blk) != Some("p") {
+        return;
+    }
+    ctx.ns.push(blk);
+    if let Some(pr) = &ptpl.ppr
+        && !blk.children.iter().any(|n| matches!(n, Node::El(c) if ctx.ns.w_local_el(c) == Some("pPr")))
+    {
+        if !ctx.budget.charge(ptpl.ppr_cost) {
+            ctx.ns.pop();
+            return;
+        }
+        let mut pr = pr.clone();
+        if !restore_shadowed_ns_frames(&mut pr, &ctx.ns, ptpl.ns_depth, shadow_start, &mut ctx.budget) {
+            ctx.ns.pop();
+            return;
+        }
+        blk.children.insert(0, Node::El(pr));
+    }
+    if rtpl.rpr.is_some() {
+        for child in &mut blk.children {
+            if ctx.budget.exhausted {
+                break;
+            }
+            if let Node::El(r) = child {
+                inherit_run_props_at_depth(r, rtpl, ctx, shadow_start, 0);
+            }
+        }
+    }
+    ctx.ns.pop();
+}
+
+fn inherit_run_props(el: &mut El, rtpl: &RunTemplate, ctx: &mut NormCtx) {
+    let shadow_start = ctx.ns.depth();
+    inherit_run_props_at_depth(el, rtpl, ctx, shadow_start, 0);
+}
+
+fn inherit_run_props_at_depth(el: &mut El, rtpl: &RunTemplate, ctx: &mut NormCtx, shadow_start: usize, depth: usize) {
+    let Some(pr) = &rtpl.rpr else {
+        return;
+    };
+    if ctx.budget.exhausted || depth > MAX_DEPTH {
+        return;
+    }
+    if ctx.ns.mc_local_el(el) == Some("AlternateContent") {
+        let Some(branch_idx) = select_mc_branch_index(&mut ctx.ns, el) else {
+            return;
+        };
+        ctx.ns.push(el);
+        if let Some(Node::El(branch)) = el.children.get_mut(branch_idx) {
+            ctx.ns.push(branch);
+            for grand in &mut branch.children {
+                if ctx.budget.exhausted {
+                    break;
+                }
+                if let Node::El(g) = grand {
+                    inherit_run_props_at_depth(g, rtpl, ctx, shadow_start, depth + 1);
+                }
+            }
+            ctx.ns.pop();
+        }
+        ctx.ns.pop();
+        return;
+    }
+    if ctx.ns.w_local_el(el) == Some("hyperlink") {
+        ctx.ns.push(el);
+        for child in &mut el.children {
+            if ctx.budget.exhausted {
+                break;
+            }
+            if let Node::El(c) = child {
+                inherit_run_props_at_depth(c, rtpl, ctx, shadow_start, depth + 1);
+            }
+        }
+        ctx.ns.pop();
+        return;
+    }
+    if ctx.ns.w_local_el(el) != Some("r") {
+        return;
+    }
+    ctx.ns.push(el);
+    let has_rpr = el.children.iter().any(|n| matches!(n, Node::El(c) if ctx.ns.w_local_el(c) == Some("rPr")));
+    if has_rpr || !ctx.budget.charge(rtpl.rpr_cost) {
+        ctx.ns.pop();
+        return;
+    }
+    let mut pr = pr.clone();
+    let ok = restore_shadowed_ns_frames(&mut pr, &ctx.ns, rtpl.ns_depth, shadow_start, &mut ctx.budget);
+    ctx.ns.pop();
+    if ok {
+        el.children.insert(0, Node::El(pr));
+    }
+}
+
+fn wrap_in_run(rtpl: &RunTemplate, child: El, budget: &mut Budget) -> Option<El> {
+    if !budget.charge(rtpl.shell_cost.add(rtpl.rpr_cost)) {
+        return None;
+    }
+    let mut children = Vec::with_capacity(1 + usize::from(rtpl.rpr.is_some()));
+    if let Some(pr) = &rtpl.rpr {
+        children.push(Node::El(pr.clone()));
+    }
+    children.push(Node::El(child));
+    Some(El { name: rtpl.name.clone(), attrs: rtpl.attrs.clone(), children })
+}
+
+fn make_text_run(rtpl: &RunTemplate, tag: &TextTag<'_>, text: String, budget: &mut Budget) -> Option<El> {
+    let add_space_attr =
+        (text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace)) && !tag.attrs.iter().any(|(k, _)| k == "xml:space");
+    if add_space_attr && tag.attrs.len() >= MAX_ATTRS {
+        budget.fail();
+        return None;
+    }
+    let extra_attr_bytes = if add_space_attr { "xml:space".len() + "preserve".len() + ATTR_BYTES_OVERHEAD } else { 0 };
+    let text_cost = Cost { nodes: 1, bytes: NODE_BYTES_OVERHEAD.saturating_add(text.len()).saturating_add(extra_attr_bytes) };
+    if !budget.charge(tag.shell_cost.add(text_cost)) {
+        return None;
+    }
+    let mut attrs = tag.attrs.to_vec();
+    if add_space_attr {
+        attrs.push(("xml:space".into(), "preserve".into()));
+    }
+    let t = El { name: tag.name.to_string(), attrs, children: vec![Node::Text(text)] };
+    wrap_in_run(rtpl, t, budget)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DOC_OPEN: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#;
+    const DOC_CLOSE: &str = r#"</w:body></w:document>"#;
+
+    fn parse_strict_ns(bytes: &[u8]) -> El {
+        let opts = Options {
+            names: Names::AsWritten,
+            ns_decls: true,
+            strict: true,
+            strict_end_tags: true,
+            cdata: true,
+            pis: true,
+            comments: true,
+            drop_blank_text: false,
+            ..Options::default()
+        };
+        let root = opts.parse(bytes).unwrap_or_else(|e| panic!("XML parse failed: {e}"));
+        assert!(is_tree_ns_well_formed(&root), "normalized XML has unbound prefix or duplicate attr: {}", String::from_utf8_lossy(bytes));
+        root
+    }
+
+    #[test]
+    fn lift_carries_xmlns_declared_on_enclosing_text_run_and_para() {
+        let input = format!(
+            r#"{DOC_OPEN}<w:p><w:r><w:t xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><q:r><q:t>X</q:t></q:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let out = normalize_xml(input.as_bytes()).expect("should normalize");
+        let root = parse_strict_ns(&out);
+        let body = root.children.iter().find_map(|n| match n {
+            Node::El(e) if e.name == "w:body" => Some(e),
+            _ => None,
+        });
+        let p = body.and_then(|b| {
+            b.children.iter().find_map(|n| match n {
+                Node::El(e) if e.name == "w:p" => Some(e),
+                _ => None,
+            })
+        });
+        let p = p.unwrap_or_else(|| panic!("expected lifted w:p: {}", String::from_utf8_lossy(&out)));
+        assert!(p.attrs.iter().any(|(k, v)| k == "xmlns:q" && v == W_NS), "lifted w:p must carry xmlns:q: {}", String::from_utf8_lossy(&out));
+
+        // Inline flattening with namespace declared on outer w:t, including synthesized <w:br/>.
+        let inline_input = format!(
+            r#"{DOC_OPEN}<w:p><w:hyperlink><w:r><w:t xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><q:p><q:r><q:t>A</q:t></q:r></q:p><q:p><q:r><q:t>B</q:t></q:r></q:p></w:t></w:r></w:hyperlink></w:p>{DOC_CLOSE}"#
+        );
+        let inline_out = normalize_xml(inline_input.as_bytes()).expect("should normalize inline");
+        let _ = parse_strict_ns(&inline_out);
+    }
+
+    #[test]
+    fn scanner_skips_comments_cdata_and_pis_before_wrapped_text() {
+        let wrapped = r#"<w:p><w:r><w:t xml:space="preserve"><w:p><w:r><w:t>OK</w:t></w:r></w:p></w:t></w:r></w:p>"#;
+        for prefix in [r#"<!-- <w:t a=' -->"#, r#"<?pi <w:t a=' ?>"#, r#"<w:p><w:r><w:t><![CDATA[<w:t a=']]></w:t></w:r></w:p>"#] {
+            let input = format!("{DOC_OPEN}{prefix}{wrapped}{DOC_CLOSE}");
+            let out = normalize_xml(input.as_bytes()).unwrap_or_else(|| panic!("prefix `{prefix}` disabled normalization"));
+            let _ = parse_strict_ns(&out);
+            let out_str = String::from_utf8(out).unwrap_or_default();
+            assert!(out_str.contains(">OK</w:t>"), "{prefix}: {out_str}");
+        }
+
+        // Fake wrapped sequence inside a comment alone does not trigger normalization.
+        let comment_only = format!(r#"{DOC_OPEN}<!-- <w:t><w:p/></w:t> --><w:p><w:r><w:t>Plain</w:t></w:r></w:p>{DOC_CLOSE}"#);
+        assert!(!might_have_element_inside_text_tag(comment_only.as_bytes()));
+        assert!(normalize_xml(comment_only.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn lift_preserves_explicit_whitespace_only_fragments_when_xml_space_preserve() {
+        let input = format!(r#"{DOC_OPEN}<w:p><w:r><w:t xml:space="preserve"> <w:p><w:r><w:t>X</w:t></w:r></w:p> </w:t></w:r></w:p>{DOC_CLOSE}"#);
+        let out = normalize_xml(input.as_bytes()).expect("should normalize");
+        let root = parse_strict_ns(&out);
+        let body = root.children.iter().find_map(|n| match n {
+            Node::El(e) if e.name == "w:body" => Some(e),
+            _ => None,
+        });
+        let paras: Vec<String> = body
+            .map(|b| {
+                b.children
+                    .iter()
+                    .filter_map(|n| match n {
+                        Node::El(e) if e.name == "w:p" => Some(e.deep_text()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(paras, vec![" ", "X", " "]);
+
+        // Without xml:space="preserve", indentation whitespace around the nested block does not create extra paragraphs.
+        let pretty = format!("{DOC_OPEN}<w:p><w:r><w:t>\n  <w:p><w:r><w:t>X</w:t></w:r></w:p>\n</w:t></w:r></w:p>{DOC_CLOSE}");
+        let pretty_out = normalize_xml(pretty.as_bytes()).expect("should normalize pretty");
+        let pretty_root = parse_strict_ns(&pretty_out);
+        let pretty_body = pretty_root.children.iter().find_map(|n| match n {
+            Node::El(e) if e.name == "w:body" => Some(e),
+            _ => None,
+        });
+        let pretty_paras: Vec<String> = pretty_body
+            .map(|b| {
+                b.children
+                    .iter()
+                    .filter_map(|n| match n {
+                        Node::El(e) if e.name == "w:p" => Some(e.deep_text()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(pretty_paras, vec!["X"]);
+    }
+
+    #[test]
+    fn lift_does_not_duplicate_rpr_when_inner_run_uses_local_namespace_alias() {
+        let count_rpr = |run: &El, ns: &mut NsScope| -> usize {
+            ns.push(run);
+            let n = run.children.iter().filter(|n| matches!(n, Node::El(c) if ns.w_local_el(c) == Some("rPr"))).count();
+            ns.pop();
+            n
+        };
+
+        // Block lift: outer run is bold, inner run declares xmlns:z locally and has <z:rPr><z:i/></z:rPr>.
+        let block_input = format!(
+            r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><q:r xmlns:z="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><z:rPr><z:i/></z:rPr><z:t>X</z:t></q:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let out = normalize_xml(block_input.as_bytes()).expect("should normalize");
+        let root = parse_strict_ns(&out);
+        let mut ns = NsScope::default();
+        ns.push(&root);
+        let body = root.children.iter().find_map(|n| match n {
+            Node::El(e) if ns.w_local_el(e) == Some("body") => Some(e),
+            _ => None,
+        });
+        let body = body.expect("body");
+        ns.push(body);
+        let para = body.children.iter().find_map(|n| match n {
+            Node::El(e) if ns.w_local_el(e) == Some("p") => Some(e),
+            _ => None,
+        });
+        let para = para.expect("lifted para");
+        ns.push(para);
+        let run = para.children.iter().find_map(|n| match n {
+            Node::El(e) if ns.w_local_el(e) == Some("r") => Some(e),
+            _ => None,
+        });
+        let run = run.expect("lifted run");
+        assert_eq!(count_rpr(run, &mut ns), 1, "must not emit duplicate rPr: {}", String::from_utf8_lossy(&out));
+        let out_str = String::from_utf8_lossy(&out);
+        assert!(out_str.contains("<z:rPr><z:i/></z:rPr>"), "explicit italic rPr must remain: {out_str}");
+        assert!(!out_str.contains("<w:b/>"), "outer bold must not override explicit inner rPr: {out_str}");
+
+        // Default-namespace alias on inner run, shadowed w prefix, rPr-local alias, and inline-flattened runs all keep a single rPr.
+        for case in [
+            format!(
+                r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t><w:p><w:r xmlns="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><rPr><i/></rPr><t>X</t></w:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#
+            ),
+            format!(
+                r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><q:r xmlns:w="urn:shadow" xmlns:z="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><z:rPr><z:i/></z:rPr><z:t>X</z:t></q:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#
+            ),
+            format!(
+                r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t><w:p><w:r><z:rPr xmlns:z="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><z:i/></z:rPr><w:t>X</w:t></w:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#
+            ),
+            format!(
+                r#"{DOC_OPEN}<w:p><w:hyperlink><w:r><w:rPr><w:b/></w:rPr><w:t><w:p><w:r xmlns:z="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><z:rPr><z:i/></z:rPr><z:t>X</z:t></w:r></w:p></w:t></w:r></w:hyperlink></w:p>{DOC_CLOSE}"#
+            ),
+            format!(
+                r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t><w:r xmlns:z="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><z:rPr><z:i/></z:rPr><z:t>X</z:t></w:r></w:t></w:r></w:p>{DOC_CLOSE}"#
+            ),
+        ] {
+            let out = normalize_xml(case.as_bytes()).expect("should normalize case");
+            let _ = parse_strict_ns(&out);
+            let out_str = String::from_utf8_lossy(&out);
+            assert!(!out_str.contains("<w:b/>"), "outer bold must not duplicate explicit inner rPr: {out_str}");
+        }
+
+        // Inner run without rPr still inherits outer bold even with a run-local alias.
+        let inherit_input = format!(
+            r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t><w:p><w:r xmlns:z="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><z:t>X</z:t></w:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let inherit_out = normalize_xml(inherit_input.as_bytes()).expect("should normalize inherit case");
+        let _ = parse_strict_ns(&inherit_out);
+        assert!(String::from_utf8_lossy(&inherit_out).contains("<w:b/>"));
+    }
+
+    #[test]
+    fn output_budget_aborts_on_large_rpr_or_ppr_amplification() {
+        // Node budget exhaustion: 500-element rPr x 600 inline pieces > MAX_ADDED_NODES (250,000).
+        let big_rpr = format!("<w:rPr>{}</w:rPr>", "<w:b/>".repeat(500));
+        let many_pieces = "x<w:tab/>".repeat(600);
+        let node_bomb = format!("{DOC_OPEN}<w:p><w:r>{big_rpr}<w:t>{many_pieces}</w:t></w:r></w:p>{DOC_CLOSE}");
+        assert!(normalize_xml(node_bomb.as_bytes()).is_none(), "node budget must abort rPr amplification");
+
+        // Byte budget exhaustion: 40 KiB rPr attribute x 500 pieces > MAX_ADDED_BYTES (16 MiB).
+        let long_val = "A".repeat(40 * 1024);
+        let wide_rpr = format!(r#"<w:rPr><w:rStyle w:val="{long_val}"/></w:rPr>"#);
+        let byte_bomb = format!("{DOC_OPEN}<w:p><w:r>{wide_rpr}<w:t>{}</w:t></w:r></w:p>{DOC_CLOSE}", "x<w:tab/>".repeat(500));
+        assert!(normalize_xml(byte_bomb.as_bytes()).is_none(), "byte budget must abort rPr amplification");
+
+        // Inherited pPr amplification across many lifted paragraphs also aborts cleanly.
+        let big_ppr = format!("<w:pPr>{}</w:pPr>", "<w:keepNext/>".repeat(500));
+        let many_paras = "<w:p><w:r><w:t>P</w:t></w:r></w:p>".repeat(600);
+        let ppr_bomb = format!("{DOC_OPEN}<w:p>{big_ppr}<w:r><w:t>{many_paras}</w:t></w:r></w:p>{DOC_CLOSE}");
+        assert!(normalize_xml(ppr_bomb.as_bytes()).is_none(), "node budget must abort pPr amplification");
+    }
+
+    #[test]
+    fn zip_repair_shares_budget_across_multiple_story_parts() {
+        let root_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let doc_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rIdH2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/></Relationships>"#;
+        let rpr = format!(r#"<w:rPr><w:rStyle w:val="{}"/></w:rPr>"#, "S".repeat(2048));
+        let wrapped = format!(r#"<w:p><w:r>{rpr}<w:t>{}</w:t></w:r></w:p>"#, "x<w:tab/>".repeat(4));
+        let doc = format!("{DOC_OPEN}{wrapped}{DOC_CLOSE}");
+        let hdr = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{wrapped}</w:hdr>"#
+        );
+
+        let mut zw = ZipWriter::new();
+        zw.add("_rels/.rels", root_rels, Compression::Deflated).expect("rels");
+        zw.add("word/_rels/document.xml.rels", doc_rels, Compression::Deflated).expect("doc rels");
+        zw.add("word/document.xml", doc.as_bytes(), Compression::Deflated).expect("doc");
+        zw.add("word/header1.xml", hdr.as_bytes(), Compression::Deflated).expect("h1");
+        zw.add("word/header2.xml", hdr.as_bytes(), Compression::Deflated).expect("h2");
+        let zip = zw.finish().expect("zip");
+
+        // Measure one story's added-byte cost by choosing a cap between 1x and 3x a single story's expansion.
+        let one_part_fits = PackageLimits { max_added_bytes: 32 * 1024, ..PackageLimits::DEFAULT };
+        let mut single_budget = Budget::new(one_part_fits.max_added_nodes, one_part_fits.max_added_bytes);
+        assert!(
+            normalize_xml_into_budget(doc.as_bytes(), &mut single_budget, one_part_fits.max_part, one_part_fits.max_attrs_total).is_some(),
+            "single story fits 32 KiB"
+        );
+
+        let tight_combined = PackageLimits { max_added_bytes: 32 * 1024, ..PackageLimits::DEFAULT };
+        assert!(
+            normalize_package_with_limits(&zip, tight_combined).is_none(),
+            "combined expansion across 3 stories must exceed the shared package budget"
+        );
+
+        let roomy_combined = PackageLimits { max_added_bytes: 256 * 1024, ..PackageLimits::DEFAULT };
+        assert!(normalize_package_with_limits(&zip, roomy_combined).is_some(), "roomy shared budget repairs all three stories");
+    }
+
+    #[test]
+    fn encrypted_zip_repair_zeroizes_partial_output_on_budget_fallback() {
+        use std::cell::Cell;
+
+        let sentinel: &'static [u8] = b"ENCRYPTED_STORED_PLAINTEXT_SENTINEL";
+        let root_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let big_rpr = format!(r#"<w:rPr><w:rStyle w:val="{}"/></w:rPr>"#, "S".repeat(2048));
+        let doc = format!(r#"{DOC_OPEN}<w:p><w:r>{big_rpr}<w:t>{}</w:t></w:r></w:p>{DOC_CLOSE}"#, "x<w:tab/>".repeat(8));
+
+        let mut zw = ZipWriter::new();
+        zw.add("_rels/.rels", root_rels, Compression::Deflated).expect("rels");
+        zw.add("word/media/secret.bin", sentinel, Compression::Stored).expect("stored secret");
+        zw.add("word/document.xml", doc.as_bytes(), Compression::Deflated).expect("doc");
+        let zip = zw.finish().expect("zip");
+
+        let tight = PackageLimits { max_added_bytes: 4 * 1024, ..PackageLimits::DEFAULT };
+        let before_len = Rc::new(Cell::new(0usize));
+        let saw_sentinel = Rc::new(Cell::new(false));
+        let wiped_on_drop = Rc::new(Cell::new(false));
+        let drop_wipes = Rc::new(Cell::new(0usize));
+        let observer: WipeObserver = {
+            let before_len = Rc::clone(&before_len);
+            let saw_sentinel = Rc::clone(&saw_sentinel);
+            let wiped_on_drop = Rc::clone(&wiped_on_drop);
+            let drop_wipes = Rc::clone(&drop_wipes);
+            Rc::new(move |phase, bytes| match phase {
+                WipePhase::BeforeDrop => {
+                    before_len.set(bytes.len());
+                    if bytes.windows(sentinel.len()).any(|w| w == sentinel) {
+                        saw_sentinel.set(true);
+                    }
+                }
+                WipePhase::AfterDrop => {
+                    drop_wipes.set(drop_wipes.get() + 1);
+                    let expected = before_len.get();
+                    // Check the full initialized slice before `clear()` resets len to 0, so a
+                    // `Vec::clear()`-only cleanup fails (`bytes.len() == 0 != expected`).
+                    if expected >= sentinel.len() && bytes.len() == expected && bytes.iter().all(|&b| b == 0) {
+                        wiped_on_drop.set(true);
+                    }
+                }
+                WipePhase::BeforeGrow | WipePhase::AfterGrow => {}
+            })
+        };
+
+        let res = normalize_package_into(&zip, true, tight, || ZipWriter::to_writer(ZeroizingCursor::with_observer(observer)));
+        assert!(res.is_none(), "budget exhaustion must abort ZIP repair");
+        assert_eq!(drop_wipes.get(), 1, "production ZeroizingCursor::drop must run once on fallback");
+        assert!(saw_sentinel.get(), "stored entry plaintext must have been written into the ZIP sink before fallback");
+        assert!(wiped_on_drop.get(), "production Drop must overwrite all initialized bytes with zeros before clearing");
+
+        assert!(normalize_package_encrypted_with_limits(&zip, tight).is_none());
+        let ok = normalize_package_encrypted_with_limits(&zip, PackageLimits::DEFAULT).expect("roomy budget succeeds");
+        let mut archive = Archive::open(&ok, ZipLimits { max_entries: 64, max_total_bytes: MAX_TOTAL }).expect("valid zip");
+        assert_eq!(archive.read("word/media/secret.bin", 1024).expect("read secret").as_deref(), Some(sentinel));
+    }
+
+    #[test]
+    fn zeroizing_cursor_wipes_old_buffer_before_write_reallocates() {
+        use std::cell::Cell;
+        use std::io::Write as _;
+
+        let sentinel: &'static [u8] = b"ENCRYPTED_REALLOC_PLAINTEXT_SENTINEL_1234567890";
+        let before_len = Rc::new(Cell::new(0usize));
+        let saw_sentinel_before_grow_wipe = Rc::new(Cell::new(false));
+        let wiped_before_grow_release = Rc::new(Cell::new(false));
+        let grow_wipes = Rc::new(Cell::new(0usize));
+
+        let observer: WipeObserver = {
+            let before_len = Rc::clone(&before_len);
+            let saw_sentinel = Rc::clone(&saw_sentinel_before_grow_wipe);
+            let wiped = Rc::clone(&wiped_before_grow_release);
+            let grow_wipes = Rc::clone(&grow_wipes);
+            Rc::new(move |phase, bytes| match phase {
+                WipePhase::BeforeGrow => {
+                    before_len.set(bytes.len());
+                    if bytes.windows(sentinel.len()).any(|w| w == sentinel) {
+                        saw_sentinel.set(true);
+                    }
+                }
+                WipePhase::AfterGrow => {
+                    grow_wipes.set(grow_wipes.get() + 1);
+                    let expected = before_len.get();
+                    if expected >= sentinel.len() && bytes.len() == expected && bytes.iter().all(|&b| b == 0) {
+                        wiped.set(true);
+                    }
+                }
+                WipePhase::BeforeDrop | WipePhase::AfterDrop => {}
+            })
+        };
+
+        let mut cursor = ZeroizingCursor::with_observer(observer);
+        cursor.write_all(sentinel).expect("write sentinel");
+        let initial_cap = cursor.inner.get_ref().capacity();
+        let padding = vec![b'P'; initial_cap.saturating_mul(4).max(4096)];
+        cursor.write_all(&padding).expect("write padding forcing growth");
+
+        assert!(cursor.inner.get_ref().capacity() > initial_cap, "second write must grow the buffer");
+        assert!(grow_wipes.get() > 0, "buffer growth must invoke the explicit grow-wipe path");
+        assert!(saw_sentinel_before_grow_wipe.get(), "old allocation must have held sentinel before grow wipe");
+        assert!(wiped_before_grow_release.get(), "old allocation must be overwritten with zeros before release");
+
+        let live_ptr = cursor.inner.get_ref().as_ptr();
+        let final_buf = cursor.into_zeroizing();
+        assert_eq!(final_buf.as_ptr(), live_ptr, "into_zeroizing must transfer final allocation without reallocating");
+        assert_eq!(&final_buf[..sentinel.len()], sentinel);
+        assert_eq!(&final_buf[sentinel.len()..], padding.as_slice());
+    }
+
+    #[test]
+    fn zip_repair_aborts_when_rewritten_part_or_total_exceeds_reader_limits() {
+        let root_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let doc = format!(
+            r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">A<w:tab/>B<w:tab/>C<w:p><w:r><w:t>Lifted</w:t></w:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let fixed_doc = normalize_xml(doc.as_bytes()).expect("story normalizes");
+        assert!(fixed_doc.len() > doc.len(), "normalization expands story bytes");
+        // Size the unchanged padding so every original entry fits tight_part_cap and only the
+        // rewritten story exceeds it.
+        let pad = vec![b'P'; 128];
+        let tight_part_cap = (fixed_doc.len() - 1) as u64;
+        assert!(root_rels.len() as u64 <= tight_part_cap && pad.len() as u64 <= tight_part_cap && doc.len() as u64 <= tight_part_cap);
+
+        // Test both entry orderings: story before unchanged padding, and unchanged padding before story.
+        for pad_first in [false, true] {
+            let mut zw = ZipWriter::new();
+            zw.add("_rels/.rels", root_rels, Compression::Deflated).expect("rels");
+            if pad_first {
+                zw.add("word/media/pad.bin", &pad, Compression::Stored).expect("pad");
+                zw.add("word/document.xml", doc.as_bytes(), Compression::Deflated).expect("doc");
+            } else {
+                zw.add("word/document.xml", doc.as_bytes(), Compression::Deflated).expect("doc");
+                zw.add("word/media/pad.bin", &pad, Compression::Stored).expect("pad");
+            }
+            let zip = zw.finish().expect("zip");
+
+            let orig_total = (root_rels.len() + doc.len() + pad.len()) as u64;
+            let repaired_total = (root_rels.len() + fixed_doc.len() + pad.len()) as u64;
+            assert!(repaired_total > orig_total);
+
+            // Original package fits max_total, but the repaired package would exceed it -> return None.
+            let tight_total = PackageLimits { max_total: orig_total, ..PackageLimits::DEFAULT };
+            assert!(
+                normalize_package_with_limits(&zip, tight_total).is_none(),
+                "pad_first={pad_first}: must return None when repair pushes total over max_total"
+            );
+
+            // Allowing the exact repaired total succeeds.
+            let exact_total = PackageLimits { max_total: repaired_total, ..PackageLimits::DEFAULT };
+            assert!(normalize_package_with_limits(&zip, exact_total).is_some(), "pad_first={pad_first}: exact repaired total fits");
+
+            // Every original entry fits max_part, and only the rewritten story exceeds it -> return None.
+            let tight_part = PackageLimits { max_part: tight_part_cap, ..PackageLimits::DEFAULT };
+            assert!(
+                normalize_package_with_limits(&zip, tight_part).is_none(),
+                "pad_first={pad_first}: must return None when repair pushes story over max_part"
+            );
+
+            // Allowing the exact rewritten story size succeeds.
+            let exact_part = PackageLimits { max_part: fixed_doc.len() as u64, ..PackageLimits::DEFAULT };
+            assert!(normalize_package_with_limits(&zip, exact_part).is_some(), "pad_first={pad_first}: exact repaired part fits");
+        }
+    }
+
+    #[test]
+    fn lift_aborts_when_emitted_element_exceeds_max_attrs() {
+        let mut inner_attrs = String::new();
+        for i in 0..512 {
+            inner_attrs.push_str(&format!(r#" a{i}="{i}""#));
+        }
+        let mut ns_512 = String::new();
+        for i in 0..512 {
+            ns_512.push_str(&format!(r#" xmlns:n{i}="urn:n{i}""#));
+        }
+        let ns_513 = format!(r#"{ns_512} xmlns:n512="urn:n512""#);
+
+        // 512 ordinary attributes + 513 namespace declarations = 1,025 > MAX_ATTRS (1,024) -> abort.
+        let over =
+            format!(r#"{DOC_OPEN}<w:p><w:r><w:t{ns_513}>Direct<w:p{inner_attrs}><w:r><w:t>Lifted</w:t></w:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#);
+        assert!(normalize_xml(over.as_bytes()).is_none(), "emitted element over MAX_ATTRS must abort normalization");
+
+        // 512 ordinary attributes + 512 namespace declarations = 1,024 == MAX_ATTRS -> succeeds.
+        let exact =
+            format!(r#"{DOC_OPEN}<w:p><w:r><w:t{ns_512}>Direct<w:p{inner_attrs}><w:r><w:t>Lifted</w:t></w:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#);
+        let fixed = normalize_xml(exact.as_bytes()).expect("exact MAX_ATTRS must succeed");
+        let _ = parse_strict_ns(&fixed);
+        assert!(String::from_utf8_lossy(&fixed).contains(">Lifted</w:t>"));
+    }
+
+    #[test]
+    fn run_split_aborts_when_aggregate_attrs_exceed_max_attrs_total() {
+        fn count_all_attrs(el: &El) -> usize {
+            el.attrs.len()
+                + el.children
+                    .iter()
+                    .map(|n| match n {
+                        Node::El(c) => count_all_attrs(c),
+                        _ => 0,
+                    })
+                    .sum::<usize>()
+        }
+
+        let mut run_attrs = String::new();
+        for i in 0..8 {
+            run_attrs.push_str(&format!(r#" a{i}="{i}""#));
+        }
+        let story = format!(r#"{DOC_OPEN}<w:p><w:r{run_attrs}><w:t>A<w:tab/>B<w:tab/>C</w:t></w:r></w:p>{DOC_CLOSE}"#);
+        let orig_root = parse_strict_ns(story.as_bytes());
+        let orig_attrs = count_all_attrs(&orig_root);
+        let fixed = normalize_xml(story.as_bytes()).expect("story normalizes under default limits");
+        let repaired_root = parse_strict_ns(&fixed);
+        let repaired_attrs = count_all_attrs(&repaired_root);
+        assert!(repaired_attrs > orig_attrs, "splitting an attributed run clones its attributes");
+
+        // Tight cap sits just below the repaired aggregate attribute count (original story fits).
+        let tight_cap = repaired_attrs - 1;
+        assert!(orig_attrs <= tight_cap);
+        assert!(parse_options_for_limit(MAX_PART, tight_cap).parse(story.as_bytes()).is_ok(), "original opens before repair");
+        assert!(
+            matches!(parse_options_for_limit(MAX_PART, tight_cap).parse(&fixed), Err(craft_xml::Error::TooManyAttrsTotal(_))),
+            "repaired output would fail craft-xml with TooManyAttrsTotal under tight_cap"
+        );
+
+        let mut b_tight = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+        assert!(
+            normalize_xml_into_budget(story.as_bytes(), &mut b_tight, MAX_PART, tight_cap).is_none(),
+            "must refuse to publish when split pushes aggregate attributes over max_attrs_total"
+        );
+        let mut b_exact = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+        let ok = normalize_xml_into_budget(story.as_bytes(), &mut b_exact, MAX_PART, repaired_attrs)
+            .expect("exact repaired aggregate attribute count must publish");
+        assert!(parse_options_for_limit(MAX_PART, repaired_attrs).parse(&ok).is_ok());
+
+        // ZIP package path honors max_attrs_total as well.
+        let root_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let mut zw = ZipWriter::new();
+        zw.add("_rels/.rels", root_rels, Compression::Deflated).expect("rels");
+        zw.add("word/document.xml", story.as_bytes(), Compression::Deflated).expect("doc");
+        let zip = zw.finish().expect("zip");
+        assert!(normalize_package_with_limits(&zip, PackageLimits { max_attrs_total: tight_cap, ..PackageLimits::DEFAULT }).is_none());
+        assert!(normalize_package_with_limits(&zip, PackageLimits { max_attrs_total: repaired_attrs, ..PackageLimits::DEFAULT }).is_some());
+
+        // Flat OPC path accounts for outer package xmlns declarations hoisted onto the story root.
+        let flat = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml"><pkg:xmlData>{}</pkg:xmlData></pkg:part><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData><w:document><w:body><w:p><w:r{run_attrs}><w:t>A<w:tab/>B<w:tab/>C</w:t></w:r></w:p></w:body></w:document></pkg:xmlData></pkg:part></pkg:package>"#,
+            String::from_utf8_lossy(root_rels),
+        );
+        assert!(normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_attrs_total: tight_cap, ..PackageLimits::DEFAULT }).is_none());
+        assert!(
+            normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_attrs_total: repaired_attrs, ..PackageLimits::DEFAULT }).is_some()
+        );
+    }
+
+    #[test]
+    fn flat_opc_shares_package_ns_and_preserves_part_level_overrides() {
+        // Two part descriptors materializing against one package frame share the same Rc allocation.
+        let pkg_ns = NsFrame::from_vec(vec![("w".into(), W_NS.into()), ("q".into(), "urn:pkg".into())]);
+        let s1 = FlatOpcPartSpan {
+            key: "word/document.xml".into(),
+            range: 0..1,
+            part_ns: NsFrame::from_vec(vec![("q".into(), W_NS.into())]),
+            xml_data_ns: NsFrame::default(),
+            preserve_space: false,
+        };
+        let s2 = FlatOpcPartSpan {
+            key: "word/header1.xml".into(),
+            range: 1..2,
+            part_ns: NsFrame::default(),
+            xml_data_ns: NsFrame::from_vec(vec![("z".into(), W_NS.into())]),
+            preserve_space: true,
+        };
+        let m1 = s1.materialize_scope(&pkg_ns);
+        let m2 = s2.materialize_scope(&pkg_ns);
+        let (Some(r0), Some(r1), Some(r2)) = (&pkg_ns.0, &m1[0].0, &m2[0].0) else {
+            panic!("expected non-empty package namespace frame");
+        };
+        assert!(Rc::ptr_eq(r0, r1) && Rc::ptr_eq(r0, r2), "inherited package namespace frame must be shared without cloning strings");
+        assert_eq!(m1[1].as_slice(), &[("q".to_string(), W_NS.to_string())]);
+        assert_eq!(m2[2].as_slice(), &[("z".to_string(), W_NS.to_string())]);
+
+        // End-to-end Flat OPC: many package-level xmlns decls + many non-story parts + part/xmlData overrides.
+        let mut pkg_decls = String::new();
+        for i in 0..200 {
+            pkg_decls.push_str(&format!(r#" xmlns:p{i}="urn:p{i}""#));
+        }
+        let mut non_story_parts = String::new();
+        for i in 0..50 {
+            non_story_parts.push_str(&format!(
+                r#"<pkg:part pkg:name="/customXml/item{i}.xml" pkg:contentType="application/xml"><pkg:xmlData><item id='{i}'><w:t><w:p/></w:t></item></pkg:xmlData></pkg:part>"#
+            ));
+        }
+        let flat = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}" xmlns:q="urn:pkg"{pkg_decls}><pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml"><pkg:xmlData><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships></pkg:xmlData></pkg:part>{non_story_parts}<pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml" xmlns:q="{W_NS}"><pkg:xmlData xmlns:z="{W_NS}" xml:space="preserve"><w:document><w:body><w:p><w:r><w:t> <q:p><z:r><z:t>Scoped</z:t></z:r></q:p> </w:t></w:r></w:p></w:body></w:document></pkg:xmlData></pkg:part></pkg:package>"#
+        );
+        let fixed = normalize_flat_opc(flat.as_bytes()).expect("Flat OPC story must normalize");
+        let fixed_str = String::from_utf8(fixed).expect("utf-8");
+        assert!(fixed_str.contains("<q:p><z:r><z:t>Scoped</z:t></z:r></q:p>"), "part/xmlData overrides must lift paragraph: {fixed_str}");
+        assert!(fixed_str.contains(r#"<item id='49'><w:t><w:p/></w:t></item>"#), "non-story parts must remain byte-for-byte intact");
+    }
+
+    #[test]
+    fn mc_unselected_branch_does_not_spend_prop_inheritance_budget() {
+        let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
+
+        // Block AlternateContent: 500-element pPr x 600 Fallback paragraphs would exceed MAX_ADDED_NODES (250,000).
+        // Only the selected Choice (1 paragraph) should receive the inherited pPr; Fallback stays intact.
+        let big_ppr = format!(r#"<w:pPr><w:jc w:val="center"/>{}</w:pPr>"#, "<w:keepNext/>".repeat(500));
+        let huge_fallback_paras = "<w:p><w:r><w:t>FB</w:t></w:r></w:p>".repeat(600);
+        let block_input = format!(
+            r#"{DOC_OPEN}<w:p>{big_ppr}<w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:p><w:r><w:t>Chosen</w:t></w:r></w:p></mc:Choice><mc:Fallback>{huge_fallback_paras}</mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let block_out = normalize_xml(block_input.as_bytes()).expect("unselected Fallback must not exhaust pPr budget");
+        let block_root = parse_strict_ns(&block_out);
+        let block_str = String::from_utf8(block_out).expect("utf-8");
+        assert_eq!(block_str.matches("<w:pPr>").count(), 1, "only the selected Choice paragraph should inherit pPr");
+        assert_eq!(block_str.matches("<w:t>FB</w:t>").count(), 600, "unselected Fallback must remain intact");
+        assert!(block_root.deep_text().contains("Chosen"));
+
+        // Inline AlternateContent: 500-element rPr x 600 Fallback runs would exceed MAX_ADDED_NODES (250,000).
+        // Only the selected Choice (1 run) should receive the inherited rPr; Fallback stays intact.
+        let big_rpr = format!("<w:rPr><w:b/>{}</w:rPr>", "<w:i/>".repeat(500));
+        let huge_fallback_runs = "<w:r><w:t>FB</w:t></w:r>".repeat(600);
+        let inline_input = format!(
+            r#"{DOC_OPEN}<w:p><w:r>{big_rpr}<w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:r><w:t>Chosen</w:t></w:r></mc:Choice><mc:Fallback>{huge_fallback_runs}</mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let inline_out = normalize_xml(inline_input.as_bytes()).expect("unselected Fallback must not exhaust rPr budget");
+        let _ = parse_strict_ns(&inline_out);
+        let inline_str = String::from_utf8(inline_out).expect("utf-8");
+        assert_eq!(inline_str.matches("<w:rPr>").count(), 1, "only the selected Choice run should inherit rPr");
+        assert_eq!(inline_str.matches("<w:t>FB</w:t>").count(), 600, "unselected Fallback must remain intact");
+    }
+
+    #[test]
+    fn flat_opc_binary_data_bounded_decode_and_unrelated_parts() {
+        // Bounded decode handles whitespace, CDATA, and numeric character refs, and rejects named entities or oversize payloads.
+        let b64_hello = base64::engine::general_purpose::STANDARD.encode(b"Hello");
+        let with_cdata = format!("  <![CDATA[{}]]> &#x3d; ", b64_hello.trim_end_matches('='));
+        assert_eq!(decode_flat_binary_data(with_cdata.as_bytes(), 16).as_deref(), Some(b"Hello".as_slice()));
+        assert!(decode_flat_binary_data(b64_hello.as_bytes(), 4).is_none(), "decoded payload exceeding max_part must be rejected");
+        assert!(decode_flat_binary_data(b"SGVs&amp;bG8=", 16).is_none(), "named entity in binaryData must be rejected");
+
+        // Unrelated binary part with invalid/oversize base64 does not prevent a binaryData story from repairing.
+        let doc = format!(r#"{DOC_OPEN}<w:p><w:r><w:t><w:p><w:r><w:t>Recovered</w:t></w:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#);
+        let doc_b64 = base64::engine::general_purpose::STANDARD.encode(doc.as_bytes());
+        let unrelated_raw = "NOT-DECODED-UNRELATED-BINARY-DATA";
+        let flat = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage"><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:binaryData>{doc_b64}</pkg:binaryData></pkg:part><pkg:part pkg:name="/word/media/blob.bin" pkg:contentType="application/octet-stream"><pkg:binaryData>{unrelated_raw}</pkg:binaryData></pkg:part></pkg:package>"#
+        );
+        let repaired = normalize_flat_opc(flat.as_bytes()).expect("binaryData story must normalize");
+        let repaired_str = String::from_utf8(repaired).expect("utf-8");
+        assert!(
+            repaired_str.contains(&format!("<pkg:binaryData>{unrelated_raw}</pkg:binaryData>")),
+            "unrelated binaryData part must remain byte-for-byte untouched"
+        );
+    }
+
+    #[test]
+    fn flat_opc_checks_part_size_after_namespace_hoisting() {
+        // ~8 KiB of inherited namespace declarations on <pkg:package> that craft_docx::flat::with_scope
+        // will hoist onto <w:document>.
+        let mut pkg_ns_decls = String::new();
+        for i in 0..160 {
+            pkg_ns_decls.push_str(&format!(r#" xmlns:ns{i:03}="urn:example:padding:{i:03}:0123456789abcdef""#));
+        }
+        assert!(pkg_ns_decls.len() >= 8 * 1024);
+
+        let rpr = format!(r#"<w:rPr><w:rStyle w:val="{}"/></w:rPr>"#, "R".repeat(512));
+        let story = format!(r#"<w:document><w:body><w:p><w:r>{rpr}<w:t>{}</w:t></w:r></w:p></w:body></w:document>"#, "x<w:tab/>".repeat(6));
+        let flat = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}"{pkg_ns_decls}><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData>{story}</pkg:xmlData></pkg:part></pkg:package>"#
+        );
+
+        let full_repaired = normalize_flat_opc(flat.as_bytes()).expect("default limits repair Flat OPC story");
+        let full_str = String::from_utf8(full_repaired).expect("utf-8");
+        let start = full_str.find("<pkg:xmlData>").expect("xmlData start") + "<pkg:xmlData>".len();
+        let end = full_str.find("</pkg:xmlData>").expect("xmlData end");
+        let fixed_story = &full_str[start..end];
+        assert!(fixed_story.len() > story.len(), "repair must grow the raw story");
+
+        // Exact hoisted overhead matches ` xmlns:w="{W_NS}"` + `pkg_ns_decls`.
+        let hoisted_overhead = format!(r#" xmlns:w="{W_NS}""#).len() + pkg_ns_decls.len();
+        let orig_unpacked = story.len() + hoisted_overhead;
+        let repaired_unpacked = fixed_story.len() + hoisted_overhead;
+        assert!(fixed_story.len() < orig_unpacked && orig_unpacked < repaired_unpacked);
+
+        // Tight cap sits between the original unpacked size (and raw repaired size) and the hoisted
+        // repaired size: original fits, raw repaired fits, hoisted repaired overflows -> keep original.
+        let tight_cap = (repaired_unpacked - 1) as u64;
+        assert!(orig_unpacked as u64 <= tight_cap && (fixed_story.len() as u64) <= tight_cap);
+        assert!(
+            normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_part: tight_cap, ..PackageLimits::DEFAULT }).is_none(),
+            "replacement that exceeds max_part only after namespace hoisting must keep original bytes"
+        );
+
+        // Allowing the exact hoisted unpacked size publishes the replacement.
+        let exact_cap = repaired_unpacked as u64;
+        assert!(
+            normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_part: exact_cap, ..PackageLimits::DEFAULT }).is_some(),
+            "replacement that fits max_part after namespace hoisting must publish"
+        );
+    }
+
+    #[test]
+    fn block_mc_unselected_fallback_wrap_does_not_exhaust_repair_budget() {
+        let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
+        let big_rpr = format!("<w:rPr>{}</w:rPr>", "<w:b/>".repeat(500));
+        let huge_wrapped_run = format!("<w:p><w:r>{big_rpr}<w:t>{}</w:t></w:r></w:p>", "x<w:tab/>".repeat(600));
+        let input = format!(
+            r#"{DOC_OPEN}<mc:AlternateContent {mc}><mc:Choice Requires="w14"><w:p><w:r><w:t><w:p><w:r><w:t>Chosen</w:t></w:r></w:p></w:t></w:r></w:p></mc:Choice><mc:Fallback>{huge_wrapped_run}</mc:Fallback></mc:AlternateContent>{DOC_CLOSE}"#
+        );
+        let out = normalize_xml(input.as_bytes()).expect("unselected Fallback wrap must not exhaust shared repair budget");
+        let _ = parse_strict_ns(&out);
+        let out_str = String::from_utf8(out).expect("utf-8");
+        assert!(
+            out_str.contains("<mc:Choice Requires=\"w14\"><w:p><w:r><w:t>Chosen</w:t></w:r></w:p></mc:Choice>"),
+            "Choice must be repaired: {out_str}"
+        );
+        assert!(out_str.contains(&format!("<mc:Fallback>{huge_wrapped_run}</mc:Fallback>")), "unselected Fallback must stay intact");
+    }
+
+    #[test]
+    fn nested_mc_block_walk_shares_ns_frames_and_charges_budget_before_materializing() {
+        let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
+        let big_uri = format!("urn:big:{}", "a".repeat(64 * 1024));
+        // 80 nested selected MC block branches inside an inline hyperlink wrap (160 XML elements + outer shell < MAX_DEPTH).
+        let depth = 80;
+        let mut inner = String::from(r#"<q:p><q:r><q:t>Deep</q:t></q:r></q:p>"#);
+        for level in (0..depth).rev() {
+            let override_attr = if level == depth - 1 { format!(r#" xmlns:q="{W_NS}""#) } else { String::new() };
+            inner = format!(r#"<mc:AlternateContent><mc:Choice Requires="w14"{override_attr}>{inner}</mc:Choice></mc:AlternateContent>"#);
+        }
+        let doc = format!(
+            r#"{DOC_OPEN}<w:p><w:hyperlink><w:r><w:t {mc} xmlns:big="{big_uri}" xmlns:q="urn:outer">{inner}</w:t></w:r></w:hyperlink></w:p>{DOC_CLOSE}"#
+        );
+
+        // With a budget smaller than the 64 KiB declaration, budget charges and aborts before copying big_uri onto the moved run.
+        let mut tight = Budget::new(MAX_ADDED_NODES, 32 * 1024);
+        assert!(
+            normalize_xml_into_budget(doc.as_bytes(), &mut tight, MAX_PART, MAX_ATTRS_TOTAL).is_none(),
+            "tight budget must abort before copying oversized inherited namespace onto moved run"
+        );
+        assert!(tight.exhausted);
+
+        // With a roomy budget, the single moved run receives big_uri and the innermost q override (W_NS).
+        let mut roomy = Budget::new(MAX_ADDED_NODES, 256 * 1024);
+        let out = normalize_xml_into_budget(doc.as_bytes(), &mut roomy, MAX_PART, MAX_ATTRS_TOTAL)
+            .expect("roomy budget must flatten deeply nested MC block branch");
+        let _ = parse_strict_ns(&out);
+        let out_str = String::from_utf8(out).expect("utf-8");
+        assert!(out_str.contains(">Deep</q:t>"), "deeply nested text must survive: {out_str}");
+        assert!(out_str.contains(&format!(r#"xmlns:q="{W_NS}""#)), "innermost namespace override must win");
+        assert_eq!(out_str.matches(&big_uri).count(), 1, "large namespace must be materialized only on the moved run");
+    }
+
+    #[test]
+    fn mc_run_child_branch_repairs_nested_wrapped_text_and_keeps_plain_branch_intact() {
+        let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
+
+        // Selected Choice has wrapped `<w:t><w:r><w:t>X</w:t></w:r></w:t>` -> flattened into valid runs.
+        let wrapped = format!(
+            r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14" xmlns:q="{W_NS}"><q:t>Before<q:r><q:t>X</q:t></q:r>After</q:t><w:tab/><q:t>Tail</q:t></mc:Choice><mc:Fallback><w:t>FB</w:t></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let out = normalize_xml(wrapped.as_bytes()).expect("wrapped run-child MC must normalize");
+        let _ = parse_strict_ns(&out);
+        let out_str = String::from_utf8(out).expect("utf-8");
+        assert!(out_str.contains(">X</q:t>"), "inner wrapped text X must survive: {out_str}");
+        assert!(!out_str.contains("FB"), "unselected fallback must not leak: {out_str}");
+
+        // Selected Choice has only plain direct-text `<w:t>` -> preserves `<mc:AlternateContent>` wrapper.
+        let plain = format!(
+            r#"{DOC_OPEN}<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:t>Direct</w:t></mc:Choice><mc:Fallback><w:t>FB</w:t></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let plain_out = normalize_xml(plain.as_bytes()).expect("plain run-child MC must normalize");
+        let _ = parse_strict_ns(&plain_out);
+        let plain_str = String::from_utf8(plain_out).expect("utf-8");
+        assert!(
+            plain_str.contains("<mc:AlternateContent") && plain_str.contains("</mc:AlternateContent>"),
+            "direct-text run-child MC must keep wrapper: {plain_str}"
+        );
+    }
+
+    #[test]
+    fn flat_opc_aborts_when_unpacked_total_exceeds_max_total() {
+        // Shared package-level xmlns declarations (~8 KiB) hoisted onto each unchanged inline XML part,
+        // plus a duplicate-name part (which craft_docx::flat::store still charges against MAX_TOTAL),
+        // and a binaryData main story whose repair grows decoded bytes past max_total while keeping the
+        // serialized Flat OPC envelope far below MAX_XML_FILE and the story far below max_part.
+        let mut pkg_ns_decls = String::new();
+        for i in 0..160 {
+            pkg_ns_decls.push_str(&format!(r#" xmlns:ns{i:03}="urn:example:padding:{i:03}:0123456789abcdef""#));
+        }
+        let hoisted_per_xml_part = format!(r#" xmlns:w="{W_NS}""#).len() + pkg_ns_decls.len();
+
+        let rels_xml = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let unchanged_xml = "<item/>";
+        let unchanged_count = 4usize;
+
+        let rpr = format!(r#"<w:rPr><w:rStyle w:val="{}"/></w:rPr>"#, "R".repeat(256));
+        let story = format!(r#"{DOC_OPEN}<w:p><w:r>{rpr}<w:t>{}</w:t></w:r></w:p>{DOC_CLOSE}"#, "x<w:tab/>".repeat(6));
+        let fixed_story = normalize_xml(story.as_bytes()).expect("story normalizes");
+        assert!(fixed_story.len() > story.len(), "repair must grow decoded story bytes");
+        let story_b64 = base64::engine::general_purpose::STANDARD.encode(story.as_bytes());
+
+        let mut extra_parts = String::new();
+        for i in 0..unchanged_count {
+            extra_parts.push_str(&format!(
+                r#"<pkg:part pkg:name="/customXml/item{i}.xml" pkg:contentType="application/xml"><pkg:xmlData>{unchanged_xml}</pkg:xmlData></pkg:part>"#
+            ));
+        }
+        // Duplicate-name part: craft_docx::flat::store still counts its unpacked bytes in total.
+        extra_parts.push_str(&format!(
+            r#"<pkg:part pkg:name="/customXml/item0.xml" pkg:contentType="application/xml"><pkg:xmlData>{unchanged_xml}</pkg:xmlData></pkg:part>"#
+        ));
+
+        let flat = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}"{pkg_ns_decls}><pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml"><pkg:xmlData>{rels_xml}</pkg:xmlData></pkg:part>{extra_parts}<pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:binaryData>{story_b64}</pkg:binaryData></pkg:part></pkg:package>"#
+        );
+
+        let xml_parts_unpacked = (rels_xml.len() + hoisted_per_xml_part) + (unchanged_count + 1) * (unchanged_xml.len() + hoisted_per_xml_part);
+        let orig_unpacked_total = (xml_parts_unpacked + story.len()) as u64;
+        let repaired_unpacked_total = (xml_parts_unpacked + fixed_story.len()) as u64;
+        assert!(flat.len() < orig_unpacked_total as usize, "serialized envelope must be much smaller than unpacked total");
+        assert!(repaired_unpacked_total > orig_unpacked_total);
+
+        // Original fits max_total, repaired pushes unpacked total over max_total -> must keep original.
+        let tight_total = PackageLimits { max_total: orig_unpacked_total, ..PackageLimits::DEFAULT };
+        assert!(
+            normalize_flat_opc_with_limits(flat.as_bytes(), tight_total).is_none(),
+            "must refuse to publish Flat OPC repair when unpacked total exceeds max_total"
+        );
+
+        // Exact repaired unpacked total succeeds.
+        let exact_total = PackageLimits { max_total: repaired_unpacked_total, ..PackageLimits::DEFAULT };
+        assert!(normalize_flat_opc_with_limits(flat.as_bytes(), exact_total).is_some(), "exact repaired unpacked total must publish");
+
+        // Inline XML main story + unchanged binaryData part pushing unpacked total over max_total.
+        let blob = vec![b'B'; 4096];
+        let blob_b64 = base64::engine::general_purpose::STANDARD.encode(&blob);
+        let inline_story = format!(r#"<w:document><w:body><w:p><w:r>{rpr}<w:t>{}</w:t></w:r></w:p></w:body></w:document>"#, "x<w:tab/>".repeat(6));
+        let inline_flat = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}"{pkg_ns_decls}><pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml"><pkg:xmlData>{rels_xml}</pkg:xmlData></pkg:part><pkg:part pkg:name="/word/media/blob.bin" pkg:contentType="application/octet-stream"><pkg:binaryData>{blob_b64}</pkg:binaryData></pkg:part><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData>{inline_story}</pkg:xmlData></pkg:part></pkg:package>"#
+        );
+        let full_inline = normalize_flat_opc(inline_flat.as_bytes()).expect("default limits repair inline story");
+        let full_inline_str = String::from_utf8(full_inline).expect("utf-8");
+        let doc_tag = r#"pkg:name="/word/document.xml""#;
+        let doc_pos = full_inline_str.find(doc_tag).expect("doc part");
+        let xd_start = full_inline_str[doc_pos..].find("<pkg:xmlData>").expect("xmlData") + doc_pos + "<pkg:xmlData>".len();
+        let xd_end = full_inline_str[xd_start..].find("</pkg:xmlData>").expect("xmlData end") + xd_start;
+        let fixed_inline_story = &full_inline_str[xd_start..xd_end];
+        let inline_orig_total = ((rels_xml.len() + hoisted_per_xml_part) + blob.len() + (inline_story.len() + hoisted_per_xml_part)) as u64;
+        let inline_repaired_total = ((rels_xml.len() + hoisted_per_xml_part) + blob.len() + (fixed_inline_story.len() + hoisted_per_xml_part)) as u64;
+        assert!(inline_repaired_total > inline_orig_total);
+        assert!(
+            normalize_flat_opc_with_limits(inline_flat.as_bytes(), PackageLimits { max_total: inline_orig_total, ..PackageLimits::DEFAULT })
+                .is_none(),
+            "inline story growth pushing unpacked total over max_total must keep original"
+        );
+        assert!(
+            normalize_flat_opc_with_limits(inline_flat.as_bytes(), PackageLimits { max_total: inline_repaired_total, ..PackageLimits::DEFAULT })
+                .is_some(),
+            "exact inline unpacked total must publish"
+        );
+    }
+}
