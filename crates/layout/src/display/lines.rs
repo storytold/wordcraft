@@ -632,10 +632,15 @@ fn draw_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     }
 }
 
-/// The run's own font for formatting mark `ch` when that face carries the glyph; `None` falls back
-/// to the fixed mark face in [`render::draw_mark`].
+/// The run's own font for formatting mark `ch` when that face has a drawable outline for the
+/// glyph; `None` falls back to the fixed mark face in [`render::draw_mark`].
 fn mark_font(style: Option<&crate::para::StyleRun>, ch: char) -> Option<MarkFont> {
-    style.filter(|s| s.face.glyph_for(ch) != 0).map(|s| MarkFont { face: s.face, synth_bold: s.synth_bold, synth_italic: s.synth_italic })
+    style
+        .filter(|s| {
+            let gid = s.face.glyph_for(ch);
+            gid != 0 && !wordcraft_fonts::FontDb::global().outline(&s.face, gid).elements().is_empty()
+        })
+        .map(|s| MarkFont { face: s.face, synth_bold: s.synth_bold, synth_italic: s.synth_italic })
 }
 
 /// Advance width (points) of formatting mark `ch` at `size` in the face that draws it: `font` when

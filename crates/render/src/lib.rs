@@ -1021,9 +1021,12 @@ fn widened(path: &BezPath, d: f64) -> BezPath {
 
 fn draw_mark(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     let Draw::Mark { x, baseline, size, ch, color: mark, font } = it else { return };
-    // The mark's own font where it has the character (¶, · and → in their run's font, weight
-    // and slant), otherwise the fixed mark face.
-    let own = font.filter(|f| f.face.glyph_for(*ch) != 0);
+    // The mark's own font where it has a drawable outline for the character (¶, · and → in their
+    // run's font, weight and slant), otherwise the fixed mark face.
+    let own = font.filter(|f| {
+        let gid = f.face.glyph_for(*ch);
+        gid != 0 && !FontDb::global().outline(&f.face, gid).elements().is_empty()
+    });
     let (synth_bold, synth_italic) = own.map_or((false, false), |f| (f.synth_bold, f.synth_italic));
     let face = own.map_or_else(|| wordcraft_fonts::word::resolve("Source Sans 3", false, false).face, |f| f.face);
     let gid = face.glyph_for(*ch);
