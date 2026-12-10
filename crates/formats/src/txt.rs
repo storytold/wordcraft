@@ -17,16 +17,15 @@ const UTF32_LE_BOM: &[u8] = &[0xFF, 0xFE, 0x00, 0x00];
 const UTF32_BE_BOM: &[u8] = &[0x00, 0x00, 0xFE, 0xFF];
 
 fn utf32(b: &[u8], le: bool) -> String {
-    let units: Vec<char> = b
-        .as_chunks::<4>()
-        .0
+    let (units, tail) = b.as_chunks::<4>();
+    units
         .iter()
         .map(|c| {
             let u = if le { u32::from_le_bytes(*c) } else { u32::from_be_bytes(*c) };
             char::from_u32(u).unwrap_or('\u{FFFD}')
         })
-        .collect();
-    units.into_iter().collect()
+        .chain((!tail.is_empty()).then_some(char::REPLACEMENT_CHARACTER))
+        .collect()
 }
 
 fn decode_utf32_bom(b: &[u8]) -> Option<String> {
@@ -163,6 +162,19 @@ mod tests {
     use crate::model::{Cell, Fmt, Para};
     use wordcraft_doc::para::{COLUMN_BREAK, LINE_BREAK, PAGE_BREAK};
     use wordcraft_doc::{Block, CharProps, Paragraph, SectionProps, Table, para_block};
+
+    #[test]
+    fn utf32_marks_one_incomplete_trailing_unit() {
+        for (bom, label, scalar) in [(UTF32_LE_BOM, "utf-32le", 0x1f30d_u32.to_le_bytes()), (UTF32_BE_BOM, "utf-32be", 0x1f30d_u32.to_be_bytes())] {
+            let bytes = [bom, &scalar].concat();
+            assert_eq!(decode(&bytes), "🌍");
+            for len in 1..=3 {
+                let truncated = [bytes.as_slice(), &scalar[..len]].concat();
+                assert_eq!(decode(&truncated), "🌍�");
+                assert_eq!(decode_as(&truncated[4..], label).as_deref(), Some("🌍�"));
+            }
+        }
+    }
 
     #[test]
     fn test_utf32_bom_decode_and_sniffing() {
