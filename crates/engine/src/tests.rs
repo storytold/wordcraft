@@ -9414,10 +9414,7 @@ fn styles_modify_numeric_text_fill_tags_match_decoder_and_reject_unknown_fields(
     let samples = [
         TextFill::None,
         TextFill::Solid { color: Rgb(10, 20, 30), transparency: 15.0 },
-        TextFill::Gradient {
-            stops: vec![GradStop { pos: 0.0, color: Rgb(1, 2, 3), transparency: 5.0 }],
-            angle: 135.0,
-        },
+        TextFill::Gradient { stops: vec![GradStop { pos: 0.0, color: Rgb(1, 2, 3), transparency: 5.0 }], angle: 135.0 },
     ];
 
     let mut matched = Vec::new();
@@ -9444,7 +9441,8 @@ fn styles_modify_numeric_text_fill_tags_match_decoder_and_reject_unknown_fields(
         obj.insert("bogus".to_string(), json!(1));
         let mut s_err = s();
         let before = s_err.doc.styles.get("Heading1").unwrap().clone();
-        let err = s_err.run("styles.modify", &json!({"style": "Heading1", "chr": {"textEffects": {"fill": serde_json::Value::Object(obj)}}})).unwrap_err();
+        let err =
+            s_err.run("styles.modify", &json!({"style": "Heading1", "chr": {"textEffects": {"fill": serde_json::Value::Object(obj)}}})).unwrap_err();
         assert!(matches!(err, crate::CmdError::Params(ref detail) if detail.contains("unknown field") && detail.contains("bogus")), "{err:?}");
         assert_eq!(s_err.doc.styles.get("Heading1"), Some(&before));
     }

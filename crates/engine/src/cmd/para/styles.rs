@@ -535,9 +535,8 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
         samples
             .into_iter()
             .map(|sample| {
-                let (tag, keys) = sample
-                    .serialize(FieldOrderSer)
-                    .map_err(|e| serde::de::Error::custom(format!("failed to build TextFill schema: {e}")))?;
+                let (tag, keys) =
+                    sample.serialize(FieldOrderSer).map_err(|e| serde::de::Error::custom(format!("failed to build TextFill schema: {e}")))?;
                 if tag.is_empty() {
                     return Err(serde::de::Error::custom("failed to build TextFill schema: missing tag"));
                 }
