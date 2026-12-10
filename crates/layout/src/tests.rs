@@ -10460,6 +10460,41 @@ fn a_note_mark_after_a_two_segment_grapheme_keeps_the_grapheme_whole() {
     }
 }
 
+/// A word followed by two note marks: when only the first mark fits, the next line starts
+/// with the word's final letter and both marks rather than with the first mark alone.
+#[test]
+fn two_note_marks_after_a_word_stay_with_its_final_letter() {
+    for w in (10..300).map(|w| w as f32 / 2.0) {
+        let mut d = Document::from_text(&format!("ab tail {}", "tail ".repeat(20)));
+        d.format_range(&Pos::body(0, 0), &Pos::body(0, 2), &|c| c.size = Some(24.0)).unwrap();
+        d.last_section.page_w = d.last_section.margin_left + d.last_section.margin_right + w;
+        let mut footnote = |text: &str| {
+            d.add_part(
+                wordcraft_doc::PartKind::Footnote,
+                vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(text, Default::default()).styled("FootnoteText"))],
+            )
+        };
+        let (first, second) = (footnote("A short note."), footnote("Another short note."));
+        let noteref = |id| InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id, custom: String::new() };
+        d.insert_object(&Pos::body(0, 2), noteref(first), &Default::default()).unwrap();
+        let second_at = 2 + wordcraft_doc::para::OBJ.len_utf8();
+        d.insert_object(&Pos::body(0, second_at), noteref(second), &Default::default()).unwrap();
+        let l = lay(&d);
+        for (pi, pg) in l.pages.iter().enumerate() {
+            for it in &pg.items {
+                if let Placed::Lines { para, l0, l1, story: StoryRef::Body, path, .. } = it
+                    && path.0 == [0]
+                {
+                    for li in &para.lines[*l0..*l1] {
+                        assert_ne!(li.start, 2, "w={w}: a line on page {pi} starts with the first mark after 'ab'");
+                        assert_ne!(li.start, second_at, "w={w}: a line on page {pi} starts with the second mark after 'ab'");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// #4250: of two floats held back for page two, the one whose anchor comes back to page one stays
 /// there; the other is still drawn on page two.
 #[test]

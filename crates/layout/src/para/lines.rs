@@ -164,8 +164,14 @@ fn grapheme_start(pl: &ParaLayout, c0: usize, mut b: usize) -> usize {
 /// Whether cluster `b` carries a note mark. `notes` is sorted by cluster index, so this is a
 /// bounded lookup: an emergency split deep inside a long word must not rescan every reference.
 fn note_at(pl: &ParaLayout, b: usize) -> bool {
-    crate::work::steps(1);
-    pl.notes.binary_search_by_key(&b, |&(ci, _)| ci).is_ok()
+    // Counted per comparison, so the scaling test measures the lookup's work rather than its
+    // calls: a linear scan over the references would count a step per reference here.
+    pl.notes
+        .binary_search_by_key(&b, |&(ci, _)| {
+            crate::work::steps(1);
+            ci
+        })
+        .is_ok()
 }
 
 /// How far the text after a decimal tab has been looked at for its first '.' (see
@@ -1290,9 +1296,18 @@ impl Scan {
         // text cluster goes with it. Spaces, tabs and object anchors keep their breaks, so a
         // boundary of those never backs up here.
         if b > c0 && pl.clusters.get(b).is_some_and(|c| c.kind == ClKind::Text) && note_at(pl, b) {
+            // That mark may follow another: back up across preceding reference clusters and
+            // the markers between them, so they all stay with the word's final text cluster.
             let mut t = b;
-            while t > c0 && pl.clusters.get(t - 1).is_some_and(|c| c.kind == ClKind::Marker) {
-                t -= 1;
+            loop {
+                while t > c0 && pl.clusters.get(t - 1).is_some_and(|c| c.kind == ClKind::Marker) {
+                    t -= 1;
+                }
+                if t > c0 && pl.clusters.get(t - 1).is_some_and(|c| c.kind == ClKind::Text) && note_at(pl, t - 1) {
+                    t -= 1;
+                } else {
+                    break;
+                }
             }
             if t > c0 && pl.clusters.get(t - 1).is_some_and(|c| c.kind == ClKind::Text) {
                 // That cluster may be a grapheme's later drawing segment (a separately
