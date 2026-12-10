@@ -2238,10 +2238,6 @@ fn advance_run<'a>(runs: &[(usize, &'a CharProps)], idx: &mut usize, acc: &mut u
     runs.get(*idx).or_else(|| runs.last()).map(|&(_, p)| p).unwrap_or(base)
 }
 
-fn strip_char_props(c: &CharProps) -> CharProps {
-    CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
-}
-
 /// The props of an output token: those of the source run it came from, or — never expected, since
 /// [`tokens`] and [`lcs_ops`] consume both sides in step — the given fallback. A miss is loud.
 fn output_props(side: &mut SideProps<'_>, t: Option<&Tok<'_>>, fallback: &CharProps) -> CharProps {
