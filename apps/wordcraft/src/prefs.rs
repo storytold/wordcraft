@@ -165,13 +165,11 @@ pub fn user_font_refresh(catalog: std::sync::Arc<Catalog>, wake: impl Fn() + Clo
 }
 
 #[cfg(test)]
+mod test_fonts;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    const USER_FONTS: [(&str, &str, &[u8]); 2] = [
-        ("WC9554 Local TrueType", "WC9554LocalTrueType-Regular.ttf", include_bytes!("../testdata/local-fonts/WC9554LocalTrueType-Regular.ttf")),
-        ("WC9554 Local OpenType", "WC9554LocalOpenType-Regular.otf", include_bytes!("../testdata/local-fonts/WC9554LocalOpenType-Regular.otf")),
-    ];
 
     #[test]
     fn desktop_picker_catalog_follows_the_private_font_store() {
@@ -183,7 +181,9 @@ mod tests {
         let font_dir = profile.path().join("fonts");
         let db = FontDb::with_font_dirs(Vec::new());
         let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/JetBrainsMono-Regular.ttf");
-        let (_, file, bytes) = USER_FONTS[0];
+        let generated = test_fonts::user_fonts();
+        let user_fonts = generated.each_ref().map(|(family, file, bytes)| (*family, *file, bytes.as_slice()));
+        let (_, file, bytes) = user_fonts[0];
         std::fs::write(other_profile.path().join(file), bytes).unwrap();
         let catalog = Arc::new(Catalog::of_files(vec![bundled]));
         load_user_fonts_in(font_dir.clone(), &db, &catalog);
@@ -193,7 +193,7 @@ mod tests {
         let refresh = user_font_refresh(catalog.clone(), move || {
             let _ = woke.send(());
         });
-        for (family, file, bytes) in USER_FONTS {
+        for (family, file, bytes) in user_fonts {
             assert_eq!(catalog.family(family), None, "only the selected profile is scanned");
             let installed = db.install_font(file, bytes).unwrap();
             assert_eq!(installed.font.path.as_deref(), Some(font_dir.join(file).as_path()));
@@ -214,7 +214,7 @@ mod tests {
         let refresh = user_font_refresh(restarted_catalog.clone(), move || {
             let _ = woke.send(());
         });
-        for (family, file, _) in USER_FONTS {
+        for (family, file, _) in user_fonts {
             assert_eq!(restarted_catalog.family(family).as_deref(), Some(family), "available on first lookup after restart");
             assert_eq!(restarted_db.remove_user_font(family).unwrap().len(), 1);
             assert!(!font_dir.join(file).exists());
@@ -253,9 +253,8 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         let fonts = profile.path().join("fonts");
         std::fs::create_dir(&fonts).unwrap();
-        let (seed_family, seed_file, seed_bytes) = USER_FONTS[0];
+        let [(seed_family, seed_file, seed_bytes), (family, file, bytes)] = test_fonts::user_fonts();
         std::fs::write(fonts.join(seed_file), seed_bytes).unwrap();
-        let (family, file, bytes) = USER_FONTS[1];
         let input = profile.path().join(file);
         std::fs::write(&input, bytes).unwrap();
 
