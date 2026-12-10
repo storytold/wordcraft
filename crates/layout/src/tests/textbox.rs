@@ -12,6 +12,11 @@ fn lay(doc: &Document) -> DocLayout {
 
 /// A text box `w` × `h` showing `text`, inline at the end of body paragraph `para`; its story id.
 fn text_box(d: &mut Document, para: usize, text: &str, w: f32, h: f32, body: TextBody) -> u32 {
+    text_box_with(d, para, text, w, h, body, Default::default())
+}
+
+/// [`text_box`] placed as `float` says.
+fn text_box_with(d: &mut Document, para: usize, text: &str, w: f32, h: f32, body: TextBody, float: wordcraft_doc::para::Float) -> u32 {
     let id = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text(text, Default::default()))]);
     if let Some(p) = d.parts.get_mut(&id) {
         p.body = body;
@@ -23,7 +28,7 @@ fn text_box(d: &mut Document, para: usize, text: &str, w: f32, h: f32, body: Tex
         fill: None,
         stroke: None,
         stroke_width: 1.0,
-        float: Default::default(),
+        float,
         story: Some(id),
         effects: Default::default(),
         freeform: None,
@@ -50,8 +55,23 @@ fn frame_of(l: &DocLayout, id: u32) -> Rect {
     l.find_object(0, |o| o.text_box == Some(id)).unwrap().rect
 }
 
+/// The frame of the first box of a chain showing story `id` on page `page`: the topmost, then the
+/// leftmost (the boxes after it show the same story).
+fn first_frame(l: &DocLayout, page: usize, id: u32) -> Rect {
+    let mut frames: Vec<Rect> = l.pages[page]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Object { rect, text_box: Some(s), .. } if *s == id => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    frames.sort_by(|a, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).unwrap());
+    frames[0]
+}
 #[test]
 fn align_text_and_text_direction_place_the_text_in_the_box() {
+    crate::test_fonts();
     let at = |body: TextBody| {
         let mut d = Document::from_text("x");
         let id = text_box(&mut d, 0, "Hi", 144.0, 144.0, body);
@@ -82,6 +102,7 @@ fn align_text_and_text_direction_place_the_text_in_the_box() {
 
 #[test]
 fn linked_boxes_continue_the_text() {
+    crate::test_fonts();
     let mut d = Document::from_text("one\ntwo");
     let text = "Words that run on well past the first little box. ".repeat(6);
     let a = text_box(&mut d, 0, &text, 144.0, 48.0, TextBody::default());
@@ -118,8 +139,32 @@ fn linked_boxes_continue_the_text() {
     assert_eq!(Some(total), all);
 }
 
+/// #6770: a linked box sized as a share of the page or a margin takes its share of the chain's
+/// text at the size it is drawn, as a box drawn that size by its own width does.
+#[test]
+fn a_linked_box_sized_by_a_share_splits_the_text_at_its_drawn_size() {
+    use wordcraft_doc::para::{Float, RelSize, SizeFrom};
+    crate::test_fonts();
+    let text = "Words that run on well past the first little box. ".repeat(12);
+    let chain = |rel: bool| {
+        let mut d = Document::from_text("one\ntwo");
+        let w = if rel { 72.0 } else { d.last_section.text_width() };
+        let rel_w = rel.then_some(RelSize { from: SizeFrom::Margin, pct: 100_000 });
+        let a = text_box_with(&mut d, 0, &text, w, 60.0, TextBody::default(), Float { rel_w, ..super::page_float(72.0, 72.0) });
+        let b = text_box_with(&mut d, 1, "", 144.0, 400.0, TextBody::default(), super::page_float(72.0, 300.0));
+        d.parts.get_mut(&a).unwrap().body.next = Some(b);
+        let l = lay(&d);
+        // The lines both boxes show: fewer when the first box takes more of the text.
+        (first_frame(&l, 0, a).w, lines(&l, a).iter().map(|(.., l0, l1)| l1 - l0).sum::<usize>())
+    };
+    let (drawn_w, drawn) = chain(true);
+    let (own_w, own) = chain(false);
+    assert!((drawn_w - own_w).abs() < 0.01, "{drawn_w} {own_w}");
+    assert_eq!(drawn, own, "the first box takes the text that fits the width it is drawn at");
+}
 #[test]
 fn hostile_link_chains_stay_bounded() {
+    crate::test_fonts();
     // Boxes linking in a circle show their own text; a box linking to itself too.
     let mut d = Document::from_text("one\ntwo\nthree");
     let a = text_box(&mut d, 0, "A", 72.0, 36.0, TextBody::default());
@@ -137,6 +182,7 @@ fn hostile_link_chains_stay_bounded() {
 
 #[test]
 fn own_margins_and_resize_to_fit_keep_the_text_in_view() {
+    crate::test_fonts();
     // #743: a cover page's two-line box with no margins (`lIns="0"`…) is just tall enough for
     // its text; with Word's default margins its second line would be cut.
     let two = |h: f32, body: TextBody| {
@@ -293,5 +339,217 @@ fn inline_box_that_resizes_to_fit_takes_its_texts_height() {
 }
 
 /// Filler paragraphs before the box in [`inline_box_that_resizes_to_fit_takes_its_texts_height`]:
-/// enough that a 10 cm box no longer leaves room for the page break on the first page.
-const FILLER: usize = 22;
+/// enough that a 10 cm box no longer leaves room for the page break on the first page, while the
+/// box fitted to its three lines does (a paragraph of only a page break that doesn't fit goes to
+/// the next page, as in Word).
+const FILLER: usize = 20;
+
+/// A floating box that resizes to fit its text takes its text's height too, both where it is
+/// drawn and the room the text beside it wraps around (an OpenDocument frame without a height).
+#[test]
+fn floating_box_that_resizes_to_fit_takes_its_texts_height() {
+    use wordcraft_doc::para::{Float, Wrap};
+    let rect = |auto_fit: bool, h: f32| {
+        let mut d = Document::from_text("Beside the box the text runs on and on and on.");
+        let id = text_box(&mut d, 0, "Inside", 144.0, h, TextBody { auto_fit, ..Default::default() });
+        if let Some(Block::Para(p)) = d.body.get_mut(0).map(std::sync::Arc::make_mut)
+            && let Some(InlineObject::Shape { float, .. }) = p.objects.first_mut()
+        {
+            *float = Float { wrap: Wrap::Square, ..Default::default() };
+        }
+        frame_of(&lay(&d), id)
+    };
+    let fixed = rect(false, 1.0);
+    assert!(fixed.h < 2.0, "a box that keeps its height: {fixed:?}");
+    let grown = rect(true, 1.0);
+    assert!(grown.h > 15.0 && grown.h < 30.0, "one line and the margins: {grown:?}");
+    let shrunk = rect(true, 300.0);
+    assert!((shrunk.h - grown.h).abs() < 0.5, "{shrunk:?} {grown:?}");
+}
+
+/// #4250: on a later page of its paragraph, a floating box that resizes to fit its text takes its
+/// text's height too.
+#[test]
+fn a_floating_box_on_a_later_page_of_its_paragraph_fits_its_text() {
+    let mut d = Document::from_text(&"The quick brown fox jumps over the lazy dog. ".repeat(400));
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, ..Default::default() };
+    let id = text_box_with(&mut d, 0, "Inside", 144.0, 1.0, TextBody { auto_fit: true, ..Default::default() }, float);
+    let l = lay(&d);
+    assert!(l.pages.len() >= 3, "pages {}", l.pages.len());
+    let hit = l.find_object(0, |o| o.text_box == Some(id)).unwrap();
+    assert!(hit.page > 0, "drawn on the page of its anchor");
+    assert!(hit.rect.h > 15.0 && hit.rect.h < 30.0, "one line and the margins: {:?}", hit.rect);
+}
+
+#[test]
+fn a_turned_linked_box_turns_only_its_own_lines() {
+    // Linked boxes show the first box's story; turning the second box turns the lines it shows,
+    // not the ones the first box shows (on screen and drawn item by item, as PDF export draws).
+    let mut d = Document::from_text("one\ntwo");
+    let text = "Words that run on well past the first little box. ".repeat(6);
+    let a = text_box(&mut d, 0, &text, 144.0, 48.0, TextBody::default());
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, x: 20.0, y: 300.0, rot: 30.0, ..Default::default() };
+    let b = text_box_with(&mut d, 1, "", 144.0, 400.0, TextBody::default(), float);
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    let l = lay(&d);
+    // (Words drawn turned, words drawn upright.)
+    let turned_texts = |draws: &[display::Draw]| -> (bool, bool) {
+        let mut inside = String::new();
+        let mut outside = String::new();
+        for x in draws {
+            match x {
+                display::Draw::Rotated { items, .. } => items.iter().for_each(|g| {
+                    if let display::Draw::Glyphs { text, .. } = g {
+                        inside.push_str(text)
+                    }
+                }),
+                display::Draw::Glyphs { text, .. } => outside.push_str(text),
+                _ => {}
+            }
+        }
+        (inside.contains("Words"), outside.contains("Words"))
+    };
+    let page = display::page_display(&d, &l.pages[0], &display::DisplayOptions::default());
+    assert_eq!(turned_texts(&page), (true, true), "the first box's lines stay upright, the second's turn");
+    let shown = display::ItemDisplay::new(&d, &l.pages[0]);
+    let items: Vec<display::Draw> = l.pages[0].items.iter().flat_map(|it| shown.draws(it, &Default::default())).collect();
+    assert_eq!(turned_texts(&items), (true, true));
+}
+
+#[test]
+fn a_clipped_line_in_a_turned_box_is_drawn_once_turned_and_clipped() {
+    // Lines in a cell cut off at its edge (an exact-height row) inside a turned text box: drawn
+    // once, clipped, inside the box's turn (it was drawn upright and clipped, and again turned).
+    let mut d = Document::from_text("one");
+    let text = "Words in the box.";
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, x: 20.0, y: 100.0, rot: 30.0, ..Default::default() };
+    let b = text_box_with(&mut d, 0, text, 144.0, 200.0, TextBody::default(), float);
+    let l = lay(&d);
+    let mut page = l.pages[0].clone();
+    let in_box: Vec<usize> = page
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| matches!(it, Placed::Lines { story: StoryRef::Part(s), .. } if *s == b))
+        .map(|(i, _)| i)
+        .collect();
+    // Its lines taken as ones in a clipped cell (table 5, row 0, cell 0).
+    let Some(Placed::Lines { path, .. }) = in_box.first().and_then(|&i| page.items.get_mut(i)) else { panic!("the box has no lines") };
+    *path = wordcraft_doc::Path(vec![5, 0, 0, 0]);
+    let rect = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+    page.items.push(Placed::Cell {
+        rect,
+        covered: false,
+        table: wordcraft_doc::Path(vec![5]),
+        row: 0,
+        cell: 0,
+        story: StoryRef::Part(b),
+        clip: true,
+    });
+    let draws = display::page_display(&d, &page, &display::DisplayOptions::default());
+    let upright_clips = draws.iter().filter(|x| matches!(x, display::Draw::Clip { .. })).count();
+    let turned_clips: usize = draws
+        .iter()
+        .map(|x| match x {
+            display::Draw::Rotated { items, .. } => items.iter().filter(|g| matches!(g, display::Draw::Clip { .. })).count(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!((upright_clips, turned_clips), (0, 1));
+}
+
+/// #6770: a text box that resizes to fit its text, its width a share of the page or a margin, is as
+/// tall as its text at the width it is drawn at.
+#[test]
+fn a_fitted_box_sized_by_a_share_fits_its_text_at_its_drawn_width() {
+    use wordcraft_doc::para::{Float, RelSize, SizeFrom};
+    crate::test_fonts();
+    let text = "Words that run on well past a narrow box. ".repeat(6);
+    let fitted = |rel: bool| {
+        let mut d = Document::from_text("one");
+        let w = if rel { 72.0 } else { d.last_section.text_width() };
+        let rel_w = rel.then_some(RelSize { from: SizeFrom::Margin, pct: 100_000 });
+        let body = TextBody { auto_fit: true, ..Default::default() };
+        let id = text_box_with(&mut d, 0, &text, w, 20.0, body, Float { rel_w, ..super::page_float(72.0, 72.0) });
+        let r = frame_of(&lay(&d), id);
+        (r.w, r.h)
+    };
+    let (drawn, own) = (fitted(true), fitted(false));
+    assert!((drawn.0 - own.0).abs() < 0.01 && (drawn.1 - own.1).abs() < 0.01, "{drawn:?}, not {own:?}");
+}
+
+/// #6770: a linked box in line with text keeps its own size whatever share of the page or a margin
+/// it holds: it is drawn at that size, and its part of the text is split there.
+#[test]
+fn an_inline_linked_box_splits_the_text_at_its_own_size() {
+    use wordcraft_doc::para::{Float, RelSize, SizeFrom};
+    crate::test_fonts();
+    let text = "Words that run on well past the first little box. ".repeat(12);
+    let chain = |rel: bool| {
+        let mut d = Document::from_text("one\ntwo");
+        let rel_w = rel.then_some(RelSize { from: SizeFrom::Margin, pct: 100_000 });
+        let a = text_box_with(&mut d, 0, &text, 72.0, 60.0, TextBody::default(), Float { rel_w, ..Default::default() });
+        let b = text_box_with(&mut d, 1, "", 144.0, 400.0, TextBody::default(), super::page_float(72.0, 300.0));
+        d.parts.get_mut(&a).unwrap().body.next = Some(b);
+        let l = lay(&d);
+        (first_frame(&l, 0, a).w, lines(&l, a).iter().map(|(.., l0, l1)| l1 - l0).sum::<usize>())
+    };
+    let (shared_w, shared) = chain(true);
+    assert!((shared_w - 72.0).abs() < 0.01, "{shared_w}");
+    assert_eq!(shared, chain(false).1);
+}
+
+/// #6770: a linked box on an even page, sized as a share of the inside margin, takes its part of
+/// the text at its size there: with a left margin of 90 pt and a right one of 54, the inside one
+/// is 90 pt on page 2 (54 on an odd page).
+#[test]
+fn a_linked_box_on_an_even_page_splits_the_text_at_its_size_there() {
+    use wordcraft_doc::para::{Float, RelSize, SizeFrom};
+    crate::test_fonts();
+    let text = "Words that run on well past the first little box. ".repeat(12);
+    let chain = |rel: bool| {
+        let mut d = Document::from_text("one\ntwo\nthree");
+        d.last_section.margin_left = 90.0;
+        d.last_section.margin_right = 54.0;
+        d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+        let w = if rel { 20.0 } else { 90.0 };
+        let rel_w = rel.then_some(RelSize { from: SizeFrom::InsideMargin, pct: 100_000 });
+        let a = text_box_with(&mut d, 1, &text, w, 200.0, TextBody::default(), Float { rel_w, ..super::page_float(0.0, 72.0) });
+        let b = text_box_with(&mut d, 2, "", 144.0, 400.0, TextBody::default(), super::page_float(200.0, 300.0));
+        d.parts.get_mut(&a).unwrap().body.next = Some(b);
+        let l = lay(&d);
+        let w = first_frame(&l, 1, a).w;
+        let shown: usize = l.pages[1]
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Lines { story: StoryRef::Part(s), l0, l1, .. } if *s == a => Some(l1 - l0),
+                _ => None,
+            })
+            .sum();
+        (w, shown)
+    };
+    let (drawn_w, drawn) = chain(true);
+    let (own_w, own) = chain(false);
+    assert_eq!(drawn_w, own_w, "drawn 90 pt wide on page 2");
+    assert!(drawn > 0);
+    assert_eq!(drawn, own, "the first box takes the text that fits it on page 2");
+}
+
+/// #6770 review: a text box that fits its text keeps the height of its text whatever share of a
+/// height it holds (Word for Windows: five lines 120.95 pt high where half the margin is 346.9 pt).
+#[test]
+fn a_fitted_box_keeps_its_text_height_over_a_share_of_a_height() {
+    use wordcraft_doc::para::{Float, RelSize, SizeFrom};
+    crate::test_fonts();
+    let text = "Words that run on well past a narrow box. ".repeat(3);
+    let fitted = |rel: bool| {
+        let mut d = Document::from_text("one");
+        let rel_h = rel.then_some(RelSize { from: SizeFrom::Margin, pct: 50_000 });
+        let body = TextBody { auto_fit: true, ..Default::default() };
+        let id = text_box_with(&mut d, 0, &text, 144.0, 20.0, body, Float { rel_h, ..super::page_float(72.0, 72.0) });
+        frame_of(&lay(&d), id).h
+    };
+    let (shared, own) = (fitted(true), fitted(false));
+    assert!((shared - own).abs() < 0.01 && own < 200.0, "{shared}, not {own}");
+}
