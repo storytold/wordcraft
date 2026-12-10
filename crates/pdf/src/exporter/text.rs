@@ -251,15 +251,15 @@ impl Exporter<'_> {
         if ![x0, x1, y0, y1].iter().all(|v| ok(*v)) || x0 >= x1 || y0 >= y1 {
             return;
         }
-        let (x0, y0, x1, y1) = if let Some(frame) = turn {
-            let Some(rect) = frame.project_link(kurbo::Rect::new(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1))) else { return };
+        let (x0, y0, x1, y1, quad) = if let Some(frame) = turn {
+            let Some((rect, quad)) = frame.project_link(kurbo::Rect::new(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1))) else { return };
             let [x0, y0, x1, y1] = [rect.x0, rect.y0, rect.x1, rect.y1].map(|v| v as f32);
             if ![x0, y0, x1, y1].into_iter().all(ok) || x0 >= x1 || y0 >= y1 {
                 return;
             }
-            (x0, y0, x1, y1)
+            (x0, y0, x1, y1, quad)
         } else {
-            (x0, y0, x1, y1)
+            (x0, y0, x1, y1, None)
         };
         if self.link_target(link).is_none() {
             return;
@@ -279,7 +279,17 @@ impl Exporter<'_> {
             return;
         }
         if self.links.len() < 10_000 {
-            self.links.push(super::LinkRect { x0, y0, x1, y1, target: link.to_string(), merge_horizontal: turn.is_none(), tag: None, at: self.at });
+            self.links.push(super::LinkRect {
+                x0,
+                y0,
+                x1,
+                y1,
+                quad,
+                target: link.to_string(),
+                merge_horizontal: turn.is_none(),
+                tag: None,
+                at: self.at,
+            });
             self.last_link = Some(self.links.len() - 1);
         }
     }

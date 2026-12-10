@@ -35,6 +35,7 @@ pub(crate) struct LinkRect {
     pub(crate) y0: f32,
     pub(crate) x1: f32,
     pub(crate) y1: f32,
+    pub(crate) quad: Option<krilla::geom::Quadrilateral>,
     pub(crate) target: String,
     /// Adjacent horizontal text can share a rectangle. Pictures and turned runs keep their own.
     pub(crate) merge_horizontal: bool,

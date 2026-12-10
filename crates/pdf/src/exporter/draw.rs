@@ -37,7 +37,7 @@ impl<'a> TextFrame<'a> {
         Self { transform: self.transform * kurbo::Affine::new(matrix.map(f64::from)), ..self }
     }
 
-    pub(super) fn project_link(self, mut rect: kurbo::Rect) -> Option<kurbo::Rect> {
+    pub(super) fn project_link(self, mut rect: kurbo::Rect) -> Option<(kurbo::Rect, Option<krilla::geom::Quadrilateral>)> {
         // In the glyphs' frame a cell's clip follows the same surrounding rotation as its text.
         // Intersect before taking the page bounding box, so a rotated box cannot restore hidden text.
         let to_text = self.transform.inverse();
@@ -49,7 +49,23 @@ impl<'a> TextFrame<'a> {
             }
             clip = active.parent;
         }
-        Some(self.transform.transform_rect_bbox(rect))
+        let [a, b, c, d, ..] = self.transform.as_coeffs();
+        // A right-angle rotation from the display list can carry f32 trigonometric roundoff.
+        let axis_aligned = b.abs().max(c.abs()) < 1e-6 || a.abs().max(d.abs()) < 1e-6;
+        let quad = (!axis_aligned).then(|| {
+            // Preserve the clipped rectangle's four corners so a neighboring diagonal link
+            // cannot claim the empty area of its bounding box. Krilla maps these to PDF space.
+            let mut corners = [(rect.x0, rect.y1), (rect.x1, rect.y1), (rect.x1, rect.y0), (rect.x0, rect.y0)];
+            if self.transform.determinant() < 0.0 {
+                corners.swap(0, 1);
+                corners.swap(2, 3);
+            }
+            krilla::geom::Quadrilateral(corners.map(|corner| {
+                let p = self.transform * kurbo::Point::from(corner);
+                krilla::geom::Point::from_xy(p.x as f32, p.y as f32)
+            }))
+        });
+        Some((self.transform.transform_rect_bbox(rect), quad))
     }
 }
 

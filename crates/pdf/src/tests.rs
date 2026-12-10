@@ -1396,12 +1396,11 @@ mod turned_cell_link_bounds {
         }
     }
 
-    #[test]
-    fn turned_link_in_a_rotated_text_box_owns_its_marked_text() {
+    fn in_rotated_text_box(table: Table, degrees: f32, flip_h: bool) -> Document {
         use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
 
         let mut doc = Document::new();
-        let part = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![Arc::new(Block::Table(table("Read inside", 100.0, false, 120.0)))]);
+        let part = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![Arc::new(Block::Table(table))]);
         let textbox = InlineObject::Shape {
             kind: ShapeKind::TextBox,
             w: 180.0,
@@ -1409,7 +1408,16 @@ mod turned_cell_link_bounds {
             fill: None,
             stroke: None,
             stroke_width: 0.0,
-            float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 125.0, y: 170.0, rot: 30.0, ..Default::default() },
+            float: Float {
+                wrap: Wrap::InFrontOfText,
+                h_rel: Anchor::Page,
+                v_rel: Anchor::Page,
+                x: 125.0,
+                y: 170.0,
+                rot: degrees,
+                flip_h,
+                ..Default::default()
+            },
             story: Some(part),
             freeform: None,
             effects: Default::default(),
@@ -1418,6 +1426,12 @@ mod turned_cell_link_bounds {
         let mut anchor = Paragraph::with_text("Anchor", CharProps::default());
         anchor.insert_object(0, textbox, &CharProps::default()).unwrap();
         doc.body = vec![para_block(anchor)];
+        doc
+    }
+
+    #[test]
+    fn turned_link_in_a_rotated_text_box_owns_its_marked_text() {
+        let doc = in_rotated_text_box(table("Read inside", 100.0, false, 120.0), 30.0, false);
         let opts = PdfOptions { tagged: true, ..Default::default() };
         let lay = layout(&doc, &mut LayoutCache::new(), &opts.layout_options());
         let page = &lay.pages[0];
@@ -1456,6 +1470,57 @@ mod turned_cell_link_bounds {
         assert!(children.iter().any(|k| matches!(k, Object::Number(_))), "the link must contain the text's marked content");
         assert!(children.iter().any(|k| matches!(k, Object::Dict(obj) if obj.get::<Dict>(b"Obj").and_then(|o| o.obj_id()) == link.obj_id())));
         assert_eq!(group.get::<Dict>(b"P").unwrap().get::<Name>(b"S").unwrap().as_ref(), b"P");
+    }
+
+    #[test]
+    fn adjacent_turned_links_use_separate_hit_quads_when_rotated() {
+        use hayro_syntax::object::String as PdfString;
+
+        const NEIGHBOR: &str = "https://example.invalid/neighbor";
+        let props = |target: &str| CharProps { size: Some(12.0), font: Some("Arial".into()), link: Some(target.into()), ..Default::default() };
+        let mut text = Paragraph::with_text("A", props(URL));
+        text.insert_text(text.len(), "B", &props(NEIGHBOR)).unwrap();
+        let mut table = table("", 100.0, false, 120.0);
+        table.rows[0].cells[0].blocks = vec![para_block(text)];
+
+        let contains = |[x0, y0, x1, y1]: [f32; 4], [x, y]: [f32; 2]| x0 < x && x < x1 && y0 < y && y < y1;
+        let inside_quad = |quad: [[f32; 2]; 4], [x, y]: [f32; 2]| {
+            let sides = std::array::from_fn::<_, 4, _>(|i| {
+                let [x0, y0] = quad[i];
+                let [x1, y1] = quad[(i + 1) % 4];
+                (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0)
+            });
+            sides.iter().all(|&n| n > 0.0)
+        };
+        for (angle, flip_h) in [(0.0, false), (90.0, false), (45.0, false), (45.0, true)] {
+            let doc = in_rotated_text_box(table.clone(), angle, flip_h);
+            for tagged in [false, true] {
+                let pdf = Pdf::new(export(&doc, &PdfOptions { tagged, ..Default::default() }).unwrap()).unwrap();
+                let annots = pdf.pages()[0].raw().get::<Array>(b"Annots").unwrap();
+                let [first, second] = annots.iter::<Dict>().collect::<Vec<_>>().try_into().expect("two links");
+                let links = [first, second];
+                let bounds = links.each_ref().map(|a| a.get::<Array>(b"Rect").unwrap().iter::<f32>().collect::<Vec<_>>().try_into().unwrap());
+                let quads = links.each_ref().map(|a| {
+                    a.get::<Array>(b"QuadPoints").map(|q| {
+                        let [a, b, c, d, e, f, g, h]: [f32; 8] = q.iter::<f32>().collect::<Vec<_>>().try_into().expect("one quadrilateral");
+                        [[a, b], [c, d], [e, f], [g, h]]
+                    })
+                });
+                for (i, target) in [URL, NEIGHBOR].into_iter().enumerate() {
+                    let uri = links[i].get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
+                    assert_eq!(uri.as_ref(), target.as_bytes());
+                    let [x0, y0, x1, y1] = bounds[i];
+                    let center = [(x0 + x1) * 0.5, (y0 + y1) * 0.5];
+                    assert_eq!(contains(bounds[1 - i], center), angle == 45.0);
+                    if angle == 45.0 {
+                        assert!(inside_quad(quads[i].expect("diagonal hit quad"), center));
+                        assert!(!inside_quad(quads[1 - i].expect("neighbor hit quad"), center));
+                    } else {
+                        assert!(quads[i].is_none(), "right-angle text needs only a rectangle");
+                    }
+                }
+            }
+        }
     }
 }
 
