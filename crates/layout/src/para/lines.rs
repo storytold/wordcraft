@@ -132,6 +132,11 @@ struct Scan {
     line_carry: Option<f32>,
     /// Where a tab that ran behind a float went.
     behind_float: Option<f32>,
+    /// Where the backscan across preceding reference clusters stopped
+    /// ([`Scan::break_long_word`]), by the cluster it started from: one line's declined wraps
+    /// start at consecutive marks of a chain, so each later scan reuses the earlier walk
+    /// instead of rescanning the chain back to the word.
+    note_chain: std::collections::HashMap<usize, usize>,
 }
 
 /// Whether anything but markers (a bookmark, say) is among the clusters `c0..j`: an empty line
@@ -409,6 +414,7 @@ impl<'e> Breaker<'e> {
             skip: false,
             line_carry,
             behind_float: None,
+            note_chain: std::collections::HashMap::new(),
         }
     }
 
@@ -1298,16 +1304,30 @@ impl Scan {
         if b > c0 && pl.clusters.get(b).is_some_and(|c| c.kind == ClKind::Text) && note_at(pl, b) {
             // That mark may follow another: back up across preceding reference clusters and
             // the markers between them, so they all stay with the word's final text cluster.
+            // Each position the walk passes is memoized: the walk only moves down and stops
+            // the same way from the same cluster on this line, so a later declined wrap at
+            // another mark of the chain reuses it instead of rescanning back to the word.
             let mut t = b;
+            let mut walked = Vec::new();
             loop {
+                if let Some(&s) = self.note_chain.get(&t) {
+                    t = s;
+                    break;
+                }
+                walked.push(t);
                 while t > c0 && pl.clusters.get(t - 1).is_some_and(|c| c.kind == ClKind::Marker) {
+                    crate::work::steps(1);
                     t -= 1;
                 }
+                crate::work::steps(1);
                 if t > c0 && pl.clusters.get(t - 1).is_some_and(|c| c.kind == ClKind::Text) && note_at(pl, t - 1) {
                     t -= 1;
                 } else {
                     break;
                 }
+            }
+            for k in walked {
+                self.note_chain.insert(k, t);
             }
             if t > c0 && pl.clusters.get(t - 1).is_some_and(|c| c.kind == ClKind::Text) {
                 // That cluster may be a grapheme's later drawing segment (a separately

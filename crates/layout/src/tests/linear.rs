@@ -573,3 +573,34 @@ fn emergency_wrap_note_lookup_takes_linear_time() {
     assert!(p.lines.len() > 1, "the word emergency-wraps");
     assert_layout_linear("emergency note-mark lookup", 200, long_word_with_hidden_note_refs, &opts);
 }
+
+/// One letter followed by `n` visible footnote references, on a line the letter fits but
+/// the letter and its first reference do not: every declined wrap backs up across the
+/// reference chain to the letter, so without memoizing the chain each reference retraces
+/// the whole chain. The references share the one note; what it says doesn't matter to
+/// the glue walk.
+fn letter_with_visible_note_refs(n: usize) -> Document {
+    let mut d = Document::from_text("I");
+    d.format_range(&Pos::body(0, 0), &Pos::body(0, 1), &|c| c.size = Some(72.0)).unwrap();
+    d.last_section.page_w = d.last_section.margin_left + d.last_section.margin_right + 30.0;
+    let short = d.add_part(
+        wordcraft_doc::PartKind::Footnote,
+        vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("A short note.", Default::default()).styled("FootnoteText"))],
+    );
+    for _ in 0..n {
+        let noteref = InlineObject::NoteRef { kind: NoteKind::Footnote, id: short, custom: String::new() };
+        d.insert_object(&Pos::body(0, 1), noteref, &CharProps::default()).unwrap();
+    }
+    d
+}
+
+/// Declining a wrap at a note mark rescanned the reference chain back to the word, so one
+/// letter with many visible references retraced the chain once per reference.
+#[test]
+fn declined_note_mark_wraps_take_linear_time() {
+    let opts = LayoutOptions::default();
+    let l = lay(&letter_with_visible_note_refs(10), &opts);
+    let Some(p) = first_para(&l) else { panic!("no paragraph") };
+    assert_eq!(p.lines.len(), 1, "the letter and its marks share the one line");
+    assert_layout_linear("declined note-mark wraps", 200, letter_with_visible_note_refs, &opts);
+}
