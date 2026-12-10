@@ -309,6 +309,9 @@ fn mode(s: &mut Session, m: ViewMode, read: bool) -> CmdResult {
     }
     s.view.mode = m;
     s.view.read_mode = read;
+    if read || !matches!(m, ViewMode::Draft | ViewMode::Outline) {
+        s.view.notes_pane = false;
+    }
     s.relayout();
     Ok(json!({"mode": m, "readMode": read}))
 }
