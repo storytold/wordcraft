@@ -3582,7 +3582,7 @@ fn para_similarity_scores_bounded_samples_and_single_tokens() {
     let pre = precompute_blocks(&blocks, &keys);
 
     let long_sim = para_similarity(&pre[0], &pre[1], &opts, &mut dp_buf, &mut budget).unwrap();
-    assert!(long_sim < 1000 && long_sim >= 400, "long_sim={long_sim}");
+    assert!((400..1000).contains(&long_sim), "long_sim={long_sim}");
     let heading_sim = para_similarity(&pre[2], &pre[3], &opts, &mut dp_buf, &mut budget).unwrap();
     assert!(heading_sim >= 700, "heading_sim={heading_sim}");
     assert_eq!(para_similarity(&pre[4], &pre[5], &opts, &mut dp_buf, &mut budget).unwrap(), 0);
