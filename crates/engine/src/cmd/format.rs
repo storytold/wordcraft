@@ -56,16 +56,24 @@ pub const SIZES: [f32; 17] = [8.0, 9.0, 10.0, 10.5, 11.0, 12.0, 14.0, 16.0, 18.0
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("format.bold", "Bold", "Home › Font", |s, v| {
+            // In an equation being edited, bold is the math text's (#10462).
+            if s.math.is_some() {
+                return super::equation::bold_at_caret(s, v);
+            }
+            let on = match p::bool(v, "value") {
+                Some(b) => b,
+                None => turns_on(s, shown_bold),
+            };
             // The button formats both plain and complex-script text explicitly.
-            toggle(
-                s,
-                v,
-                shown_bold,
-                |c, on| {
-                    c.bold = Some(on);
-                    c.bold_cs = Some(on);
-                },
-            )
+            let res = apply(s, &|c| {
+                c.bold = Some(on);
+                c.bold_cs = Some(on);
+            })?;
+            // Equations take it in their math text, which is what draws them.
+            if column_rows(s).is_none() {
+                super::equation::bold_selected_equations(s, on)?;
+            }
+            Ok(res)
         })
         .key("Mod+B")
         .params(r#"{"value"?: bool}"#),

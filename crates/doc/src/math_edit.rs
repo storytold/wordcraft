@@ -32,6 +32,27 @@ impl MathPos {
 pub struct TypeStyle {
     /// Normal (non-math) text.
     pub nor: bool,
+    /// Bold turned on or off for what is typed next; `None` continues the run at the caret.
+    pub bold: Option<bool>,
+}
+
+/// Whether a math run is set bold (`m:sty` `b` or `bi`).
+pub fn is_bold(r: &MRun) -> bool {
+    matches!(r.sty, Some(MSty::Bold | MSty::BoldItalic))
+}
+
+/// Set a math run bold or not, keeping its italic as it was. A run in the math default style
+/// (letters italic) becomes bold italic (`m:sty` `bi`, as Word writes it) and goes back to the
+/// default; normal text is upright unless it says italic.
+pub fn set_bold(r: &mut MRun, on: bool) {
+    r.sty = match (r.sty, on, r.nor) {
+        (Some(MSty::Plain), true, _) | (None, true, true) => Some(MSty::Bold),
+        (None | Some(MSty::Italic), true, _) => Some(MSty::BoldItalic),
+        (Some(MSty::Bold), false, _) => Some(MSty::Plain),
+        (Some(MSty::BoldItalic), false, true) => Some(MSty::Italic),
+        (Some(MSty::BoldItalic), false, false) => None,
+        (sty, _, _) => sty,
+    };
 }
 
 /// Units in an argument.
@@ -247,7 +268,7 @@ fn split_at(a: &mut Arg, off: usize) -> usize {
 }
 
 fn compatible(r: &MRun, style: TypeStyle) -> bool {
-    r.nor == style.nor && !r.lit
+    r.nor == style.nor && !r.lit && style.bold.is_none_or(|b| is_bold(r) == b)
 }
 
 /// Type `text` at `pos`. Returns the caret after it.
@@ -290,7 +311,11 @@ pub fn insert_text(root: &mut Arg, pos: &MathPos, text: &str, style: TypeStyle) 
 }
 
 fn new_run(text: &str, style: TypeStyle) -> MRun {
-    if style.nor { MRun { text: text.to_string(), nor: true, sty: Some(MSty::Plain), ..Default::default() } } else { MRun::new(text) }
+    let mut r = if style.nor { MRun { text: text.to_string(), nor: true, sty: Some(MSty::Plain), ..Default::default() } } else { MRun::new(text) };
+    if style.bold == Some(true) {
+        set_bold(&mut r, true);
+    }
+    r
 }
 
 /// Insert structures at `pos`. The caret goes to the first empty argument inside them, or after
@@ -1334,7 +1359,7 @@ mod tests {
             let _ = move_vertical(&eq, p, true);
             let _ = home_end(&eq, p, true);
             let _ = next_placeholder(&eq, p, false);
-            let _ = insert_text(&mut eq.clone(), p, "é", TypeStyle { nor: true });
+            let _ = insert_text(&mut eq.clone(), p, "é", TypeStyle { nor: true, ..Default::default() });
             let _ = insert_nodes(&mut eq.clone(), p, parse_linear("⬚/⬚"));
             let _ = delete_back(&mut eq.clone(), p);
             let _ = delete_forward(&mut eq.clone(), p);

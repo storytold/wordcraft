@@ -1020,3 +1020,60 @@ fn paste_formatting_keeps_an_open_equation_open() {
     s.run("edit.pasteText", &json!({"text": "y"})).unwrap();
     assert!(s.math.is_none(), "edit.pasteText closes the open equation");
 }
+
+/// Each run of the equation at `at` with whether it is bold.
+fn runs_bold(doc: &Document, at: &Pos) -> Vec<(String, bool)> {
+    let Some(InlineObject::Equation { math, .. }) = doc.para_at(at).and_then(|p| p.object_at(at.off)) else { return Vec::new() };
+    let mut nodes = math.nodes.clone();
+    let mut out = Vec::new();
+    me::each_run_mut(&mut nodes, &mut |r| out.push((r.text.clone(), me::is_bold(r))));
+    out
+}
+
+/// #10462: Bold in an equation being edited sets what is typed next at the math caret, as in
+/// Word, and leaves what is already there as it was.
+#[test]
+fn bold_in_an_equation_sets_the_math_typed_next() {
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "a"})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    assert!(s.math.is_some(), "Bold keeps the equation open");
+    s.run("equation.type", &json!({"text": "bc"})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "d"})).unwrap();
+    let at = s.math.clone().unwrap().at;
+    let runs = runs_bold(&s.doc, &at);
+    let bold: String = runs.iter().filter(|r| r.1).map(|r| r.0.as_str()).collect();
+    let plain: String = runs.iter().filter(|r| !r.1).map(|r| r.0.as_str()).collect();
+    assert_eq!((bold.as_str(), plain.as_str()), ("bc", "ad"), "{runs:?}");
+    // The bold math text is saved as such.
+    let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    assert_eq!(runs_bold(&back, &at), runs);
+}
+
+/// #10462: Bold on a selection holding an equation makes all of its math bold, and again
+/// takes it off; one undo step each.
+#[test]
+fn bold_on_a_selection_makes_its_equations_bold() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "so "})).unwrap();
+    s.run("insert.equation", &json!({"linear": "(a+b)/c=x^2"})).unwrap();
+    let at = s.math.clone().unwrap().at;
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " here"})).unwrap();
+    let runs = runs_bold(&s.doc, &at);
+    assert!(runs.len() > 1 && runs.iter().all(|r| !r.1), "{runs:?}");
+    s.run("select.all", &json!({})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    let bold = runs_bold(&s.doc, &at);
+    assert!(bold.len() >= runs.len() && bold.iter().all(|r| r.1), "{bold:?}");
+    let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    assert!(runs_bold(&back, &at).iter().all(|r| r.1), "bold math survives .docx");
+    s.run("format.bold", &json!({})).unwrap();
+    assert!(runs_bold(&s.doc, &at).iter().all(|r| !r.1));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(runs_bold(&s.doc, &at).iter().all(|r| r.1));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(runs_bold(&s.doc, &at).iter().all(|r| !r.1));
+}
