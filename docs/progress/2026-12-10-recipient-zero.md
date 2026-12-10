@@ -1,0 +1,1 @@
+- 2026-12-10 · Filtering for a zero balance includes recipients whose spreadsheet shows -0.00. Readiness estimates unchanged.
