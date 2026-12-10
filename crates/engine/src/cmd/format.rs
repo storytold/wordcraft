@@ -496,6 +496,7 @@ fn resize(s: &mut Session, next: &dyn Fn(f32) -> f32) -> CmdResult {
                 if p.mark.link.take().is_some() {
                     p.mark.style = style.filter(|s| s != "Hyperlink");
                 }
+                p.mark.link_history = None;
             }
         }
         // An empty selected cell has only its paragraph mark, which needs a new layout too.

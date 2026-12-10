@@ -9890,6 +9890,28 @@ fn style_inspector_reports_and_clears_levels() {
 }
 
 #[test]
+fn style_inspector_clear_keeps_a_links_history_setting() {
+    use wordcraft_doc::props::LinkHistory;
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Chapter one"}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.bold", json!({"value": true}));
+    // A link opened from a file, with its history off.
+    s.doc
+        .format_range(&Pos::body(0, 0), &Pos::body(0, 11), &|c| {
+            c.link = Some("https://example.org/".into());
+            c.link_history = Some(LinkHistory::Off);
+        })
+        .unwrap();
+    run(&mut s, "styles.inspectorClear", json!({"level": "characterFormatting"}));
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    let c = p.props_of_char(0);
+    assert_eq!(c.link.as_deref(), Some("https://example.org/"), "the clear keeps the link");
+    assert_eq!(c.link_history, Some(LinkHistory::Off), "and its history setting");
+    assert_eq!(c.bold, None, "while the direct formatting goes");
+}
+
+#[test]
 fn style_inspector_pane_and_hostile_params() {
     let mut s = Session::new(crate::sample::sample_document());
     let r = run(&mut s, "styles.inspector", json!({}));

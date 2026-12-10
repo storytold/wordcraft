@@ -23,8 +23,8 @@ mod para_props;
 mod table_props;
 
 pub use char_props::{
-    CharProps, CombineBrackets, DEFAULT_FONT_SIZE, EastAsianLayout, EmphasisMark, Highlight, Ligatures, NumChange, PropChange, ThemeFont, Underline,
-    VertAlign,
+    CharProps, CombineBrackets, DEFAULT_FONT_SIZE, EastAsianLayout, EmphasisMark, Highlight, Ligatures, LinkHistory, NumChange, PropChange,
+    ThemeFont, Underline, VertAlign,
 };
 pub use color::{Rgb, TextColor};
 pub use para_props::{
@@ -66,6 +66,22 @@ mod tests {
         assert_eq!(r.bold, Some(true));
         assert_eq!(r.size, Some(14.0));
         assert_eq!(r.italic, Some(true));
+    }
+
+    #[test]
+    fn overlay_applies_a_history_only_patch_to_an_existing_link() {
+        let base = CharProps { link: Some("https://a.example/".into()), ..Default::default() };
+        let patch = CharProps { link_history: Some(LinkHistory::Off), ..Default::default() };
+        let r = base.clone().overlaid(&patch);
+        assert_eq!(r.link.as_deref(), Some("https://a.example/"));
+        assert_eq!(r.link_history, Some(LinkHistory::Off));
+        // A patch that supplies a link still pairs it with its own history: a new link whose
+        // history is unset resets an existing link's history off.
+        let base = CharProps { link: Some("https://a.example/".into()), link_history: Some(LinkHistory::Off), ..Default::default() };
+        let patch = CharProps { link: Some("https://b.example/".into()), ..Default::default() };
+        let r = base.overlaid(&patch);
+        assert_eq!(r.link.as_deref(), Some("https://b.example/"));
+        assert_eq!(r.link_history, None);
     }
 
     #[test]

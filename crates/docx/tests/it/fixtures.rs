@@ -4930,3 +4930,38 @@ fn hide_spelling_and_grammar_errors_survive_a_save() {
     let plain = settings_xml(&with_settings(Some("")));
     assert!(!plain.contains("hideSpellingErrors") && !plain.contains("hideGrammaticalErrors"), "not invented: {plain}");
 }
+
+/// The `w:history` attribute of each `w:hyperlink` in a package's main part, as written.
+fn hyperlink_history(bytes: &[u8]) -> Vec<Option<String>> {
+    let parts = unzip(bytes);
+    let xml = String::from_utf8_lossy(parts.get("word/document.xml").unwrap()).to_string();
+    xml.match_indices("<w:hyperlink ")
+        .map(|(i, _)| {
+            let tag = xml[i..].split('>').next().unwrap_or_default();
+            tag.split("w:history=\"").nth(1).and_then(|v| v.split('"').next()).map(str::to_string)
+        })
+        .collect()
+}
+
+/// #3305: a link's `w:history` survives open and save as the file had it: on, off, or left out
+/// (which Word reads as off, ECMA-376 §17.16.22), never turned into `"1"`.
+#[test]
+fn hyperlink_history_round_trips() {
+    let body = r#"<w:p>
+ <w:hyperlink r:id="rId5" w:history="1"><w:r><w:t>on</w:t></w:r></w:hyperlink><w:r><w:t xml:space="preserve"> </w:t></w:r>
+ <w:hyperlink r:id="rId6" w:history="0"><w:r><w:t>off</w:t></w:r></w:hyperlink><w:r><w:t xml:space="preserve"> </w:t></w:r>
+ <w:hyperlink r:id="rId7"><w:r><w:t>unset</w:t></w:r></w:hyperlink>
+</w:p>"#;
+    let rels = [
+        ("rId5", "hyperlink", "https://example.org/on"),
+        ("rId6", "hyperlink", "https://example.org/off"),
+        ("rId7", "hyperlink", "https://example.org/unset"),
+    ];
+    let d = wordcraft_docx::read(&docx(body, &rels, &[])).unwrap();
+    let expect = vec![Some("1".to_string()), Some("0".to_string()), None];
+    let once = wordcraft_docx::write(&d).unwrap();
+    assert_eq!(hyperlink_history(&once), expect);
+    // And again after a second open and save.
+    let twice = wordcraft_docx::write(&wordcraft_docx::read(&once).unwrap()).unwrap();
+    assert_eq!(hyperlink_history(&twice), expect);
+}

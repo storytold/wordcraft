@@ -101,6 +101,18 @@ impl Ligatures {
     }
 }
 
+/// A hyperlink's `w:history` when a .docx file didn't have it on. Only the .docx reader sets one.
+/// A link with none, whether made in the app, read from another format or read with history on,
+/// is written with history on, so it reads back the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkHistory {
+    /// `w:history` was off.
+    Off,
+    /// The hyperlink had no `w:history`, so none is written back.
+    Omitted,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum VertAlign {
@@ -354,6 +366,10 @@ pub struct CharProps {
     /// Hyperlink target: a URL, or `#bookmark` for an internal link.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+    /// The hyperlink's `w:history` when a .docx file had it off or left it out. `None` writes it
+    /// on, as Word does for a new link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_history: Option<LinkHistory>,
     /// Tracked insertion: index into `Document::revisions`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ins: Option<u32>,
@@ -546,6 +562,7 @@ impl CharProps {
         if c.link.take().is_some() && c.style.as_deref() == Some("Hyperlink") {
             c.style = None;
         }
+        c.link_history = None;
         c
     }
 
@@ -582,7 +599,11 @@ impl CharProps {
     }
 
     fn minus_document_marks(&mut self, base: &CharProps) {
-        drop_same_fields!(self, base; link, ins, del, ligatures);
+        if self.link == base.link && self.link_history == base.link_history {
+            self.link = None;
+            self.link_history = None;
+        }
+        drop_same_fields!(self, base; ins, del, ligatures);
     }
 
     /// Apply every `Some` field of `patch` on top of `self`.
@@ -618,7 +639,13 @@ impl CharProps {
     }
 
     fn overlay_document_marks(&mut self, patch: &CharProps) {
-        overlay_fields!(self, patch; link, ins, del, fmt_change, ligatures);
+        if let Some(link) = &patch.link {
+            self.link = Some(link.clone());
+            self.link_history = patch.link_history;
+        } else if patch.link_history.is_some() {
+            self.link_history = patch.link_history;
+        }
+        overlay_fields!(self, patch; ins, del, fmt_change, ligatures);
     }
     pub fn overlaid(mut self, patch: &CharProps) -> CharProps {
         self.overlay(patch);
@@ -643,6 +670,7 @@ impl CharProps {
     pub fn cleared(&self) -> CharProps {
         CharProps {
             link: self.link.clone(),
+            link_history: self.link_history,
             ins: self.ins,
             del: self.del,
             fmt_change: self.fmt_change.clone(),
@@ -653,6 +681,6 @@ impl CharProps {
     }
     /// Just the formatting: without the link, revision marks and tracked formatting change.
     pub fn formatting(&self) -> CharProps {
-        CharProps { link: None, ins: None, del: None, fmt_change: None, ..self.clone() }
+        CharProps { link: None, link_history: None, ins: None, del: None, fmt_change: None, ..self.clone() }
     }
 }
