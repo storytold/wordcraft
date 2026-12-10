@@ -326,6 +326,7 @@ fn read_native(bytes: &[u8]) -> Result<Document, String> {
 }
 
 /// Read JSON from `file` (at most `max_bytes` bytes) nested at most `max_depth` levels deep.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_json_file_bounded<T: serde::de::DeserializeOwned>(
     file: &mut std::fs::File,
     max_bytes: u64,
