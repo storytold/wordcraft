@@ -2042,7 +2042,7 @@ fn output_raw_props(side: &mut SideProps<'_>, t: Option<&Tok<'_>>, fallback: &Ch
 }
 
 fn same_token_props(doc: &mut Document, props_a: &CharProps, props_b: &CharProps, ctx: &DiffCtx<'_>) -> CharProps {
-    if ctx.plain_revised || !ctx.opts.formatting {
+    if ctx.plain_revised {
         return props_a.clone();
     }
     let mut pr = props_b.clone();
@@ -2097,7 +2097,6 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     } else {
         false
     };
-    let track_fmt = ctx.opts.formatting && !ctx.plain_revised;
     let (ta, tb) = (tokens(a, chars), tokens(b, chars));
     let (mut a_props, mut b_props) = (SideProps::new(a), SideProps::new(b));
     let (ka, kb): (Vec<_>, Vec<_>) = {
@@ -2113,31 +2112,35 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     // a short interior match need folding back into its surrounding edit.
     let ops = if chars { collapse_noise_matches(&ops) } else { ops };
     let mut p = Paragraph::new();
-    if track_fmt {
+    if ctx.plain_revised && b.props.is_empty() {
+        p.props = a.props.clone();
+    } else {
         p.props = b.props.formatting();
         p.props.fmt_change = merge_fmt_change(doc, ctx, a.props.formatting(), &b.props.formatting(), a.props.fmt_change.as_deref());
-    } else {
-        p.props = a.props.clone();
     }
-    p.mark = if track_fmt {
+    p.mark = if ctx.plain_revised {
+        a.mark.clone()
+    } else {
         CharProps {
             ins: a.mark.ins,
             del: a.mark.del,
             fmt_change: merge_fmt_change(doc, ctx, a.mark.formatting(), &b.mark.formatting(), a.mark.fmt_change.as_deref()),
             ..b.mark.formatting()
         }
-    } else {
-        a.mark.clone()
     };
     p.section = match (&a.section, &b.section) {
-        (Some(sa), Some(sb)) if track_fmt => {
+        (Some(sa), Some(sb)) if !ctx.plain_revised => {
             let mut sec = (**sb).clone();
             sec.fmt_change = merge_fmt_change(doc, ctx, strip_section(sa), &strip_section(sb), sa.fmt_change.as_deref());
             Some(Box::new(sec))
         }
         (Some(sa), Some(_)) => Some(sa.clone()),
-        (None, Some(sb)) if track_fmt => Some(sb.clone()),
-        (Some(sa), None) if !track_fmt => Some(sa.clone()),
+        (None, Some(sb)) if !ctx.plain_revised => {
+            let mut sec = (**sb).clone();
+            sec.fmt_change = None;
+            Some(Box::new(sec))
+        }
+        (Some(sa), None) if ctx.plain_revised => Some(sa.clone()),
         _ => None,
     };
     let fallback = a.runs.first().map(|r| r.props.clone()).unwrap_or_else(|| a.mark.clone());

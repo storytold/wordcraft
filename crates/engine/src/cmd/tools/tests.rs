@@ -3525,3 +3525,64 @@ fn compare_word_diff_put_del_preserves_existing_deletion_author() {
     let gone = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("gone")).unwrap();
     assert_eq!(gone.1.del, Some(0));
 }
+
+#[test]
+fn compare_formatting_off_edited_para_keeps_revised_formatting() {
+    let mut orig = Document::from_text("keep old");
+    {
+        let p = orig.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.style = Some("Normal".into());
+    }
+    let mut s = Session::new(orig);
+
+    let mut rev = Document::from_text("keep new");
+    {
+        let p = rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.style = Some("Heading1".into());
+        p.mark.bold = Some(true);
+        let _ = p.format(0, p.len(), &|c| c.bold = Some(true));
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-fmt-off-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "formatting": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.props.style.as_deref(), Some("Heading1"));
+    assert!(p.props.fmt_change.is_none());
+    assert_eq!(p.mark.bold, Some(true));
+    assert!(p.mark.fmt_change.is_none());
+    let keep = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("keep")).unwrap();
+    assert_eq!(keep.1.bold, Some(true));
+    assert!(keep.1.fmt_change.is_none());
+}
+
+#[test]
+fn compare_revised_only_section_break_strips_foreign_fmt_change() {
+    let orig = Document::from_text("keep old");
+    let mut s = Session::new(orig);
+
+    let mut rev = Document::from_text("keep new");
+    rev.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "ForeignAuthor".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    {
+        let p = rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let sec = wordcraft_doc::section::SectionProps {
+            fmt_change: wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::section::SectionProps::default()),
+            ..Default::default()
+        };
+        p.section = Some(Box::new(sec));
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-sec-fmt-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let p = s.doc.body[0].as_para().unwrap();
+    assert!(p.section.as_ref().is_some_and(|sec| sec.fmt_change.is_none()));
+}
