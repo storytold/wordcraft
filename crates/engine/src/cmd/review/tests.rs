@@ -3084,6 +3084,170 @@ fn accept_or_reject_linked_move_endpoint_removes_empty_para_before_table_and_rem
     assert!(!s_sec.doc.parts.contains_key(&orphan_hdr), "orphaned header part from removed sectioned move source must be pruned");
 }
 
+/// #8093 (#8152): resolving a linked move whose source or destination is the final paragraph must
+/// remove the emptied terminal paragraph (matching Accept All / Reject All), preserve the required
+/// trailing paragraph after a table, keep surviving text in a partial terminal move, and clamp the
+/// caret cleanly regardless of which endpoint resolves the move.
+#[test]
+fn accept_or_reject_linked_move_with_terminal_endpoint_matches_bulk() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Pos, Revision, RevisionKind};
+
+    let move_revs = || {
+        vec![
+            Revision {
+                kind: RevisionKind::Delete,
+                author: "Alice".into(),
+                date: "2026-11-29T00:00:00Z".into(),
+                move_name: Some("move1".into()),
+                date_utc: None,
+            },
+            Revision {
+                kind: RevisionKind::Insert,
+                author: "Alice".into(),
+                date: "2026-11-29T00:00:00Z".into(),
+                move_name: Some("move1".into()),
+                date_utc: None,
+            },
+        ]
+    };
+    let move_para = |text: &str, is_from: bool| {
+        let mut props = CharProps::default();
+        if is_from {
+            props.del = Some(0);
+        } else {
+            props.ins = Some(1);
+        }
+        let mut p = Paragraph::with_text(text, props.clone());
+        p.mark = props;
+        p
+    };
+
+    // 1. Source-terminal ([Moved(dest), Keep, Moved(src)]) and destination-terminal
+    //    ([Moved(src), Keep, Moved(dest)]), probed under both Accept and Reject from either
+    //    endpoint as well as via bulk resolution.
+    for (src_terminal, label) in [(true, "source-terminal"), (false, "dest-terminal")] {
+        let build = || {
+            let mut doc = Document::new();
+            doc.revisions = move_revs();
+            doc.body = vec![
+                Arc::new(Block::Para(move_para("Moved", !src_terminal))),
+                Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+                Arc::new(Block::Para(move_para("Moved", src_terminal))),
+            ];
+            doc
+        };
+
+        // Direction that removes the terminal endpoint: Accept when source is terminal,
+        // Reject when destination is terminal.
+        let (remove_cmd, remove_all) = if src_terminal { ("review.accept", "review.acceptAll") } else { ("review.reject", "review.rejectAll") };
+        let (keep_cmd, keep_all) = if src_terminal { ("review.reject", "review.rejectAll") } else { ("review.accept", "review.acceptAll") };
+
+        let mut s_bulk = Session::new(build());
+        s_bulk.run(remove_all, &json!({})).unwrap();
+        assert_eq!(block_shapes(&s_bulk.doc.body), ["P:Moved", "P:Keep"], "{label} {remove_all}");
+
+        for (caret, expected_sel, end_label) in
+            [(Pos::body(0, 2), Pos::body(0, 0), "leading endpoint"), (Pos::body(2, 2), Pos::body(1, 4), "terminal endpoint")]
+        {
+            let mut s = Session::new(build());
+            s.sel = crate::Selection::caret(caret);
+            s.run(remove_cmd, &json!({})).unwrap();
+            assert_eq!(block_shapes(&s.doc.body), block_shapes(&s_bulk.doc.body), "{label} {remove_cmd} via {end_label}");
+            assert!(s.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty(), "{label} {remove_cmd} via {end_label}");
+            assert_eq!(s.sel, crate::Selection::caret(expected_sel), "{label} {remove_cmd} via {end_label} caret");
+        }
+
+        // Terminal endpoint with only its paragraph mark remaining (caret on the mark).
+        let mut mark_only = build();
+        mark_only.body[2] = Arc::new(Block::Para(move_para("", src_terminal)));
+        let mut s_mark = Session::new(mark_only);
+        s_mark.sel = crate::Selection::caret(Pos::body(2, 0));
+        s_mark.run(remove_cmd, &json!({})).unwrap();
+        assert_eq!(block_shapes(&s_mark.doc.body), ["P:Moved", "P:Keep"], "{label} {remove_cmd} via terminal mark");
+        assert!(s_mark.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
+        assert_eq!(s_mark.sel, crate::Selection::caret(Pos::body(1, 4)));
+
+        // Opposite direction removes the leading endpoint and keeps the terminal one.
+        let mut s_keep_bulk = Session::new(build());
+        s_keep_bulk.run(keep_all, &json!({})).unwrap();
+        assert_eq!(block_shapes(&s_keep_bulk.doc.body), ["P:Keep", "P:Moved"], "{label} {keep_all}");
+        for (caret, expected_sel, end_label) in
+            [(Pos::body(0, 2), Pos::body(0, 0), "leading endpoint"), (Pos::body(2, 2), Pos::body(1, 0), "terminal endpoint")]
+        {
+            let mut s = Session::new(build());
+            s.sel = crate::Selection::caret(caret);
+            s.run(keep_cmd, &json!({})).unwrap();
+            assert_eq!(block_shapes(&s.doc.body), block_shapes(&s_keep_bulk.doc.body), "{label} {keep_cmd} via {end_label}");
+            assert!(s.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty(), "{label} {keep_cmd} via {end_label}");
+            assert_eq!(s.sel, crate::Selection::caret(expected_sel), "{label} {keep_cmd} via {end_label} caret");
+        }
+
+        // 2. Terminal endpoint directly after a table must keep the mandatory empty paragraph
+        //    after the table (with its revision mark cleared) on both linked and bulk paths.
+        let build_after_tbl = || {
+            let mut doc = Document::new();
+            doc.revisions = move_revs();
+            doc.body = vec![
+                Arc::new(Block::Para(move_para("Moved", !src_terminal))),
+                Arc::new(Block::Table(sample_table_2x2())),
+                Arc::new(Block::Para(move_para("Moved", src_terminal))),
+            ];
+            doc
+        };
+        let mut s_tbl_bulk = Session::new(build_after_tbl());
+        s_tbl_bulk.run(remove_all, &json!({})).unwrap();
+        assert_eq!(block_shapes(&s_tbl_bulk.doc.body), ["P:Moved", "T:2x2", "P:"], "{label} after table {remove_all}");
+
+        let mut s_tbl_linked = Session::new(build_after_tbl());
+        s_tbl_linked.sel = crate::Selection::caret(Pos::body(0, 2));
+        s_tbl_linked.run(remove_cmd, &json!({})).unwrap();
+        assert_eq!(block_shapes(&s_tbl_linked.doc.body), block_shapes(&s_tbl_bulk.doc.body), "{label} after table {remove_cmd}");
+        assert!(s_tbl_linked.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
+
+        // 3. Multi-paragraph terminal endpoint: both terminal paragraphs go away.
+        let build_multi = || {
+            let mut doc = Document::new();
+            doc.revisions = move_revs();
+            doc.body = vec![
+                Arc::new(Block::Para(move_para("M1", !src_terminal))),
+                Arc::new(Block::Para(move_para("M2", !src_terminal))),
+                Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+                Arc::new(Block::Para(move_para("M1", src_terminal))),
+                Arc::new(Block::Para(move_para("M2", src_terminal))),
+            ];
+            doc
+        };
+        let mut s_multi_bulk = Session::new(build_multi());
+        s_multi_bulk.run(remove_all, &json!({})).unwrap();
+        let mut s_multi_linked = Session::new(build_multi());
+        s_multi_linked.sel = crate::Selection::caret(Pos::body(0, 1));
+        s_multi_linked.run(remove_cmd, &json!({})).unwrap();
+        assert_eq!(block_shapes(&s_multi_linked.doc.body), ["P:M1", "P:M2", "P:Keep"], "{label} multi-para {remove_cmd}");
+        assert_eq!(block_shapes(&s_multi_linked.doc.body), block_shapes(&s_multi_bulk.doc.body));
+    }
+
+    // 4. Partial move in a terminal paragraph keeps surviving text and clears the mark.
+    let mut partial = Document::new();
+    partial.revisions = move_revs();
+    let mut tail = Paragraph::with_text("Stay", CharProps::default());
+    tail.insert_text(4, "Moved", &CharProps { del: Some(0), ..Default::default() }).unwrap();
+    tail.mark.del = Some(0);
+    partial.body = vec![
+        Arc::new(Block::Para(move_para("Moved", false))),
+        Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+        Arc::new(Block::Para(tail)),
+    ];
+    let mut s_partial_bulk = Session::new(partial.clone());
+    s_partial_bulk.run("review.acceptAll", &json!({})).unwrap();
+    let mut s_partial_linked = Session::new(partial);
+    s_partial_linked.sel = crate::Selection::caret(Pos::body(0, 2));
+    s_partial_linked.run("review.accept", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_partial_linked.doc.body), ["P:Moved", "P:Keep", "P:Stay"]);
+    assert_eq!(block_shapes(&s_partial_linked.doc.body), block_shapes(&s_partial_bulk.doc.body));
+    assert!(s_partial_linked.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
+}
+
 /// Collect every revision reference `(location, idx, expected_kind)` surviving anywhere in `doc`
 /// and assert that each resolves to an existing entry in `doc.revisions` of the expected kind.
 fn assert_all_revision_refs_valid(doc: &Document, label: &str) -> usize {

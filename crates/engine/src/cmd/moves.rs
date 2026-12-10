@@ -156,6 +156,14 @@ fn remap_after_remove_empty_para(doc: &wordcraft_doc::Document, pos: &mut Pos, s
     }
 }
 
+/// Update `pos` after removing an emptied terminal paragraph at `path`: an anchor in that
+/// paragraph clamps to the end of the preceding paragraph in the container.
+fn remap_after_remove_trailing_para(doc: &wordcraft_doc::Document, pos: &mut Pos, story: StoryRef, path: &wordcraft_doc::Path) {
+    if pos.story == story && pos.path == *path {
+        *pos = doc.clamp(&Pos { off: usize::MAX, ..pos.clone() });
+    }
+}
+
 /// Accept or reject every end of the moves named `names`: accepting removes the source and
 /// keeps the destination, rejecting removes the destination and restores the source. If `anchor`
 /// is given, remap it through any deletions, empty-paragraph removals, and paragraph joins
@@ -218,6 +226,12 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool, mut anch
                     Some(crate::cmd::review::MarkRemoval::Joined(pre_len)) => {
                         if let Some(pos) = anchor.as_deref_mut() {
                             remap_after_join(pos, st, &path, pre_len);
+                        }
+                        continue;
+                    }
+                    Some(crate::cmd::review::MarkRemoval::TrailingPara) => {
+                        if let Some(pos) = anchor.as_deref_mut() {
+                            remap_after_remove_trailing_para(&s.doc, pos, st, &path);
                         }
                         continue;
                     }

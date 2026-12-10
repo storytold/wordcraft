@@ -33,12 +33,16 @@ pub(crate) enum MarkRemoval {
     EmptyPara,
     /// The following paragraph joined onto the end of this paragraph after `usize` surviving bytes.
     Joined(usize),
+    /// The emptied terminal paragraph was removed from the end of its container (which still has
+    /// a preceding paragraph).
+    TrailingPara,
 }
 
 /// Remove the resolved paragraph mark at `path`: drop or absorb a section break on an empty
-/// paragraph before a removable follower, remove the empty paragraph outright or join the next
-/// paragraph, and remap `s.hf_section` when an earlier section break is removed. Any header/footer
-/// part ids released by a discarded section break before a table are collected in `hf_candidates`.
+/// paragraph before a removable follower, remove the empty paragraph outright, join the next
+/// paragraph, or remove an emptied terminal paragraph, and remap `s.hf_section` when an earlier
+/// section break is removed. Any header/footer part ids released by a discarded section break
+/// before a table are collected in `hf_candidates`.
 pub(crate) fn remove_resolved_mark(
     s: &mut Session,
     story: StoryRef,
@@ -57,10 +61,13 @@ pub(crate) fn remove_resolved_mark(
             collect_section_hf_ids(&dropped, hf_candidates);
         }
     }
+    let is_last = s.doc.block(story, &path.with_last(path.last().saturating_add(1))).is_none();
     let removed = if crate::cmd::remove_empty_para(s, story, path)? {
         Some(MarkRemoval::EmptyPara)
     } else if crate::cmd::join_next_para(s, story, path)? {
         Some(MarkRemoval::Joined(prefix_len))
+    } else if is_last && remove_trailing_para(s, story, path)? {
+        Some(MarkRemoval::TrailingPara)
     } else {
         None
     };
@@ -75,8 +82,8 @@ pub(crate) fn remove_resolved_mark(
 }
 
 /// Accept or reject a revision range in one paragraph; `mark` includes its paragraph mark (and
-/// the section break on it), `props` the paragraph's own formatting change. If the next
-/// paragraph moves into this path, return how many bytes of this paragraph precede it.
+/// the section break on it), `props` the paragraph's own formatting change. Returns how removing
+/// the paragraph mark affected its block list, if at all.
 /// When `deferred_hf` is `Some`, header/footer part ids released by a dropped section or consumed
 /// section `fmt_change` snapshot are collected there so bulk resolution can prune once every
 /// section snapshot in the document has been resolved.
@@ -88,7 +95,7 @@ fn resolve_para(
     (mark, props): (bool, bool),
     accept: bool,
     deferred_hf: Option<&mut std::collections::HashSet<u32>>,
-) -> Result<Option<usize>, CmdError> {
+) -> Result<Option<MarkRemoval>, CmdError> {
     let para = s.doc.para_mut(story, path)?;
     resolve_runs(para, from, to, props, accept)?;
     if !mark {
@@ -106,29 +113,25 @@ fn resolve_para(
         para.touch();
     }
     let (ins, del) = (para.mark.ins, para.mark.del);
-    let mut merged = None;
+    let mut removal = None;
     if ins.is_some() || del.is_some() {
         let prefix_len = para.len();
         // An inserted paragraph mark that is rejected, or a deleted one that is accepted, goes away:
         // the next paragraph joins this one (the split is undone). A paragraph left empty goes away
         // whole when another block follows in the same container: a following paragraph keeps its
         // own style and numbering, as in Word, and a following table is an independent block so no
-        // empty paragraph stays before it. The end mark of a story or cell has no follower to join
-        // here; `resolve_all` removes the whole paragraph instead when one is left over (see
-        // `remove_trailing_para`). An empty paragraph whose mark carries a section break goes whole
-        // too: before a paragraph its section joins the following one via `remove_section_break`
-        // (`SectionProps::absorb`), as when the break is deleted (#5667); before a table the removed
-        // section is discarded outright instead of absorbing its headers/footers into the surviving
-        // section (#8093), so accepting a deleted section (or rejecting an inserted one) does not
-        // resurrect references the surviving section leaves unspecified.
+        // empty paragraph stays before it. An emptied terminal paragraph with a preceding paragraph
+        // in the same container goes away whole too (`remove_trailing_para`). An empty paragraph
+        // whose mark carries a section break goes whole too: before a paragraph its section joins
+        // the following one via `remove_section_break` (`SectionProps::absorb`), as when the break
+        // is deleted (#5667); before a table the removed section is discarded outright instead of
+        // absorbing its headers/footers into the surviving section (#8093), so accepting a deleted
+        // section (or rejecting an inserted one) does not resurrect references the surviving
+        // section leaves unspecified.
         if (del.is_some() && accept) || (ins.is_some() && !accept) {
-            merged = match remove_resolved_mark(s, story, path, prefix_len, &mut hf_candidates)? {
-                Some(MarkRemoval::EmptyPara) => Some(0),
-                Some(MarkRemoval::Joined(n)) => Some(n),
-                None => None,
-            };
+            removal = remove_resolved_mark(s, story, path, prefix_len, &mut hf_candidates)?;
         }
-        if merged.is_none() {
+        if removal.is_none() {
             let para = s.doc.para_mut(story, path)?;
             para.mark.ins = None;
             para.mark.del = None;
@@ -136,13 +139,13 @@ fn resolve_para(
         }
     }
     flush_hf_candidates(&mut s.doc, deferred_hf, hf_candidates);
-    Ok(merged)
+    Ok(removal)
 }
 
 /// Remove the whole paragraph at `path` when a whole-paragraph revision on its mark resolved to
 /// removal and it is the last paragraph in its container and carries no section break: it goes
-/// away, as long as the container keeps another paragraph (a story or cell must never end up
-/// with none). `false`, changing nothing, otherwise.
+/// away, as long as the container keeps another paragraph and does not end in a table (a story or
+/// cell must keep a paragraph and never end with a table). `false`, changing nothing, otherwise.
 fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<bool, CmdError> {
     let Some(p) = s.doc.para(story, path) else { return Ok(false) };
     if !p.is_empty() || p.section.is_some() {
@@ -150,6 +153,9 @@ fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::
     }
     let Some(container) = s.doc.container(story, path) else { return Ok(false) };
     if container.iter().filter(|b| b.as_para().is_some()).count() <= 1 {
+        return Ok(false);
+    }
+    if path.last().checked_sub(1).is_some_and(|i| matches!(container.get(i).map(|b| &**b), Some(wordcraft_doc::Block::Table(_)))) {
         return Ok(false);
     }
     s.doc.remove_block(story, path)?;
@@ -508,25 +514,25 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
     for st in stories {
         for path in s.doc.para_paths(st).into_iter().rev() {
-            // A whole-paragraph mark that resolves to removal at the end of its container takes
-            // the paragraph with it (there is no follower for `resolve_para` to join). A paragraph
-            // followed by a table is not the end: removing it could make two tables adjacent.
-            let is_last = s.doc.block(st, &path.with_last(path.last().saturating_add(1))).is_none();
-            let trailing = is_last && s.doc.para(st, &path).is_some_and(|p| (p.mark.del.is_some() && accept) || (p.mark.ins.is_some() && !accept));
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
-            let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), accept, Some(&mut deferred_hf))?;
-            if trailing && remove_trailing_para(s, st, &path)? {
-                // Selection ends in the removed paragraph go to the end of the one before it;
-                // keep that offset through any later remapping when earlier edits resolve.
-                for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(&mut offsets) {
-                    if end.story == st && end.path == path {
-                        *end = s.doc.clamp(&Pos { off: usize::MAX, ..end.clone() });
-                        *offset = end.off;
+            match resolve_para(s, st, &path, (0, len), (true, true), accept, Some(&mut deferred_hf))? {
+                Some(MarkRemoval::TrailingPara) => {
+                    // Selection ends in the removed paragraph go to the end of the one before it;
+                    // keep that offset through any later remapping when earlier edits resolve.
+                    for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(&mut offsets) {
+                        if end.story == st && end.path == path {
+                            *end = s.doc.clamp(&Pos { off: usize::MAX, ..end.clone() });
+                            *offset = end.off;
+                        }
                     }
                 }
-            }
-            if let Some(prefix_len) = prefix_len {
-                remap_after_middle_paragraph(s, st, &path, prefix_len, &mut offsets);
+                Some(MarkRemoval::EmptyPara) => {
+                    remap_after_middle_paragraph(s, st, &path, 0, &mut offsets);
+                }
+                Some(MarkRemoval::Joined(prefix_len)) => {
+                    remap_after_middle_paragraph(s, st, &path, prefix_len, &mut offsets);
+                }
+                None => {}
             }
         }
     }
@@ -1236,6 +1242,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     };
     // Moves with an end in the range: their other ends go with them.
     let moves = crate::cmd::moves::names_in(s, &a, &b, caret_mark.as_ref());
+    let mut after = a.clone();
     for path in s.doc.paths_between(&a, &b).into_iter().rev() {
         let len = s.doc.para(a.story, &path).map(|p| p.len()).unwrap_or(0);
         let from = if path == a.path { a.off } else { 0 };
@@ -1243,7 +1250,10 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         // A paragraph's mark is in the selection when the selection goes on past it.
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
         let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
-        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), accept, None)?;
+        let removal = resolve_para(s, a.story, &path, (from, to), (mark, props), accept, None)?;
+        if matches!(removal, Some(MarkRemoval::TrailingPara)) && after.story == a.story && after.path == path {
+            after = s.doc.clamp(&Pos { off: usize::MAX, ..after });
+        }
         if ranged {
             resolve_cell(s, a.story, &path, accept)?;
         }
@@ -1252,7 +1262,6 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     // table, start from the first paragraph inside the table before linked-move resolution so any
     // subsequent paragraph joins remap the anchor with the table instead of leaving it at a stale
     // block index.
-    let mut after = a;
     if let Some(first) = first_para_in_table(&s.doc, after.story, &after.path) {
         after = Pos { story: after.story, path: first, off: 0 };
     }
