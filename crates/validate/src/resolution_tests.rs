@@ -139,14 +139,18 @@ fn round18_content_availability_sites() {
             assert_eq!(ownership_discovery_complete(&pkg), !skip, "2780/{state}");
             let mut acc = Acc::with_limits(Limits::default());
             check_content_types(&pkg, &mut acc);
-            assert_eq!(acc.checks.contains(&"CT-UNDECLARED"), state == "readable", "905/{state}");
+            let ct_report = acc.finish();
+            assert_eq!(ct_report.checks_run.contains(&"CT-UNDECLARED"), state == "readable", "905/{state}");
+            let mut acc = Acc::with_limits(Limits::default());
             let xml = check_xml(&pkg, &mut acc);
             let mut acc = Acc::with_limits(Limits::default());
             check_typed_image_refs(&pkg, &xml.references(), &mut acc);
-            assert_eq!(acc.findings.iter().any(|f| f.rule == "REL-TYPED"), !skip, "2034/{state}");
+            let img_report = acc.finish();
+            assert_eq!(img_report.findings.iter().any(|f| f.rule == "REL-TYPED"), !skip, "2034/{state}");
             let mut acc = Acc::with_limits(Limits::default());
             check_typed_targets(&pkg, &mut acc);
-            assert_eq!(acc.findings.iter().any(|f| f.rule == "REL-TYPED"), !skip, "2097/{state}");
+            let target_report = acc.finish();
+            assert_eq!(target_report.findings.iter().any(|f| f.rule == "REL-TYPED"), !skip, "2097/{state}");
             // Site 3650's manifest-driven note belongs to the explicit no-owner fallback.
             pkg.main = Resolution::Absent;
             pkg.glossary = Resolution::Absent;
@@ -154,9 +158,10 @@ fn round18_content_availability_sites() {
             let xml = check_xml(&pkg, &mut acc);
             let mut acc = Acc::with_limits(Limits::default());
             check_custom_xml(&pkg, &xml, &mut acc);
-            assert!(!acc.findings.iter().any(|f| f.rule == "CUSTOMXML-SCHEMA"), "3650/{state}");
+            let custom_report = acc.finish();
+            assert!(!custom_report.findings.iter().any(|f| f.rule == "CUSTOMXML-SCHEMA"), "3650/{state}");
             assert_eq!(
-                acc.coverage.iter().any(|n| n.contains("custom XML schema references were not checked")),
+                custom_report.coverage_notes.iter().any(|n| n.contains("custom XML schema references were not checked")),
                 state == "unavailable",
                 "3650 informational/{state}"
             );
