@@ -3530,3 +3530,56 @@ fn compare_tokens_borrow_source_text_and_char_props_without_cloning() {
     assert!(compared.run_ranges().any(|(r, c)| c.del.is_some() && compared.text[r].contains('X')));
     assert!(compared.run_ranges().any(|(r, c)| c.ins.is_some() && compared.text[r].contains("other")));
 }
+
+/// #5861: Verifies revision range mapping across lowercase expansions (e.g. İ -> i\u{0307}).
+#[test]
+fn compare_maps_revision_ranges_across_lowercase_expansions() {
+    let mut orig = Document::from_text("i\u{0307} keep");
+    orig.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Insert, author: "Author".into(), date: "2026-11-11T00:00:00Z".into(), move_name: None, date_utc: None });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(0, 4, &|c| c.ins = Some(0));
+    }
+    let rev = Document::from_text("İ keep");
+    let mut s = Session::new(orig);
+    let path = std::env::temp_dir().join(format!("wc-compare-case-exp-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "caseChanges": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let p = s.doc.body[0].as_para().unwrap();
+    let keep_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("keep")).unwrap();
+    assert_eq!(keep_run.1.ins, None);
+}
+
+/// #5861: Verifies revision range mapping across Greek final sigma and whitespace normalization.
+#[test]
+fn compare_maps_revision_ranges_across_greek_final_sigma() {
+    let mut orig = Document::from_text("ΟΣ        keep");
+    orig.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Insert, author: "Author".into(), date: "2026-11-11T00:00:00Z".into(), move_name: None, date_utc: None });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(0, 12, &|c| c.ins = Some(0));
+    }
+    let rev = Document::from_text("ος keep");
+    let path = std::env::temp_dir().join(format!("wc-compare-greek-sigma-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "caseChanges": false, "whiteSpace": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let p = s.doc.body[0].as_para().unwrap();
+    let keep_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("keep")).unwrap();
+    assert_eq!(keep_run.1.ins, None);
+}
+
+/// #5861: Verifies that put_del preserves another author's existing deletion revision.
+#[test]
+fn compare_word_diff_put_del_preserves_existing_deletion_author() {
+    let mut orig = Document::from_text("keep gone changed");
+    orig.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Delete, author: "Alice".into(), date: "2026-11-11T00:00:00Z".into(), move_name: None, date_utc: None });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(5, 10, &|c| c.del = Some(0));
+    }
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"text": "keep revised"})).unwrap();
+    let p = s.doc.body[0].as_para().unwrap();
+    let gone = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("gone")).unwrap();
+    assert_eq!(gone.1.del, Some(0));
+}
