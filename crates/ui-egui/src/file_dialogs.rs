@@ -714,8 +714,12 @@ impl WordApp {
 
     /// Request loading local system installed fonts (web: queryLocalFonts).
     pub(crate) fn load_system_fonts(&mut self) {
-        if let Some(f) = &self.services.load_system_fonts {
-            f();
+        if let Some(load) = &self.services.load_system_fonts {
+            use wordcraft_engine::cmd::font::{font_key, missing_fonts};
+
+            let layout = self.session.layout();
+            let preferred = missing_fonts(&self.session.doc, &layout).into_iter().map(|missing| font_key(&missing.font)).collect();
+            load(preferred);
         } else {
             self.status(tl!("All system fonts are already available."));
         }
