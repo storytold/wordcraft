@@ -35,6 +35,14 @@ pub(crate) struct StyleMapRow {
     pub reason: String,
     pub sample: String,
     pub target: String,
+    /// Whether Apply can write Body text for this row. Engine computes it with the same
+    /// protection and no-op checks as Apply; an older preview omitting it keeps Body available.
+    #[serde(default = "default_true")]
+    pub body_available: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -58,6 +66,20 @@ fn target_choices(levels: &[u8]) -> Vec<String> {
 
 fn fallback_targets() -> Vec<String> {
     TARGETS.iter().map(|target| (*target).to_owned()).collect()
+}
+
+/// Body is omitted for a row only when the engine proved Apply would write locked Normal.
+/// A preselected target is always kept so the selector still has a matching option.
+fn choices_for_row(available: &[String], row: &StyleMapRow) -> Vec<String> {
+    let mut choices: Vec<String> = available
+        .iter()
+        .filter(|target| row.body_available || target.as_str() != "body")
+        .cloned()
+        .collect();
+    if !choices.contains(&row.target) {
+        choices.push(row.target.clone());
+    }
+    choices
 }
 
 fn target_label(target: &str) -> String {
@@ -109,10 +131,20 @@ fn fill_row_labels(rows: &mut [StyleMapRow]) {
     // cannot give two controls the same accessible name.
     let mut used: BTreeSet<String> = BTreeSet::new();
     for row in rows.iter_mut() {
-        if !used.insert(row.label.clone()) {
-            row.label = format!("{} [{}]", row.label, row.id);
-            used.insert(row.label.clone());
+        if used.insert(row.label.clone()) {
+            continue;
         }
+        // The plain id suffix may itself belong to a real style name or an earlier suffix.
+        // Retry deterministically until the label is genuinely unused (#10126 review).
+        let base = format!("{} [{}]", row.label, row.id);
+        let mut candidate = base.clone();
+        let mut suffix = 2;
+        while used.contains(&candidate) {
+            candidate = format!("{base} [{suffix}]");
+            suffix += 1;
+        }
+        row.label = candidate;
+        used.insert(row.label.clone());
     }
 }
 
@@ -149,10 +181,7 @@ impl WordForm for HeadingMapForm {
                     };
                     Text::new(used).show(ui);
                     Text::new(tl!(&row.reason).to_owned()).show(ui);
-                    let mut choices = available.clone();
-                    if !choices.contains(&row.target) {
-                        choices.push(row.target.clone());
-                    }
+                    let mut choices = choices_for_row(&available, row);
                     let options: Vec<Entry<String>> = choices.iter().map(|t| Entry::new(t.clone(), target_label(t))).collect();
                     let _ = Select::new(Label::from(row.label.clone()), Bind::bound(&mut row.target), &options)
                         .id_salt(format!("style-map-{}", row.id))
@@ -181,6 +210,24 @@ impl WordForm for HeadingMapForm {
     }
 }
 
+/// Picker targets from the engine preview. An explicit empty list means every heading level is
+/// locked, so the picker must stay empty; only a missing field falls back to the full set.
+fn available_targets(preview: &Value) -> Vec<String> {
+    preview
+        .get("availableHeadingLevels")
+        .and_then(Value::as_array)
+        .map(|levels| {
+            let usable: Vec<u8> = levels
+                .iter()
+                .filter_map(Value::as_u64)
+                .filter_map(|level| u8::try_from(level).ok())
+                .filter(|level| (1..=9).contains(level))
+                .collect();
+            target_choices(&usable)
+        })
+        .unwrap_or_else(fallback_targets)
+}
+
 /// Opens the preview by asking the engine for its style suggestions.
 pub(crate) fn open(app: &mut WordApp, _name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     let preview = app.session.run("tools.previewHeadingStyleMap", &json!({})).ok()?;
@@ -200,6 +247,7 @@ pub(crate) fn open(app: &mut WordApp, _name: &str, _params: &Value, parent: Opti
                         reason: st.get("reason").and_then(Value::as_str).unwrap_or_default().to_owned(),
                         sample: st.get("sample").and_then(Value::as_str).unwrap_or_default().to_owned(),
                         target: suggested,
+                        body_available: st.get("bodyAvailable").and_then(Value::as_bool).unwrap_or(true),
                     })
                 })
                 .collect()
@@ -209,26 +257,18 @@ pub(crate) fn open(app: &mut WordApp, _name: &str, _params: &Value, parent: Opti
     // the ids, so both the row and its selector label must expose the id whenever a name is
     // shared (#10126 round-10 review).
     fill_row_labels(&mut rows);
-    let available_targets = preview
-        .get("availableHeadingLevels")
-        .and_then(Value::as_array)
-        .map(|levels| {
-            let usable: Vec<u8> = levels
-                .iter()
-                .filter_map(Value::as_u64)
-                .filter_map(|level| u8::try_from(level).ok())
-                .filter(|level| (1..=9).contains(level))
-                .collect();
-            if usable.is_empty() { fallback_targets() } else { target_choices(&usable) }
-        })
-        .unwrap_or_else(fallback_targets);
+    let targets = available_targets(&preview);
     let body_blocked = preview.get("bodyBlocked").and_then(Value::as_bool).unwrap_or(false);
-    Some(open_form(app, parent, HeadingMapForm { rows, available_targets, body_blocked }))
+    Some(open_form(app, parent, HeadingMapForm { rows, available_targets: targets, body_blocked }))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{StyleMapRow, fallback_targets, fill_row_labels, row_display_label, target_choices};
+    use super::{
+        StyleMapRow, available_targets, choices_for_row, fallback_targets, fill_row_labels,
+        row_display_label, target_choices,
+    };
+    use serde_json::json;
 
     #[test]
     fn duplicate_display_names_include_the_style_id_in_the_shared_label() {
@@ -275,5 +315,48 @@ mod tests {
         assert_eq!(target_choices(&[2, 4, 9]), ["keep", "body", "h2", "h4", "h9"]);
         assert_eq!(target_choices(&[]), ["keep", "body"]);
         assert_eq!(fallback_targets().len(), 11, "the fallback keeps the old full picker");
+    }
+
+    #[test]
+    fn explicit_empty_heading_levels_stay_empty() {
+        // The open path uses this helper, so an explicit [] from the engine cannot come back
+        // as the full Heading 1-9 picker after all targets were locked (#10126 review).
+        assert_eq!(available_targets(&json!({"availableHeadingLevels": []})), ["keep", "body"]);
+        assert_eq!(
+            available_targets(&json!({"availableHeadingLevels": [2, 4]})),
+            ["keep", "body", "h2", "h4"]
+        );
+    }
+
+    #[test]
+    fn absent_heading_levels_use_full_fallback() {
+        assert_eq!(available_targets(&json!({})), fallback_targets());
+    }
+
+    #[test]
+    fn body_choice_omitted_only_when_the_row_would_write_locked_normal() {
+        let available = vec!["keep".to_owned(), "body".to_owned(), "h2".to_owned()];
+        let locked = StyleMapRow { target: "h2".into(), body_available: false, ..Default::default() };
+        assert_eq!(choices_for_row(&available, &locked), ["keep", "h2"]);
+        let safe = StyleMapRow { target: "body".into(), body_available: true, ..Default::default() };
+        assert_eq!(choices_for_row(&available, &safe), ["keep", "body", "h2"]);
+        let preselected = StyleMapRow { target: "body".into(), body_available: false, ..Default::default() };
+        assert_eq!(choices_for_row(&available, &preselected), ["keep", "h2", "body"]);
+    }
+
+    #[test]
+    fn suffix_retries_keep_every_label_unique() {
+        // A real style already owns `Report (A) [A] [Z]`; the retry must not collide with it.
+        let mut rows = vec![
+            StyleMapRow { id: "A".into(), name: "Report".into(), ..Default::default() },
+            StyleMapRow { id: "B".into(), name: "Report".into(), ..Default::default() },
+            StyleMapRow { id: "C".into(), name: "Report (A)".into(), ..Default::default() },
+            StyleMapRow { id: "D".into(), name: "Report (A) [A] [Z]".into(), ..Default::default() },
+            StyleMapRow { id: "Z".into(), name: "Report (A) [A]".into(), ..Default::default() },
+        ];
+        fill_row_labels(&mut rows);
+        let labels: std::collections::BTreeSet<_> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels.len(), rows.len(), "labels: {:?}", rows.iter().map(|r| &r.label).collect::<Vec<_>>());
+        assert_eq!(rows[4].label, "Report (A) [A] [Z] [2]");
     }
 }

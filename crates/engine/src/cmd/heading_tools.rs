@@ -398,7 +398,9 @@ fn is_toc_style(id: &str, name: &str) -> bool {
     // number, so `目录 2026 Notes` and `Table of Contents 2nd Draft` stay custom styles.
     let numeric_level = |rest: &str| -> bool {
         let rest = rest.trim();
-        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+        // Only a complete single-digit outline level is a TOC level. `目录 2026` and
+        // `Table of Contents 0` are custom styles, not built-in TOC levels (#10126 review).
+        rest.len() == 1 && matches!(rest.as_bytes()[0], b'1'..=b'9')
     };
     // Built-in ids `toc`, `tocheading`, `toc1`..`toc9`.
     if lid == "toc" || lid == "tocheading" {
@@ -577,15 +579,30 @@ fn numbering_needs_clear(s: &Session, p: &wordcraft_doc::Paragraph, id: &str) ->
 /// inherited from the paragraph style; a `num: 0` override or `numFmt="none"` literal label is not
 /// a generated label (#10126 review).
 fn automatic_numbering(s: &Session, props: &ParaProps) -> Option<wordcraft_doc::props::NumRef> {
+    use wordcraft_doc::section::NumFormat;
     let n = s.doc.styles.resolve_para(props).numbering?;
     if n.num == 0 {
         return None;
     }
-    s.doc
-        .numbering
-        .level(n.num, n.level)
-        .is_some_and(|level| level.format != wordcraft_doc::section::NumFormat::None)
-        .then_some(n)
+    let level = s.doc.numbering.level(n.num, n.level)?;
+    if matches!(level.format, NumFormat::None | NumFormat::Bullet) {
+        return None;
+    }
+    // A level whose template is literal text (`RESPONSE:`) or a bullet shows no generated
+    // number even when `format` is set. Follow the renderer's placeholder rules, including
+    // levels referenced by `%n` and the missing-level fallback (#10126 round-10 review).
+    let referenced = wordcraft_doc::numbering::template_levels(&level.text);
+    if referenced.is_empty() {
+        return None;
+    }
+    for index in referenced {
+        match s.doc.numbering.level(n.num, index as u8) {
+            None => return Some(n), // renderer still emits a number for an unknown level
+            Some(ref_level) if !matches!(ref_level.format, NumFormat::None | NumFormat::Bullet) => return Some(n),
+            Some(_) => {}
+        }
+    }
+    None
 }
 
 /// Whether submitting `target` would replace or discard a generated label the paragraph already
@@ -746,6 +763,10 @@ fn preview_heading_style_map(s: &mut Session, _v: &Value) -> CmdResult {
     // same rule as Apply: `resolved_level` treats level 9 as body text, so an explicit
     // `outlineLevel: 9` must not block a valid Body choice (#10126 round-10 review).
     let body_blocked = resolved_level(s, "Normal").is_some();
+    // With formatting protection on, a Body row Apply would actually write targets locked
+    // Normal and the whole map is rejected. Tell the picker per row so it never offers a
+    // choice Apply cannot honour; a locked style that needs no write is still fine (#10126 review).
+    let normal_locked = s.doc.settings.protect_formatting && style_is_locked(s, "Normal");
     for path in s.doc.para_paths(StoryRef::Body) {
         if skip_para(s, &path, &field_paths) {
             continue;
@@ -832,6 +853,15 @@ fn preview_heading_style_map(s: &mut Session, _v: &Value) -> CmdResult {
         } else {
             (TARGET_KEEP.to_string(), "keep")
         };
+        // Exactly Apply's Body eligibility: a no-op (Normal already applied, including the
+        // direct-override checks in `style_applied`) writes nothing, and a Normal that supplies
+        // an outline level makes the row a skip. Only a real write to a locked Normal is unsafe.
+        let body_available = !normal_locked
+            || body_blocked
+            || paths
+                .iter()
+                .filter_map(|path| s.doc.para(StoryRef::Body, path))
+                .all(|p| style_applied(s, p, "Normal"));
         styles.push(json!({
             "id": id,
             "name": name,
@@ -839,6 +869,7 @@ fn preview_heading_style_map(s: &mut Session, _v: &Value) -> CmdResult {
             "suggested": suggested,
             "reason": reason,
             "sample": sample,
+            "bodyAvailable": body_available,
         }));
     }
     Ok(json!({
@@ -1242,6 +1273,29 @@ mod tests {
         assert_eq!(style(&s, 0), "Heading1");
         assert_eq!(style(&s, 1), "TOC1");
         assert!(super::skip_para(&s, &Path::top(1), &BTreeSet::new()));
+    }
+
+    #[test]
+    fn multi_paragraph_range_fields_are_skipped_by_apply_and_cleanup() {
+        // FieldStart and FieldEnd live in different paragraphs; the middle paragraph holds no
+        // marker, so a marker-only check would promote/clean it (#10126 review).
+        let mut s = session("Field start\n1.1 Scope\nOutside");
+        let c = wordcraft_doc::props::CharProps::default();
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(
+            0,
+            InlineObject::FieldStart { instr: "REF X".into(), locked: false, dirty: false },
+            &c,
+        ).unwrap();
+        let end = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().len();
+        s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().insert_object(end, InlineObject::FieldEnd, &c).unwrap();
+
+        let r = s.run("tools.applyHeadingStyles", &json!({})).unwrap();
+        assert_eq!(r["skipped"], json!(2), "{r}");
+        assert_eq!(style(&s, 1), "Normal", "a paragraph inside a range field must stay eligible");
+
+        let r2 = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
+        assert_eq!(r2["skipped"], json!(2), "{r2}");
+        assert!(texts(&s)[1].contains("1.1 Scope"), "cleanup must not delete a field result prefix");
     }
 
     fn cover_style_session() -> Session {
@@ -1739,6 +1793,30 @@ mod tests {
         }
         let r2 = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
         assert_eq!(r2["bodyBlocked"], json!(true), "{r2}");
+    }
+
+    #[test]
+    fn preview_reports_body_availability_per_row_for_locked_normal() {
+        // Apply rejects the whole map when a row writes locked Normal. Preview must tell the
+        // picker which rows can offer Body, using Apply's no-op rule rather than a global flag.
+        let mut s = session("Heading text\nPlain body text");
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.get_mut("Normal").unwrap().locked = true;
+        }
+        s.doc.settings.protect_formatting = true;
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let rows = r["styles"].as_array().unwrap();
+        let h1 = rows.iter().find(|x| x["id"] == "Heading1").expect("heading row");
+        let normal = rows.iter().find(|x| x["id"] == "Normal").expect("normal row");
+        assert_eq!(h1["bodyAvailable"], json!(false), "{h1}");
+        assert_eq!(normal["bodyAvailable"], json!(true), "{normal}: a no-op needs no write");
+
+        s.doc.settings.protect_formatting = false;
+        let r2 = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let h1_unlocked = r2["styles"].as_array().unwrap().iter().find(|x| x["id"] == "Heading1").unwrap();
+        assert_eq!(h1_unlocked["bodyAvailable"], json!(true), "{h1_unlocked}");
     }
 
     #[test]
