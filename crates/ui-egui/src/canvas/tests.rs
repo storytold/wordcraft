@@ -4300,6 +4300,68 @@ fn a_cell_selection_survives_an_equation_padding_right_click() {
     assert_eq!(h.state().session.cell_range(), Some(&before), "the selected column survives");
 }
 
+/// A right-click on text outside the selected cells must drop the cells, even when the selection's
+/// endpoints span that text (#10132 review). The full secondary handler clears the cells before
+/// the ordinary selection check; the Read Mode/open-menu helper must do the same.
+#[test]
+fn a_right_click_outside_the_selected_cells_moves_the_selection() {
+    let mut h = table_window();
+    // Put text in column 1, then select column 0. The column selection's endpoints span column 1's
+    // text, so the ordinary selection-rect check would otherwise keep the cells on a click there.
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![0, 0, 0, 0]), 0)));
+    h.state_mut().run("table.selectColumn", json!({})).unwrap();
+    steps(&mut h, 3);
+    assert!(h.state().session.cell_range().is_some(), "column 0 is selected");
+
+    // Column 1's cell rect: a click there is outside the selected column 0 cells, but still
+    // between the column selection's stream endpoints.
+    let at = {
+        let layout = h.state_mut().session.layout();
+        let rect = layout.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                wordcraft_layout::Placed::Cell { rect, row: 0, cell: 1, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("column 1 cell rect");
+        super::navigation::page_to_screen(h.state_mut(), 0, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5).expect("on screen")
+    };
+    {
+        let layout = h.state_mut().session.layout();
+        let pages = h.state().canvas.shown.pages.clone();
+        super::input::select_secondary_text(h.state_mut(), &layout, &pages, at);
+    }
+    assert!(h.state().session.cell_range().is_none(), "the cells outside the clicked text were dropped");
+}
+
+/// Editing an equation then selecting whole cells can leave equation mode active. A right-click on
+/// those cells must leave equation mode without dropping the cell selection (#10132 review).
+#[test]
+fn a_right_click_in_selected_cells_leaves_equation_mode_and_keeps_the_cells() {
+    let mut h = table_window();
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![0, 0, 0, 0]), 0)));
+    h.state_mut().run("insert.equation", json!({"linear": "x+y", "edit": true})).unwrap();
+    steps(&mut h, 6);
+    assert!(h.state().session.math.is_some(), "the equation is being edited");
+    h.state_mut().run("table.selectColumn", json!({})).unwrap();
+    steps(&mut h, 3);
+    let before = h.state().session.cell_range().expect("the column is selected").clone();
+
+    let at = {
+        let layout = h.state_mut().session.layout();
+        let caret = layout.caret(&Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![0, 0, 0, 0]), 0)).expect("equation caret");
+        super::navigation::page_to_screen(h.state_mut(), caret.page, caret.x, caret.top + caret.height * 0.5).expect("on screen")
+    };
+    {
+        let layout = h.state_mut().session.layout();
+        let pages = h.state().canvas.shown.pages.clone();
+        super::input::select_secondary_text(h.state_mut(), &layout, &pages, at);
+    }
+    assert!(h.state().session.math.is_none(), "equation mode was left before opening the menu");
+    assert_eq!(h.state().session.cell_range(), Some(&before), "the selected column survives the equation exit");
+}
+
 /// The framework can absorb the primary press that closes a menu, leaving only its release in
 /// the app's input. The app's own menu state must still clear, or the next pass reopens it.
 #[test]

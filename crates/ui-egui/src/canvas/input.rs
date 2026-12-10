@@ -335,16 +335,31 @@ impl CanvasTool for PageTextTool<'_> {
 pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages: &[PlacedPage], at: Pos2) {
     let Some((page, x, y)) = page_of(pages, at) else { return };
     let point = wordcraft_geom::Point::new(x, y);
-    // Text rectangles exclude cell padding, and `equation_hit` tolerates two points beyond an
-    // equation. Check the selected cells first, as the full secondary handler does: otherwise a
-    // right-click in a selected cell's padding near an equation replaces the cells with a caret
-    // and disables Copy (#10132 review).
-    if let Some(range) = app.session.cell_range()
-        && wordcraft_engine::cmd::table_mouse::cell_rects(layout, &app.session.doc, range)
+    // Selected table cells: a right-click off them drops them, even between the selection's ends
+    // (beside a selected column), so the menu acts on the text clicked. On a selected cell the
+    // cells stay selected for the menu (#10132 review). Match `handle_secondary_selection`: the
+    // ordinary text-selection check below would otherwise keep the cells because their endpoints
+    // span the intervening text.
+    if let Some(range) = app.session.cell_range() {
+        let on_cells = wordcraft_engine::cmd::table_mouse::cell_rects(layout, &app.session.doc, range)
             .iter()
-            .any(|(pi, r)| *pi == page && r.contains(point))
-    {
-        return;
+            .any(|(pi, r)| *pi == page && r.contains(point));
+        if on_cells {
+            // An equation can stay open across `table.selectColumn`. Its context menu rows must
+            // not appear while the cells are selected, so leave equation mode first. `exit` puts
+            // the caret in the equation and would break the cell range (which tracks `sel`), so
+            // restore the exact selection afterwards (#10132 review).
+            if app.session.math.is_some() {
+                let cells_sel = app.session.sel.clone();
+                let _ = app.run("equation.exit", json!({}));
+                app.session.set_selection(cells_sel);
+            }
+            return;
+        }
+        if let Some(pos) = layout.hit(page, x, y, app.session.sel.focus.story) {
+            app.session.set_selection(wordcraft_engine::Selection::caret(pos));
+            app.session.set_page_hint(page);
+        }
     }
     // An open equation keeps its own menu commands and its anchor. Leave it before moving the
     // caret: `set_selection` does not clear `session.math`, and exiting afterwards would restore
