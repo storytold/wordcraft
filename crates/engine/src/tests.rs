@@ -2926,6 +2926,68 @@ fn paste_special_lists_and_pastes_a_picture() {
     assert!(s.run("edit.pasteSpecial", &json!({"as": "picture"})).is_err());
 }
 
+/// Pasting an HTML clipboard payload with remote `<img>` URLs fetches and embeds the pictures
+/// alongside the formatted text (#3292), while refusing `file://` URLs and gracefully keeping
+/// text when a fetch fails.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn html_paste_fetches_remote_images_and_resolves_cf_html_source_url() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let png = tiny_png();
+    let server = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else { break };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req.split_whitespace().nth(1).unwrap_or("/");
+            if path == "/photo.png" {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&png);
+            } else {
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        }
+    });
+
+    // 1. Standard paste with formatted text + absolute remote <img>.
+    let mut s1 = s();
+    let html = format!(r#"<p>Hello <b>world</b></p><p><img src="http://127.0.0.1:{port}/photo.png" alt="pic"></p>"#);
+    run(&mut s1, "edit.paste", json!({"text": "Hello world", "html": html}));
+    assert_eq!(s1.doc.media.len(), 1, "remote <img> should be embedded");
+    assert!(s1.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Hello world"));
+
+    // 2. Paste Special (HTML) with CF_HTML SourceURL and root-relative <img src="/photo.png">.
+    let mut s2 = s();
+    let frag = r#"<p>Caption</p><img src="/photo.png" alt="rel">"#;
+    let cf = format!(
+        "Version:0.9\r\nStartHTML:00000000\r\nEndHTML:00000000\r\nStartFragment:00000000\r\nEndFragment:00000000\r\nSourceURL:http://127.0.0.1:{port}/article/post.html\r\n"
+    );
+    let start_frag = cf.len();
+    let end_frag = start_frag + frag.len();
+    let cf_payload = format!(
+        "Version:0.9\r\nStartHTML:{start_frag:08}\r\nEndHTML:{end_frag:08}\r\nStartFragment:{start_frag:08}\r\nEndFragment:{end_frag:08}\r\nSourceURL:http://127.0.0.1:{port}/article/post.html\r\n{frag}"
+    );
+    run(&mut s2, "edit.pasteSpecial", json!({"as": "html", "html": cf_payload}));
+    assert_eq!(s2.doc.media.len(), 1, "relative <img> should resolve against CF_HTML SourceURL");
+
+    // 3. Missing remote image (404) and file:// URLs do not fail the paste or load local files.
+    let mut s3 = s();
+    let html_err = format!(r#"<p>Still pasted</p><img src="http://127.0.0.1:{port}/missing.png" alt="miss"><img src="file:///etc/passwd" alt="no">"#);
+    run(&mut s3, "edit.paste", json!({"text": "Still pasted", "html": html_err}));
+    assert_eq!(s3.doc.media.len(), 0);
+    assert!(s3.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Still pasted"));
+
+    // Wake/finish server thread if fewer than 4 connections arrived.
+    drop(std::net::TcpStream::connect(("127.0.0.1", port)));
+    let _ = server.join();
+}
+
 #[test]
 fn clipboard_pane_collects_copies_and_pastes_one_undoably() {
     let mut s = s();
