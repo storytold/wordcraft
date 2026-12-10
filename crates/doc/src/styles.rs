@@ -508,6 +508,10 @@ pub const HEADING_BLUE: Rgb = Rgb(0x0F, 0x47, 0x61);
 /// names a missing font. Both constants name the same family.
 pub const BODY_FONT: &str = "Inter";
 pub const HEADING_FONT: &str = "Inter";
+/// The font of text that no run, style or document default names a font for: Word draws it in
+/// Times New Roman, so a file that names no font anywhere opens as it does in Word (#10367). New
+/// documents name [`BODY_FONT`] in their defaults, so they never fall back to it.
+pub const UNNAMED_FONT: &str = "Times New Roman";
 
 fn chr() -> CharProps {
     CharProps::default()

@@ -84,7 +84,7 @@ impl From<&CharProps> for ResolvedChar {
     fn from(c: &CharProps) -> Self {
         ResolvedChar {
             // A symbol character is shown in its own font (`w:sym`), whatever the run's font.
-            font: c.shown_font().map(str::to_string).unwrap_or_else(|| crate::styles::BODY_FONT.to_string()),
+            font: c.shown_font().map(str::to_string).unwrap_or_else(|| crate::styles::UNNAMED_FONT.to_string()),
             size: c.size.unwrap_or(crate::props::DEFAULT_FONT_SIZE).clamp(1.0, 1638.0),
             bold: c.bold.unwrap_or(false),
             italic: c.italic.unwrap_or(false),
@@ -119,7 +119,7 @@ impl From<&CharProps> for ResolvedChar {
             lang: c.lang.clone(),
             rtl: c.rtl.unwrap_or(false),
             cs: c.cs.unwrap_or(false),
-            font_cs: c.font_cs.clone().or_else(|| c.font.clone()).unwrap_or_else(|| crate::styles::BODY_FONT.to_string()),
+            font_cs: c.font_cs.clone().or_else(|| c.font.clone()).unwrap_or_else(|| crate::styles::UNNAMED_FONT.to_string()),
             font_ea: c.font_ea.clone(),
             font_ea_theme: c.font_ea_theme,
             size_cs: c.size_cs.or(c.size).unwrap_or(crate::props::DEFAULT_FONT_SIZE).clamp(1.0, 1638.0),
