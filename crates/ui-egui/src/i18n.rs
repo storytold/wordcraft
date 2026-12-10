@@ -77,7 +77,7 @@ pub struct LangInfo {
 
 /// The languages WordCraft offers, when their catalogs are embedded. English first: it is the
 /// fallback and the source language.
-pub static LANGUAGES: [LangInfo; 29] = [
+pub static LANGUAGES: [LangInfo; 30] = [
     LangInfo { code: "en", prefer_hans: false, editing_lang: None },
     // Simplified Chinese; `zh`, `zh-CN`, `zh-SG` and `zh-Hans-*` resolve here (the crate's matching).
     LangInfo { code: "zh-hans", prefer_hans: true, editing_lang: None },
@@ -139,6 +139,9 @@ pub static LANGUAGES: [LangInfo; 29] = [
     // Bosnian, Latin script; `bs`, `bs-BA`, `bs_BA.UTF-8` and `bs-Latn-BA` resolve here. Cyrillic
     // Bosnian (`bs-Cyrl-*`) has no catalog, so it stays in English.
     LangInfo { code: "bs", prefer_hans: false, editing_lang: None },
+    // Hindi, Devanagari script; `hi`, `hi-IN` and `hi_IN.UTF-8` resolve here. WordCraft doesn't proof
+    // Hindi yet, so it doesn't set the language of new documents.
+    LangInfo { code: "hi", prefer_hans: false, editing_lang: None },
 ];
 
 /// Interface languages written right to left. Their catalogs are written in typing order and
@@ -255,7 +258,7 @@ impl Lang {
     /// Every registered language in the order a picker lists them: English first (the source
     /// language and the fallback), then the rest by their own name with accents folded, so
     /// Čeština sits under C rather than after Z. Names in other scripts follow the Latin ones in
-    /// code point order: Greek, Cyrillic, Arabic, then the CJK languages.
+    /// code point order: Greek, Cyrillic, Arabic, Devanagari, then the CJK languages.
     pub fn for_picker() -> Vec<Lang> {
         let mut rest: Vec<Lang> = Lang::all().filter(|l| l.code() != Lang::EN.code()).collect();
         rest.sort_by_cached_key(|l| name_sort_key(l.name()));

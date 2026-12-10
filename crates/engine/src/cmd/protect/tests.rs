@@ -32,6 +32,30 @@ fn read_only_with_an_exception_allows_edits_only_inside_it() {
     assert_eq!(s.doc.settings.protection.as_deref(), Some("readOnly"));
 }
 
+/// Replace All covers every story, but in a protected document only the editable regions change:
+/// the same placeholder in a header, a footnote or the locked body text is left as it is, and
+/// the replacement in the editable region still goes through.
+#[test]
+fn replace_all_in_a_protected_document_skips_protected_matches() {
+    let mut s = Session::new(Document::from_text("Locked [NAME].\nFill [NAME] in."));
+    let header = s.run("insert.header", &json!({"text": "Header [NAME]"})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("caret.docStart", &json!({})).unwrap();
+    let note = s.run("references.footnote", &json!({"text": "Note [NAME]"})).unwrap()["id"].as_u64().unwrap() as u32;
+    s.sel = Selection::caret(Pos::body(0, 0));
+    select(&mut s, "Fill [NAME] in.");
+    s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+    s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+    let r = s.run("edit.replaceAll", &json!({"text": "[NAME]", "with": "Jane"})).unwrap();
+    assert_eq!(r["replaced"], 1, "{r}");
+    let body = s.doc.plain_text(StoryRef::Body).replace(OBJ, "");
+    assert!(body.contains("Locked [NAME]."), "{body}");
+    assert!(body.contains("Fill Jane in."), "{body}");
+    for id in [header, note] {
+        let first = Pos::new(StoryRef::Part(id), wordcraft_doc::Path::top(0), 0);
+        assert!(s.doc.para_at(&first).unwrap().text.contains("[NAME]"));
+    }
+}
+
 /// An exception that starts a line: Home, Left and Down put the caret before its start
 /// marker, and Enter and typing there go inside the exception. A caret after the end marker at
 /// the end of the line goes back inside it too.
@@ -213,7 +237,15 @@ fn tracked_changes_protection_keeps_revisions() {
     select(&mut s, "text");
     s.run("text.insert", &json!({"text": "words"})).unwrap();
     let before = s.doc.clone();
-    for id in ["review.acceptAll", "review.rejectAll", "review.accept", "review.reject", "review.trackChanges"] {
+    for id in [
+        "review.acceptAll",
+        "review.rejectAll",
+        "review.accept",
+        "review.reject",
+        "review.acceptAndNext",
+        "review.rejectAndNext",
+        "review.trackChanges",
+    ] {
         assert!(s.run(id, &json!({})).is_err(), "{id}");
     }
     assert_eq!(s.doc, before);

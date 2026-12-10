@@ -140,6 +140,42 @@ fn le16(v: &mut Vec<u8>, x: u16) {
 fn le32(v: &mut Vec<u8>, x: u32) {
     v.extend_from_slice(&x.to_le_bytes());
 }
+fn le64(v: &mut Vec<u8>, x: u64) {
+    v.extend_from_slice(&x.to_le_bytes());
+}
+fn write_zip64_eocd(out: &mut Vec<u8>, count: u64, cd_size: u64, cd_off: u64) -> usize {
+    let off = out.len();
+    le32(out, 0x0606_4B50);
+    le64(out, 44);
+    le16(out, 45);
+    le16(out, 45);
+    le32(out, 0);
+    le32(out, 0);
+    le64(out, count);
+    le64(out, count);
+    le64(out, cd_size);
+    le64(out, cd_off);
+    off
+}
+fn write_zip64_locator(out: &mut Vec<u8>, z64_off: u64, total_disks: u32) -> usize {
+    let off = out.len();
+    le32(out, 0x0706_4B50);
+    le32(out, 0);
+    le64(out, z64_off);
+    le32(out, total_disks);
+    off
+}
+fn plain_zip64(recs: &[Rec]) -> (Vec<u8>, usize, usize) {
+    let mut out = Vec::new();
+    let offs = write_locals(&mut out, recs);
+    let cd = out.len() as u64;
+    write_cd(&mut out, recs, &offs, &all(recs.len()), 0);
+    let size = out.len() as u64 - cd;
+    let z64_off = write_zip64_eocd(&mut out, recs.len() as u64, size, cd);
+    let loc_off = write_zip64_locator(&mut out, z64_off as u64, 1);
+    write_eocd(&mut out, 0xFFFF, 0xFFFF_FFFF, 0xFFFF_FFFF);
+    (out, z64_off, loc_off)
+}
 fn write_locals(out: &mut Vec<u8>, recs: &[Rec]) -> Vec<u64> {
     let mut offs = Vec::new();
     for r in recs {
@@ -366,13 +402,7 @@ fn stored_nested_case(nested: bool) {
     assert_eq!(a.offset(), 0);
     assert_eq!(a.central_directory_start(), 4044);
     let r = run(&format!("stored nested={nested}"), &z);
-    if nested {
-        // The measured ambiguity-retirement run breaks frozen round21/22
-        // outcomes. Keep this disclosed section-5 residual while it still binds.
-        disputed("stored nested residual", &r).unwrap();
-    } else {
-        assert_clean(&r);
-    }
+    assert_clean(&r);
 }
 #[test]
 fn stored_nested_zip() {
@@ -381,6 +411,353 @@ fn stored_nested_zip() {
 #[test]
 fn stored_no_signature_control() {
     stored_nested_case(false);
+}
+#[test]
+fn stored_nested_zip_non_final_entry_stays_disputed() {
+    // High 1: identical in shape to stored_nested_zip, but with one further ordinary part after
+    // the embedded-zip entry so the embedded zip is NOT the final central-directory record.
+    let inner = plain(&clean_recs(false));
+    for (nested, label) in [(false, "non-final control"), (true, "non-final stored nested zip")] {
+        let body = if nested { inner.clone() } else { vec![b'z'; inner.len()] };
+        let mut recs = clean_recs(false);
+        recs[0] = rec(
+            b"[Content_Types].xml",
+            ct(&[("/word/document.xml", CT_MAIN), ("/word/footnotes.xml", CT_FN), ("/word/embeddings/pkg.bin", "application/octet-stream")]),
+        );
+        recs.push(rec(b"word/embeddings/pkg.bin", body));
+        recs.push(rec(b"word/extra.xml", r#"<?xml version="1.0" encoding="UTF-8"?><x/>"#));
+        let z = plain(&recs);
+        let mut a = zip::ZipArchive::new(Cursor::new(z.as_slice())).unwrap();
+        assert_eq!(a.len(), 7);
+        assert_eq!(a.offset(), 0);
+        for i in 0..a.len() {
+            let mut f = a.by_index(i).unwrap();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+        }
+        let r = run(label, &z);
+        if nested {
+            disputed(label, &r).unwrap();
+            assert!(r.coverage_notes.iter().any(|n| n.contains("selection or decoded names disagree")));
+        } else {
+            assert_clean(&r);
+        }
+    }
+}
+#[test]
+fn stored_nested_zip_cd_last_not_physically_last_stays_disputed() {
+    // Central directory lists the embedded-zip entry last while another entry's data sits
+    // physically after it in the file. Clearance requires the central-last entry to also be
+    // physically last, so the dispute must stay standing.
+    let inner = plain(&clean_recs(false));
+    for (nested, label) in [(false, "cd-last non-physical control"), (true, "cd-last not physically last stored nested zip")] {
+        let body = if nested { inner.clone() } else { vec![b'z'; inner.len()] };
+        let mut recs = clean_recs(false);
+        recs[0] = rec(
+            b"[Content_Types].xml",
+            ct(&[("/word/document.xml", CT_MAIN), ("/word/footnotes.xml", CT_FN), ("/word/embeddings/pkg.bin", "application/octet-stream")]),
+        );
+        recs.push(rec(b"word/embeddings/pkg.bin", body));
+        recs.push(rec(b"word/extra.xml", r#"<?xml version="1.0" encoding="UTF-8"?><x/>"#));
+        let mut z = Vec::new();
+        let offs = write_locals(&mut z, &recs);
+        assert!(offs[6] > offs[5]);
+        let cd = z.len() as u64;
+        write_cd(&mut z, &recs, &offs, &[0, 1, 2, 3, 4, 6, 5], 0);
+        let size = z.len() as u64 - cd;
+        write_eocd(&mut z, recs.len() as u16, size as u32, cd as u32);
+        let mut a = zip::ZipArchive::new(Cursor::new(z.as_slice())).unwrap();
+        assert_eq!(a.len(), 7, "{label}");
+        assert_eq!(a.offset(), 0, "{label}");
+        for i in 0..a.len() {
+            let mut f = a.by_index(i).unwrap();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+        }
+        let r = run(label, &z);
+        if nested {
+            disputed(label, &r).unwrap();
+            assert!(r.coverage_notes.iter().any(|n| n.contains("selection or decoded names disagree")), "{label}");
+        } else {
+            assert_clean(&r);
+        }
+    }
+}
+#[test]
+fn stored_nested_zip_inconsistent_local_header_stays_disputed() {
+    // High 2: stored_nested_zip shape with the final containing entry's local header made
+    // inconsistent with its central record must keep the dispute standing (Incomplete).
+    let inner = plain(&clean_recs(false));
+    let mut recs = clean_recs(false);
+    recs[0] = rec(
+        b"[Content_Types].xml",
+        ct(&[("/word/document.xml", CT_MAIN), ("/word/footnotes.xml", CT_FN), ("/word/embeddings/pkg.bin", "application/octet-stream")]),
+    );
+    recs.push(rec(b"word/embeddings/pkg.bin", inner.clone()));
+    let base = plain(&recs);
+    let local = {
+        let mut a = zip::ZipArchive::new(Cursor::new(base.as_slice())).unwrap();
+        a.by_name("word/embeddings/pkg.bin").unwrap().header_start() as usize
+    };
+    assert_eq!(&base[local..local + 4], &[0x50, 0x4B, 0x03, 0x04]);
+
+    // 1. Local compressed size disagrees with central compressed size (no data-descriptor flag).
+    let mut bad_size = base.clone();
+    let wrong_size = (inner.len() as u32).saturating_sub(1);
+    bad_size[local + 18..local + 22].copy_from_slice(&wrong_size.to_le_bytes());
+
+    // 2. Local filename bytes disagree with central record's name (same length, same data_start).
+    let mut bad_name = base.clone();
+    let name_len = u16::from_le_bytes(bad_name[local + 26..local + 28].try_into().unwrap()) as usize;
+    bad_name[local + 30 + name_len - 1] = b'x';
+
+    // 3. Data-descriptor bit set only in local header (central flag remains 0) with zeroed local sizes.
+    let mut bad_dd = base.clone();
+    bad_dd[local + 6..local + 8].copy_from_slice(&0x0008u16.to_le_bytes());
+    bad_dd[local + 18..local + 22].copy_from_slice(&0u32.to_le_bytes());
+    bad_dd[local + 22..local + 26].copy_from_slice(&0u32.to_le_bytes());
+
+    for (label, z) in [
+        ("inconsistent local compressed size", bad_size),
+        ("inconsistent local filename", bad_name),
+        ("inconsistent local data-descriptor flag", bad_dd),
+    ] {
+        let mut a = zip::ZipArchive::new(Cursor::new(z.as_slice())).unwrap();
+        assert_eq!(a.len(), 6, "{label}");
+        assert_eq!(a.offset(), 0, "{label}");
+        for i in 0..a.len() {
+            let mut f = a.by_index(i).unwrap();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+        }
+        let r = run(label, &z);
+        disputed(label, &r).unwrap();
+        assert!(r.coverage_notes.iter().any(|n| n.contains("selection or decoded names disagree")), "{label}");
+    }
+}
+#[test]
+fn stored_nested_zip_legitimate_local_header_variants_pass() {
+    // High 2 positive boundaries: data-descriptor flag with zeroed local sizes and legitimate
+    // local-vs-central extra-field differences must remain accepted for the final entry.
+    let inner = plain(&clean_recs(false));
+    let mut recs = clean_recs(false);
+    recs[0] = rec(
+        b"[Content_Types].xml",
+        ct(&[("/word/document.xml", CT_MAIN), ("/word/footnotes.xml", CT_FN), ("/word/embeddings/pkg.bin", "application/octet-stream")]),
+    );
+    recs.push(rec(b"word/embeddings/pkg.bin", inner.clone()));
+
+    // Variant 1: data-descriptor flag set in both local and central headers, zeroed local sizes,
+    // trailing 16-byte data descriptor before the central directory.
+    {
+        let mut out = Vec::new();
+        let mut offs = write_locals(&mut out, &recs[..recs.len() - 1]);
+        let last = recs.last().unwrap();
+        offs.push(out.len() as u64);
+        let crc = crc32(&last.body);
+        let len = last.body.len() as u32;
+        le32(&mut out, 0x0403_4B50);
+        le16(&mut out, 20);
+        le16(&mut out, last.flags | 0x0008);
+        le16(&mut out, 0);
+        le16(&mut out, 0);
+        le16(&mut out, 0x21);
+        le32(&mut out, 0);
+        le32(&mut out, 0);
+        le32(&mut out, 0);
+        le16(&mut out, last.name.len() as u16);
+        le16(&mut out, 0);
+        out.extend_from_slice(&last.name);
+        out.extend_from_slice(&last.body);
+        le32(&mut out, 0x0807_4B50);
+        le32(&mut out, crc);
+        le32(&mut out, len);
+        le32(&mut out, len);
+        let cd = out.len() as u64;
+        let mut cd_recs = recs.clone();
+        cd_recs.last_mut().unwrap().flags |= 0x0008;
+        write_cd(&mut out, &cd_recs, &offs, &all(cd_recs.len()), 0);
+        let size = out.len() as u64 - cd;
+        write_eocd(&mut out, cd_recs.len() as u16, size as u32, cd as u32);
+        assert_clean(&run("stored nested zip with data descriptor", &out));
+    }
+
+    // Variant 2: local header carries an extra field absent from the central directory record.
+    {
+        let mut out = Vec::new();
+        let mut offs = write_locals(&mut out, &recs[..recs.len() - 1]);
+        let last = recs.last().unwrap();
+        offs.push(out.len() as u64);
+        let local_extra = [0xFE, 0xCA, 0x04, 0x00, 1, 2, 3, 4];
+        le32(&mut out, 0x0403_4B50);
+        le16(&mut out, 20);
+        le16(&mut out, last.flags);
+        le16(&mut out, 0);
+        le16(&mut out, 0);
+        le16(&mut out, 0x21);
+        le32(&mut out, crc32(&last.body));
+        le32(&mut out, last.body.len() as u32);
+        le32(&mut out, last.body.len() as u32);
+        le16(&mut out, last.name.len() as u16);
+        le16(&mut out, local_extra.len() as u16);
+        out.extend_from_slice(&last.name);
+        out.extend_from_slice(&local_extra);
+        out.extend_from_slice(&last.body);
+        let cd = out.len() as u64;
+        write_cd(&mut out, &recs, &offs, &all(recs.len()), 0);
+        let size = out.len() as u64 - cd;
+        write_eocd(&mut out, recs.len() as u16, size as u32, cd as u32);
+        assert_clean(&run("stored nested zip with local-only extra field", &out));
+    }
+}
+#[test]
+fn stored_nested_zip64_embedded_final_entry_passes() {
+    // An embedded ZIP64 archive as the central-and-physically-last entry clears cleanly whether
+    // its locator holds an inner-relative offset or an outer-file offset inside the payload.
+    let (inner_rel, inner_z64, inner_loc) = plain_zip64(&clean_recs(false));
+    assert_eq!(zip::ZipArchive::new(Cursor::new(inner_rel.as_slice())).unwrap().len(), 5);
+    let mut recs = clean_recs(false);
+    recs[0] = rec(
+        b"[Content_Types].xml",
+        ct(&[("/word/document.xml", CT_MAIN), ("/word/footnotes.xml", CT_FN), ("/word/embeddings/pkg.bin", "application/octet-stream")]),
+    );
+    recs.push(rec(b"word/embeddings/pkg.bin", inner_rel.clone()));
+    let z_rel = plain(&recs);
+    let payload_start = {
+        let mut a = zip::ZipArchive::new(Cursor::new(z_rel.as_slice())).unwrap();
+        assert_eq!(a.len(), 6);
+        assert_eq!(a.offset(), 0);
+        a.by_name("word/embeddings/pkg.bin").unwrap().data_start() as usize
+    };
+    assert_clean(&run("stored nested zip64 (inner-relative locator)", &z_rel));
+
+    let mut inner_outer = inner_rel;
+    let outer_z64 = (payload_start + inner_z64) as u64;
+    inner_outer[inner_loc + 8..inner_loc + 16].copy_from_slice(&outer_z64.to_le_bytes());
+    recs.pop();
+    recs.push(rec(b"word/embeddings/pkg.bin", inner_outer));
+    let z_outer = plain(&recs);
+    assert_clean(&run("stored nested zip64 (outer-adjusted record inside payload)", &z_outer));
+}
+#[test]
+fn stored_nested_zip64_record_outside_payload_stays_disputed() {
+    // Comment B: a competing ZIP64 footer whose adjacent ZIP64 EOCD record lies outside the final
+    // entry's payload (in its local-header extra field) while the locator+EOCD start at
+    // payload_start must NOT clear the dispute.
+    for (label, total_disks) in
+        [("straddling zip64 record outside payload (valid metadata)", 1u32), ("straddling zip64 record outside payload (multi-disk locator)", 2u32)]
+    {
+        let mut recs = clean_recs(false);
+        recs[0] = rec(
+            b"[Content_Types].xml",
+            ct(&[("/word/document.xml", CT_MAIN), ("/word/footnotes.xml", CT_FN), ("/word/embeddings/pkg.bin", "application/octet-stream")]),
+        );
+        let mut out = Vec::new();
+        let mut offs = write_locals(&mut out, &recs);
+        let pkg_local = out.len();
+        offs.push(pkg_local as u64);
+        let pkg_name = b"word/embeddings/pkg.bin";
+        let mut local_extra = Vec::new();
+        le16(&mut local_extra, 0xCAFE);
+        le16(&mut local_extra, 56);
+        let z64_rel_in_extra = write_zip64_eocd(&mut local_extra, 1, 46, 0);
+        assert_eq!(local_extra.len(), 60);
+        let payload_start = pkg_local + 30 + pkg_name.len() + local_extra.len();
+        let z64_outer_off = pkg_local + 30 + pkg_name.len() + z64_rel_in_extra;
+        assert_eq!(z64_outer_off + 56, payload_start);
+
+        let mut payload = Vec::new();
+        write_zip64_locator(&mut payload, z64_outer_off as u64, total_disks);
+        write_eocd(&mut payload, 0xFFFF, 0xFFFF_FFFF, 0xFFFF_FFFF);
+        assert_eq!(payload.len(), 42);
+
+        le32(&mut out, 0x0403_4B50);
+        le16(&mut out, 20);
+        le16(&mut out, 0);
+        le16(&mut out, 0);
+        le16(&mut out, 0);
+        le16(&mut out, 0x21);
+        le32(&mut out, crc32(&payload));
+        le32(&mut out, payload.len() as u32);
+        le32(&mut out, payload.len() as u32);
+        le16(&mut out, pkg_name.len() as u16);
+        le16(&mut out, local_extra.len() as u16);
+        out.extend_from_slice(pkg_name);
+        out.extend_from_slice(&local_extra);
+        assert_eq!(out.len(), payload_start);
+        out.extend_from_slice(&payload);
+
+        recs.push(rec(pkg_name, payload));
+        let cd = out.len() as u64;
+        write_cd(&mut out, &recs, &offs, &all(recs.len()), 0);
+        let size = out.len() as u64 - cd;
+        write_eocd(&mut out, recs.len() as u16, size as u32, cd as u32);
+
+        let mut a = zip::ZipArchive::new(Cursor::new(out.as_slice())).unwrap();
+        assert_eq!(a.len(), 6, "{label}");
+        assert_eq!(a.offset(), 0, "{label}");
+        for i in 0..a.len() {
+            let mut f = a.by_index(i).unwrap();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+        }
+        let r = run(label, &out);
+        disputed(label, &r).unwrap();
+        assert!(r.coverage_notes.iter().any(|n| n.contains("selection or decoded names disagree")), "{label}");
+    }
+}
+#[test]
+fn stored_nested_zip_preserves_outer_defects() {
+    let inner = plain(&clean_recs(false));
+    let mut recs = clean_recs(false);
+    recs[0] = rec(
+        b"[Content_Types].xml",
+        ct(&[("/word/document.xml", CT_MAIN), ("/word/footnotes.xml", CT_FN), ("/word/embeddings/pkg.bin", "application/octet-stream")]),
+    );
+    recs[2] = rec(b"word/document.xml", doc(&fnref("5")));
+    recs.push(rec(b"word/embeddings/pkg.bin", inner));
+    let z = plain(&recs);
+    let r = run("stored nested outer defect", &z);
+    assert_eq!(r.verdict, Verdict::Fail);
+    assert_eq!(rules(&r), ["REF-NOTE@word/document.xml"]);
+    assert!(r.checks_run.contains(&"PKG-DUP-ENTRY"));
+}
+#[test]
+fn stored_payload_forged_eof_eocd_stays_disputed() {
+    // An inner EOCD whose comment length is forged to reach the outer EOF extends beyond
+    // the entry's verified payload span and remains reachable by an exact-EOF reader.
+    let mut inner = plain(&clean_recs(false));
+    let mut recs = clean_recs(false);
+    recs[0] = rec(
+        b"[Content_Types].xml",
+        ct(&[("/word/document.xml", CT_MAIN), ("/word/footnotes.xml", CT_FN), ("/word/embeddings/pkg.bin", "application/octet-stream")]),
+    );
+    recs.push(rec(b"word/embeddings/pkg.bin", inner.clone()));
+    let outer = plain(&recs);
+    let inner_eocd_in_outer = 4044 - 22;
+    let forged_comment = u16::try_from(outer.len() - inner_eocd_in_outer - 22).unwrap();
+    let inner_eocd = inner.len() - 22;
+    inner[inner_eocd + 20..inner_eocd + 22].copy_from_slice(&forged_comment.to_le_bytes());
+    recs.pop();
+    recs.push(rec(b"word/embeddings/pkg.bin", inner));
+    let z = plain(&recs);
+    let r = run("stored payload forged eof eocd", &z);
+    disputed("forged eof eocd inside stored payload", &r).unwrap();
+}
+#[test]
+fn gap_eocd_outside_payload_stays_disputed() {
+    // A competing EOCD placed in an unreferenced gap after the central directory is not inside
+    // any entry's verified payload span, so it must keep disputing the outer footer.
+    let recs = clean_recs(false);
+    let mut z = Vec::new();
+    let offs = write_locals(&mut z, &recs);
+    let start = z.len() as u32;
+    write_cd(&mut z, &recs, &offs, &all(recs.len()), 0);
+    let size = z.len() as u32 - start;
+    write_eocd(&mut z, (recs.len() - 1) as u16, size, start);
+    write_eocd(&mut z, recs.len() as u16, size, start);
+    let r = run("gap eocd outside payload", &z);
+    disputed("gap eocd outside payload", &r).unwrap();
 }
 fn untyped_case(reverse: bool) {
     let mut p = with_footnotes(&["1"], &fnref("5"));

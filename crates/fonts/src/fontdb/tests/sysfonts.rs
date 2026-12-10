@@ -866,6 +866,130 @@ fn circle_checks_face_coverage() {
     assert_eq!(db.fallback_for('●', primary.id()).unwrap().family, FALLBACK_FAMILY);
 }
 
+/// A bundled Source Sans 3 Regular named `family` that maps ☒ (U+2612) too: its ☐–☑ cmap group
+/// runs on one character further (the next group starts at U+2615, so the groups stay sorted).
+fn with_every_ballot_box(family: &str) -> Vec<u8> {
+    let mut data = named_face("SourceSans3-Regular.ttf", family);
+    let (from, to) = ([0x2610_u32, 0x2611].map(u32::to_be_bytes).concat(), [0x2610_u32, 0x2612].map(u32::to_be_bytes).concat());
+    let mut patched = 0;
+    while let Some(at) = data.windows(from.len()).position(|w| w == from) {
+        data[at..at + to.len()].copy_from_slice(&to);
+        patched += 1;
+    }
+    assert!(patched > 0);
+    data
+}
+
+#[test]
+fn a_check_box_draws_every_state_in_one_face() {
+    // #7863: with the check box's font missing, ☐ and ☑ came from the UI fallback, which has no
+    // ☒, and ☒ from another face, so ticking a box changed how it looked.
+    let db = FontDb::with_font_dirs(Vec::new());
+    db.set_system_fallback(false);
+    let primary = db.face("Inter", "Regular");
+    assert!(!primary.covers('☐'), "the requested face lacks the boxes");
+    // A listed symbol face with ☐ and ☑ only, then a later one with all three.
+    db.add_document_fonts(vec![
+        (named_face("SourceSerif4-Regular.ttf", "Apple Symbols"), "Apple Symbols".to_string()),
+        (with_every_ballot_box("DejaVu Sans"), "DejaVu Sans".to_string()),
+    ]);
+    let faces: Vec<u32> = ['☐', '☑', '☒'].iter().map(|c| db.fallback_for(*c, primary.id()).expect("a face has it").id()).collect();
+    assert!(faces.iter().all(|f| *f == faces[0]), "one face for every state: {faces:?}");
+    let run = db.fallback_for_run(&['☐', '☑'], primary.id(), false, false).expect("a face has them");
+    assert_eq!(run.id(), faces[0], "a run of them takes the same face");
+}
+
+#[test]
+fn a_bold_check_box_draws_every_state_in_one_face() {
+    // The listed family's Regular face has all three boxes and its Bold face only ☐ and ☑: bold ☐
+    // and ☑ took the Bold face, and ☒ the Regular one.
+    let db = FontDb::with_font_dirs(Vec::new());
+    db.set_system_fallback(false);
+    let primary = db.face("Inter", "Regular");
+    db.add_document_fonts(vec![
+        (with_every_ballot_box("DejaVu Sans"), "DejaVu Sans".to_string()),
+        (named_face("SourceSans3-Bold.ttf", "DejaVu Sans"), "DejaVu Sans".to_string()),
+    ]);
+    let faces: Vec<u32> = ['☐', '☑', '☒'].iter().map(|c| db.fallback_styled(*c, primary.id(), true, false).expect("a face has it").id()).collect();
+    assert!(faces.iter().all(|f| *f == faces[0]), "one face for every state: {faces:?}");
+    let run = db.fallback_for_run(&['☐', '☑'], primary.id(), true, false).expect("a face has them");
+    assert_eq!(run.id(), faces[0], "a bold run of them takes the same face");
+}
+
+#[test]
+fn ballot_boxes_load_an_installed_symbol_face() {
+    let dir = font_dir("ballot-boxes");
+    std::fs::write(dir.join("Symbols-Regular.ttf"), with_every_ballot_box("DejaVu Sans")).unwrap();
+    // An earlier listed family with only two of the boxes: never loaded for them.
+    std::fs::write(dir.join("TwoBoxes-Regular.ttf"), named_face("SourceSerif4-Regular.ttf", "Apple Symbols")).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    let primary = db.face("Inter", "Regular");
+    db.set_system_fallback(false);
+    assert!(db.fallback_for('☐', primary.id()).is_some());
+    assert!(!db.is_loaded("DejaVu Sans"), "nothing is loaded with the system fallback off");
+    db.set_system_fallback(true);
+    let found = db.fallback_for('☐', primary.id()).unwrap();
+    assert_eq!(found.family, "DejaVu Sans", "the installed face with all three");
+    assert_eq!(db.fallback_for('☒', primary.id()).unwrap().id(), found.id());
+    assert!(!db.is_loaded("Apple Symbols"), "a listed family without all three is not loaded");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_check_box_keeps_one_face_when_a_symbol_face_loads_during_its_search() {
+    // A search for ☐ passed Apple Symbols, not loaded yet, and was loading the installed Segoe UI
+    // Symbol when another thread loaded Apple Symbols. Its answer was remembered for the face count
+    // after both loads, so ☐ kept Segoe UI Symbol while ☑ and ☒ took Apple Symbols, the first
+    // listed face with all three.
+    let dir = font_dir("ballot-box-race");
+    std::fs::write(dir.join("Symbols-Regular.ttf"), with_every_ballot_box("Segoe UI Symbol")).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    let primary = db.face("Inter", "Regular");
+    let reads = || db.coverage.lock().unwrap().reads;
+    let unread = reads();
+    let loading = db.loading.lock().unwrap();
+    std::thread::scope(|s| {
+        let search = s.spawn(|| db.fallback_for('☐', primary.id()));
+        // Past Apple Symbols, the search reads the installed file's character map, then waits for
+        // `loading` to load the file. (A search that finishes without reading it ends the wait too.)
+        while reads() == unread && !search.is_finished() {
+            std::thread::yield_now();
+        }
+        // Another thread loads Apple Symbols meanwhile, as a font load adds faces (`loading` is
+        // held here).
+        db.add_fonts(vec![(with_every_ballot_box("Apple Symbols"), None)]);
+        drop(loading);
+        assert!(search.join().unwrap().is_some());
+    });
+    let faces: Vec<String> = ['☐', '☑', '☒'].iter().map(|c| db.fallback_for(*c, primary.id()).expect("a face has it").family.clone()).collect();
+    assert_eq!(faces, ["Apple Symbols"; 3], "the first listed face with all three, for every state");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_bold_run_of_check_boxes_keeps_one_face_when_a_symbol_face_loads_during_its_style_lookup() {
+    // A bold run of boxes chose DejaVu Sans, the first listed face loaded with all three, and
+    // looked up its bold face while another thread loaded Apple Symbols, listed earlier. The run's
+    // answer was remembered for the face count after that load, so the run kept DejaVu Sans while
+    // each box alone took Apple Symbols.
+    let db = FontDb::with_font_dirs(Vec::new());
+    db.set_system_fallback(false);
+    let primary = db.face("Inter", "Regular");
+    db.add_document_fonts(vec![(with_every_ballot_box("DejaVu Sans"), "DejaVu Sans".to_string())]);
+    let apple = with_every_ballot_box("Apple Symbols");
+    *db.run_style_hook.lock().unwrap() = Some(Box::new(move |db| {
+        // A font load adds faces and leaves the generation as it is.
+        db.add_fonts(vec![(apple, None)]);
+    }));
+    let run = ['☐', '☑', '☒'];
+    assert!(db.fallback_for_run(&run, primary.id(), true, false).is_some());
+    assert!(db.run_style_hook.lock().unwrap().is_none(), "Apple Symbols loaded during the run's style lookup");
+    let boxes: Vec<String> = run.iter().map(|c| db.fallback_styled(*c, primary.id(), true, false).expect("a face has it").family.clone()).collect();
+    assert_eq!(boxes, ["Apple Symbols"; 3], "the first listed face with all three, for every state");
+    let again = db.fallback_for_run(&run, primary.id(), true, false).expect("a face has them");
+    assert_eq!(again.family, "Apple Symbols", "the run takes the face each box takes");
+}
+
 #[test]
 fn catalog_postscript_names() {
     let dir = font_dir("postscript");
@@ -892,6 +1016,39 @@ fn catalog_postscript_names() {
     assert_eq!(db.face(FAMILY, "Regular").style, "Regular");
     assert!(!has(&db.families(), "SysfontSans-Bold"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cataloged_family_without_glyph_is_not_loaded_by_fallback_and_rescan_clears_misses() {
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("wc-sysfonts-{}-cmap-skip-and-rescan", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+    // SourceSerif4-Regular lacks '●' (\u{25CF}): cataloging it under Times New Roman and Arial
+    // must not cause circle_fallback or system_fallback to load those families when searching for '●'.
+    std::fs::write(dir.join("TNR.ttf"), named_face("SourceSerif4-Regular.ttf", "Times New Roman")).unwrap();
+    std::fs::write(dir.join("Arial.ttf"), named_face("SourceSerif4-Regular.ttf", "Arial")).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    db.faces.write().unwrap().retain(|face| face.family == "Source Serif 4");
+    let primary = db.face("Source Serif 4", "Regular");
+    assert!(db.fallback_for('●', primary.id()).is_none(), "no loaded or cataloged face covers '●'");
+    assert!(!db.is_loaded("Times New Roman"), "circle_fallback must skip Times New Roman when its cmap lacks '●'");
+    assert!(!db.is_loaded("Arial"), "system_fallback must skip Arial when its cmap lacks '●'");
+
+    // Populate sys.tried before rescanning; replacing Arial.ttf in place with a covering face and
+    // rescanning clears sys.tried, cached misses, and stale file coverage ranges.
+    db.sys.lock().unwrap().tried.insert("Arial");
+    std::fs::write(dir.join("Arial.ttf"), named_face("SourceSans3-Regular.ttf", "Arial")).unwrap();
+    db.load_system_fonts();
+    assert!(db.sys.lock().unwrap().tried.is_empty(), "rescan clears sys.tried");
+    let resolved = db.fallback_for('●', primary.id()).expect("rescan drops cached miss and reloads replaced Arial.ttf");
+    assert_eq!(resolved.family, "Arial");
 }
 
 /// Diagram fallback matches the primary font's serif/sans classification while body-text

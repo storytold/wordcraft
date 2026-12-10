@@ -23,6 +23,8 @@ mod prefs;
 mod api;
 #[cfg(target_arch = "wasm32")]
 mod host;
+#[cfg(any(target_arch = "wasm32", test))]
+mod page_params;
 #[cfg(target_arch = "wasm32")]
 mod web;
 

@@ -227,6 +227,27 @@ fn arrow_keys_move_visually_in_rtl_text() {
 }
 
 #[test]
+fn arrow_keys_skip_hidden_deletions_in_rtl_text() {
+    let text = "אבגדה";
+    let mut s = session(text, true);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "בגד"}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    for (command, from, to, direction) in [("caret.left", 0, text.len(), -1.0), ("caret.right", text.len(), 0, 1.0)] {
+        s.sel = crate::Selection::caret(Pos::body(0, from));
+        for _ in 0..2 {
+            let before = caret_x(&mut s);
+            run(&mut s, command, json!({}));
+            assert!((caret_x(&mut s) - before) * direction > 0.01, "{command} moves to the next visual stop");
+            assert!(s.sel.focus.off <= "א".len() || s.sel.focus.off >= "אבגד".len());
+        }
+        assert_eq!(s.sel.focus.off, to);
+    }
+}
+
+#[test]
 fn arrow_keys_in_mixed_text_visit_each_position() {
     // A left-to-right paragraph with a Persian word: Right walks across the screen.
     let t = "ab سلام cd";
@@ -251,6 +272,22 @@ fn word_moves_follow_reading_order() {
     assert!(s.sel.focus.off > 0, "Ctrl+Left goes to the next word in right-to-left text");
     run(&mut s, "caret.wordRight", json!({}));
     assert_eq!(s.sel.focus.off, 0);
+}
+
+#[test]
+fn word_moves_skip_hidden_deletions_in_rtl_text() {
+    let mut s = session("אב גדה וז", true);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "גדה "}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    let third_word = "אב גדה ".len();
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus.off, third_word, "Ctrl+Left skips the hidden deleted word in RTL text");
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus.off, 0, "Ctrl+Right skips back across the hidden deleted word in RTL text");
 }
 
 #[test]

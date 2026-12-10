@@ -1,4 +1,4 @@
-//! Dependency layering rules (plan/architecture.md §3).
+//! Dependency layering rules (docs/architecture.md, Layers).
 //!
 //! The rule engine works on a small, metadata-independent model so it can be
 //! unit-tested; `from_metadata` builds that model from `cargo metadata`.
@@ -56,10 +56,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("xtask", Class::Exempt),
 ];
 
-/// Explicit orderings *within* a layer (earlier may be used by later).
-/// The L0 foundation is a small chain: `raster` builds on `color` and
-/// `geom`, which the §3 diagram draws on one line. The GPU backend (`gpu`)
-/// reuses the CPU reference (`compose`) for LUTs and parity tests.
+/// Explicit orderings *within* a layer (earlier may be used by later):
+/// in L1 `fonts` may use `doc`, and in L2 `formats` uses `docx`.
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[&["doc", "fonts"], &["docx", "formats"]];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
@@ -72,7 +70,43 @@ fn intra_layer_allowed(from: &str, to: &str) -> bool {
 
 /// External crates that constitute a UI toolkit / windowing dependency.
 /// Entries ending in `*` are prefixes.
-pub const UI_CRATES: &[&str] = &["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy*"];
+/// `craft-ui` depends on `egui`, `craft-ui-test-kit` wraps `egui_kittest`, and
+/// `craft-window` and `craft-update` carry `egui` features enabled in this workspace;
+/// those crates also arrive through the `craft` umbrella crate's features ([`CRAFT_UI_FEATURES`]),
+/// so neither the crate names nor those facade features may be depended on below L6.
+pub const UI_CRATES: &[&str] =
+    &["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy*", "craft-ui", "craft-ui-test-kit", "craft-window", "craft-update"];
+
+/// Features on the `craft` umbrella crate that pull in `egui` or UI/windowing crates, including
+/// facade aliases that transitively enable one of them (e.g. `ui-app` enables `ui`).
+/// Derived from the `[features]` table of `craft` at the pinned craft-libs rev.
+pub const CRAFT_UI_FEATURES: &[&str] = &[
+    "ui",
+    "ui-testing",
+    "ui-app",
+    "ui-cloud",
+    "ui-color_fonts",
+    "ui-esign",
+    "ui-share",
+    "ui-snapshot",
+    "ui-system_fonts",
+    "screen-testing",
+    "suite",
+    "window",
+    "window-appkit",
+    "update",
+    "update-local-mirror",
+    "update-oci_migration",
+    "cloud-ui",
+    "cloud-ui-cloud",
+    "cloud-ui-esign",
+    "cloud-ui-share",
+    "color-ui",
+    "color-ui-drawingml",
+    "draw",
+    "imaging",
+    "keymap-egui",
+];
 
 /// First layer allowed to use UI crates.
 pub const UI_MIN_LAYER: u8 = 6;
@@ -106,6 +140,8 @@ pub struct Dep {
     pub kind: DepKind,
     /// `true` if the dependency is a workspace member.
     pub workspace: bool,
+    /// Features enabled on this dependency edge.
+    pub features: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -127,7 +163,7 @@ impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Violation::Unregistered { krate } => {
-                write!(f, "{krate}: unknown workspace crate; register it in xtask/src/layers.rs TABLE (see plan/architecture.md §3)")
+                write!(f, "{krate}: unknown workspace crate; register it in xtask/src/layers.rs TABLE (see docs/architecture.md, Layers)")
             }
             Violation::Upward { krate, dep, from, to, kind } => {
                 write!(f, "{krate} (L{from}) -> {dep} (L{to}) [{kind:?}]: may only depend on strictly lower layers")
@@ -162,6 +198,16 @@ pub fn check(crates: &[Crate]) -> Vec<Violation> {
             if d.name == c.name {
                 continue;
             }
+            if layer < UI_MIN_LAYER {
+                if is_ui_crate(&d.name) {
+                    out.push(Violation::UiBelowL6 { krate: c.name.clone(), dep: d.name.clone(), layer });
+                }
+                if d.name == "craft" {
+                    for feat in d.features.iter().filter(|f| CRAFT_UI_FEATURES.contains(&f.as_str())) {
+                        out.push(Violation::UiBelowL6 { krate: c.name.clone(), dep: format!("craft[{feat}]"), layer });
+                    }
+                }
+            }
             if d.workspace {
                 if class == Class::Standalone {
                     out.push(Violation::StandaloneHasWorkspaceDep { krate: c.name.clone(), dep: d.name.clone() });
@@ -186,13 +232,27 @@ pub fn check(crates: &[Crate]) -> Vec<Violation> {
                         }
                     }
                 }
-            } else if layer < UI_MIN_LAYER && is_ui_crate(&d.name) {
-                out.push(Violation::UiBelowL6 { krate: c.name.clone(), dep: d.name.clone(), layer });
             }
         }
     }
     out.sort_by_key(ToString::to_string);
     out.dedup();
+    out
+}
+
+/// Extract `dep/feature` and `dep?/feature` activations from a package's `[features]` map (#9648).
+fn feature_table_dep_features(pkg: &Value) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    for entries in pkg["features"].as_object().into_iter().flat_map(|m| m.values()) {
+        for item in entries.as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if let Some((raw_dep, feat)) = item.split_once('/') {
+                let dep = raw_dep.strip_suffix('?').unwrap_or(raw_dep);
+                if !dep.is_empty() && !feat.is_empty() {
+                    out.push((dep, feat));
+                }
+            }
+        }
+    }
     out
 }
 
@@ -203,16 +263,24 @@ pub fn from_metadata(meta: &Value) -> Result<Vec<Crate>, String> {
     let mut out = Vec::new();
     for p in pkgs {
         let name = p["name"].as_str().ok_or("package without name")?.to_owned();
+        let table_features = feature_table_dep_features(p);
         let mut deps = Vec::new();
         for d in p["dependencies"].as_array().into_iter().flatten() {
             let dname = d["name"].as_str().unwrap_or_default().to_owned();
+            let dep_key = d["rename"].as_str().unwrap_or(&dname);
             let kind = match d["kind"].as_str() {
                 Some("dev") => DepKind::Dev,
                 Some("build") => DepKind::Build,
                 _ => DepKind::Normal,
             };
             let workspace = members.contains(&dname.as_str()) || d["path"].is_string();
-            deps.push(Dep { name: dname, kind, workspace });
+            let mut features: Vec<String> = d["features"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+            for &(target, feat) in &table_features {
+                if target == dep_key && !features.iter().any(|existing| existing == feat) {
+                    features.push(feat.to_owned());
+                }
+            }
+            deps.push(Dep { name: dname, kind, workspace, features });
         }
         out.push(Crate { name, deps });
     }
@@ -235,7 +303,17 @@ mod tests {
     use super::*;
 
     fn c(name: &str, deps: &[(&str, DepKind, bool)]) -> Crate {
-        Crate { name: name.into(), deps: deps.iter().map(|(n, k, w)| Dep { name: (*n).into(), kind: *k, workspace: *w }).collect() }
+        Crate {
+            name: name.into(),
+            deps: deps.iter().map(|(n, k, w)| Dep { name: (*n).into(), kind: *k, workspace: *w, features: Vec::new() }).collect(),
+        }
+    }
+
+    fn c_feat(name: &str, dep: &str, features: &[&str]) -> Crate {
+        Crate {
+            name: name.into(),
+            deps: vec![Dep { name: dep.into(), kind: Normal, workspace: false, features: features.iter().map(|f| (*f).into()).collect() }],
+        }
     }
     use DepKind::*;
 
@@ -283,19 +361,39 @@ mod tests {
 
     #[test]
     fn ui_crates_below_l6_flagged() {
-        for dep in ["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy_ecs", "bevy"] {
-            let v = check(&[c("wordcraft-engine", &[(dep, Normal, false)])]);
-            assert!(matches!(v[..], [Violation::UiBelowL6 { layer: 4, .. }]), "{dep}");
+        for dep in
+            ["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy_ecs", "bevy", "craft-ui", "craft-ui-test-kit", "craft-window", "craft-update"]
+        {
+            for workspace in [false, true] {
+                let v = check(&[c("wordcraft-engine", &[(dep, Normal, workspace)])]);
+                assert!(matches!(v[..], [Violation::UiBelowL6 { layer: 4, .. }]), "{dep} (workspace={workspace})");
+            }
         }
         assert!(check(&[c("wordcraft-engine", &[("egui_extras_not", Normal, false)])]).is_empty());
         assert!(!check(&[c("wordcraft-mcp", &[("winit", Normal, false)])]).is_empty());
     }
 
     #[test]
+    fn craft_ui_features_below_l6_flagged() {
+        for feat in CRAFT_UI_FEATURES {
+            let v = check(&[c_feat("wordcraft-mcp", "craft", &["automation", feat])]);
+            assert!(
+                matches!(&v[..], [Violation::UiBelowL6 { layer: 5, dep, .. }] if dep == &format!("craft[{feat}]")),
+                "expected UiBelowL6 for craft[{feat}], got {v:?}"
+            );
+        }
+        let v = check(&[c_feat("wordcraft-mcp", "craft", &["ui-app"])]);
+        assert!(matches!(&v[..], [Violation::UiBelowL6 { dep, .. }] if dep == "craft[ui-app]"), "{v:?}");
+        assert!(check(&[c_feat("wordcraft-mcp", "craft", &["automation", "control", "settings"])]).is_empty());
+        assert!(check(&[c_feat("wordcraft-ui-egui", "craft", &["ui", "window"])]).is_empty());
+    }
+
+    #[test]
     fn unregistered_crate_is_error() {
         let v = check(&[c("wordcraft-mystery", &[])]);
         assert!(matches!(&v[..], [Violation::Unregistered { krate }] if krate == "wordcraft-mystery"));
-        assert!(v[0].to_string().contains("register"));
+        let msg = v[0].to_string();
+        assert!(msg.contains("register") && msg.contains("docs/architecture.md"), "{msg}");
     }
 
     #[test]
@@ -321,7 +419,7 @@ mod tests {
             r#"{"packages":[
                 {"name":"wordcraft-doc","dependencies":[
                     {"name":"wordcraft-geom","kind":null,"path":"/x/crates/geom"},
-                    {"name":"serde","kind":null},
+                    {"name":"serde","kind":null,"features":["derive"]},
                     {"name":"proptest","kind":"dev"}]},
                 {"name":"wordcraft-geom","dependencies":[]}
             ]}"#,
@@ -331,7 +429,63 @@ mod tests {
         assert_eq!(g.len(), 2);
         let doc = g.iter().find(|c| c.name == "wordcraft-doc").unwrap();
         assert!(doc.deps[0].workspace && !doc.deps[1].workspace);
+        assert_eq!(doc.deps[1].features, vec!["derive"]);
         assert_eq!(doc.deps[2].kind, Dev);
         assert!(check(&g).is_empty());
+    }
+
+    #[test]
+    fn craft_ui_features_from_package_features_table_flagged() {
+        let meta: Value = serde_json::from_str(
+            r#"{"packages":[
+                {
+                    "name": "wordcraft-mcp",
+                    "dependencies": [
+                        {"name": "craft", "kind": null, "features": ["automation"]},
+                        {"name": "craft", "rename": "craft_opt", "kind": null, "optional": true, "features": []}
+                    ],
+                    "features": {
+                        "gui": ["craft/ui"],
+                        "weak": ["craft?/window"],
+                        "renamed": ["craft_opt/ui-app"],
+                        "safe": ["craft/control"]
+                    }
+                },
+                {
+                    "name": "wordcraft-engine",
+                    "dependencies": [
+                        {"name": "craft", "kind": null, "features": []}
+                    ],
+                    "features": {
+                        "safe": ["craft/automation", "craft?/settings"]
+                    }
+                },
+                {
+                    "name": "wordcraft-ui-egui",
+                    "dependencies": [
+                        {"name": "craft", "kind": null, "features": []}
+                    ],
+                    "features": {
+                        "test-ui": ["craft/ui-testing", "craft?/ui"]
+                    }
+                }
+            ]}"#,
+        )
+        .unwrap();
+        let g = from_metadata(&meta).unwrap();
+        let v = check(&g);
+        let deps: Vec<(&str, &str)> = v
+            .iter()
+            .filter_map(|item| match item {
+                Violation::UiBelowL6 { krate, dep, layer: 5 } => Some((krate.as_str(), dep.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            deps,
+            vec![("wordcraft-mcp", "craft[ui-app]"), ("wordcraft-mcp", "craft[ui]"), ("wordcraft-mcp", "craft[window]")],
+            "unexpected violations: {v:?}"
+        );
+        assert_eq!(v.len(), 3, "non-UI features and L6 crates must not be flagged: {v:?}");
     }
 }

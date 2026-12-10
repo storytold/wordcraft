@@ -53,11 +53,11 @@ impl Recorder<'_> {
         if let Some(r) = self.rid {
             return r;
         }
-        let found = self.revisions.iter().rposition(|r| r.kind == RevisionKind::Format && r.author == self.author && r.date == self.date);
+        let found = self.revisions.iter().rposition(|r| r.kind == RevisionKind::Format && r.author == self.author && r.instant() == self.date);
         let r = match found {
             Some(i) => i as u32,
             None => {
-                self.revisions.push(Revision { kind: RevisionKind::Format, author: self.author.clone(), date: self.date.clone(), move_name: None });
+                self.revisions.push(crate::cmd::made_revision(RevisionKind::Format, self.author.clone(), self.date.clone()));
                 self.revisions.len().saturating_sub(1) as u32
             }
         };
@@ -221,7 +221,7 @@ fn strip_row(r: &RowProps) -> RowProps {
     RowProps { fmt_change: None, ..r.clone() }
 }
 fn strip_cell(c: &CellProps) -> CellProps {
-    CellProps { fmt_change: None, span: 0, vmerge: VMerge::None, ..c.clone() }
+    CellProps { fmt_change: None, merge_change: None, span: 0, vmerge: VMerge::None, ..c.clone() }
 }
 fn strip_section(s: &SectionProps) -> SectionProps {
     SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..s.clone() }
@@ -457,10 +457,13 @@ pub fn resolve_row(r: &mut Row, accept: bool) {
     }
 }
 
-/// Accept or reject a cell's change. Merges are the table's structure, not formatting: they stay.
+/// Accept or reject a cell's changes. Merges are the table's structure, not formatting: they stay.
+/// A tracked merge or split of the cell is dropped either way, its cells left as they are (Word
+/// for Windows).
 pub fn resolve_cell(c: &mut Cell, accept: bool) {
+    c.props.merge_change = None;
     if let Some(ch) = c.props.fmt_change.take().filter(|_| !accept) {
-        c.props = CellProps { fmt_change: None, span: c.props.span, vmerge: c.props.vmerge, ..ch.old };
+        c.props = CellProps { fmt_change: None, merge_change: None, span: c.props.span, vmerge: c.props.vmerge, ..ch.old };
     }
 }
 
@@ -510,6 +513,11 @@ pub fn row_diff(r: &RowProps) -> Vec<Value> {
 pub fn cell_diff(c: &CellProps) -> Vec<Value> {
     c.fmt_change
         .as_ref()
-        .map(|ch| diff(&CellProps { fmt_change: None, ..ch.old.clone() }, &CellProps { fmt_change: None, ..c.clone() }))
+        .map(|ch| {
+            diff(
+                &CellProps { fmt_change: None, merge_change: None, ..ch.old.clone() },
+                &CellProps { fmt_change: None, merge_change: None, ..c.clone() },
+            )
+        })
         .unwrap_or_default()
 }
