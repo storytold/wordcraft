@@ -11763,17 +11763,26 @@ mod round8_fallback_contributor_tests {
         // `dcterms:modified` both cross depth 3, leaving the timestamp unfinished.
         let single_empty = wrap(r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child/></dcterms:modified>"#);
         let single_paired = wrap(r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z<probe:child></probe:child></dcterms:modified>"#);
+        depth_limit_unfinished_child_at_depth_2(&build_pkg, &single_empty, &single_paired);
+        depth_limit_prefix_retained_at_depth_2(&wrap, &build_pkg);
+        depth_limit_nested_child_within_depth_3(&build_pkg, &single_empty, &single_paired);
+        depth_limit_empty_modified_at_depth_1(&wrap);
+    }
+
+    /// Helper for the Finding 3 depth-limit test: at depth limit 2, a nested child
+    /// (either spelling) inside a timestamp leaves that timestamp unfinished.
+    fn depth_limit_unfinished_child_at_depth_2(build_pkg: &impl Fn(&str) -> Vec<u8>, single_empty: &str, single_paired: &str) {
         let mut g_empty = scan::ParseGuard::new(1000, 2);
         let mut g_paired = scan::ParseGuard::new(1000, 2);
-        let (ts_empty, _) = scan::parse_coreprops_timestamps(&single_empty, 16, &mut g_empty).expect("well-formed");
-        let (ts_paired, _) = scan::parse_coreprops_timestamps(&single_paired, 16, &mut g_paired).expect("well-formed");
+        let (ts_empty, _) = scan::parse_coreprops_timestamps(single_empty, 16, &mut g_empty).expect("well-formed");
+        let (ts_paired, _) = scan::parse_coreprops_timestamps(single_paired, 16, &mut g_paired).expect("well-formed");
         assert!(ts_empty == ts_paired && ts_empty.is_empty(), "both spellings must leave timestamp unfinished at depth 2");
         assert!(g_empty.exhausted() && g_paired.exhausted());
         assert_eq!(g_empty.budget(), "depth");
         assert_eq!(g_paired.budget(), "depth");
 
-        let rep_empty = validate_bytes_limited(&build_pkg(&single_empty), Limits { depth: 2, ..Limits::default() });
-        let rep_paired = validate_bytes_limited(&build_pkg(&single_paired), Limits { depth: 2, ..Limits::default() });
+        let rep_empty = validate_bytes_limited(&build_pkg(single_empty), Limits { depth: 2, ..Limits::default() });
+        let rep_paired = validate_bytes_limited(&build_pkg(single_paired), Limits { depth: 2, ..Limits::default() });
         assert_eq!(rep_empty.verdict, Verdict::Incomplete, "self-closing at depth 2: {rep_empty:?}");
         assert_eq!(rep_paired.verdict, Verdict::Incomplete, "paired at depth 2: {rep_paired:?}");
         assert!(rep_empty.findings.is_empty() && rep_paired.findings.is_empty(), "empty={:?} paired={:?}", rep_empty.findings, rep_paired.findings);
@@ -11787,7 +11796,11 @@ mod round8_fallback_contributor_tests {
             rep_paired.coverage_notes.iter().any(|n| n.contains("exceeded the XML depth budget; COREPROP-TIMESTAMP was not checked")),
             "{rep_paired:?}"
         );
+    }
 
+    /// Helper for the Finding 3 depth-limit test: a completed earlier refused
+    /// timestamp is retained when a later timestamp crosses depth limit 2.
+    fn depth_limit_prefix_retained_at_depth_2(wrap: &impl Fn(&str) -> String, build_pkg: &impl Fn(&str) -> Vec<u8>) {
         // 2. With a completed earlier refused timestamp, crossing depth 2 via either spelling retains
         // the earlier finding, omits nested-child for the unfinished second timestamp, and withholds checks_run.
         let prefix = r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#;
@@ -11815,11 +11828,15 @@ mod round8_fallback_contributor_tests {
             rep_pp.coverage_notes.iter().any(|n| n.contains("exceeded the XML depth budget; later core-property timestamps were not checked")),
             "{rep_pp:?}"
         );
+    }
 
+    /// Helper for the Finding 3 depth-limit test: control at depth limit 3, where
+    /// both spellings produce the identical `nested-child` finding and complete.
+    fn depth_limit_nested_child_within_depth_3(build_pkg: &impl Fn(&str) -> Vec<u8>, single_empty: &str, single_paired: &str) {
         // 3. Control at depth limit 3: both spellings fit within the depth limit and release the depth
         // slot properly, producing identical `nested-child` Observed Errors with completion recorded.
-        let rep_ok_empty = validate_bytes_limited(&build_pkg(&single_empty), Limits { depth: 3, ..Limits::default() });
-        let rep_ok_paired = validate_bytes_limited(&build_pkg(&single_paired), Limits { depth: 3, ..Limits::default() });
+        let rep_ok_empty = validate_bytes_limited(&build_pkg(single_empty), Limits { depth: 3, ..Limits::default() });
+        let rep_ok_paired = validate_bytes_limited(&build_pkg(single_paired), Limits { depth: 3, ..Limits::default() });
         assert_eq!(rep_ok_empty.verdict, Verdict::Fail, "{rep_ok_empty:?}");
         assert_eq!(rep_ok_paired.verdict, Verdict::Fail, "{rep_ok_paired:?}");
         let ok_e: Vec<&str> = rep_ok_empty.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").map(|f| f.message.as_str()).collect();
@@ -11829,7 +11846,11 @@ mod round8_fallback_contributor_tests {
         assert!(ok_e[0].starts_with("coreprops/dcterms-modified/nested-child:"), "{ok_e:?}");
         assert!(rep_ok_empty.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_ok_empty:?}");
         assert!(rep_ok_paired.checks_run.contains(&"COREPROP-TIMESTAMP"), "{rep_ok_paired:?}");
+    }
 
+    /// Helper for the Finding 3 depth-limit test: at depth limit 1, self-closing
+    /// and paired empty `dcterms:modified` elements both stop at the depth boundary.
+    fn depth_limit_empty_modified_at_depth_1(wrap: &impl Fn(&str) -> String) {
         // 4. At depth limit 1: self-closing and paired empty `<dcterms:modified>` at depth 2 both
         // stop at the depth boundary without producing a finished timestamp.
         let mod_empty = wrap(r#"<dcterms:modified xsi:type="dcterms:W3CDTF"/>"#);
