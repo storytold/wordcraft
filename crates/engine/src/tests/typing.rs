@@ -2804,6 +2804,97 @@ fn reject_all_takes_out_the_paragraph_breaks_a_tracked_paste_inserted() {
 }
 
 #[test]
+fn tracked_replacement_keeps_inserted_paragraphs_on_accept() {
+    for (original, replacement) in
+        [("one", "A1\nB1"), ("one\ntwo", "A1\nB1"), ("one\ntwo", "A1\nB1\nC1"), ("第一行\nسطر ثان", "新しい行\nسطر جديد\nFinal")]
+    {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "select.all", json!({}));
+        let before = s.doc.body.clone();
+        let depth = s.undo_depth();
+        run(&mut s, "edit.pasteText", json!({"text": replacement}));
+        assert_eq!(s.undo_depth(), depth + 1, "the replacement is one undo step");
+        let pending = s.doc.clone();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body, before);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.body, pending.body);
+        for reopen in [false, true] {
+            let doc = if reopen { wordcraft_docx::read(&wordcraft_docx::write(&pending).unwrap()).unwrap() } else { pending.clone() };
+            let mut accept = Session::new(doc.clone());
+            run(&mut accept, "review.acceptAll", json!({}));
+            assert_eq!(accept.doc.plain_text(StoryRef::Body), replacement, "{original:?}, reopen={reopen}");
+            assert!(accept.doc.revisions.is_empty());
+            let mut reject = Session::new(doc);
+            run(&mut reject, "review.rejectAll", json!({}));
+            assert_eq!(reject.doc.plain_text(StoryRef::Body), original, "reopen={reopen}");
+            assert!(reject.doc.revisions.is_empty());
+        }
+    }
+}
+
+#[test]
+fn tracked_replacement_split_preserves_original_marks_and_formatting() {
+    let mut s = typed("old");
+    s.author = "Original author".into();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    typ(&mut s, "\nlast");
+    let first = s.doc.para_mut(StoryRef::Body, &Pos::body(0, 0).path).unwrap();
+    first.mark.bold = Some(true);
+    first.mark.size = Some(14.0);
+    first
+        .format(0, first.len(), &|c| {
+            c.bold = Some(true);
+            c.size = Some(14.0);
+        })
+        .unwrap();
+    first.props.space_after = Some(7.0);
+    let original_mark = first.mark.clone();
+    let original_props = first.props.clone();
+    assert!(original_mark.ins.is_some());
+    s.author = "Replacement author".into();
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.pasteText", json!({"text": "A1\nB1"}));
+    let inserted = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert!(inserted.mark.ins.is_some());
+    assert_ne!(inserted.mark.ins, original_mark.ins, "the new break belongs to the replacement author");
+    assert_eq!(inserted.mark.del, None, "a new break is not the original deleted break");
+    assert_eq!((inserted.mark.bold, inserted.mark.size), (Some(true), Some(14.0)));
+    assert_eq!(inserted.props, original_props);
+    let tail = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    assert_eq!(tail.mark.ins, original_mark.ins, "the original mark retains its insertion identity");
+    assert!(tail.mark.del.is_some(), "the replacement still deletes the original mark");
+    assert_eq!((tail.mark.bold, tail.mark.size), (Some(true), Some(14.0)));
+    assert_eq!(tail.props, original_props);
+}
+
+#[test]
+fn tracked_replacement_preserves_partial_selection_formatting() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("prefix old\nlast suffix"));
+    run(&mut s, "para.bullets", json!({}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 6)}));
+    run(&mut s, "format.bold", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(1, 4), "focus": Pos::body(1, 11)}));
+    run(&mut s, "format.italic", json!({"value": true}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 7), "focus": Pos::body(1, 4)}));
+    run(&mut s, "edit.pasteText", json!({"text": "A1\nB1"}));
+    let pending = s.doc.clone();
+    for reopen in [false, true] {
+        let doc = if reopen { wordcraft_docx::read(&wordcraft_docx::write(&pending).unwrap()).unwrap() } else { pending.clone() };
+        let mut accept = Session::new(doc);
+        run(&mut accept, "review.acceptAll", json!({}));
+        assert_eq!(accept.doc.plain_text(StoryRef::Body), "prefix A1\nB1 suffix");
+        let first = accept.doc.para_at(&Pos::body(0, 0)).unwrap();
+        assert!(first.props.numbering.is_some(), "the untouched prefix stays in its list");
+        assert_eq!(first.props_of_char(0).bold, Some(true));
+        let last = accept.doc.para_at(&Pos::body(1, 0)).unwrap();
+        assert_eq!(last.props_of_char(last.len() - 1).italic, Some(true));
+    }
+}
+
+#[test]
 fn plain_text_paste_keeps_an_empty_paragraph_in_a_list() {
     // Issue #422: the pasted paragraph separators went through Enter, which ends the list on an
     // empty item, so `A\n\nB` lost its empty paragraph.
@@ -4712,6 +4803,57 @@ fn backspace_cannot_join_into_locked_content_control() {
     let before = s.doc.clone();
     assert!(s.run("text.backspace", &json!({})).is_err());
     assert_eq!(s.doc, before);
+}
+
+/// Type into a new equation one key at a time, as the keyboard does inside an equation; returns
+/// its linear and LaTeX forms.
+fn typed_equation(keys: &str, latex_input: bool) -> (String, String) {
+    let mut s = s();
+    run(&mut s, "insert.equation", json!({}));
+    if latex_input {
+        run(&mut s, "equation.inputFormat", json!({"format": "latex"}));
+    }
+    for c in keys.chars() {
+        run(&mut s, "equation.type", json!({"text": c.to_string()}));
+    }
+    let got = s.run("equation.get", &json!({})).unwrap();
+    (got["linear"].as_str().unwrap_or_default().to_string(), got["latex"].as_str().unwrap_or_default().to_string())
+}
+
+/// #4255: a `\name` becomes its symbol as soon as a character that can't continue it follows, as
+/// in Word; a letter or digit keeps it open. Left as `\sqrt` it stayed literal text inside the
+/// fraction, and the backslash stopped the next build-up altogether. A space that finishes a name
+/// only replaces it, so the radicand is typed after `√` instead of next to an empty radical.
+#[test]
+fn equation_names_finish_where_a_name_cannot_continue() {
+    // The report's equations: the fraction holds a radical, not the text `\sqrt(13)`.
+    for (keys, linear, latex) in
+        [("a=64\\sqrt(13)/13 ", "a=(64√13)/13", "a=\\frac{64\\sqrt{13}}{13}"), ("b=16\\sqrt(13)/13 ", "b=(16√13)/13", "b=\\frac{16\\sqrt{13}}{13}")]
+    {
+        assert_eq!(typed_equation(keys, false), (linear.to_string(), latex.to_string()), "{keys}");
+    }
+    // `\sqrt` then Space: √ to type after, not an empty radical with the radicand beside it.
+    for keys in ["\\sqrt x ", "\\sqrt (x) "] {
+        assert_eq!(typed_equation(keys, false), ("√x".to_string(), "\\sqrt{x}".to_string()), "{keys}");
+    }
+    assert_eq!(typed_equation("\\alpha+\\beta ", false).0, "α+β");
+    assert_eq!(typed_equation("\\alpha+", false).0, "α+");
+    assert_eq!(typed_equation("\\alpha ", false).0, "α");
+    // A name that is the start of a longer one waits for the next character: `\in` then `t` is
+    // `\int`, and `\in` then `fty` is `\infty`.
+    for (keys, linear) in [("\\in ", "∈"), ("\\in+", "∈+"), ("\\int ", "∫"), ("\\int+", "∫+"), ("\\infty ", "∞"), ("\\le+\\leq ", "≤+≤")]
+    {
+        assert_eq!(typed_equation(keys, false).0, linear, "{keys}");
+    }
+    // A name that isn't in the list stays as typed.
+    assert_eq!(typed_equation("\\alp+", false).0, "\\alp+");
+    // The backslash of the next name finishes the one before.
+    assert_eq!(typed_equation("\\alpha\\beta ", false).0, "αβ");
+    // A name followed by a letter or digit is still being typed.
+    assert_eq!(typed_equation("\\alphax", false).0, "\\alphax");
+    assert_eq!(typed_equation("\\alpha1", false).0, "\\alpha1");
+    // LaTeX input keeps its control words for its own parser.
+    assert_eq!(typed_equation("\\sqrt{2} ", true).0, "√2");
 }
 
 // #3693 is an additional editing shortcut, not a claim of Word's default key behaviour.

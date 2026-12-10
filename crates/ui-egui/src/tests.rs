@@ -4347,6 +4347,13 @@ fn undoing_a_pen_stroke_keeps_the_view_but_undoing_text_reveals_the_caret() {
     assert_eq!(objects(&a), 1);
     assert!(a.canvas.scroll_to_caret, "ordinary text Undo still requests caret reveal");
 
+    a.canvas.scroll_to_caret = false;
+    a.run("edit.redo", json!({})).unwrap();
+    assert_ne!(body_text(&a), before);
+    assert_eq!(objects(&a), 1);
+    assert!(a.canvas.scroll_to_caret, "ordinary text Redo still requests caret reveal");
+    a.run("edit.undo", json!({})).unwrap();
+
     // The first stroke is still the newest edit. Clicking into page two moves the
     // selection without adding a history step, so Undo restores the page-one caret.
     let depth = a.session.undo_depth();
@@ -4362,12 +4369,24 @@ fn undoing_a_pen_stroke_keeps_the_view_but_undoing_text_reveals_the_caret() {
     let page = a.session.layout().caret_on(&a.session.sel.focus, a.session.page_hint).unwrap().page;
     assert_eq!(page, 0);
     assert!(a.canvas.scroll_to_caret, "stroke Undo must reveal a restored caret that moved");
+
+    let before = body_text(&a);
+    a.run("text.insert", json!({"text": "x"})).unwrap();
+    a.run("draw.stroke", json!({"page": 1, "points": [[100, 300], [200, 320]], "tool": "pen"})).unwrap();
+    assert_eq!(objects(&a), 1);
+    a.canvas.scroll_to_caret = false;
+    let result = a.run("edit.undoTo", json!({"count": 2})).unwrap();
+    assert_eq!(result["undone"], 2);
+    assert_eq!(objects(&a), 0);
+    assert_eq!(body_text(&a), before);
+    assert_eq!(a.session.sel, caret);
+    assert!(a.canvas.scroll_to_caret, "a mixed Undo-list action still requests caret reveal");
 }
 
 /// A float anchored on page one shifts the caret's byte offset on page two when both
-/// pages share a paragraph. The viewport follows Undo only for an actual caret move.
+/// pages share a paragraph. History follows the caret only when its text position changes.
 #[test]
-fn stroke_undo_compares_caret_positions_across_a_shared_paragraph() {
+fn single_stroke_history_compares_caret_positions_across_a_shared_paragraph() {
     use egui::{Event, Key, Modifiers, PointerButton, vec2};
     use wordcraft_doc::para::OBJ;
 
@@ -4419,17 +4438,31 @@ fn stroke_undo_compares_caret_positions_across_a_shared_paragraph() {
             h.run_steps(6);
         }
 
-        let before = h.state().canvas.view.offset.1;
-        assert!(before.abs() < 1.0, "the viewport starts on page one");
-        press(&mut h, Key::Z, Modifiers::COMMAND);
-        h.run_steps(8);
-        assert_eq!(h.state().session.sel, saved);
-        assert!(h.state().session.doc.para_at(&saved.focus).unwrap().objects.is_empty());
-        let scroll = h.state().canvas.view.offset.1 - before;
-        if move_caret {
-            assert!(scroll > 100.0, "Undo reveals the restored caret after a real move: {scroll}");
-        } else {
-            assert!(scroll.abs() < 1.0, "Undo stays on the drawing despite the changed offset: {scroll}");
+        let redo_selection = h.state().session.sel.clone();
+        for (id, params, selection, objects) in
+            [("edit.undo", json!({}), &saved, 0), ("edit.redo", json!({}), &redo_selection, 1), ("edit.undoTo", json!({"count": 1}), &saved, 0)]
+        {
+            h.state_mut().canvas.view.offset.1 = 0.0;
+            h.run_steps(6);
+            let before = h.state().canvas.view.offset.1;
+            assert!(before.abs() < 1.0, "{id}: the viewport starts on page one");
+            if id == "edit.undo" {
+                press(&mut h, Key::Z, Modifiers::COMMAND);
+            } else {
+                let result = h.state_mut().run(id, params).unwrap();
+                if id == "edit.undoTo" {
+                    assert_eq!(result["undone"], 1);
+                }
+            }
+            h.run_steps(8);
+            assert_eq!(&h.state().session.sel, selection, "{id}: restores the stored selection");
+            assert_eq!(h.state().session.doc.para_at(&selection.focus).unwrap().objects.len(), objects, "{id}: exactly one stroke changes");
+            let scroll = h.state().canvas.view.offset.1 - before;
+            if move_caret {
+                assert!(scroll > 100.0, "{id}: reveal the restored caret after a real move: {scroll}");
+            } else {
+                assert!(scroll.abs() < 1.0, "{id}: stay on the drawing despite the changed offset: {scroll}");
+            }
         }
     }
 }
