@@ -432,7 +432,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
             // A table formula reads the cells around its own cell again.
             if instr.trim_start().starts_with('=') {
                 if let Some((tp, r, c)) = path.cell()
-                    && let Some(t) = s.doc.table(StoryRef::Body, &tp)
+                    && let Some(t) = s.doc.table(story, &tp)
                 {
                     let default_lang = crate::cmd::default_lang(s);
                     let text = match evaluate_field_with_bookmarks(t, Some(&s.doc), default_lang.as_deref(), r, c, instr, &formula_bookmarks) {

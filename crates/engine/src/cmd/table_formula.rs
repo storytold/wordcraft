@@ -1308,6 +1308,49 @@ mod tests {
     }
 
     #[test]
+    fn updating_header_table_formulas_uses_the_fields_story() {
+        use serde_json::json;
+
+        let mut doc = bookmarked_cells("27");
+        let header_table = std::sync::Arc::new(wordcraft_doc::Block::Table(table(&[&["", "", ""]])));
+        let header = doc.add_part(wordcraft_doc::PartKind::Header, vec![header_table]);
+        doc.last_section.headers.default = Some(header);
+        let header = StoryRef::Part(header);
+        let cell_path = |col| Path(vec![0, 0, col, 0]);
+        let mut session = crate::Session::new(doc);
+
+        // Header A1 and the body bookmark occupy the same path in different stories.
+        session.sel = crate::Selection::caret(Pos::new(header, cell_path(0), 0));
+        let defined = json!({"formula": "=DEFINED(gross_income)"});
+        assert_eq!(session.run("table.formula", &defined).unwrap()["result"], "1");
+
+        let controls = [
+            (header, 1, "=A1+1", "stale", "2", false),
+            (header, 2, "=A1+1", "locked result", "locked result", true),
+            (StoryRef::Body, 0, "=DEFINED(gross_income)", "stale", "0", false),
+            (StoryRef::Body, 2, "=gross_income+1", "stale", "28", false),
+        ];
+        for (story, col, instr, initial, _, locked) in controls {
+            let path = cell_path(col);
+            let off = session.doc.para(story, &path).unwrap().len();
+            let field = InlineObject::Field { instr: instr.into(), result: initial.into(), locked, dirty: true, code: false, form: String::new() };
+            session.doc.insert_object(&Pos::new(story, path, off), field, &Default::default()).unwrap();
+        }
+
+        session.run("references.updateFields", &json!({"all": true})).unwrap();
+        let assert_field = |story, col, expected, expected_dirty| {
+            let para = session.doc.para(story, &cell_path(col)).unwrap();
+            let Some(InlineObject::Field { result, dirty, .. }) = para.objects.last() else { panic!("expected a formula field") };
+            assert_eq!(result, expected);
+            assert_eq!(*dirty, expected_dirty);
+        };
+        assert_field(header, 0, "1", false);
+        for (story, col, _, _, expected, locked) in controls {
+            assert_field(story, col, expected, locked);
+        }
+    }
+
+    #[test]
     fn a_numeric_picture_formats_the_result() {
         assert_eq!(format_picture(1234.5, "#,##0.00"), "1,234.50");
         assert_eq!(format_picture(0.256, "0%"), "26%");
