@@ -220,6 +220,20 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
         .filter_map(|entry| entry.strip_prefix(FIELD_NAME_PREFIX).map(str::to_owned))
         .collect();
     for name in field_names {
+        // Layout resolves a numeric STYLEREF to the stylesheet definition named `heading N`
+        // (or an id `HeadingN`), not to the literal id `1`. Cleanup must retain that same
+        // definition or it would delete a style a saved field still targets (#10127 review).
+        if let Ok(level) = name.trim().parse::<u8>()
+            && (1..=9).contains(&level)
+        {
+            let target = s.doc.styles.find(&format!("heading {level}"))
+                .or_else(|| s.doc.styles.find(&format!("heading{level}")))
+                .or_else(|| s.doc.styles.get(&format!("Heading{level}")));
+            if let Some(st) = target {
+                used.insert(st.id.clone());
+            }
+            continue;
+        }
         for st in &s.doc.styles.styles {
             if st.name.eq_ignore_ascii_case(&name) || st.id == name {
                 used.insert(st.id.clone());
@@ -292,7 +306,14 @@ fn twin_in_use(s: &Session, index: &StyleIndex, id: &str, name: &str, used: &BTr
     }
     [" Char", " 字符", "字符"].iter().any(|suffix| {
         let twin = format!("{base}{suffix}");
-        used.contains(&twin) || index.id_for_name(&twin).is_some_and(|id| used.contains(id))
+        // An exact id wins over a display-name twin, even when that exact definition is unused.
+        // Only fall back to the first display-name match when no definition owns the exact id
+        // (#10127 round-10 review).
+        if s.doc.styles.get(&twin).is_some() {
+            used.contains(&twin)
+        } else {
+            index.id_for_name(&twin).is_some_and(|id| used.contains(id))
+        }
     })
 }
 
@@ -312,7 +333,19 @@ fn deletion_plan(
     // A .docx may mark a built-in table style custom (`w:customStyle="1"`); recognise it by
     // id/name as `table.deleteStyle` does, so cleanup never removes the style new tables take.
     for st in &s.doc.styles.styles {
+        // Native JSON can mark Normal custom while paragraphs still resolve through it. Keep it
+        // as an implicit root independently of the `builtin` flag (#10127 round-10 review).
+        if st.id.eq_ignore_ascii_case("Normal") || st.name.eq_ignore_ascii_case("Normal") {
+            kept.push(format!("{}（隐式根）", st.name));
+            continue;
+        }
         if st.builtin || (st.kind == StyleKind::Table && super::table_style::is_builtin_table_style(st)) {
+            continue;
+        }
+        // A duplicated id is ambiguous: `get` and `remove` both select the first definition, so
+        // deleting by this id could remove a built-in or another style the user did not target.
+        if s.doc.styles.styles.iter().filter(|other| other.id == st.id).count() > 1 {
+            kept.push(format!("{}（ID 重复）", st.name));
             continue;
         }
         let by_id = used.contains(&st.id) || index.id_for_name(&st.name).is_some_and(|id| used.contains(id));
@@ -453,19 +486,38 @@ fn clean_unused_styles(s: &mut Session, v: &Value) -> CmdResult {
     };
     let (final_list, kept, protected) = deletion_plan(s, &keep, approved.as_ref());
 
-    let mut deleted = 0usize;
-    let mut failed = 0usize;
-    let mut deleted_names = Vec::new();
-    for id in final_list {
-        let name = s.doc.styles.get(&id).map(|x| x.name.clone()).unwrap_or_else(|| id.clone());
-        if std::sync::Arc::make_mut(&mut s.doc.styles).remove(&id).is_some() {
-            deleted += 1;
-            deleted_names.push(name);
-        } else {
-            failed += 1;
+    // Remove all planned styles in one pass. Calling `StyleSheet::remove` once per style rescans
+    // every remaining definition for link repairs; with thousands of unused styles that becomes
+    // quadratic. Build the rebase map first, retain once, then repair links once (#10127 review).
+    let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+    let removing: BTreeSet<&str> = final_list.iter().map(String::as_str).collect();
+    let deleted_names: Vec<String> = final_list.iter()
+        .filter_map(|id| styles.styles.iter().find(|st| st.id == *id).map(|st| st.name.clone()))
+        .collect();
+    let mut rebases: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for st in &styles.styles {
+        if removing.contains(st.id.as_str()) {
+            rebases.insert(st.id.clone(), st.based_on.clone());
         }
     }
-    let after = s.doc.styles.styles.len();
+    let before_styles = styles.styles.len();
+    styles.styles.retain(|st| !removing.contains(st.id.as_str()));
+    let deleted = before_styles - styles.styles.len();
+    let failed = final_list.len().saturating_sub(deleted);
+    for st in &mut styles.styles {
+        if let Some(base) = st.based_on.as_deref()
+            && let Some(rebase) = rebases.get(base)
+        {
+            st.based_on = rebase.clone().filter(|id| *id != st.id);
+        }
+        if st.next.as_deref().is_some_and(|id| removing.contains(id)) {
+            st.next = None;
+        }
+        if st.linked.as_deref().is_some_and(|id| removing.contains(id)) {
+            st.linked = None;
+        }
+    }
+    let after = styles.styles.len();
     s.status = format!("Unused styles cleaned: {deleted} removed, {after} left");
     Ok(json!({
         "before": before,
@@ -880,19 +932,24 @@ mod tests {
     #[test]
     fn select_all_tables_formats_empty_cell_marks_without_touching_body_text() {
         let mut s = session();
-        let mut t = Table::new(1, 1, 100.0);
-        t.rows[0].cells[0] = wordcraft_doc::Cell::with_text("");
+        let mut first = Table::new(1, 1, 100.0);
+        first.rows[0].cells[0] = wordcraft_doc::Cell::with_text("");
+        let mut second = Table::new(1, 1, 100.0);
+        second.rows[0].cells[0] = wordcraft_doc::Cell::with_text("");
         s.doc.body = vec![
+            std::sync::Arc::new(Block::Table(first)),
             std::sync::Arc::new(Block::Para(Paragraph::with_text("正文".into(), CharProps::default()))),
-            std::sync::Arc::new(Block::Table(t)),
+            std::sync::Arc::new(Block::Table(second)),
         ];
         s.run("tools.selectAllTables", &json!({})).unwrap();
         s.run("format.bold", &json!({"value": true})).unwrap();
 
-        let body = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        let body = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap();
         assert!(body.runs.iter().all(|r| r.props.bold.is_none()), "body text between the tables must stay unformatted");
-        let cell = s.doc.para(StoryRef::Body, &Path(vec![1, 0, 0, 0])).unwrap();
-        assert_eq!(cell.mark.bold, Some(true), "an empty cell's paragraph mark must take the character format");
+        for path in [Path(vec![0, 0, 0, 0]), Path(vec![2, 0, 0, 0])] {
+            let cell = s.doc.para(StoryRef::Body, &path).unwrap();
+            assert_eq!(cell.mark.bold, Some(true), "an empty cell's paragraph mark must take the character format");
+        }
     }
 
     #[test]
@@ -1081,5 +1138,73 @@ mod tests {
 
         s.run("tools.cleanUnusedStyles", &json!({"confirmed": true, "delete": ["Spare"]})).unwrap();
         assert!(s.doc.styles.get("Spare").is_none(), "a renamed style must stay deletable when only its display name matches an id");
+    }
+
+    #[test]
+    fn numeric_styleref_keeps_the_resolved_heading_definition() {
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "x"})).unwrap();
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().objects.push(wordcraft_doc::InlineObject::Field {
+            instr: "STYLEREF 1".into(),
+            result: "1".into(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        });
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("CustomH1", "Heading 1", StyleKind::Paragraph));
+
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("CustomH1").is_some(), "STYLEREF 1 must keep the definition named Heading 1");
+    }
+
+    #[test]
+    fn normal_stays_even_when_native_json_marks_it_custom() {
+        let mut s = session();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            let normal = styles.styles.iter_mut().find(|st| st.id == "Normal").unwrap();
+            normal.builtin = false;
+            normal.para = ParaProps { indent_left: Some(720.0), ..Default::default() };
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("Normal").is_some(), "Normal is the implicit root regardless of builtin");
+    }
+
+    #[test]
+    fn duplicate_style_ids_are_never_queued_for_deletion() {
+        let mut s = session();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            let mut builtin = style("Heading1", "Heading 1", StyleKind::Paragraph);
+            builtin.builtin = true;
+            styles.styles.push(builtin);
+            styles.styles.push(style("Heading1", "Heading 1", StyleKind::Paragraph));
+        }
+        // The default sheet already defines Heading1; record the real baseline instead of
+        // assuming two definitions, and require the cleanup to leave that count untouched.
+        let before = s.doc.styles.styles.iter().filter(|st| st.id == "Heading1").count();
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        let after = s.doc.styles.styles.iter().filter(|st| st.id == "Heading1").count();
+        assert_eq!(after, before, "an ambiguous id must not be removed by cleanup");
+    }
+
+    #[test]
+    fn bulk_removal_deletes_every_unused_style_without_a_failed_count() {
+        // Dependency protection keeps the whole inheritance chain of a surviving style, so a
+        // real rebase is not reachable here. What must be covered is the one-pass removal itself:
+        // every approved ghost goes and no deletion is silently counted as failed (#10127 review).
+        let mut s = session();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            for i in 0..64 {
+                styles.styles.push(style(&format!("Ghost{i}"), &format!("Ghost {i}"), StyleKind::Paragraph));
+            }
+        }
+        let r = s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert_eq!(r["failed"], json!(0), "{r}");
+        for i in 0..64 {
+            assert!(s.doc.styles.get(&format!("Ghost{i}")).is_none(), "ghost {i} survived bulk removal");
+        }
     }
 }
