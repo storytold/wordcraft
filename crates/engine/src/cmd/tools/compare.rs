@@ -2194,7 +2194,10 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     for op in ops {
         match op {
             Op::Same => {
-                if let (Some(Tok::Text(text_a, range_a)), Some(Tok::Text(text_b, range_b))) = (ta.get(i), tb.get(j)) {
+                if let (Some(Tok::Text(text_a, range_a)), Some(Tok::Text(text_b, range_b))) = (ta.get(i), tb.get(j))
+                    && a.text.get(range_a.clone()).is_some_and(|s| !s.contains(OBJ))
+                    && b.text.get(range_b.clone()).is_some_and(|s| !s.contains(OBJ))
+                {
                     let runs_a = a_props.runs_in(range_a);
                     let runs_b = b_props.runs_in(range_b);
                     if runs_a.len() > 1 || runs_b.len() > 1 {
@@ -2205,7 +2208,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                         let mut off_b = 0;
                         for &(len, _) in &runs_b {
                             off_b += len;
-                            if off_b < text_b.len() {
+                            if off_b < text_b.len() && text_b.is_char_boundary(off_b) {
                                 splits.push(off_b);
                             }
                         }
@@ -2214,7 +2217,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                             off_a += len;
                             if off_a < text_a.len() {
                                 let b_split = map_a_to_b.get(off_a).copied().unwrap_or(text_b.len());
-                                if b_split < text_b.len() {
+                                if b_split < text_b.len() && text_b.is_char_boundary(b_split) {
                                     splits.push(b_split);
                                 }
                             }
