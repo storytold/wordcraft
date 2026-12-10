@@ -225,7 +225,9 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
 ///
 /// The copy goes on the clipboard whole or not at all: a copy whose HTML or RTF cannot be made
 /// is refused, and the clipboard keeps what it held.
-pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResult {
+pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String) -> CmdResult {
+    // Pasted back into this document, a cut text box keeps its link (#10051).
+    f.source = Some(s.document_id());
     let mut d = f.to_document();
     d.styles = s.doc.styles.clone();
     if d.media.is_empty() {

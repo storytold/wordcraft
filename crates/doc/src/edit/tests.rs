@@ -521,6 +521,56 @@ fn self_nested_text_box_paste_is_bounded() {
     assert_eq!(added, 1);
 }
 
+/// #10051: a linked box's anchor cut and pasted, or moved in one step (taken away, then put back
+/// elsewhere before anything prunes the old story, as a drag move does), keeps its link; a copy
+/// stands alone, and so does a paste the document can't tell is its own once the story is gone.
+#[test]
+fn moved_text_box_keeps_its_link() {
+    let mut d = doc(&["one", "two", "end"]);
+    let a = text_box(&mut d, &Pos::body(0, 3), "Flows on");
+    let b = text_box(&mut d, &Pos::body(1, 3), "");
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    assert_eq!(d.text_box_chains(), vec![vec![a, b]]);
+    let f = d.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+    let links_to_b = |d: &Document| d.parts.values().filter(|p| p.body.next == Some(b)).count();
+    // The box the paste made, linked on to B.
+    let linked = |d: &Document| {
+        let moved: Vec<u32> = d.shown_text_boxes().into_iter().filter(|id| *id != b).collect();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(d.plain_text(StoryRef::Part(moved[0])), "Flows on");
+        assert_eq!(d.text_box_chains(), vec![vec![moved[0], b]]);
+        moved[0]
+    };
+
+    // A copy while the original is still shown stands alone.
+    let mut copied = d.clone();
+    copied.insert_fragment_linked(&Pos::body(2, 3), &f).unwrap();
+    copied.prune_text_boxes();
+    assert_eq!(copied.text_box_chains(), vec![vec![a, b]]);
+    assert_eq!(links_to_b(&copied), 1, "the copy stands alone");
+
+    // Moved in one step through the plain insert: linked.
+    let mut dragged = d.clone();
+    dragged.delete_range(&Pos::body(0, 0), &Pos::body(1, 0)).unwrap();
+    dragged.insert_fragment(&Pos::body(1, 3), &f).unwrap();
+    dragged.prune_text_boxes();
+    linked(&dragged);
+
+    // Cut, the old story dropped, then pasted: only a paste that knows the fragment is this
+    // document's keeps the link.
+    d.delete_range(&Pos::body(0, 0), &Pos::body(1, 0)).unwrap();
+    d.prune_text_boxes();
+    let mut plain = d.clone();
+    plain.insert_fragment(&Pos::body(1, 3), &f).unwrap();
+    assert!(plain.text_box_chains().is_empty());
+    d.insert_fragment_linked(&Pos::body(1, 3), &f).unwrap();
+    let moved = linked(&d);
+    // A second paste of the same text stands alone: B is taken.
+    d.insert_fragment_linked(&Pos::body(0, 0), &f).unwrap();
+    assert_eq!(links_to_b(&d), 1);
+    assert_eq!(d.text_box_chains(), vec![vec![moved, b]]);
+}
+
 /// A fragment whose body is one paragraph of `refs` text boxes all showing story 1.
 fn fan_out(story: Vec<Arc<Block>>, refs: usize) -> Fragment {
     let mut p = Paragraph::new();

@@ -1779,6 +1779,60 @@ fn text_direction_alignment_and_links() {
     assert!(s.doc.text_box_chains().is_empty());
 }
 
+/// #10051: cutting the paragraph holding a linked box's anchor and pasting it elsewhere keeps
+/// the link, so the overflow shows in the second box again; a copy pasted stands alone, and
+/// undo puts each step back.
+#[test]
+fn cut_and_pasted_linked_text_box_keeps_its_link() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Para one here.\nPara two here.\nEnd."));
+    s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    s.run("insert.textBox", &json!({"text": "Some text that flows on"})).unwrap();
+    let a = text_box_target(&s).unwrap().1;
+    s.run("caret.set", &json!({"pos": Pos::body(1, 0)})).unwrap();
+    s.run("insert.textBox", &json!({})).unwrap();
+    let b = text_box_target(&s).unwrap().1;
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+    let shown_in_two = |s: &mut Session, id: u32| {
+        let l = s.layout();
+        l.pages
+            .iter()
+            .flat_map(|p| &p.items)
+            .filter(|it| matches!(it, wordcraft_layout::Placed::Object { text_box: Some(t), .. } if *t == id))
+            .count()
+            == 2
+    };
+    assert!(shown_in_two(&mut s, a));
+
+    // A copy of the paragraph pasted at the end: a second, unlinked box.
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 1, "off": 0}})).unwrap();
+    s.run("edit.copy", &json!({})).unwrap();
+    s.run("caret.set", &json!({"pos": s.doc.end_of(StoryRef::Body)})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+    assert_eq!(s.doc.parts.values().filter(|p| p.body.next == Some(b)).count(), 1, "the copy stands alone");
+    s.run("edit.undo", &json!({})).unwrap();
+
+    // Cut and pasted at the end: the moved box links on to B, and B shows its overflow.
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 1, "off": 0}})).unwrap();
+    s.run("edit.cut", &json!({})).unwrap();
+    assert!(s.doc.text_box_chains().is_empty());
+    s.run("caret.set", &json!({"pos": s.doc.end_of(StoryRef::Body)})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    let chains = s.doc.text_box_chains();
+    let [chain] = &chains[..] else { panic!("one chain after the paste: {chains:?}") };
+    assert_eq!((chain.len(), chain.last()), (2, Some(&b)));
+    assert_eq!(s.doc.plain_text(StoryRef::Part(chain[0])), "Some text that flows on");
+    assert!(shown_in_two(&mut s, chain[0]), "B shows the moved box's story");
+
+    // Undo the paste, then the cut: the document is as it was, linked.
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.doc.text_box_chains().is_empty());
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+}
+
 #[test]
 fn shape_alt_text_and_decorative_are_one_undo_step_each() {
     let mut s = Session::new(wordcraft_doc::Document::new());
