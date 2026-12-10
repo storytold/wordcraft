@@ -1,4 +1,4 @@
-//! The live outline for the text of the selected comment balloon.
+//! The live outline for the text of the selected comment: its balloon's, or its card's in the Comments pane.
 
 use craft::behavior::{Input, Metrics, Sense};
 use craft::pages::ui::PageBody;
@@ -6,49 +6,86 @@ use craft::ui::contract::{Common, Component, Cx, MeasureCx, PaintUi, Role, Show}
 use craft::ui::primitives::{PaintShape, StrokeWidth};
 use craft::ui::style::{ComponentStyle, StyleColor, StyleCx};
 use egui::{CornerRadius, Rect, Response, Ui};
-use wordcraft_doc::{InlineObject, Pos};
+use wordcraft_doc::{Document, InlineObject, Pos};
 
 use super::{DocLayout, WordApp, page_doc, screen_rects};
+use crate::i18n;
 
-/// An active balloon puts the caret on its start marker. Match the other marker by id so a
-/// neighbouring comment on the same line keeps its ordinary shading.
-pub(super) fn ranges(app: &WordApp, layout: &DocLayout) -> Vec<(usize, wordcraft_geom::Rect)> {
+/// The selected comment and its start marker in the session's document: the selected balloon's, which puts the caret
+/// on that marker, or the comment picked in the Comments pane (#10108), which leaves the caret where it was.
+fn selected(app: &WordApp) -> Option<(u32, Pos)> {
     let session = &app.session;
-    if !session.balloons_shown() || !session.prefs.markup.comments {
-        return Vec::new();
+    if !session.view.show_markup || !session.prefs.markup.comments {
+        return None;
     }
-    let Some(id) = app.canvas.selected_balloon() else { return Vec::new() };
-    let native = &session.sel.focus;
-    let Some(native_para) = session.doc.para_at(native) else { return Vec::new() };
+    if session.balloons_shown() {
+        return Some((app.canvas.selected_balloon()?, session.sel.focus.clone()));
+    }
+    let (document, id) = app.canvas.pane_comment?;
+    if !session.view.comments_pane || document != session.document_id() {
+        return None;
+    }
+    // A reply without its own markers is on the text of the comment it answers.
+    let list = wordcraft_engine::cmd::review::comment_list(session);
+    let anchor = |comment: u32| list.iter().find(|(c, _)| *c == comment).and_then(|(_, pos)| pos.clone()).map(|pos| (comment, pos));
+    anchor(id).or_else(|| session.doc.comments.get(&id)?.parent.and_then(anchor))
+}
+
+/// The selected comment's range in the displayed document, from its start marker to its end marker. Matching the other
+/// marker by id keeps a neighbouring comment on the same line in its ordinary shading.
+fn span(app: &WordApp) -> Option<(&Document, Pos, Pos)> {
+    let session = &app.session;
+    let (id, native) = selected(app)?;
+    let native_para = session.doc.para_at(&native)?;
     let is_start = |object: &InlineObject| matches!(object, InlineObject::CommentStart { id: marker } if *marker == id);
     if !native_para.object_at(native.off).is_some_and(&is_start) {
-        return Vec::new();
+        return None;
     }
     let doc = page_doc(app);
     let (start, para) = if std::ptr::eq(doc, &session.doc) {
         (native.clone(), native_para)
-    } else if let Some(para) = doc.para_at(native).filter(|para| para.object_at(native.off).is_some_and(&is_start)) {
+    } else if let Some(para) = doc.para_at(&native).filter(|para| para.object_at(native.off).is_some_and(&is_start)) {
         (native.clone(), para)
     } else {
         // A command preview can move the anchor and leave its own caret elsewhere.
-        let Some(anchor) = doc.para_paths(native.story).into_iter().find_map(|path| {
+        doc.para_paths(native.story).into_iter().find_map(|path| {
             let para = doc.para(native.story, &path)?;
             let (off, _) = para.objects_with_offsets().find(|(_, object)| is_start(object))?;
             Some((Pos { story: native.story, path, off }, para))
-        }) else {
-            return Vec::new();
-        };
-        anchor
+        })?
     };
-    // Only outline a complete pair within one paragraph of the displayed document.
-    let Some((end, _)) = para
+    // Only mark a complete pair within one paragraph of the displayed document.
+    let (end, _) = para
         .objects_with_offsets()
-        .find(|(off, object)| *off > start.off && matches!(object, InlineObject::CommentEnd { id: marker } if *marker == id))
-    else {
-        return Vec::new();
-    };
+        .find(|(off, object)| *off > start.off && matches!(object, InlineObject::CommentEnd { id: marker } if *marker == id))?;
     let end = Pos { off: end, ..start.clone() };
-    layout.selection_rects(doc, &start, &end, session.page_hint)
+    Some((doc, start, end))
+}
+
+/// The page rects of the selected comment's range, outlined over the ordinary comment shading.
+pub(super) fn ranges(app: &WordApp, layout: &DocLayout) -> Vec<(usize, wordcraft_geom::Rect)> {
+    span(app).map(|(doc, start, end)| layout.selection_rects(doc, &start, &end, app.session.page_hint)).unwrap_or_default()
+}
+
+/// Says which text the newly selected comment is on: its outline is drawn on the page, away from the focus, so a
+/// screen reader would not hear of it otherwise.
+pub(crate) fn announce(app: &mut WordApp) {
+    let Some((doc, start, end)) = span(app) else { return };
+    let text: String = doc.copy_range(&start, &end).plain_text().chars().filter(|c| *c != wordcraft_doc::para::OBJ).collect();
+    let text = text.trim().to_owned();
+    if !text.is_empty() {
+        crate::announce::say(app, i18n::fmt(tl!("Comment on: {text}"), &[("text", &text)]));
+    }
+}
+
+/// Selects comment `id` from its card in the Comments pane: its range is outlined on the page, as a selected balloon's
+/// is, and its text is announced.
+pub(crate) fn select_pane_comment(app: &mut WordApp, id: u32) {
+    let picked = Some((app.session.document_id(), id));
+    if app.canvas.pane_comment != picked {
+        app.canvas.pane_comment = picked;
+        announce(app);
+    }
 }
 
 pub(super) fn show(app: &WordApp, ui: &mut Ui, layout: &DocLayout, body: &PageBody<'_>) {

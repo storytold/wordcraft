@@ -58,6 +58,7 @@ fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: 
             && let Some(a) = c.get("anchor").filter(|a| !a.is_null())
         {
             let _ = app.run("caret.set", json!({"pos": a}));
+            crate::canvas::select_pane_comment(app, id);
         }
         if Button::new(tl!("Reply").to_owned()).show(ui).clicked() {
             replying = true;
@@ -225,6 +226,10 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolve
         .placeholder(tl!("Add a comment").to_owned())
         .enabled(editable)
         .show(ui);
+    // A click or Tab into the card's text picks its comment, so its range is outlined on the page (#10108).
+    if focus::has(ui.ctx(), field) {
+        crate::canvas::select_pane_comment(app, id);
+    }
     if resolved || draft_blocked {
         return;
     }
@@ -310,6 +315,9 @@ fn reply_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) -> bool {
         .placeholder(tl!("Write a reply").to_owned())
         .enabled(editable)
         .show(ui);
+    if focus::has(ui.ctx(), field) {
+        crate::canvas::select_pane_comment(app, id);
+    }
     let mut done = false;
     for event in out.events.iter() {
         match event {

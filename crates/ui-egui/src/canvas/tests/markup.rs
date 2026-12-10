@@ -435,6 +435,60 @@ fn selecting_a_balloon_emphasizes_its_own_commented_range() {
     assert!(ordinary.iter().all(|(rect, _)| !has_outline(&h, (0, *rect))));
 }
 
+/// #10108: with the Comments pane open, clicking into a card's text or its Go to picks that comment, so its range,
+/// and not its neighbour's on the same line, is outlined, and a live region says which text it is on. Clicking into a
+/// card leaves the caret alone; a click on the page drops the outline.
+#[test]
+fn picking_a_comment_in_the_pane_emphasizes_its_own_commented_range() {
+    use egui::accesskit::{Live, Role};
+    use egui_kittest::kittest::NodeT;
+
+    let words = ["Amber", "Violet"];
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Amber and Violet")), Default::default());
+    for word in words {
+        app.run("select.text", json!({"text": word})).unwrap();
+        app.run("review.newComment", json!({"text": format!("Note {word}")})).unwrap();
+    }
+    app.run("view.commentsPane", json!({"value": true})).unwrap();
+    app.session.set_selection(wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 0)));
+    let mut h = window(app);
+    let marks = |h: &mut H| {
+        let layout = h.state_mut().session.layout();
+        comment_mark::ranges(h.state(), &layout)
+    };
+    let heard = |h: &H| h.query_by(|n| n.role() == Role::Label && n.data().live() == Some(Live::Polite)).and_then(|n| n.accesskit_node().value());
+    assert!(marks(&mut h).is_empty(), "no comment is picked yet");
+    let caret = h.state().session.sel.clone();
+
+    let mut picked = Vec::new();
+    for word in words {
+        let field = h
+            .query_all_by_role_and_label(Role::MultilineTextInput, "Comment")
+            .chain(h.query_all_by_role_and_label(Role::TextInput, "Comment"))
+            .find(|n| n.value().is_some_and(|v| v.ends_with(word)))
+            .map(|n| n.rect().center())
+            .expect("the comment's card has its text field");
+        click_at(&mut h, field);
+        h.app_frame();
+        assert_eq!(h.state().session.sel, caret, "clicking into a card leaves the caret where it was");
+        let mark = marks(&mut h);
+        assert_eq!(mark.len(), 1, "the picked comment's range is outlined: {word}");
+        assert!(heard(&h).is_some_and(|said| said.contains(word)), "the live region names {word}: {:?}", heard(&h));
+        picked.push(mark[0]);
+    }
+    let (amber, violet) = (picked[0].1, picked[1].1);
+    assert!(amber.x + amber.w <= violet.x, "each pick outlines only its own word: {amber:?} then {violet:?}");
+
+    let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
+    click_at(&mut h, page);
+    h.app_frame();
+    assert!(marks(&mut h).is_empty(), "a click on the page drops the outline");
+
+    h.get_all_by_label("Go to").min_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y)).expect("the first card's Go to").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(marks(&mut h), vec![picked[0]], "Go to picks the first comment again");
+}
+
 /// Types `text` into the field that has the keyboard.
 fn type_in(h: &mut H, text: &str) {
     h.event(egui::Event::Text(text.into()));

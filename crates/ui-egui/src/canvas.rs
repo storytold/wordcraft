@@ -34,6 +34,7 @@ mod balloons;
 mod caret;
 mod column_ruler;
 mod comment_mark;
+pub(crate) use comment_mark::select_pane_comment;
 pub(crate) mod context_menu;
 #[cfg(test)]
 pub(crate) use context_menu::issue_heading;
@@ -129,6 +130,9 @@ pub struct CanvasState {
     pub(crate) comment_draft_id: Option<u32>,
     /// `(document_id, comment_id)` whose edit field in the Comments pane should receive focus (#10027).
     pub(crate) pending_comment_focus: Option<(u64, u32)>,
+    /// `(document_id, comment_id)` picked in the Comments pane: its range is outlined on the page while the pane shows
+    /// (#10108). A click on the page drops it, as it does a selected balloon.
+    pub(crate) pane_comment: Option<(u64, u32)>,
     /// The one context-menu ask waiting for the pass (`ui.contextMenu`).
     pub(crate) context_request: Option<ContextAsk>,
     /// A press on a table's selection area or move handle is held (`table_mouse`).
@@ -447,6 +451,7 @@ impl Default for CanvasState {
             comments: Default::default(),
             comment_draft_id: None,
             pending_comment_focus: None,
+            pane_comment: None,
             context_request: None,
             ruler_gesture: None,
             control_popup: None,
@@ -573,9 +578,13 @@ fn prepare_layout(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side:
     layout
 }
 
-/// A click on the page leaves the selected comment balloon.
+/// A click on the page leaves the selected comment balloon, and the comment picked in the Comments pane.
 fn dismiss_balloon_on_canvas_click(app: &mut WordApp, out: &craft::pages::ui::PageViewOutput) {
-    if app.canvas.selected_balloon().is_some() && out.canvas.click_at().is_some() {
+    if out.canvas.click_at().is_none() {
+        return;
+    }
+    app.canvas.pane_comment = None;
+    if app.canvas.selected_balloon().is_some() {
         deselect_balloon(app);
     }
 }
