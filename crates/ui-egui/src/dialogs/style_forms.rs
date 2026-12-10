@@ -41,16 +41,18 @@ pub(crate) struct ModifyStyleForm {
     color: String,
     before: f64,
     after: f64,
-    /// Paragraph alignment (`left`, `center`, `right`, `justify`, or `distribute`).
+    /// Visual alignment (`left`, `center`, `right`, `justify`, or `distribute`).
     align: String,
-    /// Left indent in points.
+    /// Visual left indent in points.
     left: f64,
-    /// Right indent in points.
+    /// Visual right indent in points.
     right: f64,
     /// First-line indent in points (negative = hanging).
     first: f64,
     /// True if this is a character style (paragraph formatting hidden).
     is_char: bool,
+    /// Right-to-left paragraph text direction.
+    bidi: bool,
     /// Current tab index: 0 Font, 1 Paragraph.
     tab: u8,
     /// Interface measurement unit for length fields.
@@ -75,6 +77,7 @@ impl ModifyStyleForm {
         );
         let rp = app.session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some(id.into()), ..Default::default() });
         let is_char = st.kind == wordcraft_doc::StyleKind::Character;
+        let (vl, vr) = rp.visual_indents();
         let form = ModifyStyleForm {
             id: id.into(),
             name: st.name.clone(),
@@ -88,11 +91,12 @@ impl ModifyStyleForm {
             },
             before: f64::from(rp.space_before),
             after: f64::from(rp.space_after),
-            align: format!("{:?}", rp.align).to_lowercase(),
-            left: f64::from(rp.indent_left),
-            right: f64::from(rp.indent_right),
+            align: format!("{:?}", rp.align.visual(rp.bidi)).to_lowercase(),
+            left: f64::from(vl),
+            right: f64::from(vr),
             first: f64::from(rp.indent_first),
             is_char,
+            bidi: rp.bidi,
             tab: 0,
             unit: app.session.units(),
             new_documents: false,
@@ -127,15 +131,36 @@ impl ModifyStyleForm {
         let mut para = serde_json::Map::new();
         if !self.is_char {
             if w.is_none_or(|w| w.align != self.align) {
-                para.insert("align".into(), json!(self.align));
+                let logical_align = if self.bidi {
+                    match self.align.as_str() {
+                        "left" => "right",
+                        "right" => "left",
+                        other => other,
+                    }
+                } else {
+                    self.align.as_str()
+                };
+                para.insert("align".into(), json!(logical_align));
             }
-            if w.is_none_or(|w| (self.left - w.left).abs() > 1e-3) {
-                para.insert("indentLeft".into(), json!(self.left));
+            let left_changed = w.is_none_or(|w| (self.left - w.left).abs() > 1e-3);
+            let right_changed = w.is_none_or(|w| (self.right - w.right).abs() > 1e-3);
+            let first_changed = w.is_none_or(|w| (self.first - w.first).abs() > 1e-3);
+            if self.bidi {
+                if left_changed {
+                    para.insert("indentRight".into(), json!(self.left));
+                }
+                if right_changed {
+                    para.insert("indentLeft".into(), json!(self.right));
+                }
+            } else {
+                if left_changed {
+                    para.insert("indentLeft".into(), json!(self.left));
+                }
+                if right_changed {
+                    para.insert("indentRight".into(), json!(self.right));
+                }
             }
-            if w.is_none_or(|w| (self.right - w.right).abs() > 1e-3) {
-                para.insert("indentRight".into(), json!(self.right));
-            }
-            if w.is_none_or(|w| (self.first - w.first).abs() > 1e-3) {
+            if first_changed {
                 para.insert("indentFirst".into(), json!(self.first));
             }
             if w.is_none_or(|w| (self.before - w.before).abs() > 1e-3) {
@@ -416,6 +441,7 @@ impl StackDialog for ModifyStyleDialog {
             "right": f.right,
             "first": f.first,
             "isChar": f.is_char,
+            "bidi": f.bidi,
             "tab": f.tab,
             "newDocuments": f.new_documents,
         }))
