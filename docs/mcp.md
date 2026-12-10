@@ -1,59 +1,110 @@
 # MCP server
 
-> **Last updated:** 2026-11-18 · A `tools/call` with an extra top-level argument the tool's schema does not list still runs, as it did before the shared core, while declared arguments are checked as before (#6972). Previously: the protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Earlier: Keep the complete `type_text` description in one tool-table row; behavior wording unchanged. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
-> **Last updated:** 2026-12-02 · Agents in the open window: while ArtCraft Launcher › Settings › AI agents is on, plain `wordcraft-cli mcp` sends each tool call to the open WordCraft window, confined to its agent folder, and `agent_folders` says where that is; `--connect` is deprecated (#8415). Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
+> **Last updated:** 2026-12-09 · turning agents off in File › Options › Agents applies even while an agent sends input; with the flag, roots given to `mcp` are for headless work only and calls to the window work in its agent folders, as before. Earlier: `mcp` without the flag needs both roots also for the window, and goes to the window only when they are its agent folders (shared rule 18, RFC-0015 §6); two setups with the CLI alone: agents in the open window (File › Options › Agents › Let AI agents use this window, then `wordcraft-cli mcp`), or headless (`wordcraft-cli mcp --headless` with both roots). Earlier: command `format.set`/`para.set`/`styles.modify`/table-style `para` params refuse unknown field names, and a `null` keeps the current value (#8350). Earlier: agents in the open window (#8415); `--connect` is deprecated. Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: a `tools/call` with an extra top-level argument the tool's schema does not list still runs, while declared arguments are checked as before (#6972). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
 
 WordCraft speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so
 Claude and other agents can write and edit documents.
 
-## With the ArtCraft Launcher
+## Setup
 
-Turn on **ArtCraft Launcher › Settings › AI agents › Let AI agents use Craft apps**. The launcher
-adds one `ArtCraft` entry to your AI apps (Claude Desktop, Claude Code, Cursor, LM Studio), which
-reaches every Craft app installed; WordCraft writes no MCP client configuration itself. While the
-switch is on:
-
-- The open WordCraft window takes agents. Its agent link listens on loopback (127.0.0.1) with a
-  token kept in an owner-only file in the settings folder (`agent-control.token`), and publishes
-  where in `agent-connection.json` there. Turning the switch off stops it and removes the file,
-  with no restart. File › Options › Agents shows where it stands.
-- `wordcraft-cli mcp` (what the launcher starts) reads that file before every tool call, so
-  WordCraft may open, close or change port while the AI app stays connected. It signs in with the
-  challenge handshake: the window proves it holds the token before anything derived from the token
-  is sent ([Token](control-protocol.md#token)). Calls then act in the window: the person sees the
-  document change, and `screenshot`, `click`, `key` and `ui_inspect` work.
-- What agents do in the window reads and writes only in the **agent folders**: by default
-  `Documents/ArtCraft/Agents/WordCraft` (made when first used), or the folders chosen in File ›
-  Options › Agents. That covers their commands, the screenshots they save, and the keys and clicks
-  they send: an agent's Ctrl+S on a document saved elsewhere is refused, the person's own is not.
-  The `agent_folders` tool tells an agent where they are. Agents can't change these settings.
-- While WordCraft is closed, File › Options › Agents › *When WordCraft is closed* decides what a
-  tool call does: **Open WordCraft** (the default; it starts the app and waits up to 45 s for it),
-  **Work without a window** (a headless session in the agent folders), or **Ask to open WordCraft**
-  (the call fails and says so). `--when-closed launch|headless|error` overrides it for one server.
-  A session that went headless stays headless, so documents don't move under the agent.
-
-Without the suite's `AI-MCP` flag (`ArtCraft/flags.toml`) the launcher's switch means nothing and
-`mcp` works as below. A WordCraft Nightly window takes no agents.
-
-## Headless
+Build the CLI:
 
 ```sh
-wordcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
+cargo build --release -p wordcraft-cli   # the binary is target/release/wordcraft-cli (.exe on Windows)
 ```
 
-With `--headless`, or while the launcher's switch is off, the server runs a headless session (no
-window) and starts only with both roots: see [Confining file access](#confining-file-access).
-Without them it stops with an error naming the two flags (shared rule 18, #7124). With the switch
-on, roots given to `mcp` replace the agent folders for its headless sessions.
+Register it with your agent tool as a stdio MCP server by the binary's absolute path (the build
+doesn't put it on `PATH`). There are two ways to run it.
 
-`--connect HOST:PORT` is deprecated and will be removed in the next release: plain `mcp` finds the
-open window by itself. Until then `--connect` prints a note on standard error and is otherwise
-ignored. `wordcraft --control PORT` still starts a control channel for scripts and tests
-([control protocol](control-protocol.md)); `mcp` doesn't use it, and it is not confined.
+### In the open window
 
-The window client's calls are tried again once when nothing was sent yet or the call only reads;
-a mutation whose outcome is unknown is never sent again (see below).
+Agents work in the WordCraft window you have open: you see the document change, and `screenshot`,
+`click`, `key` and `ui_inspect` work.
+
+1. In WordCraft, turn on **File › Options › Agents › Let AI agents use this window**. It is off
+   until you turn it on (only your own click or key counts, never one an agent sends), and turning
+   it off stops agents at once, with no restart, even while an agent keeps sending input. `mcp`
+   looks at it when it starts: turned on after the agent tool started `mcp`, it takes effect once
+   the agent tool restarts `mcp`.
+2. Register `mcp` with the window's agent folders as both roots (see the agent folders below; the
+   default is `Documents/ArtCraft/Agents/WordCraft`, which must exist: WordCraft makes it when
+   agents are first let in):
+
+   ```sh
+   /abs/path/target/release/wordcraft-cli mcp --automation-read-root ~/Documents/ArtCraft/Agents/WordCraft --automation-write-root ~/Documents/ArtCraft/Agents/WordCraft
+   ```
+
+   ```json
+   {"mcpServers": {"wordcraft": {"command": "/abs/path/target/release/wordcraft-cli",
+     "args": ["mcp", "--automation-read-root", "/home/you/Documents/ArtCraft/Agents/WordCraft",
+              "--automation-write-root", "/home/you/Documents/ArtCraft/Agents/WordCraft"]}}}
+   ```
+
+   `mcp` never starts without both roots (shared rule 18), and it sends calls to the window only
+   when the roots are the window's agent folders, so the window enforces the same roots as the CLI
+   (RFC-0015 §6). With other roots it says so on standard error and works headless in them. Each
+   call carries the roots, and the window runs it only while they are the folders it confines
+   agents to at that moment; otherwise it refuses the call. So if you choose other agent folders
+   later, calls are refused until `mcp` is restarted with the new folders. Saved agent folders must
+   be absolute paths for this route.
+
+While agents may use the window:
+
+- The window's agent link listens on loopback (127.0.0.1) with a token kept in an owner-only file
+  in the settings folder (`agent-control.token`), and publishes where in `agent-connection.json`
+  there ([The agent link](control-protocol.md#the-agent-link)). File › Options › Agents shows the
+  port agents connect on, or why they can't.
+- `wordcraft-cli mcp` reads that file before every tool call, so WordCraft may open, close or
+  change port while the agent tool stays connected, and the client configuration holds no port and
+  no token. It signs in with the challenge handshake: the window proves it holds the token before
+  anything derived from the token is sent.
+- What agents do in the window reads and writes only in the **agent folders**: by default
+  `Documents/ArtCraft/Agents/WordCraft` (made when first used), or `readRoot` and `writeRoot` in the
+  `[integrations]` section of the settings file. That covers their commands, the screenshots they
+  save, and the keys and clicks they send: an agent's Ctrl+S on a document saved elsewhere is
+  refused, the person's own is not. The `agent_folders` tool tells an agent where they are. Agents
+  can't change these settings.
+- While WordCraft is closed, a tool call starts the `wordcraft` app beside `wordcraft-cli` (build
+  both, `cargo build --release -p wordcraft -p wordcraft-cli`, or keep WordCraft open: the CLI
+  alone can't start it) and waits up to 45 s for it (`whenAppClosed` in
+  the settings file: `launch`, the default; `headless`, a session without a window in the agent
+  folders; or `error`, the call fails and asks to open WordCraft). `--when-closed
+  launch|headless|error` overrides it for one server. A session that went headless stays headless,
+  so documents don't move under the agent. Folders given to `mcp` (both roots) replace the agent
+  folders for its headless sessions; without the flag they are the agent folders anyway.
+
+With the suite's `AI-MCP` flag (`ArtCraft/flags.toml`), ArtCraft Launcher › Settings › AI agents ›
+*Let AI agents use Craft apps* lets agents in instead of the checkbox, File › Options › Agents
+shows the folders and the closed-app choice, and plain `mcp` with no roots goes to the window.
+Given roots, calls still go to the window, carry no roots and work in its agent folders; the roots
+are for the headless sessions `mcp` falls back to while WordCraft is closed. A WordCraft Nightly window takes no agents.
+
+### Headless
+
+Give a folder the agent may read from and one it may write to (the same folder may be both):
+
+```sh
+/abs/path/target/release/wordcraft-cli mcp --headless --automation-read-root /work/project --automation-write-root /work/project/out
+```
+
+```json
+{"mcpServers": {"wordcraft": {"command": "/abs/path/target/release/wordcraft-cli",
+  "args": ["mcp", "--headless", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"]}}}
+```
+
+The server runs a headless session (no window). Its commands read files only inside the read root
+and write only inside the write root: see [Confining file access](#confining-file-access). Without
+both roots it stops with an error naming the two flags (shared rule 18, #7124). Without
+`--headless`, while agents are let into the window and the roots are its agent folders, `mcp` goes
+to the window instead.
+
+`--author NAME` names the agent on tracked changes and comments in a headless session ([Tracked
+changes by an agent](#tracked-changes-by-an-agent)).
+
+`--connect HOST:PORT` is deprecated and will be removed in the next release: `mcp` finds the
+open window by itself. Until then it prints a note on standard error and is otherwise ignored.
+`wordcraft --control PORT` still starts a control channel for scripts and tests ([control
+protocol](control-protocol.md)); `mcp` doesn't use it, and it is not confined.
 
 ## Delivery failures
 
@@ -120,21 +171,12 @@ for framed JSON responses.
 
 Tracked changes and comments are recorded under the session's user name ("WordCraft User" by
 default). Name the agent so reviewers can tell its edits from people's: start the headless server
-with `wordcraft-cli mcp --automation-read-root DIR --automation-write-root DIR --author "Claude (copyedit)"`, or run
+with `wordcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR --author "Claude (copyedit)"`, or run
 `file.setAuthor {"name": "Claude (copyedit)"}`. Turn tracking on explicitly with
 `review.trackChanges {"value": true}`; without `value` it toggles, which turns tracking *off* in
 a document that was saved with it on. `wordcraft-cli run` takes `--author` too.
 
 ## Confining file access
-
-```sh
-wordcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
-```
-
-```json
-{"mcpServers": {"wordcraft": {"command": "/abs/path/target/release/wordcraft-cli",
-  "args": ["mcp", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"]}}}
-```
 
 The two flags (VectorCraft, PhotoCraft and the other Craft apps take the same ones, so one client
 config works across the suite) keep the agent to the folders you give it:
@@ -173,8 +215,7 @@ config works across the suite) keep the agent to the folders you give it:
 - The roots must be existing folders; a missing one stops the server with an error. Each flag is
   given once (`--flag <dir>` or `--flag=<dir>`).
 
-The flags confine the headless server. In the open window the agent folders confine agents the
-same way ([With the ArtCraft Launcher](#with-the-artcraft-launcher)). A control channel started
+The flags confine the headless server. A control channel started
 with `wordcraft --control` has no such flags yet and is not confined (#3695, #5819).
 
 What the roots do not cover: commands that take no path (`text.insert`, `execute` of anything that
@@ -274,11 +315,13 @@ The acceptance test `crates/mcp/src/tests.rs` writes a formatted document using 
 `format.set {"props": CharProps}`, `para.set {"props": ParaProps}`,
 `styles.modify {"style": …, "chr"?: CharProps, "para"?: ParaProps}` and the `para` of
 `table.newStyle` / `table.modifyStyle` take these two objects. Every field is optional: a field
-left out keeps what the style chain gives. `styles.modify` refuses unknown keys in `chr` and `para`
-— both top-level and inside nested objects such as borders, a border, the frame, tab stops, line
-spacing, and text-effects fill — with a `Params` error (#9203, #9301); in `format.set`, `para.set`
-and `table.newStyle` / `table.modifyStyle`, a field name the object doesn't know is ignored, not
-refused, so check the spelling. Lengths are points. A colour is a hex string `"RRGGBB"` or
+left out keeps what the style chain gives. A field name the object doesn't know is refused, with
+an error naming it; `styles.modify` also refuses unknown keys inside nested objects such as borders, a
+border, the frame, tab stops, line spacing, and text-effects fill (#9203, #9301). A field set to
+`null` supplies no direct update; it does not clear the field, though the command's own fallback rules
+can still change a related field (for example `format.set` fills `sizeCs` from `size` when `sizeCs` is
+omitted or null). (An unknown name set to `null` is still ignored, except by `styles.modify`, which
+refuses it.) Lengths are points. A colour is a hex string `"RRGGBB"` or
 `"#RRGGBB"`, or `[r, g, b]` (three numbers 0–255); it reads back as `[r, g, b]` (#865).
 
 ```json
@@ -318,7 +361,7 @@ refused, so check the spelling. Lengths are points. A colour is a hex string `"R
 | `ins`, `del`, `fmtChange` | | Track Changes bookkeeping (revision indexes) |
 
 `format.set` also applies `size`, `bold` and `italic` to `sizeCs`, `boldCs` and `italicCs` when
-those aren't given; `styles.modify` sets only what it is given.
+those are omitted or null; `styles.modify` sets only what it is given.
 
 A **Border** is `{"style": …, "width": pt, "color": colour | null, "space": pt}` (`space` is
 the distance from the text). Missing fields are `none`, 0, no colour and 0, so a border needs a

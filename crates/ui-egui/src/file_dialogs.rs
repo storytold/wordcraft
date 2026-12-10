@@ -185,7 +185,7 @@ impl WordApp {
         None
     }
 
-    /// Submit the oldest queued pick once its owner has a native window.
+    /// Submit the oldest queued pick for its owner. The desktop host chooses the panel's parent.
     pub fn submit_file_panel(&mut self, owner: u64) {
         let Some(queue) = self.file_panel_queue.as_mut() else { return };
         if queue.active.is_some() || queue.waiting.front() != Some(&owner) {
@@ -559,9 +559,22 @@ impl WordApp {
         }
     }
 
-    /// Ask where to save, then save there (File › Save As).
+    /// File › Save As › Browse uses the host's save path.
     pub fn save_as_dialog(&mut self) {
-        let _ = self.save_as(AfterSave::Nothing);
+        if !self.browser_saves() {
+            let _ = self.save_as(AfterSave::Nothing);
+            return;
+        }
+
+        // The browser's picker needs the document bytes with the request.
+        match self.run("file.saveAs", json!({})) {
+            Ok(_) => {
+                self.clear_save_as_error();
+                self.ui.backstage = false;
+                self.canvas.focus_page_after_pass();
+            }
+            Err(error) => self.fail_save_as(&error),
+        }
     }
 
     /// A plain Save As (Backstage's Browse…, AutoSave) failed to write: say so on the status bar,

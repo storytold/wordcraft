@@ -99,6 +99,9 @@ fn unjoin(ctx: &mut Ctx, p: &Paragraph) {
     }
 }
 
+/// A body frame anchored to the page, placed at its page position. One with no vertical offset or
+/// alignment (`<w:framePr w:wrap="around"/>` reads as page anchors at 0) stays where its
+/// paragraph is, in the text flow, as Word lays it out (#10287).
 fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize) -> bool {
     if pb.web {
         return false;
@@ -107,9 +110,12 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     if fr.h_anchor != "page" || fr.v_anchor != "page" {
         return false;
     }
+    let float = frame_float(&fr);
+    if fr.y.abs() < 0.01 && float.v_align.is_none() {
+        return false;
+    }
     let width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
     let label = ctx.next_label(p);
-    let float = frame_float(&fr);
     let page = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
     let height = |text: f32| fr.h.map_or(text, |h| if fr.h_exact { h } else { h.max(text) });
     // Each layout after the first counts its automatic equation numbers from where the first did.
@@ -478,7 +484,7 @@ impl<'a> Flow<'a> {
         // ended with a page break, nor (from Word 2013's layout, compatibility mode 15) for a page
         // break before; a section break or, in older modes, a page break before keeps it.
         let after_break_mark = std::mem::take(&mut pb.after_break_mark);
-        if pb.at_top() && (after_break_mark || (broke_before && ctx.doc.settings.compat_mode >= 15)) {
+        if pb.at_top() && (after_break_mark || (broke_before && ctx.doc.settings.effective_compat_mode() >= 15)) {
             before = 0.0;
         } else if pb.at_top()
             && !ctx.doc.settings.sum_paragraph_spacing
@@ -805,7 +811,7 @@ impl<'a> Flow<'a> {
     /// orphan control would split, at the top of a column as anywhere (#6821). Before compatibility
     /// mode 15 it splits them.
     fn strict_widow_control(ctx: &Ctx, pb: &PageBuilder) -> bool {
-        ctx.doc.settings.compat_mode >= 15 && !pb.relaxed && pb.balance.is_some_and(|(page, _)| page + 1 == pb.pages.len())
+        ctx.doc.settings.effective_compat_mode() >= 15 && !pb.relaxed && pb.balance.is_some_and(|(page, _)| page + 1 == pb.pages.len())
     }
 
     /// Nothing fits on this page: move to the next column or page, and place the floats again
@@ -1536,7 +1542,7 @@ mod tests {
     fn strict_balancing_remeasures_kept_lines_in_the_next_column() {
         crate::test_fonts();
         let mut doc = Document::new();
-        doc.settings.compat_mode = 15;
+        doc.settings.compat_mode = Some(15);
         doc.last_section.columns.count = 2;
         let mut p = Paragraph::with_text("One two three four five six", Default::default());
         p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
@@ -1568,7 +1574,7 @@ mod tests {
     fn strict_widow_control_releases_a_late_float_when_no_line_is_emitted() {
         crate::test_fonts();
         let mut doc = Document::new();
-        doc.settings.compat_mode = 15;
+        doc.settings.compat_mode = Some(15);
         doc.last_section.columns.count = 2;
         let mut p = Paragraph::with_text(&format!("First{LINE_BREAK}Second{LINE_BREAK}Third"), Default::default());
         p.props.line_spacing = Some(LineSpacing::Exactly(14.0));

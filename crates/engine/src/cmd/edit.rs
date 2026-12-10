@@ -691,6 +691,10 @@ fn search_matches(s: &Session, story: StoryRef, with_rep: bool, chain: bool) -> 
 fn read_opts(s: &mut Session, v: &Value) {
     // A new search changes what Reading Highlight marks.
     s.find.highlights = None;
+    let stale = s.rev().wrapping_sub(1);
+    if let Some((rev, _)) = &mut s.find.results_revision {
+        *rev = stale;
+    }
     if let Some(t) = p::str(v, "text") {
         s.find.query = t.to_string();
     }
@@ -737,6 +741,8 @@ fn find(s: &mut Session, v: &Value) -> CmdResult {
     }
     let story = s.sel.focus.story;
     s.find.set_results(search(s, story)?, story, false);
+    s.find.results_revision = Some((s.rev(), story));
+    s.find.results_selection = None;
     // Select the first match after the caret.
     let caret = s.sel.focus.clone();
     let idx = s.find.results.iter().position(|(a, _)| *a >= caret).unwrap_or(0);
@@ -776,12 +782,16 @@ fn advanced_find(s: &mut Session, v: &Value) -> CmdResult {
     let matches: Vec<Value> = found.iter().take(200).map(|(a, b)| json!({"start": pos_json(a), "end": pos_json(b)})).collect();
     s.find.current = 0;
     s.find.set_results(found, story, within.is_some());
+    s.find.results_revision = Some((s.rev(), story));
+    s.find.results_selection = within;
     Ok(json!({"count": n, "matches": matches, "highlight": s.find.highlight}))
 }
 
 fn step(s: &mut Session, dir: i64) -> CmdResult {
     let story = s.sel.focus.story;
     s.find.set_results(search(s, story)?, story, false);
+    s.find.results_revision = Some((s.rev(), story));
+    s.find.results_selection = None;
     let n = s.find.results.len();
     if n == 0 {
         return Err(CmdError::Failed("no matches".into()));
@@ -808,6 +818,8 @@ fn need_query(s: &Session, v: &Value) -> Result<(), CmdError> {
     Ok(())
 }
 
+/// Replace the selected match and advance through the story without changing Navigation
+/// search scope. An unmatched selection only advances; the count covers the whole story.
 fn replace(s: &mut Session, v: &Value) -> CmdResult {
     need_query(s, v)?;
     read_opts(s, v);
@@ -822,6 +834,9 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
         super::paste_text(s, &f.rep.unwrap_or_default())?;
         replaced = 1;
     }
+    // Replacement moves through whole-story matches, but Navigation retains its own search
+    // scope or cleared state. Its saved revision is already stale.
+    let navigation = s.find.stash_results();
     let selected = match step(s, 1) {
         Ok(_) => {
             let (start, end) = s.sel.ordered();
@@ -829,6 +844,7 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
         }
         Err(_) => Value::Null,
     };
+    s.find.restore_results(navigation);
     Ok(json!({"replaced": replaced, "remaining": search(s, story)?.len(), "selected": selected}))
 }
 
@@ -953,13 +969,20 @@ fn goto(s: &mut Session, v: &Value) -> CmdResult {
     sel_result(s)
 }
 
-/// The character and paragraph formatting at the start of the selection.
-fn picked_format(s: &Session) -> (wordcraft_doc::props::CharProps, wordcraft_doc::props::ParaProps) {
+/// A caret, whole paragraph, or cross-paragraph selection qualifies for paragraph formatting.
+/// Word for Mac 16.114.4 leaves paragraph properties alone when only part is selected (#5964).
+fn paragraph_format_selection(s: &Session) -> bool {
+    let (a, b) = s.sel.ordered();
+    a == b || a.path != b.path || (a.off == 0 && s.doc.para_at(&b).is_some_and(|p| b.off == p.len()))
+}
+
+/// The character formatting and any paragraph formatting at the start of the selection.
+fn picked_format(s: &Session) -> (wordcraft_doc::props::CharProps, Option<wordcraft_doc::props::ParaProps>) {
     let f = s.sel.ordered().0;
     // A symbol's own font isn't formatting to paint onto text.
     // Formatting only: not the source's hyperlink or revision marks (#5616).
     let chr = s.doc.para_at(&f).map(|p| p.props_of_char(f.off).clone().without_symbol().formatting()).unwrap_or_default();
-    let para = s.doc.para_at(&f).map(|p| p.props.clone().formatting()).unwrap_or_default();
+    let para = paragraph_format_selection(s).then(|| s.doc.para_at(&f).map(|p| p.props.formatting()).unwrap_or_default());
     (chr, para)
 }
 
@@ -986,6 +1009,7 @@ fn painter(s: &mut Session, v: &Value) -> CmdResult {
 /// Apply the format painter's formatting to the selection, or else what Copy Formatting picked
 /// up (which stays for the next Paste Formatting).
 fn paste_format(s: &mut Session, _: &Value) -> CmdResult {
+    let brush = s.painter.is_some();
     let (chr, para, sticky) = match (s.painter.clone(), s.copied_format.clone()) {
         (Some(brush), _) => brush,
         (None, Some((chr, para))) => (chr, para, true),
@@ -993,7 +1017,7 @@ fn paste_format(s: &mut Session, _: &Value) -> CmdResult {
     };
     let (a, b) = s.sel.ordered();
     if a == b {
-        // No selection: apply paragraph formatting (and word formatting like Word).
+        // At a caret, character formatting applies to the word.
         let f = s.sel.focus.clone();
         if let Some(pp) = s.doc.para_at(&f) {
             let (x, y) = pp.word_at(f.off);
@@ -1002,12 +1026,12 @@ fn paste_format(s: &mut Session, _: &Value) -> CmdResult {
             let word_end = pp.text.get(x..y).map(|word| x + word.trim_end().len()).unwrap_or(y);
             s.doc.format_range(&Pos { off: x, ..f.clone() }, &Pos { off: word_end, ..f.clone() }, &|c| *c = c.cleared().overlaid(&chr))?;
         }
-        s.doc.format_paragraphs(&a, &b, &|p| *p = para.clone())?;
     } else {
         s.doc.format_range(&a, &b, &|c| *c = c.cleared().overlaid(&chr))?;
-        if a.path != b.path || a.off == 0 {
-            s.doc.format_paragraphs(&a, &b, &|p| *p = para.clone())?;
-        }
+    }
+    // The armed brush paints captured paragraph properties even onto a partial selection.
+    if let Some(para) = para.filter(|_| brush || paragraph_format_selection(s)) {
+        s.doc.format_paragraphs(&a, &b, &|p| *p = para.clone())?;
     }
     if !sticky {
         s.painter = None;

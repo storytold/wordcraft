@@ -396,7 +396,7 @@ pub fn shape_figure_alt(o: &InlineObject) -> Option<&str> {
 /// A group's members, each with its rectangle when the group is at `rect`.
 /// `rect` moved (not turned) to where `spin` about `centre` takes its centre: a group member's
 /// frame inside its turned group.
-fn carried(rect: Rect, spin: Spin, centre: Point) -> Rect {
+pub(crate) fn carried(rect: Rect, spin: Spin, centre: Point) -> Rect {
     let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
     let (nx, ny) = spin.apply(centre.x, centre.y, cx, cy);
     Rect::new(rect.x + nx - cx, rect.y + ny - cy, rect.w, rect.h)
@@ -906,7 +906,7 @@ pub(crate) fn place_objects(ctx: &mut Ctx, req: &ObjectPlacement) -> (Vec<Placed
                 }
             } else {
                 let cx = x + line.cl_left(k).unwrap_or(0.0);
-                let modern = ctx.doc.settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT;
+                let modern = ctx.doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT;
                 let r = display::inline_rect(Some(obj), cx, y + (line.baseline - fl.top), c.adv, (c.obj_h, c.obj_d), pl.rule_room(line, k), modern);
                 (r, at.para_y)
             };

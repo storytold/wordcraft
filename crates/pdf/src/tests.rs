@@ -3583,6 +3583,49 @@ fn pdf_inline_picture_links_use_the_drawn_rectangles() {
     assert!(no_links.pages()[0].raw().get::<Array>(b"Annots").is_none_or(|a| a.iter::<Dict>().next().is_none()));
 }
 
+/// A floating picture's link becomes an annotation over the picture as drawn, as an inline
+/// picture's does (#10018).
+#[test]
+fn pdf_floating_picture_link_covers_the_drawn_picture() {
+    use hayro_syntax::object::{Array, Dict, String as PdfString};
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+
+    let mut doc = Document::new();
+    let media = doc.add_media(png(), "png");
+    let target = "https://example.com/floating-picture";
+    let mut p = Paragraph::with_text("Anchor", CharProps::default());
+    let img = InlineObject::Image {
+        media,
+        w: 120.0,
+        h: 60.0,
+        alt: "Test picture".into(),
+        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 200.0, y: 300.0, ..Default::default() },
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    p.insert_object(0, img, &CharProps { link: Some(target.into()), ..Default::default() }).unwrap();
+    doc.body = vec![para_block(p)];
+    let bytes = export(&doc, &PdfOptions::default()).unwrap();
+    let drawn = pdf_drawn_images(&bytes);
+    assert_eq!(drawn.len(), 1);
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let links: Vec<_> = pdf.pages()[0]
+        .raw()
+        .get::<Array>(b"Annots")
+        .into_iter()
+        .flat_map(|a| a.iter::<Dict>().collect::<Vec<_>>())
+        .map(|annot| {
+            let uri = annot.get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
+            let rect: Vec<_> = annot.get::<Array>(b"Rect").unwrap().iter::<f32>().map(f64::from).collect();
+            (String::from_utf8_lossy(uri.as_ref()).into_owned(), kurbo::Rect::new(rect[0], rect[1], rect[2], rect[3]))
+        })
+        .collect();
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].0, target);
+    assert!(same_box(links[0].1, drawn[0].2), "{:?} {:?}", links[0], drawn[0]);
+}
+
 #[test]
 fn only_safe_link_targets_become_annotations() {
     use hayro_syntax::object::{Array, Dict, String as PdfString};
