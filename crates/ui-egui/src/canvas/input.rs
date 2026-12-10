@@ -287,6 +287,7 @@ impl CanvasTool for PageTextTool<'_> {
 
     fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         let layout = self.layout.clone();
+        let selected = self.app.canvas.dragging;
         if let Some(g) = self.app.canvas.object_gesture.take() {
             // `false`: a click on the text under a Behind Text object, finished as a text click below.
             if g.release(self.app, &layout, self.body, pointer, cx) {
@@ -296,7 +297,6 @@ impl CanvasTool for PageTextTool<'_> {
                 return;
             }
         }
-        let selected = self.app.canvas.dragging;
         if let Some((page, x, y, clicks)) = self.pointer_at(pointer.pos, pointer.clicks) {
             let story = self.app.session.sel.focus.story;
             let pp = PagePointer { layout: &layout, page, x, y, story, clicks };

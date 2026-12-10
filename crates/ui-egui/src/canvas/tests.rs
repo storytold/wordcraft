@@ -1031,6 +1031,67 @@ fn highlighter_highlights_same_range_drag_and_ignores_header_band_click() {
     assert_eq!(h.state().canvas.highlighter.as_deref(), Some("yellow"));
 }
 
+/// #6461: in highlighter mode, Shift+clicking text over an unselected Behind Text image extends
+/// the selection and highlights it even though `ObjectGesture::release` clears `dragging`.
+#[test]
+fn highlighter_highlights_shift_click_over_behind_text_image() {
+    use egui::{Event, Modifiers, PointerButton};
+    use wordcraft_doc::props::Highlight;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let text = "Alpha Beta";
+    a.run("text.insert", json!({"text": text})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap();
+    a.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": 160})).unwrap();
+    let pic_pos = wordcraft_engine::cmd::objects::selected(&a.session).expect("inserted picture selected").0;
+    let body = a.session.layout().pages[0].body;
+    a.run("arrange.bounds", json!({"x": body.x, "y": body.y})).unwrap();
+    a.run("arrange.wrap", json!({"wrap": "behindText"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, "Alpha ".len())})).unwrap();
+    assert!(wordcraft_engine::cmd::objects::object_selection(&h.state().session).is_none(), "Behind Text image starts unselected");
+    h.state_mut().run("ui.highlighter", json!({"value": true})).unwrap();
+    h.app_frame();
+
+    let c = h.state_mut().session.layout().caret(&Pos::body(0, text.len())).expect("end of Beta caret");
+    let pic_rect = h.state_mut().session.layout().object(&pic_pos, 0).expect("Behind Text image on page 0").rect;
+    assert!(pic_rect.contains(wordcraft_geom::Point::new(c.x, c.top + c.height / 2.0)), "target text sits over the Behind Text image: {pic_rect:?}");
+    let to = page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).expect("target on screen");
+
+    h.event(Event::PointerMoved(to));
+    h.app_frame();
+    h.event(Event::ModifiersChanged(Modifiers::SHIFT));
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::SHIFT });
+    h.app_frame();
+    assert!(h.state().canvas.object_gesture().is_some(), "press over Behind Text image holds pending_behind gesture");
+    assert!(h.state().canvas.dragging, "press on text starts text selection");
+
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::SHIFT });
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    for _ in 0..3 {
+        h.app_frame();
+    }
+
+    let hl = |h: &egui_kittest::Harness<'_, WordApp>, off: usize| {
+        h.state().session.doc.para_at(&Pos::body(0, 0)).expect("paragraph").props_of_char(off).highlight
+    };
+    assert_eq!((hl(&h, "Alpha ".len()), hl(&h, text.len() - 1)), (Some(Highlight::Yellow), Some(Highlight::Yellow)));
+    assert_eq!(hl(&h, 0), None);
+    assert!(wordcraft_engine::cmd::objects::object_selection(&h.state().session).is_none());
+    assert_eq!(h.state().canvas.highlighter.as_deref(), Some("yellow"));
+}
+
 /// #6461: the Format Painter and highlighter mode can both be on; one Escape turns off both,
 /// rather than leaving highlighter mode on for a second press.
 #[test]
