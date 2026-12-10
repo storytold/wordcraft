@@ -4,9 +4,10 @@ use serde_json::{Value, json};
 
 use crate::backend::Backend;
 
-/// An image tool result from a reply carrying base64 PNG in `png`.
+/// An image tool result from a reply carrying base64 PNG in `png` (the engine's renders) or
+/// `base64` (the window's `ui.screenshot`, the framework's capture reply).
 fn png_result(v: &Value, info: &Value) -> ToolResult {
-    match v.get("png").and_then(Value::as_str) {
+    match v.get("png").or_else(|| v.get("base64")).and_then(Value::as_str) {
         Some(png) if !png.is_empty() => ToolResult::image(png.to_string(), info),
         _ => ToolResult::error("the reply carried no picture"),
     }
@@ -64,6 +65,21 @@ fn tool(name: &str, title: &str, desc: &str, schema: Value, ro: bool) -> Value {
 
 /// Every MCP tool with its title, description, input schema and annotations (`tools/list`).
 pub fn tool_definitions() -> Value {
+    #[cfg(target_arch = "wasm32")]
+    return listed_tools();
+    // Where agents put and find files: the suite's tool, the same in every Craft app.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use craft::control::agents::{FOLDERS_TOOL, FOLDERS_TOOL_DESCRIPTION};
+        let mut tools = listed_tools();
+        if let Some(list) = tools.as_array_mut() {
+            list.push(tool(FOLDERS_TOOL, "Agent folders", FOLDERS_TOOL_DESCRIPTION, obj(json!({}), &[]), true));
+        }
+        tools
+    }
+}
+
+fn listed_tools() -> Value {
     json!([
         tool(
             "list_commands",
@@ -75,8 +91,22 @@ pub fn tool_definitions() -> Value {
         tool(
             "execute",
             "Run a command",
-            "Run one command by id with params, e.g. {command:\"format.bold\"} or {command:\"insert.table\", params:{rows:3, cols:4}}. Commands work on the active document, or on the open document `doc` names. file.new and file.open open another document beside the open ones and make it active; view.switchWindows {id} makes another one active and file.closeDocument {id, force?} closes one.",
+            "Run one command by id with params, e.g. {command:\"format.bold\"} or {command:\"insert.table\", params:{rows:3, cols:4}}. To insert a table that is already filled, use `insert_table`. Commands work on the active document, or on the open document `doc` names. file.new and file.open open another document beside the open ones and make it active; view.switchWindows {id} makes another one active and file.closeDocument {id, force?} closes one.",
             with_doc(obj(json!({"command": s("Command id"), "params": {"type": "object", "description": "Command parameters"}}), &["command"])),
+            false
+        ),
+        tool(
+            "insert_table",
+            "Insert filled table",
+            "Insert a table at the caret, filled from `values` in one call (an array of rows, each an array of cells; all rows the same length, up to 1000 rows and 63 columns). Set `header` to make the first row a repeating header row.",
+            with_doc(obj(
+                json!({
+                    "values": {"type": "array", "description": "Rows of cells (text, numbers or booleans)", "items": {"type": "array", "items": {"type": ["string", "number", "boolean", "null"]}}},
+                    "header": {"type": "boolean", "description": "First row is a header row that repeats on each page"},
+                    "style": s("Table style name (default GridTable1Light)")
+                }),
+                &["values"]
+            )),
             false
         ),
         tool(
@@ -131,7 +161,7 @@ pub fn tool_definitions() -> Value {
         tool(
             "inspect_document",
             "Inspect document",
-            "Structure: blocks with text, styles, formatting runs, lists, tables, sections, parts, selection, pages.",
+            "Structure: blocks with text, styles, formatting runs, lists, tables (positions and len count UTF-8 bytes, and count each object in a paragraph, such as a bookmark end or a field, as one 3-byte placeholder; a paragraph's text has no placeholders, only the text an object shows, such as a field's result: each entry in objects has off, its position, and textAt and textLen, the place and length in text of what it shows, so text after it starts at position off + 3), sections, parts (headers, footers, notes: their text and fields; a field with perPage true, such as PAGE, NUMPAGES or STYLEREF, shows its own value on each page, so its stored result is not what every page shows: render_page shows it; fieldsTruncated means a part has more than the 200 fields listed; a range field's result, such as a TOC's, is cut at 2000 characters, with resultTruncated), selection, pages.",
             with_doc(obj(json!({}), &[])),
             true
         ),
@@ -155,14 +185,20 @@ pub fn tool_definitions() -> Value {
             "click",
             "Click",
             "Click at window coordinates (desktop app only).",
-            obj(json!({"x": n("x"), "y": n("y"), "count": n("1-3 clicks"), "shift": {"type": "boolean"}, "cmd": {"type": "boolean"}}), &["x", "y"]),
+            obj(
+                json!({"x": n("x"), "y": n("y"), "count": n("1-3 clicks"), "button": s("left (default) or right"), "shift": {"type": "boolean"}, "alt": {"type": "boolean"}, "cmd": {"type": "boolean"}, "ctrl": {"type": "boolean"}, "command": {"type": "boolean"}}),
+                &["x", "y"]
+            ),
             false
         ),
         tool(
             "key",
             "Press key",
             "Press a key with modifiers (desktop app only), e.g. {key:\"B\", cmd:true}.",
-            obj(json!({"key": s("Key name"), "shift": {"type": "boolean"}, "alt": {"type": "boolean"}, "cmd": {"type": "boolean"}}), &["key"]),
+            obj(
+                json!({"key": s("Key name"), "shift": {"type": "boolean"}, "alt": {"type": "boolean"}, "cmd": {"type": "boolean"}, "ctrl": {"type": "boolean"}, "command": {"type": "boolean"}}),
+                &["key"]
+            ),
             false
         ),
         tool(
@@ -237,6 +273,18 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
         "execute" => match st("command") {
             Some(c) => wrap(exec(b, c, a.get("params").cloned().unwrap_or(json!({})), doc)),
             None => ToolResult::error("missing `command`"),
+        },
+        "insert_table" => match a.get("values") {
+            Some(values) => {
+                let mut params = json!({"values": values});
+                for k in ["header", "style"] {
+                    if let Some(x) = a.get(k) {
+                        params[k] = x.clone();
+                    }
+                }
+                wrap(exec(b, "insert.spreadsheet", params, doc))
+            }
+            None => ToolResult::error("missing `values`: an array of rows, each an array of cells"),
         },
         "batch" => {
             let keep = a.get("keepGoing").and_then(Value::as_bool).unwrap_or(false);
@@ -317,6 +365,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
         "click" => wrap(b.call("ui.click", a.clone())),
         "key" => wrap(b.call("ui.key", a.clone())),
         "ui_inspect" => wrap(b.call("ui.inspect", json!({}))),
+        "agent_folders" => wrap(b.agent_folders()),
         other => ToolResult::error(format!("unknown tool `{other}`")),
     }
 }
@@ -382,6 +431,27 @@ mod tests {
         assert_eq!(b.seen.take().expect("called").1["doc"], json!(7));
         call_tool(&mut b, "execute", &json!({"command": "text.insert", "params": {"text": "x"}}));
         assert!(b.seen.take().expect("called").1.get("doc").is_none());
+    }
+
+    /// The window's screenshot reply carries the picture as `base64`; the tool returns it as an image.
+    #[test]
+    fn a_window_screenshot_reply_is_an_image() {
+        struct Window;
+        impl Backend for Window {
+            fn call(&mut self, _: &str, _: Value) -> Result<Value, String> {
+                Ok(json!({"base64": "iVBORw0KGgo=", "mime": "image/png", "width": 2, "height": 1}))
+            }
+            fn has_ui(&self) -> bool {
+                true
+            }
+            fn describe(&self) -> String {
+                "window".into()
+            }
+        }
+        let r = call_tool(&mut Window, "screenshot", &json!({}));
+        assert!(!r.is_error, "{r:?}");
+        assert_eq!(r.content[0]["type"], "image");
+        assert_eq!(r.content[0]["data"], "iVBORw0KGgo=");
     }
 
     /// The password has to be in the schema, or a client has no way to know it can be sent.
