@@ -335,6 +335,17 @@ impl CanvasTool for PageTextTool<'_> {
 pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages: &[PlacedPage], at: Pos2) {
     let Some((page, x, y)) = page_of(pages, at) else { return };
     let point = wordcraft_geom::Point::new(x, y);
+    // Text rectangles exclude cell padding, and `equation_hit` tolerates two points beyond an
+    // equation. Check the selected cells first, as the full secondary handler does: otherwise a
+    // right-click in a selected cell's padding near an equation replaces the cells with a caret
+    // and disables Copy (#10132 review).
+    if let Some(range) = app.session.cell_range()
+        && wordcraft_engine::cmd::table_mouse::cell_rects(layout, &app.session.doc, range)
+            .iter()
+            .any(|(pi, r)| *pi == page && r.contains(point))
+    {
+        return;
+    }
     // An open equation keeps its own menu commands and its anchor. Leave it before moving the
     // caret: `set_selection` does not clear `session.math`, and exiting afterwards would restore
     // the equation's old anchor over the caret just set. The tool path does the same above.
@@ -350,16 +361,6 @@ pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages
         None => {}
     }
     if app.session.math.is_some() {
-        return;
-    }
-    // Text rectangles exclude cell padding. The full secondary handler already keeps a click in
-    // a selected cell's padding; do the same here so Read Mode right-clicks there cannot collapse
-    // the cell selection and disable Copy (#10132 review).
-    if let Some(range) = app.session.cell_range()
-        && wordcraft_engine::cmd::table_mouse::cell_rects(layout, &app.session.doc, range)
-            .iter()
-            .any(|(pi, r)| *pi == page && r.contains(point))
-    {
         return;
     }
     if !app.session.sel.is_collapsed() {

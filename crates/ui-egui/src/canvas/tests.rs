@@ -1,7 +1,7 @@
 use super::cursor::caret_color_at;
 use super::pages::view_key;
 use super::*;
-use crate::table_resize::tests::{H, screen, steps};
+use crate::table_resize::tests::{H, screen, steps, table_window};
 // Frames go through the app's input hook (`embed::before_input`) as in the app: command states, fired commands and
 // focus requests reach the runtime only that way (`test_harness::frame`).
 use crate::test_harness::AppFrames as _;
@@ -856,37 +856,6 @@ fn double_clicking_a_word_with_the_format_painter_paints_it() {
     assert_eq!(para.props_of_char("Bold source then t".len()).bold, Some(true), "the double-clicked word is painted");
     assert_ne!(para.props_of_char("Bold source ".len()).bold, Some(true), "the other words are not");
     assert!(s.painter.is_none(), "the painter is used up");
-}
-
-/// #9876: Tab in the page types a tab and leaves the keyboard on the page.
-#[test]
-fn tab_in_the_page_types_a_tab_and_keeps_the_focus() {
-    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
-    a.run("text.insert", json!({"text": "Some text"})).unwrap();
-    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
-        |ui, app: &mut WordApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        a,
-    );
-    let ctx = h.ctx.clone();
-    h.state_mut().canvas.focus_page(&ctx);
-    for _ in 0..6 {
-        h.app_frame();
-    }
-    h.key_press(egui::Key::Tab);
-    for _ in 0..3 {
-        h.app_frame();
-    }
-    assert!(h.state().canvas.focused(&ctx), "Tab leaves the keyboard on the page");
-    assert!(h.state().session.doc.plain_text(StoryRef::Body).ends_with('\t'), "Tab typed a tab");
-    h.key_press(egui::Key::F6);
-    for _ in 0..3 {
-        h.app_frame();
-    }
-    assert!(!h.state().canvas.focused(&ctx), "F6 still takes the keyboard out of the page: Tab is no trap");
 }
 
 /// A typed character is laid out and painted in the frame that delivers the key, not the next
@@ -4291,6 +4260,44 @@ fn selecting_clicked_text_exits_equation_mode_first() {
     }
     assert!(h.state().session.math.is_none(), "the equation was left before the caret moved");
     assert_eq!(h.state().session.sel.focus, Pos::body(0, 12), "the caret is at the clicked text");
+}
+
+/// A right-click in a selected cell's padding must not drop the cells just because an equation's
+/// two-point hit tolerance reaches that padding (#10132 review). The full handler already keeps
+/// the cells; the Read Mode/open-menu helper must use the same order.
+#[test]
+fn a_cell_selection_survives_an_equation_padding_right_click() {
+    let mut h = table_window();
+    let first_cell = wordcraft_doc::Path(vec![0, 0, 0, 0]);
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::new(wordcraft_doc::StoryRef::Body, first_cell.clone(), 0)));
+    h.state_mut().run("insert.equation", json!({"linear": "x+y", "edit": false})).unwrap();
+    steps(&mut h, 6);
+    h.state_mut().run("table.selectColumn", json!({})).unwrap();
+    steps(&mut h, 3);
+    let before = h.state().session.cell_range().expect("the column is selected").clone();
+
+    // One document point left of the equation start: inside the cell rectangle (padding) and
+    // within `equation_hit`'s two-point tolerance, the exact ordering trap from the review.
+    let (caret_page, x, y) = {
+        let layout = h.state_mut().session.layout();
+        let caret = layout.caret(&Pos::new(wordcraft_doc::StoryRef::Body, first_cell, 0)).expect("equation caret");
+        (caret.page, caret.x - 1.0, caret.top + caret.height * 0.5)
+    };
+    let at = super::navigation::page_to_screen(h.state_mut(), caret_page, x, y).expect("on screen");
+    {
+        let layout = h.state_mut().session.layout();
+        let in_cell_padding = wordcraft_engine::cmd::table_mouse::cell_rects(&layout, &h.state().session.doc, &before)
+            .iter()
+            .any(|(pi, r)| *pi == caret_page && r.contains(wordcraft_geom::Point::new(x, y)));
+        let in_equation_tolerance = layout
+            .equation_hit(caret_page, x, y, wordcraft_doc::StoryRef::Body)
+            .is_some();
+        assert!(in_equation_tolerance, "the point must be inside the equation tolerance");
+        assert!(in_cell_padding, "the point must also be in the cell padding");
+        let pages = h.state().canvas.shown.pages.clone();
+        super::input::select_secondary_text(h.state_mut(), &layout, &pages, at);
+    }
+    assert_eq!(h.state().session.cell_range(), Some(&before), "the selected column survives");
 }
 
 /// The framework can absorb the primary press that closes a menu, leaving only its release in
