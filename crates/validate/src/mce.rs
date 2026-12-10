@@ -34,7 +34,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
 };
 
 use quick_xml::{
@@ -45,7 +45,7 @@ use quick_xml::{
 
 use crate::{
     Limits, NS_MC,
-    xml::{XmlReader, resolve_element},
+    xml::{AttributeNamespace, XmlReader, resolve_element},
 };
 
 /// Maximum active `mc:Ignorable` strip URIs or `mc:ProcessContent` rules tracked at once.
@@ -858,7 +858,7 @@ impl<'a> MceProjector<'a> {
                 }
             }
             ElementOutcome::Skip => {
-                let check = match check_element_attributes(&element, self.reader.resolver()) {
+                let check = match check_element_attributes(&element, &self.reader) {
                     Ok(check) => check,
                     Err(err) => {
                         self.abort_open(scope, pre_open_level);
@@ -888,7 +888,7 @@ impl<'a> MceProjector<'a> {
                 Ok(None)
             }
             ElementOutcome::Unresolved(reason) => {
-                if let Err(err) = check_element_attributes(&element, self.reader.resolver()) {
+                if let Err(err) = check_element_attributes(&element, &self.reader) {
                     self.abort_open(scope, pre_open_level);
                     return Err(err);
                 }
@@ -934,7 +934,7 @@ impl<'a> MceProjector<'a> {
             self.budget_limit = Some(BudgetLimit::Depth);
             return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
         }
-        let check = match check_element_attributes(element, self.reader.resolver()) {
+        let check = match check_element_attributes(element, &self.reader) {
             Ok(check) => check,
             Err(err) => {
                 self.abort_stream(pre_open_level);
@@ -1486,68 +1486,107 @@ enum SkippedAttrCheck {
     Unresolved,
 }
 
+/// Record an obscured-prefix attribute's `local` name on one skipped element; returns
+/// `true` if another obscured-prefix attribute on the same element already had `local`.
+fn record_obscured_local<'a>(local: &'a [u8], first_obscured: &mut Option<&'a [u8]>, seen_obscured: &mut Option<HashSet<&'a [u8]>>) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*2";
+        scope: "local-name set for obscured-prefix attributes on one element in a skipped MCE subtree";
+        loss: "namespace declaration that failed normalization";
+        fallback: "report Unresolved when two prefixed attributes share a local name and cannot be compared";
+        package_loss: "independent";
+    }
+
+    let Some(first_local) = *first_obscured else {
+        *first_obscured = Some(local);
+        return false;
+    };
+    if first_local == local {
+        return true;
+    }
+    let set = seen_obscured.get_or_insert_with(|| {
+        let mut seen = HashSet::new();
+        seen.insert(first_local);
+        seen
+    });
+    !set.insert(local)
+}
+
 /// Validate attribute syntax, whitespace separation, and uniqueness (both raw QName and
-/// namespace-expanded `(uri, local)` for bound ordinary attributes) on an element inside a
-/// skipped subtree, after its namespace bindings are applied to `resolver`. Projected
+/// namespace-expanded `(uri, local)` for bound ordinary attributes) on an element in a
+/// skipped subtree, after its namespace bindings are applied to `reader`. Projected
 /// elements are not checked here: their attributes are iterated by `push_scope_attrs`
 /// exactly as before, preserving base error precedence (scope budget before duplicates).
 ///
-/// A namespace declaration whose value fails normalisation (the same test
-/// `push_namespace_bindings` uses to decide a declaration is not a real namespace), or a
-/// prefixed attribute resolving to an empty namespace for the same reason, leaves the
-/// affected expanded names unknowable: rather than passing the element clean, the check
-/// reports [`SkippedAttrCheck::Unresolved`]. Definitive errors (syntax, whitespace,
-/// duplicates among resolvable names) still return `Err` and take precedence.
-fn check_element_attributes(element: &BytesStart<'_>, resolver: &NamespaceResolver) -> quick_xml::Result<SkippedAttrCheck> {
+/// When a prefixed attribute's active `xmlns:prefix` binding failed value normalization
+/// (local or inherited, e.g. an unexpanded general entity or malformed character reference)
+/// and shares a local name with another bound or obscured prefixed attribute on the same
+/// element, expanded-name uniqueness cannot be established and the check reports
+/// [`SkippedAttrCheck::Unresolved`]. Definitive errors (syntax, whitespace, duplicates
+/// among resolvable names) still return `Err` and take precedence.
+fn check_element_attributes(element: &BytesStart<'_>, reader: &XmlReader<'_>) -> quick_xml::Result<SkippedAttrCheck> {
     observation_contract! {
         rules: "-";
-        collections: "type.HashMap*1";
+        collections: "type.HashMap*1,type.HashSet*1";
         scope: "expanded-name duplicate attribute check for one element in a skipped MCE subtree";
-        loss: "malformed or duplicate XML attribute, or namespace declaration that cannot be resolved";
-        fallback: "return read error and abort streaming; report Unresolved when a namespace declaration value cannot be resolved";
+        loss: "malformed or duplicate XML attribute, or namespace declaration that failed normalization";
+        fallback: "return read error and abort streaming; report Unresolved when a failed namespace binding prevents an expanded-name comparison";
         package_loss: "independent";
     }
 
     let raw = element.as_ref();
     let mut first_bound: Option<(&[u8], &[u8], usize)> = None;
     let mut seen_bound = None;
+    let mut first_obscured_local: Option<&[u8]> = None;
+    let mut seen_obscured_locals: Option<HashSet<&[u8]>> = None;
     let mut binding_obscured = false;
     for attr_res in element.attributes() {
         let attr = attr_res?;
         check_attribute_whitespace(raw, &attr)?;
         if attr.key.as_namespace_binding().is_some() {
-            if attr.normalized_value(XmlVersion::Implicit1_0).is_err() {
-                binding_obscured = true;
-            }
             continue;
         }
-        let (ResolveResult::Bound(Namespace(uri)), local) = resolver.resolve_attribute(attr.key) else {
-            continue;
+        let (attr_ns, local) = reader.resolve_attribute(attr.key);
+        let local_bytes = local.into_inner();
+        match attr_ns {
+            AttributeNamespace::Unbound | AttributeNamespace::Undeclared => continue,
+            AttributeNamespace::Obscured => {
+                if record_obscured_local(local_bytes, &mut first_obscured_local, &mut seen_obscured_locals) {
+                    binding_obscured = true;
+                }
+            }
+            AttributeNamespace::Bound(uri) => {
+                let key_pos = attr.key.as_ref().as_ptr().addr().saturating_sub(raw.as_ptr().addr());
+                let expanded = (uri, local_bytes);
+                if let Some((first_uri, first_local, first_pos)) = first_bound {
+                    if (first_uri, first_local) == expanded {
+                        return Err(AttrError::Duplicated(key_pos, first_pos).into());
+                    }
+                    let map = seen_bound.get_or_insert_with(|| {
+                        let mut seen = HashMap::new();
+                        seen.insert((first_uri, first_local), first_pos);
+                        seen
+                    });
+                    if let Some(prev_pos) = map.insert(expanded, key_pos) {
+                        return Err(AttrError::Duplicated(key_pos, prev_pos).into());
+                    }
+                } else {
+                    first_bound = Some((uri, local_bytes, key_pos));
+                }
+            }
+        }
+    }
+    if !binding_obscured
+        && let Some(only_obscured) = first_obscured_local
+        && let Some((_, first_local, _)) = first_bound
+    {
+        binding_obscured = match (&seen_bound, &seen_obscured_locals) {
+            (Some(map), Some(obscured_set)) => map.keys().any(|&(_, local)| obscured_set.get(local).is_some()),
+            (Some(map), None) => map.keys().any(|&(_, local)| local == only_obscured),
+            (None, Some(obscured_set)) => obscured_set.get(first_local).is_some(),
+            (None, None) => first_local == only_obscured,
         };
-        if uri.is_empty() && attr.key.as_ref().contains(&b':') {
-            // The prefix is bound to an empty namespace, which is how an
-            // unresolvable declaration value surfaces through the resolver:
-            // the attribute's real expanded name cannot be established.
-            binding_obscured = true;
-            continue;
-        }
-        let key_pos = attr.key.as_ref().as_ptr().addr().saturating_sub(raw.as_ptr().addr());
-        let expanded = (uri, local.into_inner());
-        if let Some((first_uri, first_local, first_pos)) = first_bound {
-            if (first_uri, first_local) == expanded {
-                return Err(AttrError::Duplicated(key_pos, first_pos).into());
-            }
-            let map = seen_bound.get_or_insert_with(|| {
-                let mut seen = HashMap::new();
-                seen.insert((first_uri, first_local), first_pos);
-                seen
-            });
-            if let Some(prev_pos) = map.insert(expanded, key_pos) {
-                return Err(AttrError::Duplicated(key_pos, prev_pos).into());
-            }
-        } else {
-            first_bound = Some((uri, expanded.1, key_pos));
-        }
     }
     Ok(if binding_obscured { SkippedAttrCheck::Unresolved } else { SkippedAttrCheck::Clean })
 }
