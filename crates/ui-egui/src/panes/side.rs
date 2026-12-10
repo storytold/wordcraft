@@ -73,6 +73,19 @@ pub(super) fn style_row_entries(count: usize, builtin: bool, linked: bool) -> Ve
     ]
 }
 
+/// Convert a hidden linked paragraph row into its visible character partner. The displayed style
+/// owns every identity field, including `builtIn`, or Delete is enabled/disabled against the
+/// hidden paragraph instead of the row the user sees (#10124 review).
+fn show_visible_character_partner(s: &wordcraft_engine::Session, row: &mut Value, char_id: &str) {
+    let name = s.doc.styles.get(char_id).map(crate::i18n::style_name).unwrap_or_else(|| char_id.to_string());
+    let builtin = s.doc.styles.get(char_id).is_some_and(|st| st.builtin);
+    row["id"] = json!(char_id);
+    row["name"] = json!(name);
+    row["type"] = json!("character");
+    row["hidden"] = json!(false);
+    row["builtIn"] = json!(builtin);
+}
+
 /// The hidden character half of a linked pair, for the character-only row action. The reciprocal
 /// link check keeps an unrelated character style that merely points at this paragraph from being
 /// applied here.
@@ -172,11 +185,7 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
                 && let Some(char_id) = linked_character_style_id(&app.session, &id)
                 && app.session.doc.styles.get(&char_id).is_some_and(|style| !style.hidden)
             {
-                let name = app.session.doc.styles.get(&char_id).map(crate::i18n::style_name).unwrap_or(char_id.clone());
-                row["id"] = serde_json::json!(char_id);
-                row["name"] = serde_json::json!(name);
-                row["type"] = serde_json::json!("character");
-                row["hidden"] = serde_json::json!(false);
+                show_visible_character_partner(&app.session, &mut row, &char_id);
                 id = char_id;
                 is_char = true;
                 linked = false;
@@ -305,5 +314,25 @@ mod tests {
         }
         assert_eq!(linked_character_style_id(&s, "MyHead").as_deref(), Some("MyHeadChar"));
         assert_eq!(linked_character_style_id(&s, "NoPartner"), None, "a missing partner must disable Apply Character Style");
+    }
+
+    #[test]
+    fn a_visible_character_partner_row_takes_the_char_styles_builtin_flag() {
+        let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.upsert(wordcraft_doc::Style {
+                id: "HiddenBuiltIn".into(), name: "Hidden Built-in".into(), kind: wordcraft_doc::StyleKind::Paragraph,
+                builtin: true, hidden: true, linked: Some("VisibleChar".into()), ..Default::default()
+            });
+            styles.upsert(wordcraft_doc::Style {
+                id: "VisibleChar".into(), name: "Visible Char".into(), kind: wordcraft_doc::StyleKind::Character,
+                builtin: false, linked: Some("HiddenBuiltIn".into()), ..Default::default()
+            });
+        }
+        let mut row = serde_json::json!({"id": "HiddenBuiltIn", "builtIn": true, "hidden": true});
+        show_visible_character_partner(&s, &mut row, "VisibleChar");
+        assert_eq!(row["id"], serde_json::json!("VisibleChar"));
+        assert_eq!(row["builtIn"], serde_json::json!(false), "Delete must follow the displayed character style");
     }
 }
