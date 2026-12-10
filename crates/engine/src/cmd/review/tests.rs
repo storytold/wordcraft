@@ -2993,6 +2993,134 @@ fn remove_resolved_mark_drops_section_breaks_with_and_without_open_hf() {
     assert!((secs[1].1.margin_top - 72.0).abs() < 0.01);
 }
 
+/// #8093 (#8152, thread 4871746128): when pruning removes the active header or footer story during
+/// Accept All / Reject All (or linked-move resolve), selection must move to the remapped
+/// `hf_return` and `hf_return`/`hf_section` must be cleared; when the active story survives, the
+/// selection stays in it and Close Header still returns to the remapped body position.
+#[test]
+fn pruning_active_hf_restores_remapped_return_and_clears_hf_state() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Pos, Revision, RevisionKind, SectionProps, StoryRef, para_block};
+
+    let build_bulk_doc = |del: bool, footer: bool, shared_with_last: bool| {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision::new(if del { RevisionKind::Delete } else { RevisionKind::Insert }, "Alice", "2026-11-29T00:00:00Z"));
+        let kind = if footer { PartKind::Footer } else { PartKind::Header };
+        let active_id = doc.add_part(kind, vec![para_block(Paragraph::with_text("Active HF", CharProps::default()))]);
+        let other_id = doc.add_part(kind, vec![para_block(Paragraph::with_text("Other HF", CharProps::default()))]);
+
+        let mut sec0 = SectionProps::default();
+        if footer {
+            sec0.footers.default = Some(active_id);
+        } else {
+            sec0.headers.default = Some(active_id);
+        }
+        let mut p0 = Paragraph::new();
+        if del {
+            p0.mark.del = Some(0);
+        } else {
+            p0.mark.ins = Some(0);
+        }
+        p0.section = Some(Box::new(sec0));
+
+        let last_ref = if shared_with_last { active_id } else { other_id };
+        if footer {
+            doc.last_section.footers.default = Some(last_ref);
+        } else {
+            doc.last_section.headers.default = Some(last_ref);
+        }
+
+        doc.body = vec![
+            Arc::new(Block::Para(p0)),
+            Arc::new(Block::Table(sample_table_2x2())),
+            Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+            Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+        ];
+        (doc, active_id)
+    };
+
+    // 1. Accept All (header + footer) and Reject All (header) pruning the sole-referenced active story.
+    for (del, footer, resolve_cmd, edit_cmd) in [
+        (true, false, "review.acceptAll", "insert.editHeader"),
+        (true, true, "review.acceptAll", "insert.editFooter"),
+        (false, false, "review.rejectAll", "insert.editHeader"),
+    ] {
+        let (doc, active_id) = build_bulk_doc(del, footer, false);
+        let mut s = Session::new(doc);
+        s.sel = crate::Selection::caret(Pos::body(3, 2)); // "Tail"@2
+        s.run(edit_cmd, &json!({"page": 0})).unwrap();
+        assert_eq!(s.sel.focus.story, StoryRef::Part(active_id));
+        assert_eq!(s.hf_return, Some(crate::Selection::caret(Pos::body(3, 2))));
+        assert_eq!(s.hf_section, Some(0));
+
+        s.run(resolve_cmd, &json!({})).unwrap();
+        assert!(!s.doc.parts.contains_key(&active_id), "{resolve_cmd} ({edit_cmd}): active part must be pruned");
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(2, 2)), "{resolve_cmd} ({edit_cmd}): selection must move to remapped hf_return (Tail@2)");
+        assert_eq!(s.hf_return, None, "{resolve_cmd} ({edit_cmd}): hf_return must be cleared");
+        assert_eq!(s.hf_section, None, "{resolve_cmd} ({edit_cmd}): hf_section must be cleared");
+    }
+
+    // 2. Control: active header survives because last_section also references it -> stay in header
+    //    and Close Header still returns to the remapped body position (Tail@2).
+    let (doc_keep, active_id) = build_bulk_doc(true, false, true);
+    let mut s_keep = Session::new(doc_keep);
+    s_keep.sel = crate::Selection::caret(Pos::body(3, 2));
+    s_keep.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    assert_eq!(s_keep.sel.focus.story, StoryRef::Part(active_id));
+
+    s_keep.run("review.acceptAll", &json!({})).unwrap();
+    assert!(s_keep.doc.parts.contains_key(&active_id), "shared header must survive");
+    assert_eq!(s_keep.sel.focus.story, StoryRef::Part(active_id), "selection must remain in surviving header");
+    assert_eq!(s_keep.hf_return, Some(crate::Selection::caret(Pos::body(2, 2))));
+
+    s_keep.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!(s_keep.sel, crate::Selection::caret(Pos::body(2, 2)), "Close Header returns to remapped Tail@2");
+    assert_eq!(s_keep.hf_return, None);
+    assert_eq!(s_keep.hf_section, None);
+
+    // 3. Linked-move resolve inside the active header pruning that header when the body source
+    //    section before a table is its sole reference.
+    let mut doc_mv = Document::new();
+    doc_mv.revisions.push(Revision {
+        kind: RevisionKind::Delete,
+        author: "Alice".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: Some("move1".into()),
+        date_utc: None,
+    });
+    doc_mv.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "Alice".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: Some("move1".into()),
+        date_utc: None,
+    });
+    let mv_hdr = doc_mv.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Moved", CharProps { ins: Some(1), ..Default::default() }))]);
+    let other_hdr = doc_mv.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Other", CharProps::default()))]);
+    let mut sec0 = SectionProps::default();
+    sec0.headers.default = Some(mv_hdr);
+    let mut src_p = Paragraph::with_text("Moved", CharProps { del: Some(0), ..Default::default() });
+    src_p.mark.del = Some(0);
+    src_p.section = Some(Box::new(sec0));
+    doc_mv.last_section.headers.default = Some(other_hdr);
+    doc_mv.body = vec![
+        Arc::new(Block::Para(src_p)),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+        Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+    ];
+
+    let mut s_mv = Session::new(doc_mv);
+    s_mv.sel = crate::Selection::caret(Pos::body(3, 2));
+    s_mv.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    assert_eq!(s_mv.sel.focus.story, StoryRef::Part(mv_hdr));
+    s_mv.run("review.accept", &json!({})).unwrap();
+    assert!(!s_mv.doc.parts.contains_key(&mv_hdr), "sole-referenced active header must be pruned after linked-move resolve");
+    assert_eq!(s_mv.sel, crate::Selection::caret(Pos::body(2, 2)), "selection must move to remapped hf_return (Tail@2)");
+    assert_eq!(s_mv.hf_return, None);
+    assert_eq!(s_mv.hf_section, None);
+}
+
 /// #8093 (#8152, thread 4830744380): accepting or rejecting a tracked move via either linked
 /// endpoint must apply the same empty-paragraph removal rules before a table as resolving a range
 /// covering the paragraph mark directly, preserve a separating paragraph between two tables, and

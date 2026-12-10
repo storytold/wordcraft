@@ -191,6 +191,19 @@ fn flush_hf_candidates(
     }
 }
 
+/// If pruning removed the active header or footer story, move the selection to the remapped
+/// `hf_return` (falling back to body start) and clear `hf_return` and `hf_section`. Returns
+/// whether the active header/footer story was pruned.
+fn restore_pruned_active_hf(s: &mut Session, active_hf_before: bool) -> bool {
+    if active_hf_before && !s.in_header_footer() {
+        s.sel = s.hf_return.take().unwrap_or_else(|| Selection::caret(s.doc.start_of(StoryRef::Body)));
+        s.hf_section = None;
+        true
+    } else {
+        false
+    }
+}
+
 /// Remove header/footer parts in `candidates` when no remaining section in `doc` (including
 /// document glossary Quick Parts) references them, so discarding a tracked section break before a
 /// table or consuming a section `fmt_change` snapshot does not leave orphan header/footer parts.
@@ -581,7 +594,9 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
         fmt_revisions::resolve_containers(&mut part.blocks, accept, 0);
     }
     fmt_revisions::resolve_section(&mut s.doc.last_section, accept);
+    let active_hf_before = s.in_header_footer();
     prune_unreferenced_hf_ids(&mut s.doc, &deferred_hf);
+    restore_pruned_active_hf(s, active_hf_before);
     if s.doc.styles.styles.iter().any(|st| st.para_change.is_some() || st.chr_change.is_some()) {
         for st in &mut std::sync::Arc::make_mut(&mut s.doc.styles).styles {
             fmt_revisions::resolve_style(st, accept);
@@ -1279,6 +1294,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     // Moves with an end in the range: their other ends go with them.
     let moves = crate::cmd::moves::names_in(s, &a, &b, caret_mark.as_ref());
     let mut after = a.clone();
+    let active_hf_before = s.in_header_footer();
     for path in s.doc.paths_between(&a, &b).into_iter().rev() {
         let len = s.doc.para(a.story, &path).map(|p| p.len()).unwrap_or(0);
         let from = if path == a.path { a.off } else { 0 };
@@ -1303,8 +1319,14 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     }
     crate::cmd::moves::resolve(s, &moves, accept, Some(&mut after))?;
     resolve_styles_sel(s, whole_body, accept)?;
-    s.sel = Selection::caret(after);
+    if !restore_pruned_active_hf(s, active_hf_before) {
+        s.sel = Selection::caret(after);
+    }
     s.clamp_selection();
+    if let Some(ret) = s.hf_return.as_mut() {
+        ret.anchor = s.doc.clamp(&ret.anchor);
+        ret.focus = s.doc.clamp(&ret.focus);
+    }
     if next { select_next_unresolved(s) } else { sel_result(s) }
 }
 
