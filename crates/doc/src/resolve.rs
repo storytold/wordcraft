@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::props::{
-    Align, Border, Borders, CharProps, Highlight, LineSpacing, NumRef, ParaProps, Rgb, TabAlign, TabStop, TextColor, Underline, VertAlign,
+    Align, Border, Borders, CharProps, Highlight, LineSpacing, NumRef, ParaProps, Rgb, TabAlign, TabStop, TextColor, ThemeFont, Underline, VertAlign,
 };
 use crate::styles::{StyleKind, StyleSheet};
 
@@ -71,13 +71,17 @@ pub struct ResolvedChar {
     /// East Asian font (Chinese, Japanese and Korean text), when one is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_ea: Option<String>,
+    /// Theme font slot for the East Asian font (`w:eastAsiaTheme`), taking precedence over
+    /// `font_ea` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_ea_theme: Option<ThemeFont>,
     pub size_cs: f32,
     pub bold_cs: bool,
     pub italic_cs: bool,
 }
 
-impl ResolvedChar {
-    fn from(c: &CharProps) -> ResolvedChar {
+impl From<&CharProps> for ResolvedChar {
+    fn from(c: &CharProps) -> Self {
         ResolvedChar {
             // A symbol character is shown in its own font (`w:sym`), whatever the run's font.
             font: c.shown_font().map(str::to_string).unwrap_or_else(|| crate::styles::BODY_FONT.to_string()),
@@ -117,11 +121,20 @@ impl ResolvedChar {
             cs: c.cs.unwrap_or(false),
             font_cs: c.font_cs.clone().or_else(|| c.font.clone()).unwrap_or_else(|| crate::styles::BODY_FONT.to_string()),
             font_ea: c.font_ea.clone(),
+            font_ea_theme: c.font_ea_theme,
             size_cs: c.size_cs.or(c.size).unwrap_or(crate::props::DEFAULT_FONT_SIZE).clamp(1.0, 1638.0),
-            bold_cs: c.bold_cs.or(c.bold).unwrap_or(false),
-            italic_cs: c.italic_cs.or(c.italic).unwrap_or(false),
+            // A run marked complex script (`w:cs`) is bold and italic only by `w:bCs` and `w:iCs`:
+            // Word draws Thai with `<w:b/><w:cs/>` and no `w:bCs` upright and plain (measured in
+            // Word for Windows). Other runs, including those no DOCX marked, still borrow the
+            // Latin values. The size keeps borrowing `w:sz` until generated styles carry a
+            // `w:szCs` (#4197).
+            bold_cs: c.bold_cs.or(c.bold.filter(|_| c.cs != Some(true))).unwrap_or(false),
+            italic_cs: c.italic_cs.or(c.italic.filter(|_| c.cs != Some(true))).unwrap_or(false),
         }
     }
+}
+
+impl ResolvedChar {
     /// The formatting complex-script text in this run is drawn with: the complex-script font,
     /// size, bold and italic in place of the others (Word formats Arabic, Persian and Hebrew
     /// characters, and every character of an `rtl`/`cs` run, this way).
@@ -137,9 +150,12 @@ impl ResolvedChar {
     pub fn uses_complex(&self, c: char) -> bool {
         self.rtl || self.cs || crate::bidi::is_complex_script(c)
     }
-    /// The size glyphs are drawn at (super/subscript shrink to ~2/3).
+    /// The size glyphs are drawn and measured at. Word sets superscript and subscript text at
+    /// 0.65 of the run's size rounded to the half point, a font size the format can store
+    /// (measured in Word for Mac from digit advances: 8 pt → 5, 9 → 6, 11 → 7, 12 → 8,
+    /// 16 → 10.5, 24 → 15.5, 36 → 23.5).
     pub fn draw_size(&self) -> f32 {
-        if self.vert_align == VertAlign::Baseline { self.size } else { self.size * 0.65 }
+        if self.vert_align == VertAlign::Baseline { self.size } else { (self.size * 0.65 * 2.0).round() / 2.0 }
     }
     /// Baseline shift, points (positive = up).
     pub fn baseline_shift(&self) -> f32 {
@@ -452,6 +468,32 @@ fn diff_patch<T: Serialize + serde::de::DeserializeOwned + Default>(with: &T, wi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Superscript and subscript sizes as Word for Mac sets them (measured from digit advances in
+    /// its PDF export): 0.65 of the size, rounded to the half point.
+    #[test]
+    fn raised_and_lowered_text_is_sized_to_the_half_point() {
+        for (size, want) in [
+            (8.0, 5.0),
+            (9.0, 6.0),
+            (10.0, 6.5),
+            (11.0, 7.0),
+            (12.0, 8.0),
+            (13.0, 8.5),
+            (14.0, 9.0),
+            (16.0, 10.5),
+            (20.0, 13.0),
+            (24.0, 15.5),
+            (36.0, 23.5),
+        ] {
+            for vert_align in [VertAlign::Superscript, VertAlign::Subscript] {
+                let rc = ResolvedChar { size, vert_align, ..StyleSheet::builtin().resolve_char(None, &CharProps::default()) };
+                assert_eq!(rc.draw_size(), want, "{size} pt {vert_align:?}");
+            }
+        }
+        let rc = StyleSheet::builtin().resolve_char(None, &CharProps { size: Some(11.0), ..Default::default() });
+        assert_eq!(rc.draw_size(), 11.0, "baseline text keeps its size");
+    }
 
     /// #2036: only a character itself (direct formatting) has a symbol font of its own; a
     /// style never gives one to its text.
