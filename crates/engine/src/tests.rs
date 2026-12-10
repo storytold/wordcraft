@@ -5236,7 +5236,7 @@ fn tracked_style_edit_clearing_numbering_from_base_restores_on_reject() {
     assert!(h2.para_change.is_some(), "provenance change must be recorded even when NumRef is unchanged");
     assert!(h2.old_numbering_from_base, "old provenance must be preserved");
 
-    run(&mut s, "review.reject", json!({"all": true}));
+    run(&mut s, "review.rejectAll", json!({}));
     let h2 = s.doc.styles.get("Heading2").unwrap();
     assert!(h2.numbering_from_base, "Reject All restores inheritance");
     assert!(h2.para_change.is_none());
@@ -5248,7 +5248,7 @@ fn tracked_style_edit_clearing_numbering_from_base_restores_on_reject() {
     assert!(h2.para_change.is_some());
     assert!(h2.old_numbering_from_base);
 
-    run(&mut s, "review.reject", json!({"all": true}));
+    run(&mut s, "review.rejectAll", json!({}));
     let h2 = s.doc.styles.get("Heading2").unwrap();
     assert!(h2.numbering_from_base, "Reject All restores inheritance after list.define");
     assert_eq!(h2.para.numbering, Some(wordcraft_doc::props::NumRef { num: 1, level: 1 }));
