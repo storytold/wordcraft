@@ -25,7 +25,7 @@ mod lookup;
 mod names;
 
 use face::{BUNDLED, FontBytes};
-pub use face::{FALLBACK_FAMILY, FaceRef, FontFace, bundled};
+pub use face::{FALLBACK_FAMILY, FaceRef, FontFace, UnscaledMetrics, bundled, bundled_inter};
 #[cfg(test)]
 use fallback_data::{Coverage, RUN_FALLBACK_CACHE_CHARS, SYS_FALLBACK_MAX_FILE, file_coverage, ranges_hold};
 #[cfg(not(target_arch = "wasm32"))]
@@ -33,12 +33,12 @@ use fallback_data::{CoverageIndex, SysFallback};
 use fallback_data::{DiagramFallbackCache, FallbackCache, RunFallbackCache};
 #[cfg(not(target_arch = "wasm32"))]
 use names::CatalogEntry;
-pub use names::{LocalName, base_style, name_language_matches, system_font_dirs};
+#[cfg(test)]
+pub(crate) use names::last_resort_face;
+pub use names::{LocalName, base_style, legacy_family, name_language_matches, system_font_dirs};
 use names::{MAX_FILE_FACES, enumerate_faces, make_face};
 #[cfg(test)]
 use names::{MAX_NAME_CHARS, file_face_names, font_faces, mini_font, name};
-#[cfg(test)]
-pub(crate) use names::{last_resort_face, legacy_family};
 
 static GLOBAL: std::sync::OnceLock<FontDb> = std::sync::OnceLock::new();
 

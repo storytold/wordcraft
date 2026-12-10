@@ -1,7 +1,6 @@
 // PLAN: the Insert key has no editor input, so the overtype switch is the shortcut layer's (shell-w6).
 use craft::behavior::editor::{EditorInput, SurroundingUnit};
 use craft::behavior::intent::{EditCommand, Granularity, MoveMods, NavMove};
-use craft::platform::clipboard::{HTML, RGBA8, RTF, URI_LIST};
 use craft::ui::canvas::ToolPass;
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
 
@@ -203,7 +202,7 @@ fn read_mode_input(app: &mut WordApp, ctx: &egui::Context, inputs: &[EditorInput
             EditorInput::Edit(EditCommand::Copy) => {
                 let selected = app.session.selected_text();
                 if !selected.is_empty() {
-                    ClipboardHandle::of(ctx).put(&[ClipItem::Text(selected.into())]);
+                    let _ = crate::system_clipboard::offer_or_copy_text(ctx, &[ClipItem::Text(selected.as_str().into())], &selected);
                 }
             }
             _ => {}
@@ -583,9 +582,10 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
             };
             let _ = app.run(id, json!({}));
         }
-        EditorInput::Newline { .. } => {
+        // Shift+Enter breaks the line and stays in the paragraph (#9875).
+        EditorInput::Newline { shift, .. } => {
             if !crate::objects::key(app, Key::Enter, Modifiers::NONE) {
-                let _ = app.run("text.newParagraph", json!({}));
+                let _ = app.run(if *shift { "text.lineBreak" } else { "text.newParagraph" }, json!({}));
             }
         }
         EditorInput::Tab => {
@@ -633,7 +633,9 @@ fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
                 let _ = app.run("edit.copy", json!({}));
             }
         }
-        EditCommand::Paste => paste(app, ctx),
+        EditCommand::Paste => {
+            let _ = app.run("edit.paste", json!({}));
+        }
         EditCommand::SelectAll => {
             let _ = app.run("select.all", json!({}));
         }
@@ -648,23 +650,6 @@ fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
         }
         _ => {}
     }
-}
-
-/// Paste from the clipboard: copied picture files insert as pictures (#45), text, rich text
-/// (HTML/RTF) and a clipboard picture go through `edit.paste`.
-fn paste(app: &mut WordApp, ctx: &egui::Context) {
-    let clip = ClipboardHandle::of(ctx);
-    let text = clip.read_text().ok().flatten();
-    if text.is_none() && !clip.has(&[RGBA8, URI_LIST, HTML, RTF]) {
-        return;
-    }
-    if let Some(t) = &text
-        && crate::paste_picture::paste_named_files(app, t)
-    {
-        return;
-    }
-    let params = text.map_or_else(|| json!({}), |t| json!({"text": t}));
-    let _ = app.run("edit.paste", params);
 }
 
 /// Escape: the nearest thing that takes it first (a painter, a pen, a table pen, an object, a text

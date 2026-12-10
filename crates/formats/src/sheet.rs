@@ -191,7 +191,7 @@ fn ods_value(c: &craft_ods::Cell) -> String {
         (Some(T::Percentage | T::Currency | T::String), Some(_)) if c.text.is_empty() => c.value().map(|v| format_value(&v)),
         _ => None,
     };
-    typed.unwrap_or_else(|| clamp_cell(c.text.clone()))
+    typed.map(clamp_cell).unwrap_or_else(|| clamp_cell(c.text.clone()))
 }
 
 /// An ISO 8601 date or date-time (`2024-03-05`, `2024-03-05T13:45:00.000`) as `yyyy-mm-dd`,
@@ -216,18 +216,19 @@ fn iso_datetime(v: &str) -> Option<String> {
     let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
     let mut out = format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day());
     if let Some(time) = time {
-        let clock = clock_time(time)?;
-        if clock != chrono::NaiveTime::MIN {
+        let (clock, fraction) = clock_time(time)?;
+        if clock != chrono::NaiveTime::MIN || !fraction.is_empty() {
             out.push(' ');
-            out.push_str(&hh_mm(clock));
+            out.push_str(&hh_mm((clock, fraction)));
         }
     }
     Some(out)
 }
 
 /// A clock time `hh:mm[:ss[.s…]]` with an optional `Z` or `±hh:mm` zone (one, not both), which is
-/// left out.
-fn clock_time(t: &str) -> Option<chrono::NaiveTime> {
+/// left out. The seconds' fraction comes back as its digits as written, trailing zeros dropped,
+/// so a fraction finer than a nanosecond is kept.
+fn clock_time(t: &str) -> Option<(chrono::NaiveTime, String)> {
     let t = match (t.strip_suffix('Z'), t.rfind(['+', '-'])) {
         (Some(t), _) => t,
         (None, Some(i)) => {
@@ -236,9 +237,18 @@ fn clock_time(t: &str) -> Option<chrono::NaiveTime> {
         }
         (None, None) => t,
     };
-    let clock = chrono::NaiveTime::parse_from_str(t, "%H:%M:%S%.f").or_else(|_| chrono::NaiveTime::parse_from_str(t, "%H:%M")).ok()?;
+    let (clock, fraction) = match t.split_once('.') {
+        // A fraction needs whole seconds before it.
+        Some((t, frac)) => {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (chrono::NaiveTime::parse_from_str(t, "%H:%M:%S").ok()?, frac.trim_end_matches('0'))
+        }
+        None => (chrono::NaiveTime::parse_from_str(t, "%H:%M:%S").or_else(|_| chrono::NaiveTime::parse_from_str(t, "%H:%M")).ok()?, ""),
+    };
     // A leap second (`23:59:60`) is not a time a cell holds.
-    (chrono::Timelike::nanosecond(&clock) < 1_000_000_000).then_some(clock)
+    (chrono::Timelike::nanosecond(&clock) < 1_000_000_000).then(|| (clock, fraction.to_string()))
 }
 
 /// A zone offset's `hh:mm`, two digits each and at most `14:00` as XML Schema allows.
@@ -253,12 +263,11 @@ fn zone_offset(z: &str) -> Option<()> {
 }
 
 /// `hh:mm`, with `:ss` when the seconds aren't zero and their fraction when it isn't.
-fn hh_mm(t: chrono::NaiveTime) -> String {
+fn hh_mm((t, fraction): (chrono::NaiveTime, String)) -> String {
     use chrono::Timelike;
-    let (h, m, s, nanos) = (t.hour(), t.minute(), t.second(), t.nanosecond());
-    if nanos != 0 {
-        let fraction = format!("{nanos:09}");
-        format!("{h:02}:{m:02}:{s:02}.{}", fraction.trim_end_matches('0'))
+    let (h, m, s) = (t.hour(), t.minute(), t.second());
+    if !fraction.is_empty() {
+        format!("{h:02}:{m:02}:{s:02}.{fraction}")
     } else if s == 0 {
         format!("{h:02}:{m:02}")
     } else {
@@ -426,6 +435,33 @@ mod tests {
         assert_eq!(iso_time("PT1H2M3S").as_deref(), Some("01:02:03"));
         assert_eq!(iso_time("PT1.S"), None);
         assert_eq!(iso_time("P1000000000000000000D"), None);
+    }
+
+    #[test]
+    fn a_clock_time_keeps_its_seconds_fraction_as_written() {
+        assert_eq!(iso_datetime("2024-03-05T00:00:00.0000000001").as_deref(), Some("2024-03-05 00:00:00.0000000001"));
+        assert_eq!(iso_datetime("2024-03-05T13:45:30.1234567891Z").as_deref(), Some("2024-03-05 13:45:30.1234567891"));
+        assert_eq!(iso_datetime("2024-03-05T13:45:30.500+02:00").as_deref(), Some("2024-03-05 13:45:30.5"));
+        assert_eq!(iso_datetime("2024-03-05T00:00:00.000").as_deref(), Some("2024-03-05"));
+        assert_eq!(iso_time("13:45:00.1234567891").as_deref(), Some("13:45:00.1234567891"));
+        assert_eq!(iso_time("PT13H45M0.1234567891S").as_deref(), Some("13:45:00.1234567891"));
+        assert_eq!(iso_time("13:45:00."), None);
+        assert_eq!(iso_time("13:45:00.5x"), None);
+        assert_eq!(iso_time("13:45.5"), None);
+        assert_eq!(iso_time("23:59:60.5"), None);
+        assert_eq!(iso_time("13:   45.5"), None);
+        assert_eq!(iso_time("1:45:30.5").as_deref(), Some("01:45:30.5"));
+    }
+
+    #[test]
+    fn a_typed_ods_value_keeps_to_the_cell_limit() {
+        let long = format!("2024-03-05T13:45:30.{}", "1".repeat(MAX_CELL_CHARS));
+        let book = spreadsheet(&format!(
+            r#"<table:table table:name="Long"><table:table-row><table:table-cell office:value-type="date" office:date-value="{long}"><text:p>x</text:p></table:table-cell></table:table-row></table:table>"#
+        ))
+        .unwrap();
+        let (_, rows) = read_rows(&book, Pick::Name("Long")).unwrap();
+        assert_eq!(rows[0][0].chars().count(), MAX_CELL_CHARS);
     }
 
     #[test]
