@@ -5159,6 +5159,55 @@ fn a_navigated_target_change_can_be_resolved_at_its_anchor() {
     assert!(st.para_change.is_none() && st.chr_change.is_none());
 }
 
+/// #5841: Giving a style an explicit list via `styles.modify` or `list.define` clears `numbering_from_base`.
+#[test]
+fn setting_style_numbering_clears_numbering_from_base() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "item"}));
+    if let Some(h) = Arc::make_mut(&mut s.doc.styles).get_mut("Heading1") {
+        h.numbering_from_base = true;
+    }
+    run(&mut s, "styles.modify", json!({"style": "Heading1", "para": {"numbering": {"num": 1, "level": 1}}}));
+    assert!(!s.doc.styles.get("Heading1").unwrap().numbering_from_base);
+
+    if let Some(h) = Arc::make_mut(&mut s.doc.styles).get_mut("Heading1") {
+        h.numbering_from_base = true;
+    }
+    run(&mut s, "list.define", json!({"levels": [{"format": "decimal", "text": "%1.", "style": "Heading1"}]}));
+    assert!(!s.doc.styles.get("Heading1").unwrap().numbering_from_base);
+}
+
+/// #5841: Changing a base style's list via `list.define` or `styles.modify` propagates immediately
+/// to styles whose numbering is inherited (`numbering_from_base`) so session state agrees with save.
+#[test]
+fn changing_base_style_list_recomputes_inheriting_styles() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "item"}));
+    {
+        let sheet = Arc::make_mut(&mut s.doc.styles);
+        if let Some(h1) = sheet.get_mut("Heading1") {
+            h1.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 0 });
+            h1.numbering_from_base = false;
+        }
+        if let Some(h2) = sheet.get_mut("Heading2") {
+            h2.based_on = Some("Heading1".into());
+            h2.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 1 });
+            h2.numbering_from_base = true;
+        }
+    }
+
+    let defined = run(&mut s, "list.define", json!({"levels": [{"format": "decimal", "text": "%1.", "style": "Heading1"}]}));
+    let new_num = defined["num"].as_u64().unwrap() as u32;
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert!(h2.numbering_from_base);
+    assert_eq!(h2.para.numbering, Some(wordcraft_doc::props::NumRef { num: new_num, level: 1 }));
+
+    let other_num = new_num + 1;
+    run(&mut s, "styles.modify", json!({"style": "Heading1", "para": {"numbering": {"num": other_num, "level": 0}}}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert_eq!(h2.para.numbering, Some(wordcraft_doc::props::NumRef { num: other_num, level: 1 }));
+}
+
 /// #2697 review: every style change sits at the same collapsed anchor, so Accept or Reject of
 /// the navigated one must resolve that revision only, not another author's style change. A caret
 /// put at the document start by other means resolves none of them; Accept/Reject All still
