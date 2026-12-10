@@ -34,7 +34,7 @@ use wordcraft_engine::cmd::table_style::{self, CELL_ALIGNS};
 use crate::WordApp;
 use crate::colors::{ColorFieldEmpty, Palette, color_field};
 use crate::dialogs::host::{Asks, ChildAnswer, WordForm, open_form};
-use crate::widgets::font_box::{CatalogRef, font_picker}; // PLAN: assumed CatalogRef / WordApp::font_* (ribbon-w11, S-L284)
+use crate::widgets::font_box::{CatalogRef, font_picker, name_picked_face}; // PLAN: assumed CatalogRef / WordApp::font_* (ribbon-w11, S-L284)
 
 /// One table style part in the dialog, as it resolves through the based-on chain: colours are
 /// hex, empty for none.
@@ -583,7 +583,9 @@ impl TableStyleForm {
                                 overrides.values.set(ControlPlace::Ribbon);
                             },
                             |ui| {
-                                font_picker(font_label, Bind::bound(&mut r.font), catalog, Bind::bound(&mut *font_settings), &[], None).show(ui);
+                                let mut out =
+                                    font_picker(font_label, Bind::bound(&mut r.font), catalog, Bind::bound(&mut *font_settings), &[], None).show(ui);
+                                name_picked_face(&mut out, &mut r.font, catalog);
                             },
                         );
                     });
@@ -1014,8 +1016,9 @@ mod tests {
         assert_eq!(st.table_part(TablePart::FirstRow).chr.size, Some(default_chr.size));
     }
 
-    /// #7692: modifying the default Table Grid style (which has no base style) sends no empty basedOn
-    /// and OK closes successfully without a blank preview or command rejection.
+    /// #7692: modifying the default Table Grid style (based on Normal Table) builds a preview, sends
+    /// only its base and no region changes, and OK closes successfully without a command rejection.
+    /// An empty basedOn is omitted: see `table_style_params_omits_empty_based_on`.
     #[test]
     fn modify_table_grid_style_omits_empty_based_on_and_does_not_fail() {
         use crate::dialogs::host::FormHost;
@@ -1028,14 +1031,14 @@ mod tests {
         steps(&mut h);
         {
             let host = h.state().dialog_host.get_by_id::<FormHost<TableStyleForm>>(dialog_id).expect("form is hosted");
-            assert!(host.form().based_on.is_empty(), "Table Grid has no base style");
-            assert!(host.form().preview.is_some(), "Table Grid preview must build without a base style");
+            assert_eq!(host.form().based_on, "TableNormal", "Table Grid is based on Normal Table, as in Word's files");
+            assert!(host.form().preview.is_some(), "Table Grid preview must build");
             let r = &host.form().regions[host.form().region];
             assert!(r.font.is_empty(), "unset font stays empty (inherited) until edited");
             assert!(r.size.is_empty(), "unset size stays empty (inherited) until edited");
             let params = host.form().params();
             let obj = params.as_object().unwrap();
-            assert!(!obj.contains_key("basedOn"), "empty basedOn must be omitted");
+            assert_eq!(obj.get("basedOn").and_then(Value::as_str), Some("TableNormal"), "the base Table Grid already has is sent unchanged");
             assert!(!obj.contains_key("wholeTable"), "untouched style sends no region changes");
         }
         {
@@ -1201,5 +1204,25 @@ mod tests {
         let after = rules(h.state_mut());
         assert!(after.iter().all(|y| (y - top).abs() > 0.01), "the header row's top edge is gone: {after:?}");
         assert!(after.len() < before.len());
+    }
+
+    /// #10389: a style row under an expanded family in the table style font box (Inter › Medium)
+    /// sets that face, not the family's regular one.
+    #[test]
+    fn table_style_font_box_style_row_sets_the_picked_face() {
+        use crate::dialogs::host::FormHost;
+        let catalog = crate::test_harness::fixed_catalog();
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.font_catalog = Some(std::sync::Arc::clone(&catalog));
+        app.run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
+        let dialog_id = crate::dialogs::open(&mut app, "modifyTableStyle", &json!({})).expect("dialog opened");
+        let mut h = harness(app);
+        steps(&mut h);
+
+        crate::test_harness::pick_font_style(&mut h, "Font:", "Inter", "Medium");
+
+        let host = h.state().dialog_host.get_by_id::<FormHost<TableStyleForm>>(dialog_id).expect("form is hosted");
+        let font = host.form().regions[host.form().region].font.clone();
+        crate::test_harness::assert_names_face(&catalog, &font, "Inter", "Medium");
     }
 }
