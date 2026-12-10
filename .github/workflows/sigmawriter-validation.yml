@@ -1,0 +1,142 @@
+name: SigmaWriter platform validation
+
+on:
+  push:
+    branches: [rebranding]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sigmawriter-validation-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  WORDCRAFT_BUILD_CHANNEL: stable
+
+jobs:
+  build:
+    name: Validate ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            binary: wordcraft
+          - platform: windows-x64
+            runner: windows-2025
+            binary: wordcraft.exe
+          - platform: macos-arm64
+            runner: macos-15
+            binary: wordcraft
+          - platform: web
+            runner: ubuntu-24.04
+            target: wasm32-unknown-unknown
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read language data revision
+        id: language
+        shell: bash
+        run: |
+          revision="$(tr -d '\r\n' < craft-i18n.rev)"
+          [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-i18n
+          ref: ${{ steps.language.outputs.revision }}
+          path: craft-i18n
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+          path: craft-fonts
+          persist-credentials: false
+
+      - name: Configure build inputs
+        shell: pwsh
+        run: |
+          "CRAFT_I18N_DIR=$(Join-Path $env:GITHUB_WORKSPACE 'craft-i18n')" >> $env:GITHUB_ENV
+          "CRAFT_FONTS_DIR=$(Join-Path $env:GITHUB_WORKSPACE 'craft-fonts')" >> $env:GITHUB_ENV
+          "CRAFT_I18N_REQUIRED=1" >> $env:GITHUB_ENV
+          "WORDCRAFT_BUILD_SHA=$env:GITHUB_SHA" >> $env:GITHUB_ENV
+
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target || '' }}
+
+      - name: Install Linux desktop libraries
+        if: matrix.platform == 'linux-x64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcursor-dev libxrandr-dev libxi-dev libgtk-3-dev libfontconfig1-dev \
+            libfreetype-dev mesa-vulkan-drivers
+
+      - name: Build desktop and run About tests
+        if: matrix.platform != 'web'
+        shell: bash
+        env:
+          WORDCRAFT_REQUIRE_WINRES: ${{ runner.os == 'Windows' && '1' || '' }}
+        run: |
+          cargo build --release --locked -p wordcraft
+          cargo test --release --locked -p wordcraft-ui-egui about
+          cargo test --release --locked -p wordcraft-ui-egui os_window
+
+      - name: Verify Windows executable branding
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $product = (Get-Item target/release/wordcraft.exe).VersionInfo.ProductName
+          if ($product -ne 'SigmaWriter') { throw "Unexpected executable product name: $product" }
+
+      - name: Smoke-test and archive desktop build
+        if: matrix.platform != 'web'
+        shell: bash
+        env:
+          BINARY: ${{ matrix.binary }}
+        run: |
+          set -euo pipefail
+          "./target/release/$BINARY" --version
+          source packaging/env.sh
+          stage="$RUNNER_TEMP/sigmawriter-desktop"
+          mkdir -p "$stage"
+          cp "target/release/$BINARY" "$stage/"
+          copy_docs "$stage"
+          tar -czf "$DIST/sigmawriter-desktop.tar.gz" -C "$stage" .
+
+      - name: Build and package the static web app
+        if: matrix.platform == 'web'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install trunk --version 0.21.14 --locked
+          cd apps/wordcraft-web
+          trunk build --release --locked
+          cd ../..
+          bash packaging/web/package.sh --skip-build
+          test -s dist/web/index.html
+          find dist/web -name '*_bg.wasm' -size +0c | grep -q .
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sigmawriter-${{ matrix.platform }}
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 7
