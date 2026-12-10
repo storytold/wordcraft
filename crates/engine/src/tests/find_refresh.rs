@@ -121,3 +121,51 @@ fn replacement_keeps_cleared_navigation_results_empty() {
         assert!(s.find_results().is_empty(), "replacement must not repopulate cleared Navigation results");
     }
 }
+
+#[test]
+fn selection_limited_results_follow_edits_before_and_across_paragraphs() {
+    let mut s = crate::Session::new(Document::from_text("cat cat cat"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 4), "focus": Pos::body(0, 7)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "cat", "in": "selection"}));
+    assert_eq!(offsets(&mut s), [(4, 7)]);
+
+    // Typing before the selection shifts the bounds forward so the searched match stays in scope.
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "text.insert", json!({"text": "x "}));
+    assert_eq!(offsets(&mut s), [(6, 9)]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(offsets(&mut s), [(4, 7)]);
+
+    // Deleting the leading "cat " shifts the bounds to 0..3; the third "cat" (now at 4..7) stays out of scope.
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 4)}));
+    run(&mut s, "text.delete", json!({}));
+    assert_eq!(offsets(&mut s), [(0, 3)]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(offsets(&mut s), [(4, 7)]);
+
+    // Splitting a paragraph before the selection moves its path to paragraph 1, and undo moves it back.
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "text.newParagraph", json!({}));
+    assert_eq!(s.find_results(), &[(Pos::body(1, 4), Pos::body(1, 7))]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.find_results(), &[(Pos::body(0, 4), Pos::body(0, 7))]);
+}
+
+#[test]
+fn selection_limited_results_track_length_changing_edits_and_clear_when_deleted() {
+    let mut s = crate::Session::new(Document::from_text("cat cat cat"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 7)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "cat", "in": "selection"}));
+    assert_eq!(offsets(&mut s), [(0, 3), (4, 7)]);
+
+    // Replacing the first match with a longer word expands the selection end; the third "cat" stays excluded.
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "edit.replace", json!({"with": "tiger"}));
+    assert_eq!(offsets(&mut s), [(6, 9)]);
+
+    // Deleting the remaining selected range clears scoped results instead of falling back to an unscoped search.
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 10)}));
+    run(&mut s, "text.delete", json!({}));
+    assert!(s.find_results().is_empty());
+    assert!(s.find.results_selection.is_none());
+}

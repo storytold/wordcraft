@@ -114,7 +114,7 @@ pub struct FindState {
     /// Revision and story of `results`; absent when Navigation has cleared its results.
     #[serde(skip)]
     pub results_revision: Option<(u64, StoryRef)>,
-    /// Original absolute bounds of a selection-limited Advanced Find.
+    /// Bounds of a selection-limited Advanced Find, adjusted as edits move or clear it.
     #[serde(skip)]
     pub results_selection: Option<(Pos, Pos)>,
     /// Generation counter bumped every time `results` come from a different search: another

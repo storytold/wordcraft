@@ -239,6 +239,7 @@ impl Session {
             c.add_exceptions(&mut self.prefs.autocorrect);
         }
         let Some(u) = self.history.pop().map(Arc::unwrap_or_clone) else { return false };
+        let bounds = self.find.results_selection.clone();
         let cur = Undo {
             label: u.label.clone(),
             doc: std::mem::replace(&mut self.doc, u.doc),
@@ -247,6 +248,7 @@ impl Session {
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
             column: std::mem::replace(&mut self.column, u.column),
         };
+        self.adjust_results_selection(&cur.doc, &cur.sel, bounds);
         self.redo.push(Arc::new(cur));
         // Undo swaps the whole body back: a composition belongs to the text it showed.
         self.note_body_replaced();
@@ -266,6 +268,7 @@ impl Session {
     pub fn redo(&mut self) -> bool {
         self.typing_open = false;
         let Some(u) = self.redo.pop().map(Arc::unwrap_or_clone) else { return false };
+        let bounds = self.find.results_selection.clone();
         let cur = Undo {
             label: u.label.clone(),
             doc: std::mem::replace(&mut self.doc, u.doc),
@@ -274,6 +277,7 @@ impl Session {
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
             column: std::mem::replace(&mut self.column, u.column),
         };
+        self.adjust_results_selection(&cur.doc, &cur.sel, bounds);
         self.history.push(Arc::new(cur));
         self.note_body_replaced();
         self.refresh_math_session();

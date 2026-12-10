@@ -18,6 +18,7 @@ struct SuccessContext<'a> {
     ime_caret_before: ImeCaretState,
     rev_before: u64,
     sel_before: &'a Selection,
+    results_selection_before: Option<(Pos, Pos)>,
 }
 
 struct ElsewhereContext {
@@ -227,6 +228,7 @@ impl Session {
             self.pending_move = None;
         }
         let sel_before = self.sel.clone();
+        let results_selection_before = spec.mutates.then(|| self.find.results_selection.clone()).flatten();
         // A rejected command must not persist a new proofing default, including a rejection
         // by the protected-region check after its handler has succeeded. Undo stays document-only.
         let default_language_before = self.prefs.default_language.clone();
@@ -299,6 +301,7 @@ impl Session {
                 ime_caret_before,
                 rev_before,
                 sel_before: &sel_before,
+                results_selection_before,
             }),
             Err(e) => {
                 self.ime_edit_outcome = ImeEditOutcome::default();
@@ -346,6 +349,9 @@ impl Session {
                 }
                 if let Some(rev) = rev_restore {
                     self.restore_rev(rev);
+                }
+                if spec.mutates {
+                    self.find.results_selection = results_selection_before;
                 }
                 if let Some(b) = blocks_before {
                     self.building_blocks = b;
@@ -426,6 +432,7 @@ impl Session {
             ime_caret_before,
             rev_before,
             sel_before,
+            results_selection_before,
         } = context;
         let mut no_op = false;
         if spec.mutates {
@@ -487,6 +494,12 @@ impl Session {
             }
         }
         self.clamp_selection();
+        if spec.mutates
+            && !no_op
+            && let Some((before, ..)) = before_doc
+        {
+            self.adjust_results_selection(before, sel_before, results_selection_before);
+        }
         let mut ime_outcome = self.ime_edit_outcome;
         if ime_outcome.content_changed {
             ime_outcome.state_changed = true;
