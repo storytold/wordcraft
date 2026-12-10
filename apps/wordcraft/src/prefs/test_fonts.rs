@@ -5,10 +5,7 @@ type Table = ([u8; 4], Vec<u8>);
 pub(super) fn user_fonts() -> [(&'static str, &'static str, Vec<u8>); 2] {
     let ttf = "WC9554 Local TrueType";
     let otf = "WC9554 Local OpenType";
-    [
-        (ttf, "WC9554LocalTrueType-Regular.ttf", font(ttf, false)),
-        (otf, "WC9554LocalOpenType-Regular.otf", font(otf, true)),
-    ]
+    [(ttf, "WC9554LocalTrueType-Regular.ttf", font(ttf, false)), (otf, "WC9554LocalOpenType-Regular.otf", font(otf, true))]
 }
 
 const GLYPH_COUNT: u16 = 4;
@@ -132,21 +129,89 @@ fn font(family: &str, cff: bool) -> Vec<u8> {
     let postscript = format!("{}-Regular", family.replace(' ', ""));
     let head = words(&[
         // Version 1.0, font revision 1.0, reserved checksum adjustment, and magic.
-        1, 0, 1, 0, 0, 0, 0x5f0f, 0x3cf5,
+        1,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0x5f0f,
+        0x3cf5,
         // Flags, 1,000 units per em, and fixed creation and modification dates.
-        3, 1000, 0, 0, 0xe73a, 0x8082, 0, 0, 0xe73a, 0x8082,
+        3,
+        1000,
+        0,
+        0,
+        0xe73a,
+        0x8082,
+        0,
+        0,
+        0xe73a,
+        0x8082,
         // Bounds, style, minimum PPEM, direction, loca offset format, glyph data format.
-        70, 0, 525, 610, 0, 3, 2, u16::from(!cff), 0,
+        70,
+        0,
+        525,
+        610,
+        0,
+        3,
+        2,
+        u16::from(!cff),
+        0,
     ]);
     let os2 = words(&[
         // Version, average width, weight, width class, embedding rights.
-        3, ADVANCE, 400, 5, 4,
+        3,
+        ADVANCE,
+        400,
+        5,
+        4,
         // Script metrics, family class, PANOSE, Unicode ranges, vendor.
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x3f3f, 0x3f3f,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x3f3f,
+        0x3f3f,
         // Selection flags, first/last characters, typographic and Windows metrics.
-        0, 32, 66, 800, (-200i16) as u16, 0, 800, 200,
+        0,
+        32,
+        66,
+        800,
+        (-200i16) as u16,
+        0,
+        800,
+        200,
         // Code-page ranges, x-height, cap height, default, break and max context.
-        0, 0, 0, 0, 0, 0, 0, 32, 0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        32,
+        0,
     ]);
     let mut tables = vec![
         (*b"head", head),
@@ -168,7 +233,7 @@ fn font(family: &str, cff: bool) -> Vec<u8> {
 }
 
 fn checksum(data: &[u8]) -> u32 {
-    data.chunks_exact(4).map(|word| u32::from_be_bytes(word.try_into().unwrap())).fold(0, u32::wrapping_add)
+    data.as_chunks::<4>().0.iter().copied().map(u32::from_be_bytes).fold(0, u32::wrapping_add)
 }
 
 fn sfnt(kind: [u8; 4], mut tables: Vec<Table>) -> Vec<u8> {
