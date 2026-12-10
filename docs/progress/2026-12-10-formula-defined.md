@@ -1,0 +1,1 @@
+- 2026-12-10 · An IF guarded by DEFINED can now use its fallback when a calculation overflows. Readiness estimates unchanged.

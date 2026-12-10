@@ -878,7 +878,11 @@ fn call(name: &str, args: &[Expr], here: &Here) -> Result<f64, CmdError> {
         },
         // DEFINED(cell) is 1 when the cell holds a value the formula can read, 0 when it doesn't.
         "DEFINED" => match args {
-            [a] => Ok(truth(eval(a, here).is_ok())),
+            [a] => Ok(truth(match eval(a, here) {
+                Ok(Val::Num(value)) => value.is_finite(),
+                Ok(Val::List(_)) => true,
+                Err(_) => false,
+            })),
             _ => Err(CmdError::Failed("DEFINED takes one argument".into())),
         },
         "SUM" => Ok(gather(args, here)?.iter().sum()),
@@ -1130,6 +1134,14 @@ mod tests {
         assert!(ev(&t, 1, 0, "=TRUE(1)").is_err());
         assert!(ev(&t, 1, 0, "=IF(A1>A2, 1)").is_err(), "IF takes its three arguments");
         assert!(ev(&t, 1, 0, "=AND()").is_err());
+    }
+
+    #[test]
+    fn defined_rejects_overflow_before_choosing_an_if_branch() {
+        let t = table(&[&[""]]);
+        assert_eq!(ev(&t, 0, 0, "=DEFINED(10^200 * 10^200)"), Ok(0.0));
+        assert_eq!(ev(&t, 0, 0, "=IF(DEFINED(PRODUCT(10^200,10^200)),1,7)"), Ok(7.0));
+        assert_eq!(ev(&t, 0, 0, "=DEFINED(10^100 * 10^100)"), Ok(1.0));
     }
 
     #[test]
