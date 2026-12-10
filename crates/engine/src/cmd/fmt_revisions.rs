@@ -210,11 +210,8 @@ impl Recorder<'_> {
         // formatting matches or belongs to this author) or its current properties. Carry the
         // matching provenance so rejecting writes the right list.
         let from_old_change = old_ch.is_some() && (same_para || own.is_some());
-        new.old_numbering_from_base = if want.is_some() {
-            if from_old_change { old.old_numbering_from_base } else { old.numbering_from_base }
-        } else {
-            false
-        };
+        new.old_numbering_from_base =
+            if want.is_some() { if from_old_change { old.old_numbering_from_base } else { old.numbering_from_base } } else { false };
         new.para_change = want;
         true
     }
