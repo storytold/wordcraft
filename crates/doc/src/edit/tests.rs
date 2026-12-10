@@ -612,6 +612,33 @@ fn cut_box_does_not_relink_to_a_box_with_text() {
     assert_eq!(d.plain_text(StoryRef::Part(b)), "Typed in B");
 }
 
+/// #10051 review: a picture put into B after the cut has no text, but B is no longer empty, so
+/// the pasted box stands alone and the picture stays shown.
+#[test]
+fn cut_box_does_not_relink_to_a_box_with_a_picture() {
+    let mut d = doc(&["one", "two", "end"]);
+    let a = text_box(&mut d, &Pos::body(0, 3), "Flows on");
+    let b = text_box(&mut d, &Pos::body(1, 3), "");
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    let f = d.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+    d.delete_range(&Pos::body(0, 0), &Pos::body(1, 0)).unwrap();
+    d.prune_text_boxes();
+    let pic = InlineObject::Image {
+        media: "image1.png".into(),
+        w: 10.0,
+        h: 10.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    d.insert_object(&d.start_of(StoryRef::Part(b)), pic, &CharProps::default()).unwrap();
+    d.insert_fragment_linked(&Pos::body(1, 3), &f).unwrap();
+    assert!(d.text_box_chains().is_empty());
+    assert!(d.story(StoryRef::Part(b)).unwrap().iter().any(|bl| bl.as_para().is_some_and(|p| !p.objects.is_empty())));
+}
+
 /// #10051 review: a fragment without its parts, showing this document's own stories, keeps a
 /// moved box's link too.
 #[test]

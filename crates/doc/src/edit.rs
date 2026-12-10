@@ -361,7 +361,10 @@ impl KeptLinks {
         if n == old || self.shown.contains(&old) || !self.shown.contains(&n) || self.taken.contains(&n) {
             return None;
         }
-        if !doc.plain_text(crate::StoryRef::Part(n)).trim().is_empty() {
+        // Empty: nothing but blank paragraphs. A picture or other object reads as no text, and a
+        // table holds content too; either would be hidden behind the pasted box's story.
+        let blank = |b: &Arc<Block>| matches!(&**b, Block::Para(p) if p.objects.is_empty() && p.text.trim().is_empty());
+        if !doc.story(crate::StoryRef::Part(n)).is_some_and(|bl| bl.iter().all(blank)) {
             return None;
         }
         self.taken.insert(n);
