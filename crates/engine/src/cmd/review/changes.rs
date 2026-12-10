@@ -474,9 +474,16 @@ pub(crate) fn first_para_in_table(doc: &wordcraft_doc::Document, story: StoryRef
 
 /// The next paragraph has moved into `path` (empty removal) or been appended to its surviving
 /// prefix (join). Later siblings, including a table containing an endpoint, shift one block back.
-fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, prefix_len: usize, offsets: &mut [usize; 2]) {
+fn remap_after_middle_paragraph(
+    doc: &wordcraft_doc::Document,
+    sel: &mut Selection,
+    story: StoryRef,
+    path: &wordcraft_doc::Path,
+    prefix_len: usize,
+    offsets: &mut [usize; 2],
+) {
     let depth = path.parent().len();
-    for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(offsets) {
+    for (end, offset) in [&mut sel.anchor, &mut sel.focus].into_iter().zip(offsets) {
         if end.story != story || !end.path.0.starts_with(path.parent()) {
             continue;
         }
@@ -485,7 +492,7 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
             let mut dest = end.path.clone();
             dest.0[depth] -= 1;
             // An endpoint in a terminal paragraph removed earlier still uses terminal clamping.
-            if s.doc.para(story, &dest).is_none() {
+            if doc.para(story, &dest).is_none() {
                 continue;
             }
             if &dest == path {
@@ -493,7 +500,7 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
             }
             end.path = dest;
         } else if &end.path == path {
-            if let Some(first) = first_para_in_table(&s.doc, story, path) {
+            if let Some(first) = first_para_in_table(doc, story, path) {
                 end.path = first;
                 *offset = 0;
             } else {
@@ -506,10 +513,32 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
     }
 }
 
+/// Selection ends in a removed terminal paragraph go to the end of the one before it; keep that
+/// offset through any later remapping when earlier edits resolve.
+fn remap_after_trailing_paragraph(
+    doc: &wordcraft_doc::Document,
+    sel: &mut Selection,
+    story: StoryRef,
+    path: &wordcraft_doc::Path,
+    offsets: &mut [usize; 2],
+) {
+    for (end, offset) in [&mut sel.anchor, &mut sel.focus].into_iter().zip(offsets) {
+        if end.story == story && end.path == *path {
+            *end = doc.clamp(&Pos { off: usize::MAX, ..end.clone() });
+            *offset = end.off;
+        }
+    }
+}
+
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, accept));
     s.sel.anchor.off = offsets[0];
     s.sel.focus.off = offsets[1];
+    let mut hf_offsets = s.hf_return.as_ref().map(|ret| [&ret.anchor, &ret.focus].map(|end| resolved_offset(s, end, accept)));
+    if let (Some(ret), Some(offs)) = (s.hf_return.as_mut(), hf_offsets) {
+        ret.anchor.off = offs[0];
+        ret.focus.off = offs[1];
+    }
     let mut deferred_hf = std::collections::HashSet::new();
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
     for st in stories {
@@ -517,20 +546,22 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
             match resolve_para(s, st, &path, (0, len), (true, true), accept, Some(&mut deferred_hf))? {
                 Some(MarkRemoval::TrailingPara) => {
-                    // Selection ends in the removed paragraph go to the end of the one before it;
-                    // keep that offset through any later remapping when earlier edits resolve.
-                    for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(&mut offsets) {
-                        if end.story == st && end.path == path {
-                            *end = s.doc.clamp(&Pos { off: usize::MAX, ..end.clone() });
-                            *offset = end.off;
-                        }
+                    remap_after_trailing_paragraph(&s.doc, &mut s.sel, st, &path, &mut offsets);
+                    if let (Some(ret), Some(offs)) = (s.hf_return.as_mut(), hf_offsets.as_mut()) {
+                        remap_after_trailing_paragraph(&s.doc, ret, st, &path, offs);
                     }
                 }
                 Some(MarkRemoval::EmptyPara) => {
-                    remap_after_middle_paragraph(s, st, &path, 0, &mut offsets);
+                    remap_after_middle_paragraph(&s.doc, &mut s.sel, st, &path, 0, &mut offsets);
+                    if let (Some(ret), Some(offs)) = (s.hf_return.as_mut(), hf_offsets.as_mut()) {
+                        remap_after_middle_paragraph(&s.doc, ret, st, &path, 0, offs);
+                    }
                 }
                 Some(MarkRemoval::Joined(prefix_len)) => {
-                    remap_after_middle_paragraph(s, st, &path, prefix_len, &mut offsets);
+                    remap_after_middle_paragraph(&s.doc, &mut s.sel, st, &path, prefix_len, &mut offsets);
+                    if let (Some(ret), Some(offs)) = (s.hf_return.as_mut(), hf_offsets.as_mut()) {
+                        remap_after_middle_paragraph(&s.doc, ret, st, &path, prefix_len, offs);
+                    }
                 }
                 None => {}
             }
@@ -567,6 +598,10 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     // survive.
     retain_referenced_revisions(&mut s.doc);
     s.clamp_selection();
+    if let Some(ret) = s.hf_return.as_mut() {
+        ret.anchor = s.doc.clamp(&ret.anchor);
+        ret.focus = s.doc.clamp(&ret.focus);
+    }
     sel_result(s)
 }
 

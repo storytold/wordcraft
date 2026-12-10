@@ -164,10 +164,33 @@ fn remap_after_remove_trailing_para(doc: &wordcraft_doc::Document, pos: &mut Pos
     }
 }
 
+/// Update `pos` after deleting bytes `a..b` from paragraph `(story, path)`.
+fn remap_after_delete(pos: &mut Pos, story: StoryRef, path: &wordcraft_doc::Path, a: usize, b: usize) {
+    if pos.story == story && pos.path == *path {
+        if pos.off > b {
+            pos.off -= b - a;
+        } else if pos.off > a {
+            pos.off = a;
+        }
+    }
+}
+
+/// Apply `f` to the active review anchor (if any) and both endpoints of the saved body selection
+/// restored by Close Header (`hf_return`).
+fn for_each_tracked_pos(anchor: &mut Option<&mut Pos>, hf_return: &mut Option<Selection>, mut f: impl FnMut(&mut Pos)) {
+    if let Some(pos) = anchor.as_deref_mut() {
+        f(pos);
+    }
+    if let Some(ret) = hf_return.as_mut() {
+        f(&mut ret.anchor);
+        f(&mut ret.focus);
+    }
+}
+
 /// Accept or reject every end of the moves named `names`: accepting removes the source and
-/// keeps the destination, rejecting removes the destination and restores the source. If `anchor`
-/// is given, remap it through any deletions, empty-paragraph removals, and paragraph joins
-/// performed while resolving moves.
+/// keeps the destination, rejecting removes the destination and restores the source. Remaps
+/// `anchor` (if given) and `s.hf_return` (if set) through any deletions, empty-paragraph
+/// removals, paragraph joins, and terminal-paragraph removals performed while resolving moves.
 pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool, mut anchor: Option<&mut Pos>) -> Result<(), CmdError> {
     if names.is_empty() {
         return Ok(());
@@ -187,16 +210,7 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool, mut anch
             for (a, b, ins, del) in ranges.into_iter().rev() {
                 if (del && accept) || (ins && !accept) {
                     para.delete(a, b)?;
-                    if let Some(pos) = anchor.as_deref_mut()
-                        && pos.story == st
-                        && pos.path == path
-                    {
-                        if pos.off > b {
-                            pos.off -= b - a;
-                        } else if pos.off > a {
-                            pos.off = a;
-                        }
-                    }
+                    for_each_tracked_pos(&mut anchor, &mut s.hf_return, |pos| remap_after_delete(pos, st, &path, a, b));
                 } else {
                     para.format(a, b, &|c| {
                         if ins {
@@ -218,21 +232,17 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool, mut anch
                 let pre_len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
                 match crate::cmd::review::remove_resolved_mark(s, st, &path, pre_len, &mut hf_candidates)? {
                     Some(crate::cmd::review::MarkRemoval::EmptyPara) => {
-                        if let Some(pos) = anchor.as_deref_mut() {
-                            remap_after_remove_empty_para(&s.doc, pos, st, &path);
-                        }
+                        let doc = &s.doc;
+                        for_each_tracked_pos(&mut anchor, &mut s.hf_return, |pos| remap_after_remove_empty_para(doc, pos, st, &path));
                         continue;
                     }
                     Some(crate::cmd::review::MarkRemoval::Joined(pre_len)) => {
-                        if let Some(pos) = anchor.as_deref_mut() {
-                            remap_after_join(pos, st, &path, pre_len);
-                        }
+                        for_each_tracked_pos(&mut anchor, &mut s.hf_return, |pos| remap_after_join(pos, st, &path, pre_len));
                         continue;
                     }
                     Some(crate::cmd::review::MarkRemoval::TrailingPara) => {
-                        if let Some(pos) = anchor.as_deref_mut() {
-                            remap_after_remove_trailing_para(&s.doc, pos, st, &path);
-                        }
+                        let doc = &s.doc;
+                        for_each_tracked_pos(&mut anchor, &mut s.hf_return, |pos| remap_after_remove_trailing_para(doc, pos, st, &path));
                         continue;
                     }
                     None => {}

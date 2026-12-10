@@ -3248,6 +3248,206 @@ fn accept_or_reject_linked_move_with_terminal_endpoint_matches_bulk() {
     assert!(s_partial_linked.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
 }
 
+/// #8093 (#8152): resolving a linked move from an open header or footer (via Accept/Reject or
+/// Accept All/Reject All) must remap `hf_return` through any body deletions, empty-paragraph
+/// removals, paragraph joins, and terminal-paragraph removals so Close Header restores the caret
+/// (or selection) to the right body paragraph.
+#[test]
+fn resolving_linked_move_in_header_or_footer_remaps_saved_body_selection() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Path, Pos, Revision, RevisionKind, StoryRef, para_block};
+
+    let move_revs = || {
+        vec![
+            Revision {
+                kind: RevisionKind::Delete,
+                author: "Alice".into(),
+                date: "2026-11-29T00:00:00Z".into(),
+                move_name: Some("move1".into()),
+                date_utc: None,
+            },
+            Revision {
+                kind: RevisionKind::Insert,
+                author: "Alice".into(),
+                date: "2026-11-29T00:00:00Z".into(),
+                move_name: Some("move1".into()),
+                date_utc: None,
+            },
+        ]
+    };
+    let move_para = |text: &str, is_from: bool| {
+        let mut props = CharProps::default();
+        if is_from {
+            props.del = Some(0);
+        } else {
+            props.ins = Some(1);
+        }
+        let mut p = Paragraph::with_text(text, props.clone());
+        p.mark = props;
+        p
+    };
+
+    // 1. Body: [Moved(body_is_from), Table, Keep, Tail]; Header (or Footer): [Moved(!body_is_from)].
+    //    Body caret at Keep ([2]@2); open header/footer; resolve move (linked and bulk); close
+    //    header -> caret must return to Keep at [1]@2 (not Tail at [2]@2).
+    for (body_is_from, linked_cmd, bulk_cmd, dir_label) in
+        [(true, "review.accept", "review.acceptAll", "accept-src-in-body"), (false, "review.reject", "review.rejectAll", "reject-dest-in-body")]
+    {
+        for (is_header, edit_cmd, story_label) in [(true, "insert.editHeader", "header"), (false, "insert.editFooter", "footer")] {
+            let build_before_tbl = || {
+                let mut doc = Document::new();
+                doc.revisions = move_revs();
+                let kind = if is_header { PartKind::Header } else { PartKind::Footer };
+                let part_id = doc.add_part(kind, vec![para_block(move_para("Moved", !body_is_from))]);
+                if is_header {
+                    doc.last_section.headers.default = Some(part_id);
+                } else {
+                    doc.last_section.footers.default = Some(part_id);
+                }
+                doc.body = vec![
+                    Arc::new(Block::Para(move_para("Moved", body_is_from))),
+                    Arc::new(Block::Table(sample_table_2x2())),
+                    Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+                    Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+                ];
+                (doc, part_id)
+            };
+
+            for cmd in [linked_cmd, bulk_cmd] {
+                let (doc, part_id) = build_before_tbl();
+                let mut s = Session::new(doc);
+                s.sel = crate::Selection::caret(Pos::body(2, 2));
+                s.run(edit_cmd, &json!({})).unwrap();
+                assert_eq!(s.sel.focus.story, StoryRef::Part(part_id));
+                s.sel = crate::Selection::caret(Pos { story: StoryRef::Part(part_id), path: Path::top(0), off: 2 });
+
+                s.run(cmd, &json!({})).unwrap();
+                assert_eq!(block_shapes(&s.doc.body), ["T:2x2", "P:Keep", "P:Tail"], "{dir_label} {story_label} {cmd}");
+
+                s.run("insert.closeHeader", &json!({})).unwrap();
+                assert_eq!(s.sel, crate::Selection::caret(Pos::body(1, 2)), "{dir_label} {story_label} {cmd}: closeHeader must restore Keep ([1]@2)");
+            }
+        }
+
+        // 2. Source/dest AFTER the caret paragraph: [Keep, Moved, Table, Tail], caret at Keep [0]@2.
+        //    Removing block [1] must leave the saved body caret at Keep ([0]@2) unchanged.
+        let build_after_caret = || {
+            let mut doc = Document::new();
+            doc.revisions = move_revs();
+            let hdr_id = doc.add_part(PartKind::Header, vec![para_block(move_para("Moved", !body_is_from))]);
+            doc.last_section.headers.default = Some(hdr_id);
+            doc.body = vec![
+                Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+                Arc::new(Block::Para(move_para("Moved", body_is_from))),
+                Arc::new(Block::Table(sample_table_2x2())),
+                Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+            ];
+            (doc, hdr_id)
+        };
+        for cmd in [linked_cmd, bulk_cmd] {
+            let (doc, hdr_id) = build_after_caret();
+            let mut s = Session::new(doc);
+            s.sel = crate::Selection::caret(Pos::body(0, 2));
+            s.run("insert.editHeader", &json!({})).unwrap();
+            s.sel = crate::Selection::caret(Pos { story: StoryRef::Part(hdr_id), path: Path::top(0), off: 2 });
+            s.run(cmd, &json!({})).unwrap();
+            assert_eq!(block_shapes(&s.doc.body), ["P:Keep", "T:2x2", "P:Tail"], "{dir_label} after-caret {cmd}");
+            s.run("insert.closeHeader", &json!({})).unwrap();
+            assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 2)), "{dir_label} after-caret {cmd}: closeHeader must keep caret at Keep ([0]@2)");
+        }
+    }
+
+    // 3. Saved body range selection spanning into a shifted table cell and a caret directly on the
+    //    removed source paragraph before a table.
+    let build_header_before_tbl = || {
+        let mut doc = Document::new();
+        doc.revisions = move_revs();
+        let hdr_id = doc.add_part(PartKind::Header, vec![para_block(move_para("Moved", false))]);
+        doc.last_section.headers.default = Some(hdr_id);
+        let mut tbl = sample_table_2x2();
+        tbl.rows[0].cells[0].blocks[0] = Arc::new(Block::Para(Paragraph::with_text("Cell", CharProps::default())));
+        doc.body = vec![
+            Arc::new(Block::Para(move_para("Moved", true))),
+            Arc::new(Block::Table(tbl)),
+            Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+            Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+        ];
+        (doc, hdr_id)
+    };
+
+    // Range selection in shifted table cell [1, 0, 0, 0]@1..3 -> [0, 0, 0, 0]@1..3.
+    let (doc_tbl_sel, hdr_id) = build_header_before_tbl();
+    let mut s_tbl = Session::new(doc_tbl_sel);
+    s_tbl.sel = crate::Selection {
+        anchor: Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 1 },
+        focus: Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 3 },
+    };
+    s_tbl.run("insert.editHeader", &json!({})).unwrap();
+    s_tbl.sel = crate::Selection::caret(Pos { story: StoryRef::Part(hdr_id), path: Path::top(0), off: 2 });
+    s_tbl.run("review.accept", &json!({})).unwrap();
+    s_tbl.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!(
+        s_tbl.sel,
+        crate::Selection {
+            anchor: Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 1 },
+            focus: Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 3 },
+        },
+        "saved range inside shifted table cell must remap with the table"
+    );
+
+    // Caret directly on the removed source paragraph [0]@2 before Table [1] -> lands in table's
+    // first paragraph [0, 0, 0, 0]@0.
+    let (doc_on_src, hdr_id) = build_header_before_tbl();
+    let mut s_on_src = Session::new(doc_on_src);
+    s_on_src.sel = crate::Selection::caret(Pos::body(0, 2));
+    s_on_src.run("insert.editHeader", &json!({})).unwrap();
+    s_on_src.sel = crate::Selection::caret(Pos { story: StoryRef::Part(hdr_id), path: Path::top(0), off: 2 });
+    s_on_src.run("review.accept", &json!({})).unwrap();
+    s_on_src.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!(
+        s_on_src.sel,
+        crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 }),
+        "saved caret on removed source paragraph before table must move into table's first cell"
+    );
+
+    // 4. Saved body caret across a paragraph join (partial move in body [0] joins Keep [1]) and
+    //    on a removed terminal move source in body ([Keep, Moved(src)]).
+    let mut doc_join = Document::new();
+    doc_join.revisions = move_revs();
+    let hdr_join = doc_join.add_part(PartKind::Header, vec![para_block(move_para("Moved", false))]);
+    doc_join.last_section.headers.default = Some(hdr_join);
+    let mut prefix = Paragraph::with_text("Pre", CharProps::default());
+    prefix.insert_text(3, "Moved", &CharProps { del: Some(0), ..Default::default() }).unwrap();
+    prefix.mark.del = Some(0);
+    doc_join.body = vec![
+        Arc::new(Block::Para(prefix)),
+        Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+        Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+    ];
+    let mut s_join = Session::new(doc_join);
+    s_join.sel = crate::Selection::caret(Pos::body(1, 2));
+    s_join.run("insert.editHeader", &json!({})).unwrap();
+    s_join.sel = crate::Selection::caret(Pos { story: StoryRef::Part(hdr_join), path: Path::top(0), off: 2 });
+    s_join.run("review.accept", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_join.doc.body), ["P:PreKeep", "P:Tail"]);
+    s_join.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!(s_join.sel, crate::Selection::caret(Pos::body(0, 5)), "saved caret in joined paragraph must shift by surviving prefix length");
+
+    let mut doc_term = Document::new();
+    doc_term.revisions = move_revs();
+    let hdr_term = doc_term.add_part(PartKind::Header, vec![para_block(move_para("Moved", false))]);
+    doc_term.last_section.headers.default = Some(hdr_term);
+    doc_term.body = vec![Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))), Arc::new(Block::Para(move_para("Moved", true)))];
+    let mut s_term = Session::new(doc_term);
+    s_term.sel = crate::Selection::caret(Pos::body(1, 2));
+    s_term.run("insert.editHeader", &json!({})).unwrap();
+    s_term.sel = crate::Selection::caret(Pos { story: StoryRef::Part(hdr_term), path: Path::top(0), off: 2 });
+    s_term.run("review.accept", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_term.doc.body), ["P:Keep"]);
+    s_term.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!(s_term.sel, crate::Selection::caret(Pos::body(0, 4)), "saved caret in removed terminal source must clamp to end of Keep");
+}
+
 /// Collect every revision reference `(location, idx, expected_kind)` surviving anywhere in `doc`
 /// and assert that each resolves to an existing entry in `doc.revisions` of the expected kind.
 fn assert_all_revision_refs_valid(doc: &Document, label: &str) -> usize {
