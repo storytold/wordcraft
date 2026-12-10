@@ -2,8 +2,10 @@
 use std::process::Command;
 use std::sync::Arc;
 use wordcraft_doc::para::ShapeKind;
+use wordcraft_doc::styles::TableStyleParts;
 use wordcraft_doc::{
-    CharProps, Comment, Document, InlineObject, ListKind, Paragraph, PartKind, Path, Pos, Revision, RevisionKind, StoryRef, para_block, props::NumRef,
+    Block, CharProps, Comment, Document, InlineObject, ListKind, Paragraph, PartKind, Path, Pos, Revision, RevisionKind, StoryRef, Style, StyleKind,
+    Table, para_block, props::NumRef,
 };
 
 #[test]
@@ -40,19 +42,7 @@ fn cli_text_includes_marked_stories_only_when_requested() {
     ] {
         let off = if hidden { 0 } else { doc.para(owner, &Path::top(0)).unwrap().len() };
         let story = doc.add_part(PartKind::TextBox, blocks(text, symbol));
-        let shape = InlineObject::Shape {
-            kind: ShapeKind::TextBox,
-            w: 144.0,
-            h: 72.0,
-            fill: None,
-            stroke: None,
-            stroke_width: 0.75,
-            float: Default::default(),
-            story: Some(story),
-            freeform: None,
-            effects: Default::default(),
-            extra: Default::default(),
-        };
+        let shape = text_box_shape(story);
         doc.insert_object(&Pos::new(owner, Path::top(0), off), shape, &CharProps { hidden: hidden.then_some(true), ..Default::default() }).unwrap();
     }
     doc.revisions.push(Revision::new(RevisionKind::Delete, "Reviewer", "2026-05-02T10:00:00Z"));
@@ -92,5 +82,123 @@ fn cli_text_includes_marked_stories_only_when_requested() {
     ] {
         assert!(lines[pair].starts_with(&format!("[{kind} ")) && lines[pair].ends_with(']'), "{marked}");
         assert_eq!(lines[pair + 1], contents);
+    }
+}
+
+#[test]
+fn cli_text_resolves_table_style_visibility_for_text_box_anchors() {
+    let mut doc = Document::from_text("Body item");
+    let num = Arc::make_mut(&mut doc.numbering).add_list(ListKind::Numbered);
+    doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
+    Arc::make_mut(&mut doc.styles).upsert(Style {
+        id: "BoxTable".into(),
+        name: "Box table".into(),
+        kind: StyleKind::Table,
+        table: Some(TableStyleParts { header_chr: CharProps { hidden: Some(true), ..Default::default() }, ..Default::default() }),
+        ..Default::default()
+    });
+    let mut table = Table::new(2, 1, 144.0);
+    table.props.style = Some("BoxTable".into());
+    table.props.look.header_row = true;
+    let header = doc.add_part(PartKind::Header, vec![text_block("Header"), Arc::new(Block::Table(table))]);
+    doc.last_section.headers.default = Some(header);
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Reviewer", "2026-05-02T10:00:00Z"));
+    for (row, text, props) in [
+        (0, "Hidden by table style", CharProps::default()),
+        (0, "Visible by override", CharProps { hidden: Some(false), ..Default::default() }),
+        (0, "Deleted despite override", CharProps { hidden: Some(false), del: Some(0), ..Default::default() }),
+        (1, "Visible outside conditional row", CharProps::default()),
+    ] {
+        append_box(&mut doc, StoryRef::Part(header), Path(vec![1, row, 0, 0]), text, &props);
+    }
+
+    let (reopened, plain, marked) = export_story_fixture(&doc, "table-style");
+    let header = StoryRef::Part(reopened.last_section.headers.default.unwrap());
+    let first_cell = reopened.para(header, &Path(vec![1, 0, 0, 0])).unwrap();
+    assert_eq!(first_cell.objects.len(), 3);
+    assert!(first_cell.runs.iter().any(|r| r.props.hidden == Some(false) && r.props.del.is_none()));
+    assert!(first_cell.runs.iter().any(|r| r.props.del.is_some()));
+    assert_eq!(plain, b"1.\tBody item\n");
+    assert!(marked.starts_with("[body]\n1.\tBody item\n"), "{marked}");
+    let lines: Vec<_> = marked.lines().collect();
+    let boxes: Vec<_> = lines.windows(2).filter(|pair| pair[0].starts_with("[header-text-box ")).map(|pair| pair[1]).collect();
+    assert_eq!(boxes, ["Visible by override", "Visible outside conditional row"], "{marked}");
+}
+
+#[test]
+fn cli_text_includes_a_linked_story_once_if_a_header_box_is_visible() {
+    let mut doc = Document::from_text("Body");
+    let header = doc.add_part(PartKind::Header, vec![text_block("Header")]);
+    doc.last_section.headers.default = Some(header);
+    let header = StoryRef::Part(header);
+    for (text, head_hidden, follower_hidden) in [
+        ("Reachable from follower", true, false),
+        ("Reachable from both", false, false),
+        ("Entirely hidden chain", true, true),
+    ] {
+        let head_props = CharProps { hidden: head_hidden.then_some(true), ..Default::default() };
+        let follower_props = CharProps { hidden: follower_hidden.then_some(true), ..Default::default() };
+        let head = append_box(&mut doc, header, Path::top(0), text, &head_props);
+        let follower = append_box(&mut doc, header, Path::top(0), "", &follower_props);
+        doc.parts.get_mut(&head).unwrap().body.next = Some(follower);
+    }
+    append_box(&mut doc, header, Path::top(0), "Ordinary unlinked box", &CharProps::default());
+
+    let (reopened, plain, marked) = export_story_fixture(&doc, "linked-boxes");
+    let chains = reopened.text_box_chains();
+    assert_eq!(chains.len(), 3);
+    for chain in chains {
+        let [head, follower] = chain.as_slice() else { panic!("expected two linked boxes: {chain:?}") };
+        let text = reopened.shown_final_text(StoryRef::Part(*head));
+        let expected = usize::from(text != "Entirely hidden chain");
+        assert_eq!(marked.matches(&format!("[header-text-box {head}]\n{text}")).count(), expected, "{marked}");
+        assert!(!marked.contains(&format!("[header-text-box {follower}]")), "{marked}");
+    }
+    let lines: Vec<_> = marked.lines().collect();
+    let boxes: Vec<_> = lines.windows(2).filter(|pair| pair[0].starts_with("[header-text-box ")).map(|pair| pair[1]).collect();
+    assert_eq!(boxes, ["Reachable from follower", "Reachable from both", "Ordinary unlinked box"], "{marked}");
+    assert_eq!(plain, b"Body\n");
+}
+
+fn text_block(text: &str) -> Arc<Block> {
+    para_block(Paragraph::with_text(text, CharProps::default()))
+}
+
+fn append_box(doc: &mut Document, owner: StoryRef, path: Path, text: &str, props: &CharProps) -> u32 {
+    let story = doc.add_part(PartKind::TextBox, vec![text_block(text)]);
+    let off = doc.para(owner, &path).unwrap().len();
+    doc.insert_object(&Pos::new(owner, path, off), text_box_shape(story), props).unwrap();
+    story
+}
+
+fn export_story_fixture(doc: &Document, fixture: &str) -> (Document, Vec<u8>, String) {
+    let dir = std::env::temp_dir().join(format!("wc-cli-text-stories-{fixture}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("report.docx");
+    let bytes = wordcraft_engine::io::save_bytes("report.docx", doc).unwrap();
+    let reopened = wordcraft_engine::io::open_bytes("report.docx", &bytes).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let plain = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).arg("text").arg(&path).output().unwrap();
+    let marked = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).args(["text", "--include-stories"]).arg(&path).output().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    assert!(plain.status.success(), "{}", String::from_utf8_lossy(&plain.stderr));
+    assert!(marked.status.success(), "{}", String::from_utf8_lossy(&marked.stderr));
+    (reopened, plain.stdout, String::from_utf8(marked.stdout).unwrap())
+}
+
+fn text_box_shape(story: u32) -> InlineObject {
+    InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 144.0,
+        h: 72.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.75,
+        float: Default::default(),
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
     }
 }

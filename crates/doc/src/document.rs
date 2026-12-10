@@ -4,8 +4,10 @@ use super::error::{DocError, Result};
 use super::parts::{MAX_LINKED_BOXES, NoteSeparators, Part, PartKind, PermRange, TextBody, free_id};
 use super::position::{Path, Pos, StoryRef};
 use super::settings::{CoreProps, CustomProp, Settings};
+use super::styles::{PartSet, TableStyleProps};
 use super::text_walk::{TextMode, notes_and_boxes, story_word_count_of, text_of, walk};
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use super::{BTreeMap, CharProps, Document, InlineObject, Paragraph, SectionProps, StyleSheet, Table, edit, numbering, para, section};
@@ -514,25 +516,35 @@ impl Document {
     }
 
     /// Active headers and footers in reading order, each followed by its visible text box
-    /// stories in discovery order. Inherited roots and shared box stories are returned once.
+    /// stories in discovery order. A visible member of a linked chain reaches the head's
+    /// whole story. Inherited roots and shared box stories are returned once.
     pub fn header_footer_stories_with_visible_text_boxes(&self) -> Vec<(StoryRef, Vec<StoryRef>)> {
-        let followers = self.text_box_followers();
+        let mut heads = BTreeMap::new();
+        for chain in self.text_box_chains() {
+            let mut members = chain.into_iter();
+            if let Some(head) = members.next() {
+                heads.extend(members.map(|id| (id, head)));
+            }
+        }
         let mut seen = BTreeSet::new();
         self.active_header_footer_roots()
             .into_iter()
             .map(|root| {
                 let mut stories = vec![root];
-                self.extend_reachable(&mut stories, &mut seen, |p, found| {
-                    let mut runs = p.run_ranges().map(|(range, props)| (range.end, props)).peekable();
-                    for (off, object) in p.objects_with_offsets() {
-                        while runs.next_if(|(end, _)| *end <= off).is_some() {}
-                        let props = runs.peek().map_or(&p.mark, |(_, props)| *props);
-                        if props.del.is_none() && !self.styles.resolve_char(p.props.style.as_deref(), props).hidden {
-                            found.extend(
-                                object.visible_text_boxes().into_iter().filter(|id| !followers.contains(id)).map(|id| (id, &[PartKind::TextBox][..])),
-                            );
+                self.extend_reachable(&mut stories, &mut seen, |blocks, found| {
+                    self.each_anchor_para(blocks, |p, table_chr| {
+                        let mut runs = p.run_ranges().map(|(range, props)| (range.end, props)).peekable();
+                        for (off, object) in p.objects_with_offsets() {
+                            while runs.next_if(|(end, _)| *end <= off).is_some() {}
+                            let props = runs.peek().map_or(&p.mark, |(_, props)| *props);
+                            if props.del.is_none() && !self.styles.resolve_char_in(p.props.style.as_deref(), table_chr, props).hidden {
+                                found.extend(object.visible_text_boxes().into_iter().map(|id| {
+                                    let head = heads.get(&id).copied().unwrap_or(id);
+                                    (head, &[PartKind::TextBox][..])
+                                }));
+                            }
                         }
-                    }
+                    });
                 });
                 (root, stories.split_off(1))
             })
@@ -733,22 +745,66 @@ impl Document {
     fn reachable(&self, roots: Vec<StoryRef>, follow: &mut dyn FnMut(&InlineObject) -> Vec<(u32, &'static [PartKind])>) -> Vec<StoryRef> {
         let mut out = roots;
         let mut seen = out.iter().copied().collect();
-        self.extend_reachable(&mut out, &mut seen, |p, found| found.extend(p.objects.iter().flat_map(&mut *follow)));
+        self.extend_reachable(&mut out, &mut seen, |blocks, found| {
+            for block in blocks {
+                edit::each_para(block, 0, &mut |p| found.extend(p.objects.iter().flat_map(&mut *follow)));
+            }
+        });
         out
+    }
+
+    /// Walk object anchors in document order with the innermost cell's inherited character formatting.
+    fn each_anchor_para(&self, blocks: &Blocks, mut visit: impl FnMut(&Paragraph, Option<&CharProps>)) {
+        let mut pending = vec![(blocks.iter(), None::<(Rc<TableStyleProps>, PartSet)>)];
+        while let Some((blocks, cell_style)) = pending.last_mut() {
+            match blocks.next().map(Arc::as_ref) {
+                Some(Block::Para(p)) if !p.objects.is_empty() => {
+                    let chr = cell_style.as_ref().map(|(style, region)| {
+                        let mut chr = CharProps::default();
+                        for part in region.iter() {
+                            chr.overlay(&style.part(part).chr);
+                        }
+                        chr
+                    });
+                    visit(p, chr.as_ref());
+                }
+                Some(Block::Para(_)) => {}
+                Some(Block::Table(t)) => {
+                    let style = t.props.style.as_deref().and_then(|id| self.styles.table_style(id)).map(Rc::new);
+                    let ncols = t.cols();
+                    for (ri, row) in t.rows.iter().enumerate().rev() {
+                        let mut col = row.first_grid() + row.cells.iter().map(|cell| cell.span()).sum::<usize>();
+                        for cell in row.cells.iter().rev() {
+                            let span = cell.span();
+                            col -= span;
+                            let cell_style = style.as_ref().map(|style| {
+                                let bands = (style.parts.band_size.unwrap_or(0), style.parts.col_band_size.unwrap_or(0));
+                                let region = PartSet::of_cell(&t.props.look, bands, (ri, t.rows.len()), (col, span, ncols));
+                                (Rc::clone(style), region)
+                            });
+                            pending.push((cell.blocks.iter(), cell_style));
+                        }
+                    }
+                }
+                None => {
+                    pending.pop();
+                }
+            }
+        }
     }
 
     fn extend_reachable(
         &self,
         out: &mut Vec<StoryRef>,
         seen: &mut BTreeSet<StoryRef>,
-        mut follow: impl FnMut(&Paragraph, &mut Vec<(u32, &'static [PartKind])>),
+        mut follow: impl FnMut(&Blocks, &mut Vec<(u32, &'static [PartKind])>),
     ) {
         let mut i = 0;
         while let Some(s) = out.get(i).copied() {
             i += 1;
             let mut found = Vec::new();
-            for b in self.story(s).into_iter().flatten() {
-                edit::each_para(b, 0, &mut |p| follow(p, &mut found));
+            if let Some(blocks) = self.story(s) {
+                follow(blocks, &mut found);
             }
             for (id, kinds) in found {
                 if self.parts.get(&id).is_some_and(|p| kinds.contains(&p.kind)) && seen.insert(StoryRef::Part(id)) {
