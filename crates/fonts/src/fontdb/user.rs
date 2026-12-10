@@ -90,7 +90,7 @@ impl std::fmt::Display for UserFontError {
 impl std::error::Error for UserFontError {}
 
 /// A font file the user added.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserFont {
     /// Its file name in the user font folder (unique among the user fonts), also the key the web
     /// shell stores it under.
