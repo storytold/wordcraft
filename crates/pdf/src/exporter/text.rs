@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use super::draw::TextFrame;
 use super::{
     ContentTag, Exporter, FaceRef, Fill, FillRule, KrillaGlyph, Node, Point, Rect, Rgb, Role, SpanTag, Stroke, Surface, Transform, baseline,
     cluster_ends, fill, glyph_id, glyph_outlines, left_to_right, norm, ok, paint_of, rect_path, rgb, split_clusters_with_actual, visual_order,
@@ -227,16 +228,31 @@ impl Exporter<'_> {
         }
     }
 
-    pub(super) fn link_rect(&mut self, face: &FaceRef, size: f32, glyphs: &[(u32, f32, f32)], link: &str, turn: Option<kurbo::Affine>) {
+    pub(super) fn link_rect(&mut self, face: &FaceRef, size: f32, glyphs: &[(u32, f32, f32)], link: &str, turn: Option<TextFrame<'_>>, scale: f32) {
         let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) else { return };
-        let adv = face.advance(last.0) as f32 * size / face.upem.max(1.0) as f32;
-        let (x0, x1) = (first.1.min(last.1), first.1.max(last.1) + adv);
+        let metrics = face.unscaled_metrics();
+        let advance = |gid| metrics.advance(gid) as f32 * size / face.upem.max(1.0) as f32;
+        let (x0, x1) = if turn.is_some() {
+            let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+            // Positions already include character scaling. A visual edge can be anywhere in the run.
+            for &(gid, x, _) in glyphs {
+                let edge = x + advance(gid) * scale;
+                if !ok(x) || !ok(edge) {
+                    return;
+                }
+                left = left.min(x);
+                right = right.max(edge);
+            }
+            (left, right)
+        } else {
+            (first.1.min(last.1), first.1.max(last.1) + advance(last.0))
+        };
         let (y0, y1) = (first.2 - size * 0.85, first.2 + size * 0.25);
         if ![x0, x1, y0, y1].iter().all(|v| ok(*v)) || x0 >= x1 || y0 >= y1 {
             return;
         }
-        let (x0, y0, x1, y1) = if let Some(transform) = turn {
-            let rect = transform.transform_rect_bbox(kurbo::Rect::new(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1)));
+        let (x0, y0, x1, y1) = if let Some(frame) = turn {
+            let Some(rect) = frame.project_link(kurbo::Rect::new(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1))) else { return };
             let [x0, y0, x1, y1] = [rect.x0, rect.y0, rect.x1, rect.y1].map(|v| v as f32);
             if ![x0, y0, x1, y1].into_iter().all(ok) || x0 >= x1 || y0 >= y1 {
                 return;
