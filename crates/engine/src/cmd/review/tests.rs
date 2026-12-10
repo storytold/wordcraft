@@ -1204,6 +1204,50 @@ fn delete_all_resolved_comments_without_resolved_ones_keeps_all() {
     assert_eq!(anchors(&s).len(), 8);
 }
 
+/// #10212: a reply to a comment that spans two paragraphs gets its start marker in the first one
+/// and its end marker in the second, next to the parent's, and the caret stays on its text.
+#[test]
+fn a_reply_to_a_comment_over_two_paragraphs_is_anchored_at_both_ends() {
+    use wordcraft_doc::StoryRef;
+    use wordcraft_doc::para::InlineObject;
+    let mut s = Session::new(Document::new());
+    s.view.proofing = false;
+    s.run("document.setText", &json!({"text": "hello\nworld"})).unwrap();
+    assert_eq!(s.doc.para_paths(StoryRef::Body).len(), 2, "two paragraphs");
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 1, "off": 5}})).unwrap();
+    let root = s.run("review.newComment", &json!({"text": "root"})).unwrap()["id"].as_u64().unwrap();
+    let reply = s.run("review.reply", &json!({"id": root, "text": "reply"})).unwrap()["id"].as_u64().unwrap();
+    let mut marks = Vec::new();
+    for (n, path) in s.doc.para_paths(StoryRef::Body).into_iter().enumerate() {
+        let para = s.doc.para(StoryRef::Body, &path).unwrap();
+        for o in para.object_offsets() {
+            match para.object_at(o) {
+                Some(InlineObject::CommentStart { id }) => marks.push((n, "start", u64::from(*id))),
+                Some(InlineObject::CommentEnd { id }) => marks.push((n, "end", u64::from(*id))),
+                _ => {}
+            }
+        }
+    }
+    assert!(marks.contains(&(0, "start", root)) && marks.contains(&(1, "end", root)), "the root keeps its markers: {marks:?}");
+    assert!(marks.contains(&(0, "start", reply)), "the reply starts with the root: {marks:?}");
+    assert!(marks.contains(&(1, "end", reply)), "the reply ends with the root: {marks:?}");
+}
+
+/// #10212: adding a reply puts markers in front of the caret; the caret stays on the same text.
+#[test]
+fn a_reply_does_not_move_the_caret_off_its_text() {
+    let mut s = Session::new(Document::new());
+    s.view.proofing = false;
+    s.run("document.setText", &json!({"text": "hello world"})).unwrap();
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+    let root = s.run("review.newComment", &json!({"text": "root"})).unwrap()["id"].as_u64().unwrap();
+    s.run("select.text", &json!({"text": "world"})).unwrap();
+    s.run("review.reply", &json!({"id": root, "text": "reply"})).unwrap();
+    let (a, b) = s.sel.ordered();
+    let para = s.doc.para_at(&a).unwrap();
+    assert_eq!(para.text.get(a.off..b.off), Some("world"), "the selection is still on `world`");
+}
+
 /// #7818: Review › Delete › Delete All Comments in Document deletes every comment, reply and
 /// anchor, resolved or not.
 #[test]
