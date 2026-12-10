@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn inline_csv_signature_is_not_a_field_character() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "\u{feff}\r\nName,City\r\nAna,Bled"})).unwrap();
+    s.run("mailings.insertField", &json!({"field": "Name"})).unwrap();
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Ana");
+    s.run("mailings.recipients", &json!({"csv": "\u{feff}Ana,Bl\u{feff}ed", "headers": false})).unwrap();
+    assert_eq!(s.merge.rows[0], ["Ana", "Bl\u{feff}ed"]);
+}
+
+#[test]
 fn csv_parsing() {
     let r = parse_csv("Name,City\n\"Smith, Ann\",Paris\r\nBo,\"Oslo \"\"N\"\"\"\n\n", &RECIPIENT_LIMITS).unwrap();
     assert_eq!(r, vec![vec!["Name", "City"], vec!["Smith, Ann", "Paris"], vec!["Bo", "Oslo \"N\""]]);

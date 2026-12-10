@@ -187,6 +187,7 @@ pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
         table_from_rows(v.get("fields").and_then(Value::as_array), arr)?
     } else {
         let all = if let Some(c) = p::str(v, "csv") {
+            let c = c.strip_prefix('\u{feff}').unwrap_or(c);
             recipient_csv(c, p::bool(v, "headers").unwrap_or(true))?
         } else {
             let (bytes, ext) = if let Some(d) = p::str(v, "data") {
