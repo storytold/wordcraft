@@ -15,6 +15,7 @@
 - Verified all four imported files against the originals by SHA-256 and checked their attribution. Five focused Rust tests cover the window name and the Windows resource path.
 - Windows MSVC passed `cargo check --locked -p wordcraft --tests` locally. The inherited [CI](https://github.com/OpenW4/SigmaWriter/actions/runs/48502769730) and [Printing](https://github.com/OpenW4/SigmaWriter/actions/runs/48502782064) runs were dispatched for `a5099853a`.
 - Added `sigmawriter-validation.yml` for unsigned desktop archives and a static Web ZIP. The workflow checks desktop About tests and Windows executable metadata, but does not launch a real desktop window or a browser.
+- The Linux CI run stopped on the start-screen test: the empty window reported `SigmaWriter` while the test still expected `WordCraft`. Updated the test to assert the stable product name; rerunning CI against the correction remains pending.
 
 ## Backlog
 
