@@ -102,7 +102,11 @@ pub(super) fn edit_comment(s: &mut Session, v: &Value) -> CmdResult {
     let id = p::u64(v, "id").and_then(|x| u32::try_from(x).ok()).ok_or_else(|| CmdError::Params("`id` required".into()))?;
     let text = p::req_str(v, "text")?;
     let part = s.doc.comments.get(&id).map(|c| c.part).ok_or_else(|| CmdError::Params("no such comment".into()))?;
-    let blocks = text.split('\n').take(10_000).map(|l| para_block(Paragraph::with_text(l.trim_end_matches('\r'), Default::default()))).collect();
+    const MAX_PARAGRAPHS: usize = 10_000;
+    if text.matches('\n').nth(MAX_PARAGRAPHS - 1).is_some() {
+        return Err(CmdError::Params(format!("a comment can have at most {MAX_PARAGRAPHS} paragraphs")));
+    }
+    let blocks = text.split('\n').map(|l| para_block(Paragraph::with_text(l.trim_end_matches('\r'), Default::default()))).collect();
     s.doc.set_story(StoryRef::Part(part), blocks)?;
     Ok(json!({"id": id}))
 }

@@ -1,0 +1,1 @@
+- 2026-12-10 · Editing a long comment now reports the existing paragraph limit and keeps the original text. Readiness estimates unchanged.
