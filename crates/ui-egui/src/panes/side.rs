@@ -155,24 +155,46 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
     let all = all.as_array().map(Vec::as_slice).unwrap_or_default();
     let mut list: Vec<(String, String, bool, bool, usize, bool)> = all
         .iter()
-        .filter(|st| filter.keep(st))
         .filter_map(|st| {
             let ty = st.get("type").and_then(Value::as_str);
-            if ty == Some("table") || st.get("hidden").and_then(Value::as_bool).unwrap_or(false) {
+            if ty == Some("table") {
                 return None;
             }
-            let id = st.get("id")?.as_str()?.to_string();
+            let hidden = st.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+            let mut row = st.clone();
+            let mut id = st.get("id")?.as_str()?.to_string();
+            let mut is_char = ty == Some("character");
+            let mut linked = ty == Some("linked");
+            // `manage_list` folds a linked pair into its paragraph half. If that half is hidden
+            // but its character half was explicitly made visible, keep the character style as an
+            // independent row instead of hiding both (#10124 review).
+            if hidden && linked
+                && let Some(char_id) = linked_character_style_id(&app.session, &id)
+                && app.session.doc.styles.get(&char_id).is_some_and(|style| !style.hidden)
+            {
+                let name = app.session.doc.styles.get(&char_id).map(crate::i18n::style_name).unwrap_or(char_id.clone());
+                row["id"] = serde_json::json!(char_id);
+                row["name"] = serde_json::json!(name);
+                row["type"] = serde_json::json!("character");
+                row["hidden"] = serde_json::json!(false);
+                id = char_id;
+                is_char = true;
+                linked = false;
+            } else if hidden {
+                return None;
+            }
+            if !filter.keep(&row) {
+                return None;
+            }
             let name = app
                 .session
                 .doc
                 .styles
                 .get(&id)
                 .map(crate::i18n::style_name)
-                .unwrap_or_else(|| st.get("name").and_then(Value::as_str).unwrap_or(&id).to_string());
-            let is_char = ty == Some("character");
-            let linked = ty == Some("linked");
-            let builtin = st.get("builtIn").and_then(Value::as_bool).unwrap_or(false);
-            let count = st.get("useCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+                .unwrap_or_else(|| row.get("name").and_then(Value::as_str).unwrap_or(&id).to_string());
+            let builtin = row.get("builtIn").and_then(Value::as_bool).unwrap_or(false);
+            let count = row.get("useCount").and_then(Value::as_u64).unwrap_or(0) as usize;
             Some((id, name, is_char, builtin, count, linked))
         })
         .collect();
