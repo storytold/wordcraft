@@ -49,6 +49,7 @@ fn edit_chords(keymap: Option<&Keymap>) -> [Option<Chord>; 7] {
 }
 
 /// The application and Edit menus, with `tr` the translation of an English string.
+#[cfg(test)]
 pub(super) fn layout(tr: &dyn Fn(&'static str) -> String) -> Layout {
     layout_with(tr, ALL_EDIT_ENABLED, &edit_chords(None))
 }
@@ -105,6 +106,36 @@ fn modal_rules() -> ModalRules {
     ModalRules::default().in_dialogs(["ui.quit"])
 }
 
+/// What a focused text field gets for an Edit menu command.
+#[derive(Debug, PartialEq)]
+enum FieldInput {
+    Event(egui::Event),
+    Paste,
+}
+
+/// The field input for an Edit menu command, by command id so it does not depend on the item's shortcut.
+fn field_input(id: &str) -> Option<FieldInput> {
+    let key = |key, modifiers| FieldInput::Event(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers });
+    Some(match id {
+        "edit.cut" => FieldInput::Event(egui::Event::Cut),
+        "edit.copy" => FieldInput::Event(egui::Event::Copy),
+        "edit.paste" => FieldInput::Paste,
+        "text.delete" => key(egui::Key::Delete, egui::Modifiers::NONE),
+        "edit.undo" => key(egui::Key::Z, egui::Modifiers::COMMAND),
+        "edit.redo" => key(egui::Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+        "select.all" => key(egui::Key::A, egui::Modifiers::COMMAND),
+        _ => return None,
+    })
+}
+
+fn send_to_field(ctx: &egui::Context, input: FieldInput) {
+    match input {
+        FieldInput::Event(event) => ctx.input_mut(|i| i.events.push(event)),
+        FieldInput::Paste => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+    }
+    ctx.request_repaint();
+}
+
 pub(super) fn install(ctx: &egui::Context, app: &WordApp) -> Option<NativeMenu> {
     let keymap = craft::ui::runtime::commands::keymap(ctx);
     let enabled = edit_enabled_mask(app, ctx.egui_wants_keyboard_input());
@@ -123,6 +154,13 @@ pub(super) fn update(menu: &mut NativeMenu, app: &mut WordApp, ctx: &egui::Conte
     let gate = |app: &mut WordApp| Gate::default().modal(app.dialog_host_mut().shows_modal()).text_editing(ctx.egui_wants_keyboard_input());
     menu.set_gate(gate(app));
     for command in menu.take_clicks(ctx) {
+        // Editing commands act on the focused text field, whatever shortcut the item shows.
+        if ctx.egui_wants_keyboard_input()
+            && let Some(input) = field_input(&command.id)
+        {
+            send_to_field(ctx, input);
+            continue;
+        }
         if let Err(error) = app.run(&command.id, command.params) {
             log::warn!("application menu: {error}");
         }
@@ -222,11 +260,25 @@ mod tests {
         let roles: Vec<_> = layout.bar.menus.iter().map(|m| m.role).collect();
         assert_eq!(roles, [MenuRole::App, MenuRole::Edit]);
         let edit = layout.bar.menus.iter().find(|m| m.role == MenuRole::Edit).unwrap();
-        let ids: Vec<_> = edit.children.iter().filter_map(|n| match n {
-            Node::Item(it) => Some(it.command.id.as_str()),
-            _ => None,
-        }).collect();
+        let ids: Vec<_> = edit
+            .children
+            .iter()
+            .filter_map(|n| match n {
+                Node::Item(it) => Some(it.command.id.as_str()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(ids, ["edit.undo", "edit.redo", "edit.cut", "edit.copy", "edit.paste", "text.delete", "select.all"]);
+    }
+
+    /// Editing commands go to a focused field by command id, also Delete and unbound shortcuts, and other commands do not.
+    #[test]
+    fn editing_commands_target_the_field_by_id() {
+        assert_eq!(field_input("edit.copy"), Some(FieldInput::Event(egui::Event::Copy)));
+        assert_eq!(field_input("edit.cut"), Some(FieldInput::Event(egui::Event::Cut)));
+        assert_eq!(field_input("edit.paste"), Some(FieldInput::Paste));
+        assert!(matches!(field_input("text.delete"), Some(FieldInput::Event(egui::Event::Key { key: egui::Key::Delete, .. }))));
+        assert_eq!(field_input("file.save"), None);
     }
 
     /// Edit › Cut and Copy follow selection state and dispatch clicks to `WordApp::run` (#7712).
@@ -256,7 +308,14 @@ mod tests {
         drop(bar);
 
         let dispatch = dispatch_cell.borrow().as_ref().unwrap().clone();
-        events.borrow_mut().push(dispatch.chosen(&copy_on.command, copy_on.shortcut.as_ref(), copy_on.layout_shortcut, false, Default::default(), None));
+        events.borrow_mut().push(dispatch.chosen(
+            &copy_on.command,
+            copy_on.shortcut.as_ref(),
+            copy_on.layout_shortcut,
+            false,
+            Default::default(),
+            None,
+        ));
         menu.poll(&ctx);
         assert_eq!(menu.take_clicks(&ctx), vec![CommandRef::new("edit.copy")]);
     }
