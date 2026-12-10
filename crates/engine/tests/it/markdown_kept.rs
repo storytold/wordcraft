@@ -212,6 +212,18 @@ fn a_line_that_only_starts_like_the_closing_one_at_the_end_of_the_head_does_not_
 }
 
 #[test]
+fn a_utf8_file_longer_than_the_view_takes_keeps_its_byte_order_mark() {
+    let front = "\u{FEFF}---\ntitle: Marked\n---\n";
+    let file = Scratch::new(format!("{front}\n{}", "A line of the long file.\n\n".repeat(2 * 1024 * 1024 / 20)));
+    let mut s = file.open();
+    caret_at(&mut s, "");
+    s.run("text.insert", &json!({"text": "Edited. "})).unwrap();
+    save(&mut s);
+    let written = file.read();
+    assert!(written.starts_with(front) && written.contains("Edited. "), "{:?}", written.chars().take(200).collect::<String>());
+}
+
+#[test]
 fn front_matter_longer_than_the_view_takes_is_kept_in_a_utf16_file() {
     let front = format!("---\nnotes: |\n{}---\n", "  A long line of notes for other tools.\n".repeat(2 * 1024 * 1024 / 60));
     let mut bytes = vec![0xFF, 0xFE];

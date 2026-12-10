@@ -133,15 +133,15 @@ fn front_matter_of(bytes: &[u8]) -> Option<String> {
 
 /// A Markdown file's `bytes`, which may be only its head, read as the file is: as the reader
 /// reads them (UTF-16 with or without a byte order mark, UTF-8, others), with a character a
-/// UTF-8 head cuts off left out.
+/// UTF-8 head cuts off left out. UTF-8 text keeps its byte order mark, which the front matter
+/// takes.
 fn head_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    if let Err(e) = std::str::from_utf8(bytes)
-        && e.error_len().is_none()
-        && let Some(text) = read_as_utf8(&bytes[..e.valid_up_to()])
-    {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    std::borrow::Cow::Owned(crate::io::decode_text(bytes))
+    let utf8 = match std::str::from_utf8(bytes) {
+        Ok(_) => read_as_utf8(bytes),
+        Err(e) if e.error_len().is_none() => read_as_utf8(&bytes[..e.valid_up_to()]),
+        Err(_) => None,
+    };
+    utf8.map_or_else(|| std::borrow::Cow::Owned(crate::io::decode_text(bytes)), std::borrow::Cow::Borrowed)
 }
 
 /// `bytes` as UTF-8 text, when the reader reads them so: valid UTF-8 that it doesn't take for
