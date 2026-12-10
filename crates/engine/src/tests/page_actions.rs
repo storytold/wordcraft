@@ -195,3 +195,19 @@ fn delete_page_on_a_last_page_that_starts_with_a_table_removes_the_page() {
     assert_eq!(texts(&mut s), ["Alpha"], "the break that made the page goes with it");
     assert!(!s.doc.body.iter().any(|b| matches!(&**b, Block::Table(_))));
 }
+
+#[test]
+fn page_actions_are_off_while_a_header_is_edited() {
+    let mut s = broken_pages(&["Alpha", "Bravo"]);
+    s.run("insert.editHeader", &json!({})).unwrap();
+    assert!(s.in_header_footer());
+    let body = s.doc.plain_text(StoryRef::Body);
+    for id in ["page.delete", "page.insertBlankAbove", "page.insertBlankBelow"] {
+        assert!(matches!(s.run(id, &json!({"page": 0})), Err(CmdError::Disabled(_))), "{id} is refused");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), body, "{id} leaves the main text alone");
+        assert!(s.in_header_footer(), "{id} leaves the caret in the header");
+    }
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    s.run("page.delete", &json!({"page": 0})).unwrap();
+    assert_ne!(s.doc.plain_text(StoryRef::Body), body, "back in the main text, the page goes");
+}

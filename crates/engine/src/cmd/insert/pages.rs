@@ -19,6 +19,12 @@ use crate::{CmdError, CmdResult, Selection, Session, p};
 /// The page break character.
 const BREAK: char = '\u{000C}';
 
+/// The page actions edit the main text, so they are off while a header or footer is being
+/// edited, as the page's context menu is.
+pub(super) fn in_body(s: &Session) -> Option<&'static str> {
+    s.in_header_footer().then_some("close the header or footer first: page actions edit the main text")
+}
+
 /// The `page` parameter: a page the layout has, or an error naming how many there are.
 fn page_param(s: &mut Session, v: &Value) -> Result<(usize, std::sync::Arc<DocLayout>), CmdError> {
     let page = p::u64(v, "page").ok_or_else(|| CmdError::Params("`page` (0-based) is required".into()))?;
