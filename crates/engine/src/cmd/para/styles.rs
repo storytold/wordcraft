@@ -439,6 +439,16 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     let para: Option<ParaProps> = v.get("para").map(|c| deserialize_strict("para", c)).transpose()?;
     let next = p::str(v, "next").map(str::to_string);
     let name = p::str(v, "name").map(str::to_string);
+    // A new name can't be another style's, nor, for a table style, Normal Table's (as in
+    // `table.modifyStyle`).
+    if let Some(n) = name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        if s.doc.styles.find(n).is_some_and(|x| x.id != id) {
+            return Err(CmdError::Failed(format!("a style named `{n}` already exists")));
+        }
+        if s.doc.styles.get(&id).is_some_and(|x| x.kind == StyleKind::Table) {
+            crate::cmd::table_style::check_normal_table_name(s, n, Some(&id))?;
+        }
+    }
     let d = &s.doc.styles.default_chr;
     let (eff_b, eff_b_cs, eff_i, eff_i_cs) =
         s.doc.styles.chain(&id).into_iter().fold((d.bold, d.bold_cs, d.italic, d.italic_cs), |(b, b_cs, i, i_cs), st| {
