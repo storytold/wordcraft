@@ -110,6 +110,25 @@ fn steps(h: &mut H) {
     crate::test_harness::frames(h, 6);
 }
 
+/// #8214: a size typed into the floating toolbar's Font Size box applies on Enter, just as it
+/// does in the ribbon box. Typing alone must not change the selection's size.
+#[test]
+fn typed_size_in_the_floating_toolbar_applies_on_enter() {
+    let mut h = bar_over("quick");
+    let before = format_state(&mut h).get("size").cloned();
+    let boxed = size_box(&h);
+    click_at(&mut h, boxed.center());
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    crate::test_harness::frames(&mut h, 2);
+    h.event(egui::Event::Text("20".into()));
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(format_state(&mut h).get("size").cloned(), before, "typing alone changes nothing");
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), Some(20.0));
+}
+
 fn click_at(h: &mut H, at: egui::Pos2) {
     h.event(egui::Event::PointerMoved(at));
     for pressed in [true, false] {
