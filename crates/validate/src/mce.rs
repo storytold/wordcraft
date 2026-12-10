@@ -805,16 +805,15 @@ impl<'a> MceProjector<'a> {
 
         let pre_open_level = self.reader.resolver_level().saturating_sub(1);
 
-        if !is_empty && self.open_depth >= self.max_depth {
-            self.budget_limit = Some(BudgetLimit::Depth);
-            return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
-        }
-        if let Err(err) = check_element_attributes(&element, self.reader.resolver()) {
-            self.abort_stream(pre_open_level);
-            return Err(err);
-        }
-
         if self.skip_depth > 0 {
+            if !is_empty && self.open_depth >= self.max_depth {
+                self.budget_limit = Some(BudgetLimit::Depth);
+                return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
+            }
+            if let Err(err) = check_element_attributes(&element, self.reader.resolver()) {
+                self.abort_stream(pre_open_level);
+                return Err(err);
+            }
             if !is_empty {
                 self.skip_depth += 1;
                 self.open_depth += 1;
@@ -824,9 +823,19 @@ impl<'a> MceProjector<'a> {
             return Ok(None);
         }
 
+        if !is_empty && self.open_depth >= self.max_depth {
+            self.budget_limit = Some(BudgetLimit::Depth);
+            return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
+        }
+
         let scope = self.snapshot();
         let parent_is_alt = self.frames.last().is_some_and(|f| f.kind == FrameKind::AlternateContent);
-        if !parent_is_alt && let Some(budget_step) = self.install_scope(&element, scope, pre_open_level)? {
+        if parent_is_alt {
+            if let Err(err) = check_alt_child_attributes(&element) {
+                self.abort_stream(pre_open_level);
+                return Err(err);
+            }
+        } else if let Some(budget_step) = self.install_scope(&element, scope, pre_open_level)? {
             return Ok(Some(budget_step));
         }
 
@@ -1264,7 +1273,7 @@ impl<'a> MceProjector<'a> {
     /// the projector's active delta stacks. `mc:MustUnderstand` is explicitly ignored per
     /// measured Windows Word behaviour (critic-probes M1/M2, 2026-12-05).
     fn push_scope_attrs(&mut self, element: &BytesStart<'_>) -> quick_xml::Result<Result<(), BudgetLimit>> {
-        for attr_res in element.attributes().with_checks(false) {
+        for attr_res in element.attributes() {
             let attr = attr_res?;
             if attr.key.as_namespace_binding().is_some() {
                 continue;
@@ -1402,9 +1411,23 @@ fn check_attribute_whitespace(raw: &[u8], attr: &quick_xml::events::attributes::
     Ok(())
 }
 
+/// Validate attribute syntax on a direct child of `mc:AlternateContent` (an `mc:Choice` or
+/// `mc:Fallback` wrapper) whose attributes are not otherwise iterated by `push_scope_attrs`:
+/// surface `quick-xml`'s own attribute-iterator errors only. The stricter whitespace and
+/// expanded-name checks in [`check_element_attributes`] apply to skipped subtrees only, so
+/// branch wrappers keep the projector's base behaviour whether or not they are selected.
+fn check_alt_child_attributes(element: &BytesStart<'_>) -> quick_xml::Result<()> {
+    for attr_res in element.attributes() {
+        attr_res?;
+    }
+    Ok(())
+}
+
 /// Validate attribute syntax, whitespace separation, and uniqueness (both raw QName and
-/// namespace-expanded `(uri, local)` for bound ordinary attributes) on every element
-/// processed by `MceProjector`, after its namespace bindings are applied to `resolver`.
+/// namespace-expanded `(uri, local)` for bound ordinary attributes) on an element inside a
+/// skipped subtree, after its namespace bindings are applied to `resolver`. Projected
+/// elements are not checked here: their attributes are iterated by `push_scope_attrs`
+/// exactly as before, preserving base error precedence (scope budget before duplicates).
 fn check_element_attributes(element: &BytesStart<'_>, resolver: &NamespaceResolver) -> quick_xml::Result<()> {
     observation_contract! {
         rules: "-";

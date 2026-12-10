@@ -1920,21 +1920,16 @@ fn projector_rejects_missing_whitespace_between_attributes() {
     assert_eq!(resolve_element(p_rej.resolver(), QName(b"p:x")).0, ResolveResult::Bound(Namespace(b"urn:outer")));
     assert!(matches!(p_rej.next_event().expect("fused eof"), ProjectedEvent::Event(Event::Eof)));
 
-    // Single quotes, empty attribute values, projected tags, and xmlns-followed-by-attr must all error.
+    // Single quotes and empty attribute values in skipped tags must all error. (Projected
+    // tags with adjacent attributes keep base behaviour; see
+    // `projector_projected_attribute_behaviour_matches_base`.)
     let single_quoted = format!(
         r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><x a='1'b='2'/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
     );
     let empty_val_adjacent = format!(
         r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><x a=""b="2"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
     );
-    let projected_adjacent = format!(r#"<w:p xmlns:w="{NS_W}" a="1"b="2"/>"#);
-    let xmlns_adjacent = format!(r#"<w:p xmlns:w="{NS_W}"xmlns:p="urn:a"/>"#);
-    for (label, xml) in [
-        ("single quoted skipped", single_quoted),
-        ("empty value skipped", empty_val_adjacent),
-        ("projected tag", projected_adjacent),
-        ("xmlns adjacent", xmlns_adjacent),
-    ] {
+    for (label, xml) in [("single quoted skipped", single_quoted), ("empty value skipped", empty_val_adjacent)] {
         assert!(project(&xml).is_err(), "{label} must reject missing whitespace between attributes");
     }
 
@@ -1970,8 +1965,10 @@ fn projector_rejects_duplicate_attributes_by_expanded_name() {
     assert_eq!(resolve_element(p_skip.resolver(), QName(b"outer:x")).0, ResolveResult::Bound(Namespace(b"urn:outer")));
     assert!(matches!(p_skip.next_event().expect("fused eof"), ProjectedEvent::Event(Event::Eof)));
 
-    // Additional same-URI duplicate shapes: 3+ prefixed attrs (HashMap path), trailing xmlns
-    // declarations after the attrs, inherited + local alias binding, and projected (non-skipped) tag.
+    // Additional same-URI duplicate shapes in skipped tags: 3+ prefixed attrs (HashMap
+    // path), trailing xmlns declarations after the attrs, and inherited + local alias
+    // binding. (A projected tag with the same shape keeps base behaviour; see
+    // `projector_projected_attribute_behaviour_matches_base`.)
     let skipped_third_dup = format!(
         r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><x xmlns:p="urn:a" xmlns:q="urn:a" p:other="0" p:id="1" q:id="2"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
     );
@@ -1981,12 +1978,10 @@ fn projector_rejects_duplicate_attributes_by_expanded_name() {
     let inherited_alias = format!(
         r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="urn:a"><mc:AlternateContent><mc:Choice Requires="mac"><x xmlns:q="urn:a" p:id="1" q:id="2"/></mc:Choice></mc:AlternateContent></w:p>"#
     );
-    let projected_same_uri = format!(r#"<w:p xmlns:w="{NS_W}" xmlns:p="urn:a" xmlns:q="urn:a" p:id="1" q:id="2"/>"#);
     for (label, xml) in [
         ("skipped 3+ attrs", skipped_third_dup),
         ("trailing xmlns", trailing_xmlns),
         ("inherited alias", inherited_alias),
-        ("projected tag", projected_same_uri),
     ] {
         let mut p = MceProjector::new(&xml);
         let mut saw_dup = false;
@@ -2016,5 +2011,46 @@ fn projector_rejects_duplicate_attributes_by_expanded_name() {
             Step::Empty(NS_W.to_string(), "ok".to_string()),
             Step::End(NS_W.to_string(), "p".to_string()),
         ]
+    );
+}
+
+#[test]
+fn projector_projected_attribute_behaviour_matches_base() {
+    // The whitespace-separation and expanded-name checks apply to skipped subtrees only.
+    // Projected elements keep base behaviour: adjacent attributes and expanded-name
+    // duplicates on a projected tag are emitted, not rejected. These shapes are also
+    // verified against the pre-round-3 base (27222f5e9), where they project identically.
+    let projected_adjacent = format!(r#"<w:p xmlns:w="{NS_W}" a="1"b="2"/>"#);
+    let projected_same_uri = format!(r#"<w:p xmlns:w="{NS_W}" xmlns:p="urn:a" xmlns:q="urn:a" p:id="1" q:id="2"/>"#);
+    for (label, xml) in [
+        ("projected adjacent attributes", projected_adjacent),
+        ("projected expanded-name duplicate", projected_same_uri),
+    ] {
+        assert_eq!(
+            project(&xml).unwrap_or_else(|err| panic!("{label} must project as at base: {err}")),
+            vec![Step::Empty(NS_W.to_string(), "p".to_string())],
+            "{label} must emit the projected element"
+        );
+    }
+
+    // Error precedence on projected elements is base order too: `push_scope_attrs`
+    // charges the scope budget while iterating attributes in document order, so a
+    // `mc:ProcessContent` budget exhaustion surfaces before a later duplicate attribute
+    // is even examined (the round-3 hoisted check reported the duplicate instead).
+    let mut rules = String::new();
+    for i in 1..=4_100 {
+        if i > 1 {
+            rules.push(' ');
+        }
+        rules.push_str("p:e");
+        rules.push_str(&i.to_string());
+    }
+    let budget_first = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:rules" mc:ProcessContent="{rules}" a="1" a="2"/>"#
+    );
+    assert_eq!(
+        project(&budget_first).expect("scope budget precedence"),
+        vec![Step::Budget("Scope")],
+        "projected ProcessContent budget exhaustion must precede duplicate-attribute errors"
     );
 }
