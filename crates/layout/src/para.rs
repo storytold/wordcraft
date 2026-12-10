@@ -60,7 +60,7 @@ pub struct ParaLayout {
     /// Fonts the shown text (and list label) asks for that aren't installed, each with a face
     /// it was drawn in instead: a substitute or a fallback face covering its characters.
     pub substituted: Vec<(String, FaceRef)>,
-    pub(crate) metric_notices: Vec<crate::substituted::MetricNotices>,
+    pub(crate) font_notices: Vec<crate::substituted::FontNotices>,
     pub styles: Vec<StyleRun>,
     pub glyphs: Vec<Glyph>,
     pub clusters: Vec<Cluster>,
