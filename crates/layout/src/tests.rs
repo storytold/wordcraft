@@ -5186,6 +5186,41 @@ fn consecutive_shaded_paragraphs_are_one_band() {
 }
 
 #[test]
+fn a_long_shaded_run_on_one_web_page_keeps_its_reading_order() {
+    // #10496 review: Web view's one page joins a long run of shaded paragraphs; a picture in front
+    // of the text, anchored in the middle of the run, is still read just after its anchor.
+    use wordcraft_doc::para::{Float, Wrap};
+    crate::test_fonts();
+    let n = 200;
+    let mut d = Document::from_text(&vec!["shaded"; n].join(
+        "
+",
+    ));
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(n - 1, 0), &|p| {
+        p.shading = Some(wordcraft_doc::Rgb(0xEE, 0xEE, 0xEE));
+        (p.space_before, p.space_after) = (Some(0.0), Some(0.0));
+    })
+    .unwrap();
+    let anchor = n / 2;
+    let f = Float { wrap: Wrap::InFrontOfText, x: 100.0, y: 4.0, ..Default::default() };
+    d.insert_object(&Pos::body(anchor, 0), rect_shape(50.0, 20.0, f), &Default::default()).unwrap();
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions { view: ViewMode::Web, web_width: 500.0, ..Default::default() });
+    assert_eq!(l.pages.len(), 1);
+    let page = &l.pages[0];
+    let fills = page.items.iter().filter(|i| matches!(i, Placed::Fill { .. })).count();
+    assert_eq!(fills, 1, "one band under the whole run");
+    // Every item keeps one place in reading order.
+    let mut ranks = page.reading.clone();
+    ranks.sort_unstable();
+    assert!(ranks.iter().copied().eq(0..page.items.len()), "{} ranks for {} items", page.reading.len(), page.items.len());
+    // The picture is drawn after the text but read right after its anchor's line.
+    let lines: Vec<usize> = page.items.iter().enumerate().filter(|(_, i)| matches!(i, Placed::Lines { .. })).map(|(k, _)| k).collect();
+    let shape = page.items.iter().position(|i| matches!(i, Placed::Shape { .. })).unwrap();
+    assert!(shape > lines[n - 1], "drawn over the text");
+    assert_eq!(page.reading[shape], page.reading[lines[anchor]] + 1, "read after its anchor");
+}
+
+#[test]
 fn side_borders_lie_beyond_their_distance_from_the_text() {
     // #5036: a thick border at no distance covered the first letter, in the shading's colour.
     let fill = wordcraft_doc::props::Rgb(0x4F, 0x81, 0xBD);

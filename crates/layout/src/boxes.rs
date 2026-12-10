@@ -959,7 +959,8 @@ pub(crate) fn push_para(
 /// which reaches down over it. Drawn as two, their anti-aliased edges would meet part way across a
 /// pixel row and leave a faint line. Only lines and border rules may come between the two; the
 /// items of a clip are joined among themselves. `reading` ([`crate::Page::reading`]) loses the
-/// entries of the fills taken out, keeping the order of the rest.
+/// entries of the fills taken out, keeping the order of the rest. The joined fills are marked
+/// and taken out together, so a long run of shaded paragraphs (Web view's one page) costs one pass.
 pub(crate) fn join_shading(items: &mut Vec<Placed>, reading: &mut Vec<usize>) {
     let shading = |items: &[Placed], k: usize| match (items.get(k), items.get(k + 1)) {
         (Some(Placed::Fill { rect, color }), Some(Placed::Lines { para, .. })) if para.rp.shading == Some(*color) => Some((*rect, *color)),
@@ -968,6 +969,7 @@ pub(crate) fn join_shading(items: &mut Vec<Placed>, reading: &mut Vec<usize>) {
     let near = |a: f32, b: f32| (a - b).abs() < 0.01;
     // The paragraph shading that the next one may join.
     let mut open: Option<usize> = None;
+    let mut gone = vec![false; items.len()];
     let mut k = 0;
     while k < items.len() {
         if let Some((rect, color)) = shading(items, k) {
@@ -979,11 +981,10 @@ pub(crate) fn join_shading(items: &mut Vec<Placed>, reading: &mut Vec<usize>) {
                 && near(above.bottom(), rect.y)
             {
                 *above = Rect::new(above.x, above.y, above.w, rect.bottom() - above.y);
-                items.remove(k);
-                if k < reading.len() {
-                    let gone = reading.remove(k);
-                    reading.iter_mut().filter(|r| **r > gone).for_each(|r| *r -= 1);
+                if let Some(g) = gone.get_mut(k) {
+                    *g = true;
                 }
+                k += 1;
                 continue;
             }
             open = Some(k);
@@ -999,6 +1000,17 @@ pub(crate) fn join_shading(items: &mut Vec<Placed>, reading: &mut Vec<usize>) {
         }
         k += 1;
     }
+    if !gone.contains(&true) {
+        return;
+    }
+    // The reading places of the fills taken out, in order: each one left moves up past those below it.
+    let mut out: Vec<usize> = reading.iter().zip(&gone).filter(|(_, g)| **g).map(|(r, _)| *r).collect();
+    out.sort_unstable();
+    let mut keep = gone.iter().map(|g| !g);
+    reading.retain(|_| keep.next().unwrap_or(true));
+    reading.iter_mut().for_each(|r| *r = r.saturating_sub(out.partition_point(|o| o < r)));
+    let mut keep = gone.iter().map(|g| !g);
+    items.retain(|_| keep.next().unwrap_or(true));
 }
 
 /// The visible lines of a border box with corners `(x0, y0)` and `(x1, y1)` (`[top, bottom, left,
