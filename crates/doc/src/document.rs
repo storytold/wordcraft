@@ -5,6 +5,7 @@ use super::parts::{MAX_LINKED_BOXES, NoteSeparators, Part, PartKind, PermRange, 
 use super::position::{Path, Pos, StoryRef};
 use super::settings::{CoreProps, CustomProp, Settings};
 use super::text_walk::{TextMode, notes_and_boxes, story_word_count_of, text_of, walk};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::{BTreeMap, CharProps, Document, InlineObject, Paragraph, SectionProps, StyleSheet, Table, edit, numbering, para, section};
@@ -492,15 +493,54 @@ impl Document {
     /// The same reading order and note/header reachability as [`Self::shown_stories`], with a
     /// caller-provided list of text boxes to follow at each encountered drawing.
     pub fn shown_stories_with_text_boxes(&self, mut text_boxes: impl FnMut(&InlineObject) -> Vec<u32>) -> Vec<StoryRef> {
-        let followers: std::collections::BTreeSet<u32> = self.text_box_chains().into_iter().flat_map(|c| c.into_iter().skip(1)).collect();
+        let followers = self.text_box_followers();
         let mut follow = |o: &InlineObject| match o {
             InlineObject::NoteRef { .. } => notes_and_boxes(o),
             _ => text_boxes(o).into_iter().filter(|id| !followers.contains(id)).map(|id| (id, &[PartKind::TextBox][..])).collect(),
         };
         let mut out = self.reachable(vec![StoryRef::Body], &mut follow);
         let mut seen: std::collections::BTreeSet<StoryRef> = out.iter().copied().collect();
+        for st in self.reachable(self.active_header_footer_roots(), &mut follow) {
+            if seen.insert(st) {
+                out.push(st);
+            }
+        }
+        out
+    }
+
+    /// Active headers and footers in reading order, each followed by its visible text box
+    /// stories in discovery order. Inherited roots and shared box stories are returned once.
+    pub fn header_footer_stories_with_visible_text_boxes(&self) -> Vec<(StoryRef, Vec<StoryRef>)> {
+        let followers = self.text_box_followers();
+        let mut seen = BTreeSet::new();
+        self.active_header_footer_roots()
+            .into_iter()
+            .map(|root| {
+                let mut stories = vec![root];
+                self.extend_reachable(&mut stories, &mut seen, |p, found| {
+                    let mut runs = p.run_ranges().map(|(range, props)| (range.end, props)).peekable();
+                    for (off, object) in p.objects_with_offsets() {
+                        while runs.next_if(|(end, _)| *end <= off).is_some() {}
+                        let props = runs.peek().map_or(&p.mark, |(_, props)| *props);
+                        if props.del.is_none() && !self.styles.resolve_char(p.props.style.as_deref(), props).hidden {
+                            found.extend(
+                                object.visible_text_boxes().into_iter().filter(|id| !followers.contains(id)).map(|id| (id, &[PartKind::TextBox][..])),
+                            );
+                        }
+                    }
+                });
+                (root, stories.split_off(1))
+            })
+            .collect()
+    }
+
+    fn text_box_followers(&self) -> BTreeSet<u32> {
+        self.text_box_chains().into_iter().flat_map(|chain| chain.into_iter().skip(1)).collect()
+    }
+
+    fn active_header_footer_roots(&self) -> Vec<StoryRef> {
         let mut roots = Vec::new();
-        let mut root_seen = std::collections::BTreeSet::new();
+        let mut root_seen = BTreeSet::new();
         let (mut headers, mut footers) = (section::HeaderSet::default(), section::HeaderSet::default());
         for (_, sec) in self.sections() {
             // Unset versions are inherited from the previous section.
@@ -519,12 +559,7 @@ impl Document {
                 }
             }
         }
-        for st in self.reachable(roots, &mut follow) {
-            if seen.insert(st) {
-                out.push(st);
-            }
-        }
-        out
+        roots
     }
 
     /// Drop the text box stories no box shows any more (a deleted or cut box's text), nested
@@ -692,15 +727,23 @@ impl Document {
     /// part kinds that count), transitively, in the order found.
     fn reachable(&self, roots: Vec<StoryRef>, follow: &mut dyn FnMut(&InlineObject) -> Vec<(u32, &'static [PartKind])>) -> Vec<StoryRef> {
         let mut out = roots;
-        let mut seen: std::collections::BTreeSet<StoryRef> = out.iter().copied().collect();
+        let mut seen = out.iter().copied().collect();
+        self.extend_reachable(&mut out, &mut seen, |p, found| found.extend(p.objects.iter().flat_map(&mut *follow)));
+        out
+    }
+
+    fn extend_reachable(
+        &self,
+        out: &mut Vec<StoryRef>,
+        seen: &mut BTreeSet<StoryRef>,
+        mut follow: impl FnMut(&Paragraph, &mut Vec<(u32, &'static [PartKind])>),
+    ) {
         let mut i = 0;
         while let Some(s) = out.get(i).copied() {
             i += 1;
             let mut found = Vec::new();
             for b in self.story(s).into_iter().flatten() {
-                edit::each_para(b, 0, &mut |p| {
-                    found.extend(p.objects.iter().flat_map(&mut *follow));
-                });
+                edit::each_para(b, 0, &mut |p| follow(p, &mut found));
             }
             for (id, kinds) in found {
                 if self.parts.get(&id).is_some_and(|p| kinds.contains(&p.kind)) && seen.insert(StoryRef::Part(id)) {
@@ -708,7 +751,6 @@ impl Document {
                 }
             }
         }
-        out
     }
 
     /// A drawing id no shape uses yet (for gluing a connector to a shape that has none).

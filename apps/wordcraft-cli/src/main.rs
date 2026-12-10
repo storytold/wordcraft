@@ -30,7 +30,7 @@ USAGE:
                                               if a character can't be drawn or a picture is missing or
                                               undecodable; the report is on stderr, with one JSON line
   wordcraft-cli info <file>                   pages, words, paragraphs, properties (JSON)
-  wordcraft-cli text <file> [--include-stories]  plain text; include headers in use, footers in use, and comments with markers
+  wordcraft-cli text <file> [--include-stories]  plain text; include active headers and footers, their text boxes, and comments with markers
   wordcraft-cli inspect <file>                document structure (JSON)
   wordcraft-cli render <file> <out.png> [--page N] [--scale S] [--strict]
                                               --strict writes nothing and exits 3 if a character on the
@@ -230,14 +230,19 @@ fn listed_text(doc: &Document) -> Result<String, String> {
 
 fn text_with_stories(doc: &Document, body: &str) -> String {
     let mut output = format!("[body]\n{body}");
-    for story in doc.shown_stories() {
+    for (story, boxes) in doc.header_footer_stories_with_visible_text_boxes() {
         let StoryRef::Part(id) = story else { continue };
-        let kind = match doc.parts.get(&id).map(|part| part.kind) {
-            Some(PartKind::Header) => "header",
-            Some(PartKind::Footer) => "footer",
+        let (kind, box_kind) = match doc.parts.get(&id).map(|part| part.kind) {
+            Some(PartKind::Header) => ("header", "header-text-box"),
+            Some(PartKind::Footer) => ("footer", "footer-text-box"),
             _ => continue,
         };
         append_story(&mut output, kind, id, &doc.final_text(story));
+        for story in boxes {
+            if let StoryRef::Part(id) = story {
+                append_story(&mut output, box_kind, id, &doc.final_text(story));
+            }
+        }
     }
     for (&id, comment) in &doc.comments {
         if doc.parts.get(&comment.part).is_some_and(|part| part.kind == PartKind::Comment) {
