@@ -899,9 +899,6 @@ mod numbering_tests {
         s.run("caret.docEnd", &json!({})).unwrap();
         let r = s.run("edit.pasteSpecial", &json!({"as": "formatted"})).unwrap();
         assert_eq!(r["pastedAs"], "formatted");
-        assert!(
-            s.doc.styles.styles.iter().any(|st| st.id == "CustomPaste"),
-            "formatted paste across documents must import the source style"
-        );
+        assert!(s.doc.styles.styles.iter().any(|st| st.id == "CustomPaste"), "formatted paste across documents must import the source style");
     }
 }

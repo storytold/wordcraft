@@ -479,9 +479,7 @@ pub(super) fn cover_page(s: &mut Session, v: &Value) -> CmdResult {
 /// margin need), unless a paragraph in it has a drop cap for None to take away.
 pub(super) fn drop_cap_off(s: &Session) -> Option<&'static str> {
     let why = drop_cap_selection_off(s)?;
-    let has_cap = crate::cmd::selected_positions(s)
-        .iter()
-        .any(|at| s.doc.para(at.story, &at.path).is_some_and(|p| p.props.drop_cap.is_some()));
+    let has_cap = crate::cmd::selected_positions(s).iter().any(|at| s.doc.para(at.story, &at.path).is_some_and(|p| p.props.drop_cap.is_some()));
     (!has_cap).then_some(why)
 }
 

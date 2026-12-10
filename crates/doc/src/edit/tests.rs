@@ -1578,11 +1578,7 @@ fn partial_heading_text_pastes_inline_without_a_paragraph_mark() {
     let mut d = doc(&["leftright"]);
     d.insert_fragment(&Pos::body(0, 4), &frag).unwrap();
     assert_eq!(d.plain_text(StoryRef::Body), "leftBetaright");
-    assert_eq!(
-        d.para(StoryRef::Body, &Path::top(0)).unwrap().props.style.as_deref(),
-        None,
-        "the destination paragraph keeps its own style"
-    );
+    assert_eq!(d.para(StoryRef::Body, &Path::top(0)).unwrap().props.style.as_deref(), None, "the destination paragraph keeps its own style");
 }
 
 /// A heading copied from its start through the paragraph mark remains a structural paste.
@@ -1605,10 +1601,7 @@ fn heading_fragment_ending_in_a_table_returns_a_paragraph_position() {
     let mut src = doc(&["Heading"]);
     src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
     let frag = Fragment {
-        blocks: vec![
-            Block::Para(src.para(StoryRef::Body, &Path::top(0)).unwrap().clone()),
-            Block::Table(Table::new(1, 1, 100.0)),
-        ],
+        blocks: vec![Block::Para(src.para(StoryRef::Body, &Path::top(0)).unwrap().clone()), Block::Table(Table::new(1, 1, 100.0))],
         includes_paragraph_boundary: true,
         ..Default::default()
     };
@@ -1740,10 +1733,7 @@ fn tracked_heading_table_paste_at_start_keeps_the_original_mark_untracked() {
     let mut src = doc(&["Heading"]);
     src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
     let frag = Fragment {
-        blocks: vec![
-            Block::Para(src.para(StoryRef::Body, &Path::top(0)).unwrap().clone()),
-            Block::Table(Table::new(1, 1, 100.0)),
-        ],
+        blocks: vec![Block::Para(src.para(StoryRef::Body, &Path::top(0)).unwrap().clone()), Block::Table(Table::new(1, 1, 100.0))],
         includes_paragraph_boundary: true,
         ..Default::default()
     };
@@ -1775,11 +1765,8 @@ fn structural_break_bounds_use_fitted_blocks_for_a_too_deep_table() {
     heading.props.style = Some("Heading2".into());
     let mut table = Table::new(1, 1, 100.0);
     table.rows[0].cells[0].blocks.push(Arc::new(Block::Para(heading)));
-    let mut frag = Fragment {
-        blocks: vec![Block::Para(crate::Paragraph::new()), Block::Table(table)],
-        includes_paragraph_boundary: true,
-        ..Default::default()
-    };
+    let mut frag =
+        Fragment { blocks: vec![Block::Para(crate::Paragraph::new()), Block::Table(table)], includes_paragraph_boundary: true, ..Default::default() };
     frag.trailing_endpoint_is_placeholder = true;
 
     // Raw blocks still see the heading inside the table, so the raw classification is structural.
@@ -1789,8 +1776,7 @@ fn structural_break_bounds_use_fitted_blocks_for_a_too_deep_table() {
     // placeholder and is excluded. The insertion path and the break-bounds path must agree.
     let deep = Pos { story: StoryRef::Body, path: Path(vec![0; MAX_TABLE_DEPTH * 3 + 1]), off: 0 };
     let fitted = super::fitted_fragment_blocks(&frag, &deep);
-    assert!(!super::structural_heading(&d, &fitted, frag.trailing_endpoint_is_placeholder),
-        "fitted endpoint placeholder must not be structural");
+    assert!(!super::structural_heading(&d, &fitted, frag.trailing_endpoint_is_placeholder), "fitted endpoint placeholder must not be structural");
 }
 
 /// An empty heading copied as the endpoint of a normal range carries the paragraph break for an

@@ -285,8 +285,7 @@ pub fn remove_empty_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc:
     // block is a table, so `join_next_para` cannot help. Removing it is safe only when a paragraph
     // precedes it: removing one between two tables would make the tables adjacent.
     let idx = path.last();
-    let before_is_para = idx > 0
-        && matches!(s.doc.block(story, &path.with_last(idx - 1)), Some(wordcraft_doc::Block::Para(_)));
+    let before_is_para = idx > 0 && matches!(s.doc.block(story, &path.with_last(idx - 1)), Some(wordcraft_doc::Block::Para(_)));
     let after_is_table = matches!(s.doc.block(story, &path.with_last(idx + 1)), Some(wordcraft_doc::Block::Table(_)));
     if before_is_para && after_is_table {
         s.doc.remove_block(story, path)?;

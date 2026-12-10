@@ -442,9 +442,7 @@ impl ClipHistory {
         // Copying the same thing again doesn't add a second item, but the same text with a
         // different source stylesheet or numbering is a different formatting choice and must
         // stay in the history so the item matches the live clipboard.
-        if self.items.first().is_some_and(|i| {
-            i.text == text && i.fragment == *f && *i.styles == *styles && *i.numbering == *numbering
-        }) {
+        if self.items.first().is_some_and(|i| i.text == text && i.fragment == *f && *i.styles == *styles && *i.numbering == *numbering) {
             return;
         }
         self.items.insert(0, ClipItem { fragment: f.clone(), styles, numbering, text: text.to_string(), bytes });
@@ -1129,11 +1127,7 @@ mod clip_history_tests {
     #[test]
     fn history_keeps_same_text_with_different_source_definitions() {
         let mut h = ClipHistory::default();
-        let frag = Fragment::new(
-            vec![wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::new())],
-            Default::default(),
-            Default::default(),
-        );
+        let frag = Fragment::new(vec![wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::new())], Default::default(), Default::default());
         let styles = Arc::new(StyleSheet::default());
         let a = Arc::new(Numbering::default());
         let mut alt = Numbering::default();
