@@ -229,6 +229,43 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
         }
     };
     app.clipboard_published = offer_or_copy_text(ctx, &items, s("text"));
+    if let Some(set) = &app.services.set_primary_text {
+        let _ = set(s("text"));
+    }
+}
+
+/// Last document selection published to the primary selection (#6473).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SharedSelection {
+    pub doc: u64,
+    pub rev: u64,
+    pub range: (wordcraft_doc::Pos, wordcraft_doc::Pos),
+}
+
+/// Publish the current non-empty selection to the primary selection once it settles (#6473).
+pub(crate) fn share_selection(app: &mut WordApp, ctx: &egui::Context) {
+    if ctx.input(|i| i.pointer.any_down()) {
+        return;
+    }
+    if app.session.sel.is_collapsed() {
+        app.shared_selection = None;
+        return;
+    }
+    let Some(set) = &app.services.set_primary_text else {
+        return;
+    };
+    let doc = app.session.document_id();
+    let rev = app.session.rev();
+    let range = app.session.sel.ordered();
+    if app.shared_selection.as_ref().is_some_and(|s| s.doc == doc && s.rev == rev && s.range == range) {
+        return;
+    }
+    app.shared_selection = Some(SharedSelection { doc, rev, range });
+    let text = app.session.selected_text();
+    if text.is_empty() || text.len() > MAX_PASTE_BYTES {
+        return;
+    }
+    let _ = set(&text);
 }
 
 /// RGBA8 pixels as an egui image, refused when the length doesn't match the size.
@@ -423,6 +460,47 @@ mod tests {
     fn first_para(a: &WordApp) -> String {
         let focus = a.session.sel.focus.clone();
         a.session.doc.para_at(&focus).map(|p| p.text.clone()).unwrap_or_default()
+    }
+
+    /// #6473: selecting text publishes it to the primary selection without copying, avoids
+    /// redundant writes while unchanged, and republishes on new selections, collapse+reselect,
+    /// or edits under the same range.
+    #[test]
+    fn selection_publishes_to_primary_without_copy() {
+        let primary = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let mut a = app_holding(&[]);
+        a.services.set_primary_text = Some(Box::new({
+            let s = primary.clone();
+            move |t: &str| {
+                s.borrow_mut().push(t.to_string());
+                true
+            }
+        }));
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+
+        share_selection(&mut a, &ctx);
+        assert!(primary.borrow().is_empty(), "collapsed selection publishes nothing");
+
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy"]);
+
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 1, "unchanged selection is not republished");
+
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 11}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().last().map(String::as_str), Some("world"));
+
+        a.run("select.collapse", json!({})).unwrap();
+        share_selection(&mut a, &ctx);
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 11}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 3, "collapse resets deduplication");
+
+        a.run("edit.copy", json!({})).unwrap();
+        assert_eq!(primary.borrow().len(), 4, "copy also publishes to primary");
     }
 
     /// Which flavours each paste command sends: HTML formatting for Paste and Merge Formatting,
