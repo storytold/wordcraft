@@ -140,12 +140,13 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     if let Some(rtf) = read_markup(&clip, RTF) {
         o.insert("rtf".into(), Value::String(rtf));
     }
+    let merge_bitmap = id == "edit.pasteMerge" && !explicit && !owned;
+    if (ordinary || merge_bitmap) && o.get("text").is_none() && o.get("html").is_none() && !o.contains_key("rtf") {
+        return paste_picture::paste(app, true).map_or(PasteFill::Continue, PasteFill::Handled);
+    }
     if ordinary {
         let text = o.get("text").and_then(Value::as_str);
         let html = o.get("html").and_then(Value::as_str);
-        if text.is_none() && html.is_none() && !o.contains_key("rtf") {
-            return paste_picture::paste(app, true).map_or(PasteFill::Continue, PasteFill::Handled);
-        }
         if text.is_none()
             && app.session.math.is_none()
             && let Some(r) = paste_picture::paste(app, false)
@@ -412,8 +413,10 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{app_holding, rgba8};
     use super::*;
+    use crate::Services;
     use craft::platform::clipboard::{Flavor, TEXT};
     use serde_json::json;
+    use wordcraft_engine::Session;
 
     fn bold_at(a: &WordApp, off: usize) -> bool {
         let focus = a.session.sel.focus.clone();
@@ -550,6 +553,83 @@ mod tests {
         assert!(String::from_utf8_lossy(&html.data).contains("<img src=\"data:image/png;base64,"));
     }
 
+    #[derive(Clone, Default)]
+    struct SharedMemoryClipboard(std::sync::Arc<std::sync::Mutex<craft::platform::clipboard::MemoryClipboard>>);
+
+    impl craft::platform::clipboard::ClipboardBackend for SharedMemoryClipboard {
+        fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+            self.0.lock().unwrap().write(flavors)
+        }
+
+        fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
+            self.0.lock().unwrap().read(mimes, limit)
+        }
+
+        fn read_image(&mut self, limit: u64) -> Result<Option<craft::platform::clipboard::ClipboardImage>, ClipboardError> {
+            self.0.lock().unwrap().read_image(limit)
+        }
+
+        fn read_files(&mut self, limit: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+            self.0.lock().unwrap().read_files(limit)
+        }
+
+        fn has(&mut self, mimes: &[&str]) -> bool {
+            self.0.lock().unwrap().has(mimes)
+        }
+
+        fn formats(&mut self) -> Vec<String> {
+            self.0.lock().unwrap().formats()
+        }
+    }
+
+    fn app_with_shared_clipboard(shared: SharedMemoryClipboard) -> WordApp {
+        let clipboard = craft::platform::clipboard::Clipboard::new(shared);
+        let ctx = egui::Context::default();
+        craft::ui::install(&ctx, crate::test_harness::install_spec().clipboard(clipboard)).unwrap();
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        a.ctx = Some(ctx);
+        a
+    }
+
+    /// A copied picture whose HTML payload exceeds [`MAX_PASTE_BYTES`] still pastes into another
+    /// document via the system clipboard's image flavor (#3263).
+    #[test]
+    fn large_copied_picture_pastes_into_another_document_via_clipboard_image() {
+        let shared = SharedMemoryClipboard::default();
+        let mut source = app_with_shared_clipboard(shared.clone());
+        let png = paste_picture::png_from_rgba(4, 3, vec![200; 48]).unwrap();
+        source.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png)})).unwrap();
+        source.run("select.all", json!({})).unwrap();
+        let ctx = source.ctx.clone().unwrap();
+        let r = source.run("edit.copy", json!({})).unwrap();
+        put_result(&mut source, &ctx, &r);
+
+        // Cross-window paste works directly from the copied clipboard image.
+        let mut target = app_with_shared_clipboard(shared.clone());
+        target.run("edit.paste", json!({})).unwrap();
+        assert_eq!(target.session.doc.media.len(), 1);
+        let media = target.session.doc.media.values().next().unwrap();
+        assert_eq!(wordcraft_render::image_size(media), Some((4, 3)));
+
+        // Even when the clipboard's HTML flavor exceeds MAX_PASTE_BYTES (16 MiB), Paste,
+        // Merge Formatting, and Paste Special fall back to the clipboard's image flavor.
+        let oversized_html = format!("<img src=\"data:image/png;base64,{}\">", "A".repeat(MAX_PASTE_BYTES + 64));
+        let mut large_target = app_holding(&[rgba8(4, 3, 200), Flavor::new(HTML, oversized_html.into_bytes())]);
+        large_target.run("edit.paste", json!({})).unwrap();
+        assert_eq!(large_target.session.doc.media.len(), 1);
+
+        let mut merge_target =
+            app_holding(&[rgba8(4, 3, 200), Flavor::new(HTML, format!("<p>{}</p>", "x".repeat(MAX_PASTE_BYTES + 64)).into_bytes())]);
+        merge_target.run("edit.pasteMerge", json!({})).unwrap();
+        assert_eq!(merge_target.session.doc.media.len(), 1);
+
+        let mut special_target =
+            app_holding(&[rgba8(4, 3, 200), Flavor::new(HTML, format!("<p>{}</p>", "y".repeat(MAX_PASTE_BYTES + 64)).into_bytes())]);
+        let r = special_target.run("edit.pasteSpecial", json!({"as": "picture"})).unwrap();
+        assert_eq!(r["pastedAs"], "picture");
+        assert_eq!(special_target.session.doc.media.len(), 1);
+    }
+
     /// After our own copy the paste keeps the fragment, not the clipboard's bitmap.
     #[test]
     fn pasting_own_image_uses_private_clipboard_fragment() {
@@ -638,7 +718,7 @@ mod tests {
         let clipboard = craft::platform::clipboard::Clipboard::new(WriteErrorClipboard(error));
         let ctx = egui::Context::default();
         craft::ui::install(&ctx, crate::test_harness::install_spec().clipboard(clipboard)).unwrap();
-        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
         a.ctx = Some(ctx);
         a
     }
