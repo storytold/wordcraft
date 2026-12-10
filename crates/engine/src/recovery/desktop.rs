@@ -2,7 +2,7 @@ use super::RecoveryInfo;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -112,11 +112,12 @@ fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
     if !meta.is_file() || meta.len() > MAX_BYTES {
         return Err("not a regular recovery file, or it exceeds 256 MiB".into());
     }
-    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("not a regular recovery file".into());
     }
-    let s: Snapshot = serde_json::from_reader(BufReader::new(file.take(MAX_BYTES + 1))).map_err(|e| e.to_string())?;
+    // Snapshot wraps Document one JSON level deeper than a native `.json` file.
+    let s: Snapshot = crate::io::read_json_file_bounded(&mut file, MAX_BYTES, crate::io::NATIVE_MAX_DEPTH + 1)?;
     if s.version != 1 || !id_ok(&s.info.id) {
         return Err("unsupported recovery file".into());
     }
