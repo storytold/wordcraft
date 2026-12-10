@@ -3509,7 +3509,13 @@ fn language_document_scope_is_refused_under_protection() {
 #[test]
 fn compare_word_diff_put_del_preserves_existing_deletion_author() {
     let mut orig = Document::from_text("keep gone changed");
-    orig.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Delete, author: "Alice".into(), date: "2026-11-11T00:00:00Z".into(), move_name: None, date_utc: None });
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Delete,
+        author: "Alice".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
     if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
         let _ = p.format(5, 10, &|c| c.del = Some(0));
     }
