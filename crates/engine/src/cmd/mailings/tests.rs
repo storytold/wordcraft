@@ -202,6 +202,19 @@ fn merge_field_types_ignore_case() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Alpha\nBeta (b)");
 }
 
+#[test]
+fn check_errors_includes_conditions_but_not_quoted_field_names() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "First Name\nAna"})).unwrap();
+    for (rule, field) in [("IF", "City"), ("SKIPIF", "Skip"), ("NEXTIF", "Batch"), ("IF", "City"), ("IF", "First_Name")] {
+        s.run("mailings.rules", &json!({"rule": rule, "field": field, "value": "yes"})).unwrap();
+    }
+    s.run("insert.field", &json!({"instr": r#"IF { PAGE } = "1" "MERGEFIELD" "other""#})).unwrap();
+    let report = s.run("mailings.checkErrors", &json!({})).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["unknownFields"], json!(["City", "Skip", "Batch"]));
+}
+
 /// A merge field's capitalization switch (`\* Upper`, `\* Lower`, `\* Caps`, `\* FirstCap`)
 /// applies to the record's value in Preview Results and Finish & Merge.
 #[test]
