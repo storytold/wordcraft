@@ -3010,7 +3010,7 @@ fn web_overlapping_saves_hold_the_replacement() {
 
 /// Two Saves of the same text, the second before the first is answered: when both fail the
 /// document is still unsaved, whichever answer comes first. When one of them writes the file,
-/// it is saved (#8349 review).
+/// it is saved, whichever answer comes first (#8349 review).
 #[test]
 fn web_two_saves_in_the_picker_that_fail_leave_the_document_unsaved() {
     for first_answered in [true, false] {
@@ -3028,17 +3028,46 @@ fn web_two_saves_in_the_picker_that_fail_leave_the_document_unsaved() {
         assert!(a.document_unsaved());
     }
     for written in [0, 1] {
-        let (mut a, saves) = web_picker_app();
-        a.execute("file.save", json!({})).unwrap();
-        let first = saves.last();
-        a.execute("file.save", json!({})).unwrap();
-        let tickets = [first, saves.last()];
-        saves.finish(tickets[written], Ended::Saved);
-        a.settle_saves();
-        saves.finish(tickets[1 - written], Ended::Failed("the disk is full".into()));
-        a.settle_saves();
-        assert!(!a.session.dirty, "save {written} wrote the file");
+        for write_answered_first in [true, false] {
+            let (mut a, saves) = web_picker_app();
+            a.execute("file.save", json!({})).unwrap();
+            let first = saves.last();
+            a.execute("file.save", json!({})).unwrap();
+            let tickets = [first, saves.last()];
+            let answers = [(tickets[written], Ended::Saved), (tickets[1 - written], Ended::Failed("the disk is full".into()))];
+            let order = if write_answered_first { [0, 1] } else { [1, 0] };
+            for i in order {
+                saves.finish(answers[i].0, answers[i].1.clone());
+                a.settle_saves();
+            }
+            assert!(!a.session.dirty, "save {written} wrote the file, answered first: {write_answered_first}");
+            assert!(!a.document_unsaved());
+        }
     }
+}
+
+/// Text typed in Markdown Source after a Save wrote the file is in no file: a failed earlier
+/// Save of the same text doesn't mark it saved (#8349 review).
+#[test]
+fn web_failed_save_keeps_markdown_source_text_typed_since_unsaved() {
+    let (mut a, saves) = web_picker_app();
+    a.session.path = Some("notes.md".into());
+    a.run("view.markdownSource", json!({})).unwrap();
+    a.execute("file.save", json!({})).unwrap();
+    let first = saves.last();
+    a.execute("file.save", json!({})).unwrap();
+    saves.finish(saves.last(), Ended::Saved);
+    a.settle_saves();
+    assert!(!a.session.dirty);
+    // Typing in the pane, as `md_source::show` takes it: the text waits to be applied.
+    let src = a.session.md_source.as_mut().unwrap();
+    src.text.push_str(" Typed after the save");
+    assert!(src.is_pending());
+    a.session.dirty = true;
+    saves.finish(first, Ended::Failed("the disk is full".into()));
+    a.settle_saves();
+    assert!(a.session.dirty, "the typed text is in no file");
+    assert!(a.document_unsaved());
 }
 
 /// #1315 review: edited while the picker was open, then the save ends: those edits aren't

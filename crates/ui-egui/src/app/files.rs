@@ -432,7 +432,8 @@ impl WordApp {
                 && let Some(undo) = save.undo_stamp.take()
             {
                 undo(&mut self.session);
-                self.session.dirty = save.dirty_before;
+                // Text typed in Markdown Source since sets `dirty` without a new revision: it isn't saved.
+                self.session.dirty = save.dirty_before || self.session.md_source.as_ref().is_some_and(|src| src.is_pending());
                 undone = true;
             }
             // A download the browser accepted is a finished save too: the page holds no file of it.
@@ -442,6 +443,13 @@ impl WordApp {
                 if save.marked_saved {
                     for other in self.saves_in_flight.iter_mut().filter(|s| s.document == save.document && s.rev == save.rev) {
                         other.dirty_before = false;
+                    }
+                    // An earlier save of the same text that failed put `dirty` back: this one wrote it.
+                    if save.document == current
+                        && save.rev == self.session.rev()
+                        && !self.session.md_source.as_ref().is_some_and(|src| src.is_pending())
+                    {
+                        self.session.dirty = false;
                     }
                 }
                 // The page now holds the document as that file (a hosted Save As or first Save, S-L159):
