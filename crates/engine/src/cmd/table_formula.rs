@@ -1318,14 +1318,8 @@ mod tests {
             let start = Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), OBJ.len_utf8());
             let props = CharProps { style: Some("PolishOperand".into()), ..Default::default() };
             let end = if use_field {
-                let field = InlineObject::Field {
-                    instr: "=7/2".into(),
-                    result: "3,50".into(),
-                    locked: true,
-                    dirty: false,
-                    code: false,
-                    form: String::new(),
-                };
+                let field =
+                    InlineObject::Field { instr: "=7/2".into(), result: "3,50".into(), locked: true, dirty: false, code: false, form: String::new() };
                 doc.insert_object(&start, field, &props).unwrap()
             } else {
                 let end = Pos { off: start.off + text.len(), ..start.clone() };
