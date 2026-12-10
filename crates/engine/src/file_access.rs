@@ -220,23 +220,54 @@ fn resolve(path: &str) -> Result<PathBuf, String> {
     resolve_absolute(path, &absolute)
 }
 
+/// Whether `before` and `after` refer to the same filesystem entry.
+fn same_entry(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (before.dev(), before.ino()) == (after.dev(), after.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (before, after);
+        true
+    }
+}
+
+/// Only accept `canonicalize` (for on-disk case/normalization) when `canon` stays in
+/// `resolved_folder` and refers to the same entry (#9292, #9368, #9396). On Unix, file identity
+/// (`(dev, ino)`) covers non-ASCII case folding and Unicode normalization; elsewhere, compare
+/// Unicode-lowercased names.
+fn accept_canonical_entry(resolved_folder: &Path, name: &std::ffi::OsStr, entry_meta: &std::fs::Metadata, canon: &Path) -> bool {
+    accept_canonical_entry_with(resolved_folder, name, entry_meta, canon, cfg!(unix))
+}
+
+fn accept_canonical_entry_with(resolved_folder: &Path, name: &std::ffi::OsStr, entry_meta: &std::fs::Metadata, canon: &Path, is_unix: bool) -> bool {
+    let name_ok = is_unix || canon.file_name().is_some_and(|c| c.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase());
+    canon.parent() == Some(resolved_folder)
+        && name_ok
+        && std::fs::symlink_metadata(canon).is_ok_and(|canon_meta| !canon_meta.file_type().is_symlink() && same_entry(entry_meta, &canon_meta))
+}
+
 /// The directory entry `path` names: its folder resolved as [`resolve`] resolves it, then its own
 /// name as given, so a link there is the entry itself, not what it leads to. That entry is what
 /// replacing or removing the file changes. What exists and isn't a link gets its real case, which
 /// is how the root is spelled when another spelling of the root is named.
 fn resolve_entry(path: &str) -> Result<PathBuf, String> {
+    resolve_entry_with(path, |p| std::fs::canonicalize(p))
+}
+
+fn resolve_entry_with(path: &str, canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>) -> Result<PathBuf, String> {
     let absolute = std::path::absolute(path).map_err(|e| format!("automation path rejected: cannot resolve {path}: {e}"))?;
     let (Some(folder), Some(name)) = (absolute.parent(), absolute.file_name()) else {
         return Err(format!("automation path rejected: not a file name: {path}"));
     };
     let resolved_folder = resolve_absolute(path, folder)?;
     let entry = resolved_folder.join(name);
-    // Only accept `canonicalize` (for on-disk case) when it stays in `resolved_folder` under the
-    // same name, so a symlink swapped in after `symlink_metadata` cannot redirect outside -> inside (#9292).
-    if std::fs::symlink_metadata(&entry).is_ok_and(|m| !m.file_type().is_symlink())
-        && let Ok(canon) = std::fs::canonicalize(&entry)
-        && canon.parent() == Some(resolved_folder.as_path())
-        && canon.file_name().is_some_and(|c| c.to_string_lossy().eq_ignore_ascii_case(&name.to_string_lossy()))
+    if let Ok(entry_meta) = std::fs::symlink_metadata(&entry)
+        && !entry_meta.file_type().is_symlink()
+        && let Ok(canon) = canonicalize(&entry)
+        && accept_canonical_entry(resolved_folder.as_path(), name, &entry_meta, &canon)
     {
         return Ok(canon);
     }
@@ -493,15 +524,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
-    /// A symlink beside the write root that leads into it is not inside the root: writing would replace the link.
+    /// If a symlink is swapped in between `symlink_metadata` and `canonicalize`, `resolve_entry`
+    /// ignores any canonical path that leaves the entry's folder or changes its name (#9292, #9397).
+    #[test]
+    fn canonicalize_leaving_the_folder_is_not_accepted_by_resolve_entry() {
+        let (base, roots) = folders("canonicalize-race");
+        let outside_file = base.join("outside/Doc.txt");
+        std::fs::write(&outside_file, "x").unwrap();
+        let canon_outside = std::fs::canonicalize(base.join("outside")).unwrap();
+        let canon_out = std::fs::canonicalize(base.join("out")).unwrap();
+
+        let outside_str = s(outside_file);
+        // Simulate canonicalize following a newly swapped symlink into `out/`: must still resolve to `outside/Doc.txt`.
+        let swapped_into_out = canon_out.join("Doc.txt");
+        let resolved = super::resolve_entry_with(&outside_str, |_| Ok(swapped_into_out.clone())).unwrap();
+        assert_eq!(resolved, canon_outside.join("Doc.txt"));
+        assert!(!super::inside(&resolved, &canon_out));
+        assert!(roots.check(&outside_str, Access::Write).is_err());
+
+        // Same folder, same file identity: `resolve_entry` accepts the canonical path.
+        let same_entry = canon_outside.join("Doc.txt");
+        let resolved_same = super::resolve_entry_with(&outside_str, |_| Ok(same_entry.clone())).unwrap();
+        assert_eq!(resolved_same, same_entry);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// #9368: on Unix, `accept_canonical_entry` accepts non-ASCII case and NFC/NFD differences
+    /// when `canon` is the same filesystem entry (`(dev, ino)`).
     #[cfg(unix)]
     #[test]
-    fn a_sibling_symlink_into_the_write_root_is_rejected() {
-        let (base, roots) = folders("sibling-link");
-        let link = base.join("evil");
-        std::os::unix::fs::symlink(base.join("out"), &link).unwrap();
-        let e = roots.check(&s(link), Access::Write).unwrap_err();
-        assert!(e.contains("outside the write root"), "{e}");
+    fn accept_canonical_entry_allows_non_ascii_and_unicode_normalization_for_same_entry() {
+        let (base, _roots) = folders("unicode-case");
+        let dir = base.join("über");
+        std::fs::create_dir(&dir).unwrap();
+        let entry_meta = std::fs::symlink_metadata(&dir).unwrap();
+        let resolved_folder = std::fs::canonicalize(&base).unwrap();
+        let canon = std::fs::canonicalize(&dir).unwrap();
+        assert!(accept_canonical_entry(&resolved_folder, std::ffi::OsStr::new("ÜBER"), &entry_meta, &canon));
+        assert!(accept_canonical_entry(&resolved_folder, std::ffi::OsStr::new("u\u{0308}ber"), &entry_meta, &canon));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// #9368 / #9776: the non-Unix branch of `accept_canonical_entry` accepts Unicode-lowercased
+    /// names (`ÜBER` vs `über`) and refuses a different name on all platforms.
+    #[test]
+    fn non_unix_accept_canonical_entry_checks_unicode_lowercase_name() {
+        let (base, _roots) = folders("non-unix-unicode-case");
+        let dir = base.join("über");
+        std::fs::create_dir(&dir).unwrap();
+        let entry_meta = std::fs::symlink_metadata(&dir).unwrap();
+        let resolved_folder = std::fs::canonicalize(&base).unwrap();
+        let canon = std::fs::canonicalize(&dir).unwrap();
+        assert!(super::accept_canonical_entry_with(&resolved_folder, std::ffi::OsStr::new("ÜBER"), &entry_meta, &canon, false));
+        assert!(!super::accept_canonical_entry_with(&resolved_folder, std::ffi::OsStr::new("other"), &entry_meta, &canon, false));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// On a case-sensitive filesystem, swapping a sibling `OUT` directory for a symlink `OUT -> out`
+    /// between `symlink_metadata` and `canonicalize` must not be accepted as the write root (#9396).
+    #[cfg(unix)]
+    #[test]
+    fn a_swapped_case_variant_symlink_is_not_accepted_as_canonical_entry() {
+        let (base, _roots) = folders("case-swap");
+        let sibling = base.join("OUT");
+        if std::fs::create_dir(&sibling).is_ok() {
+            let entry_meta = std::fs::symlink_metadata(&sibling).unwrap();
+            std::fs::remove_dir(&sibling).unwrap();
+            std::os::unix::fs::symlink(base.join("out"), &sibling).unwrap();
+            let resolved_folder = std::fs::canonicalize(&base).unwrap();
+            let canon = std::fs::canonicalize(&sibling).unwrap();
+            assert!(
+                !accept_canonical_entry(&resolved_folder, std::ffi::OsStr::new("OUT"), &entry_meta, &canon),
+                "swapped case-variant symlink should be rejected by file identity check"
+            );
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 

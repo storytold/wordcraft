@@ -250,10 +250,9 @@ fn latin_text_in_a_missing_latin_font_stays_in_its_substitute_beside_thai() {
         return;
     }
     // Word keeps Latin text in the Latin font's substitute; only the Thai (or Myanmar) letters
-    // fall back. A missing Latin family (and the default body font, Aptos, wherever it is
-    // missing) must not move "Hello" into a Thai face.
+    // fall back. A missing Latin family (and the default body font) must not move "Hello" into a Thai face.
     let myanmar = myanmar_face().is_some();
-    for font in [Some("No Such Latin Font 1549"), None] {
+    for font in [Some("No Such Latin Font 1549"), Some("Aptos"), None] {
         let requested = font.unwrap_or(wordcraft_doc::styles::BODY_FONT);
         let latin = wordcraft_fonts::word::resolve(requested, false, false).face;
         for text in ["Hello \u{0E2A}\u{0E27}\u{0E31}\u{0E2A}\u{0E14}\u{0E35}", "Hello \u{1019}\u{103C}\u{1014}\u{103A}\u{1019}\u{102C}"] {

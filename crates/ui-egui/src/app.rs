@@ -27,6 +27,8 @@ mod prefs;
 
 #[cfg(test)]
 pub(crate) use commands::works_without_document;
+#[cfg(test)]
+pub(crate) use control::bind_agent_roots;
 
 /// WordCraft's own sizes over the size set. The display role is the File pages' titles (Info, Open, Print,
 /// Options…), production's 26 pt semibold over its 15 pt section headings; the suite's display size (38 pt) is a
@@ -62,6 +64,8 @@ impl WordApp {
             recipient_list_pending,
             ribbon_dropped,
             nav_search_focus,
+            nav_query,
+            nav_results_gen,
             escape_free,
             status_counts,
             missing_fonts,
@@ -140,6 +144,7 @@ impl WordApp {
             autosave_choice: None,
             read_from: None,
             saves_in_flight: Vec::new(),
+            file_panel_queue: None,
             fallback_chooser: false,
             font_generation: wordcraft_fonts::FontDb::global().generation(),
             #[cfg(test)]
@@ -160,6 +165,8 @@ impl WordApp {
             recipient_list_pending,
             ribbon_dropped,
             nav_search_focus,
+            nav_query,
+            nav_results_gen,
             escape_free,
             status_counts,
             missing_fonts,
