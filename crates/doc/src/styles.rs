@@ -872,6 +872,7 @@ impl StyleSheet {
         }
         out.para.style = None;
         out.chr.style = None;
+        out.chr.fmt_change = None;
         Some(out)
     }
     /// Whether table style `id` is Normal Table or based on it.
