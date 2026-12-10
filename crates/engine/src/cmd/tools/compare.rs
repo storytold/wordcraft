@@ -2146,12 +2146,7 @@ pub(super) enum PrecomputedBlock<'a> {
     /// A non-paragraph block (e.g. table), which does not participate in similarity scoring.
     NonPara,
     /// A paragraph block with normalized text and token representations.
-    Para {
-        key: &'a str,
-        has_cjk: bool,
-        words: Vec<&'a str>,
-        chars: Vec<char>,
-    },
+    Para { key: &'a str, has_cjk: bool, words: Vec<&'a str>, chars: Vec<char> },
 }
 
 /// Samples up to `limit` items from `iter` (head, interior, and tail when longer than `limit`).
