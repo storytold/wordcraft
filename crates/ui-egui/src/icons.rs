@@ -216,6 +216,7 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("picture", include_bytes!("../icons/picture.svg")),
     ("pictureColor", include_bytes!("../icons/pictureColor.svg")),
     ("pictureCorrections", include_bytes!("../icons/pictureCorrections.svg")),
+    ("pictureStyles", include_bytes!("../icons/pictureStyles.svg")),
     ("pictureTransparency", include_bytes!("../icons/pictureTransparency.svg")),
     ("wordcraft.pilcrow", include_bytes!("../icons/pilcrow.svg")),
     ("wordcraft.pin", include_bytes!("../icons/pin.svg")),
