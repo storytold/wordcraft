@@ -3504,3 +3504,29 @@ fn language_document_scope_is_refused_under_protection() {
         assert!(s.prefs.detect_language, "{mode}: the detect preference is untouched");
     }
 }
+
+/// #5861: Verifies that WordBuilder borrows source text and CharProps references without cloning.
+#[test]
+fn compare_tokens_borrow_source_text_and_char_props_without_cloning() {
+    let mut p = Paragraph::with_text("alpha beta gamma", CharProps::default());
+    let _ = p.format(6, 8, &|c| c.bold = Some(true));
+    let (count, borrowed, single_run, tok_size) = super::token_borrowing_stats(&p, false);
+    assert_eq!(count, 3);
+    assert_eq!(borrowed, 3);
+    assert_eq!(single_run, 2);
+    assert!(tok_size < std::mem::size_of::<CharProps>());
+
+    let mut orig = Document::from_text("prepost keep");
+    if let Block::Para(para) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = para.insert_object(
+            3,
+            InlineObject::Field { instr: "DATE".into(), result: "X".into(), locked: false, dirty: false, code: false, form: String::new() },
+            &CharProps { bold: Some(true), ..Default::default() },
+        );
+    }
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"text": "other keep"})).unwrap();
+    let compared = s.doc.body[0].as_para().unwrap();
+    assert!(compared.run_ranges().any(|(r, c)| c.del.is_some() && compared.text[r].contains('X')));
+    assert!(compared.run_ranges().any(|(r, c)| c.ins.is_some() && compared.text[r].contains("other")));
+}
