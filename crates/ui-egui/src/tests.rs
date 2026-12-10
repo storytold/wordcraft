@@ -2993,6 +2993,8 @@ fn web_save_before_close_that_is_cancelled_or_fails_keeps_the_document() {
 /// #1315 review: the prompt's Save is in the picker (ticket 1), the user edits and saves
 /// again (ticket 2, which marks the document saved at once). Ticket 1 ending doesn't let the
 /// held-back Close close the document while ticket 2 hasn't written its edits.
+/// When ticket 1 fails and ticket 2 writes the file, whichever answer comes first, the document
+/// is saved, since ticket 2 has every edit; a password set after ticket 2 still isn't (#8349 review).
 #[test]
 fn web_overlapping_saves_hold_the_replacement() {
     let (mut a, saves) = web_picker_app();
@@ -3006,6 +3008,28 @@ fn web_overlapping_saves_hold_the_replacement() {
     a.settle_saves();
     assert!(body_text(&a).contains("Later edit") && body_text(&a).contains(UNSAVED), "nothing was replaced");
     assert_eq!(prompt(&a), Some("saveChanges"), "the prompt asks again");
+    for password_since in [false, true] {
+        for older_answered_first in [true, false] {
+            let (mut a, saves) = web_picker_app();
+            a.execute("file.save", json!({})).unwrap();
+            let older = saves.last();
+            a.run("text.insert", json!({"text": "Later edit "})).unwrap();
+            a.execute("file.save", json!({})).unwrap();
+            let newer = saves.last();
+            if password_since {
+                a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+            }
+            let answers = [(older, Ended::Failed("the disk is full".into())), (newer, Ended::Saved)];
+            let order = if older_answered_first { [0, 1] } else { [1, 0] };
+            for i in order {
+                saves.finish(answers[i].0, answers[i].1.clone());
+                a.settle_saves();
+            }
+            let case = format!("password since: {password_since}, older answered first: {older_answered_first}");
+            assert_eq!(a.session.dirty, password_since, "{case}");
+            assert_eq!(a.document_unsaved(), password_since, "{case}");
+        }
+    }
 }
 
 /// Two Saves of the same text, the second before the first is answered: when both fail the

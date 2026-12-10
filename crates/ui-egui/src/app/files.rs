@@ -450,8 +450,13 @@ impl WordApp {
                 log::info!("saved {} through the save picker", save.name);
                 // The text is in a file now: a later save of the same text that fails leaves it saved.
                 if save.marked_saved {
-                    for other in self.saves_in_flight.iter_mut().filter(|s| s.document == save.document && s.rev == save.rev) {
-                        other.dirty_before = false;
+                    // An earlier save of other text that fails later finds this text written.
+                    for other in self.saves_in_flight.iter_mut().filter(|s| s.document == save.document) {
+                        if other.rev == save.rev {
+                            other.dirty_before = false;
+                        } else {
+                            other.written_rev = Some(save.rev);
+                        }
                     }
                     // An earlier save of the same text that failed put `dirty` back: this one wrote it.
                     // Only then: a change made since that leaves the revision alone (a password) isn't in it.
@@ -475,18 +480,33 @@ impl WordApp {
                         let _ = self.session.with_document(save.document, |s| s.path = Some(path));
                     }
                 }
-            } else if save.marked_saved && save.document == current {
-                // The undone stamp already put `dirty` back as it was before the save (a clean document stays clean).
-                if !undone {
-                    self.session.dirty = true;
-                }
             } else if save.marked_saved {
-                // Another document is shown: the one saved is unsaved again where it waits, as it
-                // was before the save when nothing changed since (a later save that wrote the same
-                // text cleared `dirty_before`).
-                let _ = self.session.with_document(save.document, |s| {
-                    s.dirty = s.rev() != save.rev || save.dirty_before || source_pending(s);
-                });
+                // Text edited since this save is a later save's to settle, when one of it wrote the
+                // file or is still unanswered: this failure leaves its `dirty` as it is (#8349 review).
+                let covered: Vec<u64> = self
+                    .saves_in_flight
+                    .iter()
+                    .filter(|s| s.marked_saved && s.document == save.document)
+                    .map(|s| s.rev)
+                    .chain(save.written_rev)
+                    .collect();
+                if save.document == current {
+                    // The undone stamp already put `dirty` back as it was before the save (a clean document stays clean).
+                    if !undone && !covered.contains(&self.session.rev()) {
+                        self.session.dirty = true;
+                    }
+                } else {
+                    // Another document is shown: the one saved is unsaved again where it waits, as it
+                    // was before the save when nothing changed since (a later save that wrote the same
+                    // text cleared `dirty_before`).
+                    let _ = self.session.with_document(save.document, |s| {
+                        if s.rev() == save.rev {
+                            s.dirty = save.dirty_before || source_pending(s);
+                        } else if !covered.contains(&s.rev()) {
+                            s.dirty = true;
+                        }
+                    });
+                }
             }
             // A failed save of this text marked it unsaved again: a later one that writes it saves it.
             if save.marked_saved && !matches!(picked, Picked::Paths(_) | Picked::Saved { .. } | Picked::Downloaded(_)) {

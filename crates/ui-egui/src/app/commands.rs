@@ -385,6 +385,7 @@ impl WordApp {
                 rev,
                 dirty_before,
                 after_failed: false,
+                written_rev: None,
                 undo_stamp,
             });
             return Ok(json!({"downloaded": name, "bytes": len, "pendingSave": pending}));
