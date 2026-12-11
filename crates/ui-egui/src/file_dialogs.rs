@@ -10,6 +10,10 @@
 //! zenity, #576) the service opens the framework's fallback chooser itself; the app only asks
 //! for it by name with [`PickRequest::fallback`].
 
+use std::collections::VecDeque;
+
+#[cfg(not(target_arch = "wasm32"))]
+use craft::host::PickKind;
 use craft::host::{PickId, PickRequest, Picked};
 use serde_json::{Value, json};
 
@@ -46,6 +50,43 @@ fn with_open_filters(mut request: PickRequest, purpose: &str) -> PickRequest {
         request = request.filter(tl!(label), exts);
     }
     request
+}
+
+/// Apply the selected local folder to document Open and the save/export of an unsaved document.
+/// The file service keeps explicit and previously used folders ahead of this fallback.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_default_folder(req: PickRequest, saved: Option<&str>, has_path: bool) -> PickRequest {
+    let applies = match (req.kind, req.purpose.as_str()) {
+        (PickKind::Open, "document") => true,
+        (PickKind::Save, "document" | "export") => !has_path,
+        _ => false,
+    };
+    if applies
+        && req.directory.is_none()
+        && req.default_directory.is_none()
+        && let Some(folder) = usable_default_location(saved)
+    {
+        return req.default_directory(folder);
+    }
+    req
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// How often this test thread asked whether the saved default folder is usable.
+    pub(crate) static DEFAULT_FOLDER_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A setting read from disk may no longer name an existing local folder. Check the path's
+/// shape before touching the filesystem, since a network path could make Windows authenticate.
+#[cfg(not(target_arch = "wasm32"))]
+fn usable_default_location(saved: Option<&str>) -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    DEFAULT_FOLDER_CHECKS.with(|checks| checks.set(checks.get() + 1));
+    let folder = saved?.trim();
+    wordcraft_engine::cmd::user_templates::check_dir(folder).ok()?;
+    let path = std::path::Path::new(folder);
+    path.is_dir().then(|| path.to_path_buf())
 }
 
 /// A path as the status line shows it: isolated in a right-to-left interface, unchanged otherwise.
@@ -89,9 +130,21 @@ pub(crate) enum AfterSave {
     Closing,
 }
 
-/// A dialog the file service is showing; its answer is taken by `id`.
+/// Holds requests in their opening order until the desktop can show each on its owner's window.
+#[derive(Default)]
+pub(crate) struct FilePanelQueue {
+    waiting: VecDeque<u64>,
+    active: Option<u64>,
+}
+
+enum FilePick {
+    Queued(PickRequest),
+    Submitted(PickId),
+}
+
+/// A dialog queued for, or submitted to, the file service.
 pub(crate) struct PendingDialog {
-    id: PickId,
+    pick: FilePick,
     after: AfterPick,
     /// The folders in force when it opened: an agent's, when its input or request asked
     /// ([`crate::agents`]). Its answer arrives on a later frame and is handled inside them, so a
@@ -110,6 +163,46 @@ pub(crate) enum Asked {
 }
 
 impl WordApp {
+    /// Queue picks locally for a desktop host that parents panels by window.
+    pub fn with_window_file_panels(mut self) -> Self {
+        self.file_panel_queue = Some(FilePanelQueue::default());
+        self
+    }
+
+    /// The owner of the current panel, or of the oldest request waiting to show.
+    pub fn file_panel_owner(&mut self) -> Option<u64> {
+        let queue = self.file_panel_queue.as_mut()?;
+        if self.host.files().pending_pick().is_some() {
+            return queue.active;
+        }
+        queue.active = None;
+        while let Some(&owner) = self.file_panel_queue.as_ref()?.waiting.front() {
+            if self.window_file_dialog_mut(owner).is_some_and(|dialog| matches!(dialog.pick, FilePick::Queued(_))) {
+                return Some(owner);
+            }
+            self.file_panel_queue.as_mut()?.waiting.pop_front();
+        }
+        None
+    }
+
+    /// Submit the oldest queued pick for its owner. The desktop host chooses the panel's parent.
+    pub fn submit_file_panel(&mut self, owner: u64) {
+        let Some(queue) = self.file_panel_queue.as_mut() else { return };
+        if queue.active.is_some() || queue.waiting.front() != Some(&owner) {
+            return;
+        }
+        let Some(FilePick::Queued(request)) = self.window_file_dialog_mut(owner).map(|dialog| &dialog.pick) else { return };
+        let request = request.clone();
+        let id = self.host.files().pick(request);
+        if let Some(dialog) = self.window_file_dialog_mut(owner) {
+            dialog.pick = FilePick::Submitted(id);
+        }
+        if let Some(queue) = self.file_panel_queue.as_mut() {
+            queue.waiting.pop_front();
+            queue.active = Some(owner);
+        }
+    }
+
     /// Whether a file dialog is open (its answer hasn't arrived yet).
     pub fn file_dialog_open(&self) -> bool {
         self.file_dialog.is_some()
@@ -130,9 +223,17 @@ impl WordApp {
             self.status(tl!("A file dialog is already open."));
             return Asked::Busy;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let req = with_default_folder(req, self.session.prefs.default_file_location.as_deref(), self.session.path.is_some());
         let fallback = req.fallback || self.fallback_chooser;
-        let id = self.host.files().pick(req.fallback(fallback));
-        self.file_dialog = Some(PendingDialog { id, after, roots: wordcraft_engine::file_access::current() });
+        let request = req.fallback(fallback);
+        let pick = if let Some(queue) = &mut self.file_panel_queue {
+            queue.waiting.push_back(self.windows.shown());
+            FilePick::Queued(request)
+        } else {
+            FilePick::Submitted(self.host.files().pick(request))
+        };
+        self.file_dialog = Some(PendingDialog { pick, after, roots: wordcraft_engine::file_access::current() });
         // A service that answered at once is handled right away.
         self.poll_file_dialog().map_or(Asked::Pending, Asked::Done)
     }
@@ -140,7 +241,7 @@ impl WordApp {
     /// Pick up the answer of an open file dialog, if it has arrived (every frame, from `logic`),
     /// and finish what it was for. `None` while there is nothing to finish.
     pub(crate) fn poll_file_dialog(&mut self) -> Option<Result<Value, String>> {
-        let id = self.file_dialog.as_ref()?.id;
+        let FilePick::Submitted(id) = self.file_dialog.as_ref()?.pick else { return None };
         let picked = self.host.files().take_answer(id)?;
         let d = self.file_dialog.take()?;
         if matches!(d.after, AfterPick::Recipients) {
@@ -188,20 +289,38 @@ impl WordApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn give_up_file_dialog(&mut self) -> Option<String> {
         let d = self.file_dialog.take()?;
-        self.host.files().forget(d.id);
+        self.forget_file_pick(d.pick);
         let export = if let AfterPick::Export { ext } = &d.after { Some(ext.clone()) } else { None };
         let _ = self.finish_pick(d.after, None);
         export
     }
 
+    /// Whether the system picker is waiting for a file to insert with Insert Object.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn object_pick_pending(&self) -> bool {
+        self.file_dialog.as_ref().is_some_and(|pending| matches!(pending.after, AfterPick::Object { .. }))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn forget_file_pick(&mut self, pick: FilePick) {
+        match pick {
+            FilePick::Submitted(id) => self.host.files().forget(id),
+            FilePick::Queued(_) => {
+                if let Some(queue) = &mut self.file_panel_queue {
+                    queue.waiting.retain(|&owner| owner != self.windows.shown());
+                }
+            }
+        }
+    }
+
     /// Use the built-in chooser for the same insertion if the system picker is unavailable.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn recover_object_picker(&mut self, folder: Option<&str>) -> Option<Result<Value, String>> {
-        if !matches!(self.file_dialog.as_ref()?.after, AfterPick::Object { .. }) {
+        if !self.object_pick_pending() {
             return None;
         }
         let pending = self.file_dialog.take()?;
-        self.host.files().forget(pending.id);
+        self.forget_file_pick(pending.pick);
         self.ui.backstage = false;
         let folder = folder.filter(|path| wordcraft_engine::file_access::check_read(path).is_ok());
         Some(wordcraft_engine::file_access::confine(pending.roots.as_ref(), || {
@@ -440,9 +559,22 @@ impl WordApp {
         }
     }
 
-    /// Ask where to save, then save there (File › Save As).
+    /// File › Save As › Browse uses the host's save path.
     pub fn save_as_dialog(&mut self) {
-        let _ = self.save_as(AfterSave::Nothing);
+        if !self.browser_saves() {
+            let _ = self.save_as(AfterSave::Nothing);
+            return;
+        }
+
+        // The browser's picker needs the document bytes with the request.
+        match self.run("file.saveAs", json!({})) {
+            Ok(_) => {
+                self.clear_save_as_error();
+                self.ui.backstage = false;
+                self.canvas.focus_page_after_pass();
+            }
+            Err(error) => self.fail_save_as(&error),
+        }
     }
 
     /// A plain Save As (Backstage's Browse…, AutoSave) failed to write: say so on the status bar,
@@ -629,7 +761,7 @@ mod picture_dispatch_tests {
             let services = crate::Services { intake: Some(intake), ..Default::default() };
             let mut dropped = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), services);
             let document = dropped.session.document_id();
-            sender.dropped(vec![DroppedFile { path: None, name, bytes: Some(bytes.into()) }]);
+            sender.dropped(vec![DroppedFile { path: None, name, bytes: Some(bytes.into()), handle: None }]);
             dropped.drain_inbox();
             assert_eq!(dropped.session.document_id(), document, "drop inserts into the current document: {ext}");
             let pictures = dropped.session.run("arrange.selectionPane", &json!({})).unwrap();

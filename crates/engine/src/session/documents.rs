@@ -259,6 +259,9 @@ impl Session {
             // Names the document it belongs to, so it never applies to another one.
             review_target: _,
             user_dict_path: _,
+            normal_store: _,
+            pending_template: _,
+            run_depth: _,
             default_user_dict_path: _,
             clipboard: _,
             clipboard_styles: _,
@@ -583,7 +586,7 @@ impl Session {
                 self.remove_parked(id);
             }
             None => {
-                let mut doc = crate::cmd::file::normal_document(self);
+                let mut doc = self.normal_document();
                 doc.ensure_nonempty();
                 self.untitled_count = self.untitled_count.saturating_add(1);
                 let mut view = self.view.clone();

@@ -51,7 +51,12 @@ impl Exporter<'_> {
                 }
             }
             Draw::Line { x0, y0, x1, y1, width, color, stroke, alpha, .. } => self.line(s, (*x0, *y0, *x1, *y1), *width, *color, *stroke, *alpha),
-            Draw::Image { rect, media, crop, alpha, fx, .. } => self.picture(s, rect, media, crop, *alpha, *fx),
+            Draw::Image { rect, media, crop, alpha, fx, .. } => {
+                if let Some(&li) = self.picture_link_at.get(&std::ptr::from_ref(d).addr()) {
+                    self.figure_links.push(li);
+                }
+                self.picture(s, rect, media, crop, *alpha, *fx);
+            }
             Draw::Path { segs, fill: f, stroke, stroke_width, dash, cap } => {
                 let mut pb = PathBuilder::new();
                 append_path(&mut pb, &wordcraft_layout::display::seg_path(segs));

@@ -117,8 +117,9 @@ pub enum Draw {
     /// tagged PDF). `kind` is the graphic's, `None` for a shape (see [`crate::shape_figure_alt`]).
     Figure { alt: String, kind: Option<GraphicKind>, draws: Vec<Draw> },
     /// A formatting mark (¶ · → ↵) in the UI's mark colour, or in `color` (a tracked
-    /// paragraph mark in its reviser's colour).
-    Mark { x: f32, baseline: f32, size: f32, ch: char, color: Option<Rgb> },
+    /// paragraph mark in its reviser's colour). `font`: the face to draw it in (the ¶ in its
+    /// paragraph mark's font, as Word does); `None` draws it in the fixed mark face.
+    Mark { x: f32, baseline: f32, size: f32, ch: char, color: Option<Rgb>, font: Option<MarkFont> },
     /// Turned text (a table cell's text direction): `items` are drawn in a frame turned `turn`
     /// whose origin is page point (`x`, `y`) (see [`crate::turn_point`]).
     Turned { x: f32, y: f32, turn: TextDirection, items: Vec<Draw> },
@@ -135,6 +136,15 @@ pub enum Draw {
     /// A formatting-mark label (a section break's name) in the UI's mark colour, left edge at
     /// `x`, drawn with the same face as [`Draw::Mark`]. Screen only, like every mark.
     MarkText { x: f32, baseline: f32, size: f32, text: String },
+}
+
+/// The font a [`Draw::Mark`] is drawn in: a face, with the synthetic bold and italic its run
+/// asks for where the family has no such face.
+#[derive(Clone, Copy, Debug)]
+pub struct MarkFont {
+    pub face: FaceRef,
+    pub synth_bold: bool,
+    pub synth_italic: bool,
 }
 
 impl Draw {

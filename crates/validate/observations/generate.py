@@ -245,7 +245,10 @@ def discover_fields(sources):
 
 @lru_cache(maxsize=256)
 def rule_registry(lib_text):
-    return frozenset(re.findall(r'RuleSpec\s*\{\s*id:\s*"([A-Z0-9-]+)"', lib_text))
+    return frozenset(
+        re.findall(r'RuleSpec\s*\{\s*id:\s*"([A-Z0-9-]+)"', lib_text)
+        + re.findall(r'SiteGrade\s*\{\s*rule:\s*"([A-Z0-9-]+)"', lib_text)
+    )
 
 
 @lru_cache(maxsize=256)
@@ -301,13 +304,13 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
     # Raw definition membership must not bypass CompleteSet, even after copying a prefix.
     # These receivers are structural metadata, lexical validation, or allocation guards.
     structural_membership = {
-        ('lib.rs', 'absence_suppressed', 'PACKAGE_ABSENCE_RULES'),
+        ('grades.rs', 'absence_suppressed', 'PACKAGE_ABSENCE_RULES'),
         ('lib.rs', 'check_note_pr', 'reverse_ok'),
         ('lib.rs', 'report_malformed', 'pkg.reachable'),
         ('lib.rs', 'report_unknown_story_reachability', 'pkg.reachable'),
         ('lib.rs', 'check_typed_content', 'non_main_owner_rels'),
         ('lib.rs', 'report_unreferenced_comments', 'incomplete_owners'),
-        ('lib.rs', 'supporting_part', 'acc.coverage'),
+        ('grades.rs', 'note_once', 'self.coverage'),
         ('lib.rs', 'check_custom_xml', 'custom_xml_owners'),
         ('lib.rs', 'check_media', 'image_targets'),
         ('scan.rs', 'check_protection', 'k'),
@@ -364,7 +367,7 @@ def declarations(sources):
     seen_entry_loss = {}
     FIELDS.clear(); FIELDS.update(BASE_FIELDS)
     discover_fields(sources)
-    known_rules=rule_registry(sources['lib.rs'])
+    known_rules=rule_registry(sources['lib.rs']) | rule_registry(sources.get('grades.rs', ''))
     audited = {name: text for name, text in sources.items()
                if not name.endswith('_tests.rs') and name not in {'model.rs','reserved.rs','contracts_generated.rs'}}
     recognized = recognize(audited)

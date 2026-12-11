@@ -76,6 +76,7 @@ fn nested_tables(blocks: &[Arc<Block>], at: &mut Vec<u32>, depth: usize, out: &m
 /// The checker's findings for `doc`, errors first, then warnings, then tips (each in document order).
 pub fn check(doc: &Document) -> Vec<Value> {
     let mut c = Checker { doc, issues: Vec::new() };
+    c.document_language();
     c.run();
     let rank = |v: &Value| match v["kind"].as_str() {
         Some("error") => 0,
@@ -129,6 +130,20 @@ fn visible_text_boxes(object: &InlineObject) -> impl Iterator<Item = (u32, Optio
 }
 
 impl Checker<'_> {
+    fn document_language(&mut self) {
+        let (_, defaults) = self.doc.styles.para_style_props("Normal");
+        // OOXML can give the default separately for Latin, complex-script and East Asian text.
+        if [defaults.lang.as_deref(), defaults.lang_bidi.as_deref(), defaults.lang_ea.as_deref()]
+            .into_iter()
+            .all(|tag| tag.is_none_or(|tag| tag.trim().is_empty()))
+        {
+            self.push(json!({
+                "kind": "warning", "rule": "documentLanguage", "issue": "Document has no default proofing language",
+                "fix": "Choose a default proofing language in Review > Language",
+            }));
+        }
+    }
+
     fn push(&mut self, v: Value) {
         if self.issues.len() < MAX_ISSUES * 2 {
             self.issues.push(v);
@@ -191,12 +206,7 @@ impl Checker<'_> {
             if story == StoryRef::Body {
                 self.body_structure(&path, p, rp.outline_level, &mut last_level, &mut blank);
             }
-            if p.runs.iter().any(|r| r.props.link.is_some()) {
-                let txt = p.plain_text().to_lowercase();
-                if txt.contains("click here") {
-                    self.push(json!({"kind": "tip", "rule": "linkText", "issue": "Link text \"click here\" isn't descriptive", "where": path.0, "pos": at(story, &path, 0)}));
-                }
-            }
+            self.links(story, &path, p);
             self.contrast(story, &path, p, rp.shading, background);
         }
         self.blank_run(&blank);
@@ -397,6 +407,29 @@ fn kind_of(o: &InlineObject) -> &'static str {
     }
 }
 
+impl Checker<'_> {
+    /// A hyperlink can cross character-format runs, but a change of target ends it.
+    fn links(&mut self, story: StoryRef, path: &Path, para: &Paragraph) {
+        let mut end = 0;
+        for runs in para.runs.chunk_by(|a, b| a.props.link == b.props.link) {
+            let start = end;
+            end += runs.iter().map(|run| run.len).sum::<usize>();
+            if runs[0].props.link.is_none() || para.text.get(start..end).is_none_or(|text| !text.trim().eq_ignore_ascii_case("click here")) {
+                continue;
+            }
+            if runs.iter().any(|r| r.props.del.is_some() || self.doc.styles.resolve_char(para.props.style.as_deref(), &r.props).hidden) {
+                continue;
+            }
+            let anchor = Pos::new(story, path.clone(), start);
+            let focus = Pos::new(story, path.clone(), end);
+            self.push(json!({
+                "kind": "tip", "rule": "linkText", "issue": "Link text \"click here\" isn't descriptive",
+                "where": path.0, "pos": anchor, "select": {"anchor": anchor, "focus": focus},
+            }));
+        }
+    }
+}
+
 /// WCAG 2 relative luminance of an sRGB colour.
 fn luminance(c: Rgb) -> f64 {
     let ch = |v: u8| {
@@ -494,6 +527,96 @@ mod tests {
     fn contrast_ratio_matches_wcag() {
         assert!((super::contrast_ratio(Rgb::BLACK, Rgb::WHITE) - 21.0).abs() < 0.01);
         assert!((super::contrast_ratio(Rgb(0x77, 0x77, 0x77), Rgb::WHITE) - 4.48).abs() < 0.01);
+    }
+
+    #[test]
+    fn accessibility_selects_exact_link_text_across_formatting_runs() {
+        use wordcraft_doc::{CharProps, Path, StoryRef};
+
+        let rows: &[&[(&str, Option<&str>, bool, bool)]] = &[
+            &[("For readers who click here, see ", None, false, false), ("Course syllabus", Some("a"), false, false)],
+            &[("Résumé – ", None, false, false), ("click here", Some("a"), false, false), (" for details.", None, false, false)],
+            &[
+                ("Å ", None, false, false),
+                ("click here", Some("a"), false, false),
+                (" and ", None, false, false),
+                ("click here", Some("b"), false, false),
+            ],
+            &[("Résumé ", None, false, false), ("Click", Some("c"), true, false), (" HERE", Some("c"), false, false), (".", None, false, false)],
+            &[("Reference URL: https://example.org/reading", None, false, false)],
+            &[("https://example.org/reading", Some("b"), false, false)],
+            &[("here", Some("b"), false, false), ("; ", None, false, false), ("Read more about the syllabus", Some("b"), false, false)],
+            &[("Click here to read the course syllabus", Some("c"), false, false)],
+            &[("click", Some("b"), false, false), (" here", Some("c"), false, false)],
+            &[("The sign said click here yesterday.", None, false, false)],
+            &[("Visible text ", None, false, false), ("click here", Some("a"), false, true)],
+        ];
+        let mut doc = Document::from_text(&"\n".repeat(rows.len() - 1));
+        doc.core.title = "Links fixture".into();
+        for (index, parts) in rows.iter().enumerate() {
+            let para = doc.para_mut(StoryRef::Body, &Path::top(index)).unwrap();
+            for &(text, target, bold, hidden) in *parts {
+                let props = CharProps {
+                    link: target.map(|t| format!("https://example.org/{t}")),
+                    bold: bold.then_some(true),
+                    hidden: hidden.then_some(true),
+                    ..Default::default()
+                };
+                para.insert_text(para.text.len(), text, &props).unwrap();
+            }
+        }
+        let mut s = Session::new(doc);
+        let report = s.run("file.accessibility", &json!({})).unwrap();
+        let issues: Vec<_> = report["issues"].as_array().unwrap().iter().filter(|i| i["rule"] == "linkText").collect();
+        let expected = [(1, 13, 23, "click here"), (2, 3, 13, "click here"), (2, 18, 28, "click here"), (3, 9, 19, "Click HERE")];
+        assert_eq!(issues.len(), expected.len(), "{issues:?}");
+        for (issue, (path, start, end, label)) in issues.into_iter().zip(expected) {
+            assert_eq!(issue["pos"], json!({"story": "body", "path": [path], "off": start}));
+            assert_eq!(issue["select"]["anchor"], issue["pos"]);
+            assert_eq!(issue["select"]["focus"], json!({"story": "body", "path": [path], "off": end}));
+            s.run("select.range", &issue["select"]).unwrap();
+            assert_eq!(s.selected_text(), label);
+        }
+    }
+
+    #[test]
+    fn accessibility_only_warns_when_all_default_language_slots_are_unset() {
+        use std::sync::Arc;
+        use wordcraft_doc::{Path, StoryRef};
+
+        for (defaults, normal_lang, expected) in [
+            ([None, None, None], None, true),
+            ([Some("pt-BR"), None, None], None, false),
+            ([None, None, None], Some("fr-FR"), false),
+            ([None, Some("ar-SA"), None], None, false),
+            ([None, None, Some("ja-JP")], None, false),
+        ] {
+            let mut doc = Document::from_text("Lisboa and São Paulo.");
+            doc.core.title = "Course handout".into();
+            let sheet = Arc::make_mut(&mut doc.styles);
+            let [lang, bidi, east_asia] = defaults.map(|tag| tag.map(str::to_owned));
+            sheet.default_chr.lang = lang;
+            sheet.default_chr.lang_bidi = bidi;
+            sheet.default_chr.lang_ea = east_asia;
+            sheet.styles.iter_mut().find(|style| style.id == "Normal").unwrap().chr.lang = normal_lang.map(str::to_owned);
+            let paragraph = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            paragraph.format(0, "Lisboa".len(), &|props| props.lang = Some("pt-PT".into())).unwrap();
+
+            let reopened = wordcraft_docx::read(&wordcraft_docx::write(&doc).unwrap()).unwrap();
+            let mut session = Session::new(reopened);
+            let styles = session.doc.styles.clone();
+            let body = session.doc.body[0].clone();
+            let report = session.run("file.accessibility", &json!({})).unwrap();
+            let issue = report["issues"].as_array().unwrap().iter().find(|issue| issue["rule"] == "documentLanguage");
+            assert_eq!(issue.is_some(), expected, "{defaults:?}, {normal_lang:?}");
+            if let Some(issue) = issue {
+                assert_eq!(issue["kind"], "warning");
+                assert!(issue["action"].is_null());
+            }
+            assert_eq!(session.doc.body[0].as_para().unwrap().props_at(2).lang.as_deref(), Some("pt-PT"));
+            assert!(Arc::ptr_eq(&styles, &session.doc.styles));
+            assert!(Arc::ptr_eq(&body, &session.doc.body[0]));
+        }
     }
 
     #[test]
