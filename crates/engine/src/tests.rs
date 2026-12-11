@@ -18206,7 +18206,7 @@ fn pasting_radios_keeps_copied_forms_separate_from_destination_forms() {
         s.add_document(open(""));
         if command == "edit.pasteClipboardItem" {
             // A newer copy from the destination must not replace the history item's origin.
-            let end = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+            let end = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().len();
             select(&mut s, (0, 0), (0, end));
             run(&mut s, "edit.copy", json!({}));
         }
@@ -18287,7 +18287,7 @@ fn copying_or_moving_a_radio_within_its_document_preserves_its_form() {
     for (command, count) in [("edit.copy", 2), ("edit.cut", 1)] {
         let mut s = Session::new(crate::io::open_bytes("directions.odt", &odt_radio_fixture()).unwrap());
         let form = clipboard_radio(&s.doc, "North").0;
-        let end = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+        let end = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().len();
         select(&mut s, (0, 0), (0, end));
         run(&mut s, command, json!({}));
         run(&mut s, "caret.docEnd", json!({}));
