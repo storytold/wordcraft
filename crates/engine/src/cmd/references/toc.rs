@@ -315,7 +315,8 @@ fn range_toc_to_field(s: &mut Session) -> Result<(), CmdError> {
     // paragraph's style, not the first entry's, or the update would take it for an entry. When
     // the end is in an entry, the text gets the default style for the same reason, with what the
     // entry style gave it made direct so it looks the same. Run formatting takes only what the
-    // entry style sets differently from Normal, so the runs' character styles still apply.
+    // entry style sets differently from Normal and the run's character style doesn't set, so
+    // that style still applies above it.
     let end_para = s.doc.para_at(&r.end).map(|p| {
         let pp = p.props.clone();
         match pp.style.as_deref().filter(|st| st.starts_with("TOC") && *st != "TOCHeading") {
@@ -368,13 +369,24 @@ fn range_toc_to_field(s: &mut Session) -> Result<(), CmdError> {
     let after = s.doc.insert_object(&at, field, &props)?;
     if s.doc.para_at(&after).is_some_and(|p| after.off < p.len()) {
         let rest = s.doc.split_paragraph(&after)?;
+        let styles = s.doc.styles.clone();
         if let Some((pp, cp)) = end_para
             && let Ok(p) = s.doc.para_mut(StoryRef::Body, &rest.path)
         {
+            let carried = |c: &CharProps| {
+                let mut by_char_style = CharProps::default();
+                for st in c.style.as_deref().map(|id| styles.chain(id)).unwrap_or_default() {
+                    if matches!(st.kind, wordcraft_doc::StyleKind::Character | wordcraft_doc::StyleKind::Paragraph) {
+                        by_char_style.overlay(&st.chr);
+                    }
+                }
+                let overridden = cp.clone().minus(&cp.clone().overlaid(&by_char_style));
+                cp.clone().minus(&overridden).overlaid(c)
+            };
             p.props = pp;
             let len = p.len();
-            p.format(0, len, &|c| *c = cp.clone().overlaid(c))?;
-            p.mark = cp.clone().overlaid(&p.mark);
+            p.format(0, len, &|c| *c = carried(c))?;
+            p.mark = carried(&p.mark);
             p.touch();
         }
     }
