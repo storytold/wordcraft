@@ -388,6 +388,10 @@ pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value 
     let mut queue: Vec<String> = ids.iter().rev().cloned().collect();
     while let Some(id) = queue.pop() {
         if want.len() >= MAX_COPY {
+            // The cap is checked after the pop. Put this id back so the skipped-reporting
+            // loop below still sees it: it is in neither `want_set` nor `queue` otherwise,
+            // and a dropped dependency would vanish from the report (#10125 post-push).
+            queue.push(id);
             break;
         }
         if !seen.insert(id.clone()) {
@@ -669,6 +673,38 @@ mod tests {
         let skipped = report["skipped"].as_array().unwrap();
         let omitted = skipped.iter().filter(|n| n.as_str() == Some("Omitted")).count();
         assert_eq!(omitted, 1, "a repeated omitted id must be reported once: {skipped:?}");
+    }
+
+    #[test]
+    fn a_dependency_popped_at_the_copy_limit_is_reported_as_skipped() {
+        // Fill `want` to MAX_COPY with styles whose last one carries a `next` dependency. The
+        // traversal pops that dependency only after the cap is reached; without re-queueing the
+        // popped id it lands in neither `want_set` nor `queue` and vanishes from the report
+        // (#10125 post-push review). The dependency must be listed in `skipped` exactly once.
+        let mut src = Document::new();
+        let mut ids = Vec::new();
+        for i in 0..MAX_COPY - 1 {
+            let id = format!("Fill{i}");
+            Arc::make_mut(&mut src.styles).upsert(Style {
+                id: id.clone(), name: id.clone(), kind: StyleKind::Paragraph,
+                ..Default::default()
+            });
+            ids.push(id);
+        }
+        Arc::make_mut(&mut src.styles).upsert(Style {
+            id: "LastRoot".into(), name: "LastRoot".into(), kind: StyleKind::Paragraph,
+            next: Some("TailNext".into()), ..Default::default()
+        });
+        Arc::make_mut(&mut src.styles).upsert(Style {
+            id: "TailNext".into(), name: "Tail Next".into(), kind: StyleKind::Paragraph,
+            ..Default::default()
+        });
+        ids.push("LastRoot".into());
+        let mut dst = Document::new();
+        let report = copy_styles(&mut dst, &src, &ids);
+        let skipped = report["skipped"].as_array().unwrap();
+        let tail = skipped.iter().filter(|n| n.as_str() == Some("Tail Next")).count();
+        assert_eq!(tail, 1, "the dependency popped at the cap must be reported once: {skipped:?}");
     }
 
     #[test]
