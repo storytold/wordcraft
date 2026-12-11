@@ -1,0 +1,1 @@
+- 2026-12-11 · A caption kept with an ODT table moves with the first row when the table's top margin uses up the remaining space (#8395).

@@ -22317,6 +22317,38 @@ fn a_caption_kept_with_a_table_counts_its_space_after() {
     }
 }
 
+/// A table's ODT top margin comes after the caption's own spacing (#8395).
+#[test]
+fn a_kept_caption_counts_the_tables_space_before() {
+    use wordcraft_doc::props::{HeightRule, LineSpacing};
+
+    for (space, expected_page) in [(None, 0), (Some(4.0), 0), (Some(8.0), 1), (Some(f32::INFINITY), 0)] {
+        let mut doc = Document::from_text("First\nSecond\nThird\nFourth\nFifth\nCaption");
+        // Six 18 pt lines, 4 pt after the caption and a 28 pt row leave 6 pt for the table's margin.
+        doc.last_section.page_h = doc.last_section.margin_top + 146.0 + doc.last_section.margin_bottom;
+        doc.format_paragraphs(&Pos::body(0, 0), &Pos::body(5, 0), &|p| {
+            p.line_spacing = Some(LineSpacing::Exactly(18.0));
+            p.space_before = Some(0.0);
+            p.space_after = Some(0.0);
+        })
+        .unwrap();
+        doc.format_paragraphs(&Pos::body(5, 0), &Pos::body(5, 0), &|p| {
+            p.keep_next = Some(true);
+            p.space_after = Some(4.0);
+        })
+        .unwrap();
+        let mut table = Table::new(1, 1, 468.0);
+        table.props.space_before = space;
+        table.rows[0].props.height_rule = HeightRule::Exact;
+        table.rows[0].props.height = Some(28.0);
+        doc.insert_block(StoryRef::Body, &Path::top(6), Block::Table(table)).unwrap();
+        let layout = lay(&doc);
+        let page = &layout.pages[expected_page];
+        assert!(page.items.iter().any(|it| matches!(it, Placed::Lines { path, .. } if *path == Path::top(5))), "caption, {space:?}");
+        assert!(page.items.iter().any(|it| matches!(it, Placed::Cell { row: 0, .. })), "first row, {space:?}");
+    }
+}
+
 /// Before Word 2013 layout (compatibility mode 15, measured in Word for Mac in modes 12 and 14) a
 /// row split across pages divides its cells' text at any line, the repeated header row may stay
 /// alone at the foot of a page, and a caption kept with the table keeps with the header row only.
