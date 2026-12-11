@@ -335,15 +335,15 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
     }
 
     let mut restart = choice(ui, tl!("Pages"), "print_range", &mut print.settings.range, &RANGES);
-    if print.settings.range == "custom" {
-        let edited = TextField::new(tl!("Pages"), Bind::given(print.settings.pages.clone()))
-            .placeholder(tl!("Pages like 1-3, 5"))
-            .limit(wordcraft_engine::print::MAX_SPEC_CHARS)
-            .show(ui);
-        if let Some(text) = edited.value() {
-            print.settings.pages.clone_from(text);
-            restart = true;
-        }
+    let pages = if print.settings.range == "custom" { print.settings.pages.clone() } else { String::new() };
+    let edited = TextField::new(tl!("Pages"), Bind::given(pages))
+        .placeholder(tl!("Pages like 1-3, 5"))
+        .limit(wordcraft_engine::print::MAX_SPEC_CHARS)
+        .show(ui);
+    if let Some(text) = edited.value() {
+        print.settings.pages.clone_from(text);
+        print.settings.range = if text.trim().is_empty() { "all" } else { "custom" }.into();
+        restart = true;
     }
     restart |= unlabelled_choice(ui, tl!("Pages in the range"), "print_parity", &mut print.settings.parity, &PARITIES);
     if restart {
