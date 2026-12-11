@@ -480,6 +480,7 @@ fn text_glyphs(
             synth_italic: false,
             text: s.to_string(),
             link: None,
+            lang: None,
             ranges,
             text_bg: None,
             x_scale: 1.0,

@@ -49,6 +49,28 @@ struct LineContext<'a, 'authors, 'author_doc> {
 }
 
 impl LineContext<'_, '_, '_> {
+    fn language<'a>(&self, style: &'a crate::para::StyleRun, first_char: impl FnOnce() -> Option<char>) -> Option<&'a str> {
+        if !self.opts.tag_languages {
+            return None;
+        }
+        let rc = &style.rc;
+        let mut lang = rc.lang.as_deref();
+        if (rc.lang_ea.is_some() || rc.lang_bidi.is_some())
+            && let Some(ch) = first_char()
+        {
+            if rc.uses_complex(ch) {
+                lang = rc.lang_bidi.as_deref().or(lang);
+            } else if crate::para::is_east_asian(ch) {
+                lang = rc.lang_ea.as_deref().or(lang);
+            }
+        }
+        lang.filter(|tag| !self.doc.styles.default_chr.lang.as_deref().is_some_and(|default| tag.eq_ignore_ascii_case(default)))
+    }
+
+    fn cluster_language<'a>(&self, style: &'a crate::para::StyleRun, cluster: &crate::para::Cluster) -> Option<&'a str> {
+        self.language(style, || self.para?.text.get(cluster.start..cluster.end)?.chars().next())
+    }
+
     fn ink(&self, color: &TextColor, background: Option<Rgb>) -> Rgb {
         match (color, self.auto) {
             (TextColor::Auto, Some(rgb)) => rgb,
@@ -97,9 +119,19 @@ fn collect_glyph_run(
     let st = style;
     let mut k = start;
     let run = pl.clusters.get(start..line.c1.min(pl.clusters.len())).unwrap_or_default();
+    // Break the drawing batch at a change of direction or tagged language. The shaped glyphs
+    // and their positions stay the same.
+    let level = |k: usize| k.checked_sub(line.c0).and_then(|i| line.vis.get(i)).map(|v| v.level);
+    let language = run.first().and_then(|cluster| ctx.cluster_language(st, cluster));
+    let count = run
+        .iter()
+        .enumerate()
+        .take_while(|(i, cluster)| cluster.style == si && level(start + i) == level(start) && ctx.cluster_language(st, cluster) == language)
+        .count();
+    let end = start + count;
     let (n_glyphs, n_bytes) = run
         .iter()
-        .take_while(|cluster| cluster.style == si)
+        .take(count)
         .filter(|cluster| matches!(cluster.kind, ClKind::Text | ClKind::Space))
         .fold((0usize, 0usize), |(glyphs, bytes), cluster| {
             (glyphs + cluster.g1.saturating_sub(cluster.g0) as usize, bytes + cluster.end.saturating_sub(cluster.start))
@@ -108,13 +140,8 @@ fn collect_glyph_run(
     let mut text = String::with_capacity(n_bytes);
     let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(n_glyphs);
     let symbol_font = wordcraft_doc::symbol_fonts::is_symbol_font(&st.rc.font);
-    // On a bidirectional line a run also ends where the direction does, so each piece reads one way.
-    let level = |k: usize| k.checked_sub(line.c0).and_then(|i| line.vis.get(i)).map(|v| v.level);
-    while k < line.c1 {
+    while k < end {
         let Some(c) = pl.clusters.get(k) else { break };
-        if c.style != si || level(k) != level(start) {
-            break;
-        }
         let cx = x + line.cl_left(k).unwrap_or(0.0);
         if matches!(c.kind, ClKind::Text | ClKind::Space) {
             let a = text.len();
@@ -300,6 +327,7 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 synth_italic,
                 text,
                 link: rc.link.clone(),
+                lang: ctx.cluster_language(st, c).and_then(wordcraft_proof::lang::normalize_tag),
                 ranges,
                 text_bg,
                 x_scale: rc.scale / 100.0,
@@ -585,6 +613,7 @@ fn draw_label_and_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 synth_italic: style.synth_italic || del_mark == Some(DeleteMark::Italic),
                 text: run.text.clone(),
                 link: None,
+                lang: ctx.language(style, || run.text.chars().next()).and_then(wordcraft_proof::lang::normalize_tag),
                 ranges: Vec::new(),
                 text_bg: None,
                 x_scale: 1.0,
@@ -625,6 +654,7 @@ fn draw_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             synth_italic: style.synth_italic,
             text: "-".into(),
             link: None,
+            lang: ctx.language(style, || None).and_then(wordcraft_proof::lang::normalize_tag),
             ranges: Vec::new(),
             text_bg: None,
             x_scale: style.rc.scale / 100.0,
@@ -736,6 +766,7 @@ fn draw_rubies(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 synth_italic: st.synth_italic,
                 text: r.text.clone(),
                 link: None,
+                lang: ctx.language(st, || r.text.chars().next()).and_then(wordcraft_proof::lang::normalize_tag),
                 ranges,
                 text_bg: st.rc.highlight.or(st.rc.shading),
                 x_scale: 1.0,
@@ -846,6 +877,7 @@ fn tab_leaders(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             synth_italic: false,
             text: String::new(),
             link: None,
+            lang: None,
             ranges: Vec::new(),
             text_bg: None,
             x_scale: 1.0,
@@ -984,6 +1016,7 @@ fn equation(items: &[MItem], x: f32, base: f32, alpha: f32, screen: bool, out: &
                 synth_italic: *synth_italic,
                 text: text.clone(),
                 link: None,
+                lang: None,
                 ranges: ranges.clone(),
                 text_bg: None,
                 x_scale: 1.0,

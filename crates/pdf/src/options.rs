@@ -72,6 +72,7 @@ impl PdfOptions {
             dim_header: false,
             dim_body: false,
             markup: self.include_markup,
+            tag_languages: self.tagged,
             placeholders: false,
             revisions: self.revisions.clone(),
             ..Default::default()
