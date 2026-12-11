@@ -477,16 +477,23 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     // id instead of being folded onto it. Comparing against the live `s.doc.numbering.nums`
     // would also match our own just-pushed entry and collapse both onto one counter key.
     let existing_nums: Vec<Num> = s.doc.numbering.nums.iter().cloned().collect();
+    // One destination Num may be reused by at most one source Num. Distinct source lists
+    // with equal definitions (a restarted list, for example) need distinct counter keys;
+    // otherwise a later pasted list continues the first one's numbering.
+    let mut reused_dest_ids = HashSet::new();
     let mut nums = BTreeMap::new();
     for (i, n) in source.nums.iter().enumerate() {
         let abstract_id = abstracts.get(&n.abstract_id).copied().unwrap_or(n.abstract_id);
         let probe = Num { id: 0, abstract_id, ..n.clone() };
         let reused = existing_nums.iter().find(|d| {
-            let mut d = (*d).clone();
-            d.id = 0;
-            d == probe
+            !reused_dest_ids.contains(&d.id) && {
+                let mut d = (*d).clone();
+                d.id = 0;
+                d == probe
+            }
         });
         if let Some(existing) = reused {
+            reused_dest_ids.insert(existing.id);
             nums.insert(n.id, existing.id);
             continue;
         }
@@ -877,6 +884,31 @@ mod numbering_tests {
         assert_ne!(first, second, "equal-definition source lists must not collapse onto one Num id");
         assert_eq!(s.doc.numbering.nums.iter().filter(|n| n.id == first).count(), 1);
         assert_eq!(s.doc.numbering.nums.iter().filter(|n| n.id == second).count(), 1);
+    }
+
+    #[test]
+    fn equal_definition_sources_do_not_share_a_matching_destination_num() {
+        // Two distinct source list instances must stay distinct even when the destination
+        // already contains a Num with the same definition. Reusing that one destination id
+        // for both sources makes a restarted second list continue the first list's counter.
+        let mut source_doc = Document::from_text("Body");
+        Arc::make_mut(&mut source_doc.numbering).abstracts.push(AbstractNum { id: 1, ..Default::default() });
+        {
+            let nums = &mut Arc::make_mut(&mut source_doc.numbering).nums;
+            nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
+            nums.push(Num { id: 2, abstract_id: 1, ..Default::default() });
+        }
+        let source = source_doc.numbering.clone();
+        let mut s = Session::new(Document::from_text("Destination"));
+        Arc::make_mut(&mut s.doc.numbering).abstracts.push(AbstractNum { id: 1, ..Default::default() });
+        Arc::make_mut(&mut s.doc.numbering).nums.push(Num { id: 7, abstract_id: 1, ..Default::default() });
+
+        let map = import_numbering(&mut s, &source);
+        let first = map.get(&1).copied().expect("source list 1 imported");
+        let second = map.get(&2).copied().expect("source list 2 imported");
+        assert_ne!(first, second, "equal-definition source lists must not share one destination Num id");
+        assert!(first == 7 || second == 7, "the matching destination Num should still be reused once");
+        assert_eq!(s.doc.numbering.nums.len(), 2, "only one additional Num should be imported");
     }
 
     #[test]
