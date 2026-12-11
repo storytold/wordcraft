@@ -100,6 +100,23 @@ pub(crate) enum PasteFill {
     Handled(Result<Value, String>),
 }
 
+/// Params for a native `Event::Paste` (`ToolPass::pasted`) reaching `edit.paste` (#6940):
+/// when the live clipboard still matches the event's text, return `{}` so `fill` runs the full
+/// ordinary paste path (HTML/RTF, copied browser images, picture files, and session ownership);
+/// when the clipboard changed or was cleared after the event was captured, pass the event's text
+/// directly with `privateClipboard: false` so stale clipboard formats are not attached.
+pub(crate) fn paste_event_params(ctx: &egui::Context, pasted: Option<&str>) -> Value {
+    let Some(text) = pasted.filter(|t| !t.is_empty()) else {
+        return serde_json::json!({});
+    };
+    let live = ClipboardHandle::of(ctx).read_text().ok().flatten();
+    if live.as_deref().is_some_and(|l| l.replace("\r\n", "\n") == text.replace("\r\n", "\n")) {
+        serde_json::json!({})
+    } else {
+        serde_json::json!({"text": text, "privateClipboard": false})
+    }
+}
+
 /// Add what the system clipboard holds to a paste command's params: its text (the ribbon and
 /// context-menu Paste send none), its HTML and RTF, and for Paste Special its picture. Params a
 /// caller already gave are kept. For ordinary desktop Paste, unusable rich formats may leave
