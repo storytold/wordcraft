@@ -16,7 +16,7 @@ use craft::ui::pickers::{Calendar, CalendarView, DatePrecision, PickedDate};
 use craft::ui::popover::Popover;
 use craft::ui::primitives::{PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::{Env, Label};
-use craft::ui::style::{ComponentStyle, StyleColor, StyleCx, TypeRole};
+use craft::ui::style::{ComponentStyle, Flags, StyleColor, StyleCx, TypeRole};
 use egui::{CornerRadius, Rect, Response, Ui, Vec2, pos2, vec2};
 use serde_json::json;
 use wordcraft_doc::Pos;
@@ -80,6 +80,17 @@ struct ControlFrame {
     current: bool,
 }
 
+struct CheckTarget {
+    rect: Rect,
+    radio: Option<RadioAccess>,
+}
+
+struct RadioAccess {
+    label: String,
+    checked: bool,
+    locked: bool,
+}
+
 /// The sizes and colours of the content controls' frames, tabs and list button.
 #[derive(Clone, Debug, PartialEq, ComponentStyle)]
 pub(crate) struct ContentControlsStyle {
@@ -126,7 +137,7 @@ struct ContentControls<'a> {
     #[common]
     common: Common,
     frames: &'a [ControlFrame],
-    checks: &'a [Rect],
+    checks: &'a [CheckTarget],
     /// The last content rect of the control that has a list or calendar button.
     button: Option<Rect>,
     toggled: Option<usize>,
@@ -135,7 +146,7 @@ struct ContentControls<'a> {
 }
 
 impl<'a> ContentControls<'a> {
-    fn new(label: impl Into<Label>, frames: &'a [ControlFrame], checks: &'a [Rect], button: Option<Rect>) -> Self {
+    fn new(label: impl Into<Label>, frames: &'a [ControlFrame], checks: &'a [CheckTarget], button: Option<Rect>) -> Self {
         ContentControls { common: Common::new(), frames, checks, button, toggled: None, opened: false, button_at: None }.label(label)
     }
 }
@@ -187,8 +198,8 @@ impl Component for ContentControls<'_> {
 
     fn parts(&mut self, _rect: Rect, cx: &mut PartsCx<'_, Self>) {
         let handle = HitPriority::new(HitLevel::Handle, 0);
-        for (i, r) in self.checks.iter().enumerate() {
-            cx.part(CHECK.at(i as u64), HitShape::Rect(grown(*r, cx.style)))
+        for (i, target) in self.checks.iter().enumerate() {
+            cx.part(CHECK.at(i as u64), HitShape::Rect(grown(target.rect, cx.style)))
                 .sense(Sense::CLICK | Sense::KEEP_FOCUS)
                 .priority(handle)
                 .cursor(CursorIcon::PointingHand)
@@ -244,8 +255,16 @@ impl Component for ContentControls<'_> {
     }
 
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
-        for i in 0..self.checks.len() {
-            access.node(CHECK.at(i as u64), Role::CHECK_BOX).name = Name::Text(tl!("Check box").to_string());
+        for (i, target) in self.checks.iter().enumerate() {
+            let part = CHECK.at(i as u64);
+            if let Some(radio) = &target.radio {
+                let node = access.node(part, Role::RADIO_BUTTON);
+                node.name = Name::Text(radio.label.clone());
+                node.flags.set(Flags::CHECKED, radio.checked);
+                node.enabled = !radio.locked;
+            } else {
+                access.node(part, Role::CHECK_BOX).name = Name::Text(tl!("Check box").to_string());
+            }
         }
         if self.button.is_some() {
             access.node(PartRef::from(BUTTON), Role::BUTTON).name = Name::Text(tl!("Choose item").to_string());
@@ -272,11 +291,16 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
         if design { app.session.doc.control_ranges(story).into_iter().take(MAX_FRAMED).collect() } else { current.clone().into_iter().collect() };
     // Check boxes are clickable wherever they are, framed or not.
     let all = if design { shown.clone() } else { app.session.doc.control_ranges(story) };
-    let mut check_rects = Vec::new();
+    let mut checks = Vec::new();
     let mut check_at = Vec::new();
     for r in all.iter().filter(|r| matches!(r.control.kind, ControlKind::CheckBox { .. })).take(MAX_FRAMED) {
-        if let Some(f) = frames(app, layout, body, r).first() {
-            check_rects.push(*f);
+        if let Some(rect) = frames(app, layout, body, r).first().copied() {
+            let radio = r.control.radio_state().map(|_| RadioAccess {
+                label: if r.control.title.is_empty() { tl!("Radio choice").to_string() } else { r.control.title.clone() },
+                checked: matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. }),
+                locked: !r.control.lock.can_edit(),
+            });
+            checks.push(CheckTarget { rect, radio });
             check_at.push(r.content_start());
         }
     }
@@ -299,8 +323,8 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
         }
         framed.push(ControlFrame { rects, title, current: is_current });
     }
-    let out = ContentControls::new(tl!("Content controls").to_string(), &framed, &check_rects, button.as_ref().map(|(last, _)| *last))
-        .show_at(ui, body.rect);
+    let out =
+        ContentControls::new(tl!("Content controls").to_string(), &framed, &checks, button.as_ref().map(|(last, _)| *last)).show_at(ui, body.rect);
     // The pointer parts preserve the caret. Give the page focus before a popup opens so closing it
     // returns to the page even when another field had the keyboard before the click.
     if (out.toggled.is_some() || out.opened) && !app.canvas.focused(ui.ctx()) {
@@ -545,6 +569,34 @@ mod tests {
         click_at(&mut h, tick);
         assert!(check_box_is_ticked(&h), "the click ticks the box");
         assert!(page_focused(&h), "the page keeps the keyboard");
+    }
+
+    #[test]
+    fn clicking_an_imported_radio_selects_only_that_choice() {
+        let input = br#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:form="urn:oasis:names:tc:opendocument:xmlns:form:1.0"
+            xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+            office:mimetype="application/vnd.oasis.opendocument.text" office:version="1.3">
+            <office:body><office:text><office:forms><form:form form:name="Form">
+                <form:radio form:id="north" form:name="Direction" form:label="North" form:selected="true" form:current-selected="false"/>
+                <form:radio form:id="south" form:name="Direction" form:label="South" form:selected="false" form:current-selected="true"/>
+            </form:form></office:forms><text:p><draw:control text:anchor-type="as-char" draw:control="north"/></text:p>
+            <text:p><draw:control text:anchor-type="as-char" draw:control="south"/></text:p></office:text></office:body></office:document>"#;
+        let document = wordcraft_engine::io::open_bytes("choices.fodt", input).unwrap();
+        let app = WordApp::new(wordcraft_engine::Session::new(document), Default::default());
+        let mut h = harness(app);
+        focus_page(&mut h);
+        let north = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "North").rect().center();
+        let south = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "South");
+        assert_eq!(south.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+        click_at(&mut h, north);
+        let north = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "North");
+        assert_eq!(north.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+        let ranges = h.state().session.doc.control_ranges(wordcraft_doc::StoryRef::Body);
+        let selected = ranges.iter().find(|r| matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. })).unwrap();
+        assert_eq!(selected.control.title, "North");
+        assert_eq!(ranges.iter().filter(|r| matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. })).count(), 1);
+        assert!(page_focused(&h));
     }
 
     /// Verifies that a real key reaches the document after the control's popup closes.

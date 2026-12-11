@@ -17,7 +17,7 @@ const USAGE: &str = "\
 wordcraft-cli — WordCraft from the command line
 
 USAGE:
-  wordcraft-cli convert <in> <out> [--markup] [--update-fields] [--strict] [--format wordml2003|flatopc]
+  wordcraft-cli convert <in> <out> [--markup] [--update-fields] [--strict] [--flatten-radio-controls] [--format wordml2003|flatopc]
                                               convert between formats (docx, doc [read], pdf, odt, rtf, html, md, tex, txt, json, png,
                                               xml); --update-fields refreshes unlocked fields before saving
                                               (if protection blocks updates, they are skipped with a warning);
@@ -25,6 +25,8 @@ USAGE:
                                               --format wordml2003 a Word 2003 XML Document;
                                               --markup (Print Markup): comments beside each page and
                                               tracked changes in pdf/png, a comment list in html/md/txt;
+                                              --flatten-radio-controls exports locked radio labels
+                                                in a Word copy and warns if radio interactivity is lost.
                                               --strict (pdf or png output only) writes nothing and exits 3
                                               if a character can't be drawn or a picture is missing or
                                               undecodable; the report is on stderr, with one JSON line
@@ -365,6 +367,7 @@ const PASSWORD_OPTIONS: &[OptionSpec] =
 const CONVERT_OPTIONS: &[OptionSpec] = &[
     OptionSpec { name: "--markup", takes_value: false },
     OptionSpec { name: "--format", takes_value: true },
+    OptionSpec { name: "--flatten-radio-controls", takes_value: false },
     OptionSpec { name: "--update-fields", takes_value: false },
     OptionSpec { name: "--strict", takes_value: false },
     OptionSpec { name: "--password", takes_value: true },
@@ -654,6 +657,11 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
     let lower_output = o.to_ascii_lowercase();
     let to_png = lower_output.ends_with(".png");
     let to_pdf = lower_output.ends_with(".pdf");
+    let flatten_radios = rest.iter().any(|arg| arg == "--flatten-radio-controls");
+    let extension = std::path::Path::new(&lower_output).extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if flatten_radios && !wordcraft_engine::io::is_word_package(extension) {
+        return Err("convert: --flatten-radio-controls needs a .docx, .docm, .dotx or .dotm output".into());
+    }
     if strict && !to_png && !to_pdf {
         return Err("convert: --strict needs a .pdf or .png output".into());
     }
@@ -668,6 +676,10 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
         let mut params = json!({"path": o, "markup": markup, "strict": strict});
         if let Some(f) = format {
             params["format"] = json!(f);
+        }
+        if flatten_radios {
+            params["copy"] = json!(true);
+            params["flattenRadioControls"] = json!(true);
         }
         if to_pdf {
             params["metricFontNotices"] = json!(true);
@@ -688,6 +700,7 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
     } else if to_pdf {
         report_pdf_metric_font_notices(&saved);
     }
+    report_run_result("file.save", &saved, false)?;
     // The confirmation is a result, so it goes to stdout with the others (#7070).
     write_stdout(|w| writeln!(w, "wrote {}", escape_output_path(&o)))
 }

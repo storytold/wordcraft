@@ -18094,3 +18094,146 @@ fn a_checked_save_writes_only_over_the_file_it_expects() {
     assert_eq!(crate::io::file_stamp(&path), Some(stamp));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Original packaged ODT: two forms use the same radio group name beside a normal checkbox.
+fn odt_radio_fixture() -> Vec<u8> {
+    let mut forms = String::new();
+    let mut anchors = String::new();
+    for (form, choices) in [("A", [("North", true, false), ("South", false, true)]), ("B", [("East", true, true), ("West", false, false)])] {
+        forms.push_str(&format!(r#"<form:form form:name="{form}">"#));
+        for (label, default, current) in choices {
+            forms.push_str(&format!(
+                r#"<form:radio form:id="{label}" form:name="Direction" form:label="{label}" form:selected="{default}" form:current-selected="{current}"/>"#
+            ));
+            anchors.push_str(&format!(r#"<text:p><draw:control text:anchor-type="as-char" draw:control="{label}"/></text:p>"#));
+        }
+        if form == "A" {
+            forms.push_str(r#"<form:checkbox form:id="ordinary" form:name="ordinary" form:label="Ordinary" form:current-state="checked"/>"#);
+            anchors.push_str(r#"<text:p><draw:control text:anchor-type="as-char" draw:control="ordinary"/></text:p>"#);
+        }
+        forms.push_str("</form:form>");
+    }
+    let content = format!(
+        r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:form="urn:oasis:names:tc:opendocument:xmlns:form:1.0"
+            xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+            office:version="1.3"><office:body><office:text><office:forms>{forms}</office:forms>{anchors}</office:text></office:body></office:document-content>"#,
+    );
+    let mut zip = craft_zip::Writer::new();
+    zip.add("mimetype", b"application/vnd.oasis.opendocument.text", craft_zip::Compression::Stored).unwrap();
+    zip.add("content.xml", content.as_bytes(), craft_zip::Compression::Stored).unwrap();
+    zip.finish().unwrap()
+}
+
+#[test]
+fn odt_radio_choices_keep_current_default_and_form_scope_through_edits_and_reopen() {
+    fn check(doc: &wordcraft_doc::Document, north: bool) {
+        use wordcraft_doc::ControlKind;
+
+        let ranges = doc.control_ranges(StoryRef::Body);
+        let by_name = |name| ranges.iter().find(|r| r.control.title == name).unwrap();
+        let group_a = by_name("North").control.radio_state().unwrap().form;
+        let group_b = by_name("East").control.radio_state().unwrap().form;
+        assert_ne!(group_a, group_b);
+        for (label, form, default, current) in
+            [("North", group_a, true, north), ("South", group_a, false, !north), ("East", group_b, true, true), ("West", group_b, false, false)]
+        {
+            let range = by_name(label);
+            let radio = range.control.radio_state().unwrap();
+            assert_eq!((radio.form, radio.group.as_str(), radio.default_selected), (form, "Direction", default));
+            assert!(matches!(range.control.kind, ControlKind::CheckBox { checked, .. } if checked == current));
+            assert_eq!(doc.control_text(range), if current { "◉" } else { "○" });
+        }
+        assert!(by_name("Ordinary").control.radio_state().is_none());
+        assert!(matches!(by_name("Ordinary").control.kind, ControlKind::CheckBox { checked: true, .. }));
+    }
+
+    let original = crate::io::open_bytes("directions.odt", &odt_radio_fixture()).unwrap();
+    let saved = crate::io::save_bytes("directions.odt", &original).unwrap();
+    let mut s = Session::new(crate::io::open_bytes("directions.odt", &saved).unwrap());
+    check(&s.doc, false);
+    let select = |session: &mut Session, label: &str| {
+        let p = session.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.title == label).unwrap().content_start();
+        run(session, "developer.toggleCheckBox", json!({"at": p}));
+    };
+    select(&mut s, "North");
+    check(&s.doc, true);
+    run(&mut s, "edit.undo", json!({}));
+    check(&s.doc, false);
+    run(&mut s, "edit.redo", json!({}));
+    check(&s.doc, true);
+    select(&mut s, "North");
+    check(&s.doc, true);
+
+    run(&mut s, "developer.properties", json!({"control": "North", "lockEdit": true}));
+    let locked = s.doc.clone();
+    assert!(s.run("developer.toggleCheckBox", &json!({"control": "South"})).is_err());
+    assert_eq!(s.doc, locked, "an already selected locked peer vetoes the whole group edit");
+    run(&mut s, "developer.properties", json!({"control": "North", "lockEdit": false}));
+    select(&mut s, "South");
+    check(&s.doc, false);
+
+    let edited = crate::io::save_bytes("directions.odt", &s.doc).unwrap();
+    check(&crate::io::open_bytes("directions.odt", &edited).unwrap(), false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn docx_radio_export_refuses_before_writing_and_warns_only_on_flattened_copy() {
+    use wordcraft_doc::ControlKind;
+
+    let dir = scratch_dir("radio-export");
+    let source = dir.join("directions.odt");
+    let output = dir.join("directions.docx");
+    let input = odt_radio_fixture();
+    std::fs::write(&source, &input).unwrap();
+    let mut s = Session::new(crate::io::open_path(&source).unwrap());
+    s.path = Some(source.clone());
+    s.dirty = true;
+    let before = s.doc.clone();
+
+    for args in [
+        json!({"path": output, "password": "a save password"}),
+        json!({"path": output, "copy": true}),
+        json!({"path": output, "flattenRadioControls": true}),
+    ] {
+        assert!(s.run("file.save", &args).unwrap_err().to_string().contains("radio groups"));
+        assert!(!output.exists());
+        assert!(s.password.is_none(), "a refusal changes no password");
+        assert_eq!(s.doc, before);
+        assert!(s.dirty);
+    }
+
+    let result = run(&mut s, "file.saveAs", json!({"path": output, "copy": true, "flattenRadioControls": true}));
+    assert!(result["warning"].as_str().unwrap().contains("locked labels"));
+    assert_eq!(s.path.as_ref(), Some(&source));
+    assert_eq!(s.doc, before);
+    assert!(s.dirty);
+    assert_eq!(std::fs::read(&source).unwrap(), input);
+    let reopened = crate::io::open_path(&output).unwrap();
+    for range in reopened.control_ranges(StoryRef::Body) {
+        if range.control.title == "Ordinary" {
+            assert!(matches!(range.control.kind, ControlKind::CheckBox { checked: true, .. }));
+            assert!(range.control.lock.can_edit());
+        } else {
+            assert!(matches!(range.control.kind, ControlKind::RichText));
+            assert!(!range.control.lock.can_edit());
+            assert!(reopened.control_text(&range).contains(&range.control.title));
+        }
+    }
+    let controls = reopened.control_ranges(StoryRef::Body);
+    assert_eq!(controls.len(), 5);
+    assert_eq!(controls.iter().filter(|r| !r.control.lock.can_edit()).count(), 4);
+
+    let odt_copy = dir.join("copy.odt");
+    let result = run(&mut s, "file.saveAs", json!({"path": odt_copy, "copy": true}));
+    assert!(result.get("warning").is_none());
+    assert!(crate::io::open_path(&odt_copy).unwrap().has_radio_controls());
+    let checkbox_only = dir.join("checkbox.docx");
+    let mut check = Session::new(wordcraft_doc::Document::new());
+    run(&mut check, "developer.checkBox", json!({}));
+    let result = run(&mut check, "file.save", json!({"path": checkbox_only}));
+    assert!(result.get("warning").is_none());
+    assert!(checkbox_only.is_file());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

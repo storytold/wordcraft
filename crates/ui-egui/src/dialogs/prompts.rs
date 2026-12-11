@@ -160,6 +160,32 @@ pub(crate) fn open_discard_recovery(app: &mut WordApp, id: &str, name: &str) -> 
     open_with(app, None, Keyed::new("discardRecovery", prompt), DialogHooks { prepare: None, settle: settle_discard })
 }
 
+/// Confirm an explicit export without adopting the lossy copy as the document's own file.
+pub(crate) fn open_radio_export(app: &mut WordApp, path: String) -> DialogId {
+    let document = app.session.document_id();
+    let revision = app.session.rev();
+    let prompt = StandardPrompt::custom(tl!("Radio choices will become locked labels in the Word copy."))
+        .title(tl!("Export radio choices"))
+        .paragraph(tl!("Save as ODT to keep the radio groups editable."))
+        .button(PromptChoice::Proceed, tl!("Export copy"))
+        .button(PromptChoice::Cancel, tl!("Cancel"))
+        .tag((document, revision, path));
+    open_with(app, None, Keyed::new("exportRadioChoices", prompt), DialogHooks { prepare: None, settle: settle_radio_export })
+}
+
+fn settle_radio_export(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+    let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
+        return Settle::Keep;
+    };
+    if let DialogResult::Ok(mut answer) = result
+        && matches!(answer.choice, PromptChoice::Proceed)
+        && let Some((document, revision, path)) = answer.take_tag::<(u64, u64, String)>()
+    {
+        app.finish_radio_export(document, revision, path);
+    }
+    Settle::Done
+}
+
 /// The open discard-recovery prompt, for `ui.recoveryDiscard {answer}` to answer through the host.
 pub(crate) fn pending_discard_recovery(app: &WordApp) -> Option<DialogId> {
     // PLAN: assumed `OpenDialog { id: DialogId, key: Option<String> }` (`open_dialogs()`).

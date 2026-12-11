@@ -276,6 +276,10 @@ effect is not yet visible.
 discard unsaved work is **refused with an error** (the app keeps running and the edits stay);
 save first (`file.save`), or pass `{"force": true}` to discard the changes and go ahead.
 
+Save ODT radio groups as ODT to keep them editable. To export them as locked labels in a Word package,
+call `file.saveAs` with `{"path":"copy.docx","copy":true,"flattenRadioControls":true}`. The result
+includes a `warning` when the Word copy loses radio interactivity.
+
 `file.close` closes the shown document, so it is refused while that document has unsaved
 changes (`unsaved changes: pass save or force`); `{"save": true}` writes it first (a document with no
 file yet is an error, never a prompt) and then closes it; the bare form `{"method": "file.close", "params": {"force": true}}` (a method name that is a

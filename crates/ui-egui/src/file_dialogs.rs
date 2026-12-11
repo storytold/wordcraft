@@ -489,6 +489,12 @@ impl WordApp {
                     // An export is a copy: the document keeps its own file and changes (#6131).
                     self.run("file.saveAs", json!({"path": path, "format": format, "copy": true}))
                 } else {
+                    let suffix = std::path::Path::new(&path).extension().and_then(|ext| ext.to_str()).unwrap_or("");
+                    if wordcraft_engine::io::is_word_package(&suffix.to_ascii_lowercase()) && self.session.doc.has_radio_controls() {
+                        self.clear_export_error();
+                        crate::dialogs::prompts::open_radio_export(self, path);
+                        return Ok(json!({"pending": "exportRadioChoices"}));
+                    }
                     // An export is a copy: the document keeps its own file and changes (#6131).
                     self.run("file.saveAs", json!({"path": path, "copy": true}))
                 };
@@ -582,6 +588,25 @@ impl WordApp {
     fn fail_save_as(&mut self, error: &str) {
         self.status(error.to_string());
         self.backstage_state.save_as_error = Some(error.to_string());
+    }
+
+    /// Finish a radio export only for the document and revision shown in the confirmation.
+    pub(crate) fn finish_radio_export(&mut self, document: u64, revision: u64, path: String) {
+        if (self.session.document_id(), self.session.rev()) != (document, revision) {
+            self.fail_export(tl!("The document changed. Choose Export again to confirm the current document.").to_string());
+            return;
+        }
+        match self.run("file.saveAs", json!({"path": path, "copy": true, "flattenRadioControls": true})) {
+            Ok(result) => {
+                self.clear_export_error();
+                if let Some(warning) = result.get("warning").and_then(Value::as_str) {
+                    self.status_long(tl!(warning));
+                }
+            }
+            Err(error) => {
+                self.fail_export(error);
+            }
+        }
     }
 
     /// An export failed or was refused: say so on the status bar and, for the Export page,

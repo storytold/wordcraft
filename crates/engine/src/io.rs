@@ -64,6 +64,8 @@ pub struct ExportOptions {
     /// An `.xml` copy is a Word 2003 XML Document (WordprocessingML 2003) instead of a Word XML
     /// Document (Flat OPC): `format: "wordml2003"` on the save commands.
     pub word2003: bool,
+    /// Allow a Word package copy to render ODT radio choices as locked text.
+    pub flatten_radio_controls: bool,
     /// How digits look in PDFs and page images (the Numeral setting, `System` resolved).
     pub numeral: wordcraft_layout::NumeralMode,
     /// How tracked changes are marked in PDFs and page images (Track Changes Options): the
