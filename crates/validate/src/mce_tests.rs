@@ -1562,79 +1562,101 @@ fn assert_invalid_xml_prefix_bind_unwinds_and_fuses(proj: &mut MceProjector<'_>,
     }
 }
 
-#[test]
-fn projector_from_reader_pending_pop_err_does_not_leak_partial_binding() {
-    // Pending pop from Event::Empty before MceProjector::from_reader: the failed element's
-    // partial xmlns:p="urn:leak" binding must be popped back to enclosing level 1 (urn:outer).
-    let xml_after_empty = r#"<root xmlns:p="urn:outer"><empty xmlns:p="urn:empty"/><bad xmlns:p="urn:leak" xmlns:xml="urn:wrong"/></root>"#;
-    let mut reader = XmlReader::new(xml_after_empty);
-    assert!(matches!(reader.read_event().expect("root"), Event::Start(_)));
-    assert!(matches!(reader.read_event().expect("empty"), Event::Empty(_)));
-    assert_eq!(reader.resolver_level(), 2);
-    let mut proj = MceProjector::from_reader(reader, 64, 64);
-    assert_invalid_xml_prefix_bind_unwinds_and_fuses(&mut proj, 1, Some(b"urn:outer"));
-
-    // Pending pop from Event::End before MceProjector::from_reader: same guarantee.
-    let xml_after_end = r#"<root xmlns:p="urn:outer"><child xmlns:p="urn:child"></child><bad xmlns:p="urn:leak" xmlns:xml="urn:wrong"/></root>"#;
-    let mut reader_end = XmlReader::new(xml_after_end);
-    assert!(matches!(reader_end.read_event().expect("root"), Event::Start(_)));
-    assert!(matches!(reader_end.read_event().expect("child start"), Event::Start(_)));
-    assert!(matches!(reader_end.read_event().expect("child end"), Event::End(_)));
-    assert_eq!(reader_end.resolver_level(), 2);
-    let mut proj_end = MceProjector::from_reader(reader_end, 64, 64);
-    assert_invalid_xml_prefix_bind_unwinds_and_fuses(&mut proj_end, 1, Some(b"urn:outer"));
-
-    // Closing an enclosing element opened before from_reader drops resolver level to 0 before
-    // the next bad element; cleanup must unwind to level 0 with no urn:leak surviving.
-    let xml_after_unmatched_end = r#"<root xmlns:p="urn:outer"></root><bad xmlns:p="urn:leak" xmlns:xml="urn:wrong"/>"#;
-    let mut reader_root = XmlReader::new(xml_after_unmatched_end);
-    assert!(matches!(reader_root.read_event().expect("root"), Event::Start(_)));
-    let mut proj_root = MceProjector::from_reader(reader_root, 64, 64);
-    assert!(matches!(proj_root.next_event().expect("end root"), ProjectedEvent::Event(Event::End(_))));
-    assert_invalid_xml_prefix_bind_unwinds_and_fuses(&mut proj_root, 0, None);
+fn assert_from_reader_rejects_open_ancestor(reader: XmlReader<'_>, max_depth: usize, label: &str) {
+    let err = match MceProjector::from_reader(reader, 64, max_depth) {
+        Err(err) => err,
+        Ok(_) => panic!("{label}: adopting XmlReader inside an open element must fail closed"),
+    };
+    assert!(
+        matches!(err, XmlError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
+        "{label}: expected InvalidInput adoption error, got {err}"
+    );
 }
 
-fn assert_adopted_depth_budget(xml: &str, max_depth: usize) {
-    let mut full = MceProjector::with_limits(xml, 64, max_depth);
+#[test]
+fn projector_from_reader_pending_pop_err_does_not_leak_partial_binding() {
+    // Pending pop from a closed top-level Event::Empty before MceProjector::from_reader:
+    // resolver_level() flushes from 1 to 0 (empty MCE scope), adoption succeeds, and the
+    // failed element's partial xmlns:p="urn:leak" binding unwinds cleanly to level 0.
+    let xml_after_empty = r#"<empty xmlns:p="urn:empty"/><bad xmlns:p="urn:leak" xmlns:xml="urn:wrong"/>"#;
+    let mut reader = XmlReader::new(xml_after_empty);
+    assert!(matches!(reader.read_event().expect("empty"), Event::Empty(_)));
+    assert_eq!(reader.resolver_level(), 1);
+    let mut proj = MceProjector::from_reader(reader, 64, 64).expect("depth-0 adoption after empty pending pop");
+    assert_invalid_xml_prefix_bind_unwinds_and_fuses(&mut proj, 0, None);
+
+    // Pending pop from a closed top-level Event::End before MceProjector::from_reader: same guarantee.
+    let xml_after_end = r#"<child xmlns:p="urn:child"></child><bad xmlns:p="urn:leak" xmlns:xml="urn:wrong"/>"#;
+    let mut reader_end = XmlReader::new(xml_after_end);
+    assert!(matches!(reader_end.read_event().expect("child start"), Event::Start(_)));
+    assert!(matches!(reader_end.read_event().expect("child end"), Event::End(_)));
+    assert_eq!(reader_end.resolver_level(), 1);
+    let mut proj_end = MceProjector::from_reader(reader_end, 64, 64).expect("depth-0 adoption after end pending pop");
+    assert_invalid_xml_prefix_bind_unwinds_and_fuses(&mut proj_end, 0, None);
+
+    // Pending pop from Event::Empty / Event::End while an outer <root> remains open leaves
+    // resolver_level() == 1 after flushing, so from_reader fails closed.
+    let nested_empty = r#"<root xmlns:p="urn:outer"><empty xmlns:p="urn:empty"/><bad/></root>"#;
+    let mut reader_nested = XmlReader::new(nested_empty);
+    assert!(matches!(reader_nested.read_event().expect("root"), Event::Start(_)));
+    assert!(matches!(reader_nested.read_event().expect("empty"), Event::Empty(_)));
+    assert_eq!(reader_nested.resolver_level(), 2);
+    assert_from_reader_rejects_open_ancestor(reader_nested, 64, "nested pending pop from empty");
+
+    let mut reader_root = XmlReader::new(r#"<root xmlns:p="urn:outer"></root>"#);
+    assert!(matches!(reader_root.read_event().expect("root"), Event::Start(_)));
+    assert_from_reader_rejects_open_ancestor(reader_root, 64, "open root before end");
+}
+
+fn assert_depth0_adopted_depth_budget(xml: &str, max_depth: usize) {
+    let prolog_xml = format!(r#"<?xml version="1.0" encoding="UTF-8"?>{xml}"#);
+    let mut full = MceProjector::with_limits(&prolog_xml, 64, max_depth);
+    assert!(matches!(full.next_event().expect("full decl"), ProjectedEvent::Event(Event::Decl(_))));
     assert!(matches!(full.next_event().expect("full root"), ProjectedEvent::Event(Event::Start(_))));
     assert!(matches!(full.next_event().expect("full depth budget"), ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
 
-    let mut reader = XmlReader::new(xml);
-    assert!(matches!(reader.read_event().expect("reader root"), Event::Start(_)));
-    let mut adopted = MceProjector::from_reader(reader, 64, max_depth);
-    assert_eq!(adopted.depth(), 1, "adopted projector must include pre-opened ancestor in depth()");
+    let mut reader = XmlReader::new(&prolog_xml);
+    assert!(matches!(reader.read_event().expect("reader decl"), Event::Decl(_)));
+    let mut adopted = MceProjector::from_reader(reader, 64, max_depth).expect("depth-0 adoption after XML decl");
+    assert_eq!(adopted.depth(), 0);
+    assert!(matches!(adopted.next_event().expect("adopted root"), ProjectedEvent::Event(Event::Start(_))));
     assert!(matches!(adopted.next_event().expect("adopted depth budget"), ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
     assert!(adopted.budget_exceeded() == Some(BudgetLimit::Depth));
 }
 
 #[test]
 fn projector_from_reader_depth_budget_counts_pre_adoption_ancestors() {
-    // Adopted reader positioned inside <root> (raw depth 1) with max_depth = 1 must stop at
-    // <child> with BudgetExceeded(Depth), matching a full-text projector with max_depth = 1.
-    assert_adopted_depth_budget("<root><child></child></root>", 1);
+    // Adopting inside an open ancestor (<root> or <w:body>) fails closed so pre-adoption
+    // ancestors can never bypass depth limits or drop ancestor MCE scope.
+    let mut open_root = XmlReader::new("<root><child></child></root>");
+    assert!(matches!(open_root.read_event().expect("root"), Event::Start(_)));
+    assert_from_reader_rejects_open_ancestor(open_root, 1, "open root with max_depth=1");
 
-    // Pending pop from an already-closed <empty/> before from_reader must not inflate depth;
-    // closing pre-adoption </root> decrements depth() back to 0.
-    let xml_with_empty = "<root><empty/><child></child></root>";
-    let mut reader_empty = XmlReader::new(xml_with_empty);
-    assert!(matches!(reader_empty.read_event().expect("root"), Event::Start(_)));
+    // Adopting at depth 0 after XML declaration matches full-text depth enforcement.
+    assert_depth0_adopted_depth_budget("<root><child></child></root>", 1);
+
+    // Pending pop from an already-closed top-level <empty/> before from_reader must not
+    // inflate depth; opening and closing <root><child></child></root> respects max_depth = 2.
+    let mut reader_empty = XmlReader::new("<empty/><root><child></child></root>");
     assert!(matches!(reader_empty.read_event().expect("empty"), Event::Empty(_)));
-    let mut proj_empty = MceProjector::from_reader(reader_empty, 64, 2);
-    assert_eq!(proj_empty.depth(), 1);
+    let mut proj_empty = MceProjector::from_reader(reader_empty, 64, 2).expect("depth-0 adoption after empty");
+    assert_eq!(proj_empty.depth(), 0);
+    assert!(matches!(proj_empty.next_event().expect("root start"), ProjectedEvent::Event(Event::Start(_))));
     assert!(matches!(proj_empty.next_event().expect("child start"), ProjectedEvent::Event(Event::Start(_))));
     assert_eq!(proj_empty.depth(), 2);
     assert!(matches!(proj_empty.next_event().expect("child end"), ProjectedEvent::Event(Event::End(_))));
-    assert_eq!(proj_empty.depth(), 1);
     assert!(matches!(proj_empty.next_event().expect("root end"), ProjectedEvent::Event(Event::End(_))));
     assert_eq!(proj_empty.depth(), 0);
     assert!(matches!(proj_empty.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
 
-    // Fallback lookahead depth bound must also count pre-adoption ancestors:
-    // <w:body> (1) -> <mc:AlternateContent> (2) -> <mc:Fallback> (3) -> <inner> (4 > max_depth 3).
+    // Fallback lookahead depth bound matches full-text projection after depth-0 prolog adoption.
     let fb_xml = format!(
         r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Fallback><inner></inner></mc:Fallback></mc:AlternateContent></w:body>"#
     );
-    assert_adopted_depth_budget(&fb_xml, 3);
+    assert_depth0_adopted_depth_budget(&fb_xml, 3);
+    let mut open_body = XmlReader::new(&fb_xml);
+    assert!(matches!(open_body.read_event().expect("body"), Event::Start(_)));
+    assert_from_reader_rejects_open_ancestor(open_body, 3, "open w:body before fallback");
 }
 
 #[test]
@@ -1652,12 +1674,10 @@ fn projector_eof_with_unclosed_elements_returns_read_error() {
         format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><w:unclosed>"#);
     assert!(project(&skipped_unclosed).is_err(), "EOF inside unclosed skipped branch must return Err");
 
-    // Pre-adoption ancestor left unclosed at EOF via from_reader also returns a read error.
+    // Adopting a reader positioned inside an unclosed <root> fails closed at construction time.
     let mut reader = XmlReader::new("<root><child/>");
     assert!(matches!(reader.read_event().expect("root"), Event::Start(_)));
-    let mut adopted = MceProjector::from_reader(reader, 64, 64);
-    assert!(matches!(adopted.next_event().expect("child"), ProjectedEvent::Event(Event::Empty(_))));
-    assert!(adopted.next_event().is_err(), "EOF with unclosed pre-adoption <root> must return Err");
+    assert_from_reader_rejects_open_ancestor(reader, 64, "unclosed pre-adoption root");
 
     // EOF during a Fallback probe preserves Unresolved(FallbackOrder) first, then returns a read
     // error when replayed EOF is reached with elements still open.
@@ -2300,4 +2320,81 @@ fn projector_non_colliding_obscured_namespace_binding_projects_cleanly() {
             "{label} must project cleanly without Unresolved"
         );
     }
+}
+
+fn assert_prolog_adoption_matches_full_and_nested_rejects(label: &str, body_xml: &str, expected: &[Step]) {
+    let full_xml = format!(r#"<?xml version="1.0" encoding="UTF-8"?><!-- prolog -->{body_xml}"#);
+    let full = project(&full_xml).unwrap_or_else(|err| panic!("{label}: full projection failed: {err}"));
+    assert_eq!(full, expected, "{label}: baseline full-document projection mismatch");
+
+    // Depth-0 adoption after XML prolog has a provably empty MCE scope and must project
+    // identically to reading the document without adoption.
+    let mut prolog_reader = XmlReader::new(&full_xml);
+    assert!(matches!(prolog_reader.read_event().expect("decl"), Event::Decl(_)));
+    assert!(matches!(prolog_reader.read_event().expect("comment"), Event::Comment(_)));
+    let adopted = MceProjector::from_reader(prolog_reader, 64, 64).unwrap_or_else(|err| panic!("{label}: depth-0 adoption failed: {err}"));
+    assert_eq!(project_with(adopted).expect("adopted projection"), full, "{label}: depth-0 adoption must match full projection");
+
+    // Nested adoption part-way through the ancestor's subtree (depth 1 and depth 2) must fail
+    // closed instead of silently discarding ancestor mc:Ignorable / mc:ProcessContent scope.
+    for open_count in [1usize, 2usize] {
+        let mut nested_reader = XmlReader::new(body_xml);
+        for _ in 0..open_count {
+            assert!(matches!(nested_reader.read_event().expect("open ancestor"), Event::Start(_)));
+        }
+        assert_from_reader_rejects_open_ancestor(nested_reader, 64, label);
+    }
+}
+
+#[test]
+fn projector_from_reader_rejects_nested_adoption_under_mce_scope() {
+    let expected = vec![
+        Step::Start(NS_W.to_string(), "document".to_string()),
+        Step::Start(NS_W.to_string(), "body".to_string()),
+        Step::Empty(NS_W.to_string(), "p".to_string()),
+        Step::End(NS_W.to_string(), "body".to_string()),
+        Step::End(NS_W.to_string(), "document".to_string()),
+    ];
+
+    // 1. Ancestor declares mc:Ignorable="z"; nested adoption inside <w:document> / <w:body>
+    //    must fail closed rather than emitting <z:ext> as non-ignorable.
+    let ignorable_xml = format!(
+        r#"<w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="urn:strip" mc:Ignorable="z"><w:body><z:ext><w:p/></z:ext><w:p/></w:body></w:document>"#
+    );
+    assert_prolog_adoption_matches_full_and_nested_rejects("ancestor mc:Ignorable", &ignorable_xml, &expected);
+
+    // 2. Ancestor declares mc:Ignorable="z" + mc:ProcessContent="z:wrap"; nested adoption
+    //    must fail closed rather than emitting <z:wrap> instead of unwrapping it.
+    let process_content_xml = format!(
+        r#"<w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="urn:strip" mc:Ignorable="z" mc:ProcessContent="z:wrap"><w:body><z:wrap><w:p/></z:wrap></w:body></w:document>"#
+    );
+    assert_prolog_adoption_matches_full_and_nested_rejects("ancestor mc:ProcessContent", &process_content_xml, &expected);
+
+    // 3. Ancestor <mc:AlternateContent> after a closed selected <mc:Choice Requires="w"/>
+    //    (pending pop leaves depth 2) must fail closed rather than selecting <mc:Fallback>.
+    let alt_xml = format!(
+        r#"<w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice Requires="w"/><mc:Fallback><w:wrong/></mc:Fallback></mc:AlternateContent></w:document>"#
+    );
+    let mut alt_reader = XmlReader::new(&alt_xml);
+    assert!(matches!(alt_reader.read_event().expect("doc"), Event::Start(_)));
+    assert!(matches!(alt_reader.read_event().expect("alt"), Event::Start(_)));
+    assert!(matches!(alt_reader.read_event().expect("choice"), Event::Empty(_)));
+    assert_from_reader_rejects_open_ancestor(alt_reader, 64, "inside AlternateContent after closed Choice");
+
+    // 4. Closed top-level element with mc:Ignorable flushes pending pop to depth 0 (empty MCE
+    //    scope), so subsequent adoption projects a following element without stale strip rules.
+    let closed_ign_xml = format!(
+        r#"<ignored xmlns:mc="{NS_MC}" xmlns:z="urn:strip" mc:Ignorable="z"/><w:document xmlns:w="{NS_W}" xmlns:z="urn:strip"><z:item/></w:document>"#
+    );
+    let mut closed_reader = XmlReader::new(&closed_ign_xml);
+    assert!(matches!(closed_reader.read_event().expect("closed ignored"), Event::Empty(_)));
+    let adopted = MceProjector::from_reader(closed_reader, 64, 64).expect("depth-0 adoption after closed mc:Ignorable element");
+    assert_eq!(
+        project_with(adopted).expect("projection after closed element"),
+        vec![
+            Step::Start(NS_W.to_string(), "document".to_string()),
+            Step::Empty("urn:strip".to_string(), "item".to_string()),
+            Step::End(NS_W.to_string(), "document".to_string()),
+        ]
+    );
 }
