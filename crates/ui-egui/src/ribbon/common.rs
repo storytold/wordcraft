@@ -137,18 +137,11 @@ pub(crate) fn gallery_rows<R>(ui: &mut Ui, mut show: impl FnMut(&mut Ui) -> R) -
 }
 
 /// Shows a ribbon gallery whose tiles take any height (captioned tiles keep their picture at the top and their name
-/// under it) with its column of three scroll buttons as tall as the ribbon's body, so the gallery fills the body as
-/// the three small rows beside it do.
+/// under it) in the room of the ribbon's three rows and the gaps between them, as the three small rows beside it take.
+/// The framework keeps that room for a gallery shorter than the rows and centres it there (storytold/craft-libs#4801),
+/// so the gallery keeps the ribbon's own row height: a taller row would make Home's ribbon taller than the other tabs'.
 pub(crate) fn body_gallery<R>(ui: &mut Ui, show: impl FnOnce(&mut Ui) -> R) -> R {
-    let body = 3.0 * f32::from(super::RIBBON_LOOK.row) + 2.0 * Gap::Tight.points(ui);
-    let row = (body / 3.0).floor() as u8;
-    craft::ui::runtime::env::with_env(
-        ui,
-        |overrides| {
-            overrides.values.set(super::RIBBON_LOOK.row(row));
-        },
-        show,
-    )
+    show(ui)
 }
 
 /// Custom groups (Customize Ribbon, #379): up to three commands as stacked buttons, more as inline

@@ -453,17 +453,48 @@ mod tests {
         h.run_steps(2);
 
         let rec = h.get_by_role_and_label(Role::Button, "New shortcut: press keys");
-        assert!(rec.is_focused(), "recorder is focused before F7");
+        assert!(rec.is_focused(), "recorder is focused before F6");
 
-        // F6 is intercepted as pane-move by craft-libs' input hook ahead of the recorder; F7 exercises
-        // the real click -> focus -> key_press -> capture path inside WordApp.
-        h.key_press(egui::Key::F7);
+        // #10053: F6 moves between panes elsewhere, but a recording field takes it as a shortcut.
+        h.key_press(egui::Key::F6);
         h.run_steps(2);
 
         let fields = h.state().dialog_host.get_by_id::<CustomizeKeyboardDialog>(id).and_then(|d| d.json_fields()).unwrap();
-        assert_eq!(fields["pressed"], "F7", "recorder exposed the captured shortcut in fields");
-        let captured = h.get_by_role_and_label(Role::Button, "New shortcut: F7");
-        assert_eq!(captured.value().as_deref(), Some("F7"));
+        assert_eq!(fields["pressed"], "F6", "recorder exposed the captured shortcut in fields");
+        let captured = h.get_by_role_and_label(Role::Button, "New shortcut: F6");
+        assert_eq!(captured.value().as_deref(), Some("F6"));
+    }
+
+    /// #8983: a dialog's text field, not only the ribbon's, shows the painted I-beam on native Windows, where the
+    /// system one is drawn white over the window. Other shells keep the system text cursor.
+    #[test]
+    fn a_dialog_search_field_shows_the_painted_ibeam_on_windows() {
+        use craft::behavior::cursor::{Cursor, PaintedCursor};
+        use craft::host::target::{Caps, Os, Runtime, ShellInfo};
+        use craft::ui::InstallSpec;
+
+        let hover_search = |os: Os| {
+            let mut a = app();
+            super::open(&mut a, KEY, &json!({}), None).expect("dialog opens");
+            let shell = ShellInfo::current().os(os).runtime(Runtime::Native).caps(Caps::native(os));
+            let spec = move || InstallSpec::new(shell, std::sync::Arc::new(craft::ui::testing::windows::NoWindows));
+            let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+            h.run_steps(4);
+            let search = h.get_by_role_and_label(Role::TextInput, "Search:").rect();
+            h.hover_at(search.center());
+            h.step();
+            h.step();
+            h
+        };
+
+        let win = hover_search(Os::Windows);
+        assert_eq!(
+            craft::ui::runtime::cursor::current(&win.ctx),
+            Some(Cursor::Painted(PaintedCursor::IBeam)),
+            "the search field asks for the painted I-beam"
+        );
+        let linux = hover_search(Os::Linux);
+        assert_eq!(linux.output().platform_output.cursor_icon, egui::CursorIcon::Text, "other shells keep the text cursor");
     }
 
     #[test]

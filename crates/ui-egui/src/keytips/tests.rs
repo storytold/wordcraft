@@ -759,3 +759,21 @@ fn design_set_as_default_keytip_asks_first() {
     assert!(a.dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("designSetDefault")), "the question opens");
     assert!(store.get().is_none(), "and nothing is saved yet");
 }
+
+/// #10491: with KeyTips turned off, a click on a ribbon button and typing in the page still land.
+#[test]
+fn keytips_off_leaves_clicks_and_typing_working() {
+    let mut h = harness(app());
+    h.state_mut().run("ui.keytips", serde_json::json!({"value": false})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(!bold(&mut h));
+    egui_kittest::kittest::Queryable::get_by_role_and_label(&h, egui::accesskit::Role::Button, "Bold").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(bold(&mut h), "a click on Bold with KeyTips off turns bold on");
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    crate::test_harness::frames(&mut h, 2);
+    h.input_mut().events.extend([key_event(egui::Key::X, true, egui::Modifiers::NONE), egui::Event::Text("x".into())]);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains('x'), "typing with KeyTips off reaches the page");
+}
