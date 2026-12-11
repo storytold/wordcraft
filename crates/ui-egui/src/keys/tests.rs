@@ -1731,3 +1731,30 @@ fn text_typed_after_a_moved_paste_chord_follows_the_paste() {
     assert_eq!(body(h.state()), "externala", "the paste comes before the text typed after it");
     assert_eq!(size(&mut h), typing, "by Merge Formatting");
 }
+
+/// #10114: a moved Mod+V whose new command opens a dialog stops the pass there: text typed after the platform's paste
+/// event in the same pass does not edit the document behind the dialog.
+#[test]
+fn text_typed_after_a_moved_paste_chord_that_opens_a_dialog_stays_out_of_the_document() {
+    let mut app = new_app();
+    app.run("text.insert", json!({"text": "kiln"})).unwrap();
+    bind(&mut app, "edit.paste", &["Shift+Insert"]);
+    bind(&mut app, "review.wordCount", &["Mod+V"]);
+    let mut h = app_harness(app);
+    offer(&h, vec![ClipItem::Text("external".into())]);
+    let m = mod_held();
+    batch_frame(
+        &mut h,
+        vec![
+            egui::Event::ModifiersChanged(m),
+            key_event(Key::V, true, m),
+            egui::Event::Paste("external".into()),
+            key_event(Key::V, false, m),
+            egui::Event::ModifiersChanged(Modifiers::NONE),
+            egui::Event::Text("a".into()),
+        ],
+    );
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.state().modal_open(), "Mod+V opened its command's dialog");
+    assert_eq!(body(h.state()), "kiln", "the text typed after it did not reach the document behind the dialog");
+}

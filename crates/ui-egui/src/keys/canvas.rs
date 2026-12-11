@@ -104,6 +104,8 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
         if !equation_paste {
             match moved_clip_chord(app, ctx, e) {
                 MovedClip::Not => {}
+                // A command that opened a dialog takes the rest of the pass from the page behind it.
+                MovedClip::Taken if app.modal_open() => break,
                 MovedClip::Taken => continue,
                 // The command waits for the frame's end: what follows it in the pass would run first.
                 MovedClip::Queued => break,
