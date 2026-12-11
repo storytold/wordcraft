@@ -1,0 +1,1 @@
+- 2026-12-11 · The Home tab's Styles gallery takes the ribbon's own row height, so its column of scroll buttons no longer makes the ribbon's body taller than the groups beside it. Readiness estimates unchanged.
