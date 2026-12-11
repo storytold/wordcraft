@@ -361,11 +361,15 @@ pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages
             app.session.set_page_hint(page);
         }
     }
-    // An open equation keeps its own menu commands and its anchor. Leave it before moving the
-    // caret: `set_selection` does not clear `session.math`, and exiting afterwards would restore
-    // the equation's old anchor over the caret just set. The tool path does the same above.
+    // An open equation keeps its own menu commands and its anchor. `equation.edit` resolves the
+    // anchor from `session.math` before the caret, so leaving a different equation must happen
+    // before the caret moves onto the clicked one (#10132 review). A click inside the same
+    // equation keeps its editing session and only updates the inner position.
     match layout.equation_hit(page, x, y, app.session.sel.focus.story) {
         Some((pos, inner)) => {
+            if app.session.math.as_ref().is_some_and(|m| m.at != pos) {
+                let _ = app.run("equation.exit", json!({}));
+            }
             app.session.set_selection(wordcraft_engine::Selection::caret(pos));
             let _ = app.run("equation.edit", json!({"pos": serde_json::to_value(&inner).unwrap_or_default()}));
             return;

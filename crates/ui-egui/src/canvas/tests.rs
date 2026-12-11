@@ -4503,6 +4503,54 @@ fn selecting_clicked_text_exits_equation_mode_first() {
     assert_eq!(h.state().session.sel.focus, Pos::body(0, 12), "the caret is at the clicked text");
 }
 
+/// `equation.edit` resolves the anchor from `session.math`, so a second right-click on another
+/// equation must leave the first equation before the caret moves. Otherwise the menu reopens on
+/// the second equation while its commands still target the first (#10132 review).
+#[test]
+fn secondary_click_on_a_different_equation_switches_the_editing_anchor() {
+    let obj_len = wordcraft_doc::para::OBJ.len_utf8();
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("alpha ")), Default::default());
+    a.session.set_selection(wordcraft_engine::Selection::caret(Pos::body(0, 6)));
+    a.run("insert.equation", json!({"linear": "x+y"})).unwrap();
+    let first = a.session.math.as_ref().expect("the first equation is being edited").at.clone();
+    let _ = a.run("equation.exit", json!({})).unwrap();
+    a.session.set_selection(wordcraft_engine::Selection::caret(Pos { off: first.off + obj_len, ..first.clone() }));
+    a.run("insert.equation", json!({"linear": "a/b"})).unwrap();
+    let second = a.session.math.as_ref().expect("the second equation is being edited").at.clone();
+    assert_ne!(first, second, "the two equations need distinct anchors");
+
+    let _ = a.run("equation.exit", json!({})).unwrap();
+    a.session.set_selection(wordcraft_engine::Selection::caret(first.clone()));
+    a.run("equation.edit", json!({})).unwrap();
+    assert_eq!(a.session.math.as_ref().unwrap().at, first, "editing starts on the first equation");
+
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let (page, x, y) = {
+        let session = &mut h.state_mut().session;
+        let layout = session.layout();
+        let c0 = layout.caret(&second).expect("second equation caret");
+        let c1 = layout.caret(&Pos { off: second.off + obj_len, ..second.clone() }).expect("caret after second equation");
+        (c0.page, (c0.x + c1.x) * 0.5, c0.top + c0.height * 0.5)
+    };
+    let at = super::navigation::page_to_screen(h.state_mut(), page, x as f32, y).expect("on screen");
+    {
+        let layout = h.state_mut().session.layout();
+        let pages = h.state().canvas.shown.pages.clone();
+        super::input::select_secondary_text(h.state_mut(), &layout, &pages, at);
+    }
+    let math = h.state().session.math.as_ref().expect("the menu still edits an equation");
+    assert_eq!(math.at, second, "the menu must target the equation that was right-clicked");
+    assert_eq!(h.state().session.sel.focus, second, "the caret must be on the second equation");
+}
+
 /// A right-click in a selected cell's padding must not drop the cells just because an equation's
 /// two-point hit tolerance reaches that padding (#10132 review). The full handler already keeps
 /// the cells; the Read Mode/open-menu helper must use the same order.

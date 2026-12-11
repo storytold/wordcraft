@@ -375,9 +375,11 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     }
     // An already-open menu can absorb the secondary press, so the collection may not report a
     // fresh context request. The raw secondary release is still delivered to the app; when it
-    // lands on a shown row, move the open menu to that row and point.
+    // lands on a shown row outside the open menu body, move the menu to that row and point. A
+    // release on the menu itself must leave the original heading selected (#10132 review).
     if asked.is_none()
         && let Some(at) = secondary
+        && !app.row_menu_body_contains(ui.ctx(), at)
         && let Some(shown) = out.shown.iter().find(|shown| shown.rect.contains(at))
     {
         asked = Some((shown.key, at, true));
