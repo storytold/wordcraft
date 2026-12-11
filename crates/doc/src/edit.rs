@@ -2,7 +2,7 @@
 //! paragraphs and tables, apply character/paragraph formatting, copy a range to a fragment and
 //! paste a fragment.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -49,13 +49,15 @@ impl Fragment {
         self.radio_origin.is_some_and(|source| source != document)
     }
 
-    /// Give each copied form one fresh identity when entering a different document.
-    pub fn remap_clipboard_radio_forms(&mut self, document: &Document, document_id: u64) -> Result<()> {
-        if !self.is_foreign_radio_copy(document_id) {
-            return Ok(());
+    /// The form IDs in this copy are reserved only in the document it came from.
+    pub fn reserve_local_radio_forms(&self, document_id: u64, used: &mut BTreeSet<u32>) {
+        if self.radio_origin == Some(document_id) {
+            used.extend(self.radio_forms());
         }
-        let stories = std::iter::once(&document.body).chain(document.parts.values().map(|part| &part.blocks));
-        let mut used = radio_form_ids(stories.flatten().map(Arc::as_ref));
+    }
+
+    /// Give each copied form one fresh identity outside the destination's reserved IDs.
+    pub fn remap_clipboard_radio_forms(&mut self, mut used: BTreeSet<u32>) -> Result<()> {
         let mut mapping = BTreeMap::new();
         for source in self.radio_forms() {
             let id = crate::free_id(used.last().copied(), used.iter().copied(), 1)
@@ -474,6 +476,15 @@ fn serialized_len<T: Serialize>(v: &T) -> usize {
     let mut n = Count(0);
     let _ = serde_json::to_writer(&mut n, v);
     n.0
+}
+
+/// Radio identities in a document and its recoverable snapshots. An unchanged block can
+/// be shared across many undo records and needs to be walked only once.
+pub fn document_radio_form_ids<'a>(documents: impl Iterator<Item = &'a Document>) -> BTreeSet<u32> {
+    let mut seen = HashSet::new();
+    let stories = documents.flat_map(|doc| std::iter::once(&doc.body).chain(doc.parts.values().map(|part| &part.blocks)));
+    let blocks = stories.flatten().filter(|block| seen.insert(Arc::as_ptr(block)));
+    radio_form_ids(blocks.map(Arc::as_ref))
 }
 
 /// The ODF radio identities on inline controls in these blocks.

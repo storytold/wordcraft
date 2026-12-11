@@ -18283,6 +18283,80 @@ fn paste_all_gives_each_copied_radio_form_its_own_destination_identity() {
 }
 
 #[test]
+fn foreign_radio_paste_reserves_form_ids_from_a_cut_in_the_destination() {
+    for (keep_active_copy, evict_undo) in [(false, false), (false, true), (true, true)] {
+        let open = |prefix| crate::io::open_bytes("directions.odt", &odt_radio_fixture_with_prefix(prefix)).unwrap();
+        let mut s = Session::new(open(""));
+        let destination = s.document_id();
+        let original = s.doc.clone();
+        let local_form = clipboard_radio(&s.doc, "East").0;
+        assert_ne!(local_form, clipboard_radio(&s.doc, "South").0);
+
+        let foreign = s.add_document(open("Foreign"));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "edit.copy", json!({}));
+        s.activate(destination).unwrap();
+
+        let end = s.doc.end_of(StoryRef::Body);
+        run(&mut s, "select.range", json!({"anchor": Pos::body(3, 0), "focus": end}));
+        run(&mut s, "edit.cut", json!({}));
+        assert!(s.doc.control_ranges(StoryRef::Body).iter().all(|r| !matches!(r.control.title.as_str(), "East" | "West")));
+        let after_cut = s.doc.clone();
+        if evict_undo {
+            // Exercise clipboard reservation independently of the cut's Undo record.
+            s.reset_history();
+        }
+
+        if keep_active_copy {
+            // Only the active clipboard holds the local form, not the pane or Undo.
+            run(&mut s, "edit.deleteClipboardItem", json!({"index": 0}));
+            run(&mut s, "caret.docEnd", json!({}));
+            run(&mut s, "edit.pasteClipboardItem", json!({"index": 0}));
+        } else {
+            // Overwrite the active clipboard, leaving the cut local form in its earlier pane item.
+            s.activate(foreign).unwrap();
+            run(&mut s, "select.all", json!({}));
+            run(&mut s, "edit.copy", json!({}));
+            s.activate(destination).unwrap();
+            run(&mut s, "caret.docEnd", json!({}));
+            run(&mut s, "edit.paste", json!({}));
+        }
+        let after_foreign = s.doc.clone();
+        let foreign_form = clipboard_radio(&s.doc, "ForeignNorth").0;
+        assert_ne!(foreign_form, local_form);
+        assert_eq!(clipboard_radio(&s.doc, "ForeignSouth"), (foreign_form, false, true));
+
+        run(&mut s, "caret.docEnd", json!({}));
+        if keep_active_copy {
+            run(&mut s, "edit.paste", json!({}));
+        } else {
+            run(&mut s, "edit.pasteClipboardItem", json!({"index": 1}));
+        }
+        assert_eq!(clipboard_radio(&s.doc, "East"), (local_form, true, true));
+        assert_eq!(clipboard_radio(&s.doc, "West"), (local_form, false, false));
+
+        let before_select = s.doc.clone();
+        run(&mut s, "developer.toggleCheckBox", json!({"control": "ForeignNorth"}));
+        assert_eq!(clipboard_radio(&s.doc, "ForeignNorth"), (foreign_form, true, true));
+        assert_eq!(clipboard_radio(&s.doc, "ForeignSouth"), (foreign_form, false, false));
+        assert_eq!(clipboard_radio(&s.doc, "East"), (local_form, true, true));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before_select);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, after_foreign);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc, before_select);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, after_cut);
+        if !evict_undo {
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc, original);
+        }
+    }
+}
+
+#[test]
 fn copying_or_moving_a_radio_within_its_document_preserves_its_form() {
     for (command, count) in [("edit.copy", 2), ("edit.cut", 1)] {
         let mut s = Session::new(crate::io::open_bytes("directions.odt", &odt_radio_fixture()).unwrap());

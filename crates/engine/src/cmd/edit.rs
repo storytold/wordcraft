@@ -319,6 +319,10 @@ fn insert_spike(s: &mut Session, _: &Value) -> CmdResult {
 /// as Keep Text Only does.
 fn paste(s: &mut Session, v: &Value) -> CmdResult {
     let pasted = super::paste::paste_content(s, v)?;
+    insert_pasted(s, pasted)
+}
+
+fn insert_pasted(s: &mut Session, pasted: super::paste::Pasted) -> CmdResult {
     if let super::paste::Pasted::Fragment(frag) = &pasted
         && super::paste_cells::paste_over_selection(s, frag)?
     {
@@ -463,11 +467,10 @@ fn clip_index(s: &Session, v: &Value) -> Result<usize, CmdError> {
 }
 
 /// Paste a collected item through the normal paste path. The clipboard itself stays as it was.
-fn paste_clip(s: &mut Session, f: Fragment) -> CmdResult {
-    let saved = s.clipboard.replace(f);
-    let r = paste(s, &json!({}));
-    s.clipboard = saved;
-    r
+fn paste_clip(s: &mut Session, mut f: Fragment) -> CmdResult {
+    s.remap_clipboard_radio_forms(&mut f)?;
+    s.forget_carried();
+    insert_pasted(s, super::paste::Pasted::Fragment(f))
 }
 
 fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
@@ -482,7 +485,7 @@ fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
     let multiple = all.len() > 1;
     for mut f in all {
         if multiple {
-            f.remap_clipboard_radio_forms(&s.doc, s.document_id())?;
+            s.remap_clipboard_radio_forms(&mut f)?;
             // Insert each item at the end of the last one. Cell paste can overwrite a
             // previous item or insert rows ahead of it.
             super::paste::insert_as_is(s, f)?;

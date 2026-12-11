@@ -343,7 +343,7 @@ pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
 
 fn copied_fragment(s: &Session, source: &Fragment) -> Result<Fragment, CmdError> {
     let mut fragment = source.clone();
-    fragment.remap_clipboard_radio_forms(&s.doc, s.document_id())?;
+    s.remap_clipboard_radio_forms(&mut fragment)?;
     Ok(fragment)
 }
 
