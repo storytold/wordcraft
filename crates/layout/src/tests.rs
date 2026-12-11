@@ -12971,6 +12971,41 @@ fn keep_with_next_needs_only_the_lines_before_a_page_break() {
     assert_eq!(pages(fit, true), [0, 0, 1], "the heading stays above the line ending in a page break: {fit}");
 }
 
+/// A kept heading before an empty paragraph, or before one whose text and mark are hidden, still
+/// lays out, with and without widow control and keep lines together on the heading.
+#[test]
+fn keep_with_next_lays_out_before_an_empty_or_hidden_paragraph() {
+    crate::test_fonts();
+    let plain = ParaProps {
+        space_before: Some(0.0),
+        space_after: Some(0.0),
+        line_spacing: Some(wordcraft_doc::props::LineSpacing::Multiple(1.0)),
+        widow_control: Some(true),
+        ..Default::default()
+    };
+    let hidden = wordcraft_doc::CharProps { hidden: Some(true), ..Default::default() };
+    for (keep_lines, widow_control, hide) in
+        [(false, true, false), (false, false, false), (true, true, false), (false, true, true), (false, false, true)]
+    {
+        let mut d = Document::new();
+        let para = |text: &str, p: &ParaProps, chr: &wordcraft_doc::CharProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, chr.clone());
+            x.props = p.clone();
+            x.mark = chr.clone();
+            wordcraft_doc::para_block(x)
+        };
+        let none = wordcraft_doc::CharProps::default();
+        d.body = (0..60).map(|i| para(&format!("F{i}"), &plain, &none)).collect();
+        let kept = ParaProps { keep_next: Some(true), keep_lines: Some(keep_lines), ..plain.clone() };
+        d.body.push(para("HEADING", &kept, &none));
+        let next = ParaProps { widow_control: Some(widow_control), ..plain.clone() };
+        d.body.push(if hide { para("Hidden", &next, &hidden) } else { para("", &next, &none) });
+        d.body.push(para("AFTER", &plain, &none));
+        let l = lay(&d);
+        assert!(l.caret(&Pos::body(60, 0)).is_some(), "the kept heading is laid out: {keep_lines} {widow_control} {hide}");
+    }
+}
+
 /// The chain case of #966: a kept heading before a kept paragraph before a long one all move
 /// over when the last one cannot start on the page, and all stay when it can.
 #[test]

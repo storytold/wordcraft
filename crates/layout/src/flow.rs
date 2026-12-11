@@ -1293,14 +1293,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
                 };
                 // A page or column break ends the lines on this page and skips widow control
                 // (`ends_page`, `settled_end`): only the lines up to it need the room.
-                let last = if pl.rp.keep_lines || web {
-                    last
-                } else {
-                    pl.lines[..=last.min(pl.lines.len().saturating_sub(1))]
-                        .iter()
-                        .position(|l| matches!(l.end, LineEnd::PageBreak | LineEnd::ColumnBreak))
-                        .map_or(last, |k| k.min(last))
-                };
+                let last = if pl.rp.keep_lines || web { last } else { last_before_break(&pl.lines, last) };
                 let need = if pl.rp.keep_lines { pl.height } else { to(last) };
                 // Placement requires the full line height when its candidate range has notes;
                 // only note-free multiple-spacing leading may extend into the bottom margin.
@@ -1321,6 +1314,12 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
     }
 }
 
+/// The last of `lines` through `last` that a page or column break leaves on the page: the first
+/// line ending in such a break, or `last` when none of them does (and when there are no lines).
+fn last_before_break(lines: &[para::Line], last: usize) -> usize {
+    lines.iter().take(last.saturating_add(1)).position(|l| matches!(l.end, LineEnd::PageBreak | LineEnd::ColumnBreak)).unwrap_or(last)
+}
+
 /// Whether the looked-ahead lines through `last` bring a footnote onto the page, including
 /// references inside inline text boxes. Endnotes do not occupy the page's footnote area.
 fn has_lookahead_footnote(doc: &Document, p: &Paragraph, pl: &ParaLayout, last: usize) -> bool {
@@ -1337,6 +1336,15 @@ mod tests {
     use wordcraft_doc::Pos;
     use wordcraft_doc::para::{Anchor, Float, LINE_BREAK, Wrap, WrapText};
     use wordcraft_doc::props::LineSpacing;
+
+    #[test]
+    fn the_break_lookahead_reads_no_lines_of_a_paragraph_without_any() {
+        // A kept paragraph's lookahead into a next paragraph with no lines must not index into
+        // them: it keeps the widow-control count it was given.
+        for last in [0, 1, 2] {
+            assert_eq!(last_before_break(&[], last), last);
+        }
+    }
 
     #[test]
     fn strict_balancing_remeasures_kept_lines_in_the_next_column() {
