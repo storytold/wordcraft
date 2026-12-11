@@ -17537,6 +17537,9 @@ fn a_protected_document_is_saved_as_an_encrypted_template() {
         let path = dir.join(name);
         s.run("file.saveTemplate", &json!({"path": path.to_string_lossy()})).unwrap();
         assert!(wordcraft_docx::is_encrypted(&std::fs::read(&path).unwrap()), "{name} is written encrypted");
+        let (opened, encrypted) = crate::io::open_path_with(&path, Some("hunter2")).unwrap();
+        assert!(encrypted, "{name} reopens as an encrypted template");
+        assert_eq!(opened.plain_text(StoryRef::Body), "Quarterly numbers", "{name} retains the document text");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
