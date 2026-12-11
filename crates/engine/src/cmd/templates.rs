@@ -426,10 +426,9 @@ pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value 
     // the traversal stops, so the second loop must not report it again (#10125 review).
     let mut reported: HashSet<String> = HashSet::new();
     for id in ids.iter() {
-        if !want_set.contains(id.as_str()) {
+        if !want_set.contains(id.as_str()) && reported.insert(id.clone()) {
             if let Some(st) = sheet.get(id.as_str()) {
                 skipped.push(st.name.clone());
-                reported.insert(id.clone());
             }
         }
     }
@@ -616,6 +615,60 @@ mod tests {
         // gone before the report above can mention it (#10125 review).
         let params = json!({"styles": (0..=MAX_COPY).map(|i| format!("Bulk{i}")).collect::<Vec<_>>()});
         assert_eq!(selected_style_names(&params).unwrap().len(), MAX_COPY + 1);
+    }
+
+    #[test]
+    fn unique_selections_beyond_copy_limit_are_each_skipped_once() {
+        // With MAX_COPY + 2 unique selected styles and no dependencies, the two styles beyond
+        // the cap stay in `queue` after traversal stops. Both reporting loops see them, so the
+        // shared dedup set must keep each name to a single `skipped` entry (#10125 post-push).
+        let mut src = Document::new();
+        let mut ids = Vec::new();
+        for i in 0..MAX_COPY + 2 {
+            let id = format!("Unique{i}");
+            Arc::make_mut(&mut src.styles).upsert(Style {
+                id: id.clone(), name: id.clone(), kind: StyleKind::Paragraph,
+                ..Default::default()
+            });
+            ids.push(id);
+        }
+        let mut dst = Document::new();
+        let report = copy_styles(&mut dst, &src, &ids);
+        let skipped = report["skipped"].as_array().unwrap();
+        assert_eq!(skipped.len(), 2, "exactly the two omitted styles must be reported: {skipped:?}");
+        let mut seen = HashSet::new();
+        for n in skipped {
+            assert!(seen.insert(n.as_str()), "no duplicate in skipped: {skipped:?}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_omitted_selection_is_reported_once() {
+        // The selection itself can repeat an id that lands beyond MAX_COPY. The first loop must
+        // gate on the dedup set, not just the `want_set` check, or the name is pushed twice
+        // (#10125 post-push review).
+        let mut src = Document::new();
+        let mut ids = Vec::new();
+        for i in 0..MAX_COPY {
+            let id = format!("Root{i}");
+            Arc::make_mut(&mut src.styles).upsert(Style {
+                id: id.clone(), name: id.clone(), kind: StyleKind::Paragraph,
+                ..Default::default()
+            });
+            ids.push(id);
+        }
+        // Two copies of the same omitted id, appended after the cap is filled.
+        Arc::make_mut(&mut src.styles).upsert(Style {
+            id: "Omitted".into(), name: "Omitted".into(), kind: StyleKind::Paragraph,
+            ..Default::default()
+        });
+        ids.push("Omitted".into());
+        ids.push("Omitted".into());
+        let mut dst = Document::new();
+        let report = copy_styles(&mut dst, &src, &ids);
+        let skipped = report["skipped"].as_array().unwrap();
+        let omitted = skipped.iter().filter(|n| n.as_str() == Some("Omitted")).count();
+        assert_eq!(omitted, 1, "a repeated omitted id must be reported once: {skipped:?}");
     }
 
     #[test]
