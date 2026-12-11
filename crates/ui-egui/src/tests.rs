@@ -4843,6 +4843,217 @@ fn touchpad_and_mouse_scroll_speed_scaling_and_preferences() {
     assert_eq!(restored.ui.scroll_speed, ScrollSpeed::Fast);
 }
 
+/// #5580: selecting font or font size from the ribbon returns keyboard focus to the document
+/// and preserves pending formatting for immediate typing.
+#[test]
+fn ribbon_font_and_size_return_focus_and_preserve_typing_font() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, Queryable};
+
+    let mut a = typed();
+    a.run("format.font", json!({"name": "Recent Font Alpha"})).unwrap();
+    a.run("format.font", json!({"name": "Recent Font Beta"})).unwrap();
+    let end = a.session.doc.end_of(wordcraft_doc::StoryRef::Body);
+    a.run("caret.set", json!({"pos": end})).unwrap();
+
+    let catalog = craft::font_manager::Catalog::global();
+    catalog.scan_in_background();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !catalog.is_ready() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(catalog.is_ready(), "font catalog finished scanning");
+
+    let mut h = harness(a);
+    h.run_steps(6);
+
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+
+    // Pick "Recent Font Alpha" from the font combo via the ribbon UI
+    h.get(By::new().role(Role::TextInput).value("Recent Font Beta")).focus();
+    h.step();
+    assert!(!h.state().canvas.focused(&h.ctx), "the font box took keyboard focus");
+
+    h.event(key(egui::Key::A, egui::Modifiers::COMMAND));
+    h.step();
+    h.event(egui::Event::Text("Recent Font Alpha".into()));
+    h.step();
+    h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.run_steps(3);
+
+    // Font combo in home.rs dispatched through run_from_ribbon:
+    assert!(h.state().canvas.focused(&h.ctx), "picking a font from the ribbon returns focus to the document");
+    assert_eq!(h.state().session.pending.as_ref().and_then(|p| p.font.as_deref()), Some("Recent Font Alpha"));
+
+    // Pick a new size from the size combo via the ribbon UI
+    let size = h
+        .state_mut()
+        .session
+        .run("format.state", &json!({}))
+        .unwrap()
+        .get("size")
+        .and_then(Value::as_f64)
+        .map(|s| if s.fract() == 0.0 { format!("{s:.0}") } else { format!("{s}") })
+        .expect("format.state reports a size");
+    h.get(By::new().role(Role::TextInput).value(&size)).focus();
+    h.step();
+    assert!(!h.state().canvas.focused(&h.ctx), "the font size box took keyboard focus");
+
+    h.event(key(egui::Key::A, egui::Modifiers::COMMAND));
+    h.step();
+    h.event(egui::Event::Text("18".into()));
+    h.step();
+    h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.run_steps(3);
+
+    assert!(h.state().canvas.focused(&h.ctx), "committing font size returns focus to the document");
+    assert_eq!(h.state().session.pending.as_ref().and_then(|p| p.size), Some(18.0));
+
+    // Clicking where the caret already rests keeps pending font and size (#5580)
+    let before_pos = h.state().session.sel.focus.clone();
+    let (caret_pos, height) = canvas::caret_screen(h.state_mut()).expect("caret is on screen");
+    let at = caret_pos + egui::vec2(0.0, height / 2.0);
+    h.event(egui::Event::PointerMoved(at));
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(3);
+
+    assert_eq!(h.state().session.sel.focus, before_pos, "caret remains in place after click");
+    assert_eq!(h.state().session.pending.as_ref().and_then(|p| p.font.as_deref()), Some("Recent Font Alpha"));
+    assert_eq!(h.state().session.pending.as_ref().and_then(|p| p.size), Some(18.0));
+
+    // Typing immediately inherits both font and size across the whole inserted run
+    h.state_mut().run("text.insert", json!({"text": " extra"})).unwrap();
+    let p = h.state().session.doc.para_at(&wordcraft_doc::Pos::body(0, 0)).unwrap();
+    let base_len = UNSAVED.len();
+    for i in base_len..p.len() {
+        assert_eq!(p.props_of_char(i).font.as_deref(), Some("Recent Font Alpha"), "char at {i} has font");
+        assert_eq!(p.props_of_char(i).size, Some(18.0), "char at {i} has size");
+    }
+}
+
+/// Stepping Font Size or Font in the ribbon with arrow keys or mouse wheel updates formatting
+/// across repeated steps without returning focus to the page until committed with Enter or picked.
+#[test]
+fn ribbon_font_and_size_stepping_keeps_focus_until_committed() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, Queryable};
+
+    let mut a = typed();
+    a.run("format.font", json!({"name": "Recent Font Alpha"})).unwrap();
+    a.run("format.font", json!({"name": "Recent Font Beta"})).unwrap();
+    let end = a.session.doc.end_of(wordcraft_doc::StoryRef::Body);
+    a.run("caret.set", json!({"pos": end})).unwrap();
+
+    let catalog = craft::font_manager::Catalog::global();
+    catalog.scan_in_background();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !catalog.is_ready() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(catalog.is_ready(), "font catalog finished scanning");
+
+    let mut h = harness(a);
+    h.run_steps(6);
+
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let fmt_size = |s: f64| if s.fract() == 0.0 { format!("{s:.0}") } else { format!("{s}") };
+    let current_size = |h: &mut egui_kittest::Harness<'static, WordApp>| {
+        h.state_mut().session.run("format.state", &json!({})).unwrap().get("size").and_then(Value::as_f64).expect("format.state reports a size")
+    };
+    let current_font = |h: &mut egui_kittest::Harness<'static, WordApp>| {
+        h.state_mut()
+            .session
+            .run("format.state", &json!({}))
+            .unwrap()
+            .get("font")
+            .and_then(Value::as_str)
+            .expect("format.state reports a font")
+            .to_owned()
+    };
+
+    // 1. Font Size: repeated Down arrows step size while keeping focus in the box
+    let initial_size = current_size(&mut h);
+    let initial_text = fmt_size(initial_size);
+    let size_node = h.get(By::new().role(Role::TextInput).value(initial_text.as_str()));
+    let size_center = size_node.rect().center();
+    size_node.focus();
+    h.step();
+    assert!(!h.state().canvas.focused(&h.ctx), "font size box took keyboard focus");
+
+    h.event(key(egui::Key::ArrowDown, egui::Modifiers::NONE));
+    h.run_steps(3);
+    let step1 = current_size(&mut h);
+    assert_ne!(step1, initial_size, "first Down arrow stepped font size");
+    assert!(!h.state().canvas.focused(&h.ctx), "first Down arrow keeps focus in font size box");
+
+    h.event(key(egui::Key::ArrowDown, egui::Modifiers::NONE));
+    h.run_steps(3);
+    let step2 = current_size(&mut h);
+    assert_ne!(step2, step1, "second Down arrow continues stepping font size");
+    assert!(!h.state().canvas.focused(&h.ctx), "second Down arrow keeps focus in font size box");
+
+    // 2. Font Size: mouse wheel over the box continues stepping without returning focus to page
+    let wheel = || egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    h.event(egui::Event::PointerMoved(size_center));
+    h.step();
+    h.event(wheel());
+    h.run_steps(3);
+    let step3 = current_size(&mut h);
+    assert_ne!(step3, step2, "wheel notch stepped font size");
+    assert!(!h.state().canvas.focused(&h.ctx), "wheel step keeps focus in font size box");
+
+    // Enter commits focus back to the document even after stepping
+    h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.run_steps(3);
+    assert!(h.state().canvas.focused(&h.ctx), "Enter in font size box returns focus to the document");
+
+    // 3. Font Size: Tab blur after editing moves focus onward rather than stealing it to page
+    h.get(By::new().role(Role::TextInput).value(&fmt_size(step3))).focus();
+    h.step();
+    h.event(key(egui::Key::A, egui::Modifiers::COMMAND));
+    h.step();
+    h.event(egui::Event::Text("15".into()));
+    h.step();
+    h.event(key(egui::Key::Tab, egui::Modifiers::NONE));
+    h.run_steps(3);
+    assert_eq!(current_size(&mut h), 15.0, "Tab blur commits typed font size");
+    assert!(!h.state().canvas.focused(&h.ctx), "Tab from font size box must not steal focus back to document");
+
+    // 4. Font Size: picking from the dropdown returns focus to the document
+    h.get(By::new().role(Role::TextInput).value("15")).focus();
+    h.step();
+    h.event(key(egui::Key::ArrowDown, egui::Modifiers::ALT));
+    h.run_steps(4);
+    h.get_by_label("24").click();
+    h.run_steps(4);
+    assert_eq!(current_size(&mut h), 24.0, "dropdown pick applies selected font size");
+    assert!(h.state().canvas.focused(&h.ctx), "picking a size from dropdown returns focus to the document");
+
+    // 5. Font box: arrow stepping keeps focus in Font box until Enter
+    let initial_font = current_font(&mut h);
+    h.get(By::new().role(Role::TextInput).value(&initial_font)).focus();
+    h.step();
+    assert!(!h.state().canvas.focused(&h.ctx), "font box took keyboard focus");
+
+    h.event(key(egui::Key::ArrowUp, egui::Modifiers::NONE));
+    h.run_steps(3);
+    let font1 = current_font(&mut h);
+    assert_ne!(font1, initial_font, "first arrow key stepped font");
+    assert!(!h.state().canvas.focused(&h.ctx), "arrow step keeps focus in font box");
+
+    h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.run_steps(3);
+    assert!(h.state().canvas.focused(&h.ctx), "Enter in font box returns focus to the document");
+}
+
 /// #7069: AutoSave doesn't write over a file another program changed after it was saved here: it
 /// says so in the status bar and stops until the user saves.
 #[test]
