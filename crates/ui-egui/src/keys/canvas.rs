@@ -101,8 +101,13 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
         // An equation being edited types the clipboard's text on any Paste event, whatever its chord is bound to: the
         // keymap's paste commands are the body's.
         let equation_paste = app.session.math.is_some() && matches!(e, EditorInput::Edit(EditCommand::Paste));
-        if !equation_paste && moved_clip_chord(ctx, e) {
-            continue;
+        if !equation_paste {
+            match moved_clip_chord(app, ctx, e) {
+                MovedClip::Not => {}
+                MovedClip::Taken => continue,
+                // The command waits for the frame's end: what follows it in the pass would run first.
+                MovedClip::Queued => break,
+            }
         }
         if drop_refused_replacement(app, e, &mut batch) || equation_input(app, ctx, pass, e, &mut batch) {
             continue;
@@ -233,30 +238,53 @@ fn clip_chord(ctx: &egui::Context, cmd: EditCommand, letter: Key, windows_key: K
     craft::keymap::Chord::parse(&text).ok()
 }
 
+/// What `moved_clip_chord` did with an input.
+enum MovedClip {
+    /// Not a moved chord's: the editor's own edit.
+    Not,
+    /// Run at once, or dropped.
+    Taken,
+    /// Fired to a component's instance, which runs it at the frame's end.
+    Queued,
+}
+
 /// Takes a Cut, Copy or Paste the page's editor got for a chord the person moved or removed in Customize Keyboard
 /// (#10114). The platform sends the clipboard event in place of Mod+X, Mod+C and Mod+V (and Windows' Shift+Delete and
 /// Shift+Insert), and the framework hands it to the editor as the editor's own edit without asking the keymap, so a
 /// moved chord still cut, copied or pasted. A chord another command now holds runs that command, as its press would,
 /// and one the person took off the edit does nothing. The framework holds back such a chord's press where the platform
-/// sends one too (the web): the event is the only reader. Returns whether the input was taken.
-fn moved_clip_chord(ctx: &egui::Context, e: &EditorInput) -> bool {
+/// sends one too (the web): the event is the only reader. The command runs here, where the event is in the pass, as the
+/// edit it replaces did, so text typed after it in the same pass lands after what it pasted.
+fn moved_clip_chord(app: &mut WordApp, ctx: &egui::Context, e: &EditorInput) -> MovedClip {
     use craft::ui::runtime::commands;
-    let EditorInput::Edit(cmd) = e else { return false };
-    let Some((id, letter, windows_key)) = clip_keys(*cmd) else { return false };
-    let Some(keymap) = commands::keymap(ctx) else { return false };
-    let Some(chord) = clip_chord(ctx, *cmd, letter, windows_key) else { return false };
+    let EditorInput::Edit(cmd) = e else { return MovedClip::Not };
+    let Some((id, letter, windows_key)) = clip_keys(*cmd) else { return MovedClip::Not };
+    let Some(keymap) = commands::keymap(ctx) else { return MovedClip::Not };
+    let Some(chord) = clip_chord(ctx, *cmd, letter, windows_key) else { return MovedClip::Not };
+    let taken = |taken: bool| if taken { MovedClip::Taken } else { MovedClip::Not };
     match keymap.holder(&chord) {
-        Some(holder) if holder.id == id => false,
+        Some(holder) if holder.id == id => MovedClip::Not,
         Some(holder) => {
-            commands::fire(ctx, holder, commands::FireSource::Key);
-            true
+            // The checks the key's own firing makes: a disabled command does nothing, and one a component's instance
+            // answers for goes to it through the runtime.
+            let resolved = commands::resolve(ctx, holder.clone());
+            if !resolved.enabled {
+                return MovedClip::Taken;
+            }
+            if resolved.instance.is_some() {
+                return if commands::fire(ctx, holder, commands::FireSource::Key) { MovedClip::Queued } else { MovedClip::Taken };
+            }
+            let time = ctx.input(|i| i.time);
+            let fired = commands::Fired::new(holder, commands::FireSource::Key, commands::FirePhase::Press, time).mods(chord.mods);
+            app.run_fired_command(ctx, &fired, None);
+            MovedClip::Taken
         }
         // Unbound: taken only when the person removed it from the edit. A chord that was never the edit's binding
         // (Shift+Delete's Cut is the platform's own key) keeps cutting.
         None => {
             let platform = keymap.platform();
             let edit = commands::CommandRef::new(id);
-            keymap.default_bindings(&edit).iter().any(|binding| binding.trigger.chord.effective(platform) == chord.effective(platform))
+            taken(keymap.default_bindings(&edit).iter().any(|binding| binding.trigger.chord.effective(platform) == chord.effective(platform)))
         }
     }
 }

@@ -1704,3 +1704,30 @@ fn a_shift_letter_beside_a_moved_paste_chord_is_not_its_chord() {
     assert_eq!(body(h.state()), "external", "pasted once");
     assert_eq!(size(&mut h), typing, "by Merge Formatting");
 }
+
+/// #10114: text typed after the platform's paste event for a moved Mod+V, in the same pass, lands after what the
+/// merge pasted, as it does after Paste's own.
+#[test]
+fn text_typed_after_a_moved_paste_chord_follows_the_paste() {
+    let mut app = new_app();
+    bind(&mut app, "edit.paste", &["Shift+Insert"]);
+    bind(&mut app, "edit.pasteMerge", &["Mod+V"]);
+    let mut h = app_harness(app);
+    let typing = size(&mut h);
+    offer(&h, large_flavours("external"));
+    let m = mod_held();
+    batch_frame(
+        &mut h,
+        vec![
+            egui::Event::ModifiersChanged(m),
+            key_event(Key::V, true, m),
+            egui::Event::Paste("external".into()),
+            key_event(Key::V, false, m),
+            egui::Event::ModifiersChanged(Modifiers::NONE),
+            egui::Event::Text("a".into()),
+        ],
+    );
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(body(h.state()), "externala", "the paste comes before the text typed after it");
+    assert_eq!(size(&mut h), typing, "by Merge Formatting");
+}
