@@ -627,15 +627,19 @@ fn numbering_participation(s: &Session, props: &ParaProps) -> Option<wordcraft_d
 fn numbering_label_would_change(s: &Session, p: &wordcraft_doc::Paragraph, target: &str) -> bool {
     let current = automatic_numbering(s, &p.props);
     let current_list = numbering_participation(s, &p.props);
-    if current.is_none() && current_list.is_none() {
-        return false;
-    }
     let mut props = p.props.clone();
     props.style = Some(target.to_string());
     if numbering_needs_clear(s, p, target) {
         props.numbering = None;
     }
-    current != automatic_numbering(s, &props) || current_list != numbering_participation(s, &props)
+    let target_number = automatic_numbering(s, &props);
+    let target_list = numbering_participation(s, &props);
+    if current.is_none() && current_list.is_none() {
+        // An unnumbered paragraph can still join the target style's list, which renumbers
+        // every later item in that list. Treat that as a label change too (#10126 review).
+        return target_number.is_some() || target_list.is_some();
+    }
+    current != target_number || current_list != target_list
 }
 
 /// A style is only really applied when no direct outline or numbering override still wins over it.
@@ -977,17 +981,28 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
                     continue;
                 }
                 Some(Target::Body) => {
-                    // If Normal itself carries an outline level, assigning it does not produce
+                    // The document's default paragraph style is not necessarily named `Normal`
+                    // (DOCX can mark any id as default). Writing the literal id would reference
+                    // a style the file does not define (#10126 review).
+                    let body_id = s.doc.styles.styles.iter()
+                        .find(|st| st.default && st.kind == StyleKind::Paragraph)
+                        .or_else(|| s.doc.styles.styles.iter().find(|st| st.id == "Normal" && st.kind == StyleKind::Paragraph))
+                        .map(|st| st.id.clone());
+                    let Some(body_id) = body_id else {
+                        skipped += 1;
+                        continue;
+                    };
+                    // If the body style carries an outline level, assigning it does not produce
                     // body text — the paragraph would stay in the outline while the report claims
-                    // a successful demotion. Refuse that target instead (#10126 review).
-                    if resolved_level(s, "Normal").is_some() {
+                    // a successful demotion. Refuse that target instead.
+                    if resolved_level(s, &body_id).is_some() {
                         skipped += 1;
                         continue;
                     }
-                    if style_applied(s, p, "Normal") {
+                    if style_applied(s, p, &body_id) {
                         unchanged += 1;
                     } else {
-                        set_style(s, &path, "Normal");
+                        set_style(s, &path, &body_id);
                         set_body += 1;
                     }
                     continue;
@@ -1440,6 +1455,30 @@ mod tests {
         let r = s.run("tools.applyHeadingStyles", &map).unwrap();
         assert_eq!(r["setBody"], json!(1), "{r}");
         assert_eq!(style(&s, 0), "Normal", "only an explicit body choice demotes");
+    }
+
+    #[test]
+    fn body_target_uses_the_documents_default_paragraph_style() {
+        // A DOCX can mark a localized id as its default paragraph style. Writing the literal
+        // `Normal` would then point at a style the document does not define (#10126 review).
+        let mut s = cover_style_session();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            if let Some(normal) = styles.styles.iter_mut().find(|st| st.id == "Normal") {
+                normal.default = false;
+            }
+            styles.styles.push(Style {
+                id: "Normalny".into(),
+                name: "Normalny".into(),
+                kind: StyleKind::Paragraph,
+                default: true,
+                ..Default::default()
+            });
+        }
+        let map = json!({"map": [{"styleId": "CoverTitle", "target": "body"}]});
+        let r = s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(r["setBody"], json!(1), "{r}");
+        assert_eq!(style(&s, 0), "Normalny", "body must use the document's default style id");
     }
 
     #[test]

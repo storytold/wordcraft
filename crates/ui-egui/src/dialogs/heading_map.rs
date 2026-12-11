@@ -86,7 +86,10 @@ fn target_label(target: &str) -> String {
     match target {
         "keep" => tl!("Keep as is").to_owned(),
         "body" => tl!("Body text").to_owned(),
-        other if other.starts_with('h') && other.len() == 2 => {
+        other if other.starts_with('h')
+            && other.len() == 2
+            && matches!(other.as_bytes()[1], b'1'..=b'9') =>
+        {
             let level = (other.as_bytes()[1] - b'0').to_string();
             crate::i18n::fmt(tl!("Heading {n}"), &[("n", &level)])
         }
