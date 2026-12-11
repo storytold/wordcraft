@@ -454,15 +454,24 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
         return BTreeMap::new();
     }
     let next_abs = s.doc.numbering.abstracts.iter().map(|a| a.id.saturating_add(1)).max().unwrap_or(0);
+    // Snapshot before the loop: an abstract pushed for an earlier source list must not be
+    // matched by a later equal-definition source abstract. Counters are keyed by abstract id,
+    // so folding two distinct source abstracts onto one destination abstract makes their
+    // rendered lists share a counter (#10122 review).
+    let existing_abstracts: Vec<AbstractNum> = s.doc.numbering.abstracts.iter().cloned().collect();
+    let mut reused_dest_abs_ids = HashSet::new();
     let mut abstracts = BTreeMap::new();
     for (i, a) in source.abstracts.iter().enumerate() {
         let probe = AbstractNum { id: 0, ..a.clone() };
-        let reused = s.doc.numbering.abstracts.iter().find(|d| {
-            let mut d = (*d).clone();
-            d.id = 0;
-            d == probe
+        let reused = existing_abstracts.iter().find(|d| {
+            !reused_dest_abs_ids.contains(&d.id) && {
+                let mut d = (*d).clone();
+                d.id = 0;
+                d == probe
+            }
         });
         if let Some(existing) = reused {
+            reused_dest_abs_ids.insert(existing.id);
             abstracts.insert(a.id, existing.id);
             continue;
         }
@@ -909,6 +918,37 @@ mod numbering_tests {
         assert_ne!(first, second, "equal-definition source lists must not share one destination Num id");
         assert!(first == 7 || second == 7, "the matching destination Num should still be reused once");
         assert_eq!(s.doc.numbering.nums.len(), 2, "only one additional Num should be imported");
+    }
+
+    #[test]
+    fn equal_definition_abstracts_keep_independent_rendered_counters() {
+        // Counters are keyed by abstract id, so keeping Num ids distinct is not enough: two
+        // source abstracts with identical definitions must also map to distinct destination
+        // abstracts, or the second pasted list continues the first one's numbering.
+        let mut source_numbering = Numbering::default();
+        source_numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        source_numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let source = Arc::new(source_numbering);
+        let mut destination_numbering = Numbering::default();
+        destination_numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let mut s = Session::new(Document::from_text("Destination"));
+        s.doc.numbering = destination_numbering.into();
+
+        let map = import_numbering(&mut s, &source);
+        let first = map.get(&1).copied().expect("source list 1 imported");
+        let second = map.get(&2).copied().expect("source list 2 imported");
+        let numbering = &s.doc.numbering;
+        let a1 = numbering.num(first).expect("first list has an abstract").abstract_id;
+        let a2 = numbering.num(second).expect("second list has an abstract").abstract_id;
+        assert_ne!(a1, a2, "equal-definition source abstracts must not share one counter key");
+
+        let mut counters = wordcraft_doc::numbering::Counters::default();
+        let first_labels: Vec<String> = (0..3)
+            .map(|_| counters.next_label(numbering, first, 0).expect("label").0)
+            .collect();
+        let second_label = counters.next_label(numbering, second, 0).expect("label").0;
+        assert_eq!(first_labels, ["1.", "2.", "3."]);
+        assert_eq!(second_label, "1.", "the second list restarts at 1, not 4");
     }
 
     #[test]
