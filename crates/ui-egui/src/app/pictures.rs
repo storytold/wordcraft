@@ -19,7 +19,15 @@ impl WordApp {
         let data = reply.get("data").and_then(Value::as_str).ok_or_else(|| "the exported picture has no image data".to_string())?;
         let bytes = wordcraft_engine::cmd::insert::base64_decode(data).ok_or_else(|| "the exported picture has invalid image data".to_string())?;
         let request = PickRequest::save("picture").file_name(name).suggested_extension("png").filter(tl!("PNG"), &["png"]).save_as(true);
-        let _ticket = self.host.files().save(request, bytes);
+        let ticket = self.host.files().save(request, bytes);
+        self.saves_in_flight.push(crate::SaveInFlight {
+            ticket,
+            name: name.to_string(),
+            document: self.session.document_id(),
+            marked_saved: false,
+            rev: self.session.rev(),
+            undo_stamp: None,
+        });
         Ok(())
     }
 

@@ -243,7 +243,8 @@ pub fn specs() -> Vec<CommandSpec> {
             }))
         })
         .params(r#"{} → {name, data, width, height}"#)
-        .when(has_picture),
+        .when(has_picture)
+        .pure(),
         CommandSpec::new("picture.style", "Picture Styles", "Picture Format › Picture Styles", |s, v| {
             each_picture(s, |s| {
                 // A style replaces the picture's style and border, as Word's gallery does (#2052).
