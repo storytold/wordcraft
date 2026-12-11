@@ -18,7 +18,7 @@ impl WordApp {
         let name = reply.get("name").and_then(Value::as_str).unwrap_or("Picture.png");
         let data = reply.get("data").and_then(Value::as_str).ok_or_else(|| "the exported picture has no image data".to_string())?;
         let bytes = wordcraft_engine::cmd::insert::base64_decode(data).ok_or_else(|| "the exported picture has invalid image data".to_string())?;
-        let request = PickRequest::save("picture").file_name(name).suggested_extension("png").filter(tl!("PNG"), &["png"]).save_as(true);
+        let request = PickRequest::save("export").file_name(name).suggested_extension("png").filter(tl!("PNG"), &["png"]).save_as(false);
         let ticket = self.host.files().save(request, bytes);
         self.saves_in_flight.push(crate::SaveInFlight {
             ticket,
