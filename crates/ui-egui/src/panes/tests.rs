@@ -147,7 +147,7 @@ fn pane_harness(app: crate::WordApp) -> egui_kittest::Harness<'static, crate::Wo
 }
 
 /// Every pane's body fits a pane at its narrowest body width: button rows wrap and fields narrow. Restrict
-/// Editing shows its style list and password fields.
+/// Editing shows its style list and password fields; the AI Assistant its message box and pickers.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn pane_bodies_fit_the_narrowest_pane() {
@@ -166,7 +166,10 @@ fn pane_bodies_fit_the_narrowest_pane() {
         Pane::FormatShape,
         Pane::RestrictEditing,
         Pane::Comments,
+        Pane::Assistant,
     ];
+    // The assistant shows its message box and pickers.
+    app.assistant.answer_with_key("test");
 
     let widths = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let seen = widths.clone();

@@ -28,6 +28,7 @@ macro_rules! tl {
 
 pub mod a11y;
 pub mod a11y_pane;
+pub mod assistant;
 pub mod backstage;
 pub mod canvas;
 pub mod caret_glide;
@@ -471,6 +472,8 @@ pub struct WordApp {
     /// The agent's folders while this pass plays input an agent sent ([`WordApp::logic`]); the
     /// commands its keys fired run inside them at the next `frame_input`.
     pub(crate) pass_roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
+    /// The AI Assistant pane: whether it shows, its conversation and the turn it is running ([`assistant`]).
+    pub assistant: assistant::Assistant,
     /// The last screenshot token handed out; tokens start at 1.
     pub(crate) capture_token: u64,
     /// The Navigation pane's search box takes the keyboard on its next frame (Ctrl+F, #712).

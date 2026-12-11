@@ -125,6 +125,7 @@ impl WordApp {
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
             pass_roots: None,
+            assistant: Default::default(),
             capture_token: 0,
             native_scale: 1.0,
             software_drawing: false,
@@ -400,6 +401,8 @@ impl WordApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.sync_agents(ctx);
         self.control_logic(ctx);
+        // The AI Assistant's tool calls, run between frames while the person keeps working.
+        crate::assistant::poll(self, ctx);
         self.watch_fonts(ctx);
         // A script, an agent or a later result may have made another document the active one.
         self.sync_document();
