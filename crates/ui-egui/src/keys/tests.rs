@@ -1562,3 +1562,36 @@ fn ctrl_space_clears_formatting_on_windows() {
     crate::test_harness::frames(&mut h, 2);
     assert!(!is_bold(&mut h), "bold cleared after Ctrl+Space");
 }
+
+/// #6940: `Event::Paste` text survives when an external tool clears or restores the clipboard
+/// before the frame runs, while matching live-clipboard offers still take the ordinary image path.
+#[test]
+fn paste_event_text_survives_clipboard_restore_without_breaking_image_paste() {
+    let mut h = app_harness(copied_bold_app());
+    run(&mut h, "select.text", json!({"text": "target"}));
+    offer(&h, vec![ClipItem::Html("<p><b>stale</b></p>".into()), ClipItem::Text("stale".into())]);
+    batch_frame(&mut h, vec![egui::Event::Paste("dictated".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()), "source dictated");
+    let state = run(&mut h, "format.state", json!({}));
+    assert_ne!(state.get("bold").and_then(serde_json::Value::as_bool), Some(true), "{state}");
+
+    let mut empty = app_harness(new_app());
+    batch_frame(&mut empty, vec![egui::Event::Paste("dictated".into())]);
+    crate::test_harness::frame(&mut empty);
+    assert_eq!(body(empty.state()), "dictated");
+
+    run(&mut empty, "insert.equation", json!({"linear": "x+"}));
+    batch_frame(&mut empty, vec![egui::Event::Paste("y".into())]);
+    crate::test_harness::frame(&mut empty);
+    assert_eq!(linear(&mut empty), "x+y");
+
+    let mut img_h = app_harness(new_app());
+    let url = "https://example.test/picture.png";
+    let image = std::sync::Arc::new(egui::ColorImage::from_rgba_unmultiplied([4, 4], &[200; 64]));
+    offer(&img_h, vec![ClipItem::Image(image), ClipItem::Html(format!(r#"<img src="{url}">"#).into()), ClipItem::Text(url.into())]);
+    batch_frame(&mut img_h, vec![egui::Event::Paste(url.into())]);
+    crate::test_harness::frame(&mut img_h);
+    assert_eq!(img_h.state().session.doc.media.len(), 1);
+    assert!(!body(img_h.state()).contains(url));
+}
