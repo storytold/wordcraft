@@ -23,22 +23,17 @@ const BLANK_RUN: usize = 3;
 
 /// The checker's findings for `doc`, errors first, then warnings, then tips (each in document order).
 pub fn check(doc: &Document) -> Vec<Value> {
-    let mut c = Checker { doc, issues: Vec::new() };
+    let mut c = Checker { doc, errors: Vec::new(), warnings: Vec::new(), tips: Vec::new() };
     c.document_language();
     c.run();
-    let rank = |v: &Value| match v["kind"].as_str() {
-        Some("error") => 0,
-        Some("warning") => 1,
-        _ => 2,
-    };
-    c.issues.sort_by_key(rank);
-    c.issues.truncate(MAX_ISSUES);
-    c.issues
+    c.errors.into_iter().chain(c.warnings).chain(c.tips).collect()
 }
 
 struct Checker<'a> {
     doc: &'a Document,
-    issues: Vec<Value>,
+    errors: Vec<Value>,
+    warnings: Vec<Value>,
+    tips: Vec<Value>,
 }
 
 fn at(story: StoryRef, path: &Path, off: usize) -> Pos {
@@ -93,9 +88,17 @@ impl Checker<'_> {
     }
 
     fn push(&mut self, v: Value) {
-        if self.issues.len() < MAX_ISSUES * 2 {
-            self.issues.push(v);
+        // Keep the first findings of each severity. A later error can displace the last
+        // tip or warning, even when thousands of earlier pictures raised warnings.
+        match v["kind"].as_str() {
+            Some("error") => self.errors.push(v),
+            Some("warning") => self.warnings.push(v),
+            _ => self.tips.push(v),
         }
+        self.errors.truncate(MAX_ISSUES);
+        let remaining = MAX_ISSUES.saturating_sub(self.errors.len());
+        self.warnings.truncate(remaining);
+        self.tips.truncate(remaining.saturating_sub(self.warnings.len()));
     }
 
     fn run(&mut self) {
@@ -410,6 +413,39 @@ mod tests {
             .iter()
             .map(|i| (i["kind"].as_str().unwrap().to_string(), i["rule"].as_str().unwrap_or("").to_string()))
             .collect()
+    }
+
+    #[test]
+    fn later_missing_alt_text_displaces_the_last_placeholder_warning() {
+        use wordcraft_doc::para::InlineObject;
+
+        let picture = |alt: &str| {
+            let mut p = Paragraph::default();
+            let image = InlineObject::Image {
+                media: "fixture.png".into(),
+                w: 20.0,
+                h: 20.0,
+                alt: alt.into(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            };
+            p.insert_object(0, image, &Default::default()).unwrap();
+            para_block(p)
+        };
+        let mut doc = Document::new();
+        let count = super::MAX_ISSUES * 2;
+        doc.body = vec![picture("picture"); count];
+        doc.body.push(picture(""));
+        doc.body.push(picture("scan.png"));
+        let report = super::check(&doc);
+        assert_eq!(report.len(), super::MAX_ISSUES);
+        assert_eq!(report[0]["where"], json!([count]));
+        assert_eq!(report[1]["where"], json!([count + 1]));
+        let mut warnings = report.iter().filter(|i| i["kind"] == "warning" && i["rule"] == "altText");
+        assert_eq!(warnings.next().unwrap()["where"], json!([0]));
+        assert_eq!(warnings.next().unwrap()["where"], json!([1]));
     }
 
     #[test]
