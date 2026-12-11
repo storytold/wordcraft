@@ -22,24 +22,53 @@ pub(crate) struct Vector {
 }
 
 impl Vector {
-    /// Bytes the parsed picture holds: its paths' segments, its text (with per-character advances),
-    /// its bitmaps' pixels and its pattern tiles.
+    /// Retained picture allocations: geometry, text, clip regions and shared clip paths,
+    /// plus both the original and embedded copies of pattern pixels.
     pub(crate) fn heap_bytes(&self) -> usize {
-        let item = |it: &Item| match it {
-            Item::Path { segs, .. } => segs.capacity().saturating_mul(std::mem::size_of::<craft_metafile::Seg>()),
-            Item::Bitmap { width, height, .. } => (*width as usize).saturating_mul(*height as usize).saturating_mul(4),
-            Item::Pattern { segs, tile, .. } => {
-                segs.capacity().saturating_mul(std::mem::size_of::<craft_metafile::Seg>()).saturating_add(tile.rgba.capacity())
+        use std::collections::HashSet;
+        use std::mem::size_of;
+
+        fn vec_bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity().saturating_mul(size_of::<T>())
+        }
+
+        let mut seen_clips = HashSet::new();
+        let mut seen_tiles = HashSet::new();
+        let mut bytes = vec_bytes(&self.pic.items).saturating_add(vec_bytes(&self.images)).saturating_add(vec_bytes(&self.averages));
+        for (i, item) in self.pic.items.iter().enumerate() {
+            let (region, clips, item_bytes) = match item {
+                Item::Path { segs, line, region, clips, .. } => (region, clips, vec_bytes(segs).saturating_add(vec_bytes(&line.dash))),
+                Item::Bitmap { width, height, region, clips, .. } => {
+                    // The source pixels were moved into the embedded image.
+                    (region, clips, (*width as usize).saturating_mul(*height as usize).saturating_mul(4))
+                }
+                Item::Pattern { segs, tile, region, clips, .. } => {
+                    let mut heap = vec_bytes(segs);
+                    if seen_tiles.insert(Arc::as_ptr(tile)) {
+                        heap = heap.saturating_add(size_of::<craft_metafile::Tile>()).saturating_add(vec_bytes(&tile.rgba));
+                        if self.images.get(i).is_some_and(Option::is_some) {
+                            // build_vector shares one Image (and its cloned pixels) for this tile.
+                            heap = heap.saturating_add(tile.rgba.len());
+                        }
+                    }
+                    (region, clips, heap)
+                }
+                Item::Text(t) => {
+                    let heap = size_of::<craft_metafile::Text>()
+                        .saturating_add(t.text.capacity())
+                        .saturating_add(t.font.family.capacity())
+                        .saturating_add(vec_bytes(&t.dx));
+                    (&t.region, &t.clips, heap)
+                }
+            };
+            bytes = bytes.saturating_add(item_bytes).saturating_add(region.as_ref().map_or(0, vec_bytes)).saturating_add(vec_bytes(clips));
+            for clip in clips {
+                if seen_clips.insert(Arc::as_ptr(clip)) {
+                    bytes = bytes.saturating_add(size_of::<craft_metafile::ClipPath>()).saturating_add(vec_bytes(&clip.segs));
+                }
             }
-            Item::Text(t) => {
-                t.text.capacity().saturating_add(t.font.family.capacity()).saturating_add(t.dx.capacity().saturating_mul(std::mem::size_of::<f32>()))
-            }
-        };
-        let items =
-            self.pic.items.iter().fold(self.pic.items.capacity().saturating_mul(std::mem::size_of::<Item>()), |n, it| n.saturating_add(item(it)));
-        items
-            .saturating_add(self.images.capacity().saturating_mul(std::mem::size_of::<Option<Image>>()))
-            .saturating_add(self.averages.capacity().saturating_mul(std::mem::size_of::<[u8; 4]>()))
+        }
+        bytes
     }
 }
 
@@ -269,4 +298,45 @@ pub(crate) fn load_image_within(data: &Arc<Vec<u8>>, fx: PicFx, budget: u64) -> 
     let mut px = dec.into_rgba8().into_raw();
     fx.apply_rgba(&mut px);
     Some(Image::from_rgba8(px, w, h))
+}
+
+#[cfg(test)]
+mod cache_accounting_tests {
+    use super::*;
+
+    #[test]
+    fn tracks_both_pixel_buffers_without_double_counting_shared_tiles_or_clips() {
+        use craft_metafile::{ClipPath, Seg, Tile};
+        use std::mem::size_of;
+
+        let tile = Arc::new(Tile { width: 16, height: 16, rgba: vec![255; 1024], cell: [1.0; 2], origin: [0.0; 2] });
+        let clip = Arc::new(ClipPath { segs: vec![Seg::Close; 32], even_odd: false });
+        let image = Image::from_rgba8(tile.rgba.clone(), tile.width, tile.height);
+        let count = |with_copies| {
+            let items = (0..4)
+                .map(|_| Item::Pattern {
+                    segs: Vec::new(),
+                    even_odd: false,
+                    tile: tile.clone(),
+                    region: Some(vec![[0.0; 4]; 4]),
+                    clips: vec![clip.clone()],
+                })
+                .collect();
+            Vector {
+                pic: Picture { items, ..Picture::default() },
+                images: if with_copies { vec![Some(image.clone()); 4] } else { vec![None; 4] },
+                averages: Vec::new(),
+            }
+        };
+        let original = count(false);
+        let expected = original.pic.items.capacity() * size_of::<Item>()
+            + original.images.capacity() * size_of::<Option<Image>>()
+            + 4 * (4 * size_of::<[f32; 4]>() + size_of::<Arc<ClipPath>>())
+            + size_of::<ClipPath>()
+            + clip.segs.capacity() * size_of::<Seg>()
+            + size_of::<Tile>()
+            + tile.rgba.capacity();
+        assert_eq!(original.heap_bytes(), expected);
+        assert_eq!(count(true).heap_bytes(), expected + tile.rgba.len());
+    }
 }
