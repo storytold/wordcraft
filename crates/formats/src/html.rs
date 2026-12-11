@@ -47,7 +47,8 @@ fn wrap_bare_rows(html: &str) -> Cow<'_, str> {
     }
     let Some(first) = tag("<tr", 0) else { return Cow::Borrowed(html) };
     let start = ["<tbody", "<thead", "<tfoot"].iter().filter_map(|g| tag(g, 0)).filter(|&g| g < first).min().unwrap_or(first);
-    let end = lower.rfind("</tr").and_then(|i| lower.get(i..).and_then(|r| r.find('>')).map(|j| i + j + 1)).unwrap_or(html.len());
+    let last_close = std::iter::successors(tag("</tr", first), |&i| tag("</tr", i + 1)).last();
+    let end = last_close.and_then(|i| lower.get(i..).and_then(|r| r.find('>')).map(|j| i + j + 1)).unwrap_or(html.len());
     let (head, rest) = html.split_at(start);
     let (rows, tail) = rest.split_at(end.saturating_sub(start).min(rest.len()));
     Cow::Owned(format!("{head}<table>{rows}</table>{tail}"))

@@ -1429,4 +1429,9 @@ fn html_rows_without_a_table_read_as_a_table() {
     assert_eq!(tables(&format!("<p>x</p><TBODY>{rows}</TBODY><p>y</p>")), 1);
     assert_eq!(tables(&format!("<table>{rows}</table>")), 1);
     assert_eq!(tables("<td>a</td><td>b</td>"), 0);
+    // A `</track>` after the rows is not a row end: the text after the table stays after it.
+    let doc = crate::html::import(&format!("{rows}<p>x<video><track src=a></track></video>after</p>")).unwrap();
+    let table = doc.body.iter().position(|b| b.as_table().is_some()).unwrap();
+    let after = doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.text.starts_with('x'))).unwrap();
+    assert!(table < after, "text after the rows moved above the table");
 }
