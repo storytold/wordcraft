@@ -377,3 +377,30 @@ fn a_complex_script_run_is_drawn_in_its_script_font_lookup() {
         assert_eq!(pl.styles[c.style as usize].face.id(), script.id(), "{}", pl.styles[c.style as usize].face.family);
     }
 }
+
+#[test]
+fn missing_font_with_arabic_falls_back_to_arial_chain_not_aptos() {
+    crate::test_fonts();
+    let db = wordcraft_fonts::FontDb::global();
+    if db.fallback_for('م', 0).is_none() {
+        eprintln!("skipped: no Arabic-capable font installed");
+        return;
+    }
+    // Run with mixed Latin + Arabic + digits in a missing font, Aptos, and the default body font:
+    for font in [Some("No Such Font 6958"), Some("Aptos"), None] {
+        let requested = font.unwrap_or(wordcraft_doc::styles::BODY_FONT);
+        let latin = wordcraft_fonts::word::resolve(requested, false, false).face;
+        let faces = cluster_faces("Hello مرحبا 123", font);
+        let hello: Vec<_> = faces.iter().filter(|(at, _)| *at < 5).collect();
+        assert_eq!(hello.len(), 5, "{faces:?}");
+        assert!(hello.iter().all(|(_, f)| f.id() == latin.id()), "Latin stays in {} substitute, not {hello:?}", latin.family);
+        let arabic_char = faces.iter().find(|(at, _)| *at == 6).expect("Arabic cluster").1;
+        assert!(arabic_char.covers('م'), "Arabic glyph covered by {}", arabic_char.family);
+        if db.has_family("Arial") {
+            assert_eq!(arabic_char.family, "Arial");
+        }
+        // Unmarked ASCII digits without a complex-script flag use the Latin face.
+        let digit = faces.last().expect("digit cluster").1;
+        assert_eq!(digit.id(), latin.id(), "unmarked digits use Latin face ({}), not {}", latin.family, digit.family);
+    }
+}
