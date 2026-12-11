@@ -430,7 +430,7 @@ impl<'a> Builder<'a> {
         // Symbol-font characters are laid out as their Unicode equivalents.
         let sym = SymbolRun::of(&rc.font, &resolved);
         let show = |c: char| sym.map_or(c, |m| m.show(c));
-        let has_arabic = text.chars().any(|c| c != '\u{FEFF}' && wordcraft_fonts::is_arabic(c));
+        let has_arabic = text.chars().any(|c| super::chars::draws_something(c) && wordcraft_fonts::is_arabic(c));
         // A font isn't installed when it was substituted, or looked up as a missing roman font or
         // its font table alternate (#2702). For Arabic-script runs, a missing non-Arabic font falls
         // back to Arial (or its substitution chain) rather than generic Latin substitutes (#6958),
