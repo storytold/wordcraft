@@ -55,7 +55,10 @@ impl<K: Eq + std::hash::Hash + Clone, V> BoundedCache<K, V> {
         Self { map: HashMap::new(), order: std::collections::VecDeque::new(), cap: cap.max(1) }
     }
 
-    pub(super) fn get(&self, key: &K) -> Option<&V> {
+    pub(super) fn get<Q: std::hash::Hash + Eq + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
         self.map.get(key)
     }
 
@@ -80,9 +83,22 @@ impl<K: Eq + std::hash::Hash + Clone, V> BoundedCache<K, V> {
     }
 }
 
+/// Loading a face can change an answer without bumping the user-font generation. A
+/// rescan can change the installed names without loading any faces at all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FamilyVersion {
+    faces: usize,
+    generation: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    catalog: u32,
+}
+
 /// Process-wide font database.
 pub struct FontDb {
     faces: RwLock<Vec<Arc<FontFace>>>,
+    availability: RwLock<BoundedCache<String, (FamilyVersion, bool)>>,
+    #[cfg(test)]
+    family_searches: AtomicU64,
     outlines: Mutex<BoundedCache<(u32, u32), Arc<BezPath>>>,
     /// Screen-hinted outlines per (face, glyph, ppem bits); `None` where the face can't be hinted.
     hinted: Mutex<BoundedCache<(u32, u32, u32), Option<Arc<BezPath>>>>,
@@ -161,6 +177,9 @@ impl FontDb {
         }
         Self {
             faces: RwLock::new(faces),
+            availability: RwLock::new(BoundedCache::new(crate::word::FAMILY_CACHE_MAX)),
+            #[cfg(test)]
+            family_searches: AtomicU64::new(0),
             outlines: Mutex::new(BoundedCache::new(face::OUTLINE_CACHE_MAX)),
             hinted: Mutex::new(BoundedCache::new(face::HINTED_CACHE_MAX)),
             hinters: Mutex::new(BoundedCache::new(face::HINTER_CACHE_MAX)),

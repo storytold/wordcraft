@@ -605,9 +605,9 @@ fn resolve_cache() -> &'static Mutex<Memo> {
     CACHE.get_or_init(|| Mutex::new((0, HashMap::new())))
 }
 
-const FAMILY_CACHE_MAX: usize = 4096;
+pub(crate) const FAMILY_CACHE_MAX: usize = 4096;
 /// Family names longer than this (bytes) are resolved but never remembered as string keys.
-const FAMILY_KEY_MAX: usize = 256;
+pub(crate) const FAMILY_KEY_MAX: usize = 256;
 /// Maximum number of direct `FontDb::has_family` catalog scans per uncached fallback list
 /// for candidate names not present in [`FontDb::families`].
 const MAX_DIRECT_CANDIDATE_PROBES: usize = 32;
