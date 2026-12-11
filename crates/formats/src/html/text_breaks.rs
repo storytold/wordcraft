@@ -31,6 +31,8 @@ pub fn keep_text_breaks<'a>(html: &'a str, text: &str) -> Cow<'a, str> {
     let text = Words::of_text(text);
     let mut breaks: Vec<Range<usize>> = Vec::new();
     let (mut from, mut missed) = (0, 0_usize);
+    // Every run moves `from` on, also one with no line feed to keep: words that come again later
+    // are then found in their own place.
     for run in runs(html) {
         let Some(rest) = text.words.get(from..).filter(|_| missed < MAX_MISSED) else { break };
         let Some(at) = rest.find(&run.words) else {
@@ -82,7 +84,7 @@ impl Words {
     /// Add a character found at `at` in the source.
     fn push(&mut self, c: char, at: Range<usize>) {
         if c.is_whitespace() {
-            if c == '\n' && self.words.len() > 1 {
+            if c == '\n' && !self.is_empty() {
                 self.pending.push(at);
             }
             if !self.words.ends_with(' ') {
@@ -95,6 +97,11 @@ impl Words {
         self.words.push(c);
     }
 
+    /// Whether there is no word yet, only the space at the start.
+    fn is_empty(&self) -> bool {
+        self.words.len() == 1
+    }
+
     fn end(mut self) -> Words {
         if !self.words.ends_with(' ') {
             self.words.push(' ');
@@ -103,36 +110,38 @@ impl Words {
     }
 }
 
-/// The runs of text of `html` that no block or line break interrupts, those with a line feed
-/// between two words only. Text in a `<pre>` keeps its line feeds already.
-fn runs(html: &str) -> Vec<Words> {
+/// The runs of text of `html` that no block or line break interrupts, in order, those with a word
+/// only. Text in a `<pre>` keeps its line feeds already, so its runs have no `feeds`.
+fn runs(html: &str) -> impl Iterator<Item = Words> {
     let mut lexer = Lexer::with(html, Options { drop: &DROP, ..Options::default() });
-    let mut out = Vec::new();
-    let mut run = Words::new();
     let mut pre = 0_usize;
-    while let Some(token) = lexer.next() {
-        match token {
-            Token::Text(t) if pre == 0 => {
-                let start = lexer.pos() - t.len();
-                let mut i = 0;
-                while let Some(c) = t.get(i..).and_then(|r| r.chars().next()) {
-                    let after = i + c.len_utf8();
-                    let decoded = if c == '&' { t.get(after..).and_then(|r| reference(r, false)) } else { None };
-                    let (c, end) = decoded.map_or((c, after), |(c, len)| (c, after + len));
-                    run.push(c, start + i..start + end);
-                    i = end;
+    std::iter::from_fn(move || {
+        let mut run = Words::new();
+        while let Some(token) = lexer.next() {
+            match token {
+                Token::Text(t) => {
+                    let start = lexer.pos() - t.len();
+                    let mut i = 0;
+                    while let Some(c) = t.get(i..).and_then(|r| r.chars().next()) {
+                        let after = i + c.len_utf8();
+                        let decoded = if c == '&' { t.get(after..).and_then(|r| reference(r, false)) } else { None };
+                        let (c, end) = decoded.map_or((c, after), |(c, len)| (c, after + len));
+                        let c = if pre > 0 && c == '\n' { ' ' } else { c };
+                        run.push(c, start + i..start + end);
+                        i = end;
+                    }
+                    continue;
                 }
-                continue;
+                Token::Start(tag) if INLINE.contains(&tag.name.as_str()) => continue,
+                Token::End(name) if INLINE.contains(&name.as_str()) => continue,
+                Token::Start(tag) if tag.name == "pre" => pre += 1,
+                Token::End(name) if name == "pre" => pre = pre.saturating_sub(1),
+                _ => {}
             }
-            Token::Text(_) => continue,
-            Token::Start(tag) if INLINE.contains(&tag.name.as_str()) => continue,
-            Token::End(name) if INLINE.contains(&name.as_str()) => continue,
-            Token::Start(tag) if tag.name == "pre" => pre += 1,
-            Token::End(name) if name == "pre" => pre = pre.saturating_sub(1),
-            _ => {}
+            if !run.is_empty() {
+                return Some(run.end());
+            }
         }
-        out.push(std::mem::replace(&mut run, Words::new()));
-    }
-    out.push(run);
-    out.into_iter().filter(|r| !r.feeds.is_empty()).map(Words::end).collect()
+        (!run.is_empty()).then(|| run.end())
+    })
 }

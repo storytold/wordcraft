@@ -35,6 +35,32 @@ fn line_feeds_of_the_page_source_stay_spaces_beside_kept_ones() {
 }
 
 #[test]
+fn words_that_come_twice_are_matched_in_their_own_place() {
+    // The second one has the line break, after a paragraph or a `<pre>` with the same words.
+    let html = "<p>same words</p><p class=\"t\">same\nwords</p>";
+    assert_eq!(pasted("edit.paste", "same words\n\nsame\nwords", html), "same words\nsame\nwords");
+    let html = "<pre>same words</pre><p class=\"t\">same\nwords</p>";
+    assert_eq!(pasted("edit.paste", "same words\n\nsame\nwords", html), "same words\nsame\nwords");
+    // Only the `<pre>` has it: the line feed after it wraps the page's source.
+    let html = "<pre>same\nwords</pre><p>same\nwords</p>";
+    let got = pasted("edit.paste", "same\nwords\n\nsame words", html);
+    assert!(got.ends_with("\nsame words"), "{got:?}");
+}
+
+#[test]
+fn plain_text_with_crlf_keeps_its_line_breaks() {
+    let text = "wrapped in source\r\n\r\nkept\r\nline";
+    let html = "<p>wrapped\nin source</p><p class=\"t\">kept\nline</p>";
+    assert_eq!(pasted("edit.paste", text, html), "wrapped in source\nkept\nline");
+}
+
+#[test]
+fn plain_text_over_the_paste_limit_is_not_compared() {
+    let text = format!("kept\nline{}", " ".repeat(crate::cmd::paste::MAX_PASTE_BYTES));
+    assert_eq!(pasted("edit.paste", &text, "<p>kept\nline</p>"), "kept line");
+}
+
+#[test]
 fn html_source_copied_as_text_is_not_its_own_plain_text() {
     let mut s = Session::new(Document::new());
     s.run("edit.pasteSpecial", &json!({"as": "html", "text": "<p>\nwrapped\nsource\n</p>"})).unwrap();
