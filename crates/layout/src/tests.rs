@@ -4141,6 +4141,154 @@ fn held_tails_of_one_merged_cell_keep_their_spacing() {
     assert!(tops[1].0 >= tops[0].1 - 0.01, "the second tail starts below the first: {tops:?}");
 }
 
+/// Adjacent merges crossing a page break continue each in its own band: the carry path
+/// normalizes every merge's held tails from its own base, not from one shared base.
+#[test]
+fn adjacent_merges_continue_each_in_its_own_band() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{LineSpacing, VMerge};
+    let mut d = Document::new();
+    let mut t = Table::new(3, 3, 468.0);
+    let mut p = Paragraph::with_text(&["line"; 40].join("\n"), Default::default());
+    p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+    let mut q = Paragraph::with_text(&["more"; 40].join("\n"), Default::default());
+    q.props.line_spacing = Some(LineSpacing::Exactly(21.0));
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(q)];
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        let v = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+        row.cells[0].props.vmerge = v;
+        row.cells[1].props.vmerge = v;
+    }
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the overflowing merges need a second page");
+    for (cell, name) in [(0u32, "first"), (1u32, "second")] {
+        let path = [0, 0, cell, 0];
+        let mut total = 0;
+        let mut top = f32::MAX;
+        for item in &l.pages[1].items {
+            if let Placed::Lines { path: p, para, l0, y, .. } = item
+                && p.0 == path
+            {
+                let base = para.lines[*l0].top;
+                top = top.min(y + para.lines[*l0].top - base);
+            }
+        }
+        for page in &l.pages {
+            for item in &page.items {
+                if let Placed::Lines { path: p, l0, l1, .. } = item
+                    && p.0 == path
+                {
+                    total += l1 - l0;
+                }
+            }
+        }
+        assert_eq!(total, 40, "the {name} merge loses no line");
+        assert!(top < f32::MAX, "the {name} merge continues on page 2");
+        assert!((top - l.pages[1].body.y).abs() < 1.0, "the {name} merge continues at its band top: {top}, band at {}", l.pages[1].body.y);
+    }
+}
+
+/// Footnotes referenced in a merged cell are collected from the lines actually displayed on
+/// each page: a reference in the held tail keeps its note on the continuation page.
+#[test]
+fn a_footnote_in_a_held_merge_tail_stays_with_its_reference() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{LineSpacing, VMerge};
+    let mut d = Document::new();
+    let mut t = Table::new(3, 2, 468.0);
+    let mut p = Paragraph::with_text(&["line"; 40].join("\n"), Default::default());
+    p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.cells[0].props.vmerge = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+    }
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    // One reference past the page break: line 33 rides the held tail to the second page.
+    let tail_id = footnote(&mut d, &Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), 33 * 5 + 2), "The tail note.");
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 2, "the overflowing merge needs exactly a second page");
+    // The reference lands where the test assumes: line 33 shows on page 2 only.
+    let covers = |page: &Page, line: usize| {
+        page.items.iter().any(|i| matches!(i, Placed::Lines { path, l0, l1, .. } if path.0 == [0, 0, 0, 0] && *l0 <= line && line < *l1))
+    };
+    assert!(!covers(&l.pages[0], 33) && covers(&l.pages[1], 33), "line 33 rides the tail to page 2");
+    // The note sits with its reference, and only there.
+    for (pi, page) in l.pages.iter().enumerate() {
+        let has = page.items.iter().any(|i| matches!(i, Placed::Lines { story: StoryRef::Part(pid), .. } if *pid == tail_id));
+        assert_eq!(has, pi == 1, "the tail note sits on page 2, not page {}", pi + 1);
+    }
+}
+
+/// A footnote referenced in the head of a merged cell's split text stays on the first page:
+/// collecting notes from displayed lines keeps what is shown there.
+#[test]
+fn a_footnote_in_a_merge_head_stays_on_the_first_page() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{LineSpacing, VMerge};
+    let mut d = Document::new();
+    let mut t = Table::new(3, 2, 468.0);
+    let mut p = Paragraph::with_text(&["line"; 40].join("\n"), Default::default());
+    p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.cells[0].props.vmerge = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+    }
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let head_id = footnote(&mut d, &Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), 5 * 5 + 2), "The head note.");
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 2, "the overflowing merge needs exactly a second page");
+    let covers = |page: &Page, line: usize| {
+        page.items.iter().any(|i| matches!(i, Placed::Lines { path, l0, l1, .. } if path.0 == [0, 0, 0, 0] && *l0 <= line && line < *l1))
+    };
+    assert!(covers(&l.pages[0], 5) && !covers(&l.pages[1], 5), "line 5 stays on page 1");
+    for (pi, page) in l.pages.iter().enumerate() {
+        let has = page.items.iter().any(|i| matches!(i, Placed::Lines { story: StoryRef::Part(pid), .. } if *pid == head_id));
+        assert_eq!(has, pi == 0, "the head note sits on page 1, not page {}", pi + 1);
+    }
+}
+
+/// A phantom continuation taller than another page splits again instead of overflowing it,
+/// and the overlong merge's text paginates until it is exhausted.
+#[test]
+fn a_phantom_continuation_taller_than_a_page_splits_again() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{LineSpacing, VMerge};
+    let mut d = Document::new();
+    let mut t = Table::new(3, 2, 468.0);
+    let mut p = Paragraph::with_text(&["line"; 100].join("\n"), Default::default());
+    p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.cells[0].props.vmerge = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+    }
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    assert!(l.pages.len() >= 3, "the overlong merge needs a third page");
+    let mut total = 0;
+    for (pi, page) in l.pages.iter().enumerate() {
+        for item in &page.items {
+            match item {
+                Placed::Lines { path, para, l0, l1, y, .. } if path.0 == [0, 0, 0, 0] => {
+                    total += l1 - l0;
+                    let base = para.lines[*l0].top;
+                    let top = y + para.lines[*l0].top - base;
+                    let last = &para.lines[l1 - 1];
+                    let bottom = y + last.top - base + last.height;
+                    assert!(top >= page.body.y - 0.01, "page {}: merged lines start inside the page: {top}", pi + 1);
+                    assert!(bottom <= page.body.bottom() + 0.01, "page {}: merged lines stay inside the page: {bottom}", pi + 1);
+                }
+                Placed::Cell { rect, .. } | Placed::Fill { rect, .. } => {
+                    assert!(rect.bottom() <= page.body.bottom() + 0.01, "page {}: {rect:?} stays inside the page", pi + 1);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(total, 100, "no merged line lost or duplicated");
+}
+
 #[test]
 fn a_vertical_merge_aligns_its_text_with_the_first_page() {
     crate::test_fonts();

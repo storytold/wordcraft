@@ -209,6 +209,26 @@ fn head_bottom(head: &Placed) -> Option<f32> {
     }
 }
 
+/// The base each group of held tails continues from: the top its first tail was split from,
+/// keyed by the tails' table-relative `x`. One merged cell's paragraphs share their `x`, so
+/// its tails keep their spacing; adjacent merges continue each from their own base, so a
+/// later-starting merge isn't lifted above its own band by a neighbour's.
+fn carry_bases(items: &[Placed]) -> Vec<(f32, f32)> {
+    let mut bases: Vec<(f32, f32)> = Vec::new();
+    for it in items {
+        let Placed::Lines { x: lx, y, .. } = it else { continue };
+        if !bases.iter().any(|&(gx, _)| (lx - gx).abs() < 0.01) {
+            bases.push((*lx, *y));
+        }
+    }
+    bases
+}
+
+/// The base for a held tail at table-relative `x` (0 when its group is unknown).
+fn carry_base_for(bases: &[(f32, f32)], lx: f32) -> f32 {
+    bases.iter().find(|&&(gx, _)| (lx - gx).abs() < 0.01).map(|&(_, b)| b).unwrap_or(0.0)
+}
+
 /// Split a grown merge-end row whose own content fits but whose lumped height does not: its
 /// growth is phantom (the merged lines live in the start row and already flow past the page
 /// via `held`), so a line split finds nothing to move and the row would move on whole,
@@ -322,6 +342,100 @@ fn phantom_merge_split(row: &table::RowLayout, cut: f32, row_top: f32, heads: &[
     ))
 }
 
+/// Split an overlong phantom continuation (a grown merge-end row's contentless rest, taller
+/// than the room on a fresh page) at `cut`: its borders and fills tile the pages while the
+/// merge's text paginates via `held`. `split_row` takes nothing from a row without cells and
+/// the cleared merge heads allow no second phantom split, so without this the whole
+/// continuation lands on one page and the text left held is flushed below it instead of
+/// continuing. The rest stays contentless with its merges, so it splits again the same way.
+fn split_phantom_continuation(row: &table::RowLayout, cut: f32) -> Option<(table::RowLayout, table::RowLayout)> {
+    if !row.cells.is_empty() || row.merge.ends.is_empty() || !(cut > 0.0 && cut < row.height) {
+        return None;
+    }
+    let mut a = Vec::with_capacity(row.items.len());
+    let mut b = Vec::new();
+    for it in &row.items {
+        match it {
+            // Areas tile the pages (a continuation carries none today; its backgrounds come
+            // through `merge.top`).
+            Placed::Fill { rect, .. } | Placed::Cell { rect, .. } => {
+                if rect.y < cut {
+                    let mut it = it.clone();
+                    if let Placed::Fill { rect, .. } | Placed::Cell { rect, .. } = &mut it {
+                        rect.h = (rect.bottom().min(cut) - rect.y).max(0.0);
+                    }
+                    a.push(it);
+                }
+                if rect.bottom() > cut {
+                    let mut it = it.clone();
+                    if let Placed::Fill { rect, .. } | Placed::Cell { rect, .. } = &mut it {
+                        let top = (rect.y - cut).max(0.0);
+                        rect.h = (rect.bottom() - cut - top).max(0.0);
+                        rect.y = top;
+                    }
+                    b.push(it);
+                }
+            }
+            Placed::Rule { x0, y0, x1, y1, border } => {
+                if (y0 - y1).abs() < 0.01 {
+                    // Horizontal: both fragments close (a continuation carries none today).
+                    if *y0 <= 0.01 {
+                        a.push(it.clone());
+                        b.push(Placed::Rule { x0: *x0, y0: 0.0, x1: *x1, y1: 0.0, border: *border });
+                    } else if *y0 >= row.height - 0.01 {
+                        a.push(Placed::Rule { x0: *x0, y0: cut, x1: *x1, y1: cut, border: *border });
+                        b.push(Placed::Rule { x0: *x0, y0: row.height - cut, x1: *x1, y1: row.height - cut, border: *border });
+                    } else if *y0 <= cut {
+                        a.push(it.clone());
+                    } else {
+                        b.push(Placed::Rule { x0: *x0, y0: y0 - cut, x1: *x1, y1: y1 - cut, border: *border });
+                    }
+                } else {
+                    let (t, bt) = (y0.min(*y1), y0.max(*y1));
+                    if t < cut {
+                        a.push(Placed::Rule { x0: *x0, y0: t, x1: *x1, y1: bt.min(cut), border: *border });
+                    }
+                    if bt > cut {
+                        b.push(Placed::Rule { x0: *x0, y0: (t - cut).max(0.0), x1: *x1, y1: bt - cut, border: *border });
+                    }
+                }
+            }
+            // A continuation carries no content; anything else stays in the first part.
+            _ => a.push(it.clone()),
+        }
+    }
+    let height = row.height - cut;
+    Some((
+        table::RowLayout {
+            height: cut,
+            items: a,
+            bottom: row.bottom,
+            edge: 0.0,
+            cells: Vec::new(),
+            // Every merge in the row runs on from this part, those ending in the row too.
+            merge: table::MergeEdges {
+                top: row.merge.top.clone(),
+                end: table::at_y(&row.merge.end, cut),
+                spans: [row.merge.spans.as_slice(), &row.merge.ends].concat(),
+                ends: Vec::new(),
+            },
+        },
+        table::RowLayout {
+            height,
+            items: b,
+            bottom: row.bottom,
+            edge: row.edge,
+            cells: Vec::new(),
+            merge: table::MergeEdges {
+                top: table::shorter(&row.merge.top, cut),
+                end: table::at_y(&row.merge.end, height),
+                spans: row.merge.spans.clone(),
+                ends: row.merge.ends.clone(),
+            },
+        },
+    ))
+}
+
 fn row_can_start(doc: &wordcraft_doc::Document, row: &wordcraft_doc::Row, laid: &table::RowLayout, room: f32, page_height: f32) -> bool {
     // Whole, the row needs the border below it too, as `place_table` places it.
     if laid.height + laid.edge <= room + 0.01 {
@@ -402,9 +516,13 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // starts on: Word continues them at the top of the merge's part on the next page (measured
     // in Word with a merged cell of 450 characters over three rows at a page's foot). Their `x`
     // is relative to the table origin (the carry path rebases it onto its own column) and
-    // their `y` the top they were split from (the carry path continues the first at its top
-    // and keeps the others' distance from it).
+    // their `y` the top they were split from (the carry path continues each merge's first at
+    // its top and keeps its others' distance from it).
     let held: std::cell::RefCell<Vec<Placed>> = std::cell::RefCell::new(Vec::new());
+    // The lines actually displayed by each placed body row: merged lines split for the carry
+    // path show only their head here, and carried heads (in no row's items) join them, so
+    // footnote refs are collected from what's on the page.
+    let shown: std::cell::RefCell<Vec<Placed>> = std::cell::RefCell::new(Vec::new());
     // Where that split left the head, per merged line's table-relative `x`: the page-bottom of
     // its last head line, for grown merge-end rows splitting on this same page (their lumped
     // height has no lines to split, so the row would move on whole instead). Cleared whenever
@@ -438,15 +556,10 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             if starts_page {
                 page_from.set(Some(pg.items.len()));
             }
-            // Held tails carry the top they were split from: the first continues at this row's
-            // top, later ones keep their distance from it; all rebase onto this column.
-            let carry_base = carried
-                .iter()
-                .find_map(|it| match it {
-                    Placed::Lines { y, .. } => Some(*y),
-                    _ => None,
-                })
-                .unwrap_or(0.0);
+            // Held tails carry the top they were split from: each merge's first tail continues
+            // at this row's top, its later ones keeping their distance from it; all rebase onto
+            // this column.
+            let bases = carry_bases(&carried);
             let mut carried_heads: Vec<Placed> = Vec::new();
             for mut it in carried {
                 let lx_rel = match &it {
@@ -454,7 +567,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                     _ => f32::NAN,
                 };
                 if matches!(it, Placed::Lines { .. }) {
-                    it.translate(x, y - carry_base);
+                    it.translate(x, y - carry_base_for(&bases, lx_rel));
                 } else {
                     it.translate(0.0, y);
                 }
@@ -463,6 +576,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                     let b = head.as_ref().and_then(head_bottom).unwrap_or(y);
                     tail_cover = tail_cover.max(if tail.is_some() { b.max(page_bottom) } else { b });
                 }
+                shown.borrow_mut().extend(head.clone());
                 carried_heads.extend(head);
                 held.borrow_mut().extend(tail.map(|mut t| {
                     t.translate(-x, 0.0);
@@ -496,6 +610,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                     {
                         merge_head_end.borrow_mut().push((lx, h));
                     }
+                    if body {
+                        shown.borrow_mut().extend(head.clone());
+                    }
                     pg.items.extend(head);
                     held.borrow_mut().extend(tail.map(|mut t| {
                         t.translate(-x, 0.0);
@@ -509,6 +626,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                     && rect.bottom() > limit
                 {
                     rect.h = (limit - rect.y).max(0.0);
+                }
+                if body && matches!(it, Placed::Lines { .. }) {
+                    shown.borrow_mut().push(it.clone());
                 }
                 pg.items.push(it);
             }
@@ -631,12 +751,14 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 // On a fresh page, a nested row taller than the room splits rather than overflowing.
                 (true, false) => table::split_row(cur, nested_keep_cut(ctx.doc, cur, room))
                     .or_else(|| table::split_row(cur, room))
-                    .or_else(|| phantom_merge_split(cur, room, pb.y, &merge_head_end.borrow())),
+                    .or_else(|| phantom_merge_split(cur, room, pb.y, &merge_head_end.borrow()))
+                    .or_else(|| split_phantom_continuation(cur, room)),
             };
             match split {
                 Some((a, b)) => {
                     place(pb, &a, true);
-                    table_notes(ctx, pb, &a.items);
+                    let displayed = std::mem::take(&mut *shown.borrow_mut());
+                    table_notes(ctx, pb, &displayed);
                     rest = Some(b);
                 }
                 // Like Word, a row that does not fit on an empty page, or under the header rows
@@ -658,31 +780,31 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         }
         let last = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
         place(pb, last, true);
-        table_notes(ctx, pb, &last.items);
+        let displayed = std::mem::take(&mut *shown.borrow_mut());
+        table_notes(ctx, pb, &displayed);
     }
     // Lines still held when the table ends (no row followed on a new page) stay where they were
     // laid out rather than being lost: the first at the table's end, the rest keeping their
     // distance from it, rebased onto the table's column.
     let left: Vec<Placed> = std::mem::take(&mut *held.borrow_mut());
     let at = pb.y;
-    let left_base = left
-        .iter()
-        .find_map(|it| match it {
-            Placed::Lines { y, .. } => Some(*y),
-            _ => None,
-        })
-        .unwrap_or(0.0);
+    let left_bases = carry_bases(&left);
     let left_x = pb.col_x() + tl.x;
-    if !left.is_empty()
-        && let Some(pg) = pb.page()
-    {
-        for mut it in left {
-            if matches!(it, Placed::Lines { .. }) {
-                it.translate(left_x, at - left_base);
-            } else {
-                it.translate(0.0, at);
+    if !left.is_empty() {
+        table_notes(ctx, pb, &left);
+        if let Some(pg) = pb.page() {
+            for mut it in left {
+                let lx = match &it {
+                    Placed::Lines { x: lx, .. } => Some(*lx),
+                    _ => None,
+                };
+                if let Some(lx) = lx {
+                    it.translate(left_x, at - carry_base_for(&left_bases, lx));
+                } else {
+                    it.translate(0.0, at);
+                }
+                pg.items.push(it);
             }
-            pg.items.push(it);
         }
     }
     // Its own space below (ODT).
