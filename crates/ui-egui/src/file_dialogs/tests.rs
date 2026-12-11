@@ -1316,3 +1316,35 @@ fn text_from_file_pick_keeps_a_column_selection() {
     assert_eq!(body_text(&a), "aINSERTEDbcd\nefgh", "the insert lands at the block's top-left corner and the block's text stays");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A column (block) selection made while the picker was open does not survive
+/// it: the pick captured a stream selection, so restoring it clears the block
+/// instead of treating the stream range as a block (#8843 review, eliets2).
+#[test]
+fn text_from_file_pick_drops_a_column_selection_made_while_it_was_open() {
+    let dir = scratch("text-from-file-column-stale");
+    let src = dir.join("inserted.docx");
+    std::fs::write(&src, wordcraft_engine::io::save_bytes("inserted.docx", &wordcraft_doc::Document::from_text("INSERTED")).unwrap()).unwrap();
+    let (mut a, shown) = async_app();
+    a.run("document.setText", json!({"text": "abcd\nefgh"})).unwrap();
+    let captured = wordcraft_engine::Selection { anchor: wordcraft_doc::Pos::body(0, 1), focus: wordcraft_doc::Pos::body(1, 3) };
+    a.session.sel = captured.clone();
+    assert!(a.session.column.is_none(), "the pick captures a stream selection, no block");
+    a.pick_text_from_file();
+    // A block with the captured corners is made while the picker is open.
+    a.session.column = Some(wordcraft_engine::ColumnBlock {
+        sel: captured.clone(),
+        anchor_x: 0.0,
+        focus_x: 10.0,
+        segments: vec![
+            (wordcraft_doc::Pos::body(0, 1), wordcraft_doc::Pos::body(0, 3)),
+            (wordcraft_doc::Pos::body(1, 1), wordcraft_doc::Pos::body(1, 3)),
+        ],
+        cells: None,
+    });
+    answer(&shown, Some(&src.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert!(a.session.column_segments().is_none(), "the interim block does not survive the restore");
+    assert_eq!(body_text(&a), "aINSERTEDh", "the stream selection inserts as a stream range, not a block");
+    let _ = std::fs::remove_dir_all(&dir);
+}

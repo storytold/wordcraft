@@ -681,14 +681,15 @@ impl WordApp {
     /// Put the selection back where it was when a file picker was asked for, clamped
     /// to the document as it is now (the document may have changed while the picker
     /// was open, so a stored path is never trusted blindly). A column (block)
-    /// selection comes back with it, but only when its corners are still the
-    /// restored selection: `column_segments` only trusts a block whose corners are
-    /// the selection, so a block from another selection stays inert.
+    /// selection comes back with it, but only when the captured selection had one
+    /// and its corners are still the restored selection: `column_segments` only
+    /// trusts a block whose corners are the selection, so a block from another
+    /// selection stays inert. A block made while the picker was open is dropped
+    /// here, so a stream or caret selection captured at the pick is not treated
+    /// as a block when the picker closes.
     pub(crate) fn restore_captured_selection(&mut self, sel: &wordcraft_engine::Selection, column: &Option<wordcraft_engine::ColumnBlock>) {
         self.session.sel = wordcraft_engine::Selection { anchor: self.session.doc.clamp(&sel.anchor), focus: self.session.doc.clamp(&sel.focus) };
-        if column.as_ref().is_some_and(|c| c.sel == self.session.sel) {
-            self.session.column = column.clone();
-        }
+        self.session.column = column.as_ref().filter(|c| c.sel == self.session.sel).cloned();
     }
 
     /// Insert › Text › Object › Text from File: ask for a document and insert it at
