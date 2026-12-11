@@ -4,6 +4,8 @@
 
 > **Page Setup update:** 2026-11-07 · Page Setup number boxes keep long input inside the field, including accepted margin values after focus leaves (#5650); accepted ranges and readiness estimates are unchanged.
 
+> **Pointer update:** 2026-12-11 · Off the paper, a held Format Painter drag keeps the copy pointer and a selection-bar drag keeps the arrow (#8434).
+
 ## Select Similar safety (#4834)
 
 Select Similar selects only the first matching run and returns every matching range, preventing formatting or deletion of intervening text (#4834). Full noncontiguous selection remains separate; readiness estimates are unchanged. The CLI/MCP result keeps `runs` and adds ordered `ranges` with `anchor` and `focus` positions. Ranges refer to the original document. Apply destructive edits in reverse document order so edits do not move the remaining ranges. Matching still compares direct character properties in the current story; it does not resolve inherited style equivalence. Original regressions and command/save/reopen checks cover this bounded behavior. Native Word and desktop interaction are untested.
@@ -193,6 +195,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-28 | trivial | Protected typing boundary lookup counts preceding objects once and indexes editable permission IDs (#3614); caret movement and enforcement policy are unchanged. |
 | 2026-11-01 | trivial | Rulers: the spaces between text columns are shaded on the horizontal ruler (Print Layout, in the main text outside tables, with the selection in one section); dragging an edge changes the spacing; equal columns stay equal, as in Word for Mac (#5197) |
 | 2026-10-31 | trivial | Behind a modal dialog the window still moves by its title bar, as in Word for Mac, where WordCraft draws the title bar itself; a drag on the dialog where it reaches over the title bar moves only the dialog (#5124) |
+| 2026-12-11 | trivial | A selection drag remembers whether it began in the margin, so it keeps the arrow off the page even with Format Painter armed (#8434). |
 | 2026-11-04 | trivial | Ctrl/Cmd+Shift+V with no formatting picked up (by Ctrl/Cmd+Shift+C or the Format Painter) pastes the clipboard as Keep Text Only, as in Word for Windows; after either it pastes the formatting, again on every press until the next Ctrl/Cmd+Shift+C or Format Painter pick replaces it, and Ctrl/Cmd+Shift+C no longer arms the Format Painter brush (#1537, #4943) |
 | 2026-10-31 | trivial | Dialogs are modal (#3859): while one is open, clicks on the ribbon, File or the page, typing and shortcuts do nothing, as in Word. Find and Replace, Symbol, Mark Index Entry, Cross-reference and Insert Merge Field stay modeless, as in Word for Mac. A press beside a modal dialog shakes it a little, or flashes its border with animation effects off, so it is clear why nothing behind it reacts |
 | 2026-11-04 | trivial | Table Sort refuses vertical merges before row reordering (#5535); ordinary and horizontal-merge sorting remains available. |
