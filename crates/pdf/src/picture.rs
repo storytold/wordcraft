@@ -21,6 +21,28 @@ pub(crate) struct Vector {
     averages: Vec<[u8; 4]>,
 }
 
+impl Vector {
+    /// Bytes the parsed picture holds: its paths' segments, its text (with per-character advances),
+    /// its bitmaps' pixels and its pattern tiles.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let item = |it: &Item| match it {
+            Item::Path { segs, .. } => segs.capacity().saturating_mul(std::mem::size_of::<craft_metafile::Seg>()),
+            Item::Bitmap { width, height, .. } => (*width as usize).saturating_mul(*height as usize).saturating_mul(4),
+            Item::Pattern { segs, tile, .. } => {
+                segs.capacity().saturating_mul(std::mem::size_of::<craft_metafile::Seg>()).saturating_add(tile.rgba.capacity())
+            }
+            Item::Text(t) => {
+                t.text.capacity().saturating_add(t.font.family.capacity()).saturating_add(t.dx.capacity().saturating_mul(std::mem::size_of::<f32>()))
+            }
+        };
+        let items =
+            self.pic.items.iter().fold(self.pic.items.capacity().saturating_mul(std::mem::size_of::<Item>()), |n, it| n.saturating_add(item(it)));
+        items
+            .saturating_add(self.images.capacity().saturating_mul(std::mem::size_of::<Option<Image>>()))
+            .saturating_add(self.averages.capacity().saturating_mul(std::mem::size_of::<[u8; 4]>()))
+    }
+}
+
 /// Parses a metafile and embeds its bitmaps and pattern tiles. None when the picture has no usable
 /// size.
 pub(crate) fn build_vector(bytes: &[u8]) -> Option<Vector> {
