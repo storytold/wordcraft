@@ -110,6 +110,9 @@ pub(crate) enum AfterPick {
     Export { ext: String },
     /// Write the PDF of these print settings there (File › Print › Save these pages as PDF).
     PrintPdf { settings: Value },
+    /// Save a copy of the selected embedded object's file there (#8823), if the window still shows
+    /// `document`.
+    Embedded { document: u64 },
     /// Load the picked CSV/TSV/text file or spreadsheet as the mail-merge recipients (#240, #334).
     Recipients,
     /// Add every picked font file (#582, #1789).
@@ -463,6 +466,19 @@ impl WordApp {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 self.load_recipients(json!({"path": path}))
             }
+            AfterPick::Embedded { document } => {
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                if document != self.session.document_id() {
+                    let error = tl!("The document changed while the file dialog was open.").to_string();
+                    self.status(error.clone());
+                    return Err(error);
+                }
+                let r = self.run("object.saveEmbedded", json!({"path": path}));
+                if r.is_ok() {
+                    self.status(crate::i18n::fmt(tl!("Saved {path}"), &[("path", &interface_path(&path))]));
+                }
+                r
+            }
             AfterPick::Export { ext } => {
                 let Some(mut path) = picked else {
                     // Cancelled: an earlier refusal is not news any more.
@@ -675,6 +691,20 @@ impl WordApp {
             req = req.filter(tl!(label), &[file_ext.as_str()]);
         }
         req
+    }
+
+    /// Save Embedded File As (#8823): ask where to save the file the selected embedded object
+    /// holds, offering its own name (`oleObject1.xlsx`).
+    pub(crate) fn save_embedded_dialog(&mut self, name: &str) {
+        if self.browser_saves() {
+            self.status(tl!("Embedded files can't be saved from the browser version yet."));
+            return;
+        }
+        let mut req = PickRequest::save("export").file_name(name.to_string());
+        if let Some(ext) = std::path::Path::new(name).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()) {
+            req = req.suggested_extension(ext.to_string()).filter(tl!("Embedded file"), &[ext]);
+        }
+        let _ = self.ask_file(req, AfterPick::Embedded { document: self.session.document_id() });
     }
 
     /// File › Print › Save these pages as PDF: ask where, then write the pages the print

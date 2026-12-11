@@ -1,4 +1,5 @@
 use super::arrange::{MAX_OFFSET, bounds, copy_to, move_with_text, unalign};
+use super::embedded::{has_embedded_file, save_embedded};
 use super::group::{add_object, group, ungroup};
 use super::picture::{
     adjust, adjust_media, clear_lum, crop, each_picture, original_media, recolor, relook, remove_background, reset, shape_size, size,
@@ -59,6 +60,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("object.altText", "Alt Text", "Shape Format › Accessibility", alt_text)
             .params(r#"{"text"?: string, "title"?: string, "decorative"?: bool} (the selected picture, shape, text box, group or chart)"#)
             .when(has_object),
+        CommandSpec::new("object.saveEmbedded", "Save Embedded File As", "Picture right-click menu", save_embedded)
+            .pure()
+            .params(r#"{"path"?: string} → {saved, path?, name (the file's own name, as `oleObject1.xlsx`), part?, bytes?}  (the file the selected embedded object holds, as it is stored in the document; without a path the app asks where to save it; refused for a linked object, an object kept in OLE storage, or a picture that holds no file)"#)
+            .when(has_embedded_file),
         CommandSpec::new("picture.corrections", "Corrections", "Picture Format › Adjust", |s, v| {
             each_picture(s, |s| {
                 let b = p::f32(v, "brightness").unwrap_or(0.0).clamp(-100.0, 100.0);

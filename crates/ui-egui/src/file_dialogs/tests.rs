@@ -1286,3 +1286,52 @@ fn web_export_downloads_a_copy_and_keeps_unsaved_changes() {
         assert_eq!(a.session.doc.core.revision, revision, "{ext}: the document's save stamps are untouched");
     }
 }
+
+/// #8823: Save Embedded File As offers the file's own name and writes the bytes the document
+/// holds to the path picked; the document itself is untouched.
+#[test]
+fn save_embedded_file_offers_its_name_and_writes_its_bytes() {
+    use wordcraft_doc::graphic::{Embedded, EmbeddedRef};
+    let workbook = b"PK\x03\x04 stand-in workbook".to_vec();
+    let mut d = wordcraft_doc::Document::new();
+    d.passthrough.insert("word/embeddings/oleObject1.xlsx".into(), Arc::new(workbook.clone()));
+    let ole = Embedded {
+        xml: "<w:object/>".into(),
+        refs: vec![EmbeddedRef {
+            id: "rId2".into(),
+            kind: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package".into(),
+            target: "word/embeddings/oleObject1.xlsx".into(),
+            external: false,
+        }],
+    };
+    let image = wordcraft_doc::InlineObject::Image {
+        media: String::new(),
+        w: 72.0,
+        h: 36.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: Some(Arc::new(ole)),
+    };
+    let at = wordcraft_doc::Pos::body(0, 0);
+    d.insert_object(&at, image, &Default::default()).unwrap();
+    let files = Arc::new(ScriptedFiles::held());
+    let mut a = app_over(&files, d);
+    a.session.set_selection(wordcraft_engine::Selection {
+        anchor: at.clone(),
+        focus: wordcraft_doc::Pos { off: wordcraft_doc::para::OBJ.len_utf8(), ..at },
+    });
+
+    a.run("object.saveEmbedded", json!({})).unwrap();
+    let asked = request(&files, 0);
+    assert_eq!(asked.kind, PickKind::Save);
+    assert_eq!(asked.file_name.as_deref(), Some("oleObject1.xlsx"));
+    let dir = scratch("save-embedded");
+    let path = dir.join("Budget.xlsx");
+    answer(&files, Some(&path.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), workbook);
+    assert!(!a.session.dirty);
+    std::fs::remove_dir_all(dir).ok();
+}

@@ -659,6 +659,10 @@ impl WordApp {
                 }
                 "exportPdf" => self.export_dialog("pdf"),
                 "exportPng" => self.export_dialog("png"),
+                "saveEmbedded" => {
+                    let name = req.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+                    self.save_embedded_dialog(&name);
+                }
                 "insertPicture" => self.pick_picture(),
                 "addFont" => self.pick_font(),
                 "loadSystemFonts" => self.load_system_fonts(),
