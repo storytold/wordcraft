@@ -896,6 +896,97 @@ fn a_dragged_shape_leaves_the_text_behind_it() {
     steps(&mut h, 3);
 }
 
+/// #10332: a pasted box can take the same anchor as a picture whose drag texture is cached.
+#[test]
+fn drag_preview_uses_the_replacement_objects_pixels_at_the_same_anchor() {
+    use crate::table_resize::tests::{H, button, gpu_turn, steps};
+    use wordcraft_doc::para::{Anchor, Float};
+
+    let _gpu = gpu_turn();
+    let at = Pos::body(0, 0);
+    let box_at = Pos::body(6, 0);
+    let mut doc = Document::from_text("One\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight");
+    let id = doc.add_part(PartKind::TextBox, vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Box", Default::default()))]);
+    let on_page = |x, y| Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x, y, ..Default::default() };
+    let blue = image::RgbaImage::from_pixel(8, 8, image::Rgba([32, 93, 197, 255]));
+    let bytes = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(blue), image::ImageFormat::Png).unwrap();
+    doc.media.insert("drag-picture".into(), Arc::new(bytes));
+    let picture = InlineObject::Image {
+        media: "drag-picture".into(),
+        w: 190.0,
+        h: 190.0,
+        alt: "Blue picture".into(),
+        float: on_page(125.0, 75.0),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    let red_box = InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 115.0,
+        h: 64.0,
+        fill: Some(wordcraft_doc::fill::Fill::solid(wordcraft_doc::Rgb(216, 69, 53))),
+        stroke: None,
+        stroke_width: 0.0,
+        float: on_page(150.0, 105.0),
+        story: Some(id),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    doc.insert_object(&at, picture, &Default::default()).unwrap();
+    doc.insert_object(&box_at, red_box, &Default::default()).unwrap();
+    let app = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+    let mut h = rotation_window(app);
+
+    let drag = |h: &mut H, grab: (f32, f32)| {
+        let o = h.state_mut().session.layout().object(&at, 0).unwrap();
+        let start = crate::canvas::page_to_screen(h.state_mut(), 0, o.rect.x + grab.0, o.rect.y + grab.1).unwrap();
+        let end = start + egui::vec2(290.0, 205.0);
+        h.event(egui::Event::PointerMoved(start));
+        h.step();
+        button(h, start, true);
+        h.step();
+        h.event(egui::Event::PointerMoved(end));
+        steps(h, 3);
+        let d = h.state().canvas.object_gesture().expect("held-button drag");
+        assert_eq!(d.object.as_ref().unwrap().pos(), at);
+        assert_eq!(selected(h.state()).map(|(p, _)| p), Some(at.clone()));
+        let (page, rect, scale) = (d.to_page, d.rect, d.preview.as_ref().unwrap().scale_bits);
+        let sample = crate::canvas::page_to_screen(h.state_mut(), page, rect.x + rect.w * 0.6, rect.y + rect.h * 0.6).unwrap();
+        let ppp = h.ctx.pixels_per_point();
+        let pixel = h.render().unwrap().get_pixel((sample.x * ppp).round() as u32, (sample.y * ppp).round() as u32).0;
+        h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+        h.step();
+        button(h, end, false);
+        steps(h, 2);
+        assert!(h.state().canvas.object_gesture().is_none());
+        (pixel, scale)
+    };
+    let (blue, scale) = drag(&mut h, (9.0, 9.0));
+    assert!(blue[2] > blue[0], "initial drag paints the blue picture: {blue:?}");
+
+    let select = |h: &mut H, pos: &Pos| {
+        let end = Pos { off: pos.off + OBJ.len_utf8(), ..pos.clone() };
+        h.state_mut().run_keep_view("select.range", json!({"anchor": pos, "focus": end})).unwrap();
+    };
+    select(&mut h, &box_at);
+    h.state_mut().run_keep_view("edit.copy", json!({})).unwrap();
+    h.state_mut().run_keep_view("arrange.bounds", json!({"page": 0, "x": 420, "y": 480})).unwrap();
+    select(&mut h, &at);
+    h.state_mut().run_keep_view("edit.paste", json!({})).unwrap();
+    steps(&mut h, 3);
+    let pasted = h.state().session.doc.para_at(&at).and_then(|p| p.object_at(at.off));
+    assert!(matches!(pasted, Some(InlineObject::Shape { kind: ShapeKind::TextBox, story: Some(new), .. }) if *new != id));
+
+    let (warm, warm_scale) = drag(&mut h, (2.0, 36.0));
+    TextureCache::clear(&h.ctx);
+    let (fresh, fresh_scale) = drag(&mut h, (2.0, 36.0));
+    assert_eq!((warm_scale, fresh_scale), (scale, scale));
+    assert!(fresh[0] > fresh[2], "the fresh preview paints the red text box: {fresh:?}");
+    assert!(warm[0] > warm[2], "the previously cached picture must not appear in the red box preview: {warm:?}");
+}
+
 /// A 100×60 pt rectangle filled E2EFDA: [`fill_pixels`] counts the page's pixels of that colour.
 fn filled_shape() -> InlineObject {
     InlineObject::Shape {
