@@ -7,7 +7,7 @@
 //! charged. A boundary is found by walking the format's structure from the start, never by
 //! trimming the tail of the part. Without a boundary (a cut-off image) every byte is data.
 
-use craft_image_codecs::Format;
+use craft_image_codecs::{CodecError, Format};
 
 /// The prefix of `bytes` that is the coded image. TIFF is bounded by its directory graph instead.
 pub(crate) fn coded_image(format: Format, bytes: &[u8]) -> &[u8] {
@@ -211,6 +211,14 @@ fn bmp_rle_end(bytes: &[u8], mut at: usize, rle4: bool, height: usize) -> Option
 /// The RIFF container size plus its eight-byte header.
 fn webp_end(bytes: &[u8]) -> Option<usize> {
     le32(bytes, 4)?.checked_add(8).filter(|&size| size >= 20)
+}
+
+/// The pinned WebP adapter retains the display text of `image-webp`'s
+/// `UnsupportedFeature` inside `Malformed`. Require that positive signal before
+/// attributing a failure to the layout. The observation gate keeps the codec's
+/// named fields opaque. Unrecognized messages retain the original cause.
+pub(crate) fn webp_decoder_refused(error: &CodecError) -> bool {
+    error.to_string().starts_with("WebP: malformed data: Unsupported feature: ")
 }
 
 /// A layout the locked decoders refuse by construction, named from the header alone, for a codec
