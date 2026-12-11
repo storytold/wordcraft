@@ -85,6 +85,12 @@ impl Fragment {
         let mut d = Document::new();
         d.body = self.blocks.iter().cloned().map(Arc::new).collect();
         d.parts = self.parts.clone();
+        // The comment records and their stories too, so an export of a copy (the clipboard's
+        // RTF flavour) annotates the commented text instead of leaving its markers dangling.
+        for (id, c) in &self.comments {
+            d.parts.insert(c.comment.part, c.story.clone());
+            d.comments.insert(*id, c.comment.clone());
+        }
         d.media = self.media.clone();
         d
     }
@@ -136,7 +142,8 @@ impl Fragment {
     /// Add `piece` at the end, followed by a paragraph mark unless it already ends with one: how
     /// Word's Spike collects what it cuts. The piece's text box stories get ids after this
     /// fragment's, so pieces copied from different documents (or after an id was freed and reused)
-    /// never share one.
+    /// never share one; its comments are renumbered the same way, markers and reply links
+    /// rewritten, so a piece collected here brings its comments when it is inserted elsewhere.
     pub fn append_piece(&mut self, mut piece: Fragment) {
         let Some(last) = piece.blocks.last() else { return };
         let ends_with_mark = piece.blocks.len() >= 2 && matches!(last, Block::Para(p) if p.is_empty());
@@ -165,11 +172,43 @@ impl Fragment {
                 }
             })
         };
+        let next_comment = self.comments.keys().next_back().map_or(0, |k| k.saturating_add(1));
+        let comment_ids: BTreeMap<u32, u32> = piece.comments.keys().zip(next_comment..=u32::MAX).map(|(old, new)| (*old, new)).collect();
+        let renumber_comments = |b: &mut Block| {
+            each_para_mut(b, 0, &mut |p| {
+                let mut changed = false;
+                for o in p.objects.iter_mut() {
+                    match o {
+                        InlineObject::CommentStart { id } | InlineObject::CommentEnd { id } => {
+                            if let Some(new) = comment_ids.get(id) {
+                                *id = *new;
+                                changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if changed {
+                    p.touch();
+                }
+            })
+        };
+        piece.blocks.iter_mut().for_each(&renumber_comments);
         piece.blocks.iter_mut().for_each(renumber);
         for (old, mut part) in std::mem::take(&mut piece.parts) {
+            part.blocks.iter_mut().map(Arc::make_mut).for_each(&renumber_comments);
             part.blocks.iter_mut().map(Arc::make_mut).for_each(renumber);
             if let Some(new) = ids.get(&old) {
                 self.parts.insert(*new, part);
+            }
+        }
+        for (old, mut c) in std::mem::take(&mut piece.comments) {
+            c.story.blocks.iter_mut().map(Arc::make_mut).for_each(&renumber_comments);
+            c.story.blocks.iter_mut().map(Arc::make_mut).for_each(renumber);
+            if let Some(new) = comment_ids.get(&old) {
+                // A reply whose parent the piece doesn't carry stands on its own here.
+                let parent = c.comment.parent.and_then(|p| comment_ids.get(&p).copied());
+                self.comments.insert(*new, CopiedComment { comment: crate::Comment { parent, ..c.comment }, story: c.story });
             }
         }
         // The empty paragraph after the last mark is where the next piece starts.
@@ -1372,7 +1411,10 @@ impl Document {
     /// anchored where it ended, and one whose start alone is there stays behind (its start goes);
     /// so does one there is no room for, so an anchor never points at another comment of this
     /// document. Comments this document has as `frag` copied them (a copy from here) keep their ids
-    /// and anchors. `parts` are `frag`'s text box stories and `media` the keys its media were
+    /// and anchors. In a protected document whose edits are checked against its editable regions
+    /// (read only, comments or forms) no copied comment comes at all — its new part would sit
+    /// outside every region and refuse the paste — though its text still pastes.
+    /// `parts` are `frag`'s text box stories and `media` the keys its media were
     /// given here, both as [`Self::insert_fragment`] remapped them.
     fn bring_comments<F>(
         &mut self,
@@ -1423,6 +1465,14 @@ impl Document {
                 }
             }
             i += 1;
+        }
+        // A protected document whose edits are checked against its editable regions can't take
+        // a new comment part: it would sit outside every region, so the paste would be refused
+        // whole. The text still pastes; the comments stay behind and their anchors are dropped
+        // below, as one there is no room for. (Formatting-only protection and tracked changes
+        // restrict no region, so a brought comment is welcome there.)
+        if matches!(self.settings.protection.as_deref(), Some("readOnly" | "comments" | "forms")) {
+            coming.clear();
         }
         let mut ids = BTreeMap::new();
         let mut texts = Vec::new();

@@ -1910,6 +1910,79 @@ fn a_column_copy_pasted_into_another_document_brings_its_comments() {
     assert_eq!(s.doc.comments.len(), 2);
 }
 
+#[test]
+fn a_comment_pasted_into_a_protected_document_stays_behind_but_its_text_pastes() {
+    // Review of #6096: pasting commented text into an editable region of a protected document
+    // still pastes the text. The comment stays behind instead of refusing the paste: a new
+    // comment part sits outside every editable region, so the protection check would refuse it.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Alpha beta gamma"}));
+    run(&mut s, "select.text", json!({"text": "beta"}));
+    run(&mut s, "review.newComment", json!({"text": "Check this"}));
+    run(&mut s, "select.all", json!({}));
+    let clip = run(&mut s, "edit.copy", json!({}))["text"].as_str().unwrap_or_default().to_string();
+
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "document.setText", json!({"text": "Locked.\nFill in here."}));
+    run(&mut s, "select.text", json!({"text": "here"}));
+    run(&mut s, "review.restrict", json!({"exception": "add"}));
+    run(&mut s, "review.restrict", json!({"mode": "readOnly"}));
+    run(&mut s, "select.text", json!({"text": "here"}));
+    run(&mut s, "edit.paste", json!({"text": clip}));
+    assert_eq!(text(&s), "Locked.\nFill in Alpha beta gamma.");
+    assert!(s.doc.comments.is_empty(), "the copied comment stays behind in a protected document");
+    // And no anchor is left pointing at a comment that never came.
+    use wordcraft_doc::para::InlineObject::{CommentEnd, CommentStart};
+    for p in s.doc.body.iter().filter_map(|b| b.as_para()) {
+        assert!(p.objects.iter().all(|o| !matches!(o, CommentStart { .. } | CommentEnd { .. })));
+    }
+}
+
+#[test]
+fn a_copy_puts_its_comments_on_the_rtf_clipboard() {
+    // The RTF flavour of a copy carries the annotations too, as the in-app copy now does: a
+    // fragment turned into a document for export keeps its comment records and their stories.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Alpha beta gamma"}));
+    run(&mut s, "select.text", json!({"text": "beta"}));
+    run(&mut s, "review.newComment", json!({"text": "Check this"}));
+    run(&mut s, "select.all", json!({}));
+    let r = run(&mut s, "edit.copy", json!({}));
+    let rtf = r["rtf"].as_str().unwrap_or_default();
+    assert!(rtf.contains("\\annotation") && rtf.contains("Check this"), "{rtf}");
+}
+
+#[test]
+fn a_spiked_comment_pasted_into_another_document_comes_along() {
+    // A Spike piece keeps its comments when it is collected (renumbered like its text boxes),
+    // so inserting the Spike into another document brings the comment with its text.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Alpha beta gamma"}));
+    run(&mut s, "select.text", json!({"text": "beta"}));
+    run(&mut s, "review.newComment", json!({"text": "Check this"}));
+    // The selection by offsets in the paragraph text (its comment markers are objects in it,
+    // one object character before and after the word).
+    let Some(wordcraft_doc::Block::Para(p)) = s.doc.body.first().map(|b| &**b) else { panic!("no paragraph") };
+    let word = p.text.find("beta").unwrap_or_default();
+    let obj = wordcraft_doc::para::OBJ.len_utf8();
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": word - obj}, "focus": {"block": 0, "off": word + 4 + obj}}));
+    run(&mut s, "edit.spike", json!({}));
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "document.setText", json!({"text": "Mine\n"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.insertSpike", json!({}));
+    assert_eq!(text(&s), "Mine\nbeta\n");
+    let texts: Vec<String> = s.doc.comments.values().map(|c| s.doc.plain_text(StoryRef::Part(c.part))).collect();
+    assert_eq!(texts, ["Check this"]);
+    let id = *s.doc.comments.keys().next().unwrap();
+    let anchored = s.doc.body.iter().filter_map(|b| b.as_para()).any(|p| {
+        let starts = p.objects.iter().any(|o| matches!(o, wordcraft_doc::para::InlineObject::CommentStart { id: x } if *x == id));
+        let ends = p.objects.iter().any(|o| matches!(o, wordcraft_doc::para::InlineObject::CommentEnd { id: x } if *x == id));
+        starts && ends
+    });
+    assert!(anchored, "the spiked comment is anchored in its pasted text");
+}
+
 /// Whether any run in the body is bold.
 fn any_bold(s: &Session) -> bool {
     s.doc.body.iter().filter_map(|b| b.as_para()).flat_map(|p| p.runs.iter()).any(|r| r.props.bold == Some(true))
