@@ -104,7 +104,7 @@ fn package(document: &str, document_rels: &str, extra: &[(&str, &[u8])]) -> Vec<
     let rels = format!(
         r#"<Relationships xmlns="{RELS_NS}"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="word/document.xml"/></Relationships>"#
     );
-    let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
     let mut zip = craft_zip::Writer::new();
     let mut parts: Vec<(&str, &[u8])> = vec![
         ("[Content_Types].xml", types.as_bytes()),
@@ -176,6 +176,47 @@ fn a_real_png_in_a_header_passes_strict() {
         let r = convert(&input, &out, true);
         assert_eq!(r.status.code(), Some(0), "{}", stderr(&r));
         assert!(out.exists());
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn strict_exports_draw_cmyk_jpeg_as_yellow_and_keep_rgb_and_gray_jpeg_passthrough() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+
+    let d = dir("cmyk-jpeg");
+    for (name, layout, input_pixel, expected_rgb, passthrough) in [
+        ("yellow", ChannelLayout::Cmyk, &[0, 0, 255, 0][..], [255, 255, 0], false),
+        ("red", ChannelLayout::Rgb, &[220, 30, 40][..], [220, 30, 40], true),
+        ("gray", ChannelLayout::Gray, &[98][..], [98, 98, 98], true),
+    ] {
+        // Synthetic 16 × 16 swatches encoded locally by the pinned codec.
+        let image = Image::from_u8(16, 16, layout, input_pixel.repeat(256)).unwrap();
+        let jpeg = craft_image_codecs::encode(&image, Format::Jpeg, &EncodeOptions { jpeg_quality: 100, ..Default::default() }).unwrap();
+        let doc = format!(r#"<w:document {NS}><w:body><w:p>{}</w:p></w:body></w:document>"#, pic("rIdI"));
+        let rel =
+            format!(r#"<Relationships xmlns="{RELS_NS}"><Relationship Id="rIdI" Type="{REL}/image" Target="media/image.jpeg"/></Relationships>"#);
+        let input = d.join(format!("{name}.docx"));
+        std::fs::write(&input, package(&doc, &rel, &[("word/media/image.jpeg", &jpeg)])).unwrap();
+
+        let png = d.join(format!("{name}.png"));
+        let report = convert(&input, &png, true);
+        assert_eq!(report.status.code(), Some(0), "{name}: {}", stderr(&report));
+        let rendered = wordcraft_geom::picture::decode_memory(&std::fs::read(&png).unwrap()).unwrap().into_rgb8();
+        assert!(
+            rendered.pixels().any(|pixel| pixel.0.iter().zip(expected_rgb).all(|(actual, expected)| actual.abs_diff(expected) <= 8)),
+            "{name}: expected RGB {expected_rgb:?} in raster export"
+        );
+
+        let pdf = d.join(format!("{name}.pdf"));
+        let report = convert(&input, &pdf, true);
+        assert_eq!(report.status.code(), Some(0), "{name}: {}", stderr(&report));
+        let bytes = std::fs::read(&pdf).unwrap();
+        let original_jpeg = bytes.windows(jpeg.len()).any(|candidate| candidate == jpeg);
+        assert_eq!(original_jpeg, passthrough, "{name}: unexpected JPEG passthrough");
+        if !passthrough {
+            assert!(bytes.windows(b"/Subtype/Image".len()).any(|w| w == b"/Subtype/Image"), "{name}: PDF is missing the picture");
+        }
     }
     std::fs::remove_dir_all(d).unwrap();
 }

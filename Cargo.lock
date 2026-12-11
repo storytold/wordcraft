@@ -8682,6 +8682,7 @@ dependencies = [
 name = "wordcraft-cli"
 version = "0.21.0"
 dependencies = [
+ "craft-image-codecs",
  "craft-zip",
  "image",
  "serde_json",
