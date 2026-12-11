@@ -1440,6 +1440,21 @@ fn a_reply_keeps_formatting_carried_by_backspace_at_the_same_text() {
     assert_eq!(s.waiting().and_then(|props| props.bold), Some(true));
 }
 
+#[test]
+fn a_reply_from_a_header_preserves_the_body_caret_on_return() {
+    let mut s = Session::new(Document::from_text("hello world"));
+    s.view.proofing = false;
+    s.run("select.text", &json!({"text": "hello"})).unwrap();
+    let root = s.run("review.newComment", &json!({"text": "root"})).unwrap()["id"].as_u64().unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    s.run("text.insert", &json!({"text": "header"})).unwrap();
+    s.run("review.reply", &json!({"id": root, "text": "reply"})).unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "!"})).unwrap();
+    assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body), "hello world!");
+}
+
 /// A first-page or even-page header is hidden while its option is off: its comments have no
 /// anchor and Next skips them.
 #[test]
