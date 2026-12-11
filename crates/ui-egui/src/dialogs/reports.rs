@@ -24,6 +24,40 @@ fn show(app: &mut WordApp, title: &str, lines: Vec<String>) -> DialogId {
 }
 
 /// Opens a macro result dialog for the four tools that change the document in bulk.
+/// Build the user-facing lines for `tools.cleanUnusedStyles`. Kept pure so the wording can be
+/// tested without opening a dialog.
+fn clean_styles_lines(v: &Value) -> Vec<String> {
+    let deleted = num(v, "deleted");
+    let kept = num(v, "kept");
+    let mut lines = Vec::new();
+    if deleted == "0" {
+        // An empty `deleted` list can mean either "there were no candidates" or "the user
+        // unchecked every candidate and kept them". The kept line is always shown below, so
+        // reporting "No unused styles found" in the latter case contradicts it (#10128 review).
+        if kept != "0" {
+            lines.push(tl!("No styles were deleted.").to_owned());
+        } else {
+            lines.push(tl!("No unused styles found.").to_owned());
+        }
+    } else {
+        lines.push(fmt("Deleted {count} unused styles.", &[("count", &deleted)]));
+        let names = v
+            .get("deletedStyles")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+            .unwrap_or_default();
+        lines.push(fmt("Deleted styles: {names}", &[("names", &names)]));
+    }
+    lines.push(fmt(
+        "Kept {count} styles ({protected} protected).",
+        &[("count", &kept), ("protected", &num(v, "protected"))],
+    ));
+    if v.get("failed").and_then(Value::as_u64).unwrap_or(0) > 0 {
+        lines.push(fmt("Could not delete {count} styles.", &[("count", &num(v, "failed"))]));
+    }
+    lines
+}
+
 pub(crate) fn report(app: &mut WordApp, id: &str, v: &Value) -> Option<DialogId> {
     match id {
         "tools.applyHeadingStyles" => {
@@ -50,26 +84,7 @@ pub(crate) fn report(app: &mut WordApp, id: &str, v: &Value) -> Option<DialogId>
             Some(show(app, "Clean Manual Numbering", lines))
         }
         "tools.cleanUnusedStyles" => {
-            let deleted = num(v, "deleted");
-            let mut lines = Vec::new();
-            if deleted == "0" {
-                lines.push(tl!("No unused styles found.").to_owned());
-            } else {
-                lines.push(fmt("Deleted {count} unused styles.", &[("count", &deleted)]));
-                let names = v
-                    .get("deletedStyles")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
-                    .unwrap_or_default();
-                lines.push(fmt("Deleted styles: {names}", &[("names", &names)]));
-            }
-            lines.push(fmt(
-                "Kept {count} styles ({protected} protected).",
-                &[("count", &num(v, "kept")), ("protected", &num(v, "protected"))],
-            ));
-            if v.get("failed").and_then(Value::as_u64).unwrap_or(0) > 0 {
-                lines.push(fmt("Could not delete {count} styles.", &[("count", &num(v, "failed"))]));
-            }
+            let lines = clean_styles_lines(v);
             Some(show(app, "Clean Unused Styles", lines))
         }
         "tools.selectAllTables" => {
@@ -81,5 +96,29 @@ pub(crate) fn report(app: &mut WordApp, id: &str, v: &Value) -> Option<DialogId>
             Some(show(app, "Select All Tables", lines))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn clean_styles_report_distinguishes_kept_from_no_candidates() {
+        // All candidates unchecked: nothing deleted but styles were kept. The report must not
+        // claim "No unused styles found" (#10128 review).
+        let kept_all = clean_styles_lines(&json!({"deleted": 0, "kept": 3, "protected": 1}));
+        assert!(kept_all.iter().any(|l| l.contains("No styles were deleted")), "{kept_all:?}");
+        assert!(!kept_all.iter().any(|l| l.contains("No unused styles found")), "{kept_all:?}");
+        assert!(kept_all.iter().any(|l| l.contains("Kept 3")), "{kept_all:?}");
+
+        // Truly no candidates: the original wording stays.
+        let none = clean_styles_lines(&json!({"deleted": 0, "kept": 0, "protected": 0}));
+        assert!(none.iter().any(|l| l.contains("No unused styles found")), "{none:?}");
+
+        // Successful deletion wording is unchanged.
+        let deleted = clean_styles_lines(&json!({"deleted": 2, "kept": 1, "protected": 0, "deletedStyles": ["A", "B"]}));
+        assert!(deleted.iter().any(|l| l.contains("Deleted 2 unused styles")), "{deleted:?}");
     }
 }

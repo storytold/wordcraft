@@ -65,7 +65,15 @@ impl WordForm for CleanStylesForm {
 
 /// Opens the preview by asking the engine for the same candidate list the confirmed command uses.
 pub(crate) fn open(app: &mut WordApp, _name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
-    let preview = app.session.run("tools.previewUnusedStyles", &json!({})).ok()?;
+    // Surface a preview failure instead of silently opening nothing: the dialog host otherwise
+    // reports `pending` as success even though no dialog opened (#10128 review).
+    let preview = match app.session.run("tools.previewUnusedStyles", &json!({})) {
+        Ok(v) => v,
+        Err(error) => {
+            app.status(error.to_string());
+            return None;
+        }
+    };
     let candidates = preview
         .get("candidates")
         .and_then(Value::as_array)
