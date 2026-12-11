@@ -363,9 +363,12 @@ fn instance_end(s: &Session, inst: &StyleInstance) -> usize {
 /// Styles pane counts both; the overlapping run is marked `count_only` so Reapply edits it once.
 fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool) -> Vec<StyleInstance> {
     let mut out = Vec::new();
-    // A paragraph with no explicit style is Normal in Word. resolve_para() makes the same
-    // substitution, and style usage counts it as Normal, so Select All / Reapply must too.
-    let default_id = style_id(s, "Normal").unwrap_or_else(|_| "Normal".into());
+    // A paragraph with no explicit style is the Normal style with the literal id "Normal" in
+    // Word: the paragraph resolver uses exact-ID, not display-name matching. Using `style_id()`
+    // here would wrongly resolve a custom paragraph style merely *named* "Normal" and report
+    // unstyled paragraphs as uses of it (#10123 review). Keep name-or-ID lookup for explicit
+    // style references, but use the exact literal id for the implicit default.
+    let default_id = "Normal".to_string();
     let linked_chars = if kind == StyleKind::Paragraph { linked_character_style_ids(s, id) } else { Vec::new() };
     let mut stories: Vec<StoryRef> = vec![StoryRef::Body];
     if visible_only {
@@ -667,7 +670,11 @@ pub(super) fn reapply_style(s: &mut Session, v: &Value) -> CmdResult {
             let style = para.props.style.as_deref().map(normalize);
             let num_change = para.props.num_change.clone();
             let fmt_change = para.props.fmt_change.clone();
-            para.props = ParaProps { style, num_change, fmt_change, ..Default::default() };
+            // `list_item` records list continuation structure and can only be set directly; a
+            // style cannot restore it. Reapplying must not drop it when clearing direct indent
+            // and spacing (#10123 review).
+            let list_item = para.props.list_item;
+            para.props = ParaProps { style, num_change, fmt_change, list_item, ..Default::default() };
         }
         para.format(inst.from, to, &|c| {
             // Reapply clears direct formatting (bold, size, colour, …) but keeps a character
@@ -1498,6 +1505,44 @@ mod tests {
         assert_eq!(out["count"], json!(1), "{out}");
         let p = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
         assert_eq!(p.mark.bold, Some(true), "a character-style run does not own the paragraph mark");
+    }
+
+    #[test]
+    fn implicit_normal_is_the_literal_id_not_a_custom_style_named_normal() {
+        // A custom paragraph style merely named "Normal" must not capture unstyled paragraphs:
+        // the document resolver treats an unset style as the literal id "Normal" (#10123 review).
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha"));
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.upsert(Style {
+                id: "CustomNorm".into(), name: "Normal".into(), kind: StyleKind::Paragraph,
+                ..Default::default()
+            });
+        }
+        // "Alpha" has no explicit style. Selecting all instances of the custom style must find
+        // nothing, because the implicit default is the literal "Normal" id, not its display name.
+        let picked = s.run("styles.selectAll", &json!({"style": "CustomNorm"})).unwrap();
+        assert_eq!(picked["count"], json!(0), "an unstyled paragraph is not a custom style named Normal: {picked}");
+        let reapplied = s.run("styles.reapply", &json!({"style": "CustomNorm"})).unwrap();
+        assert_eq!(reapplied["count"], json!(0), "reapply must not touch unstyled paragraphs: {reapplied}");
+    }
+
+    #[test]
+    fn reapply_keeps_a_list_continuation_marker() {
+        // `list_item` records list structure and cannot be restored by a style. Clearing direct
+        // formatting during reapply must keep it (#10123 review).
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha"));
+        s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+        let p = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.list_item = Some(2);
+        p.props.indent_left = Some(72.0);
+        s.touch();
+
+        let out = s.run("styles.reapply", &json!({"style": "Heading1"})).unwrap();
+        assert_eq!(out["count"], json!(1), "{out}");
+        let p = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        assert_eq!(p.props.list_item, Some(2), "the list continuation marker survives reapply");
+        assert_eq!(p.props.indent_left, None, "direct indent is still cleared");
     }
 
     #[test]
