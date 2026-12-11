@@ -70,11 +70,11 @@ enum Request {
 /// Manage Styles on the dialog stack.
 pub(crate) struct ManageStylesDialog {
     id: DialogId,
-    alphabetical: bool,
+    pub(super) alphabetical: bool,
     /// The selected style's id.
     selected: String,
     /// The `styles.manage` list in the dialog's order, refreshed by `prepare`.
-    styles: Vec<Value>,
+    pub(super) styles: Vec<Value>,
     /// The preview image and the key it was made for.
     preview: Option<(PreviewKey, ColorImage)>,
     /// How many preview images were made: the picture's key, so a new image is a new texture.
@@ -204,7 +204,7 @@ impl ManageStylesDialog {
             let make = move || image.clone();
             Picture::new(label(tl!("Preview")), self.made, &make).revision(key.styles).extent(PictureSize::DevicePixels).show(ui);
         }
-        Text::new(label(describe(&cur, &self.styles))).shade(Shade::Muted).show(ui);
+        Text::new(label(describe(&cur))).shade(Shade::Muted).show(ui);
         let style = self.selected.clone();
         if ty != "table" {
             let gallery = flag(&cur, "inGallery", false);
@@ -325,8 +325,7 @@ fn refresh_preview(app: &mut WordApp, ctx: &Context, id: DialogId) {
 }
 
 /// A style's description: its type, the formatting it sets and what it is based on.
-/// The selected style in words; `styles` is the list, which holds the base style's entry.
-fn describe(st: &Value, styles: &[Value]) -> String {
+fn describe(st: &Value) -> String {
     let f = st.get("format").cloned().unwrap_or_default();
     let fs = |k: &str| f.get(k).and_then(Value::as_str);
     let fnum = |k: &str| f.get(k).and_then(Value::as_f64);
@@ -365,7 +364,7 @@ fn describe(st: &Value, styles: &[Value]) -> String {
         parts.push(crate::i18n::fmt(tl!("Space after: {pt} pt"), &[("pt", &pt(x))]));
     }
     if let Some(b) = st.get("basedOn").and_then(Value::as_str) {
-        let base = styles.iter().find(|x| text_of(x, "name") == b).map_or_else(|| b.to_string(), shown_name);
+        let base = if flag(st, "basedOnBuiltIn", false) { crate::i18n::builtin_style_name(b) } else { b.to_string() };
         parts.push(crate::i18n::fmt(tl!("Based on: {style}"), &[("style", &base)]));
     }
     parts.join(", ")
