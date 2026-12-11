@@ -1,0 +1,1 @@
+- 2026-12-11 · Insert › Date & Time offers German dates and 24-hour times for Germany, Austria and Switzerland. Fixed text and refreshable DATE fields retain the selected regional language (#8563).

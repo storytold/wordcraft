@@ -147,8 +147,8 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
 /// Insert date and time at the caret or selection, formatted with a Word picture or default format.
 pub(super) fn date_time(s: &mut Session, v: &Value) -> CmdResult {
     let language = p::str(v, "language");
-    if language.is_some_and(|l| !matches!(l, "en-US" | "pt-BR")) {
-        return Err(CmdError::Params("language must be en-US or pt-BR".into()));
+    if language.is_some_and(|lang| !super::DATE_LANGUAGES.contains(&lang)) {
+        return Err(CmdError::Params(format!("language must be one of {}", super::DATE_LANGUAGES.join(", "))));
     }
     let mut props = s.typing_props();
     if let Some(lang) = language {
