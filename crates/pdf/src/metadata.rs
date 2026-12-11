@@ -1,5 +1,5 @@
 use super::options::PdfOptions;
-use super::*;
+use super::{DateTime, Document, Metadata};
 
 pub(crate) fn metadata(doc: &Document, opts: &PdfOptions) -> Metadata {
     let c = &doc.core;
@@ -8,7 +8,10 @@ pub(crate) fn metadata(doc: &Document, opts: &PdfOptions) -> Metadata {
     if !title.trim().is_empty() {
         m.title = Some(title);
     }
-    let author = opts.author.clone().unwrap_or_else(|| c.creator.clone());
+    // "Remove personal information from file properties on save" covers the PDF's author too:
+    // the document's creator is left out (an author the caller names is still written).
+    let kept = if doc.settings.remove_personal_info { String::new() } else { c.creator.clone() };
+    let author = opts.author.clone().unwrap_or(kept);
     if !author.trim().is_empty() {
         m.authors = vec![author];
     }
@@ -27,6 +30,15 @@ pub(crate) fn metadata(doc: &Document, opts: &PdfOptions) -> Metadata {
             Some(DateTime::new(y.clamp(0, 9999) as u16).month(mo).day(d).hour(h).minute(mi).second(s).utc_offset_hour(0).utc_offset_minute(0));
     }
     m
+}
+
+/// Whether `s` is a date this writer can put in a PDF.
+///
+/// A caller that pins the creation date has to ask the question this writer will ask, because a
+/// value it cannot read falls back to the clock below and the export stops being reproducible
+/// (noted in review).
+pub fn reads_as_date(s: &str) -> bool {
+    parse_iso(s).is_some()
 }
 
 type Civil = (i64, u8, u8, u8, u8, u8);

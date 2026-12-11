@@ -1,8 +1,10 @@
+#[cfg(not(target_arch = "wasm32"))]
+use super::Ordering;
 use super::face::{FontBytes, FontFace};
 #[cfg(not(target_arch = "wasm32"))]
 use super::names::{CatalogEntry, file_face_names, style_italic, style_weight};
 use super::names::{LocalName, MAX_FAMILY_NAME, MAX_FILE_FACES, enumerate_faces, make_face, name_language_matches};
-use super::*;
+use super::{Arc, FontDb, HashMap};
 
 impl FontDb {
     /// Family names available (loaded plus cataloged system fonts), sorted and deduplicated. Like
@@ -222,6 +224,17 @@ impl FontDb {
         log::debug!("cataloged {n} system font faces");
         *self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner) = found;
         self.catalog_gen.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut sys = self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            sys.tried.clear();
+            sys.misses.clear();
+        }
+        self.fallbacks.write().unwrap_or_else(std::sync::PoisonError::into_inner).map.clear();
+        {
+            let mut rf = self.run_fallbacks.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            rf.map.clear();
+            rf.chars = 0;
+        }
         n
     }
 

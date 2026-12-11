@@ -2,9 +2,54 @@ use super::*;
 
 #[test]
 fn csv_parsing() {
-    let r = parse_csv("Name,City\n\"Smith, Ann\",Paris\r\nBo,\"Oslo \"\"N\"\"\"\n\n");
+    let r = parse_csv("Name,City\n\"Smith, Ann\",Paris\r\nBo,\"Oslo \"\"N\"\"\"\n\n", &RECIPIENT_LIMITS).unwrap();
     assert_eq!(r, vec![vec!["Name", "City"], vec!["Smith, Ann", "Paris"], vec!["Bo", "Oslo \"N\""]]);
-    assert_eq!(parse_csv("a;b\n1;2")[1], vec!["1", "2"]);
+    assert_eq!(parse_csv("a;b\n1;2", &RECIPIENT_LIMITS).unwrap()[1], vec!["1", "2"]);
+}
+
+/// The parser keeps its limits while it reads the list, so a hostile list is refused
+/// instead of being built and then cut.
+#[test]
+fn csv_parsing_refuses_a_list_over_its_limits() {
+    // A record wider than the limit.
+    let e = parse_csv("a,b,c,d,e", &CsvLimits { fields: 4, cells: 100, text: 1_000 }).unwrap_err();
+    assert!(e.to_string().contains("4 columns"), "{e}");
+    // More cells than the list keeps.
+    let e = parse_csv("a,b\nc,d\ne,f\ng,h\ni,j\nk,l", &CsvLimits { fields: 10, cells: 10, text: 1_000 }).unwrap_err();
+    assert!(e.to_string().contains("10 cells"), "{e}");
+    // More text than the list keeps.
+    let e = parse_csv("abcdefghij", &CsvLimits { fields: 10, cells: 100, text: 8 }).unwrap_err();
+    assert!(e.to_string().contains("of text"), "{e}");
+    // A list inside the limits still parses.
+    let limits = CsvLimits { fields: 4, cells: 10, text: 1_000 };
+    assert_eq!(parse_csv("a,b\nc,d", &limits).unwrap(), vec![vec!["a", "b"], vec!["c", "d"]]);
+}
+
+/// A recipient list over its limits is refused, not built.
+#[test]
+fn a_recipient_list_over_its_limits_is_refused() {
+    // A record wider than the list's fields.
+    let wide = format!("{}\nvalue", "f,".repeat(MAX_FIELDS + 1));
+    let e = parse_csv(&wide, &RECIPIENT_LIMITS).unwrap_err();
+    assert!(e.to_string().contains(&format!("{MAX_FIELDS} columns")), "{e}");
+
+    // A record of exactly the limit's width is kept.
+    let exact = format!("{}\nvalue", "f,".repeat(MAX_FIELDS - 1));
+    assert_eq!(parse_csv(&exact, &RECIPIENT_LIMITS).unwrap()[0].len(), MAX_FIELDS);
+
+    // A wide header over many records: the list would cost more cells than it keeps, and
+    // every record is padded to the header's width.
+    let mut csv = format!("{}\n", (0..MAX_FIELDS).map(|i| format!("f{i}")).collect::<Vec<_>>().join(","));
+    for _ in 0..=MAX_CELLS / MAX_FIELDS {
+        csv.push_str("value\n");
+    }
+    let e = parse_csv(&csv, &RECIPIENT_LIMITS).unwrap_err();
+    assert!(e.to_string().contains(&format!("{MAX_CELLS} cells")), "{e}");
+
+    // The command refuses it too, with a message of its own.
+    let mut s = Session::new(Document::new());
+    let e = s.run("mailings.recipients", &json!({"csv": wide})).unwrap_err();
+    assert!(e.to_string().contains("columns"), "{e}");
 }
 
 /// #4001: finishing a merge opens a new document, with a new undo history. It is not an
@@ -47,9 +92,96 @@ fn finishing_a_merge_to_a_file_is_not_an_edit() {
 }
 
 #[test]
+fn csv_delimiter_reads_complete_header_record() {
+    for sep in [',', ';', '\t'] {
+        for newline in ["\n", "\r\n", "\r"] {
+            // All candidate separators and doubled quotes occur on both sides of the newline.
+            // The real separators follow the closing quote, beyond the first physical line.
+            let header = format!("Name,;\t \"given\"{newline}family,;\t \"last\"");
+            let quoted = header.replace('"', "\"\"");
+            let text = format!("\"{quoted}\"{sep}City{sep}{sep}\r\nAda{sep}Paris{sep}{sep}\nBo{sep}Oslo{sep}{sep}");
+            assert_eq!(
+                parse_csv(&text, &RECIPIENT_LIMITS).unwrap(),
+                vec![vec![header.as_str(), "City", "", ""], vec!["Ada", "Paris", "", ""], vec!["Bo", "Oslo", "", ""]],
+                "separator {sep:?}, embedded newline {newline:?}"
+            );
+            // A multiline field after an ordinary column must not end detection either.
+            let text = format!("ID{sep}\"{quoted}\"{sep}City\n1{sep}Ada{sep}Paris\n2{sep}Bo{sep}Oslo");
+            assert_eq!(
+                parse_csv(&text, &RECIPIENT_LIMITS).unwrap(),
+                vec![vec!["ID", header.as_str(), "City"], vec!["1", "Ada", "Paris"], vec!["2", "Bo", "Oslo"]]
+            );
+        }
+    }
+}
+
+#[test]
+fn csv_delimiter_reads_multiline_headers_after_blank_lines() {
+    for sep in [',', ';', '\t'] {
+        for newline in ["\n", "\r\n", "\r"] {
+            let header = format!("Given{newline}Family");
+            for prefix in ["\n\r\n", "\r", "\r\r"] {
+                let text = format!("{prefix}\"{header}\"{sep}City\rAda{sep}Paris");
+                assert_eq!(parse_csv(&text, &RECIPIENT_LIMITS).unwrap(), vec![vec![header.as_str(), "City"], vec!["Ada", "Paris"]]);
+            }
+        }
+    }
+}
+
+#[test]
+fn recipient_csv_blank_prefix_keeps_columns_without_dropping_literal_records() {
+    let mut s = Session::new(Document::new());
+    for sep in [',', ';', '\t'] {
+        for newline in ["\n", "\r\n", "\r"] {
+            let header = format!("First{newline}Name");
+            let csv = format!(" \t{newline}\"{header}\"{sep}Email{newline}Ada{sep}ada@example.com");
+            let result = s.run("mailings.recipients", &json!({"csv": csv})).unwrap();
+            assert_eq!(result, json!({"fields": [header, "Email"], "records": 1}));
+            assert_eq!(s.run("mailings.editRecipients", &json!({})).unwrap()["rows"], json!([["Ada", "ada@example.com"]]));
+        }
+    }
+    s.run("mailings.recipients", &json!({"csv": " \nName,Email\nAda,ada@example.com", "headers": false})).unwrap();
+    assert_eq!(s.run("mailings.editRecipients", &json!({})).unwrap()["rows"], json!([[" ", ""], ["Name", "Email"], ["Ada", "ada@example.com"]]));
+    s.run("mailings.recipients", &json!({"csv": "\" \",Email\nAda,ada@example.com"})).unwrap();
+    assert_eq!(s.run("mailings.editRecipients", &json!({})).unwrap()["rows"], json!([["Ada", "ada@example.com"]]));
+    let rows = s.merge.rows.clone();
+    assert!(s.run("mailings.recipients", &json!({"csv": " \t\r\n \r"})).is_err());
+    assert_eq!(s.merge.rows, rows, "an empty headered list must not replace existing recipients");
+    assert_eq!(
+        parse_csv(" \nName,Email\nAda,ada@example.com", &RECIPIENT_LIMITS).unwrap()[0],
+        vec![" "],
+        "the shared CSV reader keeps literal whitespace rows"
+    );
+}
+
+#[test]
+fn csv_delimiter_keeps_record_boundaries_and_ties() {
+    // Later records cannot choose the header's delimiter.
+    assert_eq!(
+        parse_csv("Name;City\rAda;Paris,,,,\rBo;Oslo", &RECIPIENT_LIMITS).unwrap(),
+        vec![vec!["Name", "City"], vec!["Ada", "Paris,,,,"], vec!["Bo", "Oslo"]]
+    );
+    // Existing ties prefer tab, then semicolon, then comma.
+    assert_eq!(parse_csv("A,B;C\n1,2;3", &RECIPIENT_LIMITS).unwrap(), vec![vec!["A,B", "C"], vec!["1,2", "3"]]);
+    assert_eq!(parse_csv("A;B\tC\n1;2\t3", &RECIPIENT_LIMITS).unwrap(), vec![vec!["A;B", "C"], vec!["1;2", "3"]]);
+    assert_eq!(parse_csv("Name\nAda,Paris;Oslo", &RECIPIENT_LIMITS).unwrap(), vec![vec!["Name"], vec!["Ada,Paris;Oslo"]]);
+    assert!(parse_csv("", &RECIPIENT_LIMITS).unwrap().is_empty());
+    assert_eq!(parse_csv("\nName\nAda", &RECIPIENT_LIMITS).unwrap(), vec![vec!["Name"], vec!["Ada"]]);
+    // The reader remains permissive about an unterminated quoted cell.
+    assert_eq!(parse_csv("Name,City\nAda,\"Paris\nOslo", &RECIPIENT_LIMITS).unwrap(), vec![vec!["Name", "City"], vec!["Ada", "Paris\nOslo"]]);
+}
+
+#[test]
 fn csv_delimiter_ignores_quoted_text() {
-    let r = parse_csv("\"Name, first, last\";City\nAnn;Paris\n");
+    let r = parse_csv("\"Name, first, last\";City\nAnn;Paris\n", &RECIPIENT_LIMITS).unwrap();
     assert_eq!(r, vec![vec!["Name, first, last", "City"], vec!["Ann", "Paris"]]);
+}
+
+#[test]
+fn csv_delimiter_skips_leading_blank_lines() {
+    let want = vec![vec!["Name", "Email"], vec!["Ann", "ann@x.org"]];
+    assert_eq!(parse_csv("\nName,Email\nAnn,ann@x.org\n", &RECIPIENT_LIMITS).unwrap(), want);
+    assert_eq!(parse_csv("\r\n\r\nName;Email\r\nAnn;ann@x.org", &RECIPIENT_LIMITS).unwrap(), want);
 }
 
 /// Field types ignore case (ECMA-376 Part 1, 17.16.1), and `MERGEFIELDX` is another field.
@@ -68,6 +200,79 @@ fn merge_field_types_ignore_case() {
     s.run("insert.field", &json!({"instr": r#"if { mergefield Name } = "Beta" " (b)" """#, "result": ""})).unwrap();
     s.run("mailings.finish", &json!({})).unwrap();
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Alpha\nBeta (b)");
+}
+
+/// A merge field's capitalization switch (`\* Upper`, `\* Lower`, `\* Caps`, `\* FirstCap`)
+/// applies to the record's value in Preview Results and Finish & Merge.
+#[test]
+fn merge_fields_apply_their_capitalization_switch() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"rows": [{"City": "new york", "Name": "ADA lovelace"}]})).unwrap();
+    s.run("insert.field", &json!({"instr": r"MERGEFIELD City \* Upper \* MERGEFORMAT", "result": ""})).unwrap();
+    s.run("text.insert", &json!({"text": " "})).unwrap();
+    s.run("insert.field", &json!({"instr": r#"MERGEFIELD "Name" \* Lower"#, "result": ""})).unwrap();
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "NEW YORK ada lovelace");
+    s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "NEW YORK ada lovelace");
+}
+
+#[test]
+fn merge_fields_match_spaces_and_underscores_in_recipient_headers() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "First Name,last_name\nAda,Lovelace"})).unwrap();
+    s.run("insert.field", &json!({"instr": "MERGEFIELD first_name", "result": ""})).unwrap();
+    s.run("text.insert", &json!({"text": " "})).unwrap();
+    s.run("mailings.insertField", &json!({"field": "Last Name"})).unwrap();
+    s.run("mailings.rules", &json!({"rule": "IF", "field": "first_name", "value": "Ada", "then": " (selected)", "else": ""})).unwrap();
+
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Ada Lovelace (selected)");
+    let check = s.run("mailings.checkErrors", &json!({})).unwrap();
+    assert_eq!(check["unknownFields"], json!([]));
+    s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Ada Lovelace (selected)");
+}
+
+#[test]
+fn merge_fields_prefer_an_exact_header_even_if_its_cell_is_blank() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "First Name,first_name\nAlternate,Ada\nAlternate,\n"})).unwrap();
+    s.run("mailings.insertField", &json!({"field": "First_Name"})).unwrap();
+
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Ada");
+    s.run("mailings.next", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "");
+}
+
+#[test]
+fn merge_fields_reject_ambiguous_underscore_fallback_in_either_column_order() {
+    for csv in ["Home Street_2,Home_Street 2\nOak Road,Elm Road", "Home_Street 2,Home Street_2\nElm Road,Oak Road"] {
+        let mut s = Session::new(Document::new());
+        s.run("mailings.recipients", &json!({"csv": csv})).unwrap();
+        s.run("insert.field", &json!({"instr": "MERGEFIELD Home_Street_2", "result": ""})).unwrap();
+
+        let check = s.run("mailings.checkErrors", &json!({})).unwrap();
+        assert_eq!(check["ok"], false);
+        assert_eq!(check["unknownFields"], json!(["Home_Street_2"]));
+        s.run("mailings.preview", &json!({"value": true})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "");
+        s.run("mailings.finish", &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "");
+    }
+}
+
+/// An IF, NEXTIF or SKIPIF compares the tested merge field after its capitalization switch.
+#[test]
+fn rule_conditions_apply_the_tested_fields_capitalization_switch() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"rows": [{"City": "new york"}, {"City": "paris"}]})).unwrap();
+    s.run("insert.field", &json!({"instr": r#"IF { MERGEFIELD City \* Upper } = "NEW YORK" "match" "other""#, "result": ""})).unwrap();
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "match");
+    s.run("mailings.next", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "other");
 }
 
 /// An IF is a merge rule only when the field it tests is a MERGEFIELD: the word in a quoted
@@ -112,22 +317,19 @@ fn merge_end_to_end() {
 /// A typed list (#240) keeps its column order, and rows may be arrays in that order.
 #[test]
 fn recipients_from_a_workbook_ask_for_the_sheet_when_there_are_several() {
-    use std::io::Write;
     let cell = |t: &str| format!(r#"<table:table-cell office:value-type="string"><text:p>{t}</text:p></table:table-cell>"#);
     let row = |cells: &[&str]| format!("<table:table-row>{}</table:table-row>", cells.iter().map(|c| cell(c)).collect::<String>());
     let content = format!(
-        r#"<office:document-content xmlns:office="o" xmlns:table="t" xmlns:text="x"><office:body><office:spreadsheet><table:table table:name="Notes">{}</table:table><table:table table:name="Guests">{}{}{}</table:table></office:spreadsheet></office:body></office:document-content>"#,
+        r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="Notes">{}</table:table><table:table table:name="Guests">{}{}{}</table:table></office:spreadsheet></office:body></office:document-content>"#,
         row(&["n"]),
         row(&["Name", "", "Name"]),
         row(&["Ada", "London", "A"]),
         row(&["Alan", "Wilmslow", "B"]),
     );
-    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    for (name, body) in [("mimetype", "application/vnd.oasis.opendocument.spreadsheet"), ("content.xml", content.as_str())] {
-        z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-        z.write_all(body.as_bytes()).unwrap();
-    }
-    let data = super::super::insert::base64_encode(&z.finish().unwrap().into_inner());
+    let mut z = craft_zip::Writer::new();
+    z.add("mimetype", b"application/vnd.oasis.opendocument.spreadsheet", craft_zip::Compression::Stored).unwrap();
+    z.add("content.xml", content.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    let data = super::super::insert::base64_encode(&z.finish().unwrap());
     let mut s = Session::new(Document::new());
     // Two sheets and none chosen: the names come back and nothing loads.
     let r = s.run("mailings.recipients", &json!({"data": data})).unwrap();
@@ -141,7 +343,10 @@ fn recipients_from_a_workbook_ask_for_the_sheet_when_there_are_several() {
     assert_eq!(r["fields"], json!(["Column 1", "Column 2", "Column 3"]));
     assert_eq!(r["records"], 3);
     assert!(s.run("mailings.recipients", &json!({"data": data, "sheet": 3})).is_err());
-    assert!(s.run("mailings.recipients", &json!({"data": data, "sheet": 0})).is_err());
+    assert!(matches!(
+        s.run("mailings.recipients", &json!({"data": data, "sheet": 0})),
+        Err(CmdError::Params(message)) if message == "`sheet` must be a sheet name or positive integer (1 = the first sheet)"
+    ));
     assert!(s.run("mailings.recipients", &json!({"data": "%%%"})).is_err());
 }
 
@@ -300,6 +505,29 @@ fn if_rule_previews_its_result() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Selected\nOther");
 }
 
+/// #3681: quotes and backslashes in a rule's texts and field name stay in them.
+#[test]
+fn rule_texts_keep_their_quotes() {
+    let mut s = Session::new(Document::new());
+    let rows = json!([{"Say \"hi\"": "a\\b", "Name": "O\"Neil"}, {"Say \"hi\"": "no", "Name": "Plain"}]);
+    s.run("mailings.recipients", &json!({"rows": rows})).unwrap();
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    let rule = json!({"rule": "IF", "field": "Say \"hi\"", "value": "a\\b", "then": "Dear \"friend\"", "else": "C:\\dir\\"});
+    s.run("mailings.rules", &rule).unwrap();
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Dear \"friend\"");
+    s.run("mailings.next", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "C:\\dir\\");
+    // SKIPIF compares with the value as typed.
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"rows": rows})).unwrap();
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    s.run("mailings.rules", &json!({"rule": "SKIPIF", "field": "Name", "value": "O\"Neil"})).unwrap();
+    s.run("mailings.insertField", &json!({"field": "Name"})).unwrap();
+    s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Plain");
+}
+
 /// #430: merge fields in headers and footers are previewed and merged; each letter gets its
 /// own header.
 #[test]
@@ -375,6 +603,75 @@ fn envelope_sizes_add_to_document_and_label_products() {
     assert!(s.run("mailings.labels", &json!({"product": "nope"})).is_err());
 }
 
+/// #4880: every selected recipient gets a label, including those beyond the first sheet.
+#[test]
+fn recipient_labels_continue_on_product_sheets() {
+    for product in LABEL_PRODUCTS {
+        let per_sheet = product.rows * product.cols;
+        for count in [1, per_sheet, per_sheet + 1, per_sheet * 2, per_sheet * 2 + 5] {
+            let mut s = Session::new(Document::from_text("Original letter"));
+            let rows: Vec<Value> = (0..count).map(|i| json!({"FirstName": format!("Recipient{i:03}"), "Address": "Original Street"})).collect();
+            s.run("mailings.recipients", &json!({"rows": rows})).unwrap();
+            let r = s.run("mailings.labels", &json!({"product": product.id, "fromRecipients": true})).unwrap();
+            let sheets = count.div_ceil(per_sheet);
+            assert_eq!(r["filled"], count, "{}: {count} recipients", product.id);
+            assert_eq!(r["labels"], sheets * per_sheet);
+            assert_eq!(s.doc.sections().len(), sheets);
+            let tables: Vec<_> = s
+                .doc
+                .body
+                .iter()
+                .filter_map(|b| match &**b {
+                    Block::Table(t) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tables.len(), sheets);
+            let label_text: Vec<_> = tables
+                .iter()
+                .flat_map(|t| t.rows.iter())
+                .flat_map(|r| &r.cells)
+                .flat_map(|c| &c.blocks)
+                .filter_map(|b| match &**b {
+                    Block::Para(p) if !p.text.is_empty() => Some(p.text.clone()),
+                    _ => None,
+                })
+                .collect();
+            let expected: Vec<_> = (0..count).flat_map(|i| [format!("Recipient{i:03}"), "Original Street".to_string()]).collect();
+            assert_eq!(label_text, expected);
+            assert!(tables.windows(2).all(|t| t[0].grid == t[1].grid && t[0].props == t[1].props));
+        }
+    }
+}
+
+#[test]
+fn recipient_label_sheets_keep_the_source_and_selected_order() {
+    let mut s = Session::new(Document::from_text("Original letter"));
+    s.run("text.insert", &json!({"text": "Draft "})).unwrap();
+    let original = s.doc.clone();
+    let id = s.document_id();
+    let rows: Vec<Value> = (0..65).map(|i| json!({"FirstName": format!("Recipient{i:03}")})).collect();
+    s.run("mailings.recipients", &json!({"rows": rows})).unwrap();
+    s.run(
+        "mailings.filterRecipients",
+        &json!({"rules": [{"field": "FirstName", "op": "notEqual", "value": "Recipient003"}],
+        "sort": [{"field": "FirstName", "descending": true}]}),
+    )
+    .unwrap();
+    let selected = s.run("mailings.editRecipients", &json!({})).unwrap();
+    let r = s.run("mailings.labels", &json!({"fromRecipients": true})).unwrap();
+    assert_eq!(r["filled"], 64);
+    assert_eq!(r["labels"], 90);
+    assert_eq!(s.undo_depth(), 0, "labels are a new document");
+    let text = s.doc.plain_text(StoryRef::Body);
+    let names: Vec<_> = text.split_whitespace().filter(|l| l.starts_with("Recipient")).collect();
+    assert_eq!(names, (0..65).rev().filter(|i| *i != 3).map(|i| format!("Recipient{i:03}")).collect::<Vec<_>>());
+    s.run("view.switchWindows", &json!({"id": id})).unwrap();
+    assert_eq!(s.doc, original, "the original letter stays open and unchanged");
+    assert_eq!(s.run("mailings.editRecipients", &json!({})).unwrap(), selected);
+    assert_eq!(s.undo_depth(), 1, "the source keeps its edit history");
+}
+
 fn b64(b: &[u8]) -> String {
     super::super::insert::base64_encode(b)
 }
@@ -415,6 +712,18 @@ fn recipient_lists_in_legacy_and_utf16_encodings() {
     // Plain UTF-8 and Windows-1252 still read as before.
     s.run("mailings.recipients", &json!({"data": b64(b"Name\nJos\xE9\n")})).unwrap();
     assert_eq!(s.merge.rows, [["José"]]);
+}
+
+#[test]
+fn recipient_list_with_generic_utf32_uses_its_big_endian_bom() {
+    let mut data = vec![0x00, 0x00, 0xFE, 0xFF];
+    for c in "Name,City\nAda,A🌍\n".chars() {
+        data.extend_from_slice(&(c as u32).to_be_bytes());
+    }
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"path": "list.csv", "data": b64(&data), "encoding": "utf-32"})).unwrap();
+    assert_eq!(s.merge.headers, ["Name", "City"]);
+    assert_eq!(s.merge.rows, [["Ada", "A🌍"]]);
 }
 
 /// #778: legacy Excel 97–2003 workbooks are recipient lists; a CSV named .xls reads as text.

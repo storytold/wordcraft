@@ -1,5 +1,5 @@
 use super::layout::touch_cells;
-use super::*;
+use super::{CmdError, CmdResult, Document, Paragraph, Path, Pos, Session, StoryRef, Table, sel_result};
 
 pub(super) fn cell(s: &Session) -> Result<(Path, usize, usize), CmdError> {
     s.sel.focus.path.cell().ok_or_else(|| CmdError::Disabled("the cursor isn't in a table".into()))
@@ -49,6 +49,22 @@ pub(super) fn with_cells(s: &mut Session, f: impl Fn(&mut wordcraft_doc::Cell)) 
     }
     touch_cells(s, &tp)?;
     sel_result(s)
+}
+
+/// Whether the selection is inside one table: both its ends in cells of the same table, or whole cells of the
+/// caret's table (a selected cell that starts with a nested table has one end in that table).
+pub(in crate::cmd) fn in_one_table(s: &Session) -> bool {
+    if let (Some(range), Some((tp, ..))) = (s.cell_range(), s.sel.focus.path.cell())
+        && tp == range.table
+    {
+        return true;
+    }
+    matches!((s.sel.anchor.path.cell(), s.sel.focus.path.cell()), (Some((a, ..)), Some((b, ..))) if a == b) && s.sel.anchor.story == s.sel.focus.story
+}
+
+/// Shade the selected cells, or with `None` take their shading off.
+pub(in crate::cmd) fn shade_cells(s: &mut Session, color: Option<wordcraft_doc::props::Rgb>) -> CmdResult {
+    with_cells(s, |cl| cl.props.shading = color)
 }
 
 pub(crate) fn cell_text(c: &wordcraft_doc::Cell) -> String {

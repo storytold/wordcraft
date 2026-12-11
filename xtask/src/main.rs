@@ -4,6 +4,7 @@
 //! invoked through `std::process::Command`.
 
 mod assets;
+mod docx_corpus;
 mod ico;
 mod layers;
 mod parity;
@@ -19,18 +20,27 @@ usage: cargo xtask <command>
 
 commands:
   assets          check that every icon/image/font/asset is attributed in ATTRIBUTION.md
-  layers          enforce the crate dependency layering (plan/architecture.md §3)
-  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates (one call)
+  layers          enforce the crate dependency layering (docs/architecture.md, Layers)
+  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates and their wasm-safe test targets
   test            workspace tests (cargo nextest when installed, else cargo test), the interface
                   audit with its missing-translation report, then doctests
   i18n-report     the interface audit: fails on text that skips the catalog, and prints the
                   strings each language has no translation for (never a failure)
-  ci              fmt --check, clippy -D warnings, test, i18n-report, doctest, assets, layers, wasm
+  language        the build embeds English Language data plus only what CRAFT_PROOF_EMBED names (`en`: English
+                  only), or by default the carry-over locales (de, pl, pt, it, ru) until Language packs ship
+  ci              fmt --check, clippy -D warnings, test, i18n-report, language, doctest, assets,
+                  layers, wasm
                   (stops at first failure)
   corpus [--download]
                   show where test corpora live; --download fetches PngSuite into corpus/pngsuite
+  docx-corpus --dir <path> [--out <report.json>] [--all-pages] [--timeout <secs>] [--cli <path>]
+                  open, render and round-trip every .docx under a local corpus; writes JSON + Markdown
+                  (--all-pages renders every page; --cli uses an existing wordcraft-cli;
+                  `docx-corpus --help` lists all options)
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
   parity          recompute the Word feature-parity summary in docs/parity-checklist.md
+  version [set X.Y.Z[-pre]]
+                  show the workspace version, or set it and update Cargo.lock
   visual-diff <ref.pdf> <test.pdf> <outdir> [--private] [--dpi N]
                   compare two PDFs of a document page by page (SSIM, line breaks, offsets);
                   needs poppler (pdftoppm, pdftotext)
@@ -47,8 +57,10 @@ fn main() -> ExitCode {
         Some("wasm") => cmd_wasm(),
         Some("test") => cmd_test().and_then(|()| cmd_i18n_report()).and_then(|()| cmd_doctest()),
         Some("i18n-report") => cmd_i18n_report(),
+        Some("language") => cmd_language(),
         Some("ci") => cmd_ci(),
         Some("corpus") => cmd_corpus(rest.contains(&"--download")),
+        Some("docx-corpus") => docx_corpus::run(&rest),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
         Some("parity") => parity::run(&root()),
         Some("ico") => ico::run(&rest),
@@ -96,7 +108,7 @@ pub fn metadata() -> Result<serde_json::Value, String> {
 
 fn cmd_layers() -> Result<(), String> {
     let crates = layers::from_metadata(&metadata()?)?;
-    println!("Dependency layering (plan/architecture.md §3)\n");
+    println!("Dependency layering (docs/architecture.md, Layers)\n");
     println!("{:<28} {:<14} workspace deps", "crate", "layer");
     for c in &crates {
         let ws: Vec<String> = c
@@ -143,9 +155,22 @@ fn wasm_set() -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// One `cargo check` for the whole set: each crate is checked once, and
-/// `--keep-going` still reports every failing crate. Features unify across the
-/// set, so each crate is checked with the union of the features the set enables.
+/// Crates in `wasm_set()` whose test targets still rely on native-only APIs or
+/// dev-dependencies (`proptest` -> `wait-timeout`, `rayon`, `egui_kittest`, `load_system_fonts`).
+const WASM_TEST_EXCLUDED: &[&str] = &["doc", "docx", "fonts", "formats", "ui-egui", "validate", "zotero"];
+
+fn wasm_test_set(set: &[String]) -> Vec<String> {
+    set.iter().filter(|pkg| !WASM_TEST_EXCLUDED.contains(&layers::short_name(pkg))).cloned().collect()
+}
+
+fn wasm_summary(set: &[String], test_set: &[String]) -> String {
+    format!("wasm32-unknown-unknown check: ok ({} crates, {} test crates: {})", set.len(), test_set.len(), test_set.join(", "))
+}
+
+/// Checks the wasm-safe crates for `wasm32-unknown-unknown` (first all library
+/// targets together so features unify across the set, then `--tests` for the
+/// subset whose test targets compile on wasm32). `--keep-going` still reports
+/// every failing crate.
 fn cmd_wasm() -> Result<(), String> {
     let set = wasm_set()?;
     if set.is_empty() {
@@ -157,7 +182,16 @@ fn cmd_wasm() -> Result<(), String> {
         c.args(["-p", pkg]);
     }
     run(c, &format!("cargo check --target wasm32-unknown-unknown --keep-going -p {}", set.join(" -p ")))?;
-    println!("\nwasm32-unknown-unknown check: ok ({} crates: {})", set.len(), set.join(", "));
+    let test_set = wasm_test_set(&set);
+    if !test_set.is_empty() {
+        let mut t = cargo();
+        t.args(["check", "--target", "wasm32-unknown-unknown", "--tests", "--keep-going"]);
+        for pkg in &test_set {
+            t.args(["-p", pkg]);
+        }
+        run(t, &format!("cargo check --target wasm32-unknown-unknown --tests --keep-going -p {}", test_set.join(" -p ")))?;
+    }
+    println!("\n{}", wasm_summary(&set, &test_set));
     Ok(())
 }
 
@@ -175,6 +209,17 @@ const I18N_AUDIT_FILTER: &str = "package(wordcraft-ui-egui) & test(=i18n::audit:
 
 fn cmd_test() -> Result<(), String> {
     test_run(&["-E", &format!("not ({I18N_AUDIT_FILTER})")], &["--skip", I18N_AUDIT])
+}
+
+/// The test `cmd_language` runs.
+const LANGUAGE_CHECK: &str = "packs::tests::the_default_build_embeds_only_english";
+const LANGUAGE_CHECK_FILTER: &str = "package(wordcraft-engine) & test(=packs::tests::the_default_build_embeds_only_english)";
+
+/// CP4.4: the embedded locales are English plus what the build asked for: `CRAFT_PROOF_EMBED`
+/// (craft-proof's build.rs; `en` alone is the English-only build), else the carry-over locales
+/// until Language packs ship.
+fn cmd_language() -> Result<(), String> {
+    test_run(&["-E", LANGUAGE_CHECK_FILTER], &["--exact", LANGUAGE_CHECK])
 }
 
 /// Missing translations never fail the build: the report lists them in the log.
@@ -224,6 +269,7 @@ fn cmd_ci() -> Result<(), String> {
         ),
         ("test", Box::new(cmd_test)),
         ("i18n-report", Box::new(cmd_i18n_report)),
+        ("language", Box::new(cmd_language)),
         ("doctest", Box::new(cmd_doctest)),
         ("assets", Box::new(|| assets::run(&root()))),
         ("layers", Box::new(cmd_layers)),
@@ -283,4 +329,31 @@ Tests that use a corpus skip cleanly when it is absent.
     let n = std::fs::read_dir(&dest).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "png")).count()).unwrap_or(0);
     println!("PngSuite: {n} PNG files in {}", dest.display());
     if n == 0 { Err("no PNG files extracted".into()) } else { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_summary_lists_only_crates_with_checked_test_targets() {
+        let included = "wordcraft-geom".to_string();
+        let excluded: Vec<String> = WASM_TEST_EXCLUDED.iter().map(|s| format!("wordcraft-{s}")).collect();
+        let mut set = vec![included.clone()];
+        set.extend(excluded.iter().cloned());
+
+        let test_set = wasm_test_set(&set);
+        assert!(test_set.contains(&included));
+        for pkg in &excluded {
+            assert!(!test_set.contains(pkg), "{pkg} should be excluded from wasm_test_set");
+        }
+
+        let summary = wasm_summary(&set, &test_set);
+        for pkg in &test_set {
+            assert!(summary.contains(pkg), "summary should include {pkg}: {summary}");
+        }
+        for pkg in &excluded {
+            assert!(!summary.contains(pkg), "summary should omit excluded {pkg}: {summary}");
+        }
+    }
 }

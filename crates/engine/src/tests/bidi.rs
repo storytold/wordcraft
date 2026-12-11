@@ -2,6 +2,7 @@
 //! commands on Persian text, arrow keys in bidirectional text, DOCX save and open.
 
 use serde_json::json;
+use std::sync::Arc;
 use wordcraft_doc::props::Align;
 use wordcraft_doc::{Pos, StoryRef};
 
@@ -118,9 +119,9 @@ fn font_commands_override_inherited_complex_script_properties_explicitly() {
     use wordcraft_doc::props::CharProps;
 
     let mut s = session("שלום ABC", true);
-    s.doc.styles.default_chr.size_cs = Some(30.0);
-    s.doc.styles.default_chr.bold_cs = Some(true);
-    s.doc.styles.default_chr.italic_cs = Some(true);
+    Arc::make_mut(&mut s.doc.styles).default_chr.size_cs = Some(30.0);
+    Arc::make_mut(&mut s.doc.styles).default_chr.bold_cs = Some(true);
+    Arc::make_mut(&mut s.doc.styles).default_chr.italic_cs = Some(true);
     run(&mut s, "select.all", json!({}));
     run(&mut s, "format.bold", json!({"value": false}));
     run(&mut s, "format.italic", json!({"value": false}));
@@ -153,6 +154,41 @@ fn font_commands_override_inherited_complex_script_properties_explicitly() {
     let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
     let c = p.props_of_char(0);
     assert_eq!((c.size, c.size_cs, c.bold_cs, c.italic_cs), (Some(12.0), Some(18.0), Some(false), Some(false)));
+}
+
+#[test]
+fn bold_and_italic_buttons_follow_what_a_complex_script_run_shows() {
+    // Thai marked `w:cs` with `w:b`/`w:i` and no `w:bCs`/`w:iCs` is drawn plain, so the buttons
+    // are off and the first click makes it bold and italic.
+    let mut s = session("ทดสอบ", false);
+    let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    for r in &mut p.runs {
+        (r.props.cs, r.props.bold, r.props.italic) = (Some(true), Some(true), Some(true));
+    }
+    run(&mut s, "select.all", json!({}));
+    let state = run(&mut s, "format.state", json!({}));
+    assert_eq!((state["bold"].as_bool(), state["italic"].as_bool()), (Some(false), Some(false)));
+    run(&mut s, "format.bold", json!({}));
+    run(&mut s, "format.italic", json!({}));
+    let c = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props_of_char(0).clone();
+    assert_eq!((c.bold_cs, c.italic_cs), (Some(true), Some(true)));
+    let state = run(&mut s, "format.state", json!({}));
+    assert_eq!((state["bold"].as_bool(), state["italic"].as_bool()), (Some(true), Some(true)));
+
+    // A right-to-left run is drawn with its complex-script values too.
+    let mut s = session("שלום", true);
+    let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    for r in &mut p.runs {
+        (r.props.rtl, r.props.bold, r.props.bold_cs, r.props.italic, r.props.italic_cs) =
+            (Some(true), Some(true), Some(false), Some(true), Some(false));
+    }
+    run(&mut s, "select.all", json!({}));
+    let state = run(&mut s, "format.state", json!({}));
+    assert_eq!((state["bold"].as_bool(), state["italic"].as_bool()), (Some(false), Some(false)));
+    run(&mut s, "format.bold", json!({}));
+    run(&mut s, "format.italic", json!({}));
+    let c = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props_of_char(0).clone();
+    assert_eq!((c.bold, c.bold_cs, c.italic, c.italic_cs), (Some(true), Some(true), Some(true), Some(true)));
 }
 
 #[test]
@@ -191,6 +227,27 @@ fn arrow_keys_move_visually_in_rtl_text() {
 }
 
 #[test]
+fn arrow_keys_skip_hidden_deletions_in_rtl_text() {
+    let text = "אבגדה";
+    let mut s = session(text, true);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "בגד"}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    for (command, from, to, direction) in [("caret.left", 0, text.len(), -1.0), ("caret.right", text.len(), 0, 1.0)] {
+        s.sel = crate::Selection::caret(Pos::body(0, from));
+        for _ in 0..2 {
+            let before = caret_x(&mut s);
+            run(&mut s, command, json!({}));
+            assert!((caret_x(&mut s) - before) * direction > 0.01, "{command} moves to the next visual stop");
+            assert!(s.sel.focus.off <= "א".len() || s.sel.focus.off >= "אבגד".len());
+        }
+        assert_eq!(s.sel.focus.off, to);
+    }
+}
+
+#[test]
 fn arrow_keys_in_mixed_text_visit_each_position() {
     // A left-to-right paragraph with a Persian word: Right walks across the screen.
     let t = "ab سلام cd";
@@ -215,6 +272,22 @@ fn word_moves_follow_reading_order() {
     assert!(s.sel.focus.off > 0, "Ctrl+Left goes to the next word in right-to-left text");
     run(&mut s, "caret.wordRight", json!({}));
     assert_eq!(s.sel.focus.off, 0);
+}
+
+#[test]
+fn word_moves_skip_hidden_deletions_in_rtl_text() {
+    let mut s = session("אב גדה וז", true);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "גדה "}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    let third_word = "אב גדה ".len();
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus.off, third_word, "Ctrl+Left skips the hidden deleted word in RTL text");
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus.off, 0, "Ctrl+Right skips back across the hidden deleted word in RTL text");
 }
 
 #[test]
@@ -272,10 +345,15 @@ fn typing_kurdish_in_new_document_advances_caret_smoothly() {
 
 /// The runs of the first paragraph in a saved DOCX: (has `w:rtl`, text).
 fn saved_runs(s: &Session) -> Vec<(bool, String)> {
-    use std::io::Read;
     let bytes = crate::io::save_bytes("x.docx", &s.doc).unwrap();
-    let mut xml = String::new();
-    zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap().by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
+    let xml = String::from_utf8(
+        craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 })
+            .unwrap()
+            .read("word/document.xml", 16 << 20)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     let para = xml.split("<w:body>").nth(1).unwrap().split("</w:p>").next().unwrap().to_string();
     para.split("<w:r>")
         .skip(1)
@@ -321,4 +399,40 @@ fn a_latin_link_inserted_into_reopened_hebrew_is_saved_left_to_right() {
     assert_eq!(s.caret_props().rtl, Some(true));
     assert_eq!(s.typing_props().rtl, None);
     assert_eq!(s.typing_props().lang_bidi.as_deref(), Some("he-IL"), "the bidi language stays");
+}
+
+/// #4198: inserting a styled table, typing Arabic into the header row with `para.rtl` and
+/// saving as DOCX keeps `w:bCs` beside `w:b` in the table style's header row and first column.
+#[test]
+fn arabic_table_header_row_and_modified_styles_carry_complex_script_bold_and_italic() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2, "style": "Grid Table 4 – Blue"}));
+    run(&mut s, "para.rtl", json!({"value": true}));
+    run(&mut s, "text.insert", json!({"text": "العنوان"}));
+    let bytes = crate::io::save_bytes("x.docx", &s.doc).unwrap();
+    let reopened = crate::io::open_bytes("x.docx", &bytes).unwrap();
+    let blue = reopened.styles.table_style("GridTable4AccentBlue").unwrap();
+    assert_eq!((blue.parts.header_chr.bold, blue.parts.header_chr.bold_cs), (Some(true), Some(true)));
+    assert_eq!((blue.parts.first_col_chr.bold, blue.parts.first_col_chr.bold_cs), (Some(true), Some(true)));
+
+    // Modifying a style's bold or italic without an explicit complex-script value formats both
+    // scripts, while an explicit `boldCs` / `italicCs` still wins.
+    run(&mut s, "styles.modify", json!({"style": "Heading 1", "chr": {"bold": true, "italic": true}}));
+    let h1 = s.doc.styles.get("Heading1").unwrap();
+    assert_eq!((h1.chr.bold, h1.chr.bold_cs, h1.chr.italic, h1.chr.italic_cs), (Some(true), Some(true), Some(true), Some(true)));
+    run(&mut s, "styles.modify", json!({"style": "Heading 1", "chr": {"bold": true, "boldCs": false, "italic": false}}));
+    let h1 = s.doc.styles.get("Heading1").unwrap();
+    assert_eq!((h1.chr.bold, h1.chr.bold_cs, h1.chr.italic, h1.chr.italic_cs), (Some(true), Some(false), Some(false), Some(false)));
+    run(&mut s, "styles.modify", json!({"style": "Heading 1", "chr": {"bold": true}}));
+    let h1 = s.doc.styles.get("Heading1").unwrap();
+    assert_eq!((h1.chr.bold, h1.chr.bold_cs), (Some(true), Some(false)), "omitted boldCs keeps a distinct complex-script override");
+    run(&mut s, "styles.modify", json!({"style": "TOC Heading", "chr": {"font": "Georgia", "bold": true}}));
+    let toc = s.doc.styles.get("TOCHeading").unwrap();
+    assert_eq!(toc.chr.bold_cs, None, "child style keeps inheriting parent's distinct complex-script override");
+    let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+    styles.default_chr.italic = Some(true);
+    styles.default_chr.italic_cs = Some(false);
+    run(&mut s, "styles.modify", json!({"style": "Normal", "chr": {"italic": true}}));
+    let normal = s.doc.styles.get("Normal").unwrap();
+    assert_eq!(normal.chr.italic_cs, None, "style keeps inheriting document default's distinct complex-script override");
 }
