@@ -254,6 +254,9 @@ fn job_of(settings: &Settings, collate: bool, options: Vec<(String, String)>) ->
         title: "WordCraft document".into(),
         options,
         driver_settings: None,
+        // The XPS route is the one craft-print used before it could also print through the GDI
+        // raster route, so the job keeps going out as vectors.
+        windows_route: craft::print::WindowsRoute::Xps,
     }
 }
 
