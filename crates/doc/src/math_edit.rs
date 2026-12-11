@@ -70,10 +70,13 @@ pub fn set_bold(r: &mut MRun, on: bool) {
 
 /// [`set_bold`] for a run in a context that sets default-style letters upright or not. Bold on
 /// follows the context, so a default-style letter the context sets upright stays upright. Bold
-/// off ignores it: there an upright bold run may have been plain (`sin`) or default style, both
-/// upright in that context, and it goes back to plain unless its letters are upright anyway.
+/// off of an upright bold run ignores it: there the run may have been plain (`sin`) or default
+/// style, both upright in that context, and it goes back to plain unless its letters are upright
+/// anyway. Bold off of a slanted bold run follows it: where the context sets letters upright the
+/// run was italic before Bold, so it goes back to italic rather than to the upright default.
 fn set_bold_in(r: &mut MRun, on: bool, upright: bool) {
-    let slants: Vec<bool> = r.text.chars().filter_map(|c| default_slant(r, c, on && upright)).collect();
+    let ctx = upright && (on || r.sty == Some(MSty::BoldItalic));
+    let slants: Vec<bool> = r.text.chars().filter_map(|c| default_slant(r, c, ctx)).collect();
     let any_slanted = slants.contains(&true);
     let any_upright = slants.contains(&false);
     r.sty = match (r.sty, on) {
@@ -1646,6 +1649,28 @@ mod tests {
                 assert!(matches!(sty, None | Some(MSty::Plain)), "x stays upright: {sty:?}");
             } else {
                 assert_eq!(sty, was, "{c}");
+            }
+        }
+    }
+
+    #[test]
+    fn bold_off_keeps_an_italic_function_name_slanted() {
+        // An explicitly italic function name (`\mathit{\sin a}`) is slanted although a function
+        // name sets default-style letters upright; Bold on then off must keep it italic.
+        let mut eq = crate::math_linear::parse("sin a");
+        let Some(MNode::Func { name, .. }) = eq.first_mut() else { panic!("{eq:#?}") };
+        for n in name.iter_mut() {
+            if let MNode::Run(r) = n {
+                r.sty = Some(MSty::Italic);
+            }
+        }
+        set_bold_all(&mut eq, true);
+        set_bold_all(&mut eq, false);
+        let Some(MNode::Func { name, .. }) = eq.first() else { panic!("{eq:#?}") };
+        assert!(!name.is_empty());
+        for n in name {
+            if let MNode::Run(r) = n {
+                assert_eq!(r.sty, Some(MSty::Italic), "{} stays italic", r.text);
             }
         }
     }
