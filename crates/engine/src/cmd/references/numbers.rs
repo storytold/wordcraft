@@ -137,10 +137,11 @@ fn suppressed_part(t: &ParaNumber, k: usize, label: &str) -> String {
 
 /// The spans of `label` holding a complete formatted value, delimiters around each included
 /// (`(3)`, `1.1`, `2.`, `(one hundred one)`): values are tried longest first, so a shorter
-/// value inside a longer one's span does not also count, and an alphabetic value counts only
-/// standing apart from other letters, as in [`number_span`]. Delimiter expansion stops at
-/// whitespace, so a span never swallows the separator before the next word. Adjacent or
-/// overlapping spans merge (`1` and `2` in `1.2` → `1.2`).
+/// value inside a longer one's span does not also count, and an occurrence is rejected at an
+/// edge where the value starts (or ends) with a letter touching another letter, as in
+/// [`number_span`]. Delimiter expansion stops at whitespace, so a span never swallows the
+/// separator before the next word. Adjacent or overlapping spans merge (`1` and `2` in `1.2`
+/// → `1.2`).
 fn whole_spans(label: &str, numbers: &[(usize, String)]) -> Vec<(usize, usize)> {
     let alpha = |c: Option<char>| c.is_some_and(char::is_alphabetic);
     let delimiter = |c: char| !c.is_alphanumeric() && !c.is_whitespace();
@@ -148,12 +149,13 @@ fn whole_spans(label: &str, numbers: &[(usize, String)]) -> Vec<(usize, usize)> 
     values.sort_by_key(|a| std::cmp::Reverse(a.len()));
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for v in values {
-        let letters = v.chars().any(char::is_alphabetic);
+        let starts_letter = v.chars().next().is_some_and(char::is_alphabetic);
+        let ends_letter = v.chars().next_back().is_some_and(char::is_alphabetic);
         for (i, _) in label.match_indices(v) {
             let end = i.saturating_add(v.len());
             let before = label.get(..i).and_then(|s| s.chars().next_back());
             let after = label.get(end..).and_then(|s| s.chars().next());
-            if letters && (alpha(before) || alpha(after)) {
+            if (starts_letter && alpha(before)) || (ends_letter && alpha(after)) {
                 continue;
             }
             if spans.iter().any(|&(a, b)| i < b && a < end) {
@@ -180,18 +182,22 @@ fn whole_spans(label: &str, numbers: &[(usize, String)]) -> Vec<(usize, usize)> 
 
 /// The part of `word` that holds a shown level's formatted value, with the delimiters around it
 /// (`(3)`, `1.1`, `2.`), without the text attached (`Section3` → `3`); `None` when it holds
-/// none. A number written in letters (`a`, `iv`) counts only standing apart from other letters:
-/// the `a` of `Chapter` isn't one.
+/// none. The letter boundary is per edge: an occurrence is rejected only where the value starts
+/// with a letter touching a letter before it, or ends with a letter touching a letter after it.
+/// So a pure-letter number (`a`, `iv`) counts only standing apart from other letters (the `a`
+/// of `Chapter` isn't one), while a digit-leading value (`1st` in `Section1st`) needs no letter
+/// boundary on its digit side — but `1st` in `1stPlace` still does not count.
 fn number_span<'w>(word: &'w str, numbers: &[(usize, String)]) -> Option<&'w str> {
     let alpha = |c: Option<char>| c.is_some_and(char::is_alphabetic);
     let mut span: Option<(usize, usize)> = None;
     for (_, v) in numbers.iter().filter(|(_, v)| !v.is_empty()) {
-        let letters = v.chars().any(char::is_alphabetic);
+        let starts_letter = v.chars().next().is_some_and(char::is_alphabetic);
+        let ends_letter = v.chars().next_back().is_some_and(char::is_alphabetic);
         for (i, _) in word.match_indices(v.as_str()) {
             let end = i.saturating_add(v.len());
             let before = word.get(..i).and_then(|s| s.chars().next_back());
             let after = word.get(end..).and_then(|s| s.chars().next());
-            if letters && (alpha(before) || alpha(after)) {
+            if (starts_letter && alpha(before)) || (ends_letter && alpha(after)) {
                 continue;
             }
             span = Some(span.map_or((i, end), |(a, b)| (a.min(i), b.max(end))));
@@ -289,6 +295,12 @@ mod tests {
         assert_eq!(suppressed("Item 1", &[(0, "1")], true), "1");
         assert_eq!(suppressed("Chapter 2.", &[(0, "2")], true), "2");
         assert_eq!(suppressed("Section3", &[(0, "3")], true), "3", "the text attached to the number");
+        assert_eq!(suppressed("Section1st", &[(0, "1st")], true), "1st", "a digit-leading value needs no left letter boundary");
+        assert_eq!(
+            suppressed("1stPlace", &[(0, "1st")], true),
+            "1stPlace",
+            "a letter-ending value touching a letter is rejected, keeping the whole label"
+        );
         assert_eq!(suppressed("Chapter a.", &[(0, "a")], true), "a", "a letter number standing apart, not Chapter's a");
         assert_eq!(suppressed("(iv)", &[(0, "iv")], true), "(iv)", "delimiters stay");
         assert_eq!(suppressed("1.2", &[(0, "1"), (1, "2")], true), "1.2");
