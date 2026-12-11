@@ -31,6 +31,11 @@ fn text_before_pass(events: &EditEvents<String>) -> Option<&String> {
     })
 }
 
+/// Identity for the Markdown Source text field, scoped per visit and window.
+fn source_field_id(app: &WordApp) -> egui::Id {
+    egui::Id::unique(("md-source", app.md_source_visit)).with(app.windows.shown())
+}
+
 /// Draw the Markdown Source editor, or a side-by-side split with the formatted preview (#8273).
 pub fn show(app: &mut WordApp, ui: &mut Ui) {
     let preview = app.session.md_source.as_ref().is_some_and(|src| src.preview);
@@ -38,15 +43,17 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
         show_editor(app, ui);
         return;
     }
-    let f6 = ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F6) || i.consume_key(egui::Modifiers::SHIFT, egui::Key::F6));
-    if f6 {
-        if app.canvas.focused(ui.ctx()) {
-            if let Some(src) = app.session.md_source.as_mut() {
-                src.place_caret = true;
-            }
-        } else {
-            app.canvas.focus_page(ui.ctx());
-        }
+    let source_focused = ui.ctx().memory(|m| m.focused() == Some(source_field_id(app)));
+    let canvas_focused = app.canvas.focused(ui.ctx());
+    // Only intercept F6 / Shift+F6 between the two split panes so pressing F6 past the
+    // canvas (or Shift+F6 before the source) falls through to surrounding window panes.
+    if source_focused && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F6)) {
+        app.canvas.focus_page(ui.ctx());
+    } else if canvas_focused
+        && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F6))
+        && let Some(src) = app.session.md_source.as_mut()
+    {
+        src.place_caret = true;
     }
     if ui.available_width() >= SPLIT_MIN_WIDTH {
         ui.columns(2, |cols| {
@@ -73,11 +80,13 @@ fn show_editor(app: &mut WordApp, ui: &mut Ui) {
             src.applied_at_ms = now;
         }
     }
+    if let Some(src) = app.session.md_source.as_ref().filter(|src| src.is_pending()) {
+        request_repaint_after(&ctx, (apply_ms - (now - src.applied_at_ms)).max(0.0) / 1000.0);
+    }
     let max = wordcraft_engine::cmd::md_source::MAX_SOURCE_BYTES;
     let mut changed = false;
     let mut refused = false;
     let mut focus_pending = false;
-    let win = app.windows.shown();
     {
         let Some(src) = app.session.md_source.as_mut() else { return };
         let mut entering = std::mem::take(&mut src.place_caret);
@@ -86,6 +95,7 @@ fn show_editor(app: &mut WordApp, ui: &mut Ui) {
             app.md_source_visit = app.md_source_visit.wrapping_add(1);
             entering = true;
         }
+        let field_id = egui::Id::unique(("md-source", app.md_source_visit)).with(app.windows.shown());
         if src.loses_content {
             Notice::new(
                 Tone::Neutral,
@@ -104,7 +114,7 @@ fn show_editor(app: &mut WordApp, ui: &mut Ui) {
             .tab_inserts(true)
             .caret(Bind::bound(&mut src.caret))
             .sizing(Sizing::Fill)
-            .id(egui::Id::unique(("md-source", app.md_source_visit)).with(win))
+            .id(field_id)
             .show(ui);
         // The field limits by characters and the engine's limit is in bytes, so the refusal is ours.
         if src.text.len() > max {
