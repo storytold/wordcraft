@@ -556,16 +556,17 @@ impl WordApp {
     }
 
     /// Cascade from the last window with reported outer bounds and a usable client size.
-    /// The outer rect anchors the cascade and the builder sizes the client area.
+    /// The whole frame must fit on the monitor, but the builder sizes the client area.
     fn cascade_from(&self, ui: &egui::Ui, new: WindowId, step: f32) -> Option<egui::Rect> {
         let host = WindowHost::of(ui.ctx());
         let (outer, inner_size) = self.windows.list.recent().filter(|&id| id != new).find_map(|id| {
             let facts = host.facts(self.windows.viewport_of(ui.ctx(), id)?)?;
-            let outer = facts.outer.filter(|rect| rect.is_finite() && rect.is_positive())?;
+            let outer = facts.outer.filter(|rect| rect.is_finite() && rect.is_positive() && rect.size().is_finite())?;
             let inner_size = facts.inner.size();
             (facts.inner.is_positive() && inner_size.is_finite()).then_some((outer, inner_size))
         })?;
-        Some(DocumentWindow::cascaded(ui, outer, inner_size, step))
+        let placement = DocumentWindow::cascaded(ui, outer, outer.size().max(inner_size), step);
+        Some(egui::Rect::from_min_size(placement.min, inner_size))
     }
 
     /// Draw every window (see the module documentation): the root entry in the root viewport,
