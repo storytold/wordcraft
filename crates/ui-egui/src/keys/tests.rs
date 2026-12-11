@@ -1562,3 +1562,99 @@ fn ctrl_space_clears_formatting_on_windows() {
     crate::test_harness::frames(&mut h, 2);
     assert!(!is_bold(&mut h), "bold cleared after Ctrl+Space");
 }
+
+/// Binds `chords` to `id` in the app's keymap, replacing its defaults, as Customize Keyboard does.
+fn bind(app: &mut WordApp, id: &str, chords: &[&str]) {
+    app.session.keymap_mut().insert(craft::keymap::CommandRef::new(id).key(), chords.iter().map(|chord| chord.to_string()).collect());
+}
+
+/// The clipboard flavours of a word in 40pt type: HTML and text.
+fn large_flavours(word: &str) -> Vec<ClipItem> {
+    vec![ClipItem::Html(format!("<p><span style=\"font-size:40pt\">{word}</span></p>").into()), ClipItem::Text(word.into())]
+}
+
+/// The font size the app's format state reports at the caret.
+fn size(h: &mut H) -> Option<f64> {
+    run(h, "format.state", json!({})).get("size").and_then(serde_json::Value::as_f64)
+}
+
+/// A native window's clipboard event: the platform sends it in place of the chord's press, with `mods` held. The
+/// frames after it run what the event queued.
+fn clip_frame(h: &mut H, mods: Modifiers, event: egui::Event) {
+    batch_frame(h, vec![egui::Event::ModifiersChanged(mods), event]);
+    batch_frame(h, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    crate::test_harness::frames(h, 2);
+}
+
+/// #10114: Mod+V, or Windows' Shift+Insert, moved from Paste to Paste: Merge Formatting merges the platform's paste
+/// event: the source text comes in once, at the size where it lands rather than its own.
+#[test]
+fn a_paste_chord_moved_to_merge_formatting_merges() {
+    let shift = Modifiers { shift: true, ..Modifiers::NONE };
+    for (chord, mods, paste_keeps) in [("Mod+V", mod_held(), "Shift+Insert"), ("Shift+Insert", shift, "Mod+V")] {
+        let mut app = new_app();
+        bind(&mut app, "edit.paste", &[paste_keeps]);
+        bind(&mut app, "edit.pasteMerge", &[chord]);
+        let mut h = app_harness(app);
+        let typing = size(&mut h);
+        offer(&h, large_flavours("external"));
+        clip_frame(&mut h, mods, egui::Event::Paste("external".into()));
+        assert_eq!(body(h.state()), "external", "{chord}: pasted once");
+        assert_eq!(size(&mut h), typing, "{chord}: Merge Formatting drops the source's size");
+    }
+}
+
+/// #10114: Mod+V taken off Paste and bound to nothing pastes nothing; the Shift+Insert Paste keeps still pastes.
+#[test]
+fn a_paste_chord_removed_from_paste_does_nothing() {
+    let mut app = new_app();
+    bind(&mut app, "edit.paste", &["Shift+Insert"]);
+    let mut h = app_harness(app);
+    let typing = size(&mut h);
+    offer(&h, large_flavours("external"));
+    clip_frame(&mut h, mod_held(), egui::Event::Paste("external".into()));
+    assert_eq!(body(h.state()), "", "the removed chord pastes nothing");
+    clip_frame(&mut h, Modifiers { shift: true, ..Modifiers::NONE }, egui::Event::Paste("external".into()));
+    assert_eq!(body(h.state()), "external", "the remaining Shift+Insert still pastes");
+    assert_ne!(size(&mut h), typing, "and keeps the source's size, as Paste does");
+}
+
+/// #10114: Mod+C and Mod+X moved to other commands run them on the platform's Copy and Cut events, and neither copies.
+#[test]
+fn copy_and_cut_chords_moved_to_other_commands_run_them() {
+    for (event, chord, edit, other, state) in
+        [(egui::Event::Copy, "Mod+C", "edit.copy", "format.bold", "bold"), (egui::Event::Cut, "Mod+X", "edit.cut", "format.italic", "italic")]
+    {
+        let mut app = new_app();
+        bind(&mut app, edit, &[]);
+        bind(&mut app, other, &[chord]);
+        app.run("text.insert", json!({"text": "kiln fire"})).unwrap();
+        app.run("select.text", json!({"text": "kiln"})).unwrap();
+        let mut h = app_harness(app);
+        offer(&h, vec![ClipItem::Text("before".into())]);
+        clip_frame(&mut h, mod_held(), event);
+        assert_eq!(body(h.state()), "kiln fire", "{chord}: the selection stays");
+        let format = run(&mut h, "format.state", json!({}));
+        assert_eq!(format.get(state).and_then(serde_json::Value::as_bool), Some(true), "{chord} ran {other}: {format}");
+        let clip = ClipboardHandle::of(&h.ctx).read_text().ok().flatten();
+        assert_eq!(clip.as_deref(), Some("before"), "{chord}: nothing was copied");
+    }
+}
+
+/// #10114: where the platform sends the chord's press with its paste event (the web), the moved Mod+V merges once:
+/// the press runs nothing of its own beside the event.
+#[test]
+fn a_moved_paste_chord_with_its_press_merges_once() {
+    let mut app = new_app();
+    bind(&mut app, "edit.paste", &["Shift+Insert"]);
+    bind(&mut app, "edit.pasteMerge", &["Mod+V"]);
+    let mut h = app_harness(app);
+    let typing = size(&mut h);
+    offer(&h, large_flavours("external"));
+    let m = mod_held();
+    batch_frame(&mut h, vec![egui::Event::ModifiersChanged(m), key_event(Key::V, true, m), egui::Event::Paste("external".into())]);
+    batch_frame(&mut h, vec![key_event(Key::V, false, Modifiers::NONE), egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(body(h.state()), "external", "pasted once");
+    assert_eq!(size(&mut h), typing, "by Merge Formatting");
+}
