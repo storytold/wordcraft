@@ -413,7 +413,7 @@ fn today() -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     /// A harness showing a drop-down control followed by text, with the caret in the control and
     /// its list button on screen.
