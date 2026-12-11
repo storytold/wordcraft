@@ -185,7 +185,23 @@ fn is_value_suffix(c: char) -> bool {
 /// the other (#10126 round-10 review).
 fn title_after_prefix_spaces(chars: &[char], at: usize) -> Option<usize> {
     let at = skip_spaces(chars, at);
-    (!chars.get(at).copied().is_some_and(is_value_suffix)).then_some(at)
+    if chars.get(at).copied().is_some_and(is_value_suffix) {
+        return None;
+    }
+    // An uncertainty expression such as `± 0.03` continues the measurement begun by `1.25`:
+    // `1.25 ± 0.03 mm tolerance` is a heading title, not a bare `1.25 ` prefix to strip. Span
+    // both the plus-minus sign and the minus signs used for a range/uncertainty, with optional
+    // spacing before the following number (#10126 post-push review).
+    if matches!(chars.get(at).copied(), Some('\u{00B1}' | '\u{2212}' | '-'))
+        && chars
+            .get(at + 1..)
+            .and_then(|rest| rest.iter().find(|c| !is_prefix_space(**c)))
+            .copied()
+            .is_some_and(is_digit)
+    {
+        return None;
+    }
+    Some(at)
 }
 
 fn skip_spaces(chars: &[char], mut i: usize) -> usize {
@@ -838,8 +854,16 @@ fn preview_heading_style_map(s: &mut Session, _v: &Value) -> CmdResult {
     let cache = heading_style_cache(s);
     // The picker must not offer levels Apply would reject for the whole map. Keep engine
     // validation for scripts and for styles edited after the preview was opened (#10126 review).
+    // A locked target is only unwritable while formatting protection is on; Apply accepts an
+    // explicit mapping to it otherwise. Keep a locked level in the picker when protection is off
+    // so the user can choose a conversion the engine will actually perform (#10126 post-push
+    // review). Missing levels stay excluded regardless, and the protected lock check is kept.
     let available_levels: Vec<u8> = (1u8..=9)
-        .filter(|level| cache[*level as usize].as_deref().is_some_and(|id| !style_is_locked(s, id)))
+        .filter(|level| {
+            cache[*level as usize].as_deref().is_some_and(|id| {
+                !s.doc.settings.protect_formatting || !style_is_locked(s, id)
+            })
+        })
         .collect();
     // A preselected target must be one Apply can actually use; otherwise submitting the form's
     // untouched default would fail the whole map because of one unavailable level.
@@ -1275,6 +1299,12 @@ mod tests {
         assert!(parse_prefix("1.txt release notes").is_none(), "a filename is not a numbered heading");
         assert!(parse_prefix("1. Release notes").is_some(), "a space still starts a single-number heading");
         assert!(parse_prefix("1、普通编号").is_some(), "the 、 form stays valid");
+        // An uncertainty expression continues a measurement, so `1.25` is not a heading prefix
+        // when followed by `± 0.03`; the central value must survive cleanup (#10126 post-push).
+        assert!(parse_prefix("1.25 ± 0.03 mm tolerance").is_none(), "± uncertainty is not a heading number");
+        assert!(parse_prefix("1.25±0.03 mm").is_none(), "a tight ± uncertainty is not a heading number");
+        assert!(parse_prefix("1.25 − 0.03 mm").is_none(), "a minus uncertainty is not a heading number");
+        assert!(parse_prefix("1.25 Scope").is_some(), "a real title after the number still works");
     }
 
     #[test]
@@ -2213,6 +2243,24 @@ mod tests {
         let levels = r["availableHeadingLevels"].as_array().unwrap();
         assert!(!levels.iter().any(|v| v == &json!(9)), "no h9 target: {r}");
         assert!(levels.iter().any(|v| v == &json!(2)), "h2 remains available: {r}");
+    }
+
+    #[test]
+    fn a_locked_level_is_offered_when_formatting_protection_is_off() {
+        // Apply accepts an explicit Normal → h2 mapping to a locked target when formatting
+        // protection is off, so the picker must keep that level selectable. Only the protected
+        // case removes it (#10126 post-push review).
+        let mut s = session("1.1 Scope");
+        std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Heading2").unwrap().locked = true;
+        s.doc.settings.protect_formatting = false;
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let levels = r["availableHeadingLevels"].as_array().unwrap();
+        assert!(levels.iter().any(|v| v == &json!(2)), "a locked h2 is selectable with protection off: {r}");
+
+        s.doc.settings.protect_formatting = true;
+        let r2 = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        let levels2 = r2["availableHeadingLevels"].as_array().unwrap();
+        assert!(!levels2.iter().any(|v| v == &json!(2)), "a locked h2 is hidden with protection on: {r2}");
     }
 
     #[test]

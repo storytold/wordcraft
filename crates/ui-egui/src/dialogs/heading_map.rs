@@ -168,7 +168,7 @@ impl WordForm for HeadingMapForm {
         Stack::new().fill_width().show(ui, |ui, _| {
             Text::new(tl!("Choose what each paragraph style becomes. Cover and title styles stay as they are unless you change them.").to_owned()).show(ui);
             if self.body_blocked {
-                Text::new(tl!("Body text cannot remove the outline level because Normal supplies one.").to_owned()).show(ui);
+                Text::new(tl!("Body text cannot remove the outline level because the default paragraph style supplies one.").to_owned()).show(ui);
             }
             if self.rows.is_empty() {
                 Text::new(tl!("No paragraph styles found in this document.").to_owned()).show(ui);
@@ -206,7 +206,7 @@ impl WordForm for HeadingMapForm {
         if self.rows.is_empty() {
             Err(Label::from(tl!("No paragraph styles found in this document.")))
         } else if self.body_blocked && self.rows.iter().any(|r| r.target == "body") {
-            Err(Label::from(tl!("Body text cannot remove the outline level because Normal supplies one.").to_owned()))
+            Err(Label::from(tl!("Body text cannot remove the outline level because the default paragraph style supplies one.").to_owned()))
         } else {
             Ok(())
         }
