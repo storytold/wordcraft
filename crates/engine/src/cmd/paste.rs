@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
 fn clip_text(s: &Session, v: &Value) -> Option<String> {
     match p::str(v, "text") {
         Some(t) => Some(t.replace("\r\n", "\n")),
-        None => s.clipboard.as_ref().map(Fragment::plain_text),
+        None => s.clipboard.as_ref().map(Fragment::clipboard_text),
     }
 }
 

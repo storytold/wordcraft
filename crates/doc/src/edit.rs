@@ -107,15 +107,16 @@ impl Fragment {
         found
     }
     /// The text a copy puts on the clipboard: [`Self::plain_text`] with symbol-font characters
-    /// (Wingdings…) as their Unicode equivalents. Falls back to text box part stories when body
-    /// text has no real text (empty or only whitespace/object markers).
+    /// (Wingdings…) as their Unicode equivalents and manual line breaks as vertical tabs. Falls
+    /// back to text box part stories when body text has no real text (empty or only
+    /// whitespace/object markers).
     pub fn clipboard_text(&self) -> String {
         let d = self.to_document();
-        let text = d.shown_text(crate::StoryRef::Body);
+        let text = d.clipboard_text(crate::StoryRef::Body);
         let has_body_text = text.chars().any(|c| !c.is_whitespace() && c != OBJ);
         if !has_body_text && !self.parts.is_empty() {
             let parts: Vec<String> =
-                self.text_box_ids().into_iter().map(|id| d.shown_text(crate::StoryRef::Part(id))).filter(|s| !s.is_empty()).collect();
+                self.text_box_ids().into_iter().map(|id| d.clipboard_text(crate::StoryRef::Part(id))).filter(|s| !s.is_empty()).collect();
             if !parts.is_empty() {
                 return parts.join("\n");
             }
@@ -167,12 +168,10 @@ impl Fragment {
         }
         self.blocks.append(&mut piece.blocks);
     }
+    /// A paragraph per line of `s`, with vertical tabs as manual line breaks.
     pub fn from_text(s: &str) -> Fragment {
-        let lines: Vec<&str> = s.split('\n').collect();
-        Fragment {
-            blocks: lines.iter().map(|l| Block::Para(Paragraph::with_text(l.trim_end_matches('\r'), CharProps::default()))).collect(),
-            ..Default::default()
-        }
+        let para = |l: &str| Paragraph::with_text(&l.trim_end_matches('\r').replace('\u{B}', "\n"), CharProps::default());
+        Fragment { blocks: s.split('\n').map(|l| Block::Para(para(l))).collect(), ..Default::default() }
     }
 }
 
