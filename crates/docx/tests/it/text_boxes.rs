@@ -285,3 +285,20 @@ fn text_box_in_a_linked_nested_group_survives_pruning() {
     let xml = document_xml(&wordcraft_docx::write(&d).unwrap());
     assert!(xml.contains("Inside"), "{xml}");
 }
+
+/// #9942: the shared model reads `mongolianVert` as its own left-to-right vertical layout. Until
+/// WordCraft lays that out, a file with one still opens and the box stays vertical.
+#[test]
+fn a_mongolian_vertical_text_box_still_opens() {
+    let body = wsp(r#"<wps:txbx><w:txbxContent><w:p><w:r><w:t>Text</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr vert="mongolianVert"/>"#);
+    let root = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>{body}</w:body></w:document>"#
+    );
+    let r =
+        wordcraft_docx::read(&zip(&[("_rels/.rels", root.as_bytes()), ("word/document.xml", doc.as_bytes())])).expect("a mongolianVert box opens");
+    let got = boxes(&r);
+    assert_eq!(got.len(), 1, "the box is read");
+    let vert = r.parts.get(&got[0]).unwrap().body.vert;
+    assert!(vert.turn().is_turned(), "the box stays vertical: {vert:?}");
+}
