@@ -51,16 +51,42 @@ fn couldnt_read(name: &str, error: &str) -> String {
 /// Reads a file to attach, or says why it can't be attached.
 pub fn load(path: &Path) -> Result<Attachment, String> {
     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-    let size = std::fs::metadata(path).map_err(|e| couldnt_read(&name, &e.to_string()))?.len();
-    if size > MAX_FILE as u64 {
-        let mb = |n: u64| (n / (1024 * 1024)).to_string();
-        return Err(crate::i18n::fmt(
-            tl!("{name} is too large to attach ({size} MB; the limit is {limit} MB)."),
-            &[("name", &name), ("size", &mb(size)), ("limit", &mb(MAX_FILE as u64))],
-        ));
-    }
-    let bytes = std::fs::read(path).map_err(|e| couldnt_read(&name, &e.to_string()))?;
+    let bytes = read_regular(path, &name)?;
     from_bytes(&name, &bytes)
+}
+
+/// The bytes of the regular file at `path`, at most [`MAX_FILE`] of them. Anything else (a named
+/// pipe would block the window until something writes to it, a device may never end) is refused,
+/// and the read stops past the limit even for a file that grows after the check.
+fn read_regular(path: &Path, name: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let couldnt = |e: std::io::Error| couldnt_read(name, &e.to_string());
+    let too_large = |size: u64| {
+        let mb = |n: u64| (n / (1024 * 1024)).to_string();
+        crate::i18n::fmt(
+            tl!("{name} is too large to attach ({size} MB; the limit is {limit} MB)."),
+            &[("name", name), ("size", &mb(size)), ("limit", &mb(MAX_FILE as u64))],
+        )
+    };
+    let not_a_file = || crate::i18n::fmt(tl!("{name} can't be attached: it isn't a file."), &[("name", name)]);
+    let meta = std::fs::metadata(path).map_err(couldnt)?;
+    if !meta.is_file() {
+        return Err(not_a_file());
+    }
+    if meta.len() > MAX_FILE as u64 {
+        return Err(too_large(meta.len()));
+    }
+    let file = std::fs::File::open(path).map_err(couldnt)?;
+    // What was opened, not only what the path named a moment before.
+    if !file.metadata().map_err(couldnt)?.is_file() {
+        return Err(not_a_file());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes).map_err(couldnt)?;
+    if bytes.len() > MAX_FILE {
+        return Err(too_large(bytes.len() as u64));
+    }
+    Ok(bytes)
 }
 
 /// [`load`], from the file's name and bytes.
@@ -135,6 +161,12 @@ mod tests {
         let csv = from_bytes("data.csv", b"a,b\n1,2\n").unwrap_or_else(|e| panic!("{e}"));
         assert!(csv.block()["text"].as_str().unwrap_or("").contains("a,b\n1,2"));
         assert!(from_bytes("tool.exe", &[0xff, 0xfe, 0x00, 0x9f]).is_err());
+    }
+
+    /// Only files are attached: a folder (like a pipe or a device) is refused before it is read.
+    #[test]
+    fn only_regular_files_are_read() {
+        assert!(load(&std::env::temp_dir()).is_err());
     }
 
     /// A Word document goes as its text, not its zipped bytes.
