@@ -344,7 +344,9 @@ fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
 /// Merge Formatting: the pasted text takes the destination's formatting, keeping its emphasis.
 fn paste_merge(s: &mut Session, v: &Value) -> CmdResult {
     let frag = super::paste::merge_fragment(s, v)?;
-    super::paste::insert(s, frag)?;
+    if !super::paste_cells::paste_cells_merging_formatting(s, &frag)? {
+        super::paste::insert_as_is(s, frag)?;
+    }
     sel_result(s)
 }
 
@@ -691,6 +693,10 @@ fn search_matches(s: &Session, story: StoryRef, with_rep: bool, chain: bool) -> 
 fn read_opts(s: &mut Session, v: &Value) {
     // A new search changes what Reading Highlight marks.
     s.find.highlights = None;
+    let stale = s.rev().wrapping_sub(1);
+    if let Some((rev, _)) = &mut s.find.results_revision {
+        *rev = stale;
+    }
     if let Some(t) = p::str(v, "text") {
         s.find.query = t.to_string();
     }
@@ -737,6 +743,8 @@ fn find(s: &mut Session, v: &Value) -> CmdResult {
     }
     let story = s.sel.focus.story;
     s.find.set_results(search(s, story)?, story, false);
+    s.find.results_revision = Some((s.rev(), story));
+    s.find.results_selection = None;
     // Select the first match after the caret.
     let caret = s.sel.focus.clone();
     let idx = s.find.results.iter().position(|(a, _)| *a >= caret).unwrap_or(0);
@@ -776,12 +784,16 @@ fn advanced_find(s: &mut Session, v: &Value) -> CmdResult {
     let matches: Vec<Value> = found.iter().take(200).map(|(a, b)| json!({"start": pos_json(a), "end": pos_json(b)})).collect();
     s.find.current = 0;
     s.find.set_results(found, story, within.is_some());
+    s.find.results_revision = Some((s.rev(), story));
+    s.find.results_selection = within;
     Ok(json!({"count": n, "matches": matches, "highlight": s.find.highlight}))
 }
 
 fn step(s: &mut Session, dir: i64) -> CmdResult {
     let story = s.sel.focus.story;
     s.find.set_results(search(s, story)?, story, false);
+    s.find.results_revision = Some((s.rev(), story));
+    s.find.results_selection = None;
     let n = s.find.results.len();
     if n == 0 {
         return Err(CmdError::Failed("no matches".into()));
@@ -808,6 +820,8 @@ fn need_query(s: &Session, v: &Value) -> Result<(), CmdError> {
     Ok(())
 }
 
+/// Replace the selected match and advance through the story without changing Navigation
+/// search scope. An unmatched selection only advances; the count covers the whole story.
 fn replace(s: &mut Session, v: &Value) -> CmdResult {
     need_query(s, v)?;
     read_opts(s, v);
@@ -822,6 +836,9 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
         super::paste_text(s, &f.rep.unwrap_or_default())?;
         replaced = 1;
     }
+    // Replacement moves through whole-story matches, but Navigation retains its own search
+    // scope or cleared state. Its saved revision is already stale.
+    let navigation = s.find.stash_results();
     let selected = match step(s, 1) {
         Ok(_) => {
             let (start, end) = s.sel.ordered();
@@ -829,6 +846,7 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
         }
         Err(_) => Value::Null,
     };
+    s.find.restore_results(navigation);
     Ok(json!({"replaced": replaced, "remaining": search(s, story)?.len(), "selected": selected}))
 }
 

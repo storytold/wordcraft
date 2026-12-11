@@ -14,6 +14,7 @@ use crate::{Session, cmd};
 mod bidi;
 mod documents;
 mod find_apostrophes;
+mod find_refresh;
 mod fit_one_page;
 mod font_sizes;
 mod fonts;
@@ -3981,6 +3982,71 @@ fn tables_nest_only_as_deep_as_a_json_save_reads() {
     assert_eq!(s.sel.focus.path.depth(), MAX_TABLE_DEPTH);
 }
 
+/// #10209: a Word file may nest tables deeper than editing builds them (its reader keeps 24),
+/// and a `.json` save of what it opened reads back whole.
+#[test]
+fn deep_tables_opened_from_a_word_file_reopen_from_a_json_save() {
+    use wordcraft_doc::{Block, CharProps, Document, Paragraph};
+    let mut blk = Block::Para(Paragraph::with_text("innermost", CharProps::default()));
+    for _ in 0..24 {
+        let mut t = wordcraft_doc::table::Table::new(1, 1, 200.0);
+        t.rows[0].cells[0].blocks = vec![Arc::new(blk), Arc::new(Block::Para(Paragraph::new()))];
+        blk = Block::Table(t);
+    }
+    let mut src = Document::new();
+    src.body = vec![Arc::new(blk), Arc::new(Block::Para(Paragraph::new()))];
+    let opened = crate::io::open_bytes("deep.docx", &crate::io::save_bytes("deep.docx", &src).unwrap()).unwrap();
+    // How many tables deep the first cells go, and the text of the paragraph inside the last.
+    let innermost = |d: &Document| {
+        let (mut n, mut b) = (0, d.body.first().cloned());
+        while let Some(t) = b.as_deref().and_then(Block::as_table) {
+            n += 1;
+            b = t.rows[0].cells[0].blocks.first().cloned();
+        }
+        (n, b.as_deref().and_then(Block::as_para).map(|p| p.plain_text()))
+    };
+    let (depth, text) = innermost(&opened);
+    assert!(depth > wordcraft_doc::table::MAX_TABLE_DEPTH, "the Word file opens deeper than editing nests");
+    assert_eq!(text.as_deref(), Some("innermost"));
+    let saved = crate::io::save_bytes("deep.json", &opened).unwrap();
+    let back = crate::io::open_bytes("deep.json", &saved).unwrap();
+    assert_eq!(innermost(&back), (depth, text));
+    assert!(back == opened, "the reopened document is the one saved");
+}
+
+/// #10209: the native reader's raised nesting bound still holds. A document nested right up to it
+/// reads back without exhausting a 1 MB stack (the smallest a UI thread has); one level past it,
+/// and hostile brackets, are errors.
+#[test]
+fn native_json_nesting_stays_bounded() {
+    use crate::io::{NATIVE_MAX_DEPTH, json_depth};
+    use wordcraft_doc::{Block, Document, Paragraph};
+    let nested = |levels: usize| {
+        let mut blk = Block::Para(Paragraph::new());
+        for _ in 0..levels {
+            let mut t = wordcraft_doc::table::Table::new(1, 1, 200.0);
+            t.rows[0].cells[0].blocks = vec![Arc::new(blk)];
+            blk = Block::Table(t);
+        }
+        let mut d = Document::new();
+        d.body = vec![Arc::new(blk)];
+        crate::io::save_bytes("deep.json", &d).unwrap()
+    };
+    let mut levels = 24;
+    while json_depth(&nested(levels + 1)) <= NATIVE_MAX_DEPTH {
+        levels += 1;
+    }
+    let deepest = nested(levels);
+    let read = std::thread::Builder::new().stack_size(1 << 20).spawn(move || crate::io::open_bytes("deep.json", &deepest).is_ok()).unwrap().join();
+    assert_eq!(read.ok(), Some(true), "{levels} tables read back on a 1 MB stack");
+    assert!(crate::io::open_bytes("deep.json", &nested(levels + 1)).is_err());
+    for junk in ["[".repeat(1_000_000), format!("{{\"body\":{}", "[".repeat(100_000)), "{\"a\":".repeat(100_000)] {
+        assert!(crate::io::open_bytes("junk.json", junk.as_bytes()).is_err());
+    }
+    // Brackets inside strings are text, not nesting.
+    assert_eq!(json_depth(br#"{"a":"[[[{{\"[["}"#), 1);
+}
+
 /// #3618: a text box story sits two JSON levels below the body, and its deepest cell still reads
 /// back from a `.json` save with the richest content measured pasted in: a gradient shape, and
 /// gradient text effects changed with Track Changes on (the change keeps the old effects too).
@@ -5091,6 +5157,55 @@ fn a_navigated_target_change_can_be_resolved_at_its_anchor() {
     let st = s.doc.styles.get("Heading1").unwrap();
     assert_eq!(st.chr.bold, None);
     assert!(st.para_change.is_none() && st.chr_change.is_none());
+}
+
+/// #5841: Giving a style an explicit list via `styles.modify` or `list.define` clears `numbering_from_base`.
+#[test]
+fn setting_style_numbering_clears_numbering_from_base() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "item"}));
+    if let Some(h) = Arc::make_mut(&mut s.doc.styles).get_mut("Heading1") {
+        h.numbering_from_base = true;
+    }
+    run(&mut s, "styles.modify", json!({"style": "Heading1", "para": {"numbering": {"num": 1, "level": 1}}}));
+    assert!(!s.doc.styles.get("Heading1").unwrap().numbering_from_base);
+
+    if let Some(h) = Arc::make_mut(&mut s.doc.styles).get_mut("Heading1") {
+        h.numbering_from_base = true;
+    }
+    run(&mut s, "list.define", json!({"levels": [{"format": "decimal", "text": "%1.", "style": "Heading1"}]}));
+    assert!(!s.doc.styles.get("Heading1").unwrap().numbering_from_base);
+}
+
+/// #5841: Changing a base style's list via `list.define` or `styles.modify` propagates immediately
+/// to styles whose numbering is inherited (`numbering_from_base`) so session state agrees with save.
+#[test]
+fn changing_base_style_list_recomputes_inheriting_styles() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "item"}));
+    {
+        let sheet = Arc::make_mut(&mut s.doc.styles);
+        if let Some(h1) = sheet.get_mut("Heading1") {
+            h1.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 0 });
+            h1.numbering_from_base = false;
+        }
+        if let Some(h2) = sheet.get_mut("Heading2") {
+            h2.based_on = Some("Heading1".into());
+            h2.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 1 });
+            h2.numbering_from_base = true;
+        }
+    }
+
+    let defined = run(&mut s, "list.define", json!({"levels": [{"format": "decimal", "text": "%1.", "style": "Heading1"}]}));
+    let new_num = defined["num"].as_u64().unwrap() as u32;
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert!(h2.numbering_from_base);
+    assert_eq!(h2.para.numbering, Some(wordcraft_doc::props::NumRef { num: new_num, level: 1 }));
+
+    let other_num = new_num + 1;
+    run(&mut s, "styles.modify", json!({"style": "Heading1", "para": {"numbering": {"num": other_num, "level": 0}}}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert_eq!(h2.para.numbering, Some(wordcraft_doc::props::NumRef { num: other_num, level: 1 }));
 }
 
 /// #2697 review: every style change sits at the same collapsed anchor, so Accept or Reject of

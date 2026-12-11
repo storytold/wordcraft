@@ -33,6 +33,7 @@ pub(crate) use empty::empty_state;
 mod balloons;
 mod caret;
 mod column_ruler;
+mod comment_mark;
 pub(crate) mod context_menu;
 #[cfg(test)]
 pub(crate) use context_menu::issue_heading;
@@ -964,6 +965,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             },
             |ui, body, st| {
                 TextMarks::over(body.pages).areas(&areas).show_at(ui, body.rect);
+                comment_mark::show(st.app, ui, layout, body);
                 gridlines::show(st.app, ui, layout, body);
                 hf_boundary::show(st.app, ui, layout, body);
                 if let Some(pass) = body.pass {

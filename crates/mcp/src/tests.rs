@@ -440,6 +440,33 @@ fn insert_table_fills_a_table_and_survives_docx() {
     assert!(table.rows[0].props.header && !table.rows[1].props.header);
 }
 
+#[test]
+fn insert_table_without_a_style_works_in_an_imported_document() {
+    let mut doc = wordcraft_doc::Document::from_text("Existing paragraph");
+    std::sync::Arc::make_mut(&mut doc.styles).styles.retain(|style| style.id != "GridTable1Light");
+    let path = std::env::temp_dir().join(format!("wordcraft-mcp-style-free-table-{}.docx", std::process::id()));
+    wordcraft_engine::io::save_path(&path, &doc).unwrap();
+    let mut server = Server::new(Box::new(Headless::default()));
+    tool(&mut server, "open_document", json!({"path": path}));
+    let _ = std::fs::remove_file(&path);
+    tool(&mut server, "execute", json!({"command": "caret.docEnd"}));
+
+    let missing = call(
+        &mut server,
+        1,
+        "tools/call",
+        json!({"name": "insert_table", "arguments": {"values": [["North", "South"]], "style": "GridTable1Light"}}),
+    );
+    assert_eq!(missing["result"]["isError"], true, "an explicitly requested missing style is still an error");
+    tool(&mut server, "insert_table", json!({"values": [["North", "South"], [12, 7]], "header": true}));
+    let inspected = tool(&mut server, "inspect_document", json!({}));
+    let table = inspected["blocks"].as_array().unwrap().iter().find(|block| block["type"] == "table").expect("filled table");
+    let table = table.to_string();
+    for cell in ["North", "South", "12", "7"] {
+        assert!(table.contains(cell), "{cell} missing in {table}");
+    }
+}
+
 /// #2242: malformed `insert_table` arguments are tool errors, not panics.
 #[test]
 fn insert_table_rejects_hostile_values() {
