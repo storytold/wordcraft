@@ -27,8 +27,8 @@ pub fn import_on(html: &str, images: ImageLoader<'_>, page: &SectionProps) -> Re
 /// Rows copied out of a table come without it (a browser's or Excel's partial copy, the CF_HTML
 /// "fragment of a table" case): `<tr>` rows, maybe in a `<tbody>`, and no `<table>`. The reader
 /// would drop each cell into its own paragraph, so a `<table>` opens at the first row and closes
-/// after the last. HTML that has any `<table>` of its own, or no row, is returned as it is, and a
-/// cell without a row stays text.
+/// after the last (at the end of the input when the last row is left open). HTML that has any
+/// `<table>` of its own, or no row, is returned as it is, and a cell without a row stays text.
 fn wrap_bare_rows(html: &str) -> Cow<'_, str> {
     let lower = html.to_ascii_lowercase();
     let tag = |name: &str, from: usize| {
@@ -48,7 +48,8 @@ fn wrap_bare_rows(html: &str) -> Cow<'_, str> {
     let Some(first) = tag("<tr", 0) else { return Cow::Borrowed(html) };
     let start = ["<tbody", "<thead", "<tfoot"].iter().filter_map(|g| tag(g, 0)).filter(|&g| g < first).min().unwrap_or(first);
     let last_close = std::iter::successors(tag("</tr", first), |&i| tag("</tr", i + 1)).last();
-    let end = last_close.and_then(|i| lower.get(i..).and_then(|r| r.find('>')).map(|j| i + j + 1)).unwrap_or(html.len());
+    let unclosed = tag("<tr", last_close.unwrap_or(first) + 1).is_some();
+    let end = last_close.filter(|_| !unclosed).and_then(|i| lower.get(i..).and_then(|r| r.find('>')).map(|j| i + j + 1)).unwrap_or(html.len());
     let (head, rest) = html.split_at(start);
     let (rows, tail) = rest.split_at(end.saturating_sub(start).min(rest.len()));
     Cow::Owned(format!("{head}<table>{rows}</table>{tail}"))

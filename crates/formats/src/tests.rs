@@ -1429,6 +1429,10 @@ fn html_rows_without_a_table_read_as_a_table() {
     assert_eq!(tables(&format!("<p>x</p><TBODY>{rows}</TBODY><p>y</p>")), 1);
     assert_eq!(tables(&format!("<table>{rows}</table>")), 1);
     assert_eq!(tables("<td>a</td><td>b</td>"), 0);
+    // A last row left open still belongs to the table.
+    let open = crate::html::import("<tr><td>a</td></tr><tr><td>b</td>").unwrap();
+    assert_eq!(open.body.iter().filter(|b| b.as_table().is_some()).count(), 1);
+    assert!(!open.body.iter().filter_map(|b| b.as_para()).any(|p| p.text.contains('b')), "row b fell out of the table");
     // A `</track>` after the rows is not a row end: the text after the table stays after it.
     let doc = crate::html::import(&format!("{rows}<p>x<video><track src=a></track></video>after</p>")).unwrap();
     let table = doc.body.iter().position(|b| b.as_table().is_some()).unwrap();
