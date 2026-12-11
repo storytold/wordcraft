@@ -420,14 +420,29 @@ pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value 
     // A selected style may have been dropped when the dependency traversal hit MAX_COPY.
     // It must still appear in the report; otherwise the command claims success while
     // silently ignoring part of the user's selection.
+    let want_set: HashSet<String> = want.iter().cloned().collect();
     for id in ids.iter() {
-        if !want.iter().any(|w| w.as_str() == id.as_str()) {
+        if !want_set.contains(id.as_str()) {
             if let Some(st) = sheet.get(id.as_str()) {
                 skipped.push(st.name.clone());
             }
         }
     }
-    let want: HashSet<String> = want.into_iter().collect();
+    // Dependencies queued before the copy limit stopped the traversal were never copied
+    // either. Their base formatting would be cleared on resolution without any warning
+    // (#10125 review), so report them as skipped too.
+    let mut reported: HashSet<String> = HashSet::new();
+    for id in queue {
+        if want_set.contains(&id) || !reported.insert(id.clone()) {
+            continue;
+        }
+        if let Some(st) = sheet.get(&id)
+            && same_name_kind(doc, st).is_none()
+        {
+            skipped.push(st.name.clone());
+        }
+    }
+    let want = want_set;
     for st in sheet.styles.iter().filter(|st| want.contains(&st.id)) {
         let target = match same_name(doc, st) {
             Some(existing) => {

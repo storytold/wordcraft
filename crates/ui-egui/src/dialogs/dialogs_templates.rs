@@ -465,7 +465,10 @@ fn organizer_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
 fn skipped_message(result: &Result<Value, String>) -> Option<String> {
     let names = result.as_ref().ok()?.get("skipped")?.as_array()?
         .iter().filter_map(Value::as_str).collect::<Vec<_>>();
-    (!names.is_empty()).then(|| format!("Not exported: {}", names.join(", ")))
+    (!names.is_empty()).then(|| {
+        let styles = names.join(", ");
+        crate::i18n::fmt(tl!("Not exported: {styles}"), &[("styles", &styles)])
+    })
 }
 
 fn set_message(app: &mut WordApp, id: DialogId, result: Result<Value, String>) {
