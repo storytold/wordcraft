@@ -2676,6 +2676,54 @@ fn pasted_code_from_vscode_has_syntax_colors_and_no_character_shading() {
     assert!(p.runs.iter().any(|r| r.props.color == Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb(0x56, 0x9c, 0xd6)))));
 }
 
+/// A terminal's coloured copy on macOS keeps its colours (#5619). The pasteboard offers RTF in
+/// the shape macOS writes it (a `\cocoartf` header, an `\expandedcolortbl` beside `\colortbl`,
+/// `\cf`/`\cb` per run), and HTML whose colours sit in class rules of a `style` element. Both
+/// fixtures are written for this test.
+#[test]
+fn pasted_terminal_colours_from_macos_rtf_and_html_are_kept() {
+    use wordcraft_doc::{Rgb, TextColor};
+    let red = Some(TextColor::Rgb(Rgb(0xc8, 0x1e, 0x1e)));
+    let grey = Some(TextColor::Rgb(Rgb(0xe6, 0xe6, 0xe6)));
+    let green = Some(TextColor::Rgb(Rgb(0x28, 0xaa, 0x3c)));
+    let black = Some(Rgb(0, 0, 0));
+    let rtf = concat!(
+        "{\\rtf1\\ansi\\ansicpg1252\\cocoartf2867\n",
+        "\\cocoatextscaling0\\cocoaplatform0{\\fonttbl\\f0\\fnil\\fcharset0 Menlo-Regular;\\f1\\fnil\\fcharset0 Menlo-Bold;}\n",
+        "{\\colortbl;\\red255\\green255\\blue255;\\red200\\green30\\blue30;\\red0\\green0\\blue0;\\red40\\green170\\blue60;\\red230\\green230\\blue230;}\n",
+        "{\\*\\expandedcolortbl;;\\cssrgb\\c82000\\c20000\\c15000;\\csgray\\c0;\\cssrgb\\c18000\\c70000\\c30000;\\csgray\\c90000;}\n",
+        "\\deftab720\n\\pard\\pardeftab720\\partightenfactor0\n\n",
+        "\\f0\\fs24 \\cf2 \\cb3 \\expnd0\\expndtw0\\kerning0\nred on black\\cf5 \\cb3  grey\\\n",
+        "\\pard\\pardeftab720\\partightenfactor0\n\n\\f1\\b \\cf4 \\cb3 green bold\\\n}",
+    );
+    let mut s = s();
+    run(&mut s, "edit.paste", json!({"text": "red on black grey\ngreen bold", "rtf": rtf}));
+    assert!(text(&s).starts_with("red on black grey\ngreen bold"), "{}", text(&s));
+    assert_eq!(props_at(&s, 0).color, red, "\\cf picks the colour from the colour table");
+    assert_eq!(props_at(&s, 13).color, grey);
+    assert_eq!(props_at(&s, 0).shading, black, "\\cb is the run's background");
+    let second = s.doc.body.get(1).and_then(|b| b.as_para()).expect("second line");
+    let g = second.props_of_char(0);
+    assert_eq!((g.color, g.bold), (green, Some(true)));
+
+    let html = concat!(
+        "<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\">",
+        "<style type=\"text/css\">\n",
+        "p.p1 {margin: 0.0px 0.0px 0.0px 0.0px; font: 12.0px Menlo; color: #e6e6e6; background-color: #000000}\n",
+        "span.s1 {font-kerning: none; color: #c81e1e; background-color: #000000}\n",
+        "span.s2 {font-kerning: none; background-color: #000000}\n",
+        "</style></head><body>\n",
+        "<p class=\"p1\"><span class=\"s1\">red on black</span><span class=\"s2\"> grey</span></p>\n",
+        "</body></html>",
+    );
+    run(&mut s, "document.setText", json!({"text": ""}));
+    run(&mut s, "edit.paste", json!({"text": "red on black grey", "html": html, "rtf": rtf}));
+    assert_eq!(text(&s), "red on black grey");
+    assert_eq!(props_at(&s, 0).color, red, "a class rule's colour applies");
+    assert_eq!(props_at(&s, 13).color, grey, "the paragraph's colour reaches a span that names none");
+    assert_eq!(props_at(&s, 0).shading, black);
+}
+
 /// A multi-block paste keeps the first pasted paragraph's shading when the destination has its own properties (#6157).
 #[test]
 fn multi_block_paste_keeps_first_paragraph_shading() {
