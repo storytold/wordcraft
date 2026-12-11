@@ -137,6 +137,23 @@ fn clear_resets(para: &mut wordcraft_doc::Paragraph, a: usize, b: usize, mark: b
     Ok(())
 }
 
+/// Majority-vote reset list for one whole paragraph. A disjoint style-instance column can hold
+/// several whole paragraphs with different direct formatting; deciding from only the first one
+/// leaves bold/size/colour on the later instances (#10123 review).
+fn majority_resets(para: &wordcraft_doc::Paragraph, start: usize, mark: bool) -> Vec<fn(&mut CharProps)> {
+    let total = para.text.get(start..).map_or(0, |t| t.chars().count()).saturating_add(usize::from(mark));
+    let mut set = [0usize; RESETS.len()];
+    let runs = para.run_ranges().map(|(r, c)| (para.text.get(r.start.max(start)..r.end.max(start)).map_or(0, |t| t.chars().count()), c));
+    for (n, c) in runs.chain(std::iter::once((usize::from(mark), &para.mark))) {
+        for (count, (has, _)) in set.iter_mut().zip(RESETS.iter()) {
+            if has(c) {
+                *count = count.saturating_add(n);
+            }
+        }
+    }
+    set.iter().zip(RESETS.iter()).filter(|(count, _)| count.saturating_mul(2) >= total).map(|(_, (_, clear))| *clear).collect()
+}
+
 /// What applying a paragraph style does to direct character formatting, as observed in Word:
 /// - A caret, or a selection of a whole paragraph or of several paragraphs: the selection from its
 ///   start to the end of its first paragraph decides, the paragraph mark counted as one character
@@ -212,6 +229,22 @@ fn reset_direct_formatting(s: &mut Session) -> Result<(), CmdError> {
         for (story, path, from, to, _, mark) in selected {
             let para = s.doc.para_mut(story, &path)?;
             clear_resets(para, from, to, mark, &all)?;
+        }
+        return Ok(());
+    }
+    // A style-instance column can select several whole paragraphs whose direct formatting
+    // differs. The first paragraph's majority must not decide for all of them: compute the
+    // reset list per whole instance and clear only what that instance itself justifies.
+    if style_column && positions.len() > 1 && selected.iter().all(|(_, _, _, _, whole, _)| *whole) {
+        let mut per_para = Vec::new();
+        for (story, path, from, _, _, mark) in &selected {
+            let para = s.doc.para(*story, path).ok_or_else(|| CmdError::Failed("the selected paragraph is gone".into()))?;
+            let start = if a != b && a.story == *story && a.path == *path { para.clamp(*from) } else { 0 };
+            per_para.push((*story, path.clone(), *mark, majority_resets(para, start, *mark)));
+        }
+        for (story, path, mark, reset) in per_para {
+            let para = s.doc.para_mut(story, &path)?;
+            clear_resets(para, 0, para.len(), mark, &reset)?;
         }
         return Ok(());
     }
@@ -1707,6 +1740,27 @@ mod tests {
         assert_eq!(para.props.style.as_deref(), Some("Heading1"));
         assert_eq!(para.props.indent_left, None);
         assert_eq!(para.runs[0].props.style.as_deref(), Some("MyChar"));
+    }
+
+    #[test]
+    fn majority_reset_is_computed_for_each_whole_style_instance() {
+        // Two whole select-all instances with different direct formatting: the first is plain,
+        // the second is fully bold. Applying a paragraph style must clear the second one's bold
+        // even though the first paragraph's majority would keep it (#10123 review).
+        let mut s = Session::new(wordcraft_doc::Document::from_text("plain\nbold"));
+        for (i, len) in [(0, 5usize), (1, 4usize)] {
+            s.run("select.range", &json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": len}})).unwrap();
+            s.run("format.charStyle", &json!({"style": "Emphasis"})).unwrap();
+        }
+        s.run("select.range", &json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 4}})).unwrap();
+        s.run("format.bold", &json!({})).unwrap();
+        s.touch();
+
+        let picked = s.run("styles.selectAll", &json!({"style": "Emphasis"})).unwrap();
+        assert_eq!(picked["count"], json!(2), "{picked}");
+        s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+        let second = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap();
+        assert_ne!(second.props_of_char(0).bold, Some(true), "the bold second instance must be reset");
     }
 
     #[test]
