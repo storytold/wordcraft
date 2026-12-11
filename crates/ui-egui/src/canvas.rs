@@ -139,6 +139,9 @@ pub struct CanvasState {
     /// The ruler drag's gesture, from its first applied step to its commit or cancel.
     // PLAN: assumed `craft::behavior::GestureId` (the framework's `behavior::value::GestureId`).
     pub(crate) ruler_gesture: Option<craft::behavior::GestureId>,
+    /// The ruler's column (start, end) page x when a column gap drag began: the drag converts its positions with it to
+    /// its commit or cancel (`rulers::gap_step`).
+    pub(crate) gap_frame: Option<(f32, f32)>,
     /// The content control's open popup, until it closes.
     pub(crate) control_popup: Option<crate::content_controls::ControlPopup>,
     /// The SmartArt text typing run in progress.
@@ -449,6 +452,7 @@ impl Default for CanvasState {
             pending_comment_focus: None,
             context_request: None,
             ruler_gesture: None,
+            gap_frame: None,
             control_popup: None,
             table_dragging: false,
             table_resize: None,

@@ -130,22 +130,7 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
     if let Some(g) = output.ruler.gap
         && let Some(cg) = &cg
     {
-        match g.phase {
-            GesturePhase::Begin => settle(app, false),
-            GesturePhase::Cancel => settle(app, true),
-            phase => {
-                let from_text_start = to_page(g.position) - cg.origin;
-                let at = if cg.sect.rtl { cg.sect.text_width() - from_text_start } else { from_text_start };
-                if let Some(p) = super::column_ruler::column_drag(&cg.sect, g.index, g.edge.into(), at) {
-                    live(app, Some(GAP_GESTURE), |a| {
-                        let _ = a.run_keep_view("layout.columns", p);
-                    });
-                }
-                if phase == GesturePhase::Commit {
-                    settle(app, false);
-                }
-            }
-        }
+        gap_step(app, cg, GapStep { phase: g.phase, index: g.index, grip: g.edge.into(), position: g.position }, (col_x, col_end), rtl);
     }
 
     if let Some(d) = output.ruler.column
@@ -161,6 +146,47 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         let edge = bottoms.get(d.index).map(|(r, _)| Edge::Row(*r));
         if let (Some(edge), Some(at)) = (edge, at) {
             table_drag(app, layout, pi, BorderDrag { phase: d.phase, edge, at: Some(at), to: (at.0, d.position), mods: d.mods });
+        }
+    }
+}
+
+/// One step of a column gap drag as the ruler reports it: the gap, the edge, and the position the pointer gives the
+/// edge, points from the ruler's column start.
+struct GapStep {
+    phase: GesturePhase,
+    index: usize,
+    grip: super::column_ruler::GapGrip,
+    position: f32,
+}
+
+/// One step of a column gap drag shown in the ruler's `frame` (its column's start and end, page x). The ruler counts
+/// every step from where the edge stood at the press, in that press's frame, and a step can move the caret's column (the
+/// second column moves as the space before it widens), so the whole drag converts its positions with the frame it began
+/// in.
+fn gap_step(app: &mut WordApp, cg: &super::column_ruler::ColumnGaps, g: GapStep, frame: (f32, f32), rtl: bool) {
+    match g.phase {
+        GesturePhase::Begin => {
+            settle(app, false);
+            app.canvas.gap_frame = Some(frame);
+        }
+        GesturePhase::Cancel => {
+            settle(app, true);
+            app.canvas.gap_frame = None;
+        }
+        phase => {
+            let (col_x, col_end) = app.canvas.gap_frame.unwrap_or(frame);
+            let page_x = if rtl { col_end - g.position } else { col_x + g.position };
+            let from_text_start = page_x - cg.origin;
+            let at = if cg.sect.rtl { cg.sect.text_width() - from_text_start } else { from_text_start };
+            if let Some(p) = super::column_ruler::column_drag(&cg.sect, g.index, g.grip, at) {
+                live(app, Some(GAP_GESTURE), |a| {
+                    let _ = a.run_keep_view("layout.columns", p);
+                });
+            }
+            if phase == GesturePhase::Commit {
+                settle(app, false);
+                app.canvas.gap_frame = None;
+            }
         }
     }
 }
@@ -583,6 +609,42 @@ mod tests {
 
         let (col_x, w) = text_column(&app, &laid, pi, column_gaps(&app, &laid, pi).as_ref()).unwrap_or((body.x, body.w));
         assert!(col_x + w <= gap.0 + 0.5, "the markers' column {col_x}+{w} is the first, before {gap:?}");
+    }
+
+    /// #2196: with the caret in the second column the ruler counts from that column, which moves as a gap drag widens
+    /// the space before it; the release, at the pointer the last step had, keeps that step's spacing.
+    #[test]
+    fn a_gap_drag_from_the_second_column_releases_where_it_stood() {
+        use super::super::column_ruler::{GapGrip, column_gaps};
+        use wordcraft_doc::Document;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(Document::from_text("First\nSecond")), Default::default());
+        app.run("layout.columns", json!({ "count": 2, "space": 36.0 })).unwrap();
+        app.run("caret.docEnd", json!({})).unwrap();
+        app.run("layout.break", json!({ "kind": "column" })).unwrap();
+        let space = |app: &WordApp| app.session.doc.sections()[0].1.columns.space;
+        let frame = |app: &mut WordApp| {
+            let laid = app.session.layout();
+            let cg = column_gaps(app, &laid, 0).unwrap();
+            let (x, w) = text_column(app, &laid, 0, Some(&cg)).unwrap();
+            (cg, (x, x + w))
+        };
+
+        let (cg, begun) = frame(&mut app);
+        let gap = cg.gaps[0];
+        assert!(begun.0 >= gap.1 - 0.5, "the ruler counts from the second column: {begun:?} after {gap:?}");
+        // The second column's start edge, Alt-dragged 9 pt to the right: the space widens by 9 pt each side.
+        let to = gap.1 - begun.0 + 9.0;
+        let step = |phase| GapStep { phase, index: 0, grip: GapGrip::Start, position: to };
+        gap_step(&mut app, &cg, GapStep { position: gap.1 - begun.0, ..step(GesturePhase::Begin) }, begun, false);
+        gap_step(&mut app, &cg, step(GesturePhase::Update), begun, false);
+        let dragged = space(&app);
+        assert!((dragged - (36.0 + 18.0)).abs() < 0.01, "the drag widened the space: {dragged}");
+
+        let (cg, moved) = frame(&mut app);
+        assert!(moved.0 > begun.0, "the second column moved with the drag: {moved:?} from {begun:?}");
+        gap_step(&mut app, &cg, step(GesturePhase::Commit), moved, false);
+        assert!((space(&app) - dragged).abs() < 0.01, "the release kept the dragged space: {} after {dragged}", space(&app));
     }
 
     /// The (left, right) page x of the only space between the caret section's two columns on the first page.
