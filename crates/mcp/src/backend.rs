@@ -16,4 +16,9 @@ pub trait Backend {
     fn has_ui(&self) -> bool;
     /// Short human description ("headless", "connected to 127.0.0.1:7981").
     fn describe(&self) -> String;
+    /// The `agent_folders` tool's answer: `read_folder` and `write_folder`, each a path or `null`
+    /// (`craft::control::agents::folders_answer`).
+    fn agent_folders(&mut self) -> Result<Value, String> {
+        Err("this session has no agent folders".into())
+    }
 }

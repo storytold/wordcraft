@@ -155,3 +155,43 @@ fn round9_comments_role_boundary() {
         }
     }
 }
+
+/// Story classification requires a path from the package, including indirect paths.
+#[test]
+fn story_roles_require_package_reachability() {
+    for mode in ["direct", "transitive", "untyped", "orphan", "orphan_source", "nested_package_rels", "unknown"] {
+        let mut d = Doc::minimal();
+        let payload = format!(r#"<w:hdr {NS} xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMath/></w:hdr>"#);
+        if mode == "untyped" {
+            d.set("word/payload.xml", payload);
+        } else {
+            d.add_with_override("word/payload.xml", CT_HEADER, payload);
+        }
+        match mode {
+            "direct" => d.set_doc_rels(&rel("header", "payload.xml")),
+            "transitive" | "orphan_source" => {
+                d.set("word/bridge.xml", "<bridge/>");
+                d.set("word/_rels/bridge.xml.rels", rels_xml(&rel("header", "payload.xml")));
+                if mode == "transitive" {
+                    d.set_doc_rels(&rel("customXml", "bridge.xml"));
+                }
+            }
+            // Named like the package relationships but in a folder: no part owns it, and it is not the package's.
+            "nested_package_rels" => d.set("word/_rels/.rels", rels_xml(&rel("header", "payload.xml"))),
+            "unknown" => {
+                d.set("word/_rels/document.xml.rels", br#"<?xml version="1.0" encoding="unsupported-test-encoding"?><Relationships/>"#.to_vec())
+            }
+            _ => {}
+        }
+        let report = validate_bytes(&d.build());
+        if matches!(mode, "direct" | "transitive") {
+            assert!(findings(&report, "MATH-PLACEMENT") > 0, "{mode}: {report:?}");
+        } else {
+            assert_eq!(findings(&report, "MATH-PLACEMENT"), 0, "{mode}: unreferenced content must not supply story findings: {report:?}");
+        }
+        if mode == "unknown" {
+            assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+            assert!(report.coverage_notes.iter().any(|note| note.contains("story") && note.contains("reachability")), "{report:?}");
+        }
+    }
+}

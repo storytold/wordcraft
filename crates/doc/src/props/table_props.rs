@@ -300,10 +300,56 @@ pub struct CellProps {
     /// Tracked formatting change (`w:tcPrChange`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fmt_change: Option<Box<PropChange<CellProps>>>,
+    /// Tracked vertical merge or split of the cell (`w:cellMerge`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_change: Option<CellMergeChange>,
     /// A picture behind the cell's content (an ODF cell's `style:background-image`; Word has
     /// none).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub picture: Option<Box<CellPicture>>,
+}
+
+/// A tracked vertical merge or split of a table cell (ECMA-376 §17.13.5.3, `w:cellMerge`): the
+/// revision that made it, and the cell's vertical merge after it (`w:vMerge`) and before it
+/// (`w:vMergeOrig`). The table already shows the change. Word for Windows lists one with
+/// `w:vMerge` as merged cells and one without as split cells. Accepting or rejecting it drops
+/// only the record: the cells stay as they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CellMergeChange {
+    /// Index into `Document::revisions`.
+    pub rev: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub v_merge: Option<MergeMark>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub v_merge_orig: Option<MergeMark>,
+}
+
+/// A cell's vertical merge in a tracked merge or split (`ST_AnnotationVMerge`): it continues the
+/// merge from the cell above (`cont`) or starts one (`rest`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MergeMark {
+    Continue,
+    Restart,
+}
+
+impl MergeMark {
+    pub fn ooxml(self) -> &'static str {
+        match self {
+            MergeMark::Continue => "cont",
+            MergeMark::Restart => "rest",
+        }
+    }
+
+    /// The value for `s`, `None` for one the schema doesn't have.
+    pub fn from_ooxml(s: &str) -> Option<MergeMark> {
+        match s {
+            "cont" => Some(MergeMark::Continue),
+            "rest" => Some(MergeMark::Restart),
+            _ => None,
+        }
+    }
 }
 
 /// A cell's background picture: drawn at its own size where `align` puts it, tiled, or stretched

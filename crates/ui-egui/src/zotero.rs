@@ -211,8 +211,13 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
         }
         match r {
             Ok(o) => {
+                let first_err = o.errors.first().cloned();
                 app.zotero.last = Some(json!({"command": name, "completed": o.completed, "calls": o.calls, "errors": o.errors}));
-                app.status(if o.completed { tl!("Zotero: done") } else { tl!("Zotero: cancelled") });
+                if let Some(err) = first_err {
+                    app.status(format!("{}: {err}", tl!("Zotero")));
+                } else {
+                    app.status(if o.completed { tl!("Zotero: done") } else { tl!("Zotero: cancelled") });
+                }
             }
             Err(e) => {
                 app.zotero.last = Some(json!({"command": name, "error": e}));
@@ -385,5 +390,27 @@ mod tests {
         assert!(status["busy"].is_null(), "the refused connection ends the command");
         let last = status["last"].clone();
         assert!(last["error"].as_str().is_some_and(|e| !e.is_empty()), "{last}");
+    }
+
+    #[test]
+    fn failed_bridge_call_surfaces_error_in_status() {
+        let (addr, server) = fake_zotero(vec![
+            json!(["Application_getActiveDocument", [3]]),
+            json!(["Field_setText", [1, 999, "text", false]]),
+            json!(["Document_complete", [1]]),
+        ]);
+        let mut app = WordApp::new(Session::new(Document::from_text("Hello")), Services::default());
+        app.zotero.options.addr = addr;
+        let ctx = egui::Context::default();
+        app.run("ui.zotero.addEditBibliography", json!({})).unwrap();
+        pump(&mut app, &ctx, |a| a.zotero.busy.is_none());
+        server.join().unwrap();
+        let last = app.run("ui.zotero.status", json!({})).unwrap()["last"].clone();
+        assert_eq!(last["errors"].as_array().map(Vec::len), Some(1));
+        assert!(
+            app.status.as_ref().is_some_and(|s| s.text.contains("no field with id 999")),
+            "status was {:?}",
+            app.status.as_ref().map(|s| &s.text)
+        );
     }
 }

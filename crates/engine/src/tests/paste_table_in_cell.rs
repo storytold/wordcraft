@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use wordcraft_doc::edit::Fragment;
-use wordcraft_doc::{Block, Cell, Document, Paragraph, Path, Pos, StoryRef, Table, para_block};
+use wordcraft_doc::{Block, Cell, Document, InlineObject, Paragraph, Path, Pos, StoryRef, Table, para_block};
 
 use crate::cmd::table::cell_text;
 use crate::{Selection, Session};
@@ -31,7 +31,7 @@ fn dest(row: usize, col: usize) -> Session {
 }
 
 fn copy(s: &mut Session, t: Table) {
-    s.clipboard = Some(Fragment { blocks: vec![Block::Table(t)], ..Default::default() });
+    s.clipboard = Some(Fragment::new(vec![Block::Table(t)], Default::default(), Default::default()));
 }
 
 fn paste(s: &mut Session) {
@@ -103,6 +103,60 @@ fn plain_text_paste_still_replaces_a_cell_rectangle() {
     crate::cmd::table::extend_selection(&mut s, Pos::new(StoryRef::Body, Path(vec![0, 1, 1, 0]), 0));
     s.run("edit.paste", &json!({"text": "replacement"})).unwrap();
     assert_eq!(grid(t0(&s)), rows(&["replacement,,d13", ",,d23", "d31,d32,d33"]));
+}
+
+#[test]
+fn cells_with_an_inline_picture_overwrite_the_destination_and_adopt_its_media() {
+    let mut source = Document::new();
+    let picture = super::tiny_png();
+    let key = source.add_media(picture.clone(), "png");
+    let mut para = Paragraph::new();
+    para.insert_object(
+        0,
+        InlineObject::Image {
+            media: key.clone(),
+            w: 24.0,
+            h: 24.0,
+            alt: "A test picture".into(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        },
+        &Default::default(),
+    )
+    .unwrap();
+    let mut t = table("s", 1, 2);
+    t.rows[0].cells[0].blocks = vec![para_block(para)];
+    source.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+    let fragment = source.copy_table_cells(StoryRef::Body, &Path::top(0), (0, 0), (0, 1)).unwrap();
+
+    for selected in [false, true] {
+        let mut s = dest(0, 1);
+        if selected {
+            crate::cmd::table::extend_selection(&mut s, Pos::new(StoryRef::Body, Path(vec![0, 0, 2, 0]), 0));
+        }
+        let conflicting_bytes = vec![1, 2, 3];
+        s.doc.media.insert(key.clone(), Arc::new(conflicting_bytes.clone()));
+        let original_props = t0(&s).rows[0].cells[1].props.clone();
+        s.clipboard = Some(fragment.clone());
+
+        paste(&mut s);
+
+        let t = t0(&s);
+        assert!(!nested(t));
+        assert_eq!(t.rows[0].cells.len(), 3);
+        assert_eq!(t.rows[0].cells[1].props, original_props);
+        assert_eq!(cell_text(&t.rows[0].cells[0]), "d11");
+        assert_eq!(cell_text(&t.rows[0].cells[2]), "s12");
+        let image_para = t.rows[0].cells[1].blocks[0].as_para().unwrap();
+        let [InlineObject::Image { media, .. }] = image_para.objects.as_slice() else {
+            panic!("the first pasted cell should contain an inline picture");
+        };
+        assert_ne!(media, &key);
+        assert_eq!(s.doc.media[media].as_slice(), picture);
+        assert_eq!(s.doc.media[&key].as_slice(), conflicting_bytes);
+    }
 }
 
 #[test]
@@ -338,10 +392,11 @@ fn hostile_shapes_never_panic() {
 #[test]
 fn a_copied_table_with_empty_paragraphs_around_it_is_laid_over_the_cells_too() {
     let mut s = dest(1, 0);
-    s.clipboard = Some(Fragment {
-        blocks: vec![Block::Para(Paragraph::new()), Block::Table(table("s", 1, 3)), Block::Para(Paragraph::new())],
-        ..Default::default()
-    });
+    s.clipboard = Some(Fragment::new(
+        vec![Block::Para(Paragraph::new()), Block::Table(table("s", 1, 3)), Block::Para(Paragraph::new())],
+        Default::default(),
+        Default::default(),
+    ));
     paste(&mut s);
     assert_eq!(grid(t0(&s)), rows(&["d11,d12,d13", "s11,s12,s13", "d21,d22,d23", "d31,d32,d33"]));
 }
@@ -529,4 +584,116 @@ fn an_overwrite_inside_a_spanning_row_control_preserves_the_row() {
     assert!(cell.blocks.iter().any(|block| block.as_table().is_some()));
     assert_eq!(table.rows[0].controls.open[0].lock, ControlLock::SdtContentLocked);
     assert_eq!(table.rows[2].controls.close, 1);
+}
+
+/// #10266: pasted cells keep the copied cells' formatting (shading, borders, margins, vertical
+/// alignment, text direction), as Word's default Paste does, and the destination's widths.
+#[test]
+fn pasted_cells_keep_the_copied_cells_formatting_and_the_destinations_widths() {
+    use wordcraft_doc::props::{Border, BorderStyle, Borders, CellProps, Rgb, TextDirection, VAlign};
+
+    let format = |p: &CellProps| (p.shading, p.borders, p.valign, p.margins, p.text_direction);
+    let mut source = table("s", 3, 3);
+    for (r, row) in source.rows.iter_mut().enumerate() {
+        for (c, cell) in row.cells.iter_mut().enumerate() {
+            cell.props.shading = Some(Rgb(200, 10 * r as u8, 10 * c as u8));
+            cell.props.borders = Some(Borders::all(Border { style: BorderStyle::Double, width: 1.5, color: Some(Rgb(0, 0, 255)), space: 0.0 }));
+            cell.props.valign = Some(VAlign::Bottom);
+            cell.props.margins = Some([3.0, 9.0, 3.0, 9.0]);
+            cell.props.text_direction = TextDirection::Down;
+            cell.props.width = Some(40.0);
+        }
+    }
+    // Caret in the first column: rows inserted; further right: cells overwritten (and added);
+    // with selected cells: overwritten from their top-left.
+    for (row, col, selected, first_row) in [(1, 0, false, 1), (1, 1, false, 1), (0, 1, true, 0)] {
+        let mut s = dest(row, col);
+        let mut d = table("d", 3, 3);
+        for cell in d.rows.iter_mut().flat_map(|r| &mut r.cells) {
+            cell.props.shading = Some(Rgb(0, 128, 0));
+            cell.props.valign = Some(VAlign::Center);
+        }
+        s.doc.body[0] = Arc::new(Block::Table(d));
+        let dest_width = t0(&s).rows[0].cells[0].props.width;
+        if selected {
+            crate::cmd::table::extend_selection(&mut s, Pos::new(StoryRef::Body, Path(vec![0, 1, 2, 0]), 0));
+        }
+        copy(&mut s, source.clone());
+        paste(&mut s);
+        let t = t0(&s);
+        assert!(!nested(t), "caret ({row}, {col}), selected {selected}");
+        for (r, src_row) in source.rows.iter().enumerate() {
+            for (c, src_cell) in src_row.cells.iter().enumerate() {
+                let pasted = &t.rows[first_row + r].cells[col + c];
+                assert_eq!(cell_text(pasted), cell_text(src_cell));
+                assert_eq!(format(&pasted.props), format(&src_cell.props), "cell ({r}, {c}) keeps the copied formatting");
+                assert_ne!(pasted.props.shading, Some(Rgb(0, 128, 0)), "not the destination's shading");
+                assert_eq!(pasted.props.width, dest_width, "the cell fits the destination's column");
+                assert_ne!(pasted.props.width, src_cell.props.width);
+            }
+        }
+        // A destination cell the paste did not reach keeps its own formatting.
+        let untouched = &t.rows[0].cells[0];
+        assert_eq!((untouched.props.shading, untouched.props.valign), (Some(Rgb(0, 128, 0)), Some(VAlign::Center)));
+        assert_ne!(untouched.props.shading, source.rows[0].cells[0].props.shading);
+    }
+}
+
+#[test]
+fn merge_formatting_keeps_destination_cell_formatting_when_overwriting_or_inserting_rows() {
+    use wordcraft_doc::CharProps;
+    use wordcraft_doc::props::{Align, Border, BorderStyle, Borders, CellProps, Rgb, VAlign};
+
+    let formatting = |p: &CellProps| (p.shading, p.borders, p.valign, p.margins);
+    for (col, source_cols) in [(0, 3), (1, 2)] {
+        let mut source = table("s", 2, source_cols);
+        for cell in source.rows.iter_mut().flat_map(|r| &mut r.cells) {
+            cell.props.shading = Some(Rgb(200, 30, 30));
+            cell.props.borders = Some(Borders::all(Border { style: BorderStyle::Double, width: 1.5, color: None, space: 0.0 }));
+            cell.props.valign = Some(VAlign::Bottom);
+            cell.props.margins = Some([3.0, 9.0, 3.0, 9.0]);
+            cell.props.width = Some(40.0);
+            let mut para = Paragraph::with_text(&cell_text(cell), CharProps { bold: Some(true), ..Default::default() });
+            para.props.align = Some(Align::Right);
+            cell.blocks = vec![para_block(para)];
+        }
+        let mut destination = table("d", 3, 3);
+        for (r, row) in destination.rows.iter_mut().enumerate() {
+            for (c, cell) in row.cells.iter_mut().enumerate() {
+                cell.props.shading = Some(Rgb(10 * r as u8, 128, 10 * c as u8));
+                cell.props.borders = Some(Borders::all(Border { style: BorderStyle::Single, width: 1.0, color: None, space: 0.0 }));
+                cell.props.valign = Some(VAlign::Center);
+                cell.props.margins = Some([2.0, 5.0, 2.0, 5.0]);
+                let mut para = Paragraph::with_text(&cell_text(cell), CharProps::default());
+                para.props.align = Some(Align::Center);
+                cell.blocks = vec![para_block(para)];
+            }
+        }
+        for command in ["edit.pasteMerge", "edit.paste"] {
+            let merge = command == "edit.pasteMerge";
+            let mut s = dest(1, col);
+            s.doc.body[0] = Arc::new(Block::Table(destination.clone()));
+            copy(&mut s, source.clone());
+            s.run(command, &json!({})).unwrap();
+
+            let t = t0(&s);
+            assert_eq!(t.rows.len(), if col == 0 { 5 } else { 3 });
+            for (r, row) in source.rows.iter().enumerate() {
+                for (c, source_cell) in row.cells.iter().enumerate() {
+                    let pasted = &t.rows[1 + r].cells[col + c];
+                    let template = &destination.rows[if col == 0 { 1 } else { 1 + r }].cells[col + c];
+                    let expected_format = if merge { &template.props } else { &source_cell.props };
+                    assert_eq!(cell_text(pasted), cell_text(source_cell));
+                    assert_eq!(formatting(&pasted.props), formatting(expected_format), "{command}, column {col}, cell ({r}, {c})");
+                    assert_eq!(pasted.props.width, template.props.width);
+                    let para = pasted.blocks[0].as_para().unwrap();
+                    assert_eq!(para.props.align, Some(if merge { Align::Center } else { Align::Right }));
+                    assert_eq!(para.runs[0].props.bold, Some(true), "pasted emphasis survives");
+                }
+            }
+            assert_eq!(t.rows[0], destination.rows[0]);
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(t0(&s), &destination, "one Undo restores the table after {command}");
+        }
+    }
 }

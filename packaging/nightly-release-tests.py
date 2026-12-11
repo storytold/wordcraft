@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local regression checks for WordCraft's supervised manual nightly workflows and v3 policy."""
+"""Local regression checks for WordCraft's automated and manual nightly workflows and v3 policy."""
 import copy
 import json
 from pathlib import Path
@@ -147,6 +147,8 @@ NIGHTLY_TRUST = {
 # Mirrors the storytold release-managers team (id 19837241) minus echelon-robot.
 # Update by PR, in the caller and the policy, when the team changes.
 RELEASE_MANAGERS = ["bflatastic", "dylanmtaylor", "echelon", "FredApps", "skylartaylor"]
+AUTOMATIC_SIGNER_ACTORS = ["github-actions[bot]"]
+NIGHTLY_SCHEDULE_CRON = "0 7 * * *"
 
 
 def producer_platforms(source):
@@ -222,7 +224,9 @@ class TrustedSourcePreparation(unittest.TestCase):
             producer_platforms(source.replace("      " + current + "\n", ""))
 
     def test_continuation_lines_of_any_scalar_form_reach_the_guard_checks(self):
-        for name, workflow in (("nightly.yml", "nightly.yml"), ("nightly-sign.yml", "nightly-sign.yml")):
+        for name, workflow in (("nightly.yml", "nightly.yml"),
+                               ("nightly-dispatch.yml", "nightly-dispatch.yml"),
+                               ("nightly-sign.yml", "nightly-sign.yml")):
             source = (ROOT / ".github/workflows" / workflow).read_text()
             expected = NightlyEnabledCallers.GUARDS[name]
             guard = re.search(r"(?m)^    if: >-\n(?:      [^\n]*\n)+", source)[0]
@@ -240,15 +244,21 @@ class TrustedSourcePreparation(unittest.TestCase):
         self.assertTrue(literal_off("${{ false }}"))
         self.assertTrue(literal_off("false && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"))
 
-    def test_no_nightly_schedule_is_registered(self):
-        for name, event in (("nightly.yml", "workflow_dispatch"),
-                            ("nightly-sign.yml", "workflow_dispatch")):
+    def test_nightly_triggers_and_schedule_match_review(self):
+        expected_triggers = {
+            "nightly.yml": ["  schedule:", "  workflow_dispatch:"],
+            "nightly-sign.yml": ["  workflow_dispatch:"],
+        }
+        for name, expected in expected_triggers.items():
             source = (ROOT / ".github/workflows" / name).read_text()
             events = source.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
             triggers = [line for line in events.splitlines() if line.startswith("  ")
                         and not line.startswith("   ") and line.strip() and not line.lstrip().startswith("#")]
             with self.subTest(workflow=name):
-                self.assertEqual(triggers, [f"  {event}:"], "schedule/activation needs explicit review")
+                self.assertEqual(triggers, expected, "schedule/activation needs explicit review")
+                if name == "nightly.yml":
+                    crons = re.findall(r"(?m)^    - cron: '([^']+)'$", events)
+                    self.assertEqual(crons, [NIGHTLY_SCHEDULE_CRON], "nightly cron must match reviewed cadence")
 
     def test_signer_serialization_contract_is_enforced(self):
         assert_nightly_serialization((ROOT / ".github/workflows/nightly-sign.yml").read_text())
@@ -358,12 +368,13 @@ class NightlyTrustAnchors(unittest.TestCase):
 
 
 class NightlyEnabledCallers(unittest.TestCase):
-    """Producer and signer run only in their exact context, for the reviewed manual actor."""
+    """Producer, dispatch and signer run only in their exact context, for the reviewed actors."""
 
     GUARDS = {
         "nightly.yml": "github.repository == 'storytold/wordcraft' && github.ref == 'refs/heads/main' && "
                        "github.ref_type == 'branch' && (github.event_name == 'schedule' || "
                        "github.event_name == 'workflow_dispatch')",
+        "nightly-dispatch.yml": "github.repository == 'storytold/wordcraft' && github.event_name == 'workflow_run'",
         "nightly-sign.yml": "github.repository == 'storytold/wordcraft' && github.event_name == 'workflow_dispatch' && "
                             "github.ref == 'refs/heads/nightly-signer' && github.ref_type == 'branch'",
     }
@@ -382,7 +393,8 @@ class NightlyEnabledCallers(unittest.TestCase):
         source = (ROOT / ".github/workflows/nightly.yml").read_text()
         policy = json.loads(INSTALLED_POLICY.read_text())
         self.assertEqual(reviewed_manual_actors(source, policy), RELEASE_MANAGERS)
-        self.assertEqual(policy["automatic_signer_actors"], [], "no automatic signer without a schedule")
+        self.assertEqual(policy["automatic_signer_actors"], AUTOMATIC_SIGNER_ACTORS,
+                         "automatic signer actor must be exactly the reviewed Actions bot")
 
     def test_an_actor_outside_the_release_managers_is_refused(self):
         source = (ROOT / ".github/workflows/nightly.yml").read_text()
@@ -812,19 +824,21 @@ def dispatch_triggers(source):
 
 
 class NightlyDispatchTransport(unittest.TestCase):
-    """The scheduled transport stays literally off and can only reach the signer branch."""
+    """The scheduled transport runs only for completed scheduled producer runs and can only reach the signer branch."""
 
     def setUp(self):
         self.source = (ROOT / ".github/workflows/nightly-dispatch.yml").read_text()
 
-    def test_every_dispatch_job_is_literal_off(self):
+    def test_dispatch_job_keeps_exact_context_guard(self):
         jobs = self.source.split("\njobs:\n", 1)[1]
         headers = re.findall(r"(?m)^  (?![\s#])[^\n]+", jobs)
         conditions = job_conditions(jobs)
-        self.assertTrue(headers)
-        self.assertEqual(len(conditions), len(headers), "every job needs a literal-off condition")
-        for _, expression in conditions:
-            self.assertTrue(literal_off(expression), "nightly activation requires reviewed test update")
+        self.assertEqual(headers, ["  dispatch:"])
+        self.assertEqual(len(conditions), 1)
+        indicator, expression = conditions[0]
+        self.assertEqual(indicator, ">-")
+        self.assertFalse(literal_off(expression), "scheduled dispatch transport must be enabled")
+        self.assertEqual(" ".join(expression.split()), NightlyEnabledCallers.GUARDS["nightly-dispatch.yml"])
 
     def test_only_a_completed_scheduled_producer_is_transported(self):
         self.assertEqual(re.findall(r"(?m)^    workflows: (.+)$", self.source),

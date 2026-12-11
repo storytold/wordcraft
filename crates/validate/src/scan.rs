@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::xml::XmlReader;
+use crate::xml::{AttrValue, XmlReader};
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, NamespaceResolver, QName, ResolveResult};
@@ -386,6 +386,18 @@ impl StoryFacts {
     }
 }
 
+/// Evidence basis for a deferred `DML-COORDINATE` Warning.
+#[derive(Clone, Copy)]
+pub(crate) enum DmlWarnEvidence {
+    /// Strict part, definitively unselected enclosing `mc:AlternateContent` branch, or
+    /// unresolved part profile alone (selection established or bare content).
+    ObservedContext,
+    /// Unresolved `AlternateContent` selection (in a non-Strict part with no definitively
+    /// unselected enclosing branch), unmeasured attribute, lexical class, entity encoding, or
+    /// out-of-schema-range integer.
+    Unmeasured,
+}
+
 /// The result of scanning one XML or `.rels` part.
 pub(crate) struct PartScan {
     pub malformed: Option<String>,
@@ -426,6 +438,10 @@ pub(crate) struct PartScan {
     pub fact_capped: bool,
     /// The per-part reference budget dropped at least one `r:id`/`r:embed`/`r:link`.
     pub refs_capped: bool,
+    /// Deferred `DML-COORDINATE` warning `(evidence, message)` pairs collected during this part
+    /// scan, bounded so Warnings can be flushed after all XML parts without crowding out measured
+    /// Errors.
+    pub dml_coordinate_warnings: Vec<(DmlWarnEvidence, String)>,
     /// All XML events and story facts were examined; absence joins may use this part.
     pub facts_complete: bool,
     /// XML events completed independently of individual fact/reference allocation caps.
@@ -450,6 +466,10 @@ impl ElemId<'_> {
     /// Whether this element belongs to the drawing namespace (`wp:`).
     fn wp(&self) -> bool {
         self.local_w(NS_WP)
+    }
+    /// Whether this element belongs to the DrawingML main namespace (`a:`).
+    fn a(&self) -> bool {
+        matches!(self.ns, Some(ns) if ns == NS_A.as_bytes() || ns == b"http://purl.oclc.org/ooxml/drawingml/main")
     }
     /// Whether this element belongs to the Office Math namespace (`m:`).
     fn m(&self) -> bool {
@@ -679,6 +699,10 @@ struct Frame {
     /// A `w:customXml` frame: likewise a prohibited direct parent only at block,
     /// cell, or row level — a run-level `customXml` inside a paragraph is not.
     is_custom_xml: bool,
+    /// This element is within an `a:custGeom` subtree.
+    in_custom_geometry: bool,
+    /// Distinguishes `a:CT_Path2D` from the gradient-fill `a:path` variant.
+    is_path_lst: bool,
     tc_has_block: bool,
     /// A block of known kind (or a skipped `AlternateContent`) was seen directly in this cell.
     tc_known_block: bool,
@@ -691,9 +715,9 @@ struct Frame {
     /// This frame is an `mc:AlternateContent` element.
     alt: bool,
     /// For an `mc:Choice` / `mc:Fallback` frame that assigned the
-    /// enclosing block's current branch: the branch value to restore
-    /// when this frame closes.
-    alt_branch_prev: Option<u32>,
+    /// enclosing block's current branch: the `(branch, in_selected_branch, in_pending_fallback)`
+    /// tuple to restore when this frame closes.
+    alt_branch_prev: Option<(u32, bool, bool)>,
     /// The element was opened inside a skipped `mc:AlternateContent` subtree, so its closing event
     /// must not touch the frame counters or report structural findings.
     suppressed: bool,
@@ -735,6 +759,8 @@ struct State {
     wrapper_depth: i64,
     fld_depth: i64,
     fld_extra_end: usize,
+    /// A noncanonical spelling makes field balance unreliable for this story (#8850).
+    fld_noncanonical: bool,
     fld_state_unknown: bool,
     move_from_start: BTreeSet<DecimalId>,
     move_from_end: BTreeSet<DecimalId>,
@@ -768,6 +794,11 @@ struct State {
     alt_depth: usize,
     /// One coverage note per part that contains `mc:AlternateContent`.
     alt_noted: bool,
+    /// Total deferred measured fractional `DML-COORDINATE` findings currently buffered across open
+    /// leading-`mc:Fallback` frames in `alt_stack`, capped at `findings_per_rule + 1`.
+    pending_dml_total: usize,
+    /// Profile of this part's root element namespace (Transitional, Strict, or Unresolved).
+    part_profile: PartProfile,
     /// The per-category fact budget, copied from [`crate::Limits`].
     fact_cap: usize,
     /// A fact budget was exhausted; no further facts are collected.
@@ -863,10 +894,16 @@ pub(crate) fn decoded_prefix(bytes: &[u8]) -> Option<Cow<'_, str>> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExternalIdSyntax {
+    System,
+    Public,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DoctypeForm {
     InternalEntity,
     InternalAttlist,
-    ExternalOnly,
+    ExternalOnly(ExternalIdSyntax),
     Other,
 }
 
@@ -904,28 +941,28 @@ fn doctype_form(decl: &str) -> DoctypeForm {
     let tail = decl[root_end..].trim_start_matches(xml_space);
     if let Some(subset) = tail.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         internal_subset_form(subset)
-    } else if external_id_only(tail) {
-        DoctypeForm::ExternalOnly
+    } else if let Some(syntax) = external_id_only(tail) {
+        DoctypeForm::ExternalOnly(syntax)
     } else {
         DoctypeForm::Other
     }
 }
 
-fn external_id_only(tail: &str) -> bool {
-    let Some((keyword, literals)) = tail.split_once(xml_space) else { return false };
+fn external_id_only(tail: &str) -> Option<ExternalIdSyntax> {
+    let (keyword, literals) = tail.split_once(xml_space)?;
     let literals = literals.trim_start_matches(xml_space);
-    let system_literal = match keyword {
-        "SYSTEM" => literals,
+    let (syntax, system_literal) = match keyword {
+        "SYSTEM" => (ExternalIdSyntax::System, literals),
         "PUBLIC" => {
-            let Some((_, rest)) = split_quoted_literal(literals) else { return false };
+            let (_, rest) = split_quoted_literal(literals)?;
             if !rest.starts_with(xml_space) {
-                return false;
+                return None;
             }
-            rest.trim_start_matches(xml_space)
+            (ExternalIdSyntax::Public, rest.trim_start_matches(xml_space))
         }
-        _ => return false,
+        _ => return None,
     };
-    split_quoted_literal(system_literal).is_some_and(|(_, rest)| rest.trim_matches(xml_space).is_empty())
+    split_quoted_literal(system_literal).is_some_and(|(_, rest)| rest.trim_matches(xml_space).is_empty()).then_some(syntax)
 }
 
 /// Recognize the measured forms from top-level declarations, skipping comments and PIs.
@@ -1049,7 +1086,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.alt_stack*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*9";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1080,6 +1117,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         note_loss: 0,
         fact_capped: false,
         refs_capped: false,
+        dml_coordinate_warnings: Vec::new(),
         facts_complete: false,
         syntax_complete: false,
     };
@@ -1091,10 +1129,10 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     let mut entity_decls = BTreeMap::new();
     let mut entity_status = HashMap::new();
     let mut entity_work = acc.limits.events;
-    let mut entity_notes = (false, false);
     // A relationships part's entity-wrapped content is examined by the relationship walk, which reads the
     // expansion (`package::load_rels`); the markup it delivers is not unexamined here.
     let rels_content_modelled = part.to_ascii_lowercase().ends_with(".rels") && expand_content_entities(text).is_some();
+    let mut entity_refs = EntityRefNotes { unresolved_subset: false, unchecked_replacement: false, rels_content_modelled };
     loop {
         if events >= acc.limits.events {
             acc.note(format!("{part} has more than {} XML events; the rest of the part was not checked", acc.limits.events));
@@ -1110,7 +1148,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             }
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
-                if state.frames.is_empty() {
+                let is_root = state.frames.is_empty();
+                if is_root {
                     if root_count >= 1 {
                         out.malformed = Some("more than one document element".to_string());
                         break;
@@ -1133,11 +1172,13 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 let decls = declarations(&attrs);
                 state.declared.push(decls);
                 note_unresolved_element(&mut state, &mut id, &[]);
+                record_root_profile(&mut state, is_root, &id);
                 let is_alt = enter_alt(&mut state, &id, part, acc);
-                let branch_prev = assign_alt_branch(&mut state, &id);
+                let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &[]);
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
+                check_dml_coordinates(&mut state, &id, &attrs, part, &mut out, acc);
                 if !was_suppressed {
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
@@ -1155,11 +1196,18 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
                 }
-                let frame = Frame { alt: is_alt, suppressed: was_suppressed, alt_branch_prev: branch_prev, ..frame_for(&id) };
+                let frame = Frame {
+                    alt: is_alt,
+                    suppressed: was_suppressed,
+                    alt_branch_prev: branch_prev,
+                    in_custom_geometry: in_custom_geometry(&state, &id),
+                    ..frame_for(&id)
+                };
                 state.frames.push(frame);
             }
             Ok(Event::Empty(e)) => {
-                if state.frames.is_empty() {
+                let is_root = state.frames.is_empty();
+                if is_root {
                     if root_count >= 1 {
                         out.malformed = Some("more than one document element".to_string());
                         break;
@@ -1175,11 +1223,13 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 let was_suppressed = state.alt_depth > 0;
                 let decls = declarations(&attrs);
                 note_unresolved_element(&mut state, &mut id, &decls);
+                record_root_profile(&mut state, is_root, &id);
                 let is_alt = enter_alt(&mut state, &id, part, acc);
-                let branch_prev = assign_alt_branch(&mut state, &id);
+                let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &decls);
                 push_unknown_prefix(&mut out, &state.declared, &decls, id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
+                check_dml_coordinates(&mut state, &id, &attrs, part, &mut out, acc);
                 if !was_suppressed {
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
@@ -1197,8 +1247,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
                 }
                 if is_alt {
-                    state.alt_depth = state.alt_depth.saturating_sub(1);
-                    state.alt_stack.pop();
+                    exit_alt(&mut state, part, &mut out, acc);
                 }
                 // An empty branch element opens and closes at once:
                 // restore the block's previous branch value.
@@ -1208,8 +1257,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 state.declared.pop();
                 if let Some(f) = state.frames.pop() {
                     if f.alt {
-                        state.alt_depth = state.alt_depth.saturating_sub(1);
-                        state.alt_stack.pop();
+                        exit_alt(&mut state, part, &mut out, acc);
                     }
                     // A closing branch element restores the block's
                     // previous branch value (branch membership is
@@ -1249,11 +1297,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 } else {
                     None
                 };
-                if handle_general_ref_event(part, outside_err, &mut entity_notes, &mut state.fld_state_unknown, &mut out, acc, |acc| {
-                    match scan_general_ref(part, e.as_ref(), complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc) {
-                        GeneralRefOutcome::UncheckedReplacement if rels_content_modelled => GeneralRefOutcome::Ok,
-                        outcome => outcome,
-                    }
+                if handle_general_ref_event(part, outside_err, &mut entity_refs, &mut state, &mut out, acc, |acc| {
+                    scan_general_ref(part, e.as_ref(), complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
                 }) {
                     break;
                 }
@@ -1266,6 +1311,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         }
         buf.clear();
     }
+    flush_unclosed_pending_dml(&mut state, &mut out, acc.limits.findings_per_rule);
     if out.malformed.is_none() && !budget_stopped {
         if !state.frames.is_empty() {
             out.malformed = Some("unclosed element at end of part".to_string());
@@ -1281,9 +1327,14 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     // that would have reported something marks the run INCOMPLETE below (the malformed part itself
     // is Warning-only by calibration).
     let skipped_content = state.alt_noted;
-    let scan_complete = out.malformed.is_none() && !budget_stopped && !state.fact_capped && !state.refs_capped && !skipped_content && !entity_notes.1;
+    let scan_complete = out.malformed.is_none()
+        && !budget_stopped
+        && !state.fact_capped
+        && !state.refs_capped
+        && !skipped_content
+        && !entity_refs.unchecked_replacement;
     out.facts_complete = scan_complete;
-    out.syntax_complete = out.malformed.is_none() && !budget_stopped && !entity_notes.1;
+    out.syntax_complete = out.malformed.is_none() && !budget_stopped && !entity_refs.unchecked_replacement;
     if !out.syntax_complete || role.conflicting() {
         state.facts.invalidate("XML source or role incomplete");
     } else if skipped_content {
@@ -1316,12 +1367,20 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     out
 }
 
+/// Entity-reference note flags for one part's scan, plus whether the relationships walk reads the
+/// part's entity expansion for coverage.
+struct EntityRefNotes {
+    unresolved_subset: bool,
+    unchecked_replacement: bool,
+    rels_content_modelled: bool,
+}
+
 /// Apply entity reference validation and update malformed/incomplete status; returns `true` to stop scanning.
 fn handle_general_ref_event(
     part: &str,
     outside_err: Option<&'static str>,
-    entity_notes: &mut (bool, bool),
-    fld_state_unknown: &mut bool,
+    entity_refs: &mut EntityRefNotes,
+    state: &mut State,
     out: &mut PartScan,
     acc: &mut Acc,
     resolve: impl FnOnce(&mut Acc) -> GeneralRefOutcome,
@@ -1330,31 +1389,63 @@ fn handle_general_ref_event(
         out.malformed = Some(msg.to_string());
         return true;
     }
-    match resolve(acc) {
+    let mut outcome = resolve(acc);
+    if entity_refs.rels_content_modelled && matches!(outcome, GeneralRefOutcome::UncheckedReplacement) {
+        // A relationships part reads the entity's expansion for coverage, but its walk does not
+        // evaluate mc: branch selection, so the unexamined replacement still leaves the enclosing
+        // AlternateContent block's selection unresolved.
+        mark_alt_selection_unresolved_for_entity(state);
+        outcome = GeneralRefOutcome::Ok;
+    }
+    match outcome {
         GeneralRefOutcome::Ok => false,
         GeneralRefOutcome::Malformed(msg) => {
             out.malformed = Some(msg);
             true
         }
         GeneralRefOutcome::UnresolvedSubset => {
-            if !entity_notes.0 {
+            if !entity_refs.unresolved_subset {
                 acc.note(format!(
                     "{part} uses a named entity reference with an unresolvable DOCTYPE subset; entity declarations could not be verified"
                 ));
                 acc.set_incomplete();
-                entity_notes.0 = true;
+                entity_refs.unresolved_subset = true;
             }
+            mark_alt_selection_unresolved_for_entity(state);
             false
         }
         GeneralRefOutcome::UncheckedReplacement => {
-            if !entity_notes.1 {
+            if !entity_refs.unchecked_replacement {
                 acc.note(format!("{part} uses a named entity reference whose replacement text contains markup or references and was not expanded"));
                 acc.set_incomplete();
-                entity_notes.1 = true;
+                entity_refs.unchecked_replacement = true;
             }
-            *fld_state_unknown = true;
+            state.fld_state_unknown = true;
+            mark_alt_selection_unresolved_for_entity(state);
             false
         }
+    }
+}
+
+/// Mark the immediately enclosing `mc:AlternateContent` block's selection unresolved when an
+/// unexamined named entity reference occurs as a direct child (its unexpanded replacement text
+/// could hold an `mc:Choice` or `mc:Fallback` branch). Forward-only: never reaches back to an
+/// earlier established selected `Choice`, and never affects outer blocks for which the entity is
+/// not a direct child.
+fn mark_alt_selection_unresolved_for_entity(state: &mut State) {
+    observation_contract! {
+        rules: "DML-COORDINATE";
+        collections: "field.alt_stack*1,field.frames*1";
+        scope: "direct-child unexamined entity reference in an open mc:AlternateContent block";
+        loss: "XML event/depth budget";
+        fallback: "mark the immediately enclosing AlternateContent block's selection unresolved from this point forward when selection is not yet established; leave earlier established Choices, enclosing blocks for which the entity is not a direct child, and entities outside AlternateContent unaffected";
+        package_loss: "independent";
+    }
+    if state.frames.last().is_some_and(|f| f.alt)
+        && let Some(ctx) = state.alt_stack.last_mut()
+        && !ctx.selected_seen
+    {
+        ctx.selection_unresolved = true;
     }
 }
 
@@ -1366,15 +1457,17 @@ fn note_scan_incomplete(part: &str, state: &State, out: &PartScan, scan_complete
         // No INCOMPLETE is marked by a malformed part itself, but here a completion-dependent
         // pairing check could not run and would have reported something: the run could not examine
         // everything a finding depends on. Name the part and the check that could not complete.
-        acc.note(format!("{part} ends before its field/move/bookmark pairing checks could complete; they were not run"));
+        acc.note(format!("{part} ends before its field/move/bookmark/comment pairing checks could complete; they were not run"));
         acc.set_incomplete();
     } else if skipped_content && completion_dependent_pending(state) {
-        acc.note(format!("{part} has open field/move/bookmark ranges across skipped mc:AlternateContent; pairing checks were not run"));
+        acc.note(format!(
+            "{part} contains an element treated as mc:AlternateContent (mc:AlternateContent or AlternateContent of unresolved namespace) whose contents are not scanned for pairing, and has pending field/move/bookmark/comment pairing; completion-dependent pairing checks were not run"
+        ));
         acc.set_incomplete();
     }
     if unresolved_pairing_pending(state) {
         acc.note(format!(
-            "{part} has field/move/bookmark ranges that depend on elements whose namespace is not resolved; those pairing checks were not run"
+            "{part} has field/move/bookmark/comment ranges that depend on elements whose namespace is not resolved; those pairing checks were not run"
         ));
         acc.set_incomplete();
     }
@@ -1431,7 +1524,7 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
 fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.alt_stack*1,field.frames*1";
+        collections: "field.alt_stack*1,field.frames*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1440,11 +1533,23 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
 
     // An `AlternateContent` of unresolved namespace may be the markup-compatibility one: it is treated as that,
     // so its branches are skipped exactly as the literal spelling's are (nothing in them is established).
-    let is_alt = id.local == "AlternateContent" && (id.ns == Some(NS_MC.as_bytes()) || id.unresolved);
+    let is_mc = id.ns == Some(NS_MC.as_bytes());
+    let is_alt = id.local == "AlternateContent" && (is_mc || id.unresolved);
     if is_alt {
         state.alt_depth += 1;
         state.alt_seq += 1;
-        state.alt_stack.push(AltCtx { seq: state.alt_seq, branch: 0 });
+        state.alt_stack.push(AltCtx {
+            seq: state.alt_seq,
+            branch: 0,
+            is_mc,
+            choice_seen: false,
+            fallback_seen: false,
+            selected_seen: false,
+            selection_unresolved: !is_mc,
+            in_selected_branch: false,
+            in_pending_fallback: false,
+            pending_dml_findings: Vec::new(),
+        });
         if !state.alt_noted {
             acc.note(format!("{part} contains mc:AlternateContent; its contents were skipped"));
             state.alt_noted = true;
@@ -1459,6 +1564,82 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
         }
     }
     is_alt
+}
+
+/// Close the innermost `mc:AlternateContent` block and resolve any measured fractional
+/// `DML-COORDINATE` findings buffered inside a leading `mc:Fallback`.
+///
+/// An otherwise-selected block (closed with exactly one resolved `mc:Fallback`, no `Choice`, no
+/// unresolved branch, no second resolved `mc:Fallback`, and no direct-child entity reference with
+/// unexamined replacement markup) hands its findings to the nearest pending outer block if one
+/// exists, or emits them as selected otherwise; any other closing state downgrades them to
+/// `Warning` / `MsDocumented`.
+fn exit_alt(state: &mut State, part: &str, out: &mut PartScan, acc: &mut Acc) {
+    observation_contract! {
+        rules: "DML-COORDINATE";
+        collections: "field.alt_stack*2,field.dml_coordinate_warnings*4,field.pending_dml_findings*7";
+        scope: "leading mc:Fallback geometry grading resolved at mc:AlternateContent close";
+        loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
+        fallback: "Error requires selection proven at block close: grade a leading mc:Fallback (no selection established and selection not yet determinable at that position) as selected only when the AlternateContent closes containing exactly one resolved Fallback, no Choice, no unresolved branch, no second resolved Fallback, and no direct-child entity reference with unexamined replacement markup (when nested inside another pending leading Fallback, an otherwise-selected inner block hands its findings to the nearest pending outer block, which determines the final grade); otherwise (by deliberate consequence of the deferral rule: a leading Fallback followed by any Choice, a second resolved Fallback, an unresolved branch, or a direct-child entity reference with unexamined replacement markup) grade Warning with MsDocumented evidence in a non-Strict part with no definitively unselected enclosing branch (Strict parts and definitively unselected enclosing branches already graded Warning with Observed evidence at encounter)";
+        package_loss: "independent";
+    }
+    state.alt_depth = state.alt_depth.saturating_sub(1);
+    let Some(closed) = state.alt_stack.pop() else {
+        return;
+    };
+    if closed.pending_dml_findings.is_empty() {
+        return;
+    }
+    if !closed.choice_seen && !closed.selection_unresolved {
+        if let Some(outer) = state.alt_stack.iter_mut().rev().find(|ctx| ctx.in_pending_fallback) {
+            outer.pending_dml_findings.extend(closed.pending_dml_findings);
+            return;
+        }
+        state.pending_dml_total = state.pending_dml_total.saturating_sub(closed.pending_dml_findings.len());
+        for msg in closed.pending_dml_findings {
+            match state.part_profile {
+                PartProfile::Transitional => acc.add_dml_coordinate_error(part.to_string(), msg),
+                PartProfile::Unresolved | PartProfile::Strict => {
+                    if out.dml_coordinate_warnings.len() <= acc.limits.findings_per_rule {
+                        out.dml_coordinate_warnings.push((DmlWarnEvidence::ObservedContext, msg));
+                    }
+                }
+            }
+        }
+    } else {
+        state.pending_dml_total = state.pending_dml_total.saturating_sub(closed.pending_dml_findings.len());
+        for msg in closed.pending_dml_findings {
+            if out.dml_coordinate_warnings.len() <= acc.limits.findings_per_rule {
+                out.dml_coordinate_warnings.push((DmlWarnEvidence::Unmeasured, msg));
+            }
+        }
+    }
+}
+
+/// Flush any measured fractional `DML-COORDINATE` findings buffered inside unclosed leading
+/// `mc:Fallback` blocks (malformed XML or scan budget stop) as `Warning` / `MsDocumented`:
+/// because `Error` requires selection proven at block close (a closed block containing exactly
+/// one resolved `mc:Fallback`, no `Choice`, no unresolved branch, no second resolved
+/// `mc:Fallback`, and no direct-child entity reference with unexamined replacement markup), an
+/// unclosed block or scan budget stop leaves selection unproven, so deferred findings emit no
+/// `Error` (while the package verdict may be `Incomplete` from the budget stop itself).
+fn flush_unclosed_pending_dml(state: &mut State, out: &mut PartScan, cap: usize) {
+    observation_contract! {
+        rules: "DML-COORDINATE";
+        collections: "field.alt_stack*1,field.dml_coordinate_warnings*2,field.pending_dml_findings*2";
+        scope: "unclosed leading mc:Fallback geometry findings at scan exit";
+        loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
+        fallback: "deliberate consequence of requiring selection proven at block close: for an unclosed block or a scan budget stop before the block closes, selection is unproven so deferred leading-Fallback findings emit no Error and flush as Warning with MsDocumented evidence in a non-Strict part with no definitively unselected enclosing branch (Strict parts and definitively unselected enclosing branches already graded Warning with Observed evidence at encounter; the package verdict may be Incomplete from the stop itself)";
+        package_loss: "independent";
+    }
+    for ctx in state.alt_stack.drain(..) {
+        state.pending_dml_total = state.pending_dml_total.saturating_sub(ctx.pending_dml_findings.len());
+        for msg in ctx.pending_dml_findings {
+            if out.dml_coordinate_warnings.len() <= cap {
+                out.dml_coordinate_warnings.push((DmlWarnEvidence::Unmeasured, msg));
+            }
+        }
+    }
 }
 
 /// Construct a stack frame for the element indicating whether it is a table cell, deletion, or revision wrapper.
@@ -1497,6 +1678,8 @@ fn frame_for(id: &ElemId) -> Frame {
         },
         is_sdt_content: w && local == "sdtContent",
         is_custom_xml: w && local == "customXml",
+        in_custom_geometry: false,
+        is_path_lst: id.a() && local == "pathLst",
         tc_has_block: false,
         tc_known_block: false,
         tc_unresolved_candidate: false,
@@ -1527,10 +1710,10 @@ fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mu
         return;
     }
     if f.tc_has_block && f.tc_last_block == Some(TcEnd::Other) {
-        acc.add("STRUCT-END-P", Some(part.to_string()), format!("w:tc in {part} does not end with a paragraph"));
+        acc.add(&crate::STRUCT_END_P, Some(part.to_string()), format!("w:tc in {part} does not end with a paragraph"));
     }
     if !f.tc_has_block {
-        acc.add("STRUCT-TC-NO-P", Some(part.to_string()), format!("w:tc in {part} has no block-level content"));
+        acc.add(&crate::STRUCT_TC_NO_P, Some(part.to_string()), format!("w:tc in {part} has no block-level content"));
     }
     // A cell whose only block-level candidate is an element of unresolved namespace was not judged.
     if f.tc_unresolved_candidate && !f.tc_known_block {
@@ -1711,34 +1894,42 @@ fn check_math_placement(state: &mut State, id: &ElemId, role: PartRole, part: &s
     match id.local.as_str() {
         "oMath" => {
             if in_omath {
-                acc.add("MATH-PLACEMENT", Some(part.to_string()), format!("m:oMath in {part} is nested inside another m:oMath"));
+                acc.add(&crate::MATH_PLACEMENT, Some(part.to_string()), format!("m:oMath in {part} is nested inside another m:oMath"));
             }
             if !in_p {
                 if unresolved(U_P) {
                     undecided = true;
                 } else {
-                    acc.add("MATH-PLACEMENT", Some(part.to_string()), format!("m:oMath in {part} occurs outside any w:p"));
+                    acc.add(&crate::MATH_PLACEMENT, Some(part.to_string()), format!("m:oMath in {part} occurs outside any w:p"));
                 }
             }
             if let Some(parent) = prohibited_parent(state) {
-                acc.add("MATH-PLACEMENT", Some(part.to_string()), format!("m:oMath in {part} is a direct child of w:{parent}"));
+                acc.add_graded(
+                    &crate::MATH_PLACEMENT_PROHIBITED_PARENT,
+                    Some(part.to_string()),
+                    format!("m:oMath in {part} is a direct child of w:{parent}"),
+                );
             } else if wrapper_block_level_undecided(state) {
                 undecided = true;
             }
         }
         "oMathPara" => {
             if in_math {
-                acc.add("MATH-PLACEMENT", Some(part.to_string()), format!("m:oMathPara in {part} is a descendant of a math element"));
+                acc.add(&crate::MATH_PLACEMENT, Some(part.to_string()), format!("m:oMathPara in {part} is a descendant of a math element"));
             }
             if !in_p {
                 if unresolved(U_P) {
                     undecided = true;
                 } else {
-                    acc.add("MATH-PLACEMENT", Some(part.to_string()), format!("m:oMathPara in {part} occurs outside any w:p"));
+                    acc.add(&crate::MATH_PLACEMENT, Some(part.to_string()), format!("m:oMathPara in {part} occurs outside any w:p"));
                 }
             }
             if let Some(parent) = prohibited_parent(state) {
-                acc.add("MATH-PLACEMENT", Some(part.to_string()), format!("m:oMathPara in {part} is a direct child of w:{parent}"));
+                acc.add_graded(
+                    &crate::MATH_PLACEMENT_PROHIBITED_PARENT,
+                    Some(part.to_string()),
+                    format!("m:oMathPara in {part} is a direct child of w:{parent}"),
+                );
             } else if wrapper_block_level_undecided(state) {
                 undecided = true;
             }
@@ -1753,9 +1944,7 @@ fn check_math_placement(state: &mut State, id: &ElemId, role: PartRole, part: &s
             // placement cases above, which drew the corruption banner —
             // so this one case reports at Warning, not the rule's Error.
             acc.add_graded(
-                "MATH-PLACEMENT",
-                crate::Severity::Warning,
-                crate::Evidence::MsDocumented,
+                &crate::MATH_PLACEMENT_STRAY_WARN,
                 Some(part.to_string()),
                 format!("m:{} in {part} is math content outside any m:oMath", id.local),
             );
@@ -1811,7 +2000,7 @@ fn check_protection(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, r
     }
     if let Some(dup) = names.iter().find(|n| count(n) > 1) {
         acc.add(
-            "PROTECTION-PASSWORD",
+            &crate::PROTECTION_PASSWORD,
             Some(part.to_string()),
             format!("w:{} in {part} carries the password attribute {dup} more than once", id.local),
         );
@@ -1831,7 +2020,7 @@ fn check_protection(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, r
     let missing: Vec<&str> = ["algorithmName", "hashValue", "spinCount"].into_iter().filter(|n| count(n) == 0 && !unknown(n)).collect();
     if !missing.is_empty() {
         acc.add(
-            "PROTECTION-PASSWORD",
+            &crate::PROTECTION_PASSWORD,
             Some(part.to_string()),
             format!(
                 "w:{} in {part} carries password attributes without {}; MS-OI29500 documents algorithmName, hashValue, and spinCount as required together",
@@ -1842,14 +2031,27 @@ fn check_protection(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, r
     }
 }
 
-/// Handle element start tags: update structural flags, deletion depth, IDs, and element structure.
 /// Record the Word 97–2003 compatibility flag from a settings part. The
-/// `w:uiCompat97to2003` element is an on/off setting (ST_OnOff): presence
-/// with no `w:val`, or a val of true/1/on, sets it; an explicit false/0/off
-/// leaves it unset.
+/// `w:uiCompat97to2003` element is an on/off setting (`ST_OnOff`): presence
+/// with no `w:val`, or an operative `w:val` other than `false`/`0`/`off`, sets it.
+///
+/// Recorded decision (PR 3 / #10093): when `w:val` is present but obscured by a
+/// general entity or unreadable, this function intentionally keeps the legacy
+/// pre-PR-3 On branch rather than changing verdicts before a Word measurement on
+/// an entity-obscured compatibility flag in a tolerated settings part (follow-up
+/// measurement owed).
 fn record_compat_flag(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, role: PartRole) {
     if role.is_settings() && id.w() && id.local == "uiCompat97to2003" {
-        let off = matches!(attr_ns(attrs, res, NS_W, b"val").as_deref(), Some(v) if v.eq_ignore_ascii_case("false") || v == "0" || v.eq_ignore_ascii_case("off"));
+        let off = match attr_ns_value(attrs, res, NS_W, b"val") {
+            Some(val) => match val.operative() {
+                Some(v) => v.eq_ignore_ascii_case("false") || v == "0" || v.eq_ignore_ascii_case("off"),
+                // Recorded decision: obscured `w:val` (GENERAL_ENTITY) stays on the
+                // legacy On branch pending Word measurement; see follow-up issue.
+                None => false,
+            },
+            // Omitted `w:val` (or malformed escape): legacy On branch.
+            None => false,
+        };
         if !off {
             state.compat_97 = true;
         }
@@ -1885,9 +2087,9 @@ fn record_note_pr(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
         state.note_loss |= if is_end { NOTE_LIST_E } else { NOTE_LIST_F };
     }
     if ((is_end && role.is_endnotes()) || (!is_end && role.is_footnotes()))
-        && let Some(t) = attr_ns(attrs, res, NS_W, b"type")
+        && let Some(t) = attr_ns_legacy(attrs, res, NS_W, b"type")
         && matches!(t.as_str(), "separator" | "continuationSeparator" | "continuationNotice")
-        && let Some(x) = attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse)
+        && let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse)
     {
         if state.special_notes.len() >= state.fact_cap {
             state.note_capped = true;
@@ -1899,7 +2101,7 @@ fn record_note_pr(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
         && let Some(parent) = state.frames.last()
     {
         let listed = if is_end { parent.is_endnote_pr } else { parent.is_footnote_pr };
-        if listed && let Some(x) = attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse) {
+        if listed && let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse) {
             let list = if is_end { &mut state.note_listings_e } else { &mut state.note_listings_f };
             if list.len() >= state.fact_cap {
                 state.note_capped = true;
@@ -1931,10 +2133,528 @@ fn check_header_source(state: &mut State, id: &ElemId, role: PartRole, part: &st
     }
     if role.is_settings() && id.w() && id.local == "headerSource" && state.frames.last().is_some_and(|f| f.is_mail_merge) {
         acc.add(
-            "HEADERSOURCE-PRESENT",
+            &crate::HEADERSOURCE_PRESENT,
             Some(part.to_string()),
             format!("w:headerSource is present under w:mailMerge in {part}; Word fails to open documents in which this element is present"),
         );
+    }
+}
+
+/// Schema-defined integer bounds for DrawingML custom geometry types (`dml-main.xsd`).
+/// `ST_CoordinateUnqualified` (§20.1.10.19): `i32::MIN * 12_700 ..= i32::MAX * 12_700`.
+const DML_COORD_MIN: i64 = -27_273_042_329_600;
+const DML_COORD_MAX: i64 = 27_273_042_316_900;
+/// `ST_Angle` (§20.1.10.3): `xsd:int`.
+const DML_ANGLE_MIN: i64 = i32::MIN as i64;
+const DML_ANGLE_MAX: i64 = i32::MAX as i64;
+
+/// Schema lexical domains and integer bounds used by the custom geometry types in `dml-main.xsd`.
+#[derive(Clone, Copy)]
+enum CoordKind {
+    /// `ST_PositiveCoordinate` (§20.1.10.41, path dimensions): integer only, `0..=27273042316900`.
+    PositiveCoordinate,
+    /// `ST_AdjCoordinate` (§20.1.10.2, coordinates/radii): `ST_CoordinateUnqualified`
+    /// (`-27273042329600..=27273042316900`), `ST_UniversalMeasure`, or `ST_GeomGuideName`.
+    AdjCoordinate,
+    /// `ST_AdjAngle` (§20.1.10.1, angles): `ST_Angle` (`xsd:int`, `-2147483648..=2147483647`)
+    /// or `ST_GeomGuideName`.
+    AdjAngle,
+}
+
+impl CoordKind {
+    fn allows_guide_name(self) -> bool {
+        matches!(self, Self::AdjCoordinate | Self::AdjAngle)
+    }
+
+    fn int_in_range(self, value: i64) -> bool {
+        match self {
+            Self::PositiveCoordinate => (0..=DML_COORD_MAX).contains(&value),
+            Self::AdjCoordinate => (DML_COORD_MIN..=DML_COORD_MAX).contains(&value),
+            Self::AdjAngle => (DML_ANGLE_MIN..=DML_ANGLE_MAX).contains(&value),
+        }
+    }
+}
+
+/// Classification of a custom geometry attribute value against its lexical domain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoordLiteral {
+    /// Valid in-range integer, or (for adjustable attributes) a non-numeric guide name or
+    /// universal measure.
+    Valid,
+    /// Measured-refused decimal-fraction spelling (#8231, Word for Mac 16.114.4, 2026-12-02):
+    /// raw XML attribute source matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable
+    /// whole part.
+    MeasuredDecimalFraction,
+    /// Any other invalid numeric literal (unmeasured signs such as `+`, non-space whitespace
+    /// padding, entity/character-reference-encoded spellings, empty/whitespace-only, lone sign,
+    /// lone dot, leading/trailing dot, scientific notation, integer outside its schema type's
+    /// bounds or whole part outside `i64` range, or non-integer on an integer-only type).
+    OtherInvalid,
+}
+
+/// Return `(raw_source, value)` for an unprefixed attribute by exact name, carrying parse-level
+/// reference taint.
+///
+/// `raw_source` is the undecoded UTF-8 attribute slice from the XML source (preserving character
+/// references, entity references, and literal `\t`/`\r`/`\n` before XML 1.0 attribute-value
+/// normalization), while `value` carries [`AttrValue`] (or `None` on malformed escapes).
+pub(crate) fn dml_attr_value<'a>(attrs: &'a [Attribute<'a>], name: &[u8]) -> Option<(&'a str, Option<AttrValue>)> {
+    let attr = attrs.iter().find(|a| a.key.as_ref() == name)?;
+    let raw_source = std::str::from_utf8(attr.value.as_ref()).ok()?;
+    Some((raw_source, crate::xml::attr_value(attr)))
+}
+
+/// Legacy DML attribute accessor returning `(raw_source, normalized)` where `normalized` is
+/// `Some` for operative values and `None` for general entities or malformed escapes. New checks
+/// must use [`dml_attr_value`] instead.
+pub(crate) fn dml_attr_values_legacy<'a>(attrs: &'a [Attribute<'a>], name: &[u8]) -> Option<(&'a str, Option<String>)> {
+    let (raw_source, value) = dml_attr_value(attrs, name)?;
+    Some((raw_source, value.and_then(AttrValue::into_operative)))
+}
+
+/// Whether `raw_source` (undecoded, unnormalized XML attribute value) belongs to the
+/// measured-refused decimal-fraction lexical set (#8231, Word for Mac 16.114.4, 2026-12-02):
+/// optional surrounding ASCII spaces (`' '`), optional leading `-`, one or more ASCII digits,
+/// `.`, one or more ASCII digits, with an `i64`-representable signed whole part.
+///
+/// Unmeasured spellings — `+`-prefixed fractions, non-space whitespace (`\t`, `\r`, `\n`,
+/// non-ASCII spaces), character-reference or entity encodings, exponent forms, leading/trailing
+/// dot forms, empty/whitespace-only values, and out-of-`i64`-range whole parts — return `false`
+/// and never take the `Error` / `Observed` path.
+fn is_measured_decimal_fraction(raw_source: &str) -> bool {
+    let trimmed = raw_source.trim_matches(' ');
+    let Some((signed_whole, frac)) = trimmed.split_once('.') else { return false };
+    let whole = signed_whole.strip_prefix('-').unwrap_or(signed_whole);
+    !whole.is_empty()
+        && !frac.is_empty()
+        && whole.chars().all(|c| c.is_ascii_digit())
+        && frac.chars().all(|c| c.is_ascii_digit())
+        && signed_whole.parse::<i64>().is_ok()
+}
+
+/// Classify unqualified numeric literals using both the raw XML attribute source and its
+/// XML 1.0 normalized value. Other tokens in adjustable attributes may be guide names
+/// (including `3cd4`), or a unit-qualified `ST_UniversalMeasure` for coordinates.
+/// Values whose XML 1.0 normalization failed (such as DOCTYPE-declared or unresolvable entity
+/// references) classify as [`CoordLiteral::OtherInvalid`] so they reach the Warning path using
+/// their raw text and never enter the `Error` / `Observed` path.
+fn classify_dml_coord(raw_source: &str, normalized: Option<&str>, kind: CoordKind) -> CoordLiteral {
+    let Some(normalized) = normalized else {
+        return CoordLiteral::OtherInvalid;
+    };
+    let value = normalized.trim_matches([' ', '\t', '\r', '\n']);
+    if let Ok(int_value) = value.parse::<i64>() {
+        return if kind.int_in_range(int_value) { CoordLiteral::Valid } else { CoordLiteral::OtherInvalid };
+    }
+    if is_measured_decimal_fraction(raw_source) {
+        return CoordLiteral::MeasuredDecimalFraction;
+    }
+    let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let numeric =
+        unsigned.is_empty() || unsigned == "." || (unsigned.starts_with(|c: char| c.is_ascii_digit() || c == '.') && value.parse::<f64>().is_ok());
+    if kind.allows_guide_name() && !numeric { CoordLiteral::Valid } else { CoordLiteral::OtherInvalid }
+}
+
+/// The parser keeps each custom geometry scope even inside AlternateContent.
+fn in_custom_geometry(state: &State, id: &ElemId) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.frames*1";
+        scope: "custom geometry ancestry of the current XML event";
+        loss: "XML event/depth budget";
+        fallback: "use ancestry of events already scanned";
+        package_loss: "independent";
+    }
+    (id.a() && id.local == "custGeom") || state.frames.last().is_some_and(|frame| frame.in_custom_geometry)
+}
+
+/// Observed-Error custom geometry attributes (#8231): only measured decimal-fraction spellings in
+/// `wR`/`hR` on `a:arcTo` (Transitional or Strict DrawingML namespace) have desktop consumer
+/// refusal measurements (Word for Mac 16.114.4, 2026-12-02).
+fn is_observed_decimal_attr(local: &str, attr: &str) -> bool {
+    local == "arcTo" && matches!(attr, "wR" | "hR")
+}
+
+/// Schema-typed custom geometry attributes of CT_Path2D, CT_Path2DArcTo, CT_AdjPoint2D,
+/// CT_GeomRect, CT_XYAdjustHandle, CT_PolarAdjustHandle and CT_ConnectionSite in the model.
+/// Entries outside [`is_observed_decimal_attr`] (and unmeasured invalid literals on any entry)
+/// are unmeasured and graded Warning / MsDocumented.
+fn dml_coord_spec(local: &str, is_path: bool) -> &'static [(&'static str, CoordKind)] {
+    use CoordKind::{AdjAngle, AdjCoordinate, PositiveCoordinate};
+    match local {
+        "arcTo" => &[("wR", AdjCoordinate), ("hR", AdjCoordinate), ("stAng", AdjAngle), ("swAng", AdjAngle)],
+        "pt" | "pos" => &[("x", AdjCoordinate), ("y", AdjCoordinate)],
+        "rect" => &[("l", AdjCoordinate), ("t", AdjCoordinate), ("r", AdjCoordinate), ("b", AdjCoordinate)],
+        "ahXY" => &[("minX", AdjCoordinate), ("maxX", AdjCoordinate), ("minY", AdjCoordinate), ("maxY", AdjCoordinate)],
+        "ahPolar" => &[("minR", AdjCoordinate), ("maxR", AdjCoordinate), ("minAng", AdjAngle), ("maxAng", AdjAngle)],
+        "cxn" => &[("ang", AdjAngle)],
+        "path" if is_path => &[("w", PositiveCoordinate), ("h", PositiveCoordinate)],
+        _ => &[],
+    }
+}
+
+/// Root namespace profile of the part currently being scanned.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PartProfile {
+    /// Root element namespace resolved to a Transitional (non-Strict) URI.
+    Transitional,
+    /// Root element namespace resolved to a Strict OOXML URI (`http://purl.oclc.org/ooxml/...`).
+    Strict,
+    /// Root element namespace could not be resolved by the scanner (for example, entity-obscured
+    /// `xmlns`, undeclared prefix, or no namespace binding).
+    #[default]
+    Unresolved,
+}
+
+/// Record the namespace profile of this part's root element.
+fn record_root_profile(state: &mut State, is_root: bool, id: &ElemId) {
+    if is_root {
+        state.part_profile = match id.ns {
+            Some(ns) if !id.unresolved && is_strict_ooxml_ns(ns) => PartProfile::Strict,
+            Some(ns) if !id.unresolved && !ns.is_empty() => PartProfile::Transitional,
+            _ => PartProfile::Unresolved,
+        };
+    }
+}
+
+/// Whether a namespace URI belongs to the Strict OOXML family (`http://purl.oclc.org/ooxml/...`).
+fn is_strict_ooxml_ns(ns: &[u8]) -> bool {
+    ns.starts_with(b"http://purl.oclc.org/ooxml/")
+}
+
+/// Whether `ns` is an exact full namespace URI proven by a Word measurement to be rejected as an
+/// `mc:Choice/@Requires` capability without confounding MCE rejection.
+///
+/// Currently always returns `false`: no capability is populated by inference.
+fn is_unsupported_word_mce_capability(ns: &[u8]) -> bool {
+    let _ = ns;
+    false
+}
+
+/// Whether `ns` is an exact full namespace URI known to be supported by Word as an
+/// `mc:Choice/@Requires` capability.
+///
+/// The measured anchor is `http://schemas.microsoft.com/office/word/2010/wordprocessingShape`
+/// (`wps`, corpus document `d60c276dc845` and Word for Mac 16.114.4 context probes).
+/// The remaining entries are Word's own main WordprocessingML namespace (`w`) and the complete
+/// URIs of Word's shipped MCE capability namespaces (`wordprocessingGroup`,
+/// `wordprocessingCanvas`, `wordprocessingInk`, `wordprocessingDrawing`, 2010/2012
+/// WordprocessingML, and 2010/2012 DrawingML extensions) that Word resolves as `Requires`
+/// capabilities.
+///
+/// Match by exact URI equality only — closed list, never prefix or namespace-family matching.
+/// Additions require a Word measurement or a Word-produced document showing the `Requires` value.
+fn is_word_mce_capability(ns: &[u8]) -> bool {
+    matches!(
+        ns,
+        // WordprocessingML main namespace (w).
+        b"http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            // Word 2010 shapes (wps — measured anchor).
+            | b"http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+            // Word 2010 shape groups, drawing canvas, ink, and drawing extensions (wpg, wpc, wpi, wp14).
+            | b"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
+            | b"http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas"
+            | b"http://schemas.microsoft.com/office/word/2010/wordprocessingInk"
+            | b"http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing"
+            // Word 2010 and 2012 WordprocessingML extensions (w14, w15).
+            | b"http://schemas.microsoft.com/office/word/2010/wordml"
+            | b"http://schemas.microsoft.com/office/word/2012/wordml"
+            // Office 2010 and 2012 DrawingML extensions (a14, pic14, dgm14, cdr14, a15, c15, cs).
+            | b"http://schemas.microsoft.com/office/drawing/2010/main"
+            | b"http://schemas.microsoft.com/office/drawing/2010/picture"
+            | b"http://schemas.microsoft.com/office/drawing/2010/diagram"
+            | b"http://schemas.microsoft.com/office/drawing/2010/chartDrawing"
+            | b"http://schemas.microsoft.com/office/drawing/2012/main"
+            | b"http://schemas.microsoft.com/office/drawing/2012/chart"
+            | b"http://schemas.microsoft.com/office/drawing/2012/chartStyle"
+    )
+}
+
+/// Three-state evaluation outcome of an `mc:Choice/@Requires` attribute.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChoiceState {
+    /// Every required prefix resolved to an exact URI in [`is_word_mce_capability`] (or `Requires`
+    /// was absent — measured in Word for Mac probe `r1`).
+    Supported,
+    /// At least one required prefix resolved to a URI not on the allowlist, could not be resolved
+    /// (undeclared, malformed, or entity-obscured), or `Requires` itself was empty or unreadable.
+    /// When encountered before selection is established, uncertainty persists forward through
+    /// later branches (even when a later `Choice` names a supported capability) and never reaches
+    /// back to an earlier definitively selected Supported `Choice`; after selection is
+    /// established, the branch is definitively unselected.
+    Unresolved,
+    /// Reserved for capabilities a Word measurement proves Word rejects without confounding MCE
+    /// rejection. Never populated by inference; [`is_unsupported_word_mce_capability`] always
+    /// returns `false` today.
+    Unsupported,
+}
+
+/// Whether `c` is a legal XML 1.0 (5th ed.) `NCNameStartChar` (`NameStartChar` without `':'`).
+fn is_ncname_start_char(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        0x0041..=0x005A
+            | 0x005F
+            | 0x0061..=0x007A
+            | 0x00C0..=0x00D6
+            | 0x00D8..=0x00F6
+            | 0x00F8..=0x02FF
+            | 0x0370..=0x037D
+            | 0x037F..=0x1FFF
+            | 0x200C..=0x200D
+            | 0x2070..=0x218F
+            | 0x2C00..=0x2FEF
+            | 0x3001..=0xD7FF
+            | 0xF900..=0xFDCF
+            | 0xFDF0..=0xFFFD
+            | 0x10000..=0xEFFFF
+    )
+}
+
+/// Whether `c` is a legal XML 1.0 (5th ed.) `NCNameChar` (`NameChar` without `':'`).
+fn is_ncname_char(c: char) -> bool {
+    if is_ncname_start_char(c) {
+        return true;
+    }
+    let u = c as u32;
+    matches!(u, 0x002D | 0x002E | 0x0030..=0x0039 | 0x00B7 | 0x0300..=0x036F | 0x203F..=0x2040)
+}
+
+/// Whether `s` is a valid XML 1.0 Namespaces `NCName` (`NCNameStartChar NCNameChar*`).
+fn is_xml_ncname(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    is_ncname_start_char(first) && chars.all(is_ncname_char)
+}
+
+/// Evaluate a single prefix token from `mc:Choice/@Requires` against [`is_word_mce_capability`].
+fn prefix_requires_state(prefix: &str, res: &NamespaceResolver, declared: &[Vec<String>], own_decls: &[String]) -> ChoiceState {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "namespace scope for one mc:Choice Requires prefix";
+        loss: "XML event/depth budget; entity-obscured xmlns declaration";
+        fallback: "treat unlisted, undeclared, malformed, or entity-obscured prefix bindings as unresolved rather than supported or unsupported";
+        package_loss: "independent";
+    }
+    if !is_xml_ncname(prefix) {
+        return ChoiceState::Unresolved;
+    }
+    if nearest_binding(declared, own_decls, prefix) == Binding::Unresolved {
+        return ChoiceState::Unresolved;
+    }
+    let qname = format!("{prefix}:_");
+    match res.resolve_attribute(QName(qname.as_bytes())).0 {
+        ResolveResult::Bound(Namespace(ns)) if is_word_mce_capability(ns) => ChoiceState::Supported,
+        ResolveResult::Bound(Namespace(ns)) if is_unsupported_word_mce_capability(ns) => ChoiceState::Unsupported,
+        _ => ChoiceState::Unresolved,
+    }
+}
+
+/// Evaluate an `mc:Choice` element's `Requires` attribute into [`ChoiceState`]:
+/// - Missing `Requires` is [`ChoiceState::Supported`] (measured in Word for Mac probe `r1`:
+///   fractional radii inside an `mc:Choice` with no `Requires` attribute are refused).
+/// - If every whitespace-delimited prefix resolves to an exact URI in [`is_word_mce_capability`],
+///   returns [`ChoiceState::Supported`].
+/// - If any prefix resolves to a URI in [`is_unsupported_word_mce_capability`] (currently none),
+///   returns [`ChoiceState::Unsupported`].
+/// - Otherwise (any unlisted URI, undeclared/malformed prefix, empty `Requires`, or
+///   entity-obscured `Requires` / `xmlns`), returns [`ChoiceState::Unresolved`].
+fn choice_requires_state(attrs: &[Attribute], res: &NamespaceResolver, declared: &[Vec<String>], own_decls: &[String]) -> ChoiceState {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "mc:Choice Requires attribute evaluation in current namespace scope";
+        loss: "XML event/depth budget; entity-obscured Requires or xmlns declaration";
+        fallback: "withhold Error by returning Unresolved when Requires or any prefix binding is unlisted, empty, undeclared, or unreadable";
+        package_loss: "independent";
+    }
+    let Some(attr) = attrs.iter().find(|a| a.key.as_ref() == b"Requires") else {
+        return ChoiceState::Supported;
+    };
+    let Some(attr_val) = crate::xml::attr_value(attr) else {
+        return ChoiceState::Unresolved;
+    };
+    let Some(value) = attr_val.operative() else {
+        return ChoiceState::Unresolved;
+    };
+    let mut saw_prefix = false;
+    let mut unresolved = false;
+    for prefix in value.split([' ', '\t', '\r', '\n']).filter(|prefix| !prefix.is_empty()) {
+        saw_prefix = true;
+        match prefix_requires_state(prefix, res, declared, own_decls) {
+            ChoiceState::Supported => {}
+            ChoiceState::Unsupported => return ChoiceState::Unsupported,
+            ChoiceState::Unresolved => unresolved = true,
+        }
+    }
+    if !saw_prefix || unresolved { ChoiceState::Unresolved } else { ChoiceState::Supported }
+}
+
+/// Enclosing `mc:AlternateContent` selection status for custom geometry checks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DmlBranchSelection {
+    /// Outside every `mc:AlternateContent`, or inside a definitively selected branch of every
+    /// enclosing `mc:AlternateContent`.
+    Selected,
+    /// Inside a definitively unselected branch of at least one enclosing `mc:AlternateContent`
+    /// (for example, a later `Choice` or `mc:Fallback` after a Supported `Choice` with no pending
+    /// uncertainty).
+    Unselected,
+    /// At least one enclosing `AlternateContent` has unresolved selection (for example, an
+    /// Unresolved `Choice` or direct-child entity reference with unexamined replacement markup
+    /// before selection, any later branch in that block even when a later `Choice` names a
+    /// supported capability, an `mc:Fallback` after Choices when no selection was established, a
+    /// trailing `Choice`, second resolved `mc:Fallback`, unresolved branch, or direct-child entity
+    /// reference with unexamined replacement markup after a leading `mc:Fallback`, or an
+    /// entity-obscured `AlternateContent` / `xmlns` / `Requires`) and none is definitively
+    /// unselected.
+    Unresolved,
+    /// Inside a leading `mc:Fallback` (no selection established and selection not yet determinable
+    /// at that position) in one or more enclosing `mc:AlternateContent` blocks, with every other
+    /// enclosing `mc:AlternateContent` Selected (none definitively Unselected and none already
+    /// Unresolved). Several enclosing blocks may be pending at once; findings buffer on the
+    /// innermost pending block. On close, an otherwise-selected inner block (closing with exactly
+    /// one resolved `mc:Fallback`, no `Choice`, no unresolved branch, no second resolved
+    /// `mc:Fallback`, and no direct-child entity reference with unexamined replacement markup)
+    /// hands its findings to the nearest pending outer block, which determines the final grade
+    /// (resolving as Selected only when no pending outer block remains). If any pending block sees
+    /// a `Choice`, a second resolved `mc:Fallback`, an unresolved branch, or a direct-child entity
+    /// reference with unexamined replacement markup — or fails to close before scan exit — its
+    /// deferred findings resolve as Unresolved (`Warning`, never `Error`).
+    PendingLeadingFallback,
+}
+
+/// Determine whether the current XML event sits in a definitively selected branch, a
+/// definitively unselected branch, an unresolved `AlternateContent` context, or a leading
+/// `mc:Fallback` (no selection established and selection not yet determinable at that position)
+/// whose selection awaits block close.
+fn dml_branch_selection(state: &State) -> DmlBranchSelection {
+    observation_contract! {
+        rules: "-";
+        collections: "field.alt_stack*1";
+        scope: "enclosing mc:AlternateContent branch selection for the current XML event";
+        loss: "XML event/depth budget";
+        fallback: "evaluate enclosing AlternateContent frames already scanned";
+        package_loss: "independent";
+    }
+    let mut unresolved = false;
+    let mut pending = false;
+    for ctx in &state.alt_stack {
+        if ctx.is_mc && !ctx.selection_unresolved {
+            if ctx.in_selected_branch {
+                continue;
+            }
+            if ctx.in_pending_fallback {
+                pending = true;
+            } else {
+                return DmlBranchSelection::Unselected;
+            }
+        } else {
+            unresolved = true;
+        }
+    }
+    if unresolved {
+        DmlBranchSelection::Unresolved
+    } else if pending {
+        DmlBranchSelection::PendingLeadingFallback
+    } else {
+        DmlBranchSelection::Selected
+    }
+}
+
+/// Report invalid custom geometry literals from the XML events in every branch.
+/// Measured Errors require ALL of: Transitional part profile + definitively selected branch at
+/// every enclosing level (bare drawing, first Supported `mc:Choice` before any uncertainty or
+/// leading `Fallback`, or a leading `mc:Fallback` in a closed block containing exactly one
+/// resolved `mc:Fallback`, no `Choice`, no unresolved branch, no second resolved `mc:Fallback`,
+/// and no direct-child entity reference with unexamined replacement markup; `AlternateContent`
+/// branches are evaluated locally in document order with forward-only uncertainty even when a
+/// later `Choice` names a supported capability, and a leading `mc:Fallback` is deferred until
+/// block close so `Error` requires selection proven at block close) + measured fractional geometry
+/// (`a:arcTo` `wR`/`hR`). Everything else is Warning, buffered in `out` (bounded to one entry past
+/// the per-rule finding cap) and flushed after all XML parts have been scanned so Warnings cannot
+/// crowd out measured Errors at the cap.
+///
+/// Leading-Fallback verdict boundary: by deliberate consequence of the deferral rule (not as
+/// incidents — `Error` requires selection proven at block close, with nested pending blocks
+/// handing findings outward to the nearest pending outer block):
+/// - a leading `mc:Fallback` followed by any `Choice` -> `Warning` (selection unestablished;
+///   measured `s2`/`s2b` + `s2-int`);
+/// - a block with a second resolved `mc:Fallback`, an unresolved branch, or a direct-child entity
+///   reference with unexamined replacement markup -> the first `mc:Fallback` is not established as
+///   selected -> `Warning` (and `Incomplete` from the unexamined entity when no `Error` is
+///   emitted);
+/// - an unclosed block, or a scan budget stop before the block closes -> selection unproven ->
+///   no `Error` from the deferred findings (the verdict may be `Incomplete` from the stop itself).
+///
+/// Warning grade precedence for measured fractional geometry:
+/// 1. Strict part profile, definitively unselected enclosing `mc:AlternateContent` branch, OR
+///    unresolved part profile alone (selection established or bare content)
+///    -> `Warning` / `Observed` (`DmlWarnEvidence::ObservedContext`).
+/// 2. Unresolved `AlternateContent` selection (only in a non-Strict part with no definitively
+///    unselected enclosing branch; Strict part or definitively unselected enclosing branch stays
+///    `Warning` / `Observed`)
+///    -> `Warning` / `MsDocumented` (`DmlWarnEvidence::Unmeasured`).
+fn check_dml_coordinates(state: &mut State, id: &ElemId, attrs: &[Attribute], part: &str, out: &mut PartScan, acc: &mut Acc) {
+    observation_contract! {
+        rules: "DML-COORDINATE";
+        collections: "field.alt_stack*1,field.dml_coordinate_warnings*2,field.frames*1,field.pending_dml_findings*1";
+        scope: "source-local custom geometry attribute values";
+        loss: "source unavailable or malformed; XML event/depth budget";
+        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence only when the part profile is Transitional and every enclosing AlternateContent is definitively selected in document order (bare drawing, first Supported Choice before any uncertainty or leading Fallback, or a leading Fallback in a closed block containing exactly one resolved Fallback, no Choice, no unresolved branch, no second resolved Fallback, and no direct-child entity reference with unexamined replacement markup; branches are evaluated locally so after an Unresolved Choice or direct-child entity reference with unexamined replacement markup before selection uncertainty persists forward through later branches even when a later Choice names a supported capability and never reaches back to an earlier definitively selected Choice, while a leading Fallback has no selection established and selection not yet determinable at that position so it is deferred to block close, with nested pending blocks handing findings outward to the nearest pending outer block). Leading-Fallback verdict boundary (deliberate consequences of requiring selection proven at block close, not incidents): (1) a leading Fallback followed by any Choice -> Warning (selection unestablished; measured s2/s2b + s2-int); (2) a block with a second resolved Fallback, an unresolved branch, or a direct-child entity reference with unexamined replacement markup -> the first Fallback is not established as selected -> Warning (and Incomplete from the unexamined entity when no Error is emitted); (3) an unclosed block, or a scan budget stop before the block closes -> selection unproven -> no Error from the deferred findings (verdict may be Incomplete from the stop itself). In each non-Error leading-Fallback case, findings grade Warning with MsDocumented evidence in a non-Strict part with no definitively unselected enclosing branch (Strict parts and definitively unselected enclosing branches grade Warning with Observed evidence). Warning grade precedence: Strict parts, definitively unselected enclosing AlternateContent branches (a later Choice or Fallback after a Supported Choice with no pending uncertainty), and unresolved part profiles alone (selection established or bare content) report Warning with Observed evidence, while Warning with MsDocumented evidence is reserved for unresolved AlternateContent selection in a non-Strict part with no definitively unselected enclosing branch (Strict parts and definitively unselected enclosing branches always report Warning with Observed evidence); other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; measured Errors are emitted ahead of Warnings; report invalid values in the scanned prefix";
+        package_loss: "independent";
+    }
+    if !id.a() || !in_custom_geometry(state, id) {
+        return;
+    }
+    if id.local == "custGeom" {
+        acc.ran_dml_coordinate();
+    }
+    let is_path = id.local == "path"
+        && state.frames.iter().rev().find(|frame| !frame.alt && frame.alt_branch_prev.is_none()).is_some_and(|frame| frame.is_path_lst);
+    for &(attr_name, kind) in dml_coord_spec(&id.local, is_path) {
+        let Some((raw_source, normalized)) = dml_attr_values_legacy(attrs, attr_name.as_bytes()) else { continue };
+        let warning_evidence = match classify_dml_coord(raw_source, normalized.as_deref(), kind) {
+            CoordLiteral::Valid => continue,
+            CoordLiteral::MeasuredDecimalFraction if is_observed_decimal_attr(&id.local, attr_name) => {
+                match (state.part_profile, dml_branch_selection(state)) {
+                    (PartProfile::Transitional, DmlBranchSelection::Selected) => {
+                        acc.add_dml_coordinate_error(
+                            part.to_string(),
+                            format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw_source:?} in {part}", id.local),
+                        );
+                        continue;
+                    }
+                    (PartProfile::Strict, _) | (_, DmlBranchSelection::Unselected) | (PartProfile::Unresolved, DmlBranchSelection::Selected) => {
+                        DmlWarnEvidence::ObservedContext
+                    }
+                    (PartProfile::Transitional | PartProfile::Unresolved, DmlBranchSelection::Unresolved) => DmlWarnEvidence::Unmeasured,
+                    (PartProfile::Transitional | PartProfile::Unresolved, DmlBranchSelection::PendingLeadingFallback) => {
+                        if state.pending_dml_total <= acc.limits.findings_per_rule
+                            && let Some(ctx) = state.alt_stack.iter_mut().rev().find(|ctx| ctx.in_pending_fallback)
+                        {
+                            ctx.pending_dml_findings
+                                .push(format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw_source:?} in {part}", id.local));
+                            state.pending_dml_total = state.pending_dml_total.saturating_add(1);
+                        }
+                        continue;
+                    }
+                }
+            }
+            CoordLiteral::MeasuredDecimalFraction | CoordLiteral::OtherInvalid => DmlWarnEvidence::Unmeasured,
+        };
+        // Save one extra Warning past the cap to exercise the accumulator's truncation path
+        // while emitting measured Errors first across all XML parts.
+        if out.dml_coordinate_warnings.len() <= acc.limits.findings_per_rule {
+            out.dml_coordinate_warnings.push((
+                warning_evidence,
+                format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw_source:?} in {part}", id.local),
+            ));
+        }
     }
 }
 
@@ -2064,6 +2784,39 @@ struct AltCtx {
     /// no branch element, otherwise the instance number assigned to
     /// the enclosing `mc:Choice` / `mc:Fallback` element.
     branch: u32,
+    /// Whether the opening element resolved to the actual Markup Compatibility namespace (`NS_MC`).
+    is_mc: bool,
+    /// Whether this block has already seen any direct `Choice` child (`mc:Choice` or unresolved).
+    choice_seen: bool,
+    /// Whether this block has already seen any direct `Fallback` child (`mc:Fallback` or
+    /// unresolved).
+    fallback_seen: bool,
+    /// Whether this `mc:AlternateContent` block has already seen its established selected branch
+    /// (the first `Supported` `mc:Choice` while no uncertainty is pending and no leading
+    /// `Fallback` preceded it).
+    selected_seen: bool,
+    /// Whether branch selection for this block is uncertain from this point forward (the
+    /// `AlternateContent` element's namespace could not be resolved, an earlier direct
+    /// `Choice`/`Fallback` before selection was unresolved, a `Choice` before selection evaluated
+    /// to [`ChoiceState::Unresolved`], a direct-child entity reference with unexamined replacement
+    /// markup appeared before selection was established, a `Choice` or second `Fallback` followed
+    /// a leading `Fallback`, or `mc:Fallback` appeared after non-selected `Choice`s). Uncertainty
+    /// persists forward through later branches (even when a later `Choice` names a supported
+    /// capability) and never reaches back to an earlier definitively selected `Choice`.
+    selection_unresolved: bool,
+    /// Whether the scanner is currently inside this block's established selected branch.
+    in_selected_branch: bool,
+    /// Whether the scanner is currently inside a leading `mc:Fallback` (encountered before any
+    /// `Choice` or earlier `Fallback`, with no selection established and selection not yet
+    /// determinable at that position). Resolved at block close: selected only when the block
+    /// closes containing exactly one resolved `mc:Fallback`, no `Choice`, no unresolved branch,
+    /// no second resolved `mc:Fallback`, and no direct-child entity reference with unexamined
+    /// replacement markup (handing findings to the nearest pending outer block when nested).
+    in_pending_fallback: bool,
+    /// Measured fractional `a:arcTo` `wR`/`hR` finding messages captured while inside a leading
+    /// `mc:Fallback`, deferred until this block closes (or handed to the nearest pending outer
+    /// block when nested) so `Error` requires selection proven at block close.
+    pending_dml_findings: Vec<String>,
 }
 
 /// The `w14:paraId` / `w14:textId` family (MS-DOCX §2.6.2.3 and
@@ -2088,12 +2841,12 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
     if !role.is_story() {
         return;
     }
-    let para = attr_ns(attrs, res, NS_W14, b"paraId").map(HexId::parse);
-    let text = attr_ns(attrs, res, NS_W14, b"textId").map(HexId::parse);
+    let para = attr_ns_legacy(attrs, res, NS_W14, b"paraId").map(HexId::parse);
+    let text = attr_ns_legacy(attrs, res, NS_W14, b"textId").map(HexId::parse);
     if let Some(raw) = &para {
         if raw.out_of_range() {
             acc.add(
-                "PARAID-VALUE",
+                &crate::PARAID_VALUE,
                 Some(part.to_string()),
                 format!(
                     "w14:paraId value {raw} on w:{} in {part} is out of range; MS-DOCX requires values greater than 0 and less than 0x80000000",
@@ -2116,7 +2869,7 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
     if let Some(raw) = &text {
         if raw.out_of_range() {
             acc.add(
-                "PARAID-VALUE",
+                &crate::PARAID_VALUE,
                 Some(part.to_string()),
                 format!(
                     "w14:textId value {raw} on w:{} in {part} is out of range; MS-DOCX requires values greater than 0 and less than 0x80000000",
@@ -2126,7 +2879,7 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
         }
         if para.is_none() {
             acc.add(
-                "PARAID-VALUE",
+                &crate::PARAID_VALUE,
                 Some(part.to_string()),
                 format!(
                     "w:{} in {part} carries w14:textId without w14:paraId; MS-DOCX requires any element with a textId to also have a paraId",
@@ -2147,10 +2900,16 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
 /// are different alternatives — and returns the block's previous
 /// branch value, which the caller restores when the branch element
 /// closes (its frame carries it; an empty element restores at once).
-fn assign_alt_branch(state: &mut State, id: &ElemId) -> Option<u32> {
+fn assign_alt_branch(
+    state: &mut State,
+    id: &ElemId,
+    attrs: &[Attribute],
+    res: &NamespaceResolver,
+    own_decls: &[String],
+) -> Option<(u32, bool, bool)> {
     observation_contract! {
         rules: "-";
-        collections: "field.alt_stack*1,field.frames*1";
+        collections: "field.alt_stack*1,field.declared*1,field.frames*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2167,15 +2926,84 @@ fn assign_alt_branch(state: &mut State, id: &ElemId) -> Option<u32> {
         return None;
     }
     let ctx = state.alt_stack.last_mut()?;
-    let prev = ctx.branch;
+    let prev = (ctx.branch, ctx.in_selected_branch, ctx.in_pending_fallback);
     state.alt_branch_seq += 1;
     ctx.branch = state.alt_branch_seq | if unresolved { BRANCH_UNKNOWN } else { 0 };
+    if id.local == "Choice" {
+        ctx.choice_seen = true;
+    }
+    if ctx.selection_unresolved {
+        ctx.in_selected_branch = false;
+        ctx.in_pending_fallback = false;
+    } else if ctx.is_mc && id.ns == Some(NS_MC.as_bytes()) {
+        match id.local.as_str() {
+            "Choice" if !ctx.selected_seen => {
+                if ctx.fallback_seen {
+                    // Fallback-first construction: a Choice following a leading Fallback leaves
+                    // selection unestablished for both the leading Fallback and this Choice.
+                    ctx.selection_unresolved = true;
+                    ctx.in_selected_branch = false;
+                    ctx.in_pending_fallback = false;
+                } else {
+                    match choice_requires_state(attrs, res, &state.declared, own_decls) {
+                        ChoiceState::Supported => {
+                            ctx.selected_seen = true;
+                            ctx.in_selected_branch = true;
+                            ctx.in_pending_fallback = false;
+                        }
+                        ChoiceState::Unsupported => {
+                            ctx.in_selected_branch = false;
+                            ctx.in_pending_fallback = false;
+                        }
+                        ChoiceState::Unresolved => {
+                            ctx.selection_unresolved = true;
+                            ctx.in_selected_branch = false;
+                            ctx.in_pending_fallback = false;
+                        }
+                    }
+                }
+            }
+            "Fallback" if !ctx.selected_seen => {
+                if !ctx.choice_seen && !ctx.fallback_seen {
+                    // Leading Fallback before any Choice: no selection is established and
+                    // selection is not yet determinable at this position (selected only when the
+                    // block closes with exactly one resolved Fallback, no Choice, no unresolved
+                    // branch, no second resolved Fallback, and no direct-child entity reference
+                    // with unexamined replacement markup).
+                    ctx.fallback_seen = true;
+                    ctx.in_selected_branch = false;
+                    ctx.in_pending_fallback = true;
+                } else {
+                    ctx.fallback_seen = true;
+                    ctx.selection_unresolved = true;
+                    ctx.in_selected_branch = false;
+                    ctx.in_pending_fallback = false;
+                }
+            }
+            _ => {
+                if id.local == "Fallback" {
+                    ctx.fallback_seen = true;
+                }
+                ctx.in_selected_branch = false;
+                ctx.in_pending_fallback = false;
+            }
+        }
+    } else if unresolved {
+        if id.local == "Fallback" {
+            ctx.fallback_seen = true;
+        }
+        if !ctx.selected_seen {
+            ctx.selection_unresolved = true;
+        }
+        ctx.in_selected_branch = false;
+        ctx.in_pending_fallback = false;
+    }
     Some(prev)
 }
 
 /// Restore the innermost block's branch value saved by
 /// `assign_alt_branch` when its branch element closes.
-fn restore_branch(state: &mut State, prev: Option<u32>) {
+fn restore_branch(state: &mut State, prev: Option<(u32, bool, bool)>) {
     observation_contract! {
         rules: "-";
         collections: "field.alt_stack*1";
@@ -2185,10 +3013,12 @@ fn restore_branch(state: &mut State, prev: Option<u32>) {
         package_loss: "independent";
     }
 
-    if let Some(prev) = prev
+    if let Some((prev_branch, prev_selected, prev_pending_fallback)) = prev
         && let Some(ctx) = state.alt_stack.last_mut()
     {
-        ctx.branch = prev;
+        ctx.branch = prev_branch;
+        ctx.in_selected_branch = prev_selected;
+        ctx.in_pending_fallback = prev_pending_fallback;
     }
 }
 
@@ -2226,7 +3056,7 @@ fn on_empty(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespace
     record_compat_flag(state, id, attrs, res, role);
     record_note_pr(state, id, attrs, res, role);
     if id.w() && id.local == "tc" && role.is_main() {
-        acc.add("STRUCT-TC-NO-P", Some(part.to_string()), format!("w:tc in {part} has no block-level content"));
+        acc.add(&crate::STRUCT_TC_NO_P, Some(part.to_string()), format!("w:tc in {part} has no block-level content"));
     }
     record_ids(state, id, attrs, res, role, part);
     record_structure(state, id, attrs, res, part, acc, true);
@@ -2256,7 +3086,7 @@ fn record_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespa
     record_reference_ids(state, id, attrs, res, role, part);
     if id.wp() && id.local == "docPr" {
         let cap = state.fact_cap;
-        push_capped(&mut state.facts.docpr, cap, &mut state.fact_capped, attr_plain(attrs, b"id").map(DecimalId::parse), part);
+        push_capped(&mut state.facts.docpr, cap, &mut state.fact_capped, attr_plain_legacy(attrs, b"id").map(DecimalId::parse), part);
     }
 }
 
@@ -2321,10 +3151,22 @@ fn record_comment_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: 
     let cap = state.fact_cap;
     match id.local.as_str() {
         "comment" if id.w() && role.is_comments() => {
-            push_capped(&mut state.facts.comment_defs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            push_capped(
+                &mut state.facts.comment_defs,
+                cap,
+                &mut state.fact_capped,
+                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+                part,
+            );
         }
         "commentReference" if id.w() => {
-            push_capped(&mut state.facts.comment_refs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            push_capped(
+                &mut state.facts.comment_refs,
+                cap,
+                &mut state.fact_capped,
+                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+                part,
+            );
         }
         "commentRangeStart" if id.w() => {
             state.facts.comment_range_starts += 1;
@@ -2333,7 +3175,7 @@ fn record_comment_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: 
                     &mut state.comment_range_start_ids,
                     state.fact_cap,
                     &mut state.fact_capped,
-                    attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse),
+                    attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
                 );
             }
         }
@@ -2343,7 +3185,7 @@ fn record_comment_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: 
                     &mut state.comment_range_end_ids,
                     state.fact_cap,
                     &mut state.fact_capped,
-                    attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse),
+                    attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
                 );
             }
         }
@@ -2352,7 +3194,7 @@ fn record_comment_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: 
                 &mut state.facts.comment_para_ids,
                 cap,
                 &mut state.fact_capped,
-                attr_ns(attrs, res, NS_W14, b"paraId").map(HexId::parse),
+                attr_ns_legacy(attrs, res, NS_W14, b"paraId").map(HexId::parse),
                 part,
             );
         }
@@ -2374,16 +3216,40 @@ fn record_note_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Na
     let cap = state.fact_cap;
     match id.local.as_str() {
         "footnoteReference" if id.w() => {
-            push_capped(&mut state.facts.footnote_refs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            push_capped(
+                &mut state.facts.footnote_refs,
+                cap,
+                &mut state.fact_capped,
+                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+                part,
+            );
         }
         "endnoteReference" if id.w() => {
-            push_capped(&mut state.facts.endnote_refs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            push_capped(
+                &mut state.facts.endnote_refs,
+                cap,
+                &mut state.fact_capped,
+                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+                part,
+            );
         }
         "footnote" if id.w() && role.is_footnotes() => {
-            push_capped(&mut state.facts.footnote_defs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            push_capped(
+                &mut state.facts.footnote_defs,
+                cap,
+                &mut state.fact_capped,
+                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+                part,
+            );
         }
         "endnote" if id.w() && role.is_endnotes() => {
-            push_capped(&mut state.facts.endnote_defs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            push_capped(
+                &mut state.facts.endnote_defs,
+                cap,
+                &mut state.fact_capped,
+                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+                part,
+            );
         }
         _ => {}
     }
@@ -2409,13 +3275,13 @@ fn record_bookmark_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res:
                 state.fact_capped = true;
                 return;
             }
-            if let Some(x) = attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse) {
+            if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse) {
                 state.bookmark_starts.insert(x.clone());
                 push_capped(&mut state.facts.bookmarks, state.fact_cap, &mut state.fact_capped, Some(x), part);
             }
         }
         "bookmarkEnd" if id.w() => {
-            if let Some(x) = attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse) {
+            if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse) {
                 if state.bookmark_ends.len() >= state.fact_cap {
                     state.fact_capped = true;
                 } else {
@@ -2441,7 +3307,13 @@ fn record_revision_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res:
     let is_revision =
         matches!(id.local.as_str(), "ins" | "del" | "moveFrom" | "moveTo" | "rPrChange" | "pPrChange" | "sectPrChange" | "cellIns" | "cellDel");
     if id.w() && is_revision {
-        push_capped(&mut state.facts.revisions, state.fact_cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+        push_capped(
+            &mut state.facts.revisions,
+            state.fact_cap,
+            &mut state.fact_capped,
+            attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+            part,
+        );
     }
 }
 
@@ -2459,16 +3331,16 @@ fn record_reference_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res
     let cap = state.fact_cap;
     match id.local.as_str() {
         "headerReference" if id.w() && role.is_main() => {
-            push_capped(&mut state.facts.header_refs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_R, b"id").map(RelId::from), part);
+            push_capped(&mut state.facts.header_refs, cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_R, b"id").map(RelId::from), part);
         }
         "footerReference" if id.w() && role.is_main() => {
-            push_capped(&mut state.facts.footer_refs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_R, b"id").map(RelId::from), part);
+            push_capped(&mut state.facts.footer_refs, cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_R, b"id").map(RelId::from), part);
         }
         "pStyle" | "rStyle" if id.w() => {
-            push_capped(&mut state.facts.style_refs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"val").map(StyleId::from), part);
+            push_capped(&mut state.facts.style_refs, cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_W, b"val").map(StyleId::from), part);
         }
         "numId" if id.w() => {
-            push_capped(&mut state.facts.num_ids, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"val").map(DecimalId::parse), part);
+            push_capped(&mut state.facts.num_ids, cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_W, b"val").map(DecimalId::parse), part);
         }
         _ => {}
     }
@@ -2533,10 +3405,10 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
     }
     match id.local.as_str() {
         "fldChar" => {
-            if let Some(t) = attr_ns(attrs, res, NS_W, b"fldCharType") {
-                match t.as_str() {
-                    "begin" => state.fld_depth += 1,
-                    "end" => {
+            if let Some(attr) = select_fld_char_type(attrs, res) {
+                match crate::xml::attr_value_legacy(attr).as_deref() {
+                    Some("begin") => state.fld_depth += 1,
+                    Some("end") => {
                         if state.fld_depth == 0 {
                             if state.fld_state_unknown {
                             } else if state.fld_unresolved_seen {
@@ -2548,13 +3420,18 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
                             state.fld_depth -= 1;
                         }
                     }
-                    _ => {}
+                    Some("separate") => {}
+                    // Word accepts noncanonical spellings without requiring a balanced field;
+                    // a present w:fldCharType whose value is obscured (general entity) or rejected
+                    // likewise cannot be classified as canonical. Do not guess aliases or let the
+                    // remaining canonical markers cause a Fail.
+                    Some(_) | None => state.fld_noncanonical = true,
                 }
             }
         }
         "moveFromRangeStart" => {
             state.facts.move_range_starts += 1;
-            if let Some(x) = attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse) {
+            if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse) {
                 if state.move_from_start.len() >= state.fact_cap || state.move_start_ids.len() >= state.fact_cap {
                     state.fact_capped = true;
                 } else {
@@ -2562,14 +3439,19 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
                     state.move_start_ids.push(x);
                 }
             }
-            insert_name(&mut state.move_from_names, state.fact_cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"name"));
+            insert_name(&mut state.move_from_names, state.fact_cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_W, b"name"));
         }
         "moveFromRangeEnd" => {
-            insert_name(&mut state.move_from_end, state.fact_cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse));
+            insert_name(
+                &mut state.move_from_end,
+                state.fact_cap,
+                &mut state.fact_capped,
+                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+            );
         }
         "moveToRangeStart" => {
             state.facts.move_range_starts += 1;
-            if let Some(x) = attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse) {
+            if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse) {
                 if state.move_to_start.len() >= state.fact_cap || state.move_start_ids.len() >= state.fact_cap {
                     state.fact_capped = true;
                 } else {
@@ -2577,10 +3459,15 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
                     state.move_start_ids.push(x);
                 }
             }
-            insert_name(&mut state.move_to_names, state.fact_cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"name"));
+            insert_name(&mut state.move_to_names, state.fact_cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_W, b"name"));
         }
         "moveToRangeEnd" => {
-            insert_name(&mut state.move_to_end, state.fact_cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse));
+            insert_name(
+                &mut state.move_to_end,
+                state.fact_cap,
+                &mut state.fact_capped,
+                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+            );
         }
         "ins" | "del" | "moveFrom" | "moveTo" => {
             if !empty {
@@ -2590,21 +3477,21 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
         "customXml" => {
             if state.wrapper_depth > 0 {
                 acc.add(
-                    "CUSTOMXML-SCHEMA",
+                    &crate::CUSTOMXML_SCHEMA,
                     Some(part.to_string()),
                     format!("a w:customXml appears inside a revision or move wrapper in {part}; MS-OI29500 says Word will not open such a document"),
                 );
             }
         }
         "t" if state.del_depth > 0 => {
-            acc.add("STRUCT-DELTEXT", Some(part.to_string()), format!("a w:t element appears inside a w:del in {part}"));
+            acc.add(&crate::STRUCT_DELTEXT, Some(part.to_string()), format!("a w:t element appears inside a w:del in {part}"));
         }
         "delText" if state.del_depth == 0 => {
             if state.frames.iter().any(|f| f.unresolved & U_DEL != 0) {
                 // The enclosing element may be the `w:del` this is judged against: not decided.
                 state.withheld.insert("STRUCT-DELTEXT");
             } else {
-                acc.add("STRUCT-DELTEXT", Some(part.to_string()), format!("a w:delText element appears outside a w:del in {part}"));
+                acc.add(&crate::STRUCT_DELTEXT, Some(part.to_string()), format!("a w:delText element appears outside a w:del in {part}"));
             }
         }
         _ => {}
@@ -2629,7 +3516,7 @@ fn collect_content_part(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolve
 
     if id.w()
         && id.local == "contentPart"
-        && let Some(v) = attr_ns(attrs, res, NS_R, b"id")
+        && let Some(v) = attr_ns_legacy(attrs, res, NS_R, b"id")
     {
         if out.len() >= cap {
             *capped = true;
@@ -2652,7 +3539,7 @@ fn collect_ink_content_part(id: &ElemId, attrs: &[Attribute], res: &NamespaceRes
 
     if id.ns == Some(NS_W14.as_bytes())
         && id.local == "contentPart"
-        && let Some(value) = attr_ns(attrs, res, NS_R, b"id")
+        && let Some(value) = attr_ns_legacy(attrs, res, NS_R, b"id")
     {
         if out.ink_content_parts.len() >= cap {
             out.ink_content_part_capped = true;
@@ -2705,7 +3592,7 @@ fn collect_refs(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, out: 
             out.drawing_refs_complete = false;
             continue;
         }
-        let Ok(v) = a.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
+        let Some(v) = crate::xml::attr_value_legacy(a) else {
             out.drawing_refs_complete = false;
             continue;
         };
@@ -2713,7 +3600,7 @@ fn collect_refs(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, out: 
             *capped = true;
             return;
         }
-        out.refs.push(RefFact { attr: String::from_utf8_lossy(l).into_owned(), value: v.into_owned().into(), image: image_elem });
+        out.refs.push(RefFact { attr: String::from_utf8_lossy(l).into_owned(), value: v.into(), image: image_elem });
     }
 }
 
@@ -2729,7 +3616,7 @@ fn report_unpaired(acc: &mut Acc, part: &str, tag: &str, set: &BTreeSet<DecimalI
     }
 
     for id in set.iter().filter(|id| counterpart.missing(id)) {
-        acc.add("STRUCT-MOVE-UNPAIRED", Some(part.to_string()), format!("{tag} with w:id {id} in {part} has no matching {want}"));
+        acc.add(&crate::STRUCT_MOVE_UNPAIRED, Some(part.to_string()), format!("{tag} with w:id {id} in {part} has no matching {want}"));
     }
 }
 
@@ -2745,7 +3632,7 @@ fn report_name_pairs(acc: &mut Acc, part: &str, tag: &str, names: &BTreeSet<Stri
     }
 
     for name in names.iter().filter(|name| other.missing(name)) {
-        acc.add("STRUCT-MOVE-UNPAIRED", Some(part.to_string()), format!("{tag} name {name} in {part} has no matching {want} name"));
+        acc.add(&crate::STRUCT_MOVE_UNPAIRED, Some(part.to_string()), format!("{tag} name {name} in {part} has no matching {want} name"));
     }
 }
 
@@ -2764,7 +3651,7 @@ fn report_duplicate_move_ids(acc: &mut Acc, part: &str, ids: &[DecimalId]) {
     let mut reported = BTreeSet::new();
     for id in ids {
         if !seen.insert(id) && reported.insert(id) {
-            acc.add("STRUCT-MOVE-UNPAIRED", Some(part.to_string()), format!("move range-start id {id} appears more than once in {part}"));
+            acc.add(&crate::STRUCT_MOVE_UNPAIRED, Some(part.to_string()), format!("move range-start id {id} appears more than once in {part}"));
         }
     }
 }
@@ -2790,10 +3677,10 @@ fn report_comment_ranges(
     }
 
     for id in starts.iter().filter(|id| complete_ends.missing(id)) {
-        acc.add("COMMENT-RANGE-UNPAIRED", Some(part.to_string()), format!("w:commentRangeStart with w:id {id} in {part} has no matching w:commentRangeEnd; Word anchors the comment at its commentReference instead of the range"));
+        acc.add(&crate::COMMENT_RANGE_UNPAIRED, Some(part.to_string()), format!("w:commentRangeStart with w:id {id} in {part} has no matching w:commentRangeEnd; Word anchors the comment at its commentReference instead of the range"));
     }
     for id in ends.iter().filter(|id| complete_starts.missing(id)) {
-        acc.add("COMMENT-RANGE-UNPAIRED", Some(part.to_string()), format!("w:commentRangeEnd with w:id {id} in {part} has no matching w:commentRangeStart; Word anchors the comment at its commentReference instead of the range"));
+        acc.add(&crate::COMMENT_RANGE_UNPAIRED, Some(part.to_string()), format!("w:commentRangeEnd with w:id {id} in {part} has no matching w:commentRangeStart; Word anchors the comment at its commentReference instead of the range"));
     }
 }
 
@@ -2816,10 +3703,10 @@ fn report_bookmarks(
     }
 
     for id in starts.iter().filter(|id| complete_ends.missing(id)) {
-        acc.add("BOOKMARK-UNPAIRED", Some(part.to_string()), format!("w:bookmarkStart with w:id {id} in {part} has no matching w:bookmarkEnd"));
+        acc.add(&crate::BOOKMARK_UNPAIRED, Some(part.to_string()), format!("w:bookmarkStart with w:id {id} in {part} has no matching w:bookmarkEnd"));
     }
     for id in ends.iter().filter(|id| complete_starts.missing(id)) {
-        acc.add("BOOKMARK-UNPAIRED", Some(part.to_string()), format!("w:bookmarkEnd with w:id {id} in {part} has no matching w:bookmarkStart"));
+        acc.add(&crate::BOOKMARK_UNPAIRED, Some(part.to_string()), format!("w:bookmarkEnd with w:id {id} in {part} has no matching w:bookmarkStart"));
     }
 }
 
@@ -2842,7 +3729,8 @@ fn completed_pairs<K: Eq + std::hash::Hash>(values: &BTreeSet<K>) -> Option<Comp
 /// not. The rules in this class are:
 ///
 /// - `FLD-UNBALANCED` for a `w:fldChar` `end` seen at field depth 0 — field nesting is ordered, so
-///   the prefix already proves the end is unbalanced whatever follows.
+///   the prefix proves the end is unbalanced unless a noncanonical field spelling makes the
+///   story's field balance unreliable.
 /// - `STRUCT-MOVE-UNPAIRED` for a duplicate move range-start id — once an id has appeared twice in
 ///   the prefix, the duplicate exists regardless of the rest.
 /// - `PARAID-DUP` for a repeated `w14:paraId` value in the part — same reasoning.
@@ -2860,7 +3748,7 @@ fn finish_prefix(state: &State, part: &str, acc: &mut Acc) {
     for (key, occ) in &state.para_ids {
         if occ.is_duplicate() {
             acc.add(
-                "PARAID-DUP",
+                &crate::PARAID_DUP,
                 Some(part.to_string()),
                 format!(
                     "w14:paraId value {key} appears on more than one element in {part}; MS-DOCX requires a paraId to be unique within the document part"
@@ -2868,8 +3756,8 @@ fn finish_prefix(state: &State, part: &str, acc: &mut Acc) {
             );
         }
     }
-    if state.fld_extra_end > 0 {
-        acc.add("FLD-UNBALANCED", Some(part.to_string()), format!("{part} has {} w:fldChar end(s) with no open begin", state.fld_extra_end));
+    if state.fld_extra_end > 0 && !state.fld_noncanonical {
+        acc.add(&crate::FLD_UNBALANCED, Some(part.to_string()), format!("{part} has {} w:fldChar end(s) with no open begin", state.fld_extra_end));
     }
 }
 
@@ -2912,8 +3800,8 @@ fn finish_completion(state: &State, part: &str, acc: &mut Acc) {
     if open(FAMILY_COMMENT) {
         report_comment_ranges(acc, part, &state.comment_range_start_ids, &state.comment_range_end_ids, &comment_starts, &comment_ends);
     }
-    if state.fld_depth > 0 && open(FAMILY_FIELD) {
-        acc.add("FLD-UNBALANCED", Some(part.to_string()), format!("{part} has {} unclosed w:fldChar begin(s)", state.fld_depth));
+    if state.fld_depth > 0 && !state.fld_noncanonical && open(FAMILY_FIELD) {
+        acc.add(&crate::FLD_UNBALANCED, Some(part.to_string()), format!("{part} has {} unclosed w:fldChar begin(s)", state.fld_depth));
     }
 }
 
@@ -2930,7 +3818,7 @@ fn completion_dependent_pending(state: &State) -> bool {
         package_loss: "independent";
     }
 
-    state.fld_depth > 0
+    (state.fld_depth > 0 && !state.fld_noncanonical)
         || state.move_from_start != state.move_from_end
         || state.move_to_start != state.move_to_end
         || state.move_from_names != state.move_to_names
@@ -2969,7 +3857,7 @@ fn unresolved_pairing_pending(state: &State) -> bool {
     }
 
     let families = state.unresolved_families;
-    (families & FAMILY_FIELD != 0 && (state.fld_depth > 0 || state.fld_end_withheld))
+    (families & FAMILY_FIELD != 0 && !state.fld_noncanonical && (state.fld_depth > 0 || state.fld_end_withheld))
         || (families & FAMILY_MOVE != 0
             && (state.move_from_start != state.move_from_end
                 || state.move_to_start != state.move_to_end
@@ -3023,139 +3911,143 @@ fn attr_unknown(attrs: &[Attribute], res: &NamespaceResolver, uri: &str, local: 
             && a.key.local_name().as_ref() == local
             && match res.resolve_attribute(a.key).0 {
                 ResolveResult::Unknown(_) => true,
-                r => ns_matches(r, uri) && a.normalized_value(quick_xml::XmlVersion::Implicit1_0).is_err(),
+                r => ns_matches(r, uri) && crate::xml::attr_value_legacy(a).is_none(),
             }
     })
 }
 
-/// The local names of Office Math (ECMA-376 Part 1 §22.1.2) elements: an unresolved ancestor is a possible math
-/// ancestor of a stray `m:*` element only when it is named like one.
+/// The 124 local names of Office Math (ECMA-376 Part 1 §22.1.2, `shared-math.xsd`) elements,
+/// in ASCII-sorted order: an unresolved ancestor is a possible math ancestor of a stray `m:*`
+/// element only when it is named like one.
+const OMML_NAMES: &[&str] = &[
+    "acc",
+    "accPr",
+    "aln",
+    "alnScr",
+    "argPr",
+    "argSz",
+    "bar",
+    "barPr",
+    "baseJc",
+    "begChr",
+    "borderBox",
+    "borderBoxPr",
+    "box",
+    "boxPr",
+    "brk",
+    "brkBin",
+    "brkBinSub",
+    "cGp",
+    "cGpRule",
+    "cSp",
+    "chr",
+    "count",
+    "ctrlPr",
+    "d",
+    "dPr",
+    "defJc",
+    "deg",
+    "degHide",
+    "den",
+    "diff",
+    "dispDef",
+    "e",
+    "endChr",
+    "eqArr",
+    "eqArrPr",
+    "f",
+    "fName",
+    "fPr",
+    "func",
+    "funcPr",
+    "groupChr",
+    "groupChrPr",
+    "grow",
+    "hideBot",
+    "hideLeft",
+    "hideRight",
+    "hideTop",
+    "intLim",
+    "interSp",
+    "intraSp",
+    "jc",
+    "lMargin",
+    "lim",
+    "limLoc",
+    "limLow",
+    "limLowPr",
+    "limUpp",
+    "limUppPr",
+    "lit",
+    "m",
+    "mPr",
+    "mathFont",
+    "mathPr",
+    "maxDist",
+    "mc",
+    "mcJc",
+    "mcPr",
+    "mcs",
+    "mr",
+    "nary",
+    "naryLim",
+    "naryPr",
+    "noBreak",
+    "nor",
+    "num",
+    "oMath",
+    "oMathPara",
+    "oMathParaPr",
+    "objDist",
+    "opEmu",
+    "phant",
+    "phantPr",
+    "plcHide",
+    "pos",
+    "postSp",
+    "preSp",
+    "r",
+    "rMargin",
+    "rPr",
+    "rSp",
+    "rSpRule",
+    "rad",
+    "radPr",
+    "sPre",
+    "sPrePr",
+    "sSub",
+    "sSubPr",
+    "sSubSup",
+    "sSubSupPr",
+    "sSup",
+    "sSupPr",
+    "scr",
+    "sepChr",
+    "show",
+    "shp",
+    "smallFrac",
+    "strikeBLTR",
+    "strikeH",
+    "strikeTLBR",
+    "strikeV",
+    "sty",
+    "sub",
+    "subHide",
+    "sup",
+    "supHide",
+    "t",
+    "transp",
+    "type",
+    "vertJc",
+    "wrapIndent",
+    "wrapRight",
+    "zeroAsc",
+    "zeroDesc",
+    "zeroWid",
+];
+
 fn is_omml_name(local: &str) -> bool {
-    matches!(
-        local,
-        "acc"
-            | "accPr"
-            | "aln"
-            | "alnScr"
-            | "argPr"
-            | "argSz"
-            | "bar"
-            | "barPr"
-            | "baseJc"
-            | "begChr"
-            | "borderBox"
-            | "borderBoxPr"
-            | "box"
-            | "boxPr"
-            | "brk"
-            | "brkBin"
-            | "brkBinSub"
-            | "cGp"
-            | "cGpRule"
-            | "chr"
-            | "count"
-            | "cSp"
-            | "ctrlPr"
-            | "d"
-            | "degHide"
-            | "den"
-            | "diff"
-            | "dispDef"
-            | "dPr"
-            | "e"
-            | "endChr"
-            | "eqArr"
-            | "eqArrPr"
-            | "f"
-            | "fName"
-            | "fPr"
-            | "func"
-            | "funcPr"
-            | "gc"
-            | "groupChr"
-            | "groupChrPr"
-            | "grow"
-            | "hideBot"
-            | "hideLeft"
-            | "hideRight"
-            | "hideTop"
-            | "interSp"
-            | "intLim"
-            | "intraSp"
-            | "jc"
-            | "lim"
-            | "limLoc"
-            | "limLow"
-            | "limLowPr"
-            | "limUpp"
-            | "limUppPr"
-            | "lit"
-            | "lMargin"
-            | "m"
-            | "mathFont"
-            | "mathPr"
-            | "maxDist"
-            | "mc"
-            | "mcJc"
-            | "mcPr"
-            | "mcs"
-            | "mPr"
-            | "mr"
-            | "nary"
-            | "naryLim"
-            | "naryPr"
-            | "noBreak"
-            | "nor"
-            | "num"
-            | "objDist"
-            | "oMath"
-            | "oMathPara"
-            | "oMathParaPr"
-            | "opEmu"
-            | "phant"
-            | "phantPr"
-            | "plcHide"
-            | "pos"
-            | "postSp"
-            | "preSp"
-            | "r"
-            | "rad"
-            | "radPr"
-            | "rMargin"
-            | "rPr"
-            | "rSp"
-            | "rSpRule"
-            | "scr"
-            | "sepChr"
-            | "show"
-            | "shp"
-            | "smallFrac"
-            | "sPre"
-            | "sPrePr"
-            | "sSub"
-            | "sSubPr"
-            | "sSubSup"
-            | "sSubSupPr"
-            | "sSup"
-            | "sSupPr"
-            | "strikeBLTR"
-            | "strikeH"
-            | "strikeTLBR"
-            | "strikeV"
-            | "sty"
-            | "sub"
-            | "subHide"
-            | "sup"
-            | "supHide"
-            | "t"
-            | "transp"
-            | "type"
-            | "vertJc"
-            | "wrap"
-            | "zeroAsc"
-            | "zeroDesc"
-            | "zeroWid"
-    )
+    OMML_NAMES.binary_search(&local).is_ok()
 }
 
 fn unresolved_roles(id: &ElemId) -> u8 {
@@ -3176,9 +4068,41 @@ fn unresolved_roles(id: &ElemId) -> u8 {
     }
 }
 
-/// The value of an attribute as a parser delivers it, when it holds references only to predefined entities, characters
-/// and plain-text internal entities of a resolved DOCTYPE subset (a bounded, non-recursive expansion); `None` otherwise.
-fn delivered_attribute_value(raw: &[u8], decls: &BTreeMap<String, String>) -> Option<String> {
+/// Result of reading `mc:Ignorable` at the `XML-UNDECLARED-PREFIX` grading boundary.
+enum IgnorableAttr {
+    /// Operative attribute value (clean, predefined XML escapes, or character references only).
+    Operative(String),
+    /// Deliberate general-entity expansion from a resolved DOCTYPE internal subset when
+    /// `xml::attr_value` reported `GENERAL_ENTITY` taint.
+    ///
+    /// Recorded decision (PR 3 / #10093): existing grading behaviour pinned by
+    /// `lib.rs::diagnostics_are_never_made_from_unknowns` grades this expanded value as
+    /// `XML-UNDECLARED-PREFIX` rather than withholding. Whether Word expands general entities in
+    /// `mc:Ignorable` inside a tolerated DOCTYPE part is unmeasured; follow-up measurement owed.
+    DeliberatelyExpandedEntity(String),
+    /// Inherited fallback expansion when `xml::attr_value` returned `None` (e.g. a malformed or
+    /// XML-1.0-forbidden character reference such as `&#0;`, `&#1;`, or `&#X...;`) while a
+    /// resolved DOCTYPE internal subset is present. Because `deliberately_expand_ignorable_entities`
+    /// walks the raw bytes directly, any declared plain-text general entities present in the same
+    /// attribute value (e.g. `mc:Ignorable="&u; &#0;"`) are also expanded into this same legacy
+    /// grading branch. Preserves pre-PR-3 `delivered_attribute_value` behaviour.
+    DeliberatelyExpandedMalformedOrMixedFallback(String),
+    /// Unreadable value (obscured without a resolvable plain-text subset, or unexpandable reference).
+    Unreadable,
+}
+
+/// Inherited expansion fallback for `mc:Ignorable` (bounded, non-recursive).
+///
+/// Reached whenever `xml::attr_value` withholds or rejects an `mc:Ignorable` value while a
+/// resolved DOCTYPE internal subset is present — both for declared plain-text general entities
+/// (recorded decision, PR 3 / #10093, pinned by `diagnostics_are_never_made_from_unknowns` pending
+/// a Word measurement) and for malformed/forbidden XML 1.0 character references (such as `&#0;`,
+/// `&#1;`, or `&#X...;`, including mixed values like `&u; &#0;` where declared plain-text general
+/// entities in the same attribute are expanded alongside the character reference) that
+/// `char::from_u32` still decodes (inherited pre-PR-3 behaviour).
+/// Returns `None` on references outside predefined entities, character references, and plain-text
+/// internal entities of a resolved DOCTYPE subset, or past the output bound.
+fn deliberately_expand_ignorable_entities(raw: &[u8], decls: &BTreeMap<String, String>) -> Option<String> {
     observation_contract! {
         rules: "-";
         collections: "type.BTreeMap*1";
@@ -3224,6 +4148,38 @@ fn delivered_attribute_value(raw: &[u8], decls: &BTreeMap<String, String>) -> Op
     Some(out)
 }
 
+/// Read `mc:Ignorable` through the parse-level [`AttrValue`] taint boundary, distinguishing
+/// operative values, deliberate general-entity expansion from a resolved DOCTYPE subset, and the
+/// inherited malformed-char-ref or mixed-fallback expansion (which also expands any declared
+/// plain-text general entities in the same attribute value) when a resolved subset is present.
+fn read_mc_ignorable(attr: &Attribute, entities: Option<&BTreeMap<String, String>>) -> IgnorableAttr {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeMap*1";
+        scope: "one mc:Ignorable attribute value and the declarations of a resolved internal subset";
+        loss: "a reference to anything but a predefined, character or plain internal entity; output bound";
+        fallback: "return Unreadable so the caller marks ignorable_unread";
+        package_loss: "independent";
+    }
+
+    let parsed = crate::xml::attr_value(attr);
+    let has_general_entity = match parsed {
+        Some(value) if value.is_operative() => {
+            if let Some(operative) = value.into_operative() {
+                return IgnorableAttr::Operative(operative);
+            }
+            false
+        }
+        Some(_) => true,
+        None => false,
+    };
+    match entities.and_then(|decls| deliberately_expand_ignorable_entities(&attr.value, decls)) {
+        Some(expanded) if has_general_entity => IgnorableAttr::DeliberatelyExpandedEntity(expanded),
+        Some(expanded) => IgnorableAttr::DeliberatelyExpandedMalformedOrMixedFallback(expanded),
+        None => IgnorableAttr::Unreadable,
+    }
+}
+
 /// Detect attribute prefixes that are undeclared or referenced in `mc:Ignorable` without a namespace declaration.
 fn check_prefixes(
     declared: &[Vec<String>],
@@ -3245,20 +4201,23 @@ fn check_prefixes(
         match res.resolve_attribute(a.key).0 {
             ResolveResult::Unknown(p) => push_unknown_prefix(out, declared, extra, Some(&lossy(&p))),
             ResolveResult::Bound(Namespace(ns)) if ns == NS_MC.as_bytes() && a.key.local_name().as_ref() == b"Ignorable" => {
-                // The value is what the parser delivers: an entity of a resolved subset is read as its replacement text.
-                let delivered = a
-                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                    .ok()
-                    .map(|v| v.into_owned())
-                    .or_else(|| entities.and_then(|decls| delivered_attribute_value(&a.value, decls)));
-                if let Some(v) = delivered {
-                    for pfx in v.split_whitespace() {
-                        if pfx != "xml" && nearest_binding(declared, extra, pfx) == Binding::Undeclared {
-                            out.unknown_prefixes.push(pfx.to_string());
+                match read_mc_ignorable(a, entities) {
+                    // Recorded decision (PR 3 / #10093): grade operative values, deliberate
+                    // plain-text entity expansion (pinned by
+                    // `diagnostics_are_never_made_from_unknowns`; Word measurement owed), and the
+                    // inherited malformed-char-ref / mixed fallback when a resolved subset is present.
+                    IgnorableAttr::Operative(v)
+                    | IgnorableAttr::DeliberatelyExpandedEntity(v)
+                    | IgnorableAttr::DeliberatelyExpandedMalformedOrMixedFallback(v) => {
+                        for pfx in v.split_whitespace() {
+                            if pfx != "xml" && nearest_binding(declared, extra, pfx) == Binding::Undeclared {
+                                out.unknown_prefixes.push(pfx.to_string());
+                            }
                         }
                     }
-                } else {
-                    out.ignorable_unread = true;
+                    IgnorableAttr::Unreadable => {
+                        out.ignorable_unread = true;
+                    }
                 }
             }
             _ => {}
@@ -3308,25 +4267,31 @@ fn nearest_binding(declared: &[Vec<String>], extra: &[String], pfx: &str) -> Bin
 fn declarations(attrs: &[Attribute]) -> Vec<String> {
     observation_contract! {
         rules: "-";
-        collections: "type.Vec*2";
+        collections: "type.HashSet*1,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
+    let mut seen = HashSet::new();
     let mut v = Vec::new();
     for a in attrs {
         if let Some(p) = a.key.as_ref().strip_prefix(b"xmlns:")
             && !p.is_empty()
         {
-            v.push(lossy(p));
+            let prefix = lossy(p);
+            if !seen.insert(p) {
+                v.push(format!("{UNRESOLVED_MARK}{prefix}"));
+                continue;
+            }
+            v.push(prefix.clone());
             // The declaration exists but its value cannot be expanded: unknown, not undeclared. An empty
             // value un-declares the prefix for the scope it opens.
-            match a.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
-                Err(_) => v.push(format!("{UNRESOLVED_MARK}{}", lossy(p))),
-                Ok(value) if value.is_empty() => v.push(format!("{RESET_MARK}{}", lossy(p))),
-                Ok(_) => {}
+            match crate::xml::attr_value_legacy(a) {
+                None => v.push(format!("{UNRESOLVED_MARK}{prefix}")),
+                Some(value) if value.is_empty() => v.push(format!("{RESET_MARK}{prefix}")),
+                Some(_) => {}
             }
         }
     }
@@ -3414,12 +4379,16 @@ fn namespace_unresolved(id: &ElemId, declared: &[Vec<String>], extra: &[String])
     id.unknown.as_deref().is_some_and(|prefix| prefix.is_empty() || nearest_binding(declared, extra, prefix) == Binding::Unresolved)
 }
 
-/// Find an attribute with the given namespace URI and local name, returning its normalized value.
-fn attr_ns(attrs: &[Attribute], res: &NamespaceResolver, uri: &str, name: &[u8]) -> Option<String> {
-    attrs
-        .iter()
-        .find(|a| ns_matches(res.resolve_attribute(a.key).0, uri) && a.key.local_name().as_ref() == name)
-        .and_then(|a| a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|c| c.into_owned()))
+/// Find an attribute with the given namespace URI and local name, returning its taint-carrying value.
+pub(crate) fn attr_ns_value(attrs: &[Attribute], res: &NamespaceResolver, uri: &str, name: &[u8]) -> Option<AttrValue> {
+    attrs.iter().find(|a| ns_matches(res.resolve_attribute(a.key).0, uri) && a.key.local_name().as_ref() == name).and_then(crate::xml::attr_value)
+}
+
+/// Legacy namespaced attribute accessor returning only the normalized string for operative values
+/// and `None` for general entities or malformed escapes. New checks must use [`attr_ns_value`]
+/// instead.
+pub(crate) fn attr_ns_legacy(attrs: &[Attribute], res: &NamespaceResolver, uri: &str, name: &[u8]) -> Option<String> {
+    attr_ns_value(attrs, res, uri, name).and_then(AttrValue::into_operative)
 }
 
 /// Check whether a namespace resolve result matches the expected URI.
@@ -3427,15 +4396,40 @@ fn ns_matches(r: ResolveResult<'_>, uri: &str) -> bool {
     matches!(r, ResolveResult::Bound(Namespace(ns)) if ns == uri.as_bytes())
 }
 
-/// Find an unprefixed attribute by exact name, returning its normalized value.
-fn attr_plain(attrs: &[Attribute], name: &[u8]) -> Option<String> {
+/// Check whether an attribute QName carries a lexically valid XML Namespaces 1.0 `NCName` prefix
+/// (`craft_xml::is_name` with no `':'`, since `split_once(':')` yields the slice before the first colon).
+fn has_valid_ncname_prefix(key: QName<'_>) -> bool {
+    std::str::from_utf8(key.as_ref()).ok().and_then(|raw| raw.split_once(':')).is_some_and(|(prefix, _)| craft_xml::is_name(prefix))
+}
+
+/// Select the single `w:fldCharType` attribute eligible to govern a `w:fldChar` element.
+///
+/// Considers only attributes whose local name is `fldCharType`, whose raw prefix is a lexically
+/// valid XML Namespaces 1.0 `NCName`, and whose prefix resolves to `NS_W`. Permissively bound
+/// malformed prefixes (e.g. `xmlns:&#119;="..."` with `&#119;:fldCharType="..."`) are invisible
+/// to both value decoding and presence handling regardless of attribute order.
+fn select_fld_char_type<'a, 'b>(attrs: &'a [Attribute<'b>], res: &NamespaceResolver) -> Option<&'a Attribute<'b>> {
+    attrs
+        .iter()
+        .find(|a| a.key.local_name().as_ref() == b"fldCharType" && has_valid_ncname_prefix(a.key) && ns_matches(res.resolve_attribute(a.key).0, NS_W))
+}
+
+/// Find an unprefixed attribute by exact name, returning its taint-carrying value.
+pub(crate) fn attr_plain_value(attrs: &[Attribute], name: &[u8]) -> Option<AttrValue> {
     attrs
         .iter()
         .find(|a| {
             let k = a.key.as_ref();
-            !k.contains(&b':') && k == name
+            k.iter().all(|&b| b != b':') && k == name
         })
-        .and_then(|a| a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|c| c.into_owned()))
+        .and_then(crate::xml::attr_value)
+}
+
+/// Legacy unprefixed attribute accessor returning only the normalized string for operative values
+/// and `None` for general entities or malformed escapes. New checks must use [`attr_plain_value`]
+/// instead.
+pub(crate) fn attr_plain_legacy(attrs: &[Attribute], name: &[u8]) -> Option<String> {
+    attr_plain_value(attrs, name).and_then(AttrValue::into_operative)
 }
 
 /// Convert a byte slice to a UTF-8 String, replacing invalid sequences lossily.
@@ -3612,10 +4606,12 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
 }
 
 /// Expand the internal general entities a part references in element CONTENT, so a part whose declarations are
-/// spelled through an entity (`<!ENTITY item '<Relationship .../>'>` ... `&item;`) is read as expat delivers it.
+/// spelled through an entity (`<!ENTITY item '<Relationship .../>'>` ... `&item;`) is read as expat delivers it
+/// (used for legacy `.rels` loading and `scan_part`'s `rels_content_modelled` check).
 /// `None` (the part is left as it is) when anything lies outside what this models: an external or parameter
 /// entity, a declaration other than `<!ENTITY>`, a reference inside a tag, an undeclared entity, a replacement
-/// text with a character reference, recursion, or an expansion past the bound.
+/// text with a character reference, unbalanced element markup inside an entity, recursion, or an expansion past
+/// the bound.
 pub(crate) fn expand_content_entities(text: &str) -> Option<String> {
     observation_contract! {
         rules: "-";
@@ -3651,8 +4647,33 @@ pub(crate) fn expand_content_entities(text: &str) -> Option<String> {
     Some(out)
 }
 
+enum EntityTag<'a> {
+    Open(&'a str),
+    Close(&'a str),
+    Empty,
+}
+
+/// Classify a tag inside an internal general entity's replacement text (`depth > 0`) for
+/// XML 1.0 §4.3.2 balanced-element enforcement, rejecting markup declarations (`<!...`).
+fn classify_entity_tag(tag: &str) -> Option<EntityTag<'_>> {
+    if tag.starts_with("<!") {
+        return None;
+    }
+    if let Some(close_rest) = tag.strip_prefix("</") {
+        let close_name = close_rest.strip_suffix('>')?.trim_end_matches([' ', '\t', '\r', '\n']);
+        return Some(EntityTag::Close(close_name));
+    }
+    if tag.ends_with("/>") {
+        return Some(EntityTag::Empty);
+    }
+    let inner = tag.get(1..tag.len().saturating_sub(1))?;
+    let name = inner.split([' ', '\t', '\r', '\n', '/']).next()?;
+    (!name.is_empty()).then_some(EntityTag::Open(name))
+}
+
 /// Append `src` with its entity references in content replaced by their replacement text (see
-/// [`expand_content_entities`]); `None` when it cannot be done within the bounds.
+/// [`expand_content_entities`]); `None` when it cannot be done within the bounds or when an
+/// entity replacement text contains unbalanced element markup.
 /// `work_done` is incremented by the total bytes walked (source + intermediate expansions),
 /// and must not exceed `work_limit`.
 fn expand_into(
@@ -3665,7 +4686,7 @@ fn expand_into(
 ) -> Option<()> {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1,type.BTreeMap*1";
+        collections: "field.bytes*1,type.BTreeMap*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -3676,6 +4697,7 @@ fn expand_into(
     if depth > 4 {
         return None;
     }
+    let mut open_tags = Vec::new();
     let mut at = 0;
     while at < src.len() {
         let rest = src.get(at..)?;
@@ -3706,7 +4728,15 @@ fn expand_into(
                     _ => {}
                 }
             }
-            length?
+            let tag_len = length?;
+            if depth > 0 {
+                match classify_entity_tag(rest.get(..tag_len)?)? {
+                    EntityTag::Open(name) => open_tags.push(name),
+                    EntityTag::Close(name) if open_tags.pop() != Some(name) => return None,
+                    EntityTag::Close(_) | EntityTag::Empty => {}
+                }
+            }
+            tag_len
         } else if rest.starts_with('&') {
             let semi = rest.find(';')?;
             let name = rest.get(1..semi)?;
@@ -3735,6 +4765,9 @@ fn expand_into(
             return None;
         }
         at += span;
+    }
+    if depth > 0 && !open_tags.is_empty() {
+        return None;
     }
     Some(())
 }
@@ -3880,7 +4913,7 @@ fn scan_general_ref(
     let body = String::from_utf8_lossy(content);
     if content.first() == Some(&b'#') {
         if let Some(desc) = bad_char_ref(&format!("&{body};")) {
-            acc.add("XML-INVALID-CHAR", Some(part.to_string()), format!("{part} contains {desc}, which is illegal in XML 1.0"));
+            acc.add(&crate::XML_INVALID_CHAR, Some(part.to_string()), format!("{part} contains {desc}, which is illegal in XML 1.0"));
         }
         return GeneralRefOutcome::Ok;
     }
@@ -3921,7 +4954,7 @@ fn scan_attr_refs(part: &str, attrs: &[Attribute], acc: &mut Acc) {
         while let Some(idx) = rest.find("&#") {
             let after = &rest[idx..];
             if let Some(desc) = bad_char_ref(after) {
-                acc.add("XML-INVALID-CHAR", Some(part.to_string()), format!("{part} contains {desc}, which is illegal in XML 1.0"));
+                acc.add(&crate::XML_INVALID_CHAR, Some(part.to_string()), format!("{part} contains {desc}, which is illegal in XML 1.0"));
                 break;
             }
             rest = &after[2..];
@@ -4038,8 +5071,7 @@ fn aux_open<'a>(
         && id.w()
         && attrs.iter().any(|a| {
             a.key.as_namespace_binding().is_none()
-                && (matches!(res.resolve_attribute(a.key).0, ResolveResult::Unknown(_))
-                    || a.normalized_value(quick_xml::XmlVersion::Implicit1_0).is_err())
+                && (matches!(res.resolve_attribute(a.key).0, ResolveResult::Unknown(_)) || crate::xml::attr_value_legacy(a).is_none())
         });
     Some(AuxOpen::Process(id, attrs))
 }
@@ -4131,7 +5163,7 @@ fn numbering_open(
     }
     match id.local.as_str() {
         "abstractNum" => {
-            if let Some(x) = attr_ns(attrs, res, NS_W, b"abstractNumId").map(DecimalId::parse) {
+            if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"abstractNumId").map(DecimalId::parse) {
                 if defs.abstract_ids.len() >= cap {
                     defs.capped = true;
                 } else {
@@ -4141,7 +5173,7 @@ fn numbering_open(
             false
         }
         "num" => {
-            if let Some(x) = attr_ns(attrs, res, NS_W, b"numId").map(DecimalId::parse) {
+            if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"numId").map(DecimalId::parse) {
                 if defs.num_ids.len() >= cap {
                     defs.capped = true;
                     *in_num = None;
@@ -4159,7 +5191,7 @@ fn numbering_open(
             }
         }
         "abstractNumId" => {
-            if let (Some(i), Some(v)) = (*in_num, attr_ns(attrs, res, NS_W, b"val").map(DecimalId::parse))
+            if let (Some(i), Some(v)) = (*in_num, attr_ns_legacy(attrs, res, NS_W, b"val").map(DecimalId::parse))
                 && let Some(slot) = defs.num_to_abstract.get_mut(i)
             {
                 slot.1 = Some(v);
@@ -4235,7 +5267,7 @@ fn push_style_num_id(out: &mut Vec<DecimalId>, capped: &mut bool, id: &ElemId, a
 
     if id.w()
         && id.local == "numId"
-        && let Some(v) = attr_ns(attrs, res, NS_W, b"val").map(DecimalId::parse)
+        && let Some(v) = attr_ns_legacy(attrs, res, NS_W, b"val").map(DecimalId::parse)
     {
         if out.len() >= cap {
             *capped = true;
@@ -4367,8 +5399,8 @@ pub(crate) fn parse_style_defs(text: &str, cap: usize, guard: &mut ParseGuard) -
                         if id.w() && id.local == "style" && depth == 2 {
                             total += 1;
                             current = Some(StyleDef {
-                                id: attr_ns(&attrs, reader.resolver(), NS_W, b"styleId").map(StyleId::from),
-                                style_type: attr_ns(&attrs, reader.resolver(), NS_W, b"type"),
+                                id: attr_ns_legacy(&attrs, reader.resolver(), NS_W, b"styleId").map(StyleId::from),
+                                style_type: attr_ns_legacy(&attrs, reader.resolver(), NS_W, b"type"),
                                 ..StyleDef::default()
                             });
                         } else if id.w()
@@ -4378,7 +5410,7 @@ pub(crate) fn parse_style_defs(text: &str, cap: usize, guard: &mut ParseGuard) -
                             && !def.name_seen
                         {
                             def.name_seen = true;
-                            def.name = attr_ns(&attrs, reader.resolver(), NS_W, b"val");
+                            def.name = attr_ns_legacy(&attrs, reader.resolver(), NS_W, b"val");
                         }
                     }
                 }
@@ -4398,8 +5430,8 @@ pub(crate) fn parse_style_defs(text: &str, cap: usize, guard: &mut ParseGuard) -
                                 capped = true;
                             } else {
                                 defs.push(StyleDef {
-                                    id: attr_ns(&attrs, reader.resolver(), NS_W, b"styleId").map(StyleId::from),
-                                    style_type: attr_ns(&attrs, reader.resolver(), NS_W, b"type"),
+                                    id: attr_ns_legacy(&attrs, reader.resolver(), NS_W, b"styleId").map(StyleId::from),
+                                    style_type: attr_ns_legacy(&attrs, reader.resolver(), NS_W, b"type"),
                                     ..StyleDef::default()
                                 });
                             }
@@ -4410,7 +5442,7 @@ pub(crate) fn parse_style_defs(text: &str, cap: usize, guard: &mut ParseGuard) -
                             && !def.name_seen
                         {
                             def.name_seen = true;
-                            def.name = attr_ns(&attrs, reader.resolver(), NS_W, b"val");
+                            def.name = attr_ns_legacy(&attrs, reader.resolver(), NS_W, b"val");
                         }
                     }
                 }
@@ -4501,7 +5533,7 @@ fn parse_part_names(text: &str, cap: usize, guard: &mut ParseGuard, ns: &str, el
         }
         let handle = |id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, names: &mut Vec<String>, capped: &mut bool| {
             if id.ns == Some(ns.as_bytes()) && id.local == elem {
-                let value = if namespaced_attr { attr_ns(attrs, res, NS_W, b"name") } else { attr_plain(attrs, b"name") };
+                let value = if namespaced_attr { attr_ns_legacy(attrs, res, NS_W, b"name") } else { attr_plain_legacy(attrs, b"name") };
                 if let Some(v) = value {
                     if names.len() >= cap {
                         *capped = true;
@@ -4559,7 +5591,7 @@ fn push_style_id(defs: &mut HashSet<StyleId>, capped: &mut bool, id: &ElemId, at
 
     if id.w()
         && id.local == "style"
-        && let Some(v) = attr_ns(attrs, res, NS_W, b"styleId")
+        && let Some(v) = attr_ns_legacy(attrs, res, NS_W, b"styleId")
     {
         if defs.len() >= cap {
             *capped = true;
@@ -4632,7 +5664,7 @@ fn push_attached_schema(out: &mut Vec<String>, capped: &mut bool, id: &ElemId, a
 
     if id.w()
         && id.local == "attachedSchema"
-        && let Some(v) = attr_ns(attrs, res, NS_W, b"val")
+        && let Some(v) = attr_ns_legacy(attrs, res, NS_W, b"val")
     {
         if out.len() >= cap {
             *capped = true;
@@ -4704,7 +5736,7 @@ fn push_custom_xml_schema(out: &mut Vec<String>, capped: &mut bool, id: &ElemId,
 
     if id.local_w(NS_DS)
         && id.local == "schemaRef"
-        && let Some(v) = attr_ns(attrs, res, NS_DS, b"uri")
+        && let Some(v) = attr_ns_legacy(attrs, res, NS_DS, b"uri")
     {
         if out.len() >= cap {
             *capped = true;
@@ -4784,10 +5816,10 @@ fn push_comment_ex(out: &mut CommentEx, id: &ElemId, attrs: &[Attribute], res: &
 
     if id.local_w(NS_W15)
         && id.local == "commentEx"
-        && let Some(para) = attr_ns(attrs, res, NS_W15, b"paraId")
+        && let Some(para) = attr_ns_legacy(attrs, res, NS_W15, b"paraId")
     {
         let para = HexId::parse(para);
-        let parent = attr_ns(attrs, res, NS_W15, b"paraIdParent").map(HexId::parse);
+        let parent = attr_ns_legacy(attrs, res, NS_W15, b"paraIdParent").map(HexId::parse);
         if out.entries.len() >= cap {
             out.capped = true;
         } else {
@@ -4860,7 +5892,7 @@ fn push_comment_id(out: &mut Vec<HexId>, capped: &mut bool, id: &ElemId, attrs: 
 
     if id.local_w(NS_W16CID)
         && id.local == "commentId"
-        && let Some(v) = attr_ns(attrs, res, NS_W16CID, b"paraId")
+        && let Some(v) = attr_ns_legacy(attrs, res, NS_W16CID, b"paraId")
     {
         if out.len() >= cap {
             *capped = true;
@@ -4975,5 +6007,494 @@ mod tests {
         let found = next_named_entity_ref(&text, 0);
         assert_eq!(found, Some(("target", text.len())));
         assert!(start.elapsed() < std::time::Duration::from_millis(200), "scanning took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn omml_name_list_matches_ecma_376_shared_math_elements() {
+        // Strictly ascending so binary_search is valid and duplicates are impossible.
+        assert!(OMML_NAMES.windows(2).all(|w| w[0] < w[1]));
+        let mut expected: Vec<&str> = crate::model::ELEMENTS.iter().filter_map(|el| el.name.strip_prefix("m:")).collect();
+        expected.sort_unstable();
+        assert_eq!(expected.len(), 124, "ECMA-376 Part 1 §22.1.2 defines 124 OMML elements");
+        assert_eq!(OMML_NAMES, expected.as_slice());
+        for name in ["defJc", "deg", "wrapIndent", "wrapRight"] {
+            assert!(is_omml_name(name), "ECMA-376 OMML element {name} must be recognised");
+        }
+        for bogus in ["gc", "wrap"] {
+            assert!(!is_omml_name(bogus), "non-ECMA name {bogus} must not be recognised as OMML");
+        }
+    }
+
+    #[test]
+    fn unresolved_comment_range_note_names_comment_pairing() {
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY ns "http://schemas.openxmlformats.org/wordprocessingml/2006/main">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:u="&ns;"><w:body><w:p><w:commentRangeStart w:id="1"/><u:commentRangeEnd w:id="1"/></w:p></w:body></w:document>"#;
+        let _ = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+        let report = acc.finish();
+        assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("comment") && n.contains("namespace is not resolved")),
+            "pairing coverage note must name comment ranges: {:?}",
+            report.coverage_notes
+        );
+    }
+
+    #[test]
+    fn unresolved_field_char_withholds_nothing_when_a_noncanonical_marker_suppresses_field_pairing() {
+        let scan = |fields: &str| {
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY ns "http://schemas.openxmlformats.org/wordprocessingml/2006/main">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:u="&ns;"><w:body><w:p><w:r>{fields}<u:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#
+            );
+            let _ = scan_part("word/document.xml", &xml, PartRole::Main, &mut acc);
+            acc.finish()
+        };
+        let pairing_note = |report: &crate::Report| report.coverage_notes.iter().any(|n| n.contains("namespace is not resolved"));
+
+        // An open begin the unresolved fldChar may close: field pairing could not be examined.
+        let canonical = scan(r#"<w:fldChar w:fldCharType="begin"/>"#);
+        assert_eq!(canonical.verdict, crate::Verdict::Incomplete, "{canonical:?}");
+        assert!(pairing_note(&canonical), "{canonical:?}");
+
+        // A noncanonical marker turns the part's field pairing check off whatever the unresolved element is.
+        let noncanonical = scan(r#"<w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="begin"/>"#);
+        assert!(!pairing_note(&noncanonical), "{noncanonical:?}");
+        assert_eq!(noncanonical.verdict, crate::Verdict::Pass, "{noncanonical:?}");
+    }
+
+    #[test]
+    fn skipped_alternate_content_pairing_note_avoids_positional_overclaim() {
+        // A completed mc:AlternateContent precedes the only range start in the part; the pairing
+        // coverage note must describe the skipped content and withheld completion checks without
+        // claiming a range was open across the skipped AlternateContent.
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><mc:AlternateContent><mc:Choice Requires="w14"><w:r/></mc:Choice><mc:Fallback><w:r/></mc:Fallback></mc:AlternateContent><w:commentRangeStart w:id="1"/></w:p></w:body></w:document>"#;
+        let _ = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+        let report = acc.finish();
+        assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
+        let pairing_notes: Vec<&str> =
+            report.coverage_notes.iter().map(String::as_str).filter(|n| n.contains("comment") && n.contains("mc:AlternateContent")).collect();
+        assert_eq!(pairing_notes.len(), 1, "expected one pairing coverage note naming comment and mc:AlternateContent: {:?}", report.coverage_notes);
+        let pairing_note = pairing_notes[0];
+        assert!(
+            pairing_note.contains("completion-dependent pairing checks were not run"),
+            "note must describe the withheld completion checks: {pairing_note}"
+        );
+        assert!(
+            !pairing_note.contains("across skipped") && !pairing_note.contains("open "),
+            "note must not claim a range was open across skipped mc:AlternateContent: {pairing_note}"
+        );
+    }
+
+    #[test]
+    fn scanner_attr_accessors_preserve_taint_and_match_pre_change() {
+        use crate::xml::RefKindMask;
+        use quick_xml::XmlVersion;
+
+        let pre = RefKindMask::PREDEFINED_XML;
+        let chr = RefKindMask::CHAR_REF;
+        let ent = RefKindMask::GENERAL_ENTITY;
+
+        let xml = concat!(
+            r#"<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#,
+            r#" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#,
+            r#" r:clean="rId1""#,
+            r#" r:pre="a&amp;b""#,
+            r#" r:chr="r&#x49;d1""#,
+            r#" r:ent="&hid;""#,
+            r#" r:prechr="&lt;&#x49;""#,
+            r#" r:preent="&amp;&hid;""#,
+            r#" r:chrent="&#x49;&hid;""#,
+            r#" r:all="&gt;&#x49;&hid;""#,
+            r#" r:bad="&#0;""#,
+            r#" plainClean="42""#,
+            r#" plainChr="&#52;2""#,
+            r#" plainEnt="&num;""#,
+            r#" plainCombo="&amp;&#52;&num;""#,
+            r#"/>"#,
+        );
+        let mut reader = XmlReader::new(xml);
+        let mut buf = Vec::new();
+        let event = reader.read_event_into(&mut buf);
+        assert!(matches!(event, Ok(Event::Empty(_))), "expected empty w:p element");
+        let Ok(Event::Empty(e)) = event else { return };
+        let attrs = attrs_of(&e);
+        assert!(attrs.is_some(), "expected valid attributes");
+        let Some(attrs) = attrs else { return };
+        let res = reader.resolver();
+
+        // Namespaced accessor checks.
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"clean"), Some(AttrValue::Clean("rId1".to_string())));
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"pre"), Some(AttrValue::Escaped("a&b".to_string(), pre)));
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"chr"), Some(AttrValue::Escaped("rId1".to_string(), chr)));
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"ent"), Some(AttrValue::Escaped("&hid;".to_string(), ent)));
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"prechr"), Some(AttrValue::Escaped("<I".to_string(), pre | chr)));
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"preent"), Some(AttrValue::Escaped("&&hid;".to_string(), pre | ent)));
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"chrent"), Some(AttrValue::Escaped("I&hid;".to_string(), chr | ent)));
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"all"), Some(AttrValue::Escaped(">I&hid;".to_string(), pre | chr | ent)));
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"bad"), None);
+
+        // Plain and DML accessor checks.
+        assert_eq!(attr_plain_value(&attrs, b"plainClean"), Some(AttrValue::Clean("42".to_string())));
+        assert_eq!(attr_plain_value(&attrs, b"plainChr"), Some(AttrValue::Escaped("42".to_string(), chr)));
+        assert_eq!(attr_plain_value(&attrs, b"plainEnt"), Some(AttrValue::Escaped("&num;".to_string(), ent)));
+        assert_eq!(attr_plain_value(&attrs, b"plainCombo"), Some(AttrValue::Escaped("&4&num;".to_string(), pre | chr | ent)));
+
+        assert_eq!(dml_attr_value(&attrs, b"plainChr"), Some(("&#52;2", Some(AttrValue::Escaped("42".to_string(), chr)))));
+        assert_eq!(dml_attr_value(&attrs, b"plainEnt"), Some(("&num;", Some(AttrValue::Escaped("&num;".to_string(), ent)))));
+
+        // Byte-identical comparison against pre-change quick-xml normalization on every attribute.
+        let pre_change_ns = |name: &[u8]| {
+            attrs
+                .iter()
+                .find(|a| ns_matches(res.resolve_attribute(a.key).0, NS_R) && a.key.local_name().as_ref() == name)
+                .and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok().map(Cow::into_owned))
+        };
+        for name in [b"clean" as &[u8], b"pre", b"chr", b"ent", b"prechr", b"preent", b"chrent", b"all", b"bad", b"missing"] {
+            assert_eq!(attr_ns_legacy(&attrs, res, NS_R, name), pre_change_ns(name));
+        }
+
+        let pre_change_plain = |name: &[u8]| {
+            attrs
+                .iter()
+                .find(|a| {
+                    let k = a.key.as_ref();
+                    !k.contains(&b':') && k == name
+                })
+                .and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok().map(Cow::into_owned))
+        };
+        for name in [b"plainClean" as &[u8], b"plainChr", b"plainEnt", b"plainCombo", b"missing"] {
+            assert_eq!(attr_plain_legacy(&attrs, name), pre_change_plain(name));
+            assert_eq!(
+                dml_attr_values_legacy(&attrs, name).map(|(_, norm)| norm),
+                attrs.iter().find(|a| a.key.as_ref() == name).map(|a| a.normalized_value(XmlVersion::Implicit1_0).ok().map(Cow::into_owned))
+            );
+        }
+    }
+
+    #[test]
+    fn mc_choice_requires_reads_through_attr_value() {
+        let eval = |requires_attr: &str| {
+            let xml = format!(
+                r#"<mc:Choice xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"{requires_attr}/>"#
+            );
+            let mut reader = XmlReader::new(&xml);
+            let mut buf = Vec::new();
+            let Ok(Event::Empty(e)) = reader.read_event_into(&mut buf) else {
+                return None;
+            };
+            let attrs = attrs_of(&e)?;
+            let decls = declarations(&attrs);
+            Some(choice_requires_state(&attrs, reader.resolver(), &[], &decls))
+        };
+
+        assert!(matches!(eval(""), Some(ChoiceState::Supported)));
+        assert!(matches!(eval(r#" Requires="wps""#), Some(ChoiceState::Supported)));
+        assert!(matches!(eval(r#" Requires="w&#x70;s""#), Some(ChoiceState::Supported)));
+        assert!(matches!(eval(r#" Requires="&cap;""#), Some(ChoiceState::Unresolved)));
+        assert!(matches!(eval(r#" Requires="w&#x70;s &cap;""#), Some(ChoiceState::Unresolved)));
+        assert!(matches!(eval(r#" Requires="&#0;""#), Some(ChoiceState::Unresolved)));
+    }
+
+    #[test]
+    fn read_mc_ignorable_distinguishes_general_entity_and_malformed_char_ref_fallbacks() {
+        use quick_xml::name::QName;
+        let attr = |raw: &'static [u8]| Attribute { key: QName(b"mc:Ignorable"), value: Cow::Borrowed(raw) };
+        let mut decls = BTreeMap::new();
+        decls.insert("u".to_string(), "zz".to_string());
+
+        assert!(matches!(read_mc_ignorable(&attr(b"w14"), Some(&decls)), IgnorableAttr::Operative(ref v) if v == "w14"));
+        assert!(matches!(read_mc_ignorable(&attr(b"&u;"), Some(&decls)), IgnorableAttr::DeliberatelyExpandedEntity(ref v) if v == "zz"));
+        assert!(matches!(
+            read_mc_ignorable(&attr(b"&#0;"), Some(&decls)),
+            IgnorableAttr::DeliberatelyExpandedMalformedOrMixedFallback(ref v) if v == "\0"
+        ));
+        assert!(matches!(
+            read_mc_ignorable(&attr(b"&u; &#0;"), Some(&decls)),
+            IgnorableAttr::DeliberatelyExpandedMalformedOrMixedFallback(ref v) if v == "zz \0"
+        ));
+        assert!(matches!(read_mc_ignorable(&attr(b"&u;"), None), IgnorableAttr::Unreadable));
+        assert!(matches!(read_mc_ignorable(&attr(b"&#0;"), None), IgnorableAttr::Unreadable));
+        assert!(matches!(read_mc_ignorable(&attr(b"&u; &#0;"), None), IgnorableAttr::Unreadable));
+    }
+
+    #[test]
+    fn duplicate_xmlns_prefix_is_marked_unresolved_without_false_undeclared_prefix() {
+        let xml = r#"<p:elem xmlns:p="urn:a" xmlns:p="urn:b"/>"#;
+        let mut reader = XmlReader::new(xml);
+        let mut buf = Vec::new();
+        let ev = reader.read_event_into(&mut buf);
+        assert!(matches!(ev, Ok(Event::Empty(_))));
+        if let Ok(Event::Empty(e)) = ev {
+            let decls = own_declarations(&e);
+            assert!(nearest_binding(&[], &decls, "p") == Binding::Unresolved);
+        }
+
+        // Full scan_part reports XML-MALFORMED for the duplicate xmlns:p without a false XML-UNDECLARED-PREFIX.
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body><p:elem xmlns:p="urn:a" xmlns:p="urn:b"/></w:body></w:document>"#,
+        );
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let scan = scan_part("word/document.xml", doc, PartRole::Main, &mut acc);
+        assert!(scan.malformed.is_some(), "duplicate xmlns:p must report malformed XML");
+        assert!(scan.unknown_prefixes.is_empty(), "duplicate xmlns:p must not report a false undeclared prefix: {:?}", scan.unknown_prefixes);
+    }
+
+    #[test]
+    fn fld_char_present_non_operative_type_suppresses_balance_while_absent_and_canonical_keep_checking() {
+        let scan_fields = |doctype: &str, body_runs: &str| {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>{doctype}<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>{body_runs}</w:r></w:p></w:body></w:document>"#
+            );
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            let _ = scan_part("word/document.xml", &xml, PartRole::Main, &mut acc);
+            acc.finish()
+        };
+
+        // 1. begin + fldChar with entity-tainted (or otherwise rejected) w:fldCharType + no end
+        //    sets fld_noncanonical and suppresses FLD-UNBALANCED.
+        let tainted_unclosed =
+            scan_fields(r#"<!DOCTYPE w:document [<!ENTITY e "end">]>"#, r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="&e;"/>"#);
+        assert!(
+            !tainted_unclosed.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "entity-tainted w:fldCharType must suppress unclosed begin: {tainted_unclosed:?}"
+        );
+
+        let tainted_extra_end =
+            scan_fields(r#"<!DOCTYPE w:document [<!ENTITY b "begin">]>"#, r#"<w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="&b;"/>"#);
+        assert!(
+            !tainted_extra_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "entity-tainted w:fldCharType must suppress extra end: {tainted_extra_end:?}"
+        );
+
+        let rejected_char_ref = scan_fields("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="&#1;"/>"#);
+        assert!(
+            !rejected_char_ref.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "present-but-rejected w:fldCharType must suppress unclosed begin: {rejected_char_ref:?}"
+        );
+
+        // 2. fldChar with NO w:fldCharType attribute + unbalanced canonical markers keeps firing.
+        let absent_with_unclosed_begin = scan_fields("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar/>"#);
+        assert!(
+            absent_with_unclosed_begin.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 unclosed w:fldChar begin(s)")),
+            "absent w:fldCharType must not suppress unclosed begin: {absent_with_unclosed_begin:?}"
+        );
+
+        let absent_with_extra_end = scan_fields("", r#"<w:fldChar/><w:fldChar w:fldCharType="end"/>"#);
+        assert!(
+            absent_with_extra_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 w:fldChar end(s)")),
+            "absent w:fldCharType must not suppress extra end: {absent_with_extra_end:?}"
+        );
+
+        // 3. Canonical flows (begin/separate/end balanced and unbalanced) are unchanged.
+        let canonical_balanced =
+            scan_fields("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/>"#);
+        assert!(
+            !canonical_balanced.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "balanced canonical field must not report FLD-UNBALANCED: {canonical_balanced:?}"
+        );
+
+        let canonical_unclosed = scan_fields("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="separate"/>"#);
+        assert!(
+            canonical_unclosed.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 unclosed w:fldChar begin(s)")),
+            "unclosed canonical field must report FLD-UNBALANCED: {canonical_unclosed:?}"
+        );
+
+        let canonical_extra_end = scan_fields("", r#"<w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/>"#);
+        assert!(
+            canonical_extra_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 w:fldChar end(s)")),
+            "canonical extra end must report FLD-UNBALANCED: {canonical_extra_end:?}"
+        );
+    }
+
+    fn make_fld_docx(document_xml: &str) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+
+        let ct = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            crate::package::MAIN_CONTENT_TYPE
+        );
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in [("[Content_Types].xml", ct.as_bytes()), ("_rels/.rels", rels.as_bytes()), ("word/document.xml", document_xml.as_bytes())]
+        {
+            w.start_file(name, opts).unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    fn scan_fld_with_prefix(doctype: &str, prefix: &str, body_runs: &str) -> (PartScan, crate::Report) {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>{doctype}<w:document xmlns:w="{NS_W}" xmlns:{prefix}="{NS_W}"><w:body><w:p><w:r>{body_runs}</w:r></w:p></w:body></w:document>"#
+        );
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let scan = scan_part("word/document.xml", &xml, PartRole::Main, &mut acc);
+        (scan, acc.finish())
+    }
+
+    #[test]
+    fn fld_char_presence_fallback_requires_valid_ncname_prefix() {
+        // Reviewer reproducer: permissively bound char-ref prefix `&#119;` + non-operative
+        // value `&amp` must NOT count as present and must keep FLD-UNBALANCED live (Verdict::Fail).
+        let char_ref_doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{NS_W}" xmlns:&#119;="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar &#119;:fldCharType="&amp"/></w:r></w:p></w:body></w:document>"#
+        );
+        let report = crate::validate_bytes(&make_fld_docx(&char_ref_doc));
+        assert_eq!(report.verdict, crate::Verdict::Fail, "char-ref prefix reproducer must grade Fail: {report:?}");
+        assert!(
+            report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 unclosed w:fldChar begin(s)")),
+            "char-ref prefix reproducer must report FLD-UNBALANCED: {report:?}"
+        );
+
+        // Invalid NCName prefixes must not satisfy the presence fallback.
+        for bad_prefix in ["&#119;", "", "1w", "-w", "w&a;"] {
+            let (_, unclosed) =
+                scan_fld_with_prefix("", bad_prefix, &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar {bad_prefix}:fldCharType="&amp"/>"#));
+            assert_eq!(unclosed.verdict, crate::Verdict::Fail, "bad prefix {bad_prefix:?} must keep Fail: {unclosed:?}");
+            assert!(
+                unclosed.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+                "bad prefix {bad_prefix:?} must not suppress unclosed begin: {unclosed:?}"
+            );
+
+            let (_, extra_end) =
+                scan_fld_with_prefix("", bad_prefix, &format!(r#"<w:fldChar {bad_prefix}:fldCharType="&amp"/><w:fldChar w:fldCharType="end"/>"#));
+            assert_eq!(extra_end.verdict, crate::Verdict::Fail, "bad prefix {bad_prefix:?} must keep Fail on extra end: {extra_end:?}");
+            assert!(
+                extra_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+                "bad prefix {bad_prefix:?} must not suppress extra end: {extra_end:?}"
+            );
+        }
+
+        // Valid NCName prefix aliases with non-operative values still suppress FLD-UNBALANCED
+        // while completing syntax cleanly.
+        for good_prefix in ["w1", "_w-1.a"] {
+            let (tainted_scan, tainted) = scan_fld_with_prefix(
+                r#"<!DOCTYPE w:document [<!ENTITY e "end">]>"#,
+                good_prefix,
+                &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar {good_prefix}:fldCharType="&e;"/>"#),
+            );
+            assert!(
+                tainted_scan.syntax_complete,
+                "valid NCName alias {good_prefix:?} with entity-tainted value must complete syntax: {:?}",
+                tainted_scan.malformed
+            );
+            assert!(
+                !tainted.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+                "valid NCName alias {good_prefix:?} with entity-tainted value must still suppress FLD-UNBALANCED: {tainted:?}"
+            );
+
+            let (rejected_scan, rejected) =
+                scan_fld_with_prefix("", good_prefix, &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar {good_prefix}:fldCharType="&amp"/>"#));
+            assert!(
+                rejected_scan.syntax_complete,
+                "valid NCName alias {good_prefix:?} with rejected value must complete syntax: {:?}",
+                rejected_scan.malformed
+            );
+            assert!(
+                !rejected.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+                "valid NCName alias {good_prefix:?} with rejected value must still suppress FLD-UNBALANCED: {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fld_char_unified_selection_ignores_malformed_prefix_values_and_preserves_canonical_order() {
+        // Readable canonical ("end") and noncanonical ("other") values on a malformed prefix must
+        // be invisible to both value lookup and presence handling (no silent Pass).
+        for bad_prefix in ["&#119;", "", "1w", "-w", "w&a;"] {
+            for val in ["end", "other"] {
+                let (_, report) = scan_fld_with_prefix(
+                    "",
+                    bad_prefix,
+                    &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar {bad_prefix}:fldCharType="{val}"/>"#),
+                );
+                assert_eq!(report.verdict, crate::Verdict::Fail, "bad prefix {bad_prefix:?} with readable {val:?} must not pass: {report:?}");
+                assert!(
+                    report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 unclosed w:fldChar begin(s)")),
+                    "bad prefix {bad_prefix:?} with readable {val:?} must leave begin unclosed: {report:?}"
+                );
+            }
+        }
+
+        // End-to-end DOCX reproducers for readable values on char-ref prefix `&#119;`.
+        for val in ["end", "other"] {
+            let doc = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{NS_W}" xmlns:&#119;="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar &#119;:fldCharType="{val}"/></w:r></w:p></w:body></w:document>"#
+            );
+            let report = crate::validate_bytes(&make_fld_docx(&doc));
+            assert_eq!(report.verdict, crate::Verdict::Fail, "char-ref prefix with {val:?} must grade Fail: {report:?}");
+            assert!(
+                report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 unclosed w:fldChar begin(s)")),
+                "char-ref prefix with {val:?} must report FLD-UNBALANCED: {report:?}"
+            );
+        }
+
+        // Malformed-prefix attribute preceding (or following) a genuine canonical w:fldCharType="end":
+        // the genuine canonical attribute still governs regardless of attribute order.
+        for bad_val in ["other", "begin", "&amp"] {
+            let (bal_scan, bal_report) = scan_fld_with_prefix(
+                "",
+                "&#119;",
+                &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar &#119;:fldCharType="{bad_val}" w:fldCharType="end"/>"#),
+            );
+            assert!(bal_scan.syntax_complete, "preceding bad attr ({bad_val:?}) + canonical end must complete syntax: {:?}", bal_scan.malformed);
+            assert_eq!(
+                bal_report.verdict,
+                crate::Verdict::Pass,
+                "preceding bad attr ({bad_val:?}) must let canonical end close begin: {bal_report:?}"
+            );
+
+            // Two begins + one (bad-attr + canonical end) must report 1 unclosed begin (proving
+            // the canonical end actually decremented depth AND the bad attr did not set fld_noncanonical).
+            let (dec_scan, dec_report) = scan_fld_with_prefix(
+                "",
+                "&#119;",
+                &format!(
+                    r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="begin"/><w:fldChar &#119;:fldCharType="{bad_val}" w:fldCharType="end"/>"#
+                ),
+            );
+            assert!(dec_scan.syntax_complete, "two begins + bad attr ({bad_val:?}) + canonical end must complete syntax: {:?}", dec_scan.malformed);
+            assert!(
+                dec_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 unclosed w:fldChar begin(s)")),
+                "preceding bad attr ({bad_val:?}) must let canonical end decrement depth: {dec_report:?}"
+            );
+
+            // Standalone (bad-attr + canonical end) and reverse order both report 1 extra end.
+            for elem in [
+                format!(r#"<w:fldChar &#119;:fldCharType="{bad_val}" w:fldCharType="end"/>"#),
+                format!(r#"<w:fldChar w:fldCharType="end" &#119;:fldCharType="{bad_val}"/>"#),
+            ] {
+                let (extra_scan, extra_report) = scan_fld_with_prefix("", "&#119;", &elem);
+                assert!(
+                    extra_scan.syntax_complete,
+                    "bad attr ({bad_val:?}) + canonical end ({elem}) must complete syntax: {:?}",
+                    extra_scan.malformed
+                );
+                assert!(
+                    extra_report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 w:fldChar end(s)")),
+                    "bad attr ({bad_val:?}) must let canonical end count as extra end ({elem}): {extra_report:?}"
+                );
+            }
+        }
+
+        // Valid NCName prefix aliases with canonical "end" close "begin" cleanly.
+        for good_prefix in ["w1", "_w-1.a"] {
+            let (canonical_scan, canonical) =
+                scan_fld_with_prefix("", good_prefix, &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar {good_prefix}:fldCharType="end"/>"#));
+            assert!(
+                canonical_scan.syntax_complete,
+                "valid NCName alias {good_prefix:?} with canonical \"end\" must complete syntax: {:?}",
+                canonical_scan.malformed
+            );
+            assert_eq!(
+                canonical.verdict,
+                crate::Verdict::Pass,
+                "valid NCName alias {good_prefix:?} with canonical \"end\" must close begin: {canonical:?}"
+            );
+        }
     }
 }
