@@ -1,6 +1,9 @@
 //! The fixture is generated from WordCraft's own document model.
+use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use wordcraft_doc::para::ShapeKind;
 use wordcraft_doc::props::VMerge;
 use wordcraft_doc::styles::TableStyleParts;
@@ -9,11 +12,35 @@ use wordcraft_doc::{
     Table, para_block, props::NumRef,
 };
 
+/// Owns only a directory this test successfully created.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir();
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = root.join(format!("wc-cli-text-stories-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("scratch folder {}: {error}", dir.display()),
+            }
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn cli_text_includes_marked_stories_only_when_requested() {
-    let dir = std::env::temp_dir().join(format!("wc-cli-text-stories-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("report.docx");
+    let dir = Scratch::new();
+    let path = dir.0.join("report.docx");
     let mut doc = Document::from_text("Body item");
     let num = Arc::make_mut(&mut doc.numbering).add_list(ListKind::Numbered);
     doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
@@ -63,8 +90,6 @@ fn cli_text_includes_marked_stories_only_when_requested() {
 
     let plain = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).arg("text").arg(&path).output().unwrap();
     let marked = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).args(["text", "--include-stories"]).arg(&path).output().unwrap();
-    std::fs::remove_file(&path).unwrap();
-    std::fs::remove_dir(&dir).unwrap();
     assert!(plain.status.success(), "{}", String::from_utf8_lossy(&plain.stderr));
     assert!(marked.status.success(), "{}", String::from_utf8_lossy(&marked.stderr));
     assert_eq!(plain.stdout, b"1.\tBody item\n");
@@ -113,7 +138,7 @@ fn cli_text_resolves_table_style_visibility_for_text_box_anchors() {
         append_box(&mut doc, StoryRef::Part(header), Path(vec![1, row, 0, 0]), text, &props);
     }
 
-    let (reopened, plain, marked) = export_story_fixture(&doc, "table-style", "report.docx");
+    let (reopened, plain, marked) = export_story_fixture(&doc, "report.docx");
     let header = StoryRef::Part(reopened.last_section.headers.default.unwrap());
     let first_cell = reopened.para(header, &Path(vec![1, 0, 0, 0])).unwrap();
     assert_eq!(first_cell.objects.len(), 3);
@@ -143,7 +168,7 @@ fn cli_text_includes_a_linked_story_once_if_a_header_box_is_visible() {
     }
     append_box(&mut doc, header, Path::top(0), "Ordinary unlinked box", &CharProps::default());
 
-    let (reopened, plain, marked) = export_story_fixture(&doc, "linked-boxes", "report.docx");
+    let (reopened, plain, marked) = export_story_fixture(&doc, "report.docx");
     let chains = reopened.text_box_chains();
     assert_eq!(chains.len(), 3);
     for chain in chains {
@@ -183,7 +208,7 @@ fn cli_text_skips_boxes_anchored_in_vertical_merge_continuations() {
     // The ordinary cell is visible only if the skipped cell's full span still counts.
     append_box(&mut doc, header, Path(vec![1, 1, 0, 0]), "First-column box", &CharProps::default());
 
-    let (reopened, plain, marked) = export_story_fixture(&doc, "vertical-merge", "report.json");
+    let (reopened, plain, marked) = export_story_fixture(&doc, "report.json");
     let header = StoryRef::Part(reopened.last_section.headers.default.unwrap());
     let table = reopened.table(header, &Path::top(1)).unwrap();
     let continuation = &table.rows[1].cells[1];
@@ -207,17 +232,14 @@ fn append_box(doc: &mut Document, owner: StoryRef, path: Path, text: &str, props
     story
 }
 
-fn export_story_fixture(doc: &Document, fixture: &str, name: &str) -> (Document, Vec<u8>, String) {
-    let dir = std::env::temp_dir().join(format!("wc-cli-text-stories-{fixture}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(name);
+fn export_story_fixture(doc: &Document, name: &str) -> (Document, Vec<u8>, String) {
+    let dir = Scratch::new();
+    let path = dir.0.join(name);
     let bytes = wordcraft_engine::io::save_bytes(name, doc).unwrap();
     let reopened = wordcraft_engine::io::open_bytes(name, &bytes).unwrap();
     std::fs::write(&path, bytes).unwrap();
     let plain = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).arg("text").arg(&path).output().unwrap();
     let marked = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).args(["text", "--include-stories"]).arg(&path).output().unwrap();
-    std::fs::remove_file(&path).unwrap();
-    std::fs::remove_dir(&dir).unwrap();
     assert!(plain.status.success(), "{}", String::from_utf8_lossy(&plain.stderr));
     assert!(marked.status.success(), "{}", String::from_utf8_lossy(&marked.stderr));
     (reopened, plain.stdout, String::from_utf8(marked.stdout).unwrap())
