@@ -306,6 +306,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-06 | trivial | Gap 6: File › Print: before sending starts, Cancel printing (`ui.printCancel`) stops a waiting job and frees the Print page while keeping its settings, including after the last document closes; a successfully cancelled job is never sent. Quitting cancels waiting jobs and joins jobs already sending (#5710). On Windows, winprint repeats the DEVMODE conversion after sending starts. A stall during that repeat prevents cancellation and can keep shutdown waiting, even before a native job exists. No ranked gap changed; readiness estimates unchanged |
 | 2026-11-06 | trivial | Gap 6: On Windows the Print panel lists printers without asking their drivers anything, removing the driver query a networked printer in power save could hold, which kept the list empty with Refresh unavailable (#5710; likely also behind the long "Finding printers" waits of #5645 and #5413): discovery uses craft-print's `printer_queues` (storytold/craft-libs#618), and printing still checks the job's options with the driver; the reported printer is awaiting retest; no ranked gap changed; readiness estimates unchanged |
 | 2026-11-05 | trivial | Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. |
+| 2026-11-05 | trivial | PR #5254: preserve structural DOCX bookmarks and source column bounds only while the original markers remain at the matching paragraph edges; moved markers are saved inline; replacing or deleting a bookmark clears its source placement. Synthetic edit, undo/redo and repeated-save controls; native Word and broader corpus acceptance remain open. Unsupported chunks that produce no blocks retain pending bookmarks in one empty carrier paragraph. |
 | 2026-11-05 | trivial | PR #4545: eligible cell floats retain in-bounds offsets and touch the outer cell edge only on overflow, ignoring wrap distances for object placement. Front-of-text, turned-cell and outside-cell opt-outs remain. Synthetic geometry controls; native front/behind-text parity remains unqualified. |
 | 2026-11-05 | trivial | DOCX preserves `w:adjustRightInd` with its true default and writes it in schema order; grid layout remains open |
 | 2026-11-05 | trivial | #19: ODT default language kept when styles are written from the model |
@@ -637,3 +638,10 @@ Four geometry-dependent regression controls request Source Sans 3 explicitly. Pl
 > 2026-10-29 · Port #2437 to split layout modules: finite border extents and terminal-break keep preflight. Recursive keep lookahead remains outside scope. Source port only; no test execution or new native measurements.
 
 > 2026-11-10 · #2454 merged with main's #3984 rule for lines of only in-line pictures: a text box, or a shape holding text, is no picture, so its line keeps the font's descent like a line with text (`layout::tests::textbox_keeps_line_descent`). Picture-only leading, list labels and hidden anchors follow #3984's measurements. Source merge; no new native measurements.
+
+### Structural bookmark migration — 2026-11-15
+
+PR #5254 now uses the shared DOCX reader/writer and explicitly bridges source
+bookmark metadata to the application model. Synthetic row/cell/body/header,
+replacement and repeated-save controls remain; no ranked gap or readiness
+estimate is changed. Native Word and broader corpus qualification remain open.
