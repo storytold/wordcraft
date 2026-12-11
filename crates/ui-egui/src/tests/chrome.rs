@@ -133,13 +133,21 @@ impl SpoolBackend for Recorder {
 fn discover_printers(a: &mut WordApp) {
     let ctx = crate::test_harness::context();
     a.run("ui.printSettings", json!({"refresh": true})).unwrap();
-    for _ in 0..40 {
+    // `Recorder::spool()` uses `ThreadJobs` when `Reply::Hold` is active; under load (e.g.
+    // FreeBSD QEMU) the worker thread can take longer than 200 ms to deliver the printer list,
+    // leaving `a.printing.discovering()` true and `ready()` false.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
         a.poll_printing(&ctx);
         if a.printing.ready() {
             return;
         }
+        if !a.printing.discovering() || std::time::Instant::now() >= deadline {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    assert!(!a.printing.discovering(), "printer discovery did not finish in time");
     // Discovery runs on native hosts only: where the test host isn't one, the app has found the
     // recorder's printer and chosen it, as `native_print.rs` sets its own up.
     let name = if crate::printing::printer_name(&a.printing.settings).is_empty() {
@@ -278,6 +286,22 @@ fn focus_esc_collapses_the_selection_first_then_leaves() {
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
     assert!(!h.state().session.view.focus_mode, "the second Escape leaves Focus");
+}
+
+/// #8985: Focus hides the ribbon and status bar, so the slim screen bar offers an Exit Focus button
+/// alongside Show the ribbon.
+#[test]
+fn focus_screen_bar_offers_exit_focus_button() {
+    let mut h = harness(app());
+    h.run_steps(4);
+    h.state_mut().run("view.focus", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().session.view.focus_mode, "view.focus turns Focus on");
+    assert!(!shows_tabs(&h), "Focus hides the ribbon");
+    h.get_by_label("Exit Focus").click();
+    h.run_steps(3);
+    assert!(!h.state().session.view.focus_mode, "clicking Exit Focus leaves Focus");
+    assert!(shows_tabs(&h), "normal chrome returns after exiting Focus");
 }
 
 /// The Options toggle hides the community pill in the title bar; the backstage menu's

@@ -36,6 +36,7 @@ craft = { workspace = true, features = [
     "ui-app",
     "dialogs",
     "automation",
+    "automation-agents",
     "gpu-startup",
     "print",
     "settings",
@@ -59,6 +60,7 @@ winresource = "0.1"
 # Finder double-click, Open With, Dock drops and `open -a WordCraft letter.docx` arrive as a
 # kAEOpenDocuments Apple event, which winit doesn't handle (#27).
 craft = { workspace = true, features = ["platform-apple-events", "menu"] }
+winit = { version = "0.30", default-features = false }
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["x11"] }

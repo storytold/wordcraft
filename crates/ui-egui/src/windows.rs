@@ -30,7 +30,8 @@
 use craft::ui::contract::{BodyCx, Props as _, ShowContainer as _, SizeLimits};
 // PLAN: assumed `craft::ui::runtime::env::WindowKey` is the facade path of ui-contract's `runtime/env/shell.rs` `WindowKey`.
 use craft::ui::runtime::env::WindowKey;
-use craft::ui::runtime::windows::{WindowAction, WindowHost};
+use craft::ui::runtime::memory::SaveKey;
+use craft::ui::runtime::windows::{WindowAction, WindowHost, windowless_root};
 use craft::ui::shell::DocumentWindow;
 use craft::ui::style::StyleCx;
 use craft::window::{Document, WindowId, WindowList, WindowMenu};
@@ -112,6 +113,13 @@ pub struct Windows {
     /// Whether the root OS window had focus in the last pass; a [`DocumentWindow`] reports its own gain
     /// (`focus_gained`), the root's is read from the window host's facts.
     root_focused: bool,
+    /// The window that takes and keeps the saved place (windowless root only: the root has no OS
+    /// window, so the first document window does). It stays this window: one that later becomes the
+    /// root entry must not jump to the saved place.
+    // lean: once it closes no window saves its place; hand the key over (save-only) if users miss it.
+    main_window: Option<WindowId>,
+    /// Documents whose window could not open: they get no new window, or every frame would retry.
+    failed_open: Vec<u64>,
 }
 
 impl Windows {
@@ -119,7 +127,16 @@ impl Windows {
     pub(crate) fn new(doc: u64) -> Windows {
         let mut list = WindowList::new();
         let id = list.open(Window::new(doc, None, None, false));
-        Windows { native: cfg!(not(target_arch = "wasm32")), list, root: id, shown: id, arranged: arrange::State::default(), root_focused: false }
+        Windows {
+            native: cfg!(not(target_arch = "wasm32")),
+            list,
+            root: id,
+            shown: id,
+            arranged: arrange::State::default(),
+            root_focused: false,
+            main_window: None,
+            failed_open: Vec::new(),
+        }
     }
 
     /// Whether documents get native windows of their own.
@@ -192,7 +209,7 @@ impl Windows {
     /// The viewport window `id` draws in, while its OS window is open: the root's for the root
     /// entry, else the one the window host names for the window's container.
     fn viewport_of(&self, ctx: &egui::Context, id: WindowId) -> Option<ViewportId> {
-        if id == self.root {
+        if id == self.root && !windowless_root(ctx) {
             return Some(ViewportId::ROOT);
         }
         WindowHost::of(ctx).viewport_of(window_container_id(id))
@@ -212,11 +229,20 @@ impl WordApp {
 
     /// The egui viewport of the active window, the one focused last: control input,
     /// `ui.screenshot` and `ui.resize` are its. The root viewport when the windows don't have
-    /// viewports of their own (the web app, embedded viewports) or the window has none yet.
+    /// viewports of their own (the web app, embedded viewports). With a windowless root it is always a
+    /// document viewport (the root has no window to draw, screenshot or take input), the first open one
+    /// when the active window has none yet; the root only before any document window exists.
     pub fn active_viewport(&self) -> ViewportId {
-        let Some(ctx) = self.ctx.as_ref().filter(|_| self.windows.native) else { return ViewportId::ROOT };
+        let Some(ctx) = self.ctx.as_ref().filter(|ctx| self.windows.native && WindowHost::of(ctx).opens_windows()) else { return ViewportId::ROOT };
         let id = self.windows.list.active().unwrap_or(self.windows.shown);
-        self.windows.viewport_of(ctx, id).unwrap_or(ViewportId::ROOT)
+        let own = self.windows.viewport_of(ctx, id);
+        if windowless_root(ctx) { own.or_else(|| self.windows.viewports(ctx).first().copied()) } else { own }.unwrap_or(ViewportId::ROOT)
+    }
+
+    /// The viewport of the window with key `key` (the number `ui.inspect` windows gives: `current`, `others[].id`): `None` when there is no such window or its OS window isn't open yet.
+    pub fn window_viewport(&self, key: u64) -> Option<ViewportId> {
+        let ctx = self.ctx.as_ref().filter(|ctx| self.windows.native && WindowHost::of(ctx).opens_windows())?;
+        self.windows.viewport(ctx, key)
     }
 
     /// Whether a close request for the root viewport closes only the window drawn there: true
@@ -228,13 +254,34 @@ impl WordApp {
 
     /// Quit the app (the app menu's Quit): ask about every document with unsaved work, each in
     /// its window, as [`WordApp::close_requested`] does. True when the app may quit now; the
-    /// host closes it once `quit_requested` is set.
+    /// host closes it once `quit_requested` is set. The text typed in a focused field commits
+    /// only on that close, so a quit that found nothing unsaved checks once more there and asks
+    /// then if the text left something unsaved: a true answer can still turn into a prompt.
     pub fn quit(&mut self) -> bool {
+        // A quit already pending: leave `quit_recheck` for the host's close, which a second quit must not use up.
+        if self.quit_requested && !self.printing.busy() {
+            return true;
+        }
         let go = self.close_requested();
         if go {
             self.quit_requested = true;
+            self.quit_recheck = true;
         }
         go
+    }
+
+    /// A close prompt belongs to a window as well as a document: another view is not its owner.
+    pub(crate) fn window_has_document(&self, key: u64, document: u64) -> bool {
+        self.windows.get(key).is_some_and(|w| w.doc == document)
+    }
+
+    /// Dialogs and picker fallback UI for the window that requested the action.
+    pub fn window_dialog_host_mut(&mut self, key: u64) -> Option<&mut craft::ui::dialog::DialogHost> {
+        if key == self.windows.shown() { Some(&mut self.dialog_host) } else { self.windows.get_mut(key)?.ui.as_mut().map(|ui| &mut ui.dialog_host) }
+    }
+
+    pub(crate) fn window_file_dialog_mut(&mut self, key: u64) -> Option<&mut crate::file_dialogs::PendingDialog> {
+        if key == self.windows.shown() { self.file_dialog.as_mut() } else { self.windows.get_mut(key)?.ui.as_mut()?.file_dialog.as_mut() }
     }
 
     /// Put the drawn window's state away and draw window `key`, with its document active. False
@@ -304,7 +351,7 @@ impl WordApp {
     }
 
     /// The window that comes forward when the drawn window closes and other windows show its
-    /// document, which then stays open: the one of all the others focused last. `None` when the
+    /// document, which then stays open: the one on that document focused last. `None` when the
     /// drawn window is its document's only one.
     pub(crate) fn other_window_on_document(&self) -> Option<u64> {
         let shown = self.windows.shown;
@@ -312,7 +359,7 @@ impl WordApp {
         if !self.windows.native || !self.windows.list.iter().any(|(id, w)| id != shown && w.doc == doc) {
             return None;
         }
-        self.windows.list.recent().find(|&id| id != shown).map(WindowId::get)
+        self.windows.list.recent().find(|&id| id != shown && self.windows.list.get(id).is_some_and(|w| w.doc == doc)).map(WindowId::get)
     }
 
     /// Whether command `id` (File › Close) closes the drawn window alone, asking nothing: other
@@ -373,7 +420,12 @@ impl WordApp {
         let behind = self.windows.list.active();
         let active = self.session.document_id();
         for d in self.session.documents() {
-            if d.id == active || Some(d.id) == self.no_document || d.id == self.shown_document || self.windows.of_doc(d.id).is_some() {
+            if d.id == active
+                || Some(d.id) == self.no_document
+                || d.id == self.shown_document
+                || self.windows.of_doc(d.id).is_some()
+                || self.windows.failed_open.contains(&d.id)
+            {
                 continue;
             }
             self.windows.list.open(Window::new(d.id, Some(Box::new(WindowUi::new(d.id))), None, true));
@@ -453,7 +505,9 @@ impl WordApp {
             w.requests.push(req.clone());
         }
         if let Some(ctx) = &self.ctx {
-            ctx.request_repaint();
+            ctx.request_repaint_of(
+                self.windows.viewport(ctx, key).or_else(|| self.windows.viewports(ctx).first().copied()).unwrap_or(ViewportId::ROOT),
+            );
         }
         true
     }
@@ -501,14 +555,17 @@ impl WordApp {
         }
     }
 
-    /// Where a window opening now cascades from: the outer rect of the window focused before it
-    /// that has reported one, moved one step. `None` where no window reports its place (the web,
-    /// an embedded shell); the overlay places the window then.
+    /// Cascade from the last window with reported outer bounds and a usable client size.
+    /// The outer rect anchors the cascade and the builder sizes the client area.
     fn cascade_from(&self, ui: &egui::Ui, new: WindowId, step: f32) -> Option<egui::Rect> {
         let host = WindowHost::of(ui.ctx());
-        let previous =
-            self.windows.list.recent().filter(|&id| id != new).find_map(|id| host.facts(self.windows.viewport_of(ui.ctx(), id)?)?.outer)?;
-        Some(DocumentWindow::cascaded(ui, previous, previous.size(), step))
+        let (outer, inner_size) = self.windows.list.recent().filter(|&id| id != new).find_map(|id| {
+            let facts = host.facts(self.windows.viewport_of(ui.ctx(), id)?)?;
+            let outer = facts.outer.filter(|rect| rect.is_finite() && rect.is_positive())?;
+            let inner_size = facts.inner.size();
+            (facts.inner.is_positive() && inner_size.is_finite()).then_some((outer, inner_size))
+        })?;
+        Some(DocumentWindow::cascaded(ui, outer, inner_size, step))
     }
 
     /// Draw every window (see the module documentation): the root entry in the root viewport,
@@ -521,26 +578,33 @@ impl WordApp {
         // active window is shown alone: every window would draw the same widgets in one viewport.
         if !WindowHost::of(&ctx).opens_windows() {
             let active = self.windows.list.active().unwrap_or(self.windows.shown);
+            self.reconcile_single_window_close(active.get());
             self.draw_entry(ui, active.get());
             self.after_windows();
             return;
         }
-        let raise_root = self.windows.list.get_mut(self.windows.root).is_some_and(|w| std::mem::take(&mut w.raise));
-        if raise_root {
-            WindowHost::of(&ctx).act(ViewportId::ROOT, WindowAction::Focus);
-        }
-        self.draw_entry(ui, self.windows.root.get());
         let root = self.windows.root;
-        // The root window gaining OS focus makes its entry the active one, as a child's `focus_gained` does.
-        let root_focused = WindowHost::of(&ctx).facts(ViewportId::ROOT).is_some_and(|facts| facts.focused);
-        if root_focused && !std::mem::replace(&mut self.windows.root_focused, root_focused) {
-            self.windows.list.focus(root);
+        // A windowless root has no window: its entry is a document window like the others. With a
+        // visible root (X11) the root window draws the root entry itself.
+        let windowless = windowless_root(&ctx);
+        if !windowless {
+            let raise_root = self.windows.list.get_mut(root).is_some_and(|w| std::mem::take(&mut w.raise));
+            if raise_root {
+                WindowHost::of(&ctx).act(ViewportId::ROOT, WindowAction::Focus);
+            }
+            self.draw_entry(ui, root.get());
+            // The root window gaining OS focus makes its entry the active one, as a child's `focus_gained` does.
+            let root_focused = WindowHost::of(&ctx).facts(ViewportId::ROOT).is_some_and(|facts| facts.focused);
+            if root_focused && !std::mem::replace(&mut self.windows.root_focused, root_focused) {
+                self.windows.list.focus(root);
+            }
+            self.windows.root_focused = root_focused;
         }
-        self.windows.root_focused = root_focused;
         let menu = self.window_menu();
         let step = StyleCx::with_root(&ctx, |cx| cx.tokens.size.window.cascade);
-        let ids: Vec<WindowId> = self.windows.list.ids().filter(|&id| id != root).collect();
+        let ids: Vec<WindowId> = self.windows.list.ids().filter(|&id| windowless || id != root).collect();
         let mut closes = Vec::new();
+        let mut failed = Vec::new();
         for id in ids {
             let Some(w) = self.windows.list.get_mut(id) else { continue };
             let (raise, place) = (std::mem::take(&mut w.raise), std::mem::take(&mut w.place));
@@ -550,16 +614,39 @@ impl WordApp {
             if raise {
                 window = window.raise();
             }
+            let first = windowless && id == root && self.windows.main_window.is_none();
+            if first {
+                self.windows.main_window = Some(id);
+            }
+            let main = windowless && self.windows.main_window == Some(id);
+            if main {
+                // Every frame, so the place is saved as the user moves or sizes the window.
+                window = window.remember(SaveKey::new("wordcraft.main_window"));
+            }
             if place && let Some(rect) = self.cascade_from(ui, id, step) {
                 window = window.first_placed(rect);
+            } else if first {
+                // The first window takes the place the root window had: the saved one, else the default size.
+                let default = egui::Rect::from_min_size(egui::pos2(80.0, 60.0), egui::vec2(1440.0, 920.0));
+                window = window.first_placed(default);
             }
-            let out = window.show(ui, |ui, cx| self.draw_window(ui, cx, id)).output;
+            let mut drawn = false;
+            let out = window
+                .show(ui, |ui, cx| {
+                    drawn = true;
+                    self.draw_window(ui, cx, id)
+                })
+                .output;
             if out.focus_gained {
                 self.windows.list.focus(id);
             }
             if out.close_requested.is_some() {
-                closes.push(id);
+                // Asked to close without ever drawing: the window could not be opened.
+                if drawn { closes.push(id) } else { failed.push(id) }
             }
+        }
+        for id in failed {
+            self.window_failed_to_open(id);
         }
         self.window_events(&closes);
         self.after_windows();
@@ -596,6 +683,18 @@ impl WordApp {
             return;
         }
         let ctx = ui.ctx().clone();
+        // A press or a key in this window makes it the active one, as gaining focus does: a desktop that keeps focus
+        // on this window when another opens (GNOME on Wayland) sends it no focus change when it is used again, and the
+        // commands it fires would run in the other window (#9128).
+        let used = ui.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. } | egui::Event::Key { pressed: true, .. }))
+        });
+        if self.windows.native
+            && used
+            && let Some(id) = self.windows.id_of(key)
+        {
+            self.windows.list.focus(id);
+        }
         let queued = self.windows.get_mut(key).map(|w| std::mem::take(&mut w.requests)).unwrap_or_default();
         for req in queued {
             self.handle_request(&req);
@@ -613,16 +712,48 @@ impl WordApp {
     /// host asks about ([`WordApp::close_requested`]).
     fn window_events(&mut self, closes: &[WindowId]) {
         for &id in closes {
-            if self.quit_requested || self.windows.list.len() <= 1 || !self.windows.list.contains(id) {
+            if self.quit_requested || !self.windows.list.contains(id) {
                 continue;
             }
-            self.close_window(id.get());
+            if self.windows.list.len() > 1 {
+                self.close_window(id.get());
+            } else if self.ctx.as_ref().is_some_and(windowless_root) {
+                // The only window has no root to take its close: it asks as a quit does, which
+                // ends the app once every document is answered for.
+                if self.raise_closing().is_none()
+                    && self.close_requested()
+                    && let Some(ctx) = &self.ctx
+                {
+                    WindowHost::of(ctx).act(ViewportId::ROOT, WindowAction::Close);
+                }
+            }
         }
+    }
+
+    /// Window `id` was asked to close before it drew: the OS refused it (no window or surface). Its
+    /// entry goes without a Save prompt and the person is told; the document stays open. With no
+    /// other window the app has nothing to show and ends.
+    fn window_failed_to_open(&mut self, id: WindowId) {
+        let Some(doc) = self.windows.list.get(id).map(|w| w.doc) else { return };
+        let name = self.session.documents().into_iter().find(|d| d.id == doc).map(|d| d.title).unwrap_or_default();
+        log::error!("window for document {doc} could not be opened");
+        if self.windows.list.len() <= 1 {
+            // lean: no window to tell the person in; the log has it. Quit rather than run with nothing.
+            self.quit_requested = true;
+            return;
+        }
+        self.windows.failed_open.push(doc);
+        self.windows.list.close(id);
+        self.settle_windows();
+        self.status(crate::i18n::fmt(tl!("A window for “{name}” could not be opened, so that document has no window."), &[("name", &name)]));
     }
 
     /// The close button of window `key` (not the last one): File › Close in that window, which
     /// asks about unsaved changes first.
     pub(crate) fn close_window(&mut self, key: u64) {
+        if self.raise_closing().is_some() {
+            return;
+        }
         if !self.enter_window(key) {
             return;
         }
