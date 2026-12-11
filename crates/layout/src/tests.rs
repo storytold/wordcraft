@@ -8725,8 +8725,9 @@ fn odf_inline_pictures_keep_fractional_twips() {
     let mut doc = Document::new();
     let height = 72.0 * 2.5 / 2.54;
     doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, picture(100.0, height, Default::default()), &Default::default()).unwrap();
-    let ascent = |doc: &Document| {
-        lay(doc).pages[0]
+    let mut cache = LayoutCache::new();
+    let mut ascent = |doc: &Document| {
+        layout(doc, &mut cache, &LayoutOptions::default()).pages[0]
             .items
             .iter()
             .find_map(|item| match item {
@@ -8740,6 +8741,8 @@ fn odf_inline_pictures_keep_fractional_twips() {
     let odf = ascent(&doc);
     assert!((odf - height).abs() < 0.001, "ODF height {odf} should keep the full {height} pt");
     assert!(word < odf && odf - word < 0.05);
+    doc.settings.odf = None;
+    assert_eq!(ascent(&doc), word);
 }
 
 #[test]
