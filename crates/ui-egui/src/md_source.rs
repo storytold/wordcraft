@@ -77,6 +77,7 @@ fn show_editor(app: &mut WordApp, ui: &mut Ui) {
     let mut changed = false;
     let mut refused = false;
     let mut focus_pending = false;
+    let win = app.windows.shown();
     {
         let Some(src) = app.session.md_source.as_mut() else { return };
         let mut entering = std::mem::take(&mut src.place_caret);
@@ -103,7 +104,7 @@ fn show_editor(app: &mut WordApp, ui: &mut Ui) {
             .tab_inserts(true)
             .caret(Bind::bound(&mut src.caret))
             .sizing(Sizing::Fill)
-            .id(egui::Id::unique(("md-source", app.md_source_visit)))
+            .id(egui::Id::unique(("md-source", app.md_source_visit)).with(win))
             .show(ui);
         // The field limits by characters and the engine's limit is in bytes, so the refusal is ours.
         if src.text.len() > max {
