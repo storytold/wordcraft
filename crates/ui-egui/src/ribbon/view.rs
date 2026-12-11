@@ -16,6 +16,7 @@ use super::{Ui, WordApp, json};
 pub(super) fn view(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     let v = app.session.view.clone();
     let v_source = app.session.md_source.is_some();
+    let v_preview = app.session.md_source.as_ref().is_some_and(|src| src.preview);
     row.group(RibbonGroup::new("view.views", tl!("Views").to_string(), IconId::new("printLayout").into()), |ui| {
         labelled(ui, |ui| {
             Button::command(CommandRef::new("view.readMode"))
@@ -41,6 +42,12 @@ pub(super) fn view(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     .tooltip(tl!("Markdown Source").to_string())
                     .icon(IconId::new("markdownSource"))
                     .selected(v_source)
+                    .show(ui);
+                ToggleButton::command(CommandRef::new("view.markdownSourcePreview"))
+                    .label(tl!("Preview").to_string())
+                    .tooltip(tl!("Markdown Preview").to_string())
+                    .icon(IconId::new("markdownSource"))
+                    .selected(v_preview)
                     .show(ui);
             });
         });
