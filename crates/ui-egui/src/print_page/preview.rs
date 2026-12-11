@@ -100,10 +100,14 @@ fn composite_page(image: &mut ColorImage, straight: &[u8], page_w: usize, x0: i6
     }
 }
 
+/// Width of the sheet outline in logical points, space permitting.
 const EDGE_WIDTH: f32 = 1.0;
 /// Fit inside the plot frame with room for the stroke and its antialiasing.
 const FIT_INSET: f32 = 5.0;
 
+/// Mark the paper's edge when the preview well is as light as the sheet (#9111).
+/// Use the well's foreground for contrast and leave a device pixel between the outline
+/// and the page image where space allows. In a tight fit the outline takes priority.
 fn paint_sheet_edge(draw: &ContentPainterCx, picture: Rect) {
     let painter = &draw.painter;
     let edge_color = draw.ink_on(SurfaceKind::Well);
