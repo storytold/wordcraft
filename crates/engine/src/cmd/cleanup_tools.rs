@@ -5,7 +5,7 @@
 //! selection uses the same disjoint `ColumnBlock.segments` representation as `styles.selectAll`
 //! so the body text between tables is never part of the selection.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{Value, json};
 use wordcraft_doc::{Block, Path, Pos, StoryRef, StyleKind};
@@ -436,11 +436,15 @@ fn deletion_plan(
         }
         pending.extend([st.based_on.clone(), st.next.clone(), st.linked.clone()].into_iter().flatten());
     }
+    // An exact-id index keeps a long retained chain linear instead of rescanning the whole
+    // stylesheet for every dependency (#10127 review).
+    let by_id: HashMap<&str, &wordcraft_doc::Style> =
+        s.doc.styles.styles.iter().map(|st| (st.id.as_str(), st)).collect();
     while let Some(id) = pending.pop() {
         if !protected.insert(id.clone()) {
             continue;
         }
-        if let Some(st) = s.doc.styles.get(&id) {
+        if let Some(st) = by_id.get(id.as_str()) {
             pending.extend([st.based_on.clone(), st.next.clone(), st.linked.clone()].into_iter().flatten());
         }
     }
