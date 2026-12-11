@@ -492,8 +492,11 @@ impl WordApp {
             self.frame_ms = monotonic_ms() - t0;
             // Typing and formatting land here, after `logic` has reported.
             self.report_dirty();
+            // Drawing a background window temporarily puts its document in the session.
+            // Only the active window's pass can settle and issue a queued screenshot (#7838).
+            if self.windows.active().is_none_or(|active| active == window) {
+                self.control_ui(&ctx);
+            }
         }
-        // The synthetic step this frame took is done even when drawing ended early.
-        self.control_ui(&ctx);
     }
 }

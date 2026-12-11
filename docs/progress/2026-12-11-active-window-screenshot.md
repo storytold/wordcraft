@@ -1,0 +1,1 @@
+- 2026-12-11 · `ui.screenshot` can capture the active document window while other documents are open (#7838). Readiness estimates unchanged.
