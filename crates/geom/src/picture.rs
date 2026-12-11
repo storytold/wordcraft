@@ -499,7 +499,7 @@ mod tests {
     fn cmyk_conversion_keeps_the_last_partial_band() {
         let (width, height) = (129, 128);
         let mut inks = [0, 0, 255, 0].repeat((width * height) as usize);
-        inks[CMYK_BAND_PIXELS * 4..].chunks_exact_mut(4).for_each(|pixel| pixel.copy_from_slice(&[255, 0, 0, 0]));
+        inks[CMYK_BAND_PIXELS * 4..].as_chunks_mut::<4>().0.fill([255, 0, 0, 0]);
         let inks = CodecImage::from_u8(width, height, ChannelLayout::Cmyk, inks).unwrap();
         let budget = cmyk_conversion_bytes(width, height).unwrap();
         let rgba = codec_to_dynamic(inks, CodecFormat::Jpeg, budget).unwrap().into_rgba8();
