@@ -1334,6 +1334,21 @@ fn picture_alt_and_crop_round_trip() {
     assert_eq!(crop, [0.1, 0.2, 0.05, 0.0]);
 }
 
+#[test]
+fn picture_save_as_exports_the_visible_cropped_image() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let data = super::super::insert::base64_encode(&png(40, 20));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.crop", &json!({"left": 0.25, "right": 0.25})).unwrap();
+    let reply = s.run("picture.saveAs", &json!({})).unwrap();
+    assert_eq!(reply["name"].as_str(), Some("Picture.png"));
+    assert_eq!(reply["width"].as_u64(), Some(20));
+    assert_eq!(reply["height"].as_u64(), Some(20));
+    let bytes = super::super::insert::base64_decode(reply["data"].as_str().unwrap()).unwrap();
+    let image = image::load_from_memory(&bytes).unwrap().to_rgba8();
+    assert_eq!(image.dimensions(), (20, 20));
+}
+
 /// #2573: Size from the original. `original` alone gives the picture back its original size
 /// (its pixels at 96 ppi, less what is cropped) and `scale` is a percentage of it; Compress
 /// Pictures doesn't change what the original is. Only a picture has one.

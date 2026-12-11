@@ -198,6 +198,15 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
     item(app, ui, "Font…", "ui.dialog", json!({"name": "font"}));
     item(app, ui, "Paragraph…", "ui.dialog", json!({"name": "paragraph"}));
     item(app, ui, "Link…", "ui.dialog", json!({"name": "link"}));
+    let save_picture = crate::ribbon::has_picture_selected(&app.session);
+    if save_picture {
+        if MenuItem::new(tl!("Save as Picture…").to_string()).show(ui).ran {
+            if let Err(error) = app.save_selected_picture() {
+                app.status(error);
+            }
+            refocus_canvas(app, ui);
+        }
+    }
     item(app, ui, "New Comment", "review.newComment", json!({}));
     if !wordcraft_engine::cmd::fields::selected(&app.session).is_empty() {
         rule(ui);
