@@ -235,6 +235,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-11 | minor | #11: Hebrew interface (`he`) joins Arabic on the mirrored shell. Title centring, command search, chart names and style previews keep logical Hebrew. No Hebrew proofing; native-speaker catalog review remains open |
 | 2026-11-03 | trivial | Single replacement preserves selection-limited and cleared Navigation results (#4891); replacement movement and whole-story counts unchanged |
 | 2026-11-03 | trivial | Rejected protected replacements refresh Navigation matches against the restored document (#4891); existing search scope and protection retained |
 | 2026-11-03 | trivial | Navigation result refresh integrated with current engine tests and language packs (#4891); original search behavior retained |

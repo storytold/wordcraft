@@ -151,6 +151,7 @@ const LOCALES: &[(&str, &[&str], Option<&str>)] = &[
     ("bs", &["bs", "bs-BA", "bs-Latn-BA"], Some("Bosanski")),
     ("hi", &["hi", "hi-IN", "hi_IN.UTF-8", "hi-Deva-IN"], Some("हिन्दी")),
     ("ar", &["ar", "ar-MA", "ar_EG.UTF-8", "AR-sa", "ar-Arab-AE"], None),
+    ("he", &["he", "he-IL", "he_IL.UTF-8", "HE-il"], Some("עברית")),
 ];
 
 /// A system locale and a saved preference pick each language, and choosing one leaves the open
@@ -194,9 +195,13 @@ fn a_system_locale_and_a_saved_preference_pick_the_language_and_leave_the_docume
     assert_eq!(app.ui.language, AUTO);
     assert_eq!(lang_from_tag("bs-Cyrl-BA"), None, "Cyrillic Bosnian has no catalog: a script is never crossed");
     assert_eq!(lang_from_tag("sr-Latn-RS"), Some(lang("sr-latn")));
-    if let Some(ar) = Lang::from_code("ar") {
-        assert!(ar.rtl());
-        assert!(Lang::all().filter(|l| l.rtl()).eq([ar]), "Arabic is the only right-to-left language");
+    let rtl: Vec<&str> = Lang::all().filter(|l| l.rtl()).map(Lang::code).collect();
+    assert!(rtl.iter().all(|code| *code == "ar" || *code == "he"), "only Arabic and Hebrew mirror the interface: {rtl:?}");
+    if Lang::from_code("ar").is_some() {
+        assert!(rtl.contains(&"ar"), "Arabic is right to left");
+    }
+    if Lang::from_code("he").is_some() {
+        assert!(rtl.contains(&"he"), "Hebrew is right to left");
     }
 }
 
@@ -443,6 +448,36 @@ fn arabic_lookups_keep_typing_order() {
     assert!(craft::i18n::Folder::new(current().code()).contains(t("Table of Contents"), "جدول المحتويات"));
     apply_language(Lang::EN);
     assert_eq!(location("Home › Font"), "Home › Font");
+}
+
+/// Hebrew comes back in typing order, the same way Arabic does: the title, a chart name and a
+/// command label stay logical, so painting, search and the document each see one order.
+#[test]
+fn hebrew_lookups_keep_typing_order() {
+    let ctx = egui::Context::default();
+    let he = fixture_host(
+        &ctx,
+        "he",
+        concat!(
+            "\tDocument1\tמסמך1\n",
+            "\tNot saved\tלא נשמר\n",
+            "\tHeading 1\tכותרת 1\n",
+            "\tBold\tמודגש\n",
+            "\tHome\tבית\n",
+            "\tFont\tגופן\n",
+            "preview\tTitle\tכותרת\n",
+        ),
+    );
+    assert!(he.rtl());
+    assert_eq!(tr(he, "Document1"), "מסמך1");
+    assert_eq!(tr(he, "Not saved"), "לא נשמר");
+    assert_eq!(tr(he, "Heading 1"), "כותרת 1");
+    assert_eq!(trc(he, "preview", "Title"), "כותרת");
+    assert_eq!(location("Home › Font"), "בית ‹ גופן");
+    let fold = craft::i18n::Folder::new(current().code());
+    assert!(fold.contains(t("Bold"), "מודג"), "a logical Hebrew query matches the logical label");
+    assert!(!fold.contains(t("Bold"), "שדגו"), "the reversed label is not what search matches");
+    apply_language(Lang::EN);
 }
 
 /// A path inside a sentence (the open failure on the status bar) is isolated in a right-to-left
