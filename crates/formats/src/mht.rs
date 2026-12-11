@@ -15,7 +15,7 @@ pub fn is_mht(bytes: &[u8]) -> bool {
 }
 
 /// Import an MHT file.
-pub fn import(bytes: &[u8]) -> Document {
+pub fn import(bytes: &[u8]) -> Result<Document, String> {
     import_on(bytes, &SectionProps::default())
 }
 
@@ -38,7 +38,7 @@ fn part_bytes(part: &Part) -> &[u8] {
 }
 
 /// [`import`] onto `page`.
-pub fn import_on(bytes: &[u8], page: &SectionProps) -> Document {
+pub fn import_on(bytes: &[u8], page: &SectionProps) -> Result<Document, String> {
     let msg = craft_mime::parse(bytes, &craft_mime::Limits::DEFAULT);
     let mut leaves = Vec::new();
     collect_leaves(&msg.root, &mut leaves);
@@ -46,7 +46,7 @@ pub fn import_on(bytes: &[u8], page: &SectionProps) -> Document {
         .or_else(|| leaves.iter().copied().find(|p| matches!(p.declared_media_type(), Some("text/html" | "application/xhtml+xml"))));
     let Some(root) = root else {
         let text = leaves.iter().copied().find(|p| p.declared_media_type().unwrap_or("text/plain") == "text/plain").map(part_bytes).unwrap_or(&[]);
-        return crate::txt::import_on(text, page);
+        return Ok(crate::txt::import_on(text, page));
     };
     let html = crate::html::decode_as(part_bytes(root), root.content_type.get("charset"));
     let base = root.content_location().unwrap_or("");

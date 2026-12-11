@@ -111,12 +111,110 @@ pub struct FindState {
     /// Matches from the last search: (start, end).
     #[serde(skip)]
     pub results: Vec<(Pos, Pos)>,
+    /// Revision and story of `results`; absent when Navigation has cleared its results.
+    #[serde(skip)]
+    pub results_revision: Option<(u64, StoryRef)>,
+    /// Original absolute bounds of a selection-limited Advanced Find.
+    #[serde(skip)]
+    pub results_selection: Option<(Pos, Pos)>,
+    /// Generation counter bumped every time `results` come from a different search: another
+    /// query, option, story or scope. The same search run again keeps it, whatever it finds.
+    #[serde(skip)]
+    pub results_gen: u64,
+    /// The search `results` came from.
+    #[serde(skip)]
+    results_from: Option<SearchKey>,
     pub current: usize,
     /// Reading Highlight: mark every match of `query` in the body.
     pub highlight: bool,
     /// Highlighted matches, for the document revision they were found in.
     #[serde(skip)]
     pub highlights: Option<(u64, Vec<(Pos, Pos)>)>,
+}
+
+/// What a search looked for and where: two searches with equal keys are the same search.
+#[derive(Clone, Debug, PartialEq)]
+struct SearchKey {
+    query: String,
+    options: [bool; 9],
+    story: StoryRef,
+    /// Only the matches inside a selection were kept.
+    in_selection: bool,
+}
+
+impl FindState {
+    /// Replaces `results` with those of a search of `story` with the current query and options
+    /// (`in_selection`: only the matches inside a selection). `results_gen` is bumped only when
+    /// that is a different search from the one before, so the same search run again (Find Next
+    /// after a Navigation pane search) keeps the generation, also when an edit in between has
+    /// moved or removed matches (#9929).
+    pub fn set_results(&mut self, results: Vec<(Pos, Pos)>, story: StoryRef, in_selection: bool) {
+        let key = SearchKey {
+            query: self.query.clone(),
+            options: [
+                self.match_case,
+                self.whole_word,
+                self.regex,
+                self.wildcards,
+                self.literal,
+                self.match_prefix,
+                self.match_suffix,
+                self.ignore_punct,
+                self.ignore_space,
+            ],
+            story,
+            in_selection,
+        };
+        if self.results_from.as_ref() != Some(&key) {
+            self.results_from = Some(key);
+            self.results_gen = self.results_gen.wrapping_add(1);
+        }
+        self.results = results;
+    }
+
+    pub fn clear_results(&mut self) {
+        self.results_revision = None;
+        self.results_selection = None;
+        if self.results_from.take().is_some() || !self.results.is_empty() {
+            self.results.clear();
+            self.results_gen = self.results_gen.wrapping_add(1);
+        }
+    }
+
+    /// Takes the results (with the state that refreshes them) out, leaving none, so a search of
+    /// another scope can run without changing what Navigation shows; [`Self::restore_results`]
+    /// puts them back.
+    pub fn stash_results(&mut self) -> StashedResults {
+        StashedResults {
+            results: std::mem::take(&mut self.results),
+            revision: self.results_revision.take(),
+            selection: self.results_selection.take(),
+            current: self.current,
+            results_gen: self.results_gen,
+            from: self.results_from.take(),
+        }
+    }
+
+    /// Puts back what [`Self::stash_results`] took out.
+    pub fn restore_results(&mut self, stashed: StashedResults) {
+        self.results = stashed.results;
+        self.results_revision = stashed.revision;
+        self.results_selection = stashed.selection;
+        self.current = stashed.current;
+        self.results_gen = stashed.results_gen;
+        self.results_from = stashed.from;
+    }
+}
+
+/// Find results set aside by [`FindState::stash_results`].
+#[derive(Debug)]
+pub struct StashedResults {
+    results: Vec<(Pos, Pos)>,
+    revision: Option<(u64, StoryRef)>,
+    selection: Option<(Pos, Pos)>,
+    current: usize,
+    results_gen: u64,
+    from: Option<SearchKey>,
 }
 
 #[derive(Clone)]
@@ -126,6 +224,8 @@ pub(super) struct Undo {
     pub(super) sel: Selection,
     /// Formatting waiting at the caret (Bold with nothing selected), so Undo takes it back too.
     pub(super) pending: Option<CharProps>,
+    /// Where that formatting applies, if Backspace carried it over (`Session::pending_at`).
+    pub(super) pending_at: Option<Pos>,
     /// The column block or whole cells the selection was (undoing brings the selection back as
     /// it was).
     pub(super) column: Option<ColumnBlock>,

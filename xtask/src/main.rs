@@ -4,6 +4,7 @@
 //! invoked through `std::process::Command`.
 
 mod assets;
+mod docx_corpus;
 mod ico;
 mod layers;
 mod parity;
@@ -20,7 +21,7 @@ usage: cargo xtask <command>
 commands:
   assets          check that every icon/image/font/asset is attributed in ATTRIBUTION.md
   layers          enforce the crate dependency layering (docs/architecture.md, Layers)
-  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates (one call)
+  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates and their wasm-safe test targets
   test            workspace tests (cargo nextest when installed, else cargo test), the interface
                   audit with its missing-translation report, then doctests
   i18n-report     the interface audit: fails on text that skips the catalog, and prints the
@@ -32,6 +33,10 @@ commands:
                   (stops at first failure)
   corpus [--download]
                   show where test corpora live; --download fetches PngSuite into corpus/pngsuite
+  docx-corpus --dir <path> [--out <report.json>] [--all-pages] [--timeout <secs>] [--cli <path>]
+                  open, render and round-trip every .docx under a local corpus; writes JSON + Markdown
+                  (--all-pages renders every page; --cli uses an existing wordcraft-cli;
+                  `docx-corpus --help` lists all options)
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
   parity          recompute the Word feature-parity summary in docs/parity-checklist.md
   version [set X.Y.Z[-pre]]
@@ -55,6 +60,7 @@ fn main() -> ExitCode {
         Some("language") => cmd_language(),
         Some("ci") => cmd_ci(),
         Some("corpus") => cmd_corpus(rest.contains(&"--download")),
+        Some("docx-corpus") => docx_corpus::run(&rest),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
         Some("parity") => parity::run(&root()),
         Some("ico") => ico::run(&rest),
@@ -149,9 +155,22 @@ fn wasm_set() -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// One `cargo check` for the whole set: each crate is checked once, and
-/// `--keep-going` still reports every failing crate. Features unify across the
-/// set, so each crate is checked with the union of the features the set enables.
+/// Crates in `wasm_set()` whose test targets still rely on native-only APIs or
+/// dev-dependencies (`proptest` -> `wait-timeout`, `rayon`, `egui_kittest`, `load_system_fonts`).
+const WASM_TEST_EXCLUDED: &[&str] = &["doc", "docx", "fonts", "formats", "ui-egui", "validate", "zotero"];
+
+fn wasm_test_set(set: &[String]) -> Vec<String> {
+    set.iter().filter(|pkg| !WASM_TEST_EXCLUDED.contains(&layers::short_name(pkg))).cloned().collect()
+}
+
+fn wasm_summary(set: &[String], test_set: &[String]) -> String {
+    format!("wasm32-unknown-unknown check: ok ({} crates, {} test crates: {})", set.len(), test_set.len(), test_set.join(", "))
+}
+
+/// Checks the wasm-safe crates for `wasm32-unknown-unknown` (first all library
+/// targets together so features unify across the set, then `--tests` for the
+/// subset whose test targets compile on wasm32). `--keep-going` still reports
+/// every failing crate.
 fn cmd_wasm() -> Result<(), String> {
     let set = wasm_set()?;
     if set.is_empty() {
@@ -163,7 +182,16 @@ fn cmd_wasm() -> Result<(), String> {
         c.args(["-p", pkg]);
     }
     run(c, &format!("cargo check --target wasm32-unknown-unknown --keep-going -p {}", set.join(" -p ")))?;
-    println!("\nwasm32-unknown-unknown check: ok ({} crates: {})", set.len(), set.join(", "));
+    let test_set = wasm_test_set(&set);
+    if !test_set.is_empty() {
+        let mut t = cargo();
+        t.args(["check", "--target", "wasm32-unknown-unknown", "--tests", "--keep-going"]);
+        for pkg in &test_set {
+            t.args(["-p", pkg]);
+        }
+        run(t, &format!("cargo check --target wasm32-unknown-unknown --tests --keep-going -p {}", test_set.join(" -p ")))?;
+    }
+    println!("\n{}", wasm_summary(&set, &test_set));
     Ok(())
 }
 
@@ -301,4 +329,31 @@ Tests that use a corpus skip cleanly when it is absent.
     let n = std::fs::read_dir(&dest).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "png")).count()).unwrap_or(0);
     println!("PngSuite: {n} PNG files in {}", dest.display());
     if n == 0 { Err("no PNG files extracted".into()) } else { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_summary_lists_only_crates_with_checked_test_targets() {
+        let included = "wordcraft-geom".to_string();
+        let excluded: Vec<String> = WASM_TEST_EXCLUDED.iter().map(|s| format!("wordcraft-{s}")).collect();
+        let mut set = vec![included.clone()];
+        set.extend(excluded.iter().cloned());
+
+        let test_set = wasm_test_set(&set);
+        assert!(test_set.contains(&included));
+        for pkg in &excluded {
+            assert!(!test_set.contains(pkg), "{pkg} should be excluded from wasm_test_set");
+        }
+
+        let summary = wasm_summary(&set, &test_set);
+        for pkg in &test_set {
+            assert!(summary.contains(pkg), "summary should include {pkg}: {summary}");
+        }
+        for pkg in &excluded {
+            assert!(!summary.contains(pkg), "summary should omit excluded {pkg}: {summary}");
+        }
+    }
 }

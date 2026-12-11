@@ -34,9 +34,8 @@ pub use doc_state::{CellRange, ColumnBlock, FindState, MathEdit, Selection, UNDO
 use doc_state::{TypedWord, Undo, doc_bib_style};
 use ime_state::ImeCaretState;
 pub use locale::set_system_locale;
-pub(crate) use locale::system_locale;
+pub use locale::system_locale;
 pub use prefs::Prefs;
-pub use query::blank_document;
 pub use snapshot_types::EditSnapshot;
 use snapshot_types::{LayoutSlots, RunSnapshot};
 pub use view::{StylesPaneDock, ViewState};
@@ -51,9 +50,18 @@ pub struct Session {
     pub view: ViewState,
     /// Formatting picked with a collapsed caret, applied to the next typed text.
     pub pending: Option<CharProps>,
+    /// Where the caret was when Backspace carried [`Self::pending`] over from the character it
+    /// deleted (#6518), moved on as typing advances the caret. That formatting is for typing
+    /// there only: once the caret is anywhere else (a paste, Find, Go To or a click put it
+    /// there) it is dropped (see [`Self::waiting`]). `None` for formatting picked at the caret.
+    pub(crate) pending_at: Option<Pos>,
     /// Last highlighter choice for the shortcut; palette state, outside document undo.
     pub(crate) last_highlight: wordcraft_doc::props::Highlight,
     pub path: Option<std::path::PathBuf>,
+    /// How `path` looked on disk (size and modified time) when the document was read from it or
+    /// last saved to it: AutoSave writes it only while it still looks so (#7069). `None` when the
+    /// document didn't come from that file here.
+    pub disk_stamp: Option<crate::io::FileStamp>,
     /// Name given to a document not saved yet (File › Info › Rename): what Save suggests. A file
     /// name, not document metadata, so it is not part of the document or its undo history.
     pub file_name: Option<String>,
@@ -63,7 +71,25 @@ pub struct Session {
     /// `None`, so an agent's words stay in memory and never change the person's dictionary.
     /// Add to Dictionary and File › Options › Proofing save through it (#40).
     pub user_dict_path: Option<std::path::PathBuf>,
+    /// Where the Normal template is kept, if the host wired one up (the desktop app: the
+    /// settings folder; the web app: `localStorage`). Headless sessions, tests and runs without
+    /// preferences leave `None`: new documents use the built-in formatting and Set As Default for
+    /// all new documents is refused there (#4237). An agent driving the desktop app (`--control`,
+    /// `mcp --connect`) runs in the app's session and so can change them, as it can the saved
+    /// proofing language.
+    pub normal_store: Option<Arc<dyn crate::normal_template::NormalStore>>,
+    /// Set As Default changes waiting for the Normal template: written by [`Session::run`] only
+    /// once the command has succeeded (see `cmd::defaults::TemplateEdit`).
+    pub(crate) pending_template: Vec<crate::cmd::defaults::TemplateEdit>,
+    /// How many [`Session::run`] calls are dispatching right now: a nested run hands its
+    /// template queue to the outermost one.
+    pub(crate) run_depth: u32,
+    /// The default user dictionary path wired up by the host (usually `custom-dictionary.txt` in
+    /// the settings directory), used when [`Prefs::custom_dictionary`] is reset to auto (#5840).
+    pub default_user_dict_path: Option<std::path::PathBuf>,
     pub clipboard: Option<Fragment>,
+    /// The document styles at Copy or Cut, for Merge Formatting after switching documents.
+    pub(crate) clipboard_styles: Option<Arc<wordcraft_doc::styles::StyleSheet>>,
     /// A tracked cut the next paste can turn into a move (see `cmd::moves`).
     pub pending_move: Option<crate::cmd::moves::PendingMove>,
     /// Plain text mirror of the clipboard (for the system clipboard).
@@ -86,12 +112,12 @@ pub struct Session {
     pub author: String,
     /// Initials for comments (File › Options › General); empty = the name's initials.
     pub initials: String,
-    /// Format painter: copied formatting waiting to be applied (and whether it stays on).
-    pub painter: Option<(CharProps, wordcraft_doc::props::ParaProps, bool)>,
+    /// Format Painter: character formatting, eligible paragraph formatting and whether the brush stays on.
+    pub painter: Option<(CharProps, Option<wordcraft_doc::props::ParaProps>, bool)>,
     /// Formatting picked up by Copy Formatting (Mod+Shift+C): Paste Formatting applies it as often
     /// as asked, as in Word, until the next Copy Formatting. A Format Painter pick is stored here
-    /// as well.
-    pub copied_format: Option<(CharProps, wordcraft_doc::props::ParaProps)>,
+    /// as well. A partial source selection captures character formatting only.
+    pub copied_format: Option<(CharProps, Option<wordcraft_doc::props::ParaProps>)>,
     /// Last message for the status bar / agents.
     pub status: String,
     /// Headers/footers `insert.createHeader`/`insert.createFooter` made for a page that had none
@@ -100,10 +126,14 @@ pub struct Session {
     pub new_header_parts: Vec<u32>,
     /// The body selection a command left for a header or footer: `insert.closeHeader` puts it back.
     pub hf_return: Option<Selection>,
+    /// The section of the page whose header or footer is open, which section commands act on
+    /// (#5855). Kept apart from `page_hint`, which stops naming that section once a taller footer
+    /// repaginates the pages, and from `hf_return`, which stays the body position to go back to.
+    pub(crate) hf_section: Option<usize>,
     /// The style-definition change Next / Previous Change selected, for the Accept or Reject that
     /// follows (`cmd::review`). It names its document and selection, so it is shared by the open
     /// documents and stops counting once either changes.
-    pub(crate) review_style: Option<crate::cmd::review::StyleTarget>,
+    pub(crate) review_target: Option<crate::cmd::review::ReviewTarget>,
     /// Undo and redo steps. Shared so `run` can snapshot both stacks cheaply (a pointer per
     /// step) and put them back exactly when a command fails.
     history: Vec<Arc<Undo>>,
@@ -141,6 +171,8 @@ pub struct Session {
     /// ([`Session::why_disabled`]): computed once per document, revision and author instead of
     /// for every button on every frame.
     protect_facts: std::sync::Mutex<Option<((u64, u64, String), crate::cmd::protect::Facts)>>,
+    /// Cached result of [`crate::cmd::format::cached_state`] and the state key it was made for.
+    pub(crate) format_state: std::sync::Mutex<Option<crate::cmd::format::StateCache>>,
     /// How many times the document's body was replaced under the same [`Self::document_id`]
     /// (`document.setText`, version restore, compare, Undo/Redo). It is the body's IME
     /// replacement epoch: a composition must not survive the swap, even when the new body has
@@ -206,8 +238,12 @@ pub struct Session {
     /// browser's locale on the web); headless sessions keep `en-US`. A region the user chose
     /// ([`Prefs::region`]) wins: read it with [`Session::region`].
     pub system_region: wordcraft_geom::Region,
-    /// Custom keyboard shortcuts (`tools.customizeKeyboard`); the front end saves them too.
-    pub keymap: crate::KeyMap,
+    /// Custom keyboard shortcuts (`tools.customizeKeyboard`) over the registry's keys; the front
+    /// end saves them too. Read with [`Session::keymap`].
+    keymap: craft_keymap::Overrides,
+    /// The Accessibility checker's findings and the `(document_id, rev)` they were made for, so
+    /// the pane reading them every frame runs the checker only after a change.
+    findings: Option<((u64, u64), Vec<Value>)>,
     /// Custom ribbon and Quick Access Toolbar (`tools.customizeRibbon`); the front end saves it too.
     pub ribbon: crate::RibbonLayout,
     /// The language new blank documents (and opened plain text) are written in, a BCP 47 tag;
@@ -216,6 +252,9 @@ pub struct Session {
     pub editing_lang: Option<String>,
     /// Editing inside an equation: which one and the caret in it.
     pub math: Option<MathEdit>,
+    /// The running command left the equation being edited before it ran (see [`Session::run`]),
+    /// so Left/Right don't open the equation the caret now sits next to (#4138).
+    pub(crate) math_left: bool,
     /// Equations are typed in LaTeX rather than the linear format.
     pub math_latex: bool,
     /// Text typed into equations is normal (non-math) text.
@@ -260,4 +299,41 @@ pub struct Session {
 impl Session {
     /// File name of the persisted custom dictionary inside the settings folder.
     pub const USER_DICT_FILE: &str = "custom-dictionary.txt";
+
+    /// The user's keyboard shortcut changes.
+    pub fn keymap(&self) -> &craft_keymap::Overrides {
+        &self.keymap
+    }
+
+    /// The user's keyboard shortcut changes, to replace or edit (the saved preferences).
+    pub fn keymap_mut(&mut self) -> &mut craft_keymap::Overrides {
+        &mut self.keymap
+    }
+
+    /// The Accessibility checker's findings for the open document as it is now
+    /// ([`crate::cmd::accessibility::check`]). The checker runs again only when the document
+    /// changed: an edit bumps [`Session::rev`], a replacement changes [`Session::document_id`].
+    pub fn accessibility_findings(&mut self) -> &[Value] {
+        let stamp = (self.document_id, self.rev);
+        if self.findings.as_ref().is_none_or(|(made_for, _)| *made_for != stamp) {
+            self.findings = Some((stamp, crate::cmd::accessibility::check(&self.doc)));
+        }
+        self.findings.as_ref().map_or(&[], |(_, findings)| findings.as_slice())
+    }
+
+    /// Update `page_hint` and, when editing a header or footer, keep `hf_section` aligned
+    /// with the section of `page` if that section displays the active part.
+    pub fn set_page_hint(&mut self, page: usize) {
+        self.page_hint = page;
+        if let StoryRef::Part(id) = self.sel.focus.story
+            && self.doc.parts.get(&id).is_some_and(|p| matches!(p.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
+            && let Some(sec) = self.cached_layout().and_then(|l| l.pages.get(page)).map(|pg| pg.section)
+        {
+            let sections = self.doc.sections();
+            let sec = sec.min(sections.len().saturating_sub(1));
+            if crate::cmd::page::section_uses_hf_part(&sections, sec, id) {
+                self.hf_section = Some(sec);
+            }
+        }
+    }
 }

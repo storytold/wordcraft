@@ -9,9 +9,9 @@
 //!   folder, the rest of the path being plain names (`..` below a missing folder is refused, and so
 //!   is a link that leads nowhere).
 //! - The result must lie inside the root, compared by whole components (`/work2` isn't inside
-//!   `/work`), without regard to case on Windows.
+//!   `/work`), exactly: on Windows what exists is resolved to its real case first.
 //! - Writing replaces or removes a directory entry, so for write access the entry itself (its
-//!   folder's links followed, its own name as given) must lie inside the root as well: a link
+//!   folder's links followed, its own name as it stands) must lie inside the root as well: a link
 //!   outside the root that leads into it is not a way to write outside (#3735).
 //! - Read and write access are separate: a root given alone grants only its own kind of access.
 //!
@@ -74,6 +74,12 @@ impl AutomationRoots {
         let read = read.map(|p| Root::open(p, Access::Read)).transpose()?;
         let write = write.map(|p| Root::open(p, Access::Write)).transpose()?;
         Ok(Some(Arc::new(Self { read, write })))
+    }
+
+    /// Roots that grant no access at all: what an agent gets when its folders can't be used, so it
+    /// is refused rather than left unconfined.
+    pub fn none() -> Arc<Self> {
+        Arc::new(Self { read: None, write: None })
     }
 
     /// The read root, absolute with its links followed.
@@ -214,16 +220,57 @@ fn resolve(path: &str) -> Result<PathBuf, String> {
     resolve_absolute(path, &absolute)
 }
 
+/// Whether `before` and `after` refer to the same filesystem entry.
+fn same_entry(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (before.dev(), before.ino()) == (after.dev(), after.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (before, after);
+        true
+    }
+}
+
+/// Only accept `canonicalize` (for on-disk case/normalization) when `canon` stays in
+/// `resolved_folder` and refers to the same entry (#9292, #9368, #9396). On Unix, file identity
+/// (`(dev, ino)`) covers non-ASCII case folding and Unicode normalization; elsewhere, compare
+/// Unicode-lowercased names.
+fn accept_canonical_entry(resolved_folder: &Path, name: &std::ffi::OsStr, entry_meta: &std::fs::Metadata, canon: &Path) -> bool {
+    accept_canonical_entry_with(resolved_folder, name, entry_meta, canon, cfg!(unix))
+}
+
+fn accept_canonical_entry_with(resolved_folder: &Path, name: &std::ffi::OsStr, entry_meta: &std::fs::Metadata, canon: &Path, is_unix: bool) -> bool {
+    let name_ok = is_unix || canon.file_name().is_some_and(|c| c.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase());
+    canon.parent() == Some(resolved_folder)
+        && name_ok
+        && std::fs::symlink_metadata(canon).is_ok_and(|canon_meta| !canon_meta.file_type().is_symlink() && same_entry(entry_meta, &canon_meta))
+}
+
 /// The directory entry `path` names: its folder resolved as [`resolve`] resolves it, then its own
 /// name as given, so a link there is the entry itself, not what it leads to. That entry is what
-/// replacing or removing the file changes.
+/// replacing or removing the file changes. What exists and isn't a link gets its real case, which
+/// is how the root is spelled when another spelling of the root is named.
 fn resolve_entry(path: &str) -> Result<PathBuf, String> {
+    resolve_entry_with(path, |p| std::fs::canonicalize(p))
+}
+
+fn resolve_entry_with(path: &str, canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>) -> Result<PathBuf, String> {
     let absolute = std::path::absolute(path).map_err(|e| format!("automation path rejected: cannot resolve {path}: {e}"))?;
     let (Some(folder), Some(name)) = (absolute.parent(), absolute.file_name()) else {
         return Err(format!("automation path rejected: not a file name: {path}"));
     };
-    let mut entry = resolve_absolute(path, folder)?;
-    entry.push(name);
+    let resolved_folder = resolve_absolute(path, folder)?;
+    let entry = resolved_folder.join(name);
+    if let Ok(entry_meta) = std::fs::symlink_metadata(&entry)
+        && !entry_meta.file_type().is_symlink()
+        && let Ok(canon) = canonicalize(&entry)
+        && accept_canonical_entry(resolved_folder.as_path(), name, &entry_meta, &canon)
+    {
+        return Ok(canon);
+    }
     Ok(entry)
 }
 
@@ -264,30 +311,19 @@ fn resolve_absolute(path: &str, absolute: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Is `path` (resolved) `root` or inside it, component by component (without regard to case on
-/// Windows, whose file systems ignore it)?
+/// Is `path` (resolved) `root` or inside it, component by component? Exactly, on Windows too: what
+/// exists has its real case from [`resolve`], and a folder that doesn't exist yet may be a different
+/// one from the root where a parent folder is case sensitive.
 fn inside(path: &Path, root: &Path) -> bool {
     let mut path = path.components();
-    root.components().all(|r| path.next().is_some_and(|p| same_component(p, r)))
+    root.components().all(|r| path.next() == Some(r))
 }
 
-fn same_component(a: Component, b: Component) -> bool {
-    if a == b {
-        return true;
-    }
-    if !cfg!(windows) {
-        return false;
-    }
-    match (a.as_os_str().to_str(), b.as_os_str().to_str()) {
-        (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
-        _ => false,
-    }
-}
-
-/// A Windows device name (`CON`, `NUL`, `COM1`… also with an extension), which names no file.
+/// A Windows device name (`CON`, `NUL`, `COM1`, `COM¹`… also with an extension or a colon), which names no file.
 fn is_device_name(component: &str) -> bool {
-    let stem = component.split('.').next().unwrap_or(component).trim_end_matches(' ').to_ascii_uppercase();
-    let numbered = |prefix: &str| stem.strip_prefix(prefix).is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"));
+    let stem = component.split(['.', ':']).next().unwrap_or(component).trim_end_matches(' ').to_ascii_uppercase();
+    let numbered =
+        |prefix: &str| stem.strip_prefix(prefix).is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT")
 }
 
@@ -381,6 +417,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// A root and a path reached through links are compared after the links are followed.
     #[test]
     fn links_are_followed_before_comparing() {
         let (base, roots) = folders("links");
@@ -428,20 +465,143 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// A name that differs in case is another name until the file system says otherwise.
+    #[test]
+    fn names_are_compared_exactly() {
+        let root = Path::new("/work/In");
+        assert!(inside(Path::new("/work/In/new/a.docx"), root));
+        assert!(!inside(Path::new("/work/IN/a.docx"), root));
+        assert!(!inside(Path::new("/WORK/In/a.docx"), root));
+        assert!(!inside(Path::new("/work/in\u{212A}/a.docx"), Path::new("/work/ink")), "the Kelvin sign folds to k");
+        if cfg!(windows) {
+            let root = Path::new(r"C:\work\In");
+            assert!(inside(Path::new(r"c:\work\In\a.docx"), root), "a drive letter is one drive in either case");
+            assert!(!inside(Path::new(r"C:\work\IN\a.docx"), root));
+        }
+    }
+
+    /// In a case-sensitive folder, `IN` beside the root `in` is another folder, there or not yet.
     #[cfg(windows)]
     #[test]
-    fn windows_ignores_case_and_refuses_devices() {
+    fn a_case_sensitive_folder_keeps_a_differently_cased_name_out() {
+        let base = std::env::temp_dir().join(format!("wc-file-access-case-sensitive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let set = std::process::Command::new("fsutil").args(["file", "setCaseSensitiveInfo"]).arg(&base).arg("enable").output();
+        if !set.as_ref().is_ok_and(|o| o.status.success()) {
+            eprintln!("skipped: a case-sensitive folder can't be made here: {set:?}");
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        }
+        std::fs::create_dir(base.join("in")).unwrap();
+        let roots = AutomationRoots::new(Some(&base.join("in")), Some(&base.join("in"))).unwrap().unwrap();
+        assert_eq!(roots.check(&s(base.join("in/new.docx")), Access::Write), Ok(()));
+        let e = roots.check(&s(base.join("IN/new.docx")), Access::Write).unwrap_err();
+        assert!(e.contains("outside the write root"), "{e}");
+        std::fs::create_dir(base.join("IN")).unwrap();
+        std::fs::write(base.join("IN/secret.docx"), "x").unwrap();
+        let e = roots.check(&s(base.join("IN/secret.docx")), Access::Read).unwrap_err();
+        assert!(e.contains("outside the read root"), "{e}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// On Windows a path finds its real case on disk, and device names are refused.
+    #[cfg(windows)]
+    #[test]
+    fn windows_finds_the_real_case_and_refuses_devices() {
         let (base, roots) = folders("case");
         let upper = s(base.join("IN/A.SVG"));
         assert_eq!(roots.check(&upper, Access::Read), Ok(()), "{upper}");
         assert_eq!(roots.check(&s(base.join("In/Sub/New.docx")), Access::Read), Ok(()));
+        assert_eq!(roots.check(&s(base.join("OUT/New.docx")), Access::Write), Ok(()));
+        assert_eq!(roots.check(&s(base.join("OUT")), Access::Write), Ok(()), "the root itself, in another spelling");
         let e = roots.check(&s(base.join("out/NUL")), Access::Write).unwrap_err();
         assert!(e.contains("reserved device names"), "{e}");
         assert!(roots.check(&s(base.join("out/com1.txt")), Access::Write).is_err());
+        let e = roots.check(&s(base.join("out/COM¹.txt")), Access::Write).unwrap_err();
+        assert!(e.contains("reserved device names"), "{e}");
         assert_eq!(roots.check(&s(base.join("out/console.txt")), Access::Write), Ok(()));
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// If a symlink is swapped in between `symlink_metadata` and `canonicalize`, `resolve_entry`
+    /// ignores any canonical path that leaves the entry's folder or changes its name (#9292, #9397).
+    #[test]
+    fn canonicalize_leaving_the_folder_is_not_accepted_by_resolve_entry() {
+        let (base, roots) = folders("canonicalize-race");
+        let outside_file = base.join("outside/Doc.txt");
+        std::fs::write(&outside_file, "x").unwrap();
+        let canon_outside = std::fs::canonicalize(base.join("outside")).unwrap();
+        let canon_out = std::fs::canonicalize(base.join("out")).unwrap();
+
+        let outside_str = s(outside_file);
+        // Simulate canonicalize following a newly swapped symlink into `out/`: must still resolve to `outside/Doc.txt`.
+        let swapped_into_out = canon_out.join("Doc.txt");
+        let resolved = super::resolve_entry_with(&outside_str, |_| Ok(swapped_into_out.clone())).unwrap();
+        assert_eq!(resolved, canon_outside.join("Doc.txt"));
+        assert!(!super::inside(&resolved, &canon_out));
+        assert!(roots.check(&outside_str, Access::Write).is_err());
+
+        // Same folder, same file identity: `resolve_entry` accepts the canonical path.
+        let same_entry = canon_outside.join("Doc.txt");
+        let resolved_same = super::resolve_entry_with(&outside_str, |_| Ok(same_entry.clone())).unwrap();
+        assert_eq!(resolved_same, same_entry);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// #9368: on Unix, `accept_canonical_entry` accepts non-ASCII case and NFC/NFD differences
+    /// when `canon` is the same filesystem entry (`(dev, ino)`).
+    #[cfg(unix)]
+    #[test]
+    fn accept_canonical_entry_allows_non_ascii_and_unicode_normalization_for_same_entry() {
+        let (base, _roots) = folders("unicode-case");
+        let dir = base.join("über");
+        std::fs::create_dir(&dir).unwrap();
+        let entry_meta = std::fs::symlink_metadata(&dir).unwrap();
+        let resolved_folder = std::fs::canonicalize(&base).unwrap();
+        let canon = std::fs::canonicalize(&dir).unwrap();
+        assert!(accept_canonical_entry(&resolved_folder, std::ffi::OsStr::new("ÜBER"), &entry_meta, &canon));
+        assert!(accept_canonical_entry(&resolved_folder, std::ffi::OsStr::new("u\u{0308}ber"), &entry_meta, &canon));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// #9368 / #9776: the non-Unix branch of `accept_canonical_entry` accepts Unicode-lowercased
+    /// names (`ÜBER` vs `über`) and refuses a different name on all platforms.
+    #[test]
+    fn non_unix_accept_canonical_entry_checks_unicode_lowercase_name() {
+        let (base, _roots) = folders("non-unix-unicode-case");
+        let dir = base.join("über");
+        std::fs::create_dir(&dir).unwrap();
+        let entry_meta = std::fs::symlink_metadata(&dir).unwrap();
+        let resolved_folder = std::fs::canonicalize(&base).unwrap();
+        let canon = std::fs::canonicalize(&dir).unwrap();
+        assert!(super::accept_canonical_entry_with(&resolved_folder, std::ffi::OsStr::new("ÜBER"), &entry_meta, &canon, false));
+        assert!(!super::accept_canonical_entry_with(&resolved_folder, std::ffi::OsStr::new("other"), &entry_meta, &canon, false));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// On a case-sensitive filesystem, swapping a sibling `OUT` directory for a symlink `OUT -> out`
+    /// between `symlink_metadata` and `canonicalize` must not be accepted as the write root (#9396).
+    #[cfg(unix)]
+    #[test]
+    fn a_swapped_case_variant_symlink_is_not_accepted_as_canonical_entry() {
+        let (base, _roots) = folders("case-swap");
+        let sibling = base.join("OUT");
+        if std::fs::create_dir(&sibling).is_ok() {
+            let entry_meta = std::fs::symlink_metadata(&sibling).unwrap();
+            std::fs::remove_dir(&sibling).unwrap();
+            std::os::unix::fs::symlink(base.join("out"), &sibling).unwrap();
+            let resolved_folder = std::fs::canonicalize(&base).unwrap();
+            let canon = std::fs::canonicalize(&sibling).unwrap();
+            assert!(
+                !accept_canonical_entry(&resolved_folder, std::ffi::OsStr::new("OUT"), &entry_meta, &canon),
+                "swapped case-variant symlink should be rejected by file identity check"
+            );
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Scopes nest, and a scope applies only on the thread that set it.
     #[test]
     fn scopes_nest_and_stay_on_their_thread() {
         let (base, roots) = folders("scopes");
@@ -463,12 +623,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// What is a device name, with superscript digits and a name before a colon, and what isn't.
     #[test]
     fn device_names() {
-        for d in ["CON", "nul", "Com1", "LPT9.txt", "aux.docx", "NUL "] {
+        for d in ["CON", "nul", "Com1", "LPT9.txt", "aux.docx", "NUL ", "COM¹", "Lpt²", "lpt³.txt", "COM1:", "nul:x", "COM¹:"] {
             assert!(is_device_name(d), "{d}");
         }
-        for f in ["console", "com10", "COM0", "lpt", "a.docx", "nul-x"] {
+        for f in ["console", "com10", "COM0", "lpt", "a.docx", "nul-x", "COM⁴", "com¹0", "lpt¹x", "console:x"] {
             assert!(!is_device_name(f), "{f}");
         }
     }

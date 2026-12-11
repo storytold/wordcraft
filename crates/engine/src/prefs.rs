@@ -10,6 +10,10 @@ pub struct Prefs {
     /// On-screen paper for pages without a document background; excluded from saved documents.
     #[serde(deserialize_with = "lenient_paper_color")]
     pub paper_color: crate::cmd::view::PaperColor,
+    /// How the edges of page text are smoothed on screen (`view.textSmoothing`); excluded from
+    /// saved documents.
+    #[serde(deserialize_with = "lenient_text_smoothing")]
+    pub text_smoothing: crate::cmd::view::TextSmoothing,
     /// Track Changes Options: what markup shows and how revisions are drawn (per user, as in
     /// Word).
     pub markup: wordcraft_layout::display::MarkupOptions,
@@ -41,10 +45,16 @@ pub struct Prefs {
     /// Language, #1063): an app started from Finder or the Dock doesn't see
     /// `WORDCRAFT_DICTIONARIES`. `None` means no configured folder.
     pub dictionaries_folder: Option<String>,
+    /// A custom dictionary file (.dic or plain text) used for custom words (File › Options › Proofing, #5840).
+    /// `None`: the default `custom-dictionary.txt` in the settings folder.
+    pub custom_dictionary: Option<String>,
     /// The user templates folder File › New lists personal templates from and Save as Word
     /// Template starts in (File › Options › Advanced › File locations, #2852). `None`: the app's
     /// own `Templates` folder in its settings folder.
     pub user_templates_folder: Option<String>,
+    /// The folder Open and Save As start in when nothing names a better one (File › Options ›
+    /// Save › Default local file location, #6721). `None`: the system dialog's own choice.
+    pub default_file_location: Option<String>,
     /// Formatting marks shown even while Show/Hide ¶ is off.
     pub marks: wordcraft_layout::display::FormattingMarks,
     /// Mark grammar errors as you type (with Check spelling as you type on).
@@ -65,9 +75,11 @@ pub struct Prefs {
 }
 
 impl Default for Prefs {
+    /// Default preference values.
     fn default() -> Self {
         Prefs {
             paper_color: Default::default(),
+            text_smoothing: Default::default(),
             count_notes: true,
             markup: Default::default(),
             print_markup: false,
@@ -77,7 +89,9 @@ impl Default for Prefs {
             units: Default::default(),
             region: None,
             dictionaries_folder: None,
+            custom_dictionary: None,
             user_templates_folder: None,
+            default_file_location: None,
             marks: Default::default(),
             mark_grammar: true,
             check_spelling: true,
@@ -110,6 +124,12 @@ fn lenient_default_language<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Op
 }
 
 fn lenient_paper_color<'de, D: serde::Deserializer<'de>>(d: D) -> Result<crate::cmd::view::PaperColor, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// Ignore an invalid saved text smoothing without discarding other preferences.
+fn lenient_text_smoothing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<crate::cmd::view::TextSmoothing, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
 }

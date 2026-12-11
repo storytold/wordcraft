@@ -13,6 +13,302 @@ fn linear(s: &Session) -> String {
 }
 
 #[test]
+fn nested_equation_edits_refuse_before_save_would_lose_content() {
+    // #3618: forty fractions saved successfully, but DOCX reopen kept only 33 and lost
+    // the innermost text. Empty arguments must count too, before the user fills them.
+    let mut s = session();
+    for _ in 0..31 {
+        s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).unwrap();
+    }
+    s.run("equation.insertSymbol", &json!({"char": "Deep original marker"})).unwrap();
+    let before = s.doc.clone();
+    let caret = s.math.clone();
+    let sel = s.sel.clone();
+    let rev = s.rev();
+    assert!(s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).is_err());
+    assert_eq!(s.doc, before);
+    assert_eq!(s.math, caret);
+    assert_eq!(s.sel, sel);
+    assert_eq!(s.rev(), rev);
+    let native = serde_json::to_vec(&s.doc).unwrap();
+    assert_eq!(serde_json::from_slice::<Document>(&native).unwrap(), before);
+    let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    let at = &s.math.as_ref().unwrap().at;
+    let Some(InlineObject::Equation { math: expected, .. }) = before.para_at(at).unwrap().object_at(at.off) else { panic!() };
+    let Some(InlineObject::Equation { math: actual, .. }) = reopened.para_at(at).unwrap().object_at(at.off) else { panic!() };
+    assert_eq!(actual.nodes, expected.nodes);
+    assert!(document_xml(&s).contains("Deep original marker"));
+    // A refused insertion must not add an undo step or consume the last successful one.
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(!document_xml(&s).contains("Deep original marker"));
+    s.run("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn nested_equation_build_up_refusal_preserves_caret_and_history() {
+    let mut s = session();
+    for _ in 0..31 {
+        s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).unwrap();
+    }
+    s.run("equation.type", &json!({"text": "a/b"})).unwrap();
+    let before = s.doc.clone();
+    let caret = s.math.clone();
+    let history = s.undo_labels();
+    let rev = s.rev();
+    for (id, params) in [("equation.type", json!({"text": " "})), ("equation.move", json!({"dir": "next"}))] {
+        assert!(s.run(id, &params).is_err(), "{id}");
+        assert_eq!(s.doc, before, "{id}");
+        assert_eq!(s.math, caret, "{id}");
+        assert_eq!(s.undo_labels(), history, "{id}");
+        assert_eq!(s.rev(), rev, "{id}");
+    }
+    // A refused edit does not consume a redo step either.
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.can_redo());
+    assert!(s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).is_err());
+    assert!(s.can_redo());
+    s.run("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn nested_equation_templates_keep_their_native_and_docx_content() {
+    for (id, count) in [("script.sup", 31), ("rad.sqrt", 31), ("fn.sin", 31), ("brk.paren", 15), ("brk.stack2", 15), ("mat.2x2", 15)] {
+        let mut s = session();
+        for _ in 0..count {
+            s.run("equation.insertStructure", &json!({"id": id})).unwrap();
+        }
+        s.run("equation.insertSymbol", &json!({"char": "Deep marker"})).unwrap();
+        let before = s.doc.clone();
+        assert!(s.run("equation.insertStructure", &json!({"id": id})).is_err(), "{id}");
+        assert_eq!(s.doc, before, "{id}");
+        let native = serde_json::to_vec(&s.doc).unwrap();
+        assert_eq!(serde_json::from_slice::<Document>(&native).unwrap(), before, "{id}");
+        let at = &s.math.as_ref().unwrap().at;
+        let mut expected = nodes_of(&s, at).unwrap();
+        // The writer spells out implicit centred matrix columns, even at depth one.
+        // Normalize only that established default; compare all arguments and text exactly.
+        fn explicit_matrix_defaults(nodes: &mut Arg) {
+            for node in nodes {
+                if let MNode::Matrix { rows, col_jc } = node
+                    && col_jc.is_empty()
+                {
+                    col_jc.resize(rows.iter().map(Vec::len).max().unwrap_or(0), wordcraft_doc::math::ColJc::Center);
+                }
+                for i in 0..me::child_count(node) {
+                    if let Some(arg) = me::child_mut(node, i) {
+                        explicit_matrix_defaults(arg);
+                    }
+                }
+            }
+        }
+        explicit_matrix_defaults(&mut expected);
+        let back = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+        assert_eq!(nodes_of(&back, at).unwrap(), expected, "{id}");
+    }
+}
+
+#[test]
+fn nested_equation_limits_include_tables_and_allow_reducing_old_trees() {
+    // A shallow table leaves the math readers' bound; deep ones take native JSON containers.
+    let mut s = session();
+    s.run("table.quick", &json!({"rows": 1, "cols": 1})).unwrap();
+    for _ in 0..31 {
+        s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).unwrap();
+    }
+    s.run("equation.type", &json!({"text": "Cell marker"})).unwrap();
+    assert!(s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).is_err());
+    assert_eq!(serde_json::from_slice::<Document>(&serde_json::to_vec(&s.doc).unwrap()).unwrap(), s.doc);
+    for (tables, count) in [(11, 25), (14, 16)] {
+        let mut s = session();
+        for _ in 0..tables {
+            s.run("table.quick", &json!({"rows": 1, "cols": 1})).unwrap();
+        }
+        for linear in ["x", "a/b"] {
+            s.run("insert.equation", &json!({"linear": linear})).unwrap();
+            s.run("equation.exit", &json!({})).unwrap();
+        }
+        for _ in 0..count {
+            s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).unwrap();
+        }
+        s.run("equation.type", &json!({"text": "Deep cell marker"})).unwrap();
+        assert!(s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).is_err(), "{tables}");
+        let at = s.math.as_ref().unwrap().at.clone();
+        assert_eq!(at.path.depth(), tables);
+        assert_eq!(serde_json::from_slice::<Document>(&serde_json::to_vec(&s.doc).unwrap()).unwrap(), s.doc, "{tables}");
+        let back = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+        assert_eq!(nodes_of(&back, &at), nodes_of(&s, &at), "{tables}");
+    }
+    // Import limits are unchanged. A pre-existing native tree beyond the editing limit can
+    // be made shallower, and unrelated display properties can still be changed.
+    let mut s = session();
+    for _ in 0..31 {
+        s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).unwrap();
+    }
+    let m = s.math.clone().unwrap();
+    let Some(InlineObject::Equation { math, .. }) = s.doc.para_mut(m.at.story, &m.at.path).unwrap().object_at_mut(m.at.off) else { panic!() };
+    me::insert_nodes(&mut math.nodes, &m.pos, parse_linear("⬚/⬚"));
+    assert_eq!(nesting_cost(&math.nodes), 33);
+    s.run("equation.display", &json!({"value": false})).unwrap();
+    s.run("equation.structure", &json!({"action": "remove", "level": 0})).unwrap();
+    assert_eq!(nesting_cost(&nodes_of(&s, &m.at).unwrap()), 32);
+}
+
+#[test]
+fn nested_equation_boundary_conversion_and_failed_new_insert_are_atomic() {
+    let mut s = session();
+    for _ in 0..31 {
+        s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).unwrap();
+    }
+    s.run("equation.type", &json!({"text": "1"})).unwrap();
+    let at = s.math.as_ref().unwrap().at.clone();
+    let expected = nodes_of(&s, &at).unwrap();
+    let before = s.doc.clone();
+    s.run("equation.convert", &json!({"to": "linear"})).unwrap();
+    let shown_linear = s.doc.clone();
+    let caret = s.math.clone();
+    let history = s.undo_labels();
+    // The existing parser may use additional argument wrappers when reading linear text.
+    // If that exceeds the budget, keep the complete linear text and the conversion's undo.
+    assert!(s.run("equation.convert", &json!({"to": "professional"})).is_err());
+    assert_eq!(s.doc, shown_linear);
+    assert_eq!(s.math, caret);
+    assert_eq!(s.undo_labels(), history);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc, before);
+    assert_eq!(nodes_of(&s, &at).unwrap(), expected);
+    // New-equation insertion validates after deleting a selection; refusal restores that
+    // selection and its content as well as the existing history.
+    // Eleven enclosing tables leave room for 26 levels in native JSON.
+    let mut s = session();
+    for _ in 0..11 {
+        s.run("table.quick", &json!({"rows": 1, "cols": 1})).unwrap();
+    }
+    s.run("text.insert", &json!({"text": "Keep this selected text"})).unwrap();
+    s.run("select.text", &json!({"text": "Keep this selected text"})).unwrap();
+    let before = s.doc.clone();
+    let sel = s.sel.clone();
+    let history = s.undo_labels();
+    let latex = format!("{}x{}", "\\sqrt{".repeat(30), "}".repeat(30));
+    assert!(s.run("insert.equation", &json!({"latex": latex})).is_err());
+    assert_eq!(s.doc, before);
+    assert_eq!(s.sel, sel);
+    assert_eq!(s.undo_labels(), history);
+    assert!(s.math.is_none());
+}
+
+fn lazy_nested_equation() -> (Session, Pos, Arg) {
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear": "x"})).unwrap();
+    let at = s.math.as_ref().unwrap().at.clone();
+    let cached = format!("{}x{}", "■(".repeat(20), ")".repeat(20));
+    let materialized = parse_linear(&cached);
+    assert!(check_nesting(&[], &materialized, &at).is_err());
+    let Some(InlineObject::Equation { math, linear, .. }) = s.doc.para_mut(at.story, &at.path).unwrap().object_at_mut(at.off) else { panic!() };
+    // Older/imported equations can keep only their linear source until their first edit.
+    math.nodes.clear();
+    *linear = cached;
+    (s, at, materialized)
+}
+
+#[test]
+fn nested_equation_lazy_materialization_allows_display_changes_and_navigation() {
+    let (mut s, at, materialized) = lazy_nested_equation();
+    let before = s.doc.clone();
+    let caret = s.math.clone();
+    let history = s.undo_labels();
+    assert!(s.run("equation.type", &json!({"text": " "})).is_err());
+    assert_eq!(s.doc, before);
+    assert_eq!(s.math, caret);
+    assert_eq!(s.undo_labels(), history);
+    // Materializing the cached text deepens nothing: property changes keep the same tree.
+    s.run("equation.display", &json!({"value": false})).unwrap();
+    let Some(InlineObject::Equation { display, math, .. }) = s.doc.para_at(&at).unwrap().object_at(at.off) else { panic!() };
+    assert!(!display);
+    assert_eq!(math.nodes, materialized);
+
+    let start = MathPos::default();
+    let end = MathPos::new(Vec::new(), me::units(&materialized));
+    assert_ne!(start, end);
+    s.run("equation.edit", &json!({"pos": start})).unwrap();
+    assert_eq!(s.math.as_ref().unwrap().pos, start);
+    let doc = s.doc.clone();
+    let rev = s.rev();
+    let history = s.undo_labels();
+    s.run("equation.move", &json!({"dir": "end"})).unwrap();
+    assert_eq!(s.math.as_ref().unwrap().pos, end);
+    s.run("equation.move", &json!({"dir": "home"})).unwrap();
+    assert_eq!(s.math.as_ref().unwrap().pos, start);
+    assert_eq!(s.doc, doc);
+    assert_eq!(s.rev(), rev);
+    assert_eq!(s.undo_labels(), history);
+}
+
+#[test]
+fn nested_equation_lazy_edits_allow_strictly_reducing_depth() {
+    let (mut s, at, materialized) = lazy_nested_equation();
+    let mut path = Vec::new();
+    let mut arg = &materialized;
+    while let Some(child) = arg.first().and_then(|node| me::child(node, 0)) {
+        path.push((0, 0));
+        arg = child;
+    }
+
+    let original = s.doc.clone();
+    let rev = s.rev();
+    let history = s.undo_labels();
+
+    let deep_caret = MathPos::new(path, 0);
+    let structure = json!({"id": "frac.stacked"});
+    let mut grown = materialized.clone();
+    me::insert_nodes(&mut grown, &deep_caret, nodes_from(&structure).unwrap());
+    assert!(nesting_cost(&grown) > nesting_cost(&materialized));
+    s.math.as_mut().unwrap().pos = deep_caret;
+    let caret = s.math.clone();
+    let selection = s.sel.clone();
+    let redo = s.can_redo();
+    assert!(s.run("equation.insertStructure", &structure).is_err());
+    assert_eq!(s.doc, original);
+    assert_eq!(s.math, caret);
+    assert_eq!(s.sel, selection);
+    assert_eq!(s.rev(), rev);
+    assert_eq!(s.undo_labels(), history);
+    assert_eq!(s.can_redo(), redo);
+
+    s.math.as_mut().unwrap().pos = MathPos::new(vec![(0, 0)], 0);
+    s.run("equation.structure", &json!({"action": "remove", "level": 0})).unwrap();
+    let reduced = nodes_of(&s, &at).unwrap();
+    assert!(nesting_cost(&reduced) < nesting_cost(&materialized));
+    assert!(check_nesting(&[], &reduced, &at).is_err(), "reduction must still leave the tree over budget");
+    assert!(to_linear(&reduced).contains('x'));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc, original);
+}
+
+#[test]
+fn convert_all_keeps_a_deep_lazy_equation_and_converts_the_others() {
+    let mut s = session();
+    s.run("document.setText", &json!({"text": "\r"})).unwrap();
+    s.run("insert.equation", &json!({"linear": "x"})).unwrap();
+    let deep = s.math.as_ref().unwrap().at.clone();
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    let shallow = s.math.as_ref().unwrap().at.clone();
+    s.run("equation.convert", &json!({"to": "linear"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    let cached = format!("{}x{}", "■(".repeat(20), ")".repeat(20));
+    let Some(InlineObject::Equation { math, linear, .. }) = s.doc.para_mut(deep.story, &deep.path).unwrap().object_at_mut(deep.off) else { panic!() };
+    // As the ODT, HTML and Markdown importers store it: linear text only.
+    math.nodes.clear();
+    *linear = cached.clone();
+    assert_eq!(s.run("equation.convert", &json!({"to": "professional", "all": true})).unwrap()["converted"], 2);
+    assert_eq!(nodes_of(&s, &deep).unwrap(), parse_linear(&cached));
+    assert_eq!(nodes_of(&s, &shallow).unwrap(), parse_linear("a/b"));
+}
+
+#[test]
 fn type_an_equation_like_word() {
     let mut s = session();
     s.run("insert.equation", &json!({})).unwrap();
@@ -57,6 +353,74 @@ fn structures_symbols_and_navigation() {
         let _ = s.run("equation.move", &json!({"dir": "right"}));
     }
     assert!(s.math.is_none());
+}
+
+#[test]
+fn left_and_right_step_into_an_equation_next_to_the_caret() {
+    let mut s = session();
+    s.run("document.setText", &json!({"text": "ab\ncd"})).unwrap();
+    let p0 = s.doc.start_of(s.sel.focus.story);
+    let p1 = Pos { path: s.doc.next_para(p0.story, &p0.path).unwrap(), ..p0.clone() };
+    // An equation between "a" and "b", and another one between "c" and "d".
+    for p in [&p0, &p1] {
+        s.run("caret.set", &json!({"pos": Pos { off: 1, ..p.clone() }})).unwrap();
+        s.run("insert.equation", &json!({"linear": "x+y", "edit": false})).unwrap();
+    }
+    let after = 1 + OBJ.len_utf8();
+    let editing = |s: &Session| s.math.as_ref().map(|m| (m.at.path.clone(), m.at.off, m.pos.clone()));
+
+    // Right from "a|" enters the equation at its start.
+    s.run("caret.set", &json!({"pos": Pos { off: 1, ..p0.clone() }})).unwrap();
+    s.run("caret.right", &json!({})).unwrap();
+    assert_eq!(editing(&s), Some((p0.path.clone(), 1, MathPos::default())));
+    // Leaving it to the right, the next Right goes on to the text, not back in.
+    for _ in 0..10 {
+        if s.math.is_none() {
+            break;
+        }
+        s.run("equation.move", &json!({"dir": "right"})).unwrap();
+    }
+    assert_eq!((s.math.is_none(), s.sel.focus.off), (true, after));
+    s.run("caret.right", &json!({})).unwrap();
+    assert_eq!((s.math.is_none(), s.sel.focus.off), (true, after + 1));
+
+    // Left from just after the equation in the second paragraph enters it at its end.
+    s.run("caret.set", &json!({"pos": Pos { off: after, ..p1.clone() }})).unwrap();
+    s.run("caret.left", &json!({})).unwrap();
+    let end = MathPos::new(Vec::new(), me::units(&nodes_of(&s, &Pos { off: 1, ..p1.clone() }).unwrap()));
+    assert_eq!(editing(&s), Some((p1.path.clone(), 1, end)));
+    for _ in 0..10 {
+        if s.math.is_none() {
+            break;
+        }
+        s.run("equation.move", &json!({"dir": "left"})).unwrap();
+    }
+    assert_eq!((s.math.is_none(), s.sel.focus.off), (true, 1));
+    s.run("caret.left", &json!({})).unwrap();
+    assert_eq!((s.math.is_none(), s.sel.focus.off), (true, 0));
+
+    // Shift+Right selects over the equation, as before.
+    s.run("caret.set", &json!({"pos": Pos { off: 1, ..p0.clone() }})).unwrap();
+    s.run("caret.right", &json!({"extend": true})).unwrap();
+    assert_eq!((s.math.is_none(), s.sel.anchor.off, s.sel.focus.off), (true, 1, after));
+
+    // caret.left/right sent while editing (the arrow keys go to equation.move instead) leave
+    // the equation and move on, as before, rather than opening the equation they land next to.
+    s.run("caret.set", &json!({"pos": Pos { off: after, ..p0.clone() }})).unwrap();
+    s.run("equation.edit", &json!({})).unwrap();
+    s.run("caret.left", &json!({})).unwrap();
+    assert_eq!((s.math.is_none(), s.sel.focus.off), (true, 1));
+    // With two equations side by side, Right from the first goes on past the second.
+    s.run("caret.set", &json!({"pos": Pos { off: after, ..p1.clone() }})).unwrap();
+    s.run("insert.equation", &json!({"linear": "z", "edit": false})).unwrap();
+    s.run("caret.set", &json!({"pos": Pos { off: 1, ..p1.clone() }})).unwrap();
+    s.run("equation.edit", &json!({})).unwrap();
+    s.run("caret.right", &json!({})).unwrap();
+    assert_eq!((s.math.is_none(), s.sel.focus.off), (true, after + OBJ.len_utf8()));
+    // That holds only for the command that left the equation: the next Right opens one again.
+    s.run("caret.set", &json!({"pos": Pos { off: 1, ..p0.clone() }})).unwrap();
+    s.run("caret.right", &json!({})).unwrap();
+    assert_eq!(editing(&s), Some((p0.path.clone(), 1, MathPos::default())));
 }
 
 #[test]
@@ -634,4 +998,25 @@ fn a_math_name_is_corrected_by_any_character_that_cannot_continue_it() {
     s.run("insert.equation", &json!({})).unwrap();
     s.run("equation.type", &json!({"text": r"\alpha+"})).unwrap();
     assert_eq!(linear(&s), r"\alpha+");
+}
+
+/// Paste Formatting keeps an open equation open (matching other formatting commands and
+/// `cmd::column`), whereas content-pasting commands leave the equation first.
+#[test]
+fn paste_formatting_keeps_an_open_equation_open() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "source "})).unwrap();
+    s.run("select.text", &json!({"text": "source"})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("edit.copyFormat", &json!({})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.equation", &json!({"linear": "x"})).unwrap();
+    let before = s.math.clone();
+    assert!(before.is_some());
+
+    s.run("edit.pasteFormat", &json!({})).unwrap();
+    assert_eq!(s.math, before, "edit.pasteFormat keeps the open equation open");
+
+    s.run("edit.pasteText", &json!({"text": "y"})).unwrap();
+    assert!(s.math.is_none(), "edit.pasteText closes the open equation");
 }

@@ -3,30 +3,61 @@ use super::{
     json, p, para_block,
 };
 
+fn slot_of(slot: wordcraft_layout::HfSlot, set: &wordcraft_doc::section::HeaderSet) -> Option<u32> {
+    match slot {
+        wordcraft_layout::HfSlot::First => set.first,
+        wordcraft_layout::HfSlot::Even => set.even,
+        wordcraft_layout::HfSlot::Default => set.default,
+    }
+}
+
+fn slot_of_mut(slot: wordcraft_layout::HfSlot, set: &mut wordcraft_doc::section::HeaderSet) -> &mut Option<u32> {
+    match slot {
+        wordcraft_layout::HfSlot::First => &mut set.first,
+        wordcraft_layout::HfSlot::Even => &mut set.even,
+        wordcraft_layout::HfSlot::Default => &mut set.default,
+    }
+}
+
+/// The header (or footer) shown on the caret's page/section (including an inherited one from an
+/// earlier section), or a newly created one in the caret's section if none exists yet (#5855).
+pub(super) fn shown_or_create_hf_part(s: &mut Session, header: bool) -> u32 {
+    let sec = crate::cmd::page::hf_section_of_focus(s);
+    let slot = {
+        let layout = s.layout();
+        let page = if s.sel.focus.story == StoryRef::Body { layout.page_of(&s.sel.focus) } else { Some(s.page_hint) };
+        page.and_then(|pg| layout.pages.get(pg)).map(|pg| pg.hf_slot).unwrap_or_default()
+    };
+    let sections = s.doc.sections();
+    if let Some(id) = sections
+        .iter()
+        .take(sec + 1)
+        .rev()
+        .find_map(|(_, sp)| slot_of(slot, if header { &sp.headers } else { &sp.footers }))
+        .filter(|id| s.doc.parts.contains_key(id))
+    {
+        return id;
+    }
+    hf_part(s, header)
+}
+
 /// The header (or footer) of the caret's section in the slot the caret's page uses (first page,
 /// even page or the default), made when there is none: with Different First Page on, a header
 /// inserted on page 1 is the one page 1 shows (#2826).
 pub(super) fn hf_part(s: &mut Session, header: bool) -> u32 {
-    let block = s.sel.focus.path.0.first().copied().unwrap_or(0) as usize;
+    let block = crate::cmd::page::section_end_of_focus(s);
     let layout = s.layout();
     let page = if s.sel.focus.story == StoryRef::Body { layout.page_of(&s.sel.focus) } else { Some(s.page_hint) };
     let slot = page.and_then(|pg| layout.pages.get(pg)).map(|pg| pg.hf_slot).unwrap_or_default();
-    fn slot_of(slot: wordcraft_layout::HfSlot, set: &mut wordcraft_doc::section::HeaderSet) -> &mut Option<u32> {
-        match slot {
-            wordcraft_layout::HfSlot::First => &mut set.first,
-            wordcraft_layout::HfSlot::Even => &mut set.even,
-            wordcraft_layout::HfSlot::Default => &mut set.default,
-        }
-    }
-    let mut sect = s.doc.section_mut(block).clone();
-    let existing = *slot_of(slot, if header { &mut sect.headers } else { &mut sect.footers });
+    let sect = s.doc.section_mut(block).clone();
+    let existing = slot_of(slot, if header { &sect.headers } else { &sect.footers });
     if let Some(id) = existing.filter(|id| s.doc.parts.contains_key(id)) {
         return id;
     }
     let style = if header { "Header" } else { "Footer" };
     let id = s.doc.add_part(if header { PartKind::Header } else { PartKind::Footer }, vec![para_block(Paragraph::new().styled(style))]);
     let sect = s.doc.section_mut(block);
-    *slot_of(slot, if header { &mut sect.headers } else { &mut sect.footers }) = Some(id);
+    *slot_of_mut(slot, if header { &mut sect.headers } else { &mut sect.footers }) = Some(id);
     id
 }
 
@@ -88,6 +119,7 @@ pub(super) fn header_footer(s: &mut Session, v: &Value, header: bool) -> CmdResu
     Ok(json!({"story": id}))
 }
 
+/// Edit the header or footer shown on `page`, or at the caret's current body position.
 pub(super) fn edit_hf(s: &mut Session, v: &Value, header: bool) -> CmdResult {
     let mut page = p::u64(v, "page").map(|page| usize::try_from(page).unwrap_or(usize::MAX));
     if page.is_none() && s.sel.focus.story == StoryRef::Body {
@@ -98,15 +130,12 @@ pub(super) fn edit_hf(s: &mut Session, v: &Value, header: bool) -> CmdResult {
     let shown = match page {
         Some(page) => shown_hf(s, page, header)?,
         None => {
-            let block = s.sel.focus.path.0.first().copied().unwrap_or(0) as usize;
-            let set = s
-                .doc
-                .sections()
-                .into_iter()
-                .find(|(end, _)| block <= *end)
-                .or_else(|| s.doc.sections().pop())
-                .map(|(_, sp)| if header { sp.headers.default } else { sp.footers.default });
-            set.flatten().filter(|id| s.doc.parts.contains_key(id))
+            // The caret's section's own, else the one it is linked to from a section before it, as
+            // layout shows it (#3639): editing that one keeps the link.
+            let section = crate::cmd::page::hf_section_of_focus(s);
+            let sections = s.doc.sections();
+            let set = sections.iter().take(section + 1).rev().find_map(|(_, sp)| if header { sp.headers.default } else { sp.footers.default });
+            set.filter(|id| s.doc.parts.contains_key(id))
         }
     };
     let Some(id) = shown else {
@@ -116,11 +145,44 @@ pub(super) fn edit_hf(s: &mut Session, v: &Value, header: bool) -> CmdResult {
         return s.run(cmd, &params);
     };
     if let Some(page) = page {
+        // The page's section is what section commands act on; the body position Close Header and
+        // Footer returns to stays where it was (#3331).
         s.page_hint = page;
+        let sec = s.layout().pages.get(page).map(|pg| pg.section);
+        s.hf_section = sec.map(|sec| sec.min(s.doc.sections().len().saturating_sub(1)));
     }
     s.touch();
     s.sel = Selection::caret(s.doc.end_of(StoryRef::Part(id)));
     Ok(json!({"story": id}))
+}
+
+/// Remove the first-page variant while it is being edited, keeping the other page variants.
+pub(super) fn remove_first_hf(s: &mut Session, header: bool) -> Result<bool, CmdError> {
+    let StoryRef::Part(story) = s.sel.focus.story else { return Ok(false) };
+    let page = s.page_hint;
+    let layout = s.layout();
+    let Some(page) = layout.pages.get(page) else { return Ok(false) };
+    let shown = if header { page.header_story } else { page.footer_story };
+    if page.hf_slot != wordcraft_layout::HfSlot::First || shown != Some(story) {
+        return Ok(false);
+    }
+    let index = page.section;
+    let sections = s.doc.sections();
+    let Some(&(end, _)) = sections.get(index) else { return Ok(false) };
+    let last = index + 1 == sections.len();
+    let inherits_first = sections[..index].iter().any(|(_, sec)| if header { sec.headers.first.is_some() } else { sec.footers.first.is_some() });
+    // An absent slot would show the previous section's first-page story again.
+    let replacement = if inherits_first {
+        let (kind, style) = if header { (PartKind::Header, "Header") } else { (PartKind::Footer, "Footer") };
+        Some(s.doc.try_add_part(kind, vec![para_block(Paragraph::new().styled(style))])?)
+    } else {
+        None
+    };
+    let section = if last { &mut s.doc.last_section } else { s.doc.section_mut(end) };
+    let set = if header { &mut section.headers } else { &mut section.footers };
+    set.first = replacement;
+    s.sel = s.hf_return.take().unwrap_or_else(|| Selection::caret(s.doc.start_of(StoryRef::Body)));
+    Ok(true)
 }
 
 /// The header (or footer) page `page` shows, if any; an error for a page that isn't there.
@@ -131,11 +193,14 @@ fn shown_hf(s: &mut Session, page: usize, header: bool) -> Result<Option<u32>, C
     Ok(shown.filter(|id| s.doc.parts.contains_key(id)))
 }
 
+/// Create and edit a header or footer on `page`, or in the caret's section.
 pub(super) fn create_hf(s: &mut Session, v: &Value, header: bool) -> CmdResult {
     let id = match p::u64(v, "page") {
         Some(page) => {
             let page = usize::try_from(page).unwrap_or(usize::MAX);
+            let sec = s.layout().pages.get(page).map(|pg| pg.section).ok_or_else(|| CmdError::Params(format!("no page {page}")))?;
             s.page_hint = page;
+            s.hf_section = Some(sec.min(s.doc.sections().len().saturating_sub(1)));
             page_hf_part(s, page, header)?
         }
         None => {

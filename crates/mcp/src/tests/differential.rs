@@ -60,6 +60,9 @@ fn script() -> Vec<Step> {
         ("list_commands", json!({"query": "bold"})),
         ("list_documents", json!({})),
         ("get_text", json!({})),
+        // Extra top-level keys the schema does not declare: ignored, as before (#6972).
+        ("get_text", json!({"extra": true})),
+        ("type_text", json!({"text": "!", "bogus": 1})),
         ("inspect_document", json!({})),
         ("render_page", json!({"page": 1, "scale": 0.2})),
         ("render_page", json!({"page": 99})),
@@ -112,7 +115,6 @@ fn script() -> Vec<Step> {
         br#"{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"x"}}"#,
         br#"{"jsonrpc":"2.0","id":7}"#,
         br#"{"jsonrpc":"2.0","id":7,"method":5}"#,
-        br#"{"id":8,"method":"ping"}"#,
         br#"[]"#,
         br#"42"#,
         br#""text""#,
@@ -316,6 +318,20 @@ fn prompts_list_is_empty_and_prompts_get_is_not_found() {
     assert_eq!(r["result"]["capabilities"], json!({"tools": {"listChanged": false}, "resources": {"listChanged": false}}));
 }
 
+/// Difference 7 (accepted, stricter): a request without `"jsonrpc": "2.0"` is refused as an
+/// invalid request (-32600, no id) before dispatch; the old server answered it.
+#[test]
+fn a_request_without_the_jsonrpc_version_is_refused() {
+    let mut old = oracle::Server::new(Box::new(Headless::default()));
+    let mut new = Server::new(Box::new(Headless::default()));
+    let line = r#"{"id":8,"method":"ping"}"#;
+    let o: Value = serde_json::from_str(&old.handle_line(line).unwrap()).unwrap();
+    let n: Value = serde_json::from_str(&new.handle_line(line).unwrap()).unwrap();
+    assert_eq!(o["result"], json!({}));
+    assert_eq!(n["error"]["code"], -32600);
+    assert_eq!(n["id"], Value::Null);
+}
+
 /// Difference 4 (accepted hardening): a batch of more than 1000 messages is refused whole; the old
 /// server answered every member.
 #[test]
@@ -331,22 +347,27 @@ fn batches_are_capped_at_a_thousand() {
     assert_eq!(b["error"]["code"], -32600);
 }
 
-/// Difference 5 (accepted, stricter): arguments the tool's schema does not list, or of another
-/// type, are a tool error before the tool runs. The old server passed them on and ignored them.
+/// Difference 5 (withdrawn, #6972): an argument the tool's schema does not list is ignored, as
+/// the old server did, so a client that sends one keeps working; WordCraft's schemas leave the
+/// argument object open, and its server drops the keys they do not declare before the shared
+/// check. That check still refuses an argument the schema declares of another type before the
+/// tool runs. The shared default itself is unchanged and still refuses unknown keys.
 #[test]
-fn unknown_and_mistyped_arguments_are_tool_errors() {
+fn mistyped_arguments_are_tool_errors() {
     let mut new = Server::new(Box::new(Headless::default()));
-    for (name, args, needle) in [
-        ("type_text", json!({"text": "x", "bogus": 1}), "unknown argument `bogus`"),
-        ("get_text", json!({"x": 1}), "unknown argument `x`"),
-        ("type_text", json!({"text": 5}), "must be of type"),
-        ("select_text", json!({"text": "x", "occurrence": "1"}), "must be of type"),
-    ] {
+    for (name, args, needle) in
+        [("type_text", json!({"text": 5}), "must be of type"), ("select_text", json!({"text": "x", "occurrence": "1"}), "must be of type")]
+    {
         let r = new.handle(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})).unwrap();
         assert_eq!(r["result"]["isError"], true, "{r}");
         assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains(needle), "{r}");
         assert!(r.get("error").is_none(), "a tool failure is a result, not a JSON-RPC error: {r}");
     }
+    // An unknown key is ignored and the tool runs, where the shared default alone refuses it.
+    let r = new.handle(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_text", "arguments": {"x": 1}}})).unwrap();
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let defs = crate::tools::tool_definitions();
+    assert!(craft_mcp_server::check_arguments(defs.as_array().unwrap(), "get_text", &json!({"x": 1})).is_err());
 }
 
 /// Difference 6 (accepted, stricter): a required argument that is missing is refused before the
@@ -393,11 +414,12 @@ fn every_documented_call_passes_the_argument_check() {
         ("click", json!({"x": 1, "y": 2, "count": 2, "button": "right", "shift": true, "alt": true, "cmd": true, "ctrl": true, "command": true})),
         ("key", json!({"key": "B", "shift": true, "alt": true, "cmd": true, "ctrl": true, "command": true})),
         ("ui_inspect", json!({})),
+        ("agent_folders", json!({})),
     ] {
         assert_eq!(check_arguments(defs, name, &args), Ok(()), "{name}");
     }
     // Every tool is covered above.
-    assert_eq!(defs.len(), 18);
+    assert_eq!(defs.len(), 19);
 }
 
 /// Hostile and random input never panics or breaks the stream: every reply is one JSON line.
