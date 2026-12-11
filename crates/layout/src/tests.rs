@@ -3707,6 +3707,50 @@ fn a_page_split_keeps_an_upright_nested_table_after_preceding_turned_text() {
 }
 
 #[test]
+fn a_page_split_keeps_an_upright_table_after_text_in_a_deeper_cell() {
+    let mut doc = turned_table(TextDirection::Down, "A long vertical label before the table", None);
+    let table = doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    let mut inner = Table::new(1, 1, 36.0);
+    inner.rows[0].cells[0] = wordcraft_doc::Cell::with_text("inner");
+    table.rows[0].cells[1].blocks.push(Arc::new(Block::Table(inner)));
+    let mut outer = Table::new(1, 1, 468.0);
+    outer.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(table.clone()))];
+    outer.rows[0].cells[0].blocks.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::default()));
+    *table = outer;
+
+    assert_turned_cell_split_preserves_order(&doc, &[1, 0, 0, 0, 0, 1, 1, 0, 0, 0]);
+}
+
+#[test]
+fn a_page_split_keeps_an_upright_table_after_up_turned_text() {
+    let mut doc = turned_table(TextDirection::Up, "Side label", Some(200.0));
+    let table = doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    table.rows[0].props.height_rule = wordcraft_doc::props::HeightRule::AtLeast;
+    let mut inner = Table::new(4, 1, 36.0);
+    for row in &mut inner.rows {
+        row.props.height = Some(40.0);
+        row.props.height_rule = wordcraft_doc::props::HeightRule::AtLeast;
+        row.cells[0] = wordcraft_doc::Cell::with_text("inner");
+    }
+    table.rows[0].cells[1].blocks.push(Arc::new(Block::Table(inner)));
+
+    assert_turned_cell_split_preserves_order(&doc, &[1, 0, 1, 1, 0, 0, 0]);
+}
+
+fn assert_turned_cell_split_preserves_order(doc: &Document, nested_path: &[u32]) {
+    crate::pass::with_flow_page(doc, |ctx, _| {
+        let table = doc.table(StoryRef::Body, &Path::top(1)).unwrap();
+        let layout = crate::table::layout_table(ctx, StoryRef::Body, table, &[1], 468.0, 1);
+        let row = &layout.rows[0];
+        let turned = row.items.iter().find_map(Placed::turned_bounds).unwrap();
+        let nested_bottom = row.items.iter().find(|it| matches!(it, Placed::Lines { path, .. } if path.0 == nested_path)).unwrap().vertical_span().1;
+        let cut = nested_bottom + 10.0;
+        assert!(turned.bottom() > cut && cut < row.height, "{turned:?}, cut {cut}, row {}", row.height);
+        assert!(crate::table::split_row(row, cut).is_none());
+    });
+}
+
+#[test]
 fn paragraph_space_after_moves_upright_nested_table_in_a_turned_cell() {
     let x = |direction, space| {
         let mut doc = turned_table(direction, "Side label", Some(80.0));

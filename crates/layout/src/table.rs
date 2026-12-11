@@ -2,6 +2,8 @@
 //! table-style conditional formatting. Rows are laid out as free-standing boxes; pagination
 //! moves whole rows or splits them between lines (`split_row`).
 
+use std::collections::HashSet;
+
 use wordcraft_doc::numbering::Counters;
 use wordcraft_doc::props::{Align, Border, Borders, HeightRule, Rgb, TextDirection, VAlign, VMerge};
 use wordcraft_doc::styles::{PartSet, TablePart, TableStyleProps};
@@ -1318,13 +1320,14 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     let mut kept_cells = vec![false; cells.len()];
     let mut cut_through = vec![false; cells.len()];
     for ((((items, splits), m), kept), through) in cells.iter().zip(&splits).zip(&mut moved).zip(&mut kept_cells).zip(&mut cut_through) {
-        let mut moves_turned_text = false;
+        let mut cells_with_moving_turned_text = HashSet::new();
         for (it, &split) in items.iter().zip(splits) {
-            // An upright nested table in a down-turned cell can sit at the cell's top even
-            // when it follows turned text. Defer the row if the cut would reverse that order.
-            if moves_turned_text
-                && matches!(it, Placed::Cell { upright: true, table, rect, .. }
-                    if own_depth.is_some_and(|depth| table.0.len() == depth + 3) && rect.y < cut)
+            // In a turned cell, a later upright nested table can extend above its
+            // preceding text. Defer the row if the cut would reverse their order.
+            if let Placed::Cell { upright: true, table, rect, .. } = it
+                && rect.y < cut
+                && let Some((_, cell_path)) = table.0.split_last()
+                && cells_with_moving_turned_text.contains(cell_path)
             {
                 return None;
             }
@@ -1338,8 +1341,11 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                     *kept = true;
                     None
                 } else {
-                    moves_turned_text |= matches!(it, Placed::Lines { turn: TextDirection::Down, path, .. }
-                        if own_depth.is_some_and(|depth| path.0.len() == depth + 3));
+                    if let Placed::Lines { path, .. } = it
+                        && let Some((_, cell_path)) = path.0.split_last()
+                    {
+                        cells_with_moving_turned_text.insert(cell_path);
+                    }
                     runs_over(r.y, r.bottom());
                     Some(r.y)
                 }
