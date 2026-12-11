@@ -384,6 +384,28 @@ fn the_ignored_paste_event_never_reaches_an_open_equation() {
     }
 }
 
+/// #5616: Mod+V with `ControlLeft` released before `V` still pastes HTML formatting, and a
+/// subsequent plain `V` does not paste the new clipboard offer (passing the text event through
+/// instead; extends `mod_v_released_mod_first_pastes_the_clipboard_picture` to HTML bold paste).
+#[test]
+fn mod_v_released_mod_first_pastes_html_and_later_v_does_not_paste() {
+    let ctrl = mod_held();
+    let mut h = alt_frame_app();
+    run(&mut h, "text.insert", json!({"text": "x"}));
+    run(&mut h, "select.all", json!({}));
+    offer(&h, bold_flavours("external"));
+    mods_frame(&mut h, ctrl, vec![key_event(Key::ControlLeft, true, ctrl), key_event(Key::V, true, ctrl)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::ControlLeft, false, Modifiers::NONE)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "external");
+    assert!(is_bold(&mut h), "Mod+V keeps HTML formatting even when Mod is released before V");
+
+    offer(&h, bold_flavours("again"));
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, true, Modifiers::NONE), egui::Event::Text("v".into())]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "externalv", "plain V after Mod+V release does not paste \"again\" (text event passes through)");
+}
+
 /// Paste Formatting on a chord the user bound pastes the copied formatting once.
 #[test]
 fn paste_formatting_on_another_key_pastes_the_copied_formatting() {
@@ -1498,4 +1520,45 @@ fn typing_with_smart_art_selected_types_into_an_item() {
     run(&mut h, "edit.undo", json!({}));
     let g = wordcraft_engine::cmd::smart_art::selected_smart_art(&h.state().session).expect("still there");
     assert_eq!(g.items[0].text, "Ada", "one undo step for the typing");
+}
+
+/// #9875: Shift+Enter breaks the line inside the paragraph; Enter alone starts a new one. In a
+/// table cell too.
+#[test]
+fn shift_enter_breaks_the_line_and_enter_starts_a_paragraph() {
+    for in_table in [false, true] {
+        let mut h = app_harness(new_app());
+        if in_table {
+            run(&mut h, "insert.table", json!({"rows": 1, "cols": 1}));
+        }
+        let story = h.state().session.sel.focus.story;
+        let paragraphs = |h: &H| h.state().session.doc.para_paths(story).len();
+        let start = paragraphs(&h);
+        batch_frame(&mut h, vec![egui::Event::Text("one".into())]);
+        batch_frame(&mut h, vec![key_event(Key::Enter, true, Modifiers::SHIFT), key_event(Key::Enter, false, Modifiers::SHIFT)]);
+        batch_frame(&mut h, vec![egui::Event::Text("two".into())]);
+        assert_eq!(paragraphs(&h), start, "table {in_table}: Shift+Enter stays in the paragraph");
+        let at = h.state().session.sel.focus.clone();
+        let text = h.state().session.doc.para(at.story, &at.path).unwrap().plain_text();
+        assert!(text.starts_with("one") && text.ends_with("two") && text.len() > "onetwo".len(), "a break between the two: {text:?}");
+        batch_frame(&mut h, vec![key_event(Key::Enter, true, Modifiers::NONE), key_event(Key::Enter, false, Modifiers::NONE)]);
+        assert_eq!(paragraphs(&h), start + 1, "table {in_table}: Enter starts a paragraph");
+    }
+}
+
+/// #10307: Ctrl+Space clears direct character formatting on Windows instead of being swallowed by
+/// the canvas's momentary Zoom In (`Cmd+Space`).
+#[test]
+fn ctrl_space_clears_formatting_on_windows() {
+    let mut h = app_harness(new_app());
+    craft::ui::testing::windows::set_os(&h.ctx, craft::host::target::Os::Windows);
+    crate::test_harness::frames(&mut h, 2);
+    batch_frame(&mut h, vec![egui::Event::Text("hello".into())]);
+    run(&mut h, "select.all", json!({}));
+    run(&mut h, "format.bold", json!({}));
+    assert!(is_bold(&mut h), "bold before Ctrl+Space");
+    let mods = Modifiers::CTRL | Modifiers::COMMAND;
+    batch_frame(&mut h, vec![key_event(Key::Space, true, mods), key_event(Key::Space, false, mods)]);
+    crate::test_harness::frames(&mut h, 2);
+    assert!(!is_bold(&mut h), "bold cleared after Ctrl+Space");
 }

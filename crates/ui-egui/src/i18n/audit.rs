@@ -223,7 +223,7 @@ impl<'a> Exempt<'a> {
         note_global_names();
         let mut names: std::collections::HashSet<String> = GLOBAL_NAMES.with_borrow(Clone::clone);
         names.extend(app.session.doc.styles.styles.iter().map(|s| s.name.clone()));
-        // Fonts a document asks for, installed or not (Aptos is drawn with a substitute).
+        // Fonts a document asks for, installed or not (the default fonts, whether bundled or not).
         names.extend([wordcraft_doc::styles::BODY_FONT, wordcraft_doc::styles::HEADING_FONT].map(str::to_string));
         // The selected SmartArt graphic's items (the Text Pane): document content.
         if let Some(g) = wordcraft_engine::cmd::smart_art::selected_smart_art(&app.session) {
@@ -781,6 +781,7 @@ fn frame_at(ctx: &egui::Context, app: &mut WordApp, width: f32) -> Vec<(String, 
             egui::Shape::Text(t) if egui_debug_text(t.galley.text()) => {}
             egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos.x)),
             egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|c| collect(&c.shape, out)),
             _ => {}
         }
     }

@@ -43,6 +43,54 @@ pub(crate) fn builder_with<S>(spec: impl FnOnce() -> InstallSpec + 'static) -> H
     })
 }
 
+/// Like [`builder`], with custom interface fonts (e.g. a recording `FontCandidates` spy).
+pub(crate) fn builder_with_fonts<S>(fonts: impl FnOnce() -> craft::ui::fonts::UiFonts<'static> + 'static) -> HarnessBuilder<S> {
+    egui_kittest::Harness::builder().with_context_setup(move |ctx| {
+        cjk_stand_in(ctx);
+        craft::ui::shell::embed::install(ctx, install_spec(), &fonts()).expect("the craft runtime installs on a fresh test context");
+    })
+}
+
+/// Recording `FontCandidates` spy that delegates to `SystemCandidates` while capturing the
+/// script tags requested on demand.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct RecordingCandidates {
+    scripts: std::sync::Mutex<Vec<String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RecordingCandidates {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { scripts: std::sync::Mutex::new(Vec::new()) })
+    }
+
+    pub(crate) fn scripts(&self) -> Vec<String> {
+        self.scripts.lock().map(|guard| guard.clone()).unwrap_or_default()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl craft::ui::fonts::FontCandidates for RecordingCandidates {
+    fn files(&self, script: &str, han: Option<craft::i18n::Han>) -> Vec<std::path::PathBuf> {
+        if let Ok(mut scripts) = self.scripts.lock() {
+            scripts.push(script.to_owned());
+        }
+        craft::ui::fonts::SystemCandidates.files(script, han)
+    }
+
+    fn covers(&self, data: &[u8], c: char) -> Option<u32> {
+        craft::ui::fonts::SystemCandidates.covers(data, c)
+    }
+
+    fn pending(&self) -> bool {
+        craft::ui::fonts::SystemCandidates.pending()
+    }
+
+    fn wake_when_ready(&self, wake: craft::host::Wake) {
+        craft::ui::fonts::SystemCandidates.wake_when_ready(wake);
+    }
+}
+
 /// A bare egui context with the craft runtime installed (the framework's test spec), for a test that
 /// runs frames by hand (`ctx.run_ui`) instead of through a kittest harness. A frame on a context
 /// without the runtime has no command registry, so the canvas's publish of its view commands
@@ -182,6 +230,29 @@ pub(crate) fn fixed_catalog() -> std::sync::Arc<craft::font_manager::Catalog> {
     assert!(catalog.is_ready(), "fixed font catalog scanned synchronously");
     assert!(catalog.families().iter().any(|f| f == "Inter"), "fixed catalog loaded assets/fonts");
     catalog
+}
+
+/// Opens the font box labelled `label`, expands `family` and clicks its `style` row, as a user
+/// picks Avenir › Light (#8340).
+pub(crate) fn pick_font_style<S>(h: &mut egui_kittest::Harness<'_, S>, label: &str, family: &str, style: &str) {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, Queryable};
+    h.get_by_role_and_label(Role::ComboBox, label).click();
+    h.run_steps(1);
+    h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::ArrowDown);
+    h.run_steps(3);
+    h.get_by_label(&format!("Expand {family}")).click();
+    h.run_steps(3);
+    h.get(By::new().role(Role::TreeItem).label(style)).click();
+    h.run_steps(4);
+}
+
+/// Asserts that `font`, a font box's stored name, names `family`'s `style` face rather than the
+/// family alone (#8340).
+pub(crate) fn assert_names_face(catalog: &craft::font_manager::Catalog, font: &str, family: &str, style: &str) {
+    assert_ne!(font, family, "the pick names the face, not the family");
+    let (face, _) = catalog.resolve(font, "").unwrap_or_else(|| panic!("{font} resolves to a face"));
+    assert_eq!((face.family.as_str(), face.style.as_str()), (family, style), "{font} names the picked face");
 }
 
 /// Evaluate whether a test missing an embedded `script` face should skip under
