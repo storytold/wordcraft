@@ -81,6 +81,7 @@ impl Exporter<'_> {
 
     /// Collect inline object links from the same drawing and clips the PDF surface uses.
     pub(super) fn object_links(&mut self, draws: &[Draw], page_bounds: kurbo::Rect, source: Option<(StoryRef, DocPath)>) {
+        self.picture_link_at.clear();
         if self.opts.links {
             self.object_links_in(draws, kurbo::Affine::IDENTITY, page_bounds, &source);
         }
@@ -92,7 +93,7 @@ impl Exporter<'_> {
             let [x0, y0, x1, y1] = [r.x, r.y, r.right(), r.bottom()].map(f64::from);
             transform.transform_rect_bbox(kurbo::Rect::new(x0, y0, x1, y1))
         };
-        for draw in draws {
+        for (i, draw) in draws.iter().enumerate() {
             match draw {
                 Draw::Link { rect, target } => {
                     let r = bounds(rect).intersect(clip);
@@ -103,6 +104,12 @@ impl Exporter<'_> {
                         && y0 < y1
                         && self.link_target(target).is_some()
                     {
+                        // A picture's own link follows its `Image`: its Figure goes inside the Link.
+                        if let Some(prev) = i.checked_sub(1).and_then(|p| draws.get(p))
+                            && matches!(prev, Draw::Image { .. })
+                        {
+                            self.picture_link_at.insert(std::ptr::from_ref(prev).addr(), self.links.len());
+                        }
                         self.links.push(LinkRect {
                             x0,
                             y0,
@@ -259,6 +266,8 @@ mod tests {
             at: (0, 0),
             links: Vec::new(),
             last_link: None,
+            picture_link_at: HashMap::new(),
+            figure_links: Vec::new(),
             bookmarks: std::cell::OnceCell::new(),
         };
         let link = |url: &str| Draw::Link { rect: Rect::new(10.0, 10.0, 40.0, 20.0), target: url.into() };

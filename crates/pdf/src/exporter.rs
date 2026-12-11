@@ -79,6 +79,11 @@ pub(crate) struct Exporter<'a> {
     pub(crate) links: Vec<LinkRect>,
     /// Index in `links` touched by the most recent `Draw::Glyphs` item, if any.
     pub(crate) last_link: Option<usize>,
+    /// The linked pictures of the item being drawn: each `Draw::Image`'s address to its index
+    /// in `links`.
+    pub(crate) picture_link_at: HashMap<usize, usize>,
+    /// Indices in `links` of the linked pictures drawn inside the figure being tagged.
+    pub(crate) figure_links: Vec<usize>,
     /// Bookmark positions by name (the first of a name wins), gathered once: looking each internal
     /// link up by walking the whole document made a long document with a linked table of contents
     /// take seconds to export.
@@ -182,11 +187,21 @@ impl Exporter<'_> {
                 }
             }
             Role::Figure(source) => {
+                self.figure_links.clear();
                 let id: Identifier = s.start_tagged(ContentTag::Other);
                 f(self, s);
                 s.end_tagged();
                 let alt = alt.map(str::to_string).filter(|a| !a.is_empty()).or_else(|| Some("picture".to_string()));
-                let g = TagGroup::with_children(Tag::Figure(alt), vec![Node::Leaf(id)]);
+                let mut g = TagGroup::with_children(Tag::Figure(alt), vec![Node::Leaf(id)]);
+                // A linked picture's Figure goes inside its Link, which `attach_link_annotation`
+                // then gives the annotation's OBJR, as linked text's spans are.
+                if let [li] = self.figure_links[..]
+                    && let Some(link) = self.links.get_mut(li)
+                {
+                    link.tag = Some((self.tags.len(), 0));
+                    g = TagGroup::with_children(Tag::Link, vec![Node::Group(g)]);
+                }
+                self.figure_links.clear();
                 let source = source.and_then(|(st, p)| table_source(st, p));
                 self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source, at: self.at });
             }
@@ -377,8 +392,10 @@ impl Exporter<'_> {
             match it {
                 Placed::Lines { story, path, para, l0, l1, .. } => {
                     let idx = self.entry(*story, path, para, *l0..*l1);
-                    for d in &draws {
-                        self.line_item(s, d, idx, *story, path);
+                    for i in visual_text_order(&draws) {
+                        if let Some(d) = draws.get(i) {
+                            self.line_item(s, d, idx, *story, path);
+                        }
                     }
                 }
                 Placed::Image { story, path, off, .. } => {
@@ -539,4 +556,48 @@ impl Exporter<'_> {
         s.set_fill(None);
         s.pop();
     }
+}
+
+/// The order to write a paragraph's draws in: as given, except that the glyph runs of a line holding
+/// right-to-left text go left to right as they appear. Layout gives a line's runs in reading order,
+/// but PDF viewers read the runs as written and take them to be in visual order, as each run's own
+/// glyphs are (`visual_order`): a right-to-left word in another face than the Latin around it came
+/// out in the wrong place. A line's runs are the glyph draws one after another whose baselines are
+/// within half a size of each other (a raised or lowered run stays on its line).
+fn visual_text_order(draws: &[Draw]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..draws.len()).collect();
+    let runs: Vec<(usize, f32, f32, f32, bool)> = draws
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| match d {
+            Draw::Glyphs { glyphs, size, text, .. } => {
+                let y = baseline(glyphs)?;
+                let left = glyphs.iter().map(|g| g.1).fold(f32::INFINITY, f32::min);
+                Some((i, y, *size, left, text.chars().any(wordcraft_fonts::is_rtl)))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut start = 0;
+    while start < runs.len() {
+        let mut end = start + 1;
+        while let (Some(a), Some(b)) = (runs.get(end - 1), runs.get(end))
+            && (a.1 - b.1).abs() < a.2.max(b.2) / 2.0
+        {
+            end += 1;
+        }
+        if let Some(line) = runs.get(start..end)
+            && line.iter().any(|r| r.4)
+        {
+            let mut sorted = line.to_vec();
+            sorted.sort_by(|a, b| a.3.total_cmp(&b.3));
+            for (slot, run) in line.iter().zip(&sorted) {
+                if let Some(o) = order.get_mut(slot.0) {
+                    *o = run.0;
+                }
+            }
+        }
+        start = end;
+    }
+    order
 }

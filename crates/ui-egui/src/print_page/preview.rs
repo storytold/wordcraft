@@ -107,30 +107,56 @@ const FIT_INSET: f32 = 5.0;
 fn paint_sheet_edge(draw: &ContentPainterCx, picture: Rect) {
     let painter = &draw.painter;
     let edge_color = draw.ink_on(SurfaceKind::Well);
-    let gap = 1.0 / painter.ctx().pixels_per_point();
-    let outline = picture.expand(gap);
-    let clip = painter.clip_rect();
-    let room = (picture.min - clip.min).min(clip.max - picture.max).min_elem();
-    if room <= 0.0 || clip.contains_rect(outline.expand(EDGE_WIDTH)) {
-        painter.rect_stroke(outline, 0, Stroke::new(EDGE_WIDTH, edge_color), StrokeKind::Outside);
+    let scale = painter.ctx().pixels_per_point();
+    let Some(bands) = sheet_edge_bands(picture, painter.clip_rect(), scale) else {
+        painter.rect_stroke(picture.expand(1.0 / scale), 0, Stroke::new(EDGE_WIDTH, edge_color), StrokeKind::Outside);
         return;
-    }
-
-    // The sheet fits, but the normal gap and stroke don't. Use only the space outside the
-    // picture. A mesh has no stroke feather that could reach back into the page.
-    let width = EDGE_WIDTH.min(room);
-    let inner = picture.expand(gap.min(room - width));
-    let outer = inner.expand(width).intersect(clip);
+    };
     let mut edge = Mesh::default();
-    for band in [
-        Rect::from_min_max(outer.min, pos2(outer.max.x, inner.min.y)),
-        Rect::from_min_max(pos2(outer.min.x, inner.max.y), outer.max),
-        Rect::from_min_max(pos2(outer.min.x, inner.min.y), pos2(inner.min.x, inner.max.y)),
-        Rect::from_min_max(pos2(inner.max.x, inner.min.y), pos2(outer.max.x, inner.max.y)),
-    ] {
+    for band in bands {
         edge.add_colored_rect(band, edge_color);
     }
     painter.add(Shape::mesh(edge));
+}
+
+fn sheet_edge_bands(picture: Rect, clip: Rect, scale: f32) -> Option<[Rect; 4]> {
+    let gap = 1.0 / scale;
+    let outline = picture.expand(gap);
+    let room = (picture.min - clip.min).min(clip.max - picture.max).min_elem();
+    if room <= 0.0 || clip.contains_rect(outline.expand(EDGE_WIDTH)) {
+        return None;
+    }
+
+    // Spend the available room on the outline first, then the gap. An outside band that
+    // misses every pixel center uses the nearest pixel toward the sheet instead.
+    let width = EDGE_WIDTH.min(room);
+    let inner = picture.expand(gap.min(room - width));
+    let outer = inner.expand(width).intersect(clip);
+    let (top, top_end) = band_with_pixel(outer.min.y, inner.min.y, clip.min.y, clip.max.y, scale, true);
+    let (bottom, bottom_end) = band_with_pixel(inner.max.y, outer.max.y, clip.min.y, clip.max.y, scale, false);
+    let (left, left_end) = band_with_pixel(outer.min.x, inner.min.x, clip.min.x, clip.max.x, scale, true);
+    let (right, right_end) = band_with_pixel(inner.max.x, outer.max.x, clip.min.x, clip.max.x, scale, false);
+    Some([
+        Rect::from_min_max(pos2(outer.min.x, top), pos2(outer.max.x, top_end)),
+        Rect::from_min_max(pos2(outer.min.x, bottom), pos2(outer.max.x, bottom_end)),
+        Rect::from_min_max(pos2(left, inner.min.y), pos2(left_end, inner.max.y)),
+        Rect::from_min_max(pos2(right, inner.min.y), pos2(right_end, inner.max.y)),
+    ])
+}
+
+/// A pixel belongs to a band when its center is in the half-open interval across the band.
+fn band_with_pixel(min: f32, max: f32, clip_min: f32, clip_max: f32, scale: f32, toward_end: bool) -> (f32, f32) {
+    let first = (min * scale - 0.5).ceil();
+    let past_last = (max * scale - 0.5).ceil();
+    if first < past_last {
+        return (min, max);
+    }
+    let pixel = if toward_end { first } else { past_last - 1.0 };
+    let center = (pixel + 0.5) / scale;
+    if center < clip_min || center >= clip_max {
+        return (min, max);
+    }
+    ((pixel / scale).max(clip_min), ((pixel + 1.0) / scale).min(clip_max))
 }
 
 /// The preview (#1156): the sheet fills the pane, a bar below pages through the sheets and zooms; zoomed in,
@@ -544,6 +570,37 @@ mod tests {
             sheet_shapes(&h.output().shapes, &mut shapes);
             let edge = band_outline(&shapes, picture, clip).expect("sub-point room still emits the band outline inside the clip");
             assert!(clip.contains_rect(edge.calc_bounds()));
+        }
+    }
+
+    #[test]
+    fn fractional_sheet_edges_cover_a_pixel_center() {
+        for scale in [1.0, 1.5, 2.0] {
+            for landscape in [false, true] {
+                let (width, height) = if landscape { (80.0, 60.0) } else { (60.0, 80.0) };
+                let clip = Rect::from_min_max(pos2(10.0, 20.0) / scale, pos2(10.0 + width, 20.0 + height) / scale);
+                for room_px in [0.256, 0.4864, 0.5, 0.7552, 1.1008] {
+                    let room = room_px / scale;
+                    let inset = if landscape { Vec2::new(room, 7.0 / scale) } else { Vec2::new(7.0 / scale, room) };
+                    let picture = clip.shrink2(inset);
+                    let bands = sheet_edge_bands(picture, clip, scale).expect("a close outline uses bands");
+                    assert!(bands.iter().all(|&band| clip.contains_rect(band)));
+                    let axes = if landscape {
+                        [(bands[2].min.x, bands[2].max.x), (bands[3].min.x, bands[3].max.x)]
+                    } else {
+                        [(bands[0].min.y, bands[0].max.y), (bands[1].min.y, bands[1].max.y)]
+                    };
+                    for (min, max) in axes {
+                        let centers = (0..120).map(|pixel| (pixel as f32 + 0.5) / scale).filter(|&c| min <= c && c < max).count();
+                        assert_eq!(centers, 1, "{room_px}px of room at {scale}x, landscape={landscape}, band {min}..{max}");
+                    }
+                    if room_px > 0.5 {
+                        assert!(bands.iter().all(|band| !band.intersect(picture).is_positive()), "the ordinary bands stay outside the paper");
+                    }
+                }
+                assert!(sheet_edge_bands(clip, clip, scale).is_none(), "zero room keeps the clipped-stroke path");
+                assert!(sheet_edge_bands(clip.shrink(4.0), clip, scale).is_none(), "ample room keeps the ordinary stroke");
+            }
         }
     }
 

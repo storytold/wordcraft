@@ -38,7 +38,7 @@ fn page(mode: u32, wrap: Option<Wrap>, offset: f32) -> DocLayout {
 fn page_with(mode: u32, wrap: Option<Wrap>, offset: f32, (dist_bottom, after): (f32, f32)) -> DocLayout {
     crate::test_fonts();
     let mut d = Document::from_text("Body text.");
-    d.settings.compat_mode = mode;
+    d.settings.compat_mode = Some(mode);
     d.last_section.header = HEADER_TOP;
     d.last_section.margin_top = 20.0;
     let mut p = Paragraph::with_text("Header line", Default::default());
@@ -93,7 +93,7 @@ fn mode_14_header_text_ignores_a_narrow_logo_with_square_tight_or_through_wrap()
     crate::test_fonts();
     let layout = |mode, wrap| {
         let mut d = Document::from_text("Body text.");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         d.last_section.header = 30.0;
         d.last_section.margin_top = 72.0;
         let mut blocks = Vec::new();
@@ -149,7 +149,7 @@ fn mode_14_body_text_still_goes_below_its_own_top_and_bottom_object() {
     crate::test_fonts();
     let top = |mode| {
         let mut d = Document::from_text("Body text.");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         d.last_section.margin_top = 20.0;
         let float = Float { wrap: Wrap::TopAndBottom, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 31.6, y: 7.2, ..Default::default() };
         let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
@@ -176,7 +176,7 @@ fn mode_14_no_header_paragraph_moves_for_an_object_set_down_the_page_from_the_se
     crate::test_fonts();
     let lines = |mode: u32, object: bool| {
         let mut d = Document::from_text("Body text.");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         d.last_section.header = HEADER_TOP;
         d.last_section.margin_top = 20.0;
         let tight = ParaProps { space_before: Some(0.0), space_after: Some(0.0), ..Default::default() };

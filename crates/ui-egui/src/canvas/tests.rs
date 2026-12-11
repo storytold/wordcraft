@@ -858,6 +858,118 @@ fn double_clicking_a_word_with_the_format_painter_paints_it() {
     assert!(s.painter.is_none(), "the painter is used up");
 }
 
+/// #6290: in a footnote or an endnote, a double-click selects the word and a triple-click the
+/// paragraph, as in the body, whether the caret was in the note or in the body; it stays in the
+/// note instead of going back to the body.
+#[test]
+fn double_and_triple_click_select_in_a_note() {
+    use egui::{Event, PointerButton};
+    for command in ["references.footnote", "references.endnote"] {
+        for from_body in [false, true] {
+            let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+            a.run("text.insert", json!({"text": "Body text"})).unwrap();
+            a.run("view.commentsPane", json!({"value": false})).unwrap();
+            a.run(command, json!({"text": "Alpha bravo charlie"})).unwrap();
+            let note = a.session.sel.focus.story;
+            assert!(matches!(part_kind(&a, note), Some(PartKind::Footnote | PartKind::Endnote)), "{command}");
+            // A second paragraph in the note: the triple-click selects the first one only.
+            a.run("text.newParagraph", json!({})).unwrap();
+            a.run("text.insert", json!({"text": "Delta echo"})).unwrap();
+            if from_body {
+                a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 2));
+            }
+            let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 2200.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+                |ui, app: &mut WordApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                a,
+            );
+            for _ in 0..6 {
+                h.app_frame();
+            }
+            let clicks = |h: &mut egui_kittest::Harness<'_, WordApp>, at: Pos2, n: usize| {
+                h.event(Event::PointerMoved(at));
+                for _ in 0..n {
+                    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+                    h.app_frame();
+                    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+                    h.app_frame();
+                }
+                // Let the click time pass before the next clicks.
+                for _ in 0..40 {
+                    h.app_frame();
+                }
+            };
+            let start = Pos::new(note, wordcraft_doc::Path::top(0), 0);
+            let bravo = h.state().session.doc.para_at(&start).and_then(|p| p.text.find("bravo")).expect("the note's word") + 2;
+            let c = h.state_mut().session.layout().caret(&Pos { off: bravo, ..start.clone() }).expect("caret in the note");
+            let at = page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).expect("note on screen");
+            let case = format!("{command}, from the body: {from_body}");
+            clicks(&mut h, at, 2);
+            assert_eq!(h.state().session.sel.focus.story, note, "{case}: the double-click stays in the note");
+            assert_eq!(h.state().session.selected_text().trim_end(), "bravo", "{case}: the word is selected");
+            // The double-click left the caret in the note: the triple-click starts from the body
+            // again when the case says so.
+            if from_body {
+                h.state_mut().session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 2));
+            }
+            clicks(&mut h, at, 3);
+            assert_eq!(h.state().session.sel.focus.story, note, "{case}: the triple-click stays in the note");
+            let paragraph = h.state().session.selected_text();
+            assert!(
+                paragraph.contains("Alpha bravo charlie") && !paragraph.contains("Delta"),
+                "{case}: the first paragraph is selected: {paragraph:?}"
+            );
+            // With the caret in a footnote, a double-click on the page's blank space between the
+            // body text and the footnote (on no story's text) is the body's: the caret leaves
+            // the note, as it did before the note kept its double-clicks.
+            if command == "references.footnote" {
+                let end = h.state_mut().session.layout().caret(&Pos::body(0, "Body text".len())).expect("caret in the body");
+                let top = h.state_mut().session.layout().caret(&start).expect("caret in the note").top;
+                let y = (end.top + end.height + top) / 2.0;
+                assert!(top - (end.top + end.height) > 100.0, "the footnote stands well below the body text");
+                assert_eq!(h.state_mut().session.layout().story_at(end.page, end.x, y), None, "{case}: on no story's text");
+                let blank = page_to_screen(h.state_mut(), end.page, end.x, y).expect("blank space on screen");
+                clicks(&mut h, blank, 2);
+                assert_eq!(h.state().session.sel.focus.story, StoryRef::Body, "{case}: the double-click on blank body space leaves the note");
+            }
+        }
+    }
+}
+
+/// #9876: Tab in the page types a tab and leaves the keyboard on the page.
+#[test]
+fn tab_in_the_page_types_a_tab_and_keeps_the_focus() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    h.key_press(egui::Key::Tab);
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.focused(&ctx), "Tab leaves the keyboard on the page");
+    assert!(h.state().session.doc.plain_text(StoryRef::Body).ends_with('\t'), "Tab typed a tab");
+    h.key_press(egui::Key::F6);
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert!(!h.state().canvas.focused(&ctx), "F6 still takes the keyboard out of the page: Tab is no trap");
+}
+
 /// A typed character is laid out and painted in the frame that delivers the key, not the next
 /// one: the pages that frame drew are the layout with the typed character.
 #[test]
@@ -3905,4 +4017,95 @@ fn context_menu_spelling_suggestion_returns_focus_when_opened_unfocused() {
         "a character typed in the frame after the click lands in the document"
     );
     assert!(h.state().canvas.focused(&h.ctx), "canvas takes focus after applying a spelling suggestion even when opened unfocused");
+}
+
+/// Deliberately renamed and updated from pre-#7101
+/// `ibeam::tests::the_drawn_i_beam_takes_the_canvas_colour_off_the_page` (#7317, #7751): post-#7101,
+/// `PageTextTool::cursor` delegates painted I-beam colour and rasterisation to `craft`, and
+/// `craft::ui::runtime::cursor::current` exposes only `Option<Cursor>` (not the drawn colour).
+/// Deliberately expects `Cursor::System(CursorIcon::Default)` (arrow) off the page: on native
+/// Windows, hovering text on a dark page selects `PaintedCursor::IBeam`, while hovering off the
+/// page (in the gap between pages or outside the page edge, with Hide White Space off or on)
+/// falls back to the default arrow.
+#[test]
+fn i_beam_over_page_and_arrow_off_page() {
+    use craft::behavior::cursor::{Cursor, CursorIcon as BehaviorCursorIcon, PaintedCursor};
+    use craft::host::target::{Os, Runtime, ShellInfo};
+    use craft::ui::InstallSpec;
+    use std::sync::Arc;
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    app.run("text.insert", json!({"text": "Page one"})).unwrap();
+    app.run("layout.break", json!({"kind": "page"})).unwrap();
+    app.run("text.insert", json!({"text": "Page two"})).unwrap();
+    app.session.view.zoom = 0.4;
+    app.run("view.commentsPane", json!({"value": false})).unwrap();
+
+    let mut h = crate::test_harness::builder_with(move || {
+        InstallSpec::new(ShellInfo::default().os(Os::Windows).runtime(Runtime::Native), Arc::new(craft::ui::testing::windows::NoWindows))
+    })
+    .with_size(egui::vec2(500.0, 1000.0))
+    .with_step_dt(1.0 / 60.0)
+    .build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.app_frame();
+
+    let cursor_at = |h: &mut H, at: Pos2| -> Option<Cursor> {
+        h.event(egui::Event::PointerMoved(at));
+        h.app_frame();
+        craft::ui::runtime::cursor::current(&h.ctx)
+    };
+
+    // Native Windows selects the painted I-beam over the page and the default arrow off the page.
+    let shown = h.state().canvas.shown.pages.clone();
+    assert!(shown.len() > 1, "two pages shown");
+    let (p0, p1) = (&shown[0], &shown[1]);
+    assert!(p1.rect.min.y > p0.rect.max.y, "pages are stacked vertically with a gap between them");
+    assert_eq!(cursor_at(&mut h, p0.rect.center()), Some(Cursor::Painted(PaintedCursor::IBeam)), "on the dark page");
+
+    let gap = egui::pos2(p0.rect.center().x, (p0.rect.max.y + p1.rect.min.y) / 2.0);
+    assert!(!shown.iter().any(|p| p.rect.contains(gap)), "gap point lies outside every page rect");
+    assert_eq!(cursor_at(&mut h, gap), Some(Cursor::System(BehaviorCursorIcon::Default)), "between the pages");
+
+    let off_left = egui::pos2(p0.rect.min.x - 20.0, p0.rect.center().y);
+    assert_eq!(cursor_at(&mut h, off_left), Some(Cursor::System(BehaviorCursorIcon::Default)), "off the page edge");
+
+    // With Hide White Space on, page rects overlap across the cut margins (eliminating the
+    // inter-page rect gap, leaving only a thin seam between visible bands). Hovering page 1's
+    // text band or the hairline seam keeps the painted I-beam, while hovering off the page edge
+    // falls back to the default arrow.
+    assert!(h.state_mut().run("view.hideWhiteSpace", json!({"value": true})).is_ok());
+    h.app_frame();
+    let layout = h.state_mut().session.layout();
+    let shown = h.state().canvas.shown.pages.clone();
+    assert!(shown.len() > 1, "two pages shown with Hide White Space");
+    let (p0, p1) = (&shown[0], &shown[1]);
+    assert!(p1.rect.min.y < p0.rect.max.y, "Hide White Space collapses the inter-page rect gap");
+    let band0_bottom = p0.rect.min.y + p0.band.1;
+    let band1_top = p1.rect.min.y + p1.band.0;
+    assert!(band1_top > band0_bottom, "visible page bands meet across a hairline seam");
+    let seam = egui::pos2(p0.rect.center().x, (band0_bottom + band1_top) / 2.0);
+    assert!(p0.rect.contains(seam) && p1.rect.contains(seam), "seam lies inside overlapping page rects");
+    let body0 = layout.pages[0].body;
+    let on_body = p0.to_screen(craft::behavior::kurbo::Point::new(f64::from(body0.x + body0.w / 2.0), f64::from(body0.bottom() - 20.0)));
+    assert_eq!(cursor_at(&mut h, on_body), Some(Cursor::Painted(PaintedCursor::IBeam)), "on page 1's text area");
+    assert_eq!(cursor_at(&mut h, seam), Some(Cursor::Painted(PaintedCursor::IBeam)), "on the hairline seam between cut margins");
+    let off_page = egui::pos2(p0.rect.min.x - 20.0, p0.rect.center().y);
+    assert_eq!(cursor_at(&mut h, off_page), Some(Cursor::System(BehaviorCursorIcon::Default)), "off the page edge with Hide White Space");
+}
+
+#[test]
+fn text_cursor_by_shell_uses_painted_ibeam_only_on_native_windows() {
+    use craft::behavior::cursor::{Cursor, CursorIcon as BehaviorCursorIcon, PaintedCursor};
+    use craft::host::target::{Os, Runtime, ShellInfo};
+
+    assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Native)), Cursor::Painted(PaintedCursor::IBeam));
+    assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Linux).runtime(Runtime::Native)), Cursor::System(BehaviorCursorIcon::Text));
+    assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Web)), Cursor::System(BehaviorCursorIcon::Text));
 }
