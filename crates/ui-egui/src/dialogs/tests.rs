@@ -3125,6 +3125,43 @@ fn manage_styles_opens_on_caret_style() {
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
 }
 
+/// Manage Styles names built-in styles in the interface language, in the list and in "Based on",
+/// and leaves the author's own names as written.
+#[test]
+fn manage_styles_translates_built_in_style_names() {
+    // The translations come from craft-i18n's catalogs, which a build may be without.
+    let Some(es) = crate::i18n::Lang::from_code("es") else { return };
+    let mut app = app_with("Body line");
+    app.run("styles.create", json!({"name": "My Heading", "basedOn": "Heading 2"})).unwrap();
+
+    // The dialog selects by id.
+    let own_id = app.session.doc.styles.find("My Heading").map(|st| st.id.clone()).unwrap_or_default();
+
+    // The harness has no frame input, which is where the app binds its language.
+    crate::i18n::apply_language(es);
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    open_named(&mut h, "manageStyles", json!({"style": "Heading2"}));
+    let heading = crate::i18n::fmt(crate::i18n::tr(es, "Heading {n}"), &[("n", "2")]);
+    let listed = h.query_all_by_label_contains(&heading).count();
+    let english = h.query_all_by_label_contains("Heading 2").count();
+    let manage_id = id_of(h.state(), "manageStyles");
+    cancel(&mut h, manage_id);
+
+    open_named(&mut h, "manageStyles", json!({"style": own_id}));
+    let based_on = crate::i18n::fmt(crate::i18n::tr(es, "Based on: {style}"), &[("style", &heading)]);
+    let based = h.query_all_by_label_contains(&based_on).count();
+    let own = h.query_all_by_label_contains("My Heading").count();
+
+    crate::i18n::apply_language(crate::i18n::Lang::EN);
+
+    assert_ne!(heading, "Heading 2", "Spanish translates the name");
+    assert!(listed > 0, "the list shows {heading}");
+    assert_eq!(english, 0, "no English built-in name is left");
+    assert!(based > 0, "the description says {based_on}");
+    assert!(own > 0, "an author's style keeps its name");
+}
+
 /// #5833: opening Modify Style and clicking OK with no edits preserves the style's own properties
 /// without saving unedited values, so derived styles continue inheriting updates from their base style.
 #[test]
