@@ -691,6 +691,34 @@ fn source_with_boxed_note(note_boxes: usize, body_boxes: usize) -> Document {
     source
 }
 
+fn box_has_story(blocks: &[Block]) -> Vec<bool> {
+    let mut out = Vec::new();
+    for b in blocks {
+        each_para(b, 0, &mut |p| {
+            out.extend(p.objects.iter().filter_map(|o| match o {
+                InlineObject::Shape { story, .. } => Some(story.is_some()),
+                _ => None,
+            }))
+        });
+    }
+    out
+}
+
+#[test]
+fn notes_that_use_up_the_copy_limit_leave_body_text_boxes_their_stories() {
+    // Notes and body each get their own copy limit, on both adoption paths (#9937).
+    let mut d = doc(&["x"]);
+    let mut perms = 1;
+    let direct = box_has_story(&d.adopt_blocks(source_with_boxed_note(MAX_PASTED_BOXES, 1), false, &mut perms));
+
+    let mut d = doc(&["x"]);
+    let frag = d.adopt_with(source_with_boxed_note(MAX_PASTED_BOXES, 1), false);
+    let pasted = box_has_story(&d.adopt_fragment(&frag));
+
+    assert_eq!(direct, pasted, "both entry points copy the same body text boxes");
+    assert!(!direct.is_empty() && direct.iter().all(|s| *s), "{direct:?}");
+}
+
 #[test]
 fn deferred_adoptions_warn_only_for_the_fragment_inserted() {
     let mut d = doc(&["destination"]);
@@ -1273,6 +1301,154 @@ fn an_adopted_notes_text_box_gets_a_story_of_its_own() {
 }
 
 #[test]
+fn adopted_style_tracked_revisions_remap_offset_and_author() {
+    use crate::props::{CharProps, ParaProps, PropChange};
+    use crate::styles::{Style, StyleKind};
+    use crate::{Revision, RevisionKind};
+
+    for keep in [false, true] {
+        let mut ours = doc(&["ours"]);
+        ours.revisions.push(Revision {
+            author: "Alice".into(),
+            kind: RevisionKind::Format,
+            date: "2026-01-01T00:00:00Z".into(),
+            move_name: None,
+            date_utc: None,
+        });
+
+        let mut theirs = doc(&["theirs"]);
+        theirs.revisions.push(Revision {
+            author: "Bob".into(),
+            kind: RevisionKind::Format,
+            date: "2026-02-02T00:00:00Z".into(),
+            move_name: None,
+            date_utc: None,
+        });
+
+        Arc::make_mut(&mut theirs.styles).upsert(Style {
+            id: "CustomCallout".into(),
+            name: "Custom Callout".into(),
+            kind: StyleKind::Paragraph,
+            para: ParaProps { fmt_change: PropChange::boxed(0, ParaProps { space_after: Some(12.0), ..Default::default() }), ..Default::default() },
+            chr: CharProps { fmt_change: PropChange::boxed(0, CharProps { bold: Some(true), ..Default::default() }), ..Default::default() },
+            ..Default::default()
+        });
+
+        ours.adopt_with(theirs, keep);
+
+        let adopted_style = ours.styles.get("CustomCallout").expect("adopted style must exist");
+        let para_chg = adopted_style.para.fmt_change.as_ref().expect("para fmt_change preserved");
+        let chr_chg = adopted_style.chr.fmt_change.as_ref().expect("chr fmt_change preserved");
+
+        // Offset 0 in theirs must now point to rev 1 in ours ("Bob"), not rev 0 ("Alice").
+        assert_eq!(para_chg.rev, 1);
+        assert_eq!(chr_chg.rev, 1);
+        assert_eq!(ours.revisions[para_chg.rev as usize].author, "Bob");
+        assert_eq!(ours.revisions[chr_chg.rev as usize].author, "Bob");
+    }
+}
+
+#[test]
+fn adopted_style_out_of_range_revisions_are_dropped() {
+    use crate::props::{CharProps, ParaProps, PropChange};
+    use crate::styles::{Style, StyleKind};
+    use crate::{Revision, RevisionKind};
+
+    let mut ours = doc(&["ours"]);
+    ours.revisions.push(Revision {
+        author: "Alice".into(),
+        kind: RevisionKind::Format,
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+
+    let mut theirs = doc(&["theirs"]);
+    // Theirs has NO revisions, so rev 0 or 99 is out of range.
+    Arc::make_mut(&mut theirs.styles).upsert(Style {
+        id: "InvalidRevStyle".into(),
+        name: "Invalid Rev Style".into(),
+        kind: StyleKind::Paragraph,
+        para: ParaProps { fmt_change: PropChange::boxed(99, ParaProps::default()), ..Default::default() },
+        chr: CharProps { fmt_change: PropChange::boxed(0, CharProps::default()), ..Default::default() },
+        ..Default::default()
+    });
+
+    ours.adopt(theirs);
+
+    let adopted = ours.styles.get("InvalidRevStyle").expect("adopted style exists");
+    assert!(adopted.para.fmt_change.is_none(), "out-of-range para revision must be dropped");
+    assert!(adopted.chr.fmt_change.is_none(), "out-of-range chr revision must be dropped");
+}
+
+#[test]
+fn adopted_style_rejection_baseline_gets_source_defaults() {
+    use crate::props::{Align, CharProps, ParaProps, PropChange};
+    use crate::styles::{Style, StyleKind};
+    use crate::{Revision, RevisionKind};
+
+    let mut ours = doc(&["ours"]);
+    ours.revisions.push(Revision {
+        author: "Alice".into(),
+        kind: RevisionKind::Format,
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+
+    let mut theirs = doc(&["theirs"]);
+    {
+        let styles = Arc::make_mut(&mut theirs.styles);
+        styles.default_chr.font = Some("Source Serif".into());
+        styles.default_chr.size = Some(15.0);
+        styles.default_para.space_after = Some(11.0);
+    }
+    theirs.revisions.push(Revision {
+        author: "Bob".into(),
+        kind: RevisionKind::Format,
+        date: "2026-02-02T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    Arc::make_mut(&mut theirs.styles).upsert(Style {
+        id: "ImportedQuote".into(),
+        name: "Imported Quote".into(),
+        kind: StyleKind::Paragraph,
+        para: ParaProps {
+            align: Some(Align::Right),
+            fmt_change: PropChange::boxed(0, ParaProps { align: Some(Align::Left), ..Default::default() }),
+            ..Default::default()
+        },
+        chr: CharProps {
+            bold: Some(true),
+            fmt_change: PropChange::boxed(0, CharProps { italic: Some(true), ..Default::default() }),
+            ..Default::default()
+        },
+        para_change: PropChange::boxed(0, ParaProps { align: Some(Align::Center), ..Default::default() }),
+        chr_change: PropChange::boxed(0, CharProps { underline: Some(crate::props::Underline::Single), ..Default::default() }),
+        ..Default::default()
+    });
+
+    ours.adopt_with(theirs, true);
+
+    let st = ours.styles.get("ImportedQuote").expect("adopted style exists");
+    let chr = st.chr.fmt_change.as_ref().expect("chr change kept").old.clone();
+    assert_eq!(chr.font.as_deref(), Some("Source Serif"), "old run properties keep the source defaults");
+    assert_eq!(chr.size, Some(15.0));
+    assert_eq!(chr.italic, Some(true), "old values keep their own formatting");
+    let para = st.para.fmt_change.as_ref().expect("para change kept").old.clone();
+    assert_eq!(para.space_after, Some(11.0), "old paragraph properties keep the source defaults");
+    assert_eq!(para.align, Some(Align::Left));
+    let top_chr = st.chr_change.as_ref().expect("top-level chr_change kept").old.clone();
+    assert_eq!(top_chr.font.as_deref(), Some("Source Serif"), "top-level chr_change baseline keeps source defaults");
+    assert_eq!(top_chr.size, Some(15.0));
+    assert_eq!(top_chr.underline, Some(crate::props::Underline::Single));
+    let top_para = st.para_change.as_ref().expect("top-level para_change kept").old.clone();
+    assert_eq!(top_para.space_after, Some(11.0), "top-level para_change baseline keeps source defaults");
+    assert_eq!(top_para.align, Some(Align::Center));
+}
+
+#[test]
 fn media_of_blocks_collects_graphic_and_group_images() {
     let mut d = doc(&["test"]);
     d.media.insert("graphic_img.png".into(), Arc::new(vec![1, 2, 3]));
@@ -1437,6 +1613,94 @@ fn split_paragraph_keeps_the_drop_cap_on_the_first_paragraph_only() {
     let mut d = capped("Sugar");
     d.split_paragraph(&Pos::body(0, 0)).unwrap();
     assert_eq!((drop_cap(&d, 0), drop_cap(&d, 1)), (cap.clone(), cap));
+}
+
+/// #6900: `adopt_lists` maps another document's list references onto this document's lists: a
+/// list with the same definition takes this document's id, one this document lacks is copied in
+/// with a fresh id (its definition reused when there is one), and a reference to no list of the
+/// other document names none. Paragraphs in tables are mapped too.
+#[test]
+fn adopted_list_references_name_lists_of_this_document() {
+    use crate::numbering::{ListKind, Numbering};
+    let mut here = doc(&["a"]);
+    let numbered_here = std::sync::Arc::make_mut(&mut here.numbering).add_list(ListKind::Numbered);
+    let mut src = Numbering::default();
+    let bullets = src.add_list(ListKind::Bullet);
+    let numbered = src.add_list(ListKind::Numbered);
+    assert_ne!(numbered, numbered_here, "the other document numbers its lists differently");
+    let para = |num: u32| {
+        let mut p = Paragraph::with_text("x", Default::default());
+        p.props.numbering = Some(crate::props::NumRef { num, level: 0 });
+        p
+    };
+    let mut table = Table::new(1, 1, 100.0);
+    table.rows[0].cells[0].blocks = vec![crate::para_block(para(numbered))];
+    let mut blocks =
+        vec![crate::para_block(para(numbered)), crate::para_block(para(bullets)), crate::para_block(para(77)), Arc::new(Block::Table(table))];
+    here.adopt_lists(&src, &mut blocks);
+    let num = |b: &Block| match b {
+        Block::Para(p) => p.props.numbering.map(|n| n.num),
+        Block::Table(t) => t.rows[0].cells[0].blocks[0].as_para().and_then(|p| p.props.numbering).map(|n| n.num),
+    };
+    assert_eq!(num(&blocks[0]), Some(numbered_here), "the same definition: this document's list");
+    assert_eq!(num(&blocks[3]), Some(numbered_here), "in a table too");
+    let copied = num(&blocks[1]).unwrap();
+    assert!(copied != numbered_here && copied != 0, "bullets this document lacks are copied in");
+    assert!(here.numbering.level(copied, 0).is_some_and(|l| l.text == src.level(bullets, 0).map(|l| l.text.clone()).unwrap_or_default()));
+    assert_eq!(num(&blocks[2]), Some(0), "a list the other document doesn't have: none");
+}
+
+/// #6921 review: two lists of the other document with one definition stay two lists here, so the
+/// second restarts its numbers; a copy takes a free id when the largest one is taken; and a list
+/// whose definition the other document lacks names no list, not this document's definition of
+/// that id.
+#[test]
+fn adopted_lists_stay_apart_take_free_ids_and_keep_a_missing_definition_missing() {
+    use crate::numbering::{ListKind, Num, Numbering};
+    let para = |num: u32| {
+        let mut p = Paragraph::with_text("x", Default::default());
+        p.props.numbering = Some(crate::props::NumRef { num, level: 0 });
+        crate::para_block(p)
+    };
+    let nums = |blocks: &[Arc<Block>]| blocks.iter().map(|b| b.as_para().and_then(|p| p.props.numbering).map_or(0, |n| n.num)).collect::<Vec<_>>();
+
+    // Two numbered lists there, one numbered list here with the same definition.
+    let mut here = doc(&["a"]);
+    let mine = Arc::make_mut(&mut here.numbering).add_list(ListKind::Numbered);
+    let mut src = Numbering::default();
+    let first = src.add_list(ListKind::Numbered);
+    let second = src.add_list(ListKind::Numbered);
+    let mut blocks = vec![para(first), para(second)];
+    here.adopt_lists(&src, &mut blocks);
+    let got = nums(&blocks);
+    assert_eq!(got[0], mine, "the list of the same id and definition");
+    assert!(got[1] != got[0] && got[1] != 0, "the second list stays a list of its own: {got:?}");
+
+    // The largest list id is taken here: the copy takes a free one, not a duplicate.
+    let mut here = doc(&["a"]);
+    let n = Arc::make_mut(&mut here.numbering);
+    let bullets = n.add_list(ListKind::Bullet);
+    let abstract_id = n.num(bullets).map(|m| m.abstract_id).unwrap();
+    n.nums.push(Num { id: u32::MAX, abstract_id, ..Default::default() });
+    let mut src = Numbering::default();
+    let numbered = src.add_list(ListKind::Numbered);
+    let mut blocks = vec![para(numbered)];
+    here.adopt_lists(&src, &mut blocks);
+    let copied = nums(&blocks)[0];
+    assert!(copied != 0 && copied != u32::MAX && copied != bullets, "a free id: {copied}");
+    assert_eq!(here.numbering.nums.iter().filter(|m| m.id == copied).count(), 1, "one list of that id");
+    assert!(here.numbering.level(copied, 0).is_some_and(|l| l.text == src.level(numbered, 0).map(|l| l.text.clone()).unwrap_or_default()));
+
+    // A list there names a definition that isn't there; here that id is a bullet definition.
+    let mut here = doc(&["a"]);
+    let bullets = Arc::make_mut(&mut here.numbering).add_list(ListKind::Bullet);
+    let missing = here.numbering.num(bullets).map(|m| m.abstract_id).unwrap();
+    let mut src = Numbering::default();
+    src.nums.push(Num { id: 7, abstract_id: missing, ..Default::default() });
+    assert!(src.abstracts.iter().all(|a| a.id != missing));
+    let mut blocks = vec![para(7)];
+    here.adopt_lists(&src, &mut blocks);
+    assert_eq!(nums(&blocks), [0], "no list, not this document's bullets");
 }
 
 /// #5906: Copying a range spanning from inside a table to an outside paragraph preserves the table.

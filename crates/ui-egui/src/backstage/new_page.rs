@@ -98,7 +98,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut WordApp) {
         let store = thumbs::store(&ctx);
         let region = app.session.region();
         let (wide, high) = thumbs::page_aspect(&region);
-        let source = thumbs::TemplateThumbs { region };
+        let source = thumbs::TemplateThumbs::of(app, &ctx);
         if !found.is_empty() {
             let (store, source) = (&store, &source);
             let cards = template_cards(&found);
