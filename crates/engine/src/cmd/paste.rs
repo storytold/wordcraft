@@ -499,18 +499,27 @@ fn stored_field_text(object: &InlineObject) -> Option<&str> {
 }
 
 /// Smart spacing (#6931): words pasted right after a sentence's punctuation get the space the
-/// punctuation is missing. `first` is the first character about to be pasted. Nothing is added
-/// before a digit or symbol (`3.` + `14`), after punctuation that does not follow a word
-/// (`...`), or in front of a letter or digit (inside `e.g`).
+/// punctuation is missing, as Word does with its paste spacing option on (File › Options ›
+/// Advanced, `pasteAdjustsSpacing`; on by default). `first` is the first character about to be
+/// pasted. Nothing is added before a digit or symbol (`3.` + `14`), after punctuation that does
+/// not follow a word or a closing bracket or quote (`...`), or in front of a letter or digit
+/// (inside `e.g`). Tracked deletions are skipped: the text is read as it reads with them accepted.
 pub(super) fn smart_space(s: &mut Session, first: Option<char>) -> Result<(), CmdError> {
-    if !first.is_some_and(char::is_alphabetic) {
+    if !s.prefs.paste_adjusts_spacing || !first.is_some_and(char::is_alphabetic) {
         return Ok(());
     }
     let (a, b) = s.sel.ordered();
-    let mut before = s.doc.para_at(&a).and_then(|p| p.text.get(..a.off)).unwrap_or_default().chars().rev();
+    // The characters of the paragraph at `pos` that are not tracked as deleted, before or after it.
+    let shown = |pos: &wordcraft_doc::Pos, after: bool| -> Vec<char> {
+        let Some(p) = s.doc.para_at(pos) else { return Vec::new() };
+        let deleted = p.deleted_ranges();
+        let side = |i: usize| if after { i >= pos.off } else { i < pos.off };
+        p.text.char_indices().filter(|&(i, _)| side(i) && !deleted.iter().any(|r| r.contains(&i))).map(|(_, c)| c).collect()
+    };
+    let mut before = shown(&a, false).into_iter().rev();
     let punctuated = matches!(before.next(), Some('.' | ',' | ';' | ':' | '!' | '?'))
         && before.next().is_some_and(|c| c.is_alphanumeric() || matches!(c, ')' | ']' | '}' | '"' | '\u{201D}' | '\u{2019}'));
-    let inside_word = s.doc.para_at(&b).and_then(|p| p.text.get(b.off..)).and_then(|t| t.chars().next()).is_some_and(char::is_alphanumeric);
+    let inside_word = shown(&b, true).first().is_some_and(|c| c.is_alphanumeric());
     if punctuated && !inside_word {
         super::paste_text(s, " ")?;
     }

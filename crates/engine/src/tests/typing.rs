@@ -5362,3 +5362,50 @@ fn the_space_added_by_paste_is_one_step_with_it_and_tracked() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.plain_text(StoryRef::Body), "One.", "one undo takes out the space with the paste");
 }
+
+#[test]
+fn the_other_paste_commands_add_the_missing_space_too() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "alpha beta word3."}));
+    for (a, b) in [(0, 5), (6, 10)] {
+        run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": a}, "focus": {"block": 0, "off": b}}));
+        run(&mut s, "edit.copy", json!({}));
+    }
+    let base = s.doc.plain_text(StoryRef::Body);
+    let pasted = |s: &mut Session, id: &str, v: serde_json::Value| {
+        run(s, "caret.docEnd", json!({}));
+        run(s, id, v);
+        let t = s.doc.plain_text(StoryRef::Body);
+        run(s, "edit.undo", json!({}));
+        t.strip_prefix(&base).map(str::to_string)
+    };
+    for (id, v) in [
+        ("edit.pasteNestedTable", json!({"html": "<p>word4</p>"})),
+        ("edit.pasteSpecial", json!({"as": "rtf", "rtf": r"{\rtf1\ansi word4}"})),
+        ("edit.pasteClipboardItem", json!({"index": 0})),
+    ] {
+        assert!(pasted(&mut s, id, v.clone()).is_some_and(|t| t.starts_with(' ') && !t.starts_with("  ")), "{id} {v}");
+    }
+    // Paste All: one space before the first item only; the items follow each other as copied.
+    assert_eq!(pasted(&mut s, "edit.pasteAllClipboard", json!({})).as_deref(), Some(" alphabeta"));
+}
+
+#[test]
+fn a_tracked_deleted_period_gets_no_space_and_the_option_turns_it_off() {
+    // The deleted period is not part of the text as it reads: no space after `word3`.
+    let mut d = s();
+    run(&mut d, "text.insert", json!({"text": "word3.", "raw": true}));
+    run(&mut d, "review.trackChanges", json!({"value": true}));
+    run(&mut d, "text.backspace", json!({}));
+    run(&mut d, "caret.set", json!({"pos": {"block": 0, "off": 6}}));
+    run(&mut d, "edit.paste", json!({"text": "word4"}));
+    run(&mut d, "review.acceptAll", json!({}));
+    assert_eq!(d.doc.plain_text(StoryRef::Body), "word3word4");
+
+    // With paste spacing off, the text goes in exactly as copied.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "mailto:", "raw": true}));
+    run(&mut s, "file.options", json!({"pasteAdjustsSpacing": false}));
+    run(&mut s, "edit.paste", json!({"text": "user"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "mailto:user");
+}
