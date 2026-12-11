@@ -1415,6 +1415,31 @@ fn comment_in_header_version(s: &mut Session, option: &str, page: usize) -> (u64
     header
 }
 
+#[test]
+fn a_reply_is_anchored_in_a_temporarily_hidden_header() {
+    let mut s = Session::new(Document::new());
+    let option = "layout.differentFirstPage";
+    let (root, story) = comment_in_header_version(&mut s, option, 0);
+    let reply = s.run("review.reply", &json!({"id": root, "text": "reply"})).unwrap()["id"].as_u64().unwrap();
+    s.run(option, &json!({"value": true})).unwrap();
+    assert!(listed(&mut s).contains(&(reply, Some(story))), "the reply has a stored anchor in the header after reopening it");
+}
+
+#[test]
+fn a_reply_keeps_formatting_carried_by_backspace_at_the_same_text() {
+    let mut s = Session::new(Document::from_text("hello worldX"));
+    s.view.proofing = false;
+    s.run("select.text", &json!({"text": "hello"})).unwrap();
+    let root = s.run("review.newComment", &json!({"text": "root"})).unwrap()["id"].as_u64().unwrap();
+    s.run("select.text", &json!({"text": "X"})).unwrap();
+    s.run("format.bold", &json!({"value": true})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.backspace", &json!({})).unwrap();
+    assert_eq!(s.waiting().and_then(|props| props.bold), Some(true));
+    s.run("review.reply", &json!({"id": root, "text": "reply"})).unwrap();
+    assert_eq!(s.waiting().and_then(|props| props.bold), Some(true));
+}
+
 /// A first-page or even-page header is hidden while its option is off: its comments have no
 /// anchor and Next skips them.
 #[test]
