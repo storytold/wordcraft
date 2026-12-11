@@ -139,9 +139,10 @@ pub struct CanvasState {
     /// The ruler drag's gesture, from its first applied step to its commit or cancel.
     // PLAN: assumed `craft::behavior::GestureId` (the framework's `behavior::value::GestureId`).
     pub(crate) ruler_gesture: Option<craft::behavior::GestureId>,
-    /// The ruler's column (start, end) page x when a column gap drag began: the drag converts its positions with it to
-    /// its commit or cancel (`rulers::gap_step`).
-    pub(crate) gap_frame: Option<(f32, f32)>,
+    /// The ruler's column (start, end) page x when a column gap drag began, and the caret paragraph's story and path
+    /// then: the ruler counts in it and the drag converts its positions with it to its commit or cancel, while the caret
+    /// stays in that paragraph (`rulers::gap_step`).
+    pub(crate) gap_frame: Option<((f32, f32), StoryRef, wordcraft_doc::Path)>,
     /// The content control's open popup, until it closes.
     pub(crate) control_popup: Option<crate::content_controls::ControlPopup>,
     /// The SmartArt text typing run in progress.

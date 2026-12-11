@@ -44,8 +44,10 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
     // the body.
     let (col_x, w) = text_column(app, layout, pi, cg.as_ref()).unwrap_or((page.body.x, page.body.w));
     let col_end = col_x + w;
-    let to_start = |x: f32| if rtl { col_end - x } else { x - col_x };
-    let to_page = |d: f32| if rtl { col_end - d } else { col_x + d };
+    // The frame the ruler counts in: the caret's column, or through a column gap drag the one it began in.
+    let shown = shown_frame(app, (col_x, col_end));
+    let to_start = |x: f32| if rtl { shown.1 - x } else { x - shown.0 };
+    let to_page = |d: f32| if rtl { shown.1 - d } else { shown.0 + d };
 
     let mut values = RulerValues::default();
     let mut doc_tabs: Vec<TabStop> = Vec::new();
@@ -58,10 +60,9 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         doc_tabs = rp.tabs.iter().filter(|t| t.align != TabAlign::Clear).copied().collect();
     }
 
-    let gaps: Vec<(f32, f32)> = cg
-        .as_ref()
-        .map(|cg| cg.gaps.iter().map(|&(l, r)| if rtl { (col_end - r, col_end - l) } else { (l - col_x, r - col_x) }).collect())
-        .unwrap_or_default();
+    // The indent markers and tab stops stand where the caret's column puts them, counted in the shown frame.
+    let shown_values = reframe(&values, (col_x, col_end), shown, rtl);
+    let gaps = ruler_gaps(cg.as_ref(), shown, rtl);
 
     let row = crate::table_resize::ruler_row(app, layout, pi);
     // Both the ruler markers and Alt widths use the preview of the caret row's actual grid lines.
@@ -77,9 +78,9 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
     let unit = DocUnit::new(unit_kind(app.session.units()), 96.0);
     let kind = ruler_align(app.canvas.tab_kind).unwrap_or_default();
 
-    let output = PageRulers::new(tl!("Rulers"), placed, Bind::given(edges), Bind::given(values.clone()))
+    let output = PageRulers::new(tl!("Rulers"), placed, Bind::given(edges), Bind::given(shown_values))
         .id_salt(("page_rulers", format!("{:?}{:?}", focus.story, focus.path)))
-        .column((col_x, col_end))
+        .column(shown)
         .unit(unit)
         .kind(Some(kind))
         .right_to_left(Some(rtl))
@@ -110,6 +111,7 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         let _ = app.run("para.tabs", json!({}));
     }
     drive(app, &output.ruler.edit.events, |app, id, v, last| {
+        let v = &reframe(v, shown, (col_x, col_end), rtl);
         if let Some(p) = indent_params(&values, v, col_x, w, padding) {
             live(app, id, |a| {
                 let _ = a.run("para.indents", p);
@@ -150,6 +152,36 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
     }
 }
 
+/// The (start, end) page x the ruler counts from: through a column gap drag the frame it began in, as the ruler counts
+/// the drag's steps there and keeps the dragged edge within the gaps it is given, else the caret's `column`. A frame
+/// saved in another paragraph is a drag whose ruler went away, so it no longer counts.
+fn shown_frame(app: &WordApp, column: (f32, f32)) -> (f32, f32) {
+    let focus = &app.session.sel.focus;
+    match &app.canvas.gap_frame {
+        Some((frame, story, path)) if *story == focus.story && *path == focus.path => *frame,
+        _ => column,
+    }
+}
+
+/// The section's column gaps as the ruler takes them: (start, end) points from the start of `frame`.
+fn ruler_gaps(cg: Option<&super::column_ruler::ColumnGaps>, frame: (f32, f32), rtl: bool) -> Vec<(f32, f32)> {
+    let (x, end) = frame;
+    cg.map(|cg| cg.gaps.iter().map(|&(l, r)| if rtl { (end - r, end - l) } else { (l - x, r - x) }).collect()).unwrap_or_default()
+}
+
+/// The indents and tab stops `values` counts from the column `from`, counted from the column `to` instead, both as
+/// (start, end) page x: the same places on the page.
+fn reframe(values: &RulerValues, from: (f32, f32), to: (f32, f32), rtl: bool) -> RulerValues {
+    let (start, end) = if rtl { (to.1 - from.1, from.0 - to.0) } else { (from.0 - to.0, to.1 - from.1) };
+    let mut v = values.clone();
+    v.left_indent += start;
+    v.right_indent += end;
+    for stop in &mut v.stops {
+        stop.position += start;
+    }
+    v
+}
+
 /// One step of a column gap drag as the ruler reports it: the gap, the edge, and the position the pointer gives the
 /// edge, points from the ruler's column start.
 struct GapStep {
@@ -167,14 +199,15 @@ fn gap_step(app: &mut WordApp, cg: &super::column_ruler::ColumnGaps, g: GapStep,
     match g.phase {
         GesturePhase::Begin => {
             settle(app, false);
-            app.canvas.gap_frame = Some(frame);
+            let focus = &app.session.sel.focus;
+            app.canvas.gap_frame = Some((frame, focus.story, focus.path.clone()));
         }
         GesturePhase::Cancel => {
             settle(app, true);
             app.canvas.gap_frame = None;
         }
         phase => {
-            let (col_x, col_end) = app.canvas.gap_frame.unwrap_or(frame);
+            let (col_x, col_end) = shown_frame(app, frame);
             let page_x = if rtl { col_end - g.position } else { col_x + g.position };
             let from_text_start = page_x - cg.origin;
             let at = if cg.sect.rtl { cg.sect.text_width() - from_text_start } else { from_text_start };
@@ -645,6 +678,54 @@ mod tests {
         assert!(moved.0 > begun.0, "the second column moved with the drag: {moved:?} from {begun:?}");
         gap_step(&mut app, &cg, step(GesturePhase::Commit), moved, false);
         assert!((space(&app) - dragged).abs() < 0.01, "the release kept the dragged space: {} after {dragged}", space(&app));
+    }
+
+    /// #2196: a gap drag that narrows the space moves the second column, the caret's, back. The ruler keeps the dragged
+    /// edge within the gaps it is given, so they count from the frame the drag began in like its steps: the release at
+    /// the pointer of the last step keeps that step's spacing, and the indent markers stay in the caret's column.
+    #[test]
+    fn a_narrowing_gap_drag_from_the_second_column_releases_where_it_stood() {
+        use super::super::column_ruler::{GapGrip, column_gaps};
+        use wordcraft_doc::Document;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(Document::from_text("First\nSecond")), Default::default());
+        app.run("layout.columns", json!({ "count": 2, "space": 36.0 })).unwrap();
+        app.run("caret.docEnd", json!({})).unwrap();
+        app.run("layout.break", json!({ "kind": "column" })).unwrap();
+        app.run("para.indents", json!({ "left": 18.0 })).unwrap();
+        let space = |app: &WordApp| app.session.doc.sections()[0].1.columns.space;
+        let frame = |app: &mut WordApp| {
+            let laid = app.session.layout();
+            let cg = column_gaps(app, &laid, 0).unwrap();
+            let (x, w) = text_column(app, &laid, 0, Some(&cg)).unwrap();
+            (cg, (x, x + w))
+        };
+
+        let (cg, begun) = frame(&mut app);
+        let gap = cg.gaps[0];
+        // The second column's start edge, Alt-dragged 13.5 pt to the left: the space narrows by 13.5 pt each side.
+        let to = gap.1 - begun.0 - 13.5;
+        let step = |phase| GapStep { phase, index: 0, grip: GapGrip::Start, position: to };
+        gap_step(&mut app, &cg, GapStep { position: gap.1 - begun.0, ..step(GesturePhase::Begin) }, begun, false);
+        gap_step(&mut app, &cg, step(GesturePhase::Update), begun, false);
+        let dragged = space(&app);
+        assert!(dragged < 36.0 - 18.0, "the drag narrowed the space: {dragged}");
+
+        let (cg, moved) = frame(&mut app);
+        assert!(moved.0 < begun.0, "the second column moved back with the drag: {moved:?} from {begun:?}");
+        // The ruler's frame and gaps on the next pass, and the release clamped as the ruler clamps a start edge: from
+        // the gap's other edge to past the column's end.
+        let shown = shown_frame(&app, moved);
+        let gaps = ruler_gaps(Some(&cg), shown, false);
+        let release = to.clamp(gaps[0].0, f32::INFINITY);
+        gap_step(&mut app, &cg, GapStep { position: release, ..step(GesturePhase::Commit) }, moved, false);
+        assert!((space(&app) - dragged).abs() < 0.01, "the release kept the dragged space: {} after {dragged}", space(&app));
+
+        // Through the drag the left indent marker stood where the caret's column puts it.
+        let mut values = RulerValues::default();
+        values.left_indent = 18.0;
+        let marker = shown.0 + reframe(&values, moved, shown, false).left_indent;
+        assert!((marker - (moved.0 + 18.0)).abs() < 0.01, "the marker at {marker} in the column from {moved:?}");
     }
 
     /// The (left, right) page x of the only space between the caret section's two columns on the first page.
