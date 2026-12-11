@@ -8,14 +8,15 @@
 //! Like Word, an author's later changes to the same text keep the formatting before their first
 //! one, and formatting changed back to what it was stops being a change.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use wordcraft_doc::props::VMerge;
-use wordcraft_doc::props::{CellProps, CharProps, ParaProps, PropChange, RowProps, TableProps};
+use wordcraft_doc::props::{CellProps, CharProps, NumRef, ParaProps, PropChange, RowProps, TableProps};
 use wordcraft_doc::section::SectionProps;
-use wordcraft_doc::styles::Style;
+use wordcraft_doc::styles::{Style, StyleSheet};
 use wordcraft_doc::table::{Cell, Row, Table};
 use wordcraft_doc::{Block, Blocks, Document, Paragraph, Path, Revision, RevisionKind, StoryRef};
 
@@ -406,6 +407,75 @@ pub fn resolve_para(p: &mut ParaProps, accept: bool) {
     if !accept {
         *p = ch.old.formatting();
     }
+}
+
+/// Recompute paragraph list numbering for styles that inherit numbering from a based-on style,
+/// returning the ids of styles whose numbering changed. Runs in `O(S * depth + n log n)` time.
+pub(crate) fn recompute_inherited_numbering(sheet: &mut StyleSheet) -> Vec<String> {
+    let mut inheriting: Vec<usize> =
+        (0..sheet.styles.len()).filter(|&i| sheet.styles[i].numbering_from_base && sheet.styles[i].para.numbering.is_some()).collect();
+    if inheriting.is_empty() {
+        return Vec::new();
+    }
+
+    const MAX_CHAIN: usize = 32;
+    let parent: Vec<Option<usize>> = {
+        let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(sheet.styles.len());
+        for (i, st) in sheet.styles.iter().enumerate() {
+            by_id.entry(st.id.as_str()).or_insert(i);
+        }
+        sheet.styles.iter().map(|st| st.based_on.as_deref().and_then(|b| by_id.get(b).copied())).collect()
+    };
+
+    let depth_of = |start: usize| -> usize {
+        let mut cur = start;
+        let mut visited = [usize::MAX; MAX_CHAIN];
+        visited[0] = cur;
+        let mut seen = 1usize;
+        while let Some(p) = parent.get(cur).copied().flatten() {
+            if seen >= MAX_CHAIN || visited[..seen].contains(&p) {
+                return usize::MAX;
+            }
+            visited[seen] = p;
+            seen += 1;
+            cur = p;
+        }
+        seen
+    };
+    inheriting.sort_by_cached_key(|&i| depth_of(i));
+
+    let mut changed = Vec::new();
+    for i in inheriting {
+        let Some(level) = sheet.styles.get(i).and_then(|s| s.para.numbering).map(|n| n.level) else { continue };
+        let Some(base_idx) = parent.get(i).copied().flatten() else { continue };
+        let mut cur = Some(base_idx);
+        let mut visited = [usize::MAX; MAX_CHAIN];
+        let mut seen = 0usize;
+        let mut found_num = None;
+        while let Some(idx) = cur {
+            if seen >= MAX_CHAIN || visited[..seen].contains(&idx) {
+                break;
+            }
+            visited[seen] = idx;
+            seen += 1;
+            if let Some(st) = sheet.styles.get(idx)
+                && !st.numbering_from_base
+                && let Some(n) = st.para.numbering
+            {
+                found_num = Some(n.num);
+                break;
+            }
+            cur = parent.get(idx).copied().flatten();
+        }
+        let next = found_num.map(|num| NumRef { num, level });
+        if let Some(st) = sheet.styles.get_mut(i)
+            && st.para.numbering != next
+        {
+            st.para.numbering = next;
+            changed.push(st.id.clone());
+        }
+    }
+    changed
 }
 
 /// Accept or reject every table, row, cell and section change in `blocks` (paragraph changes
