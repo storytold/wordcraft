@@ -15,6 +15,13 @@ pub(super) struct ParaNumber {
     started: Vec<bool>,
     labels: Vec<Option<String>>,
     shows: Vec<Vec<usize>>,
+    /// For the label at the same index, the formatted value of each level that label's template
+    /// shows, as that label renders it (legal numbering follows that level's own definition):
+    /// what `\t` suppression searches the label for.
+    label_numbers: Vec<Vec<(usize, String)>>,
+    /// Whether the level at the same index has a number of its own: not a `"none"` or bullet
+    /// level, and defined. A label part with none that shows no number suppresses to nothing.
+    has_number: Vec<bool>,
 }
 
 /// Whether the body paragraph at `path` sits in a table cell merged into the one above
@@ -42,6 +49,7 @@ fn in_merged_cell(doc: &wordcraft_doc::Document, path: &Path) -> bool {
 /// Every numbered body paragraph's number, by path, walking the lists in document order as the
 /// layout does (cells merged into the one above count nothing). Bullets have no number.
 pub(super) fn para_numbers(doc: &wordcraft_doc::Document) -> std::collections::HashMap<Path, ParaNumber> {
+    let indexing = wordcraft_doc::numbering::NumberingIndex::new(&doc.numbering);
     let mut counters = Counters::default();
     let mut out = std::collections::HashMap::new();
     // The paragraph before ended a section: the lists that start over there do (#7382).
@@ -63,12 +71,34 @@ pub(super) fn para_numbers(doc: &wordcraft_doc::Document) -> std::collections::H
         let level = usize::from(n.level.min(8));
         let values = counters.values(&doc.numbering, n.num).unwrap_or_default();
         let started = counters.started(&doc.numbering, n.num).unwrap_or_default();
+        let counted = counters.counted_values_indexed(&indexing, n.num);
         let mut num = ParaNumber { list: n.num, ..Default::default() };
         for k in 0..=level {
             num.values.push(values.get(k).copied().unwrap_or(0));
             num.started.push(started.get(k).copied().unwrap_or(false));
-            num.labels.push(counters.current_label(&doc.numbering, n.num, k as u8));
-            num.shows.push(counters.current_template_levels(&doc.numbering, n.num, k as u8));
+            let def = doc.numbering.level(n.num, k as u8);
+            num.has_number.push(def.is_some_and(|d| !matches!(d.format, NumFormat::None | NumFormat::Bullet)));
+            let label = counters.current_label(&doc.numbering, n.num, k as u8);
+            let shows = counters.current_template_levels(&doc.numbering, n.num, k as u8);
+            // The formatted value of each level this label shows, as this label renders it: legal
+            // numbering (`2.1` for a letter level) follows this level's definition, as in the doc
+            // counter's label rendering and layout's STYLEREF index.
+            let legal = def.is_some_and(|d| d.legal);
+            let label_numbers = shows
+                .iter()
+                .filter_map(|&j| {
+                    let lv = doc.numbering.level(n.num, j as u8)?;
+                    if matches!(lv.format, NumFormat::None | NumFormat::Bullet) {
+                        return None;
+                    }
+                    let value = counted.get(j).copied().flatten().unwrap_or(lv.start);
+                    let fmt = if legal && lv.format != NumFormat::DecimalZero { NumFormat::Decimal } else { lv.format };
+                    Some((j, fmt.format(value)))
+                })
+                .collect();
+            num.labels.push(label);
+            num.shows.push(shows);
+            num.label_numbers.push(label_numbers);
         }
         out.insert(path, num);
     }
@@ -79,6 +109,51 @@ pub(super) fn para_numbers(doc: &wordcraft_doc::Document) -> std::collections::H
 /// keeping a closing bracket ("(a)").
 fn ref_part(label: &str) -> &str {
     label.trim().trim_end_matches('.').trim_end()
+}
+
+/// `\t` on one label part: the label without the text around its numbers, with the semantics of
+/// layout's STYLEREF suppression (`wordcraft_layout::styleref::suppress`): each word keeps the
+/// span holding a shown level's formatted value, with the delimiters around it (`Chapter 2.` →
+/// `2`, `(iv)` stays). A part whose level has no number of its own (`none`) and shows none is
+/// left with nothing; any other part that shows none recognisably keeps its whole label. The
+/// span logic is replicated here, against the per-part formatted values captured in
+/// [`para_numbers`], because a REF suppresses several label parts, each in its own template and
+/// legal context, where STYLEREF suppresses one paragraph's label in its own.
+fn suppressed_part(t: &ParaNumber, k: usize, label: &str) -> String {
+    let numbers = t.label_numbers.get(k).map(Vec::as_slice).unwrap_or(&[]);
+    let kept: Vec<&str> = label.split_whitespace().filter_map(|w| number_span(w, numbers)).collect();
+    let none = !t.has_number.get(k).copied().unwrap_or(false);
+    let s = match kept.is_empty() {
+        true if none => String::new(),
+        true => label.trim().to_string(),
+        false => kept.join(" "),
+    };
+    s.trim_end_matches('.').trim_end().to_string()
+}
+
+/// The part of `word` that holds a shown level's formatted value, with the delimiters around it
+/// (`(3)`, `1.1`, `2.`), without the text attached (`Section3` → `3`); `None` when it holds
+/// none. A number written in letters (`a`, `iv`) counts only standing apart from other letters:
+/// the `a` of `Chapter` isn't one.
+fn number_span<'w>(word: &'w str, numbers: &[(usize, String)]) -> Option<&'w str> {
+    let alpha = |c: Option<char>| c.is_some_and(char::is_alphabetic);
+    let mut span: Option<(usize, usize)> = None;
+    for (_, v) in numbers.iter().filter(|(_, v)| !v.is_empty()) {
+        let letters = v.chars().any(char::is_alphabetic);
+        for (i, _) in word.match_indices(v.as_str()) {
+            let end = i.saturating_add(v.len());
+            let before = word.get(..i).and_then(|s| s.chars().next_back());
+            let after = word.get(end..).and_then(|s| s.chars().next());
+            if letters && (alpha(before) || alpha(after)) {
+                continue;
+            }
+            span = Some(span.map_or((i, end), |(a, b)| (a.min(i), b.max(end))));
+        }
+    }
+    let (a, b) = span?;
+    let lead: usize = word.get(..a)?.chars().rev().take_while(|c| !c.is_alphanumeric()).map(char::len_utf8).sum();
+    let trail: usize = word.get(b..)?.chars().take_while(|c| !c.is_alphanumeric()).map(char::len_utf8).sum();
+    word.get(a.saturating_sub(lead)..b.saturating_add(trail))
 }
 
 /// The number `REF \n`, `\r` or `\w` shows for the bookmarked paragraph `target` (ECMA-376 Part 1
@@ -93,12 +168,20 @@ fn ref_part(label: &str) -> &str {
 ///
 /// A level above the target that its list never used adds nothing (Word shows `(a)` for an item
 /// whose list has no clause above it, not a made-up `1.1(a)`). `None` when the target paragraph
-/// has no number.
-pub(super) fn ref_number(numbers: &std::collections::HashMap<Path, ParaNumber>, target: &Path, from: Option<&Path>, switch: char) -> Option<String> {
+/// has no number. With `suppress` (`\t`), each label part a result is built from first drops
+/// the text around its numbers ([`suppressed_part`]); the joining rules above then apply to the
+/// suppressed parts exactly as they do un-suppressed.
+pub(super) fn ref_number(
+    numbers: &std::collections::HashMap<Path, ParaNumber>,
+    target: &Path,
+    from: Option<&Path>,
+    switch: char,
+    suppress: bool,
+) -> Option<String> {
     let t = numbers.get(target)?;
     let level = t.values.len().checked_sub(1)?;
     let own = t.labels.get(level)?.as_deref()?;
-    let mut out = ref_part(own).to_string();
+    let mut out = if suppress { suppressed_part(t, level, own) } else { ref_part(own).to_string() };
     if switch == 'n' {
         return Some(out);
     }
@@ -117,12 +200,13 @@ pub(super) fn ref_number(numbers: &std::collections::HashMap<Path, ParaNumber>, 
             continue;
         }
         if t.labels.get(k).is_some_and(Option::is_some) {
-            let prefix = ref_part(t.labels.get(k)?.as_deref()?);
+            let label = t.labels.get(k)?.as_deref()?;
+            let prefix = if suppress { suppressed_part(t, k, label) } else { ref_part(label).to_string() };
             // Without a delimiter, joining separate numeric labels would invent a number.
             if prefix.chars().next_back().is_some_and(char::is_alphanumeric) && out.chars().next().is_some_and(char::is_alphanumeric) {
                 return None;
             }
-            out.insert_str(0, prefix);
+            out.insert_str(0, &prefix);
             shown.extend(t.shows.get(k).into_iter().flatten().copied());
         }
     }
@@ -138,4 +222,30 @@ pub(super) fn body_bookmark_paths(doc: &wordcraft_doc::Document) -> std::collect
         }
     }
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `\t` suppression of one label part, with the formatted values its template shows.
+    #[test]
+    fn suppression_drops_the_text_around_the_number() {
+        let suppressed = |label: &str, numbers: &[(usize, &str)], has_number: bool| {
+            let t = ParaNumber {
+                has_number: vec![has_number],
+                label_numbers: vec![numbers.iter().map(|(k, v)| (*k, (*v).to_string())).collect()],
+                ..Default::default()
+            };
+            suppressed_part(&t, 0, label)
+        };
+        assert_eq!(suppressed("Item 1", &[(0, "1")], true), "1");
+        assert_eq!(suppressed("Chapter 2.", &[(0, "2")], true), "2");
+        assert_eq!(suppressed("Section3", &[(0, "3")], true), "3", "the text attached to the number");
+        assert_eq!(suppressed("Chapter a.", &[(0, "a")], true), "a", "a letter number standing apart, not Chapter's a");
+        assert_eq!(suppressed("(iv)", &[(0, "iv")], true), "(iv)", "delimiters stay");
+        assert_eq!(suppressed("1.2", &[(0, "1"), (1, "2")], true), "1.2");
+        assert_eq!(suppressed("Appendix", &[], true), "Appendix", "kept whole when the level has a number");
+        assert_eq!(suppressed("Note", &[], false), "", "a none level's label");
+    }
 }

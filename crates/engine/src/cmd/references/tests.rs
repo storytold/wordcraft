@@ -1233,6 +1233,60 @@ fn full_context_ref_keeps_an_ancestor_when_the_label_contains_literal_percent_ze
     }
 }
 
+/// #7272: a numbered REF carrying `\t` (suppress non-numbers) updates like the same REF without
+/// it, showing only the numbers of the bookmarked paragraph's label (`Item 1` → `1`); `\d`
+/// still keeps the stored result.
+#[test]
+fn numbered_ref_with_t_switch_updates_and_suppresses_non_numbers() {
+    use std::sync::Arc;
+    use wordcraft_doc::numbering::Level;
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::{Document, ListKind};
+
+    // The bookmarked numbered paragraph's label is `Item 1`.
+    {
+        let mut doc = Document::from_text("First item\nRefs ");
+        let numbering = Arc::make_mut(&mut doc.numbering);
+        let num = numbering.add_list(ListKind::Numbered);
+        numbering.nums[0].level_overrides = vec![(0, Level { text: "Item %1".into(), ..Default::default() })];
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
+        let mut s = Session::new(doc);
+        s.run("select.text", &json!({"text": "First item"})).unwrap();
+        s.run("insert.bookmark", &json!({"name": "Mark"})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        for instr in [r"REF Mark \n", r"REF Mark \n \t", r"REF Mark \w \t", r"REF Mark \r \t", r"REF Mark \w", r"REF Mark \r", r"REF Mark \w \d /"] {
+            s.run("insert.field", &json!({"instr": instr})).unwrap();
+            s.run("text.insert", &json!({"text": " "})).unwrap();
+        }
+        let refs = stale_last_paragraph(&mut s, "stale");
+        update_fields(&mut s).unwrap();
+        assert_eq!(
+            results_in(&s.doc, &refs),
+            ["Item 1", "1", "1", "1", "Item 1", "Item 1", "stale"],
+            "\\n, \\n\\t, \\w\\t, \\r\\t, \\w, \\r, \\w\\d/ on label `Item 1`"
+        );
+    }
+    // A numeric-only label also refreshes with `\t` present, and shows the same number without it.
+    {
+        let mut doc = Document::from_text("Only number\nRefs ");
+        let numbering = Arc::make_mut(&mut doc.numbering);
+        let num = numbering.add_list(ListKind::Numbered);
+        numbering.nums[0].level_overrides = vec![(0, Level { text: "%1.".into(), ..Default::default() })];
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
+        let mut s = Session::new(doc);
+        s.run("select.text", &json!({"text": "Only number"})).unwrap();
+        s.run("insert.bookmark", &json!({"name": "NumMark"})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        for instr in [r"REF NumMark \n \t", r"REF NumMark \w \t", r"REF NumMark \n"] {
+            s.run("insert.field", &json!({"instr": instr})).unwrap();
+            s.run("text.insert", &json!({"text": " "})).unwrap();
+        }
+        let refs = stale_last_paragraph(&mut s, "stale");
+        update_fields(&mut s).unwrap();
+        assert_eq!(results_in(&s.doc, &refs), ["1", "1", "1"], "numeric-only label `1.`");
+    }
+}
+
 /// A REF showing the bookmarked paragraph's number (`\r`, `\n`, `\w`), which output doesn't
 /// compute, keeps its stored number when printed or exported rather than show the paragraph's
 /// text; a plain REF to the same bookmark is filled in.
