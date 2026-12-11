@@ -902,14 +902,13 @@ fn preview_heading_style_map(s: &mut Session, _v: &Value) -> CmdResult {
         } else {
             (TARGET_KEEP.to_string(), "keep")
         };
-        // Exactly Apply's Body eligibility: a no-op (the Body destination already applied,
-        // including the direct-override checks in `style_applied`) writes nothing, and a
-        // destination that supplies an outline level makes the row a skip. Only a real write
-        // to a locked localized default is unsafe (#10126 review). No default style means Body
+        // Exactly Apply's Body eligibility: an outlined destination is a skip at Apply time, so
+        // never offer it here (#10126 review). Otherwise a no-op (the Body destination already
+        // applied, including the direct-override checks in `style_applied`) writes nothing, and
+        // only a real write to a locked localized default is unsafe. No default style means Body
         // is not offered at all.
-        let body_available = body_id.as_deref().is_some_and(|id| {
+        let body_available = !body_blocked && body_id.as_deref().is_some_and(|id| {
             !body_locked
-                || body_blocked
                 || paths
                     .iter()
                     .filter_map(|path| s.doc.para(StoryRef::Body, path))
@@ -1696,6 +1695,28 @@ mod tests {
             .to_string();
         assert!(err.contains("body target is unavailable"), "{err}");
         assert_eq!(s.doc, before, "the rejected map must not change any paragraph");
+    }
+
+    #[test]
+    fn an_outlined_body_destination_is_never_offered_as_available() {
+        // When the default paragraph style carries an outline level, Apply rejects a `body`
+        // row and preflight rejects the map. The picker must not report `bodyAvailable: true`,
+        // or the person selects Body and the entire submitted map is discarded (#10126 review).
+        let mut s = session("Heading text\nOrdinary body");
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            if let Some(normal) = styles.styles.iter_mut().find(|st| st.id == "Normal") {
+                normal.para.outline_level = Some(0);
+            }
+        }
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+        let r = s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
+        assert_eq!(r["bodyBlocked"], json!(true), "{r}");
+        let rows = r["styles"].as_array().unwrap();
+        assert!(!rows.is_empty(), "{r}");
+        for row in rows {
+            assert_eq!(row["bodyAvailable"], json!(false), "outlined Body must not be offered: {row}");
+        }
     }
 
     #[test]
