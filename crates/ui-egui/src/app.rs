@@ -462,6 +462,14 @@ impl WordApp {
         }
     }
 
+    /// Whether a popup or modal takes keys over the drawn window. A document window's own layer
+    /// takes keys as a focus scope, so it alone must not count: Escape would never leave Focus in
+    /// any window but the root's.
+    fn overlay_over_window(&self, ctx: &egui::Context) -> bool {
+        use craft::ui::runtime::overlay::{OpenFilter, any_open, top};
+        any_open(ctx, OpenFilter::Keys) && top(ctx) != Some(self.windows.shown_layer())
+    }
+
     /// Lay out the drawn window. A command that brings another window's state in (New, Open,
     /// Switch Windows) ends this window's drawing for the frame: the rest would be the other
     /// window's.
@@ -473,7 +481,7 @@ impl WordApp {
         self.escape_free = self.dialog_host.is_empty()
             && !self.ui.backstage
             && !self.keytips_active
-            && !craft::ui::runtime::overlay::any_open(&ctx, craft::ui::runtime::overlay::OpenFilter::Keys)
+            && !self.overlay_over_window(&ctx)
             && !crate::chrome::search::is_open(self);
         // A failed Recent open, or a failed Save As, is news only until File closes (#2938).
         if !self.ui.backstage {
