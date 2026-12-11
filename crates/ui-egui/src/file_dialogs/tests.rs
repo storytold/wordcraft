@@ -1287,24 +1287,19 @@ fn web_export_downloads_a_copy_and_keeps_unsaved_changes() {
     }
 }
 
-/// #8823: Save Embedded File As offers the file's own name and writes the bytes the document
-/// holds to the path picked; the document itself is untouched.
-#[test]
-fn save_embedded_file_offers_its_name_and_writes_its_bytes() {
+/// An embedded object holding the workbook stored at `part` (#8823).
+fn embedded_workbook(part: &str) -> wordcraft_doc::InlineObject {
     use wordcraft_doc::graphic::{Embedded, EmbeddedRef};
-    let workbook = b"PK\x03\x04 stand-in workbook".to_vec();
-    let mut d = wordcraft_doc::Document::new();
-    d.passthrough.insert("word/embeddings/oleObject1.xlsx".into(), Arc::new(workbook.clone()));
     let ole = Embedded {
         xml: "<w:object/>".into(),
         refs: vec![EmbeddedRef {
             id: "rId2".into(),
             kind: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package".into(),
-            target: "word/embeddings/oleObject1.xlsx".into(),
+            target: part.into(),
             external: false,
         }],
     };
-    let image = wordcraft_doc::InlineObject::Image {
+    wordcraft_doc::InlineObject::Image {
         media: String::new(),
         w: 72.0,
         h: 36.0,
@@ -1313,15 +1308,36 @@ fn save_embedded_file_offers_its_name_and_writes_its_bytes() {
         crop: [0.0; 4],
         fx: Default::default(),
         ole: Some(Arc::new(ole)),
-    };
-    let at = wordcraft_doc::Pos::body(0, 0);
-    d.insert_object(&at, image, &Default::default()).unwrap();
+    }
+}
+
+/// A document whose first paragraph holds one embedded workbook per `(part, bytes)`, in order.
+fn with_embedded_workbooks(workbooks: &[(&str, &[u8])]) -> wordcraft_doc::Document {
+    let mut d = wordcraft_doc::Document::new();
+    for (i, (part, bytes)) in workbooks.iter().enumerate() {
+        d.passthrough.insert((*part).into(), Arc::new(bytes.to_vec()));
+        let at = wordcraft_doc::Pos { off: i * wordcraft_doc::para::OBJ.len_utf8(), ..wordcraft_doc::Pos::body(0, 0) };
+        d.insert_object(&at, embedded_workbook(part), &Default::default()).unwrap();
+    }
+    d
+}
+
+/// Select the `n`th object of the first paragraph.
+fn select_object(a: &mut WordApp, n: usize) {
+    let len = wordcraft_doc::para::OBJ.len_utf8();
+    let anchor = wordcraft_doc::Pos { off: n * len, ..wordcraft_doc::Pos::body(0, 0) };
+    let focus = wordcraft_doc::Pos { off: (n + 1) * len, ..anchor.clone() };
+    a.session.set_selection(wordcraft_engine::Selection { anchor, focus });
+}
+
+/// #8823: Save Embedded File As offers the file's own name and writes the bytes the document
+/// holds to the path picked; the document itself is untouched.
+#[test]
+fn save_embedded_file_offers_its_name_and_writes_its_bytes() {
+    let workbook = b"PK\x03\x04 stand-in workbook";
     let files = Arc::new(ScriptedFiles::held());
-    let mut a = app_over(&files, d);
-    a.session.set_selection(wordcraft_engine::Selection {
-        anchor: at.clone(),
-        focus: wordcraft_doc::Pos { off: wordcraft_doc::para::OBJ.len_utf8(), ..at },
-    });
+    let mut a = app_over(&files, with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", workbook)]));
+    select_object(&mut a, 0);
 
     a.run("object.saveEmbedded", json!({})).unwrap();
     let asked = request(&files, 0);
@@ -1333,5 +1349,25 @@ fn save_embedded_file_offers_its_name_and_writes_its_bytes() {
     a.poll_file_dialog().unwrap().unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), workbook);
     assert!(!a.session.dirty);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// #8823: the file saved is the one the dialog was opened for, even if another embedded object is
+/// selected while the dialog is open.
+#[test]
+fn save_embedded_file_saves_the_object_the_dialog_was_opened_for() {
+    let (first, second) = (b"first workbook".as_slice(), b"second workbook".as_slice());
+    let files = Arc::new(ScriptedFiles::held());
+    let doc = with_embedded_workbooks(&[("word/embeddings/oleObject1.xlsx", first), ("word/embeddings/oleObject2.xlsx", second)]);
+    let mut a = app_over(&files, doc);
+    select_object(&mut a, 0);
+    a.run("object.saveEmbedded", json!({})).unwrap();
+    select_object(&mut a, 1);
+
+    let dir = scratch("save-embedded-moved");
+    let path = dir.join("First.xlsx");
+    answer(&files, Some(&path.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), first);
     std::fs::remove_dir_all(dir).ok();
 }
