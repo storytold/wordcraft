@@ -3624,23 +3624,48 @@ fn word_pages_reuses_doc_snapshot_across_unchanged_frames_and_invalidates_on_edi
 }
 
 #[test]
-fn word_pages_renders_the_caret_page_in_the_pass() {
+fn word_pages_renders_the_edited_caret_page_in_the_pass() {
     use craft::ui::primitives::textures::{ThumbRender, ThumbRequest, ThumbSource};
     let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("hello")), Default::default());
-    let layout = app.session.layout();
+    let ctx = egui::Context::default();
+    let pages = |app: &mut WordApp, scale, page| {
+        let layout = app.session.layout();
+        let sync_page = edited_caret_page(app, &ctx, page);
+        super::source::WordPages::new(app, &layout, false, None, Some(scale), sync_page)
+    };
     let whole = ThumbRequest::for_cell(32.0, 1.0);
     let part = whole.region(egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(0.5, 0.5)));
 
-    let caret = super::source::WordPages::new(&mut app, &layout, false, None, None, Some(0));
-    assert!(matches!(caret.render(&0, &whole), ThumbRender::Ready(_)), "the caret's page is rendered when asked");
+    let first = pages(&mut app, 1.0, Some(0));
+    assert!(matches!(first.render(&0, &whole), ThumbRender::Later(_)), "opening a document is not an edit");
+    app.canvas.page_keys = first.into_keys();
+
+    app.run("text.insert", json!({"text": "a"})).unwrap();
+    craft::ui::runtime::measure::run(&ctx, || {
+        let measuring = pages(&mut app, 1.0, Some(0));
+        app.canvas.page_keys = measuring.into_keys();
+    });
+    let caret = pages(&mut app, 1.0, Some(0));
+    assert!(matches!(caret.render(&0, &whole), ThumbRender::Ready(_)), "the edit renders in the real pass after measurement");
     assert!(matches!(caret.render(&0, &part), ThumbRender::Ready(_)), "so is the part of it in view");
     let large = ThumbRequest::for_cell(4096.0, 1.0);
     assert!(matches!(caret.render(&0, &large), ThumbRender::Later(_)), "a picture too large to render in a frame goes to a worker");
     app.canvas.page_keys = caret.into_keys();
 
-    let other = super::source::WordPages::new(&mut app, &layout, false, None, None, None);
+    for scale in [1.0, 1.25] {
+        let rested = pages(&mut app, scale, Some(0));
+        assert!(matches!(rested.render(&0, &whole), ThumbRender::Later(_)), "a view-only request at {scale} goes to a worker");
+        app.canvas.page_keys = rested.into_keys();
+    }
+
+    app.run("text.insert", json!({"text": "b"})).unwrap();
+    let other = pages(&mut app, 1.25, None);
     assert!(matches!(other.render(&0, &whole), ThumbRender::Later(_)), "a page without the caret renders on a worker");
     app.canvas.page_keys = other.into_keys();
+
+    app.session = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
+    let replacement = pages(&mut app, 1.0, Some(0));
+    assert!(matches!(replacement.render(&0, &whole), ThumbRender::Later(_)), "a different document starts on a worker");
 }
 
 /// #5602: clicking a picture that is partly off the window's edge, or taller than a small
