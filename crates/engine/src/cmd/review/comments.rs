@@ -92,7 +92,11 @@ fn anchor_reply(s: &mut Session, parent: u32, id: u32) -> Result<(), CmdError> {
     // different ones.
     let mut start: Option<Pos> = None;
     let mut end: Option<Pos> = None;
-    let stories: Vec<StoryRef> = s.doc.shown_stories();
+    // A reply can be added by ID even when the comment's header or other story is hidden.
+    // Search stored document stories, but not the comments' own text.
+    let stories = std::iter::once(StoryRef::Body)
+        .chain(s.doc.parts.iter().filter(|(_, part)| part.kind != PartKind::Comment).map(|(&id, _)| StoryRef::Part(id)));
+    let stories: Vec<_> = stories.collect();
     'find: for story in stories {
         for path in s.doc.para_paths(story) {
             let Some(para) = s.doc.para(story, &path) else { continue };
@@ -126,7 +130,7 @@ fn anchor_reply(s: &mut Session, parent: u32, id: u32) -> Result<(), CmdError> {
     for (at, object) in marks {
         s.doc.insert_object(&at, object, &props)?;
         // Keep the caret or selection on the text it was on: the marker went in before it.
-        for pt in [&mut s.sel.anchor, &mut s.sel.focus] {
+        for pt in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().chain(s.pending_at.iter_mut()) {
             if pt.story == at.story && pt.path == at.path && pt.off >= at.off {
                 pt.off += width;
             }
