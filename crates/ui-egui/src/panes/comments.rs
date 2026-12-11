@@ -16,6 +16,7 @@ use wordcraft_engine::Session;
 use wordcraft_engine::cmd::review::discussion_root;
 
 use super::WordApp;
+use crate::documents::Parked;
 
 /// Draws the Comments pane: New Comment and comment and reply cards with edit, go-to, reply, resolve or
 /// reopen, and delete actions.
@@ -131,9 +132,9 @@ pub(crate) fn bind_balloon_comment_draft(app: &mut WordApp) {
         app.canvas.comments.editing.as_ref().and_then(|(thread, index, _)| message_id(&app.session.doc, u32::try_from(thread.0).ok()?, *index));
 }
 
-fn clear_comment_draft(app: &mut WordApp) {
-    drafts(app).editing = None;
-    app.canvas.comment_draft_id = None;
+fn clear_comment_draft(state: &mut CommentsPanelState, id: &mut Option<u32>) {
+    state.editing = None;
+    *id = None;
 }
 
 /// Refresh the UI ordinal from the bound ID. A missing ID cannot be reused for this draft.
@@ -144,8 +145,7 @@ pub(crate) fn reconcile_comment_draft(doc: &Document, state: &mut CommentsPanelS
     };
     let Some(comment) = *id else { return false };
     if !doc.comments.contains_key(&comment) {
-        state.editing = None;
-        *id = None;
+        clear_comment_draft(state, id);
         return true;
     }
     *thread = ThreadId(u64::from(thread_root(doc, comment)));
@@ -154,9 +154,7 @@ pub(crate) fn reconcile_comment_draft(doc: &Document, state: &mut CommentsPanelS
 }
 
 pub(crate) fn reconcile_active_comment_draft(app: &mut WordApp) {
-    if reconcile_comment_draft(&app.session.doc, &mut app.canvas.comments, &mut app.canvas.comment_draft_id) {
-        app.status(tl!("The comment was removed. Its draft could not be saved.").to_owned());
-    }
+    DraftHost::Window(app).reconcile();
 }
 
 /// History can restore a resolved comment. Keep the refused draft and explain how to recover it.
@@ -237,7 +235,7 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolve
                 let _ = commit_comment(app, id);
             }
             EditEvent::Cancel { .. } if draft_of(app, id).is_some() => {
-                clear_comment_draft(app);
+                clear_comment_draft(&mut app.canvas.comments, &mut app.canvas.comment_draft_id);
             }
             _ => {}
         }
@@ -247,12 +245,10 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolve
 /// Write a comment's draft text back, when it has one that differs from the comment. The draft
 /// is dropped once written (or when there is nothing to write); a refused edit keeps it.
 pub(crate) fn commit_comment(app: &mut WordApp, id: u32) -> Result<(), String> {
-    let Some(text) = draft_of(app, id) else { return Ok(()) };
-    if let Some(params) = edit_params(&app.session.doc, id, &text).inspect_err(|e| app.status(e.clone()))? {
-        app.run("review.editComment", params)?;
+    if app.canvas.comment_draft_id != Some(id) {
+        return Ok(());
     }
-    clear_comment_draft(app);
-    Ok(())
+    DraftHost::Window(app).commit_edit()
 }
 
 /// Write an editable draft before Resolve of comment `target`. A draft already waiting for Reopen must not
@@ -261,7 +257,8 @@ pub(crate) fn commit_open_comment_edit(app: &mut WordApp, target: u32) -> Result
     if resolved_comment_draft(app).is_some() || app.canvas.comment_draft_id.is_some_and(|id| !same_discussion(&app.session.doc, id, target)) {
         return Ok(());
     }
-    flush_edit_draft(app)
+    reconcile_active_comment_draft(app);
+    DraftHost::Window(app).commit_edit()
 }
 
 /// Whether comments `a` and `b` are in one discussion: `review.resolveComment` on either resolves both.
@@ -340,67 +337,108 @@ fn reply_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) -> bool {
 /// Post a pending reply draft to comment `id` (nothing when there is none or it is blank). The
 /// draft is dropped once posted; a refused reply keeps it.
 pub(crate) fn commit_reply(app: &mut WordApp, id: u32) -> Result<(), String> {
-    let thread = thread_of(app, id);
-    let d = &app.canvas.comments;
-    if !d.selected.lead.as_ref().is_some_and(|t| t.0 == thread.0) {
-        return Ok(());
-    }
-    if let Some(params) = reply_params(&app.session.doc, id, &d.reply) {
-        app.run("review.reply", params)?;
-    }
-    drafts(app).reply.clear();
-    Ok(())
+    DraftHost::Window(app).commit_reply(id)
 }
 
 fn reply_params(doc: &Document, id: u32, text: &str) -> Option<Value> {
     (!text.trim().is_empty() && doc.comments.contains_key(&id)).then(|| json!({"id": thread_root(doc, id), "text": text.trim_end()}))
 }
 
+/// Only the window runs commands through the app and reports refusals on its
+/// status line. Both paths use the same rules for writing and retiring drafts.
+enum DraftHost<'a> {
+    Window(&'a mut WordApp),
+    Parked(&'a mut Session, &'a mut Parked),
+}
+
+impl DraftHost<'_> {
+    fn parts(&mut self) -> (&Document, &mut CommentsPanelState, &mut Option<u32>) {
+        match self {
+            Self::Window(app) => (&app.session.doc, &mut app.canvas.comments, &mut app.canvas.comment_draft_id),
+            Self::Parked(session, parked) => (&session.doc, &mut parked.comments, &mut parked.comment_draft_id),
+        }
+    }
+
+    fn run(&mut self, command: &str, params: Value) -> Result<(), String> {
+        match self {
+            Self::Window(app) => app.run(command, params).map(drop),
+            Self::Parked(session, _) => session.run(command, &params).map(drop).map_err(|error| error.to_string()),
+        }
+    }
+
+    fn reconcile(&mut self) {
+        let (doc, state, draft_id) = self.parts();
+        if reconcile_comment_draft(doc, state, draft_id)
+            && let Self::Window(app) = self
+        {
+            app.status(tl!("The comment was removed. Its draft could not be saved.").to_owned());
+        }
+    }
+
+    fn commit_edit(&mut self) -> Result<(), String> {
+        let (doc, state, draft_id) = self.parts();
+        let (Some(id), Some((_, _, text))) = (*draft_id, &state.editing) else { return Ok(()) };
+        let params = edit_params(doc, id, text).inspect_err(|error| {
+            if let Self::Window(app) = self {
+                app.status(error.clone());
+            }
+        })?;
+        if let Some(params) = params {
+            self.run("review.editComment", params)?;
+        }
+        let (_, state, draft_id) = self.parts();
+        clear_comment_draft(state, draft_id);
+        Ok(())
+    }
+
+    fn commit_reply(&mut self, id: u32) -> Result<(), String> {
+        // A window action can come from a different card. A parked document
+        // always posts the reply selected by flush_reply.
+        if let Self::Window(app) = self
+            && app.canvas.comments.selected.lead.as_ref() != Some(&thread_of(app, id))
+        {
+            return Ok(());
+        }
+        let (doc, state, _) = self.parts();
+        if let Some(params) = reply_params(doc, id, &state.reply) {
+            self.run("review.reply", params)?;
+        }
+        let (_, state, _) = self.parts();
+        state.reply.clear();
+        Ok(())
+    }
+
+    fn flush_reply(&mut self, target: Option<u32>) -> Result<(), String> {
+        let (doc, state, _) = self.parts();
+        let selected = state.selected.lead.as_ref().and_then(|t| u32::try_from(t.0).ok());
+        let selected = selected.filter(|id| target.is_none_or(|target| same_discussion(doc, *id, target)));
+        selected.map_or(Ok(()), |id| self.commit_reply(id))
+    }
+
+    fn flush(&mut self, target: Option<u32>) -> Result<(), String> {
+        self.reconcile();
+        let (doc, _, draft_id) = self.parts();
+        let write_edit = draft_id.is_some_and(|id| target.is_none_or(|target| same_discussion(doc, id, target)));
+        let edit = if write_edit { self.commit_edit() } else { Ok(()) };
+        edit.and(self.flush_reply(target))
+    }
+}
+
 /// Write every pending comment and reply draft to the document, so a save has them and a close,
 /// New or Open sees them as unsaved changes (#1348). Every draft is tried; the first refusal is
 /// returned (and is on the status line), and refused drafts stay.
 pub(crate) fn flush_comment_drafts(app: &mut WordApp) -> Result<(), String> {
-    let edit = flush_edit_draft(app);
-    let reply = flush_reply_draft(app);
-    edit.and(reply)
-}
-
-fn flush_edit_draft(app: &mut WordApp) -> Result<(), String> {
-    reconcile_active_comment_draft(app);
-    app.canvas.comment_draft_id.map_or(Ok(()), |id| commit_comment(app, id))
-}
-
-fn flush_reply_draft(app: &mut WordApp) -> Result<(), String> {
-    let selected = drafts(app).selected.lead.as_ref().and_then(|t| u32::try_from(t.0).ok());
-    selected.map_or(Ok(()), |id| commit_reply(app, id))
+    DraftHost::Window(app).flush(None)
 }
 
 /// Post the reply draft before Resolve of comment `target`, when the reply is to that discussion (#9390).
 pub(crate) fn flush_resolved_reply_draft(app: &mut WordApp, target: u32) -> Result<(), String> {
-    let selected = drafts(app).selected.lead.as_ref().and_then(|t| u32::try_from(t.0).ok());
-    selected.filter(|id| same_discussion(&app.session.doc, *id, target)).map_or(Ok(()), |id| commit_reply(app, id))
+    DraftHost::Window(app).flush_reply(Some(target))
 }
 
 /// Write a parked document's drafts in the discussion of comment `target` before the control channel
 /// resolves it. Like a resolve in the window, try both drafts, keep any the document refuses and
 /// leave other threads' drafts alone (#9390).
-pub(crate) fn flush_parked_comment_drafts(session: &mut Session, state: &mut CommentsPanelState, draft_id: &mut Option<u32>, target: u32) {
-    reconcile_comment_draft(&session.doc, state, draft_id);
-    if let (Some(id), Some((_, _, text))) = (*draft_id, &state.editing)
-        && same_discussion(&session.doc, id, target)
-    {
-        let params = edit_params(&session.doc, id, text);
-        if params.is_ok_and(|params| params.is_none_or(|params| session.run("review.editComment", &params).is_ok())) {
-            state.editing = None;
-            *draft_id = None;
-        }
-    }
-    if let Some(id) = state.selected.lead.as_ref().and_then(|t| u32::try_from(t.0).ok())
-        && same_discussion(&session.doc, id, target)
-    {
-        let params = reply_params(&session.doc, id, &state.reply);
-        if params.is_none_or(|params| session.run("review.reply", &params).is_ok()) {
-            state.reply.clear();
-        }
-    }
+pub(crate) fn flush_parked_comment_drafts(session: &mut Session, parked: &mut Parked, target: u32) {
+    let _ = DraftHost::Parked(session, parked).flush(Some(target));
 }

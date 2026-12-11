@@ -255,7 +255,7 @@ fn run_parked_command(session: &mut Session, parked: Option<&mut Parked>, comman
     if command == "review.resolveComment"
         && let Ok(target) = wordcraft_engine::cmd::review::resolve_comment_target(session, params)
     {
-        crate::panes::flush_parked_comment_drafts(session, &mut parked.comments, &mut parked.comment_draft_id, target);
+        crate::panes::flush_parked_comment_drafts(session, parked, target);
     }
     let result = session.run(command, params);
     crate::panes::reconcile_comment_draft(&session.doc, &mut parked.comments, &mut parked.comment_draft_id);
