@@ -421,17 +421,21 @@ pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value 
     // It must still appear in the report; otherwise the command claims success while
     // silently ignoring part of the user's selection.
     let want_set: HashSet<String> = want.iter().cloned().collect();
+    // One dedup set shared by both skipped-reporting loops. A selected id dropped at
+    // MAX_COPY is reported by the first loop and can still be sitting in `queue` when
+    // the traversal stops, so the second loop must not report it again (#10125 review).
+    let mut reported: HashSet<String> = HashSet::new();
     for id in ids.iter() {
         if !want_set.contains(id.as_str()) {
             if let Some(st) = sheet.get(id.as_str()) {
                 skipped.push(st.name.clone());
+                reported.insert(id.clone());
             }
         }
     }
     // Dependencies queued before the copy limit stopped the traversal were never copied
     // either. Their base formatting would be cleared on resolution without any warning
     // (#10125 review), so report them as skipped too.
-    let mut reported: HashSet<String> = HashSet::new();
     for id in queue {
         if want_set.contains(&id) || !reported.insert(id.clone()) {
             continue;
@@ -598,6 +602,15 @@ mod tests {
         let last = format!("Bulk{}", roots - 1);
         let skipped = report["skipped"].as_array().unwrap();
         assert!(skipped.iter().any(|n| n.as_str() == Some(last.as_str())), "{report}");
+        // A root dropped at MAX_COPY is reported by the selected loop and can still be left in
+        // `queue` for the dependency loop. It must appear exactly once in `skipped` (#10125
+        // review): the two loops share one dedup set, so the export notice has no duplicates.
+        let last_count = skipped.iter().filter(|n| n.as_str() == Some(last.as_str())).count();
+        assert_eq!(last_count, 1, "a dropped selected style must be reported once: {report}");
+        let mut seen = HashSet::new();
+        for n in skipped {
+            assert!(seen.insert(n.as_str()), "skipped must not repeat a style: {report}");
+        }
 
         // The command layer must hand the full selection to copy_styles; otherwise the tail is
         // gone before the report above can mention it (#10125 review).
