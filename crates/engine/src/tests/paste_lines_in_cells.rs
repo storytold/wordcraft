@@ -197,3 +197,17 @@ fn a_clipboard_item_of_lines_over_selected_cells_fills_them() {
         assert_eq!(grid(&s), vec![vec!["a", "d12"], vec!["b", "d22"]], "{id}");
     }
 }
+
+#[test]
+fn lines_up_to_the_row_limit_become_cells_and_one_more_does_not() {
+    use crate::cmd::paste::{Pasted, lines_as_cells};
+    use wordcraft_doc::table::MAX_ROWS;
+    let rows = |f: Option<wordcraft_doc::edit::Fragment>| f.map(|f| f.blocks[0].as_table().map_or(0, |t| t.rows.len()));
+    let mut s = dest(1, 1, 0, 0);
+    let at_limit = vec!["x"; MAX_ROWS].join("\n");
+    assert_eq!(rows(lines_as_cells(&mut s, &Pasted::Text(at_limit.clone()))), Some(MAX_ROWS));
+    assert_eq!(rows(lines_as_cells(&mut s, &Pasted::Text(format!("{at_limit}\n")))), Some(MAX_ROWS));
+    let over = format!("{at_limit}\nx");
+    assert!(lines_as_cells(&mut s, &Pasted::Text(over.clone())).is_none());
+    assert!(lines_as_cells(&mut s, &Pasted::Text(format!("{over}\n"))).is_none());
+}

@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::resolve::ResolvedChar;
 use wordcraft_doc::styles::{StyleKind, StyleSheet};
+use wordcraft_doc::table::MAX_ROWS;
 use wordcraft_doc::{Block, CharProps, Document, Paragraph};
 
 use super::{delete_selection, sel_result};
@@ -387,18 +388,21 @@ pub fn lines_as_cells(s: &mut Session, pasted: &Pasted) -> Option<Fragment> {
             // Line breaks as a plain-text paste reads them: CR, LF, CRLF and U+2029 end a line,
             // U+000B is a line break inside it.
             let t = t.replace("\r\n", "\r").replace('\n', "\r");
-            let mut lines: Vec<&str> = t.split(['\r', '\u{2029}']).collect();
+            // One line past the limit, plus a final line break's empty line, is enough to tell
+            // an over-limit copy: the rest is never split.
+            let mut lines: Vec<&str> = t.split(['\r', '\u{2029}']).take(MAX_ROWS + 2).collect();
             // A copy that ends with a line break: the empty line after it is not a row.
             if lines.len() > 1 && lines.last().is_some_and(|l| l.is_empty()) {
                 lines.pop();
             }
-            if lines.len() < 2 {
+            if !(2..=MAX_ROWS).contains(&lines.len()) {
                 return None;
             }
             plain_lines(s, &lines)
         }
         Pasted::Fragment(f) => {
-            if !f.media.is_empty() || !f.parts.is_empty() {
+            // Past the limit even after dropping a trailing empty paragraph: nothing is cloned.
+            if !f.media.is_empty() || !f.parts.is_empty() || f.blocks.len() > MAX_ROWS + 1 {
                 return None;
             }
             let mut v = Vec::with_capacity(f.blocks.len());
@@ -416,7 +420,7 @@ pub fn lines_as_cells(s: &mut Session, pasted: &Pasted) -> Option<Fragment> {
             v
         }
     };
-    if paras.len() < 2 || paras.len() > wordcraft_doc::table::MAX_ROWS {
+    if !(2..=MAX_ROWS).contains(&paras.len()) {
         return None;
     }
     let mut t = wordcraft_doc::Table::new(paras.len(), 1, 100.0);
