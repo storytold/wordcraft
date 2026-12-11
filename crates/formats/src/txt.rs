@@ -8,7 +8,7 @@ use wordcraft_doc::{Document, Paragraph, para_block};
 
 pub use wordcraft_doc::encoding::cp1252;
 
-use crate::model::{FBlock, ListCounter, from_doc};
+use crate::model::{FBlock, FlowOpts, ListCounter, ListLabels, from_doc_with};
 
 #[cfg(test)]
 mod legacy_oracle_tests;
@@ -93,18 +93,20 @@ pub fn import_on(bytes: &[u8], page: &wordcraft_doc::SectionProps) -> Document {
     doc
 }
 
-fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter, depth: usize) {
+/// The paragraphs of `blocks` as text lines. A list paragraph gets the label the document's
+/// numbering shows it, and, for a list the source states no numbering instance for, the plain
+/// look of its level.
+fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, labels: &mut ListLabels<'_>, plain: &mut ListCounter, depth: usize) {
     for b in blocks {
         match b {
             FBlock::Para(p) => {
                 let mut line = String::new();
                 match p.list {
                     Some(li) => {
-                        line.push_str(&"\t".repeat(li.level as usize));
-                        line.push_str(&lists.label(li));
+                        line.push_str(&labels.label(&li).unwrap_or_else(|| plain.label(li)));
                         line.push('\t');
                     }
-                    None => lists.reset(),
+                    None => plain.reset(),
                 }
                 let text = p.shown_text();
                 if depth == 0 {
@@ -115,7 +117,7 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
                 out.push(line);
             }
             FBlock::Table(t) => {
-                lists.reset();
+                plain.reset();
                 let cols = t.cols();
                 for row in &t.rows {
                     let mut cells: Vec<String> = Vec::new();
@@ -124,7 +126,7 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
                             cells.push(String::new());
                         } else {
                             let mut parts = Vec::new();
-                            blocks_text(&c.blocks, &mut parts, &mut ListCounter::default(), depth + 1);
+                            blocks_text(&c.blocks, &mut parts, labels, &mut ListCounter::default(), depth + 1);
                             parts.retain(|part| !part.is_empty());
                             // Flatten structural separators while preserving spaces typed in the cell.
                             cells.push(
@@ -151,9 +153,9 @@ pub fn export(doc: &Document) -> Vec<u8> {
     let Ok(shared) = wordcraft_docx::to_shared_model(doc) else {
         return Vec::new();
     };
-    let flow = from_doc(&shared);
+    let flow = from_doc_with(&shared, FlowOpts { numbering: true, ..Default::default() });
     let mut lines = Vec::new();
-    blocks_text(&flow.blocks, &mut lines, &mut ListCounter::default(), 0);
+    blocks_text(&flow.blocks, &mut lines, &mut ListLabels::new(&shared.numbering), &mut ListCounter::default(), 0);
     lines.join("\r\n").into_bytes()
 }
 
@@ -271,7 +273,7 @@ mod tests {
 
         let mut out = Vec::new();
         let blocks = vec![FBlock::Table(t)];
-        blocks_text(&blocks, &mut out, &mut ListCounter::default(), 0);
+        blocks_text(&blocks, &mut out, &mut ListLabels::new(&craft_wordmodel::numbering::Numbering::default()), &mut ListCounter::default(), 0);
 
         assert_eq!(out.len(), 2);
         // The second field pads the two-column span of the first cell.
