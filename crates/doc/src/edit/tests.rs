@@ -582,6 +582,80 @@ fn an_image_in_a_comment_pasted_into_another_document_comes_along() {
 }
 
 #[test]
+fn a_reply_keeps_its_parent_when_its_id_is_the_lower_one() {
+    // Review of #6096: an imported document's reply needn't have a higher id than its parent,
+    // so the new ids are allocated for every coming comment before any parent is looked up.
+    let mut src = doc(&["Alpha beta"]);
+    let parent = comment(&mut src, &Pos::body(0, 0), 0, 5, "Parent");
+    let reply = comment(&mut src, &Pos::body(0, 0), 12, 16, "Reply");
+    // The parent takes the higher id, the reply keeps the lower one and points at it.
+    let high = src.comments.remove(&parent).unwrap();
+    src.comments.insert(9, high);
+    src.comments.get_mut(&reply).unwrap().parent = Some(9);
+    {
+        let p = Arc::make_mut(src.body.first_mut().unwrap());
+        if let Block::Para(p) = p {
+            for o in p.objects.iter_mut() {
+                if let InlineObject::CommentStart { id } | InlineObject::CommentEnd { id } = o
+                    && *id == parent
+                {
+                    *id = 9;
+                }
+            }
+        }
+    }
+    let end = src.para_at(&Pos::body(0, 0)).unwrap().len();
+    let f = src.copy_range(&Pos::body(0, 0), &Pos::body(0, end));
+    let mut dst = doc(&["t"]);
+    dst.insert_fragment(&Pos::body(0, 1), &f).unwrap();
+    let text = |d: &Document, c: &crate::Comment| d.plain_text(StoryRef::Part(c.part));
+    let reply = dst.comments.values().find(|c| text(&dst, c) == "Reply").expect("the reply came");
+    let parent = reply.parent.and_then(|p| dst.comments.get(&p)).expect("the reply kept its parent");
+    assert_eq!(text(&dst, parent), "Parent");
+}
+
+#[test]
+fn a_fragment_as_a_document_keeps_its_text_boxes_when_a_comment_part_collides() {
+    // Review of #6096: converting a fragment to a document gives each carried comment's story
+    // an id of its own, so it never overwrites a text box story the fragment already holds
+    // under the comment's source part id.
+    let story = Part { kind: PartKind::Comment, blocks: vec![para_block(Paragraph::with_text("Note", CharProps::default()))], ..Default::default() };
+    let copied = CopiedComment { comment: crate::Comment { part: 50, ..Default::default() }, story };
+    let mut f = Fragment { comments: [(7, copied)].into(), ..Default::default() };
+    f.parts.insert(
+        50,
+        Part { kind: PartKind::TextBox, blocks: vec![para_block(Paragraph::with_text("Box", CharProps::default()))], ..Default::default() },
+    );
+    let d = f.to_document();
+    assert_eq!(d.plain_text(StoryRef::Part(50)), "Box");
+    let c = &d.comments[&7];
+    assert_ne!(c.part, 50);
+    assert_eq!(d.plain_text(StoryRef::Part(c.part)), "Note");
+}
+
+#[test]
+fn boxes_sharing_a_commented_story_share_its_remapped_block() {
+    // Review of #6096: a block several pasted stories share is remapped once and shared again,
+    // not copied once per story past what the paste was charged for it.
+    let mut p = Paragraph::with_text("boxed", CharProps::default());
+    p.insert_object(5, InlineObject::CommentEnd { id: 7 }, &CharProps::default()).unwrap();
+    p.insert_object(0, InlineObject::CommentStart { id: 7 }, &CharProps::default()).unwrap();
+    let mut f = fan_out(vec![para_block(p)], 4);
+    let story = Part { kind: PartKind::Comment, blocks: vec![para_block(Paragraph::with_text("Note", CharProps::default()))], ..Default::default() };
+    f.comments.insert(7, CopiedComment { comment: crate::Comment { part: 50, ..Default::default() }, story });
+    let mut dst = doc(&["x"]);
+    dst.insert_fragment(&Pos::body(0, 1), &f).unwrap();
+    let ids: Vec<u32> = boxes_in(&dst, &Path::top(0)).into_iter().flatten().collect();
+    assert_eq!(ids.len(), 4, "every box keeps a story");
+    let first = dst.parts[&ids[0]].blocks.first().unwrap().clone();
+    for id in &ids {
+        assert!(Arc::ptr_eq(dst.parts[id].blocks.first().unwrap(), &first), "shared, so remapped once");
+        let at = Pos { story: StoryRef::Part(*id), path: Path::top(0), off: 0 };
+        assert_eq!(anchored(&dst, &at), ["start Note", "end Note"]);
+    }
+}
+
+#[test]
 fn text_box_in_a_copied_table_gets_its_own_story() {
     let mut d = doc(&["before", "after"]);
     d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(Table::new(1, 1, 200.0))).unwrap();

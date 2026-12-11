@@ -87,9 +87,15 @@ impl Fragment {
         d.parts = self.parts.clone();
         // The comment records and their stories too, so an export of a copy (the clipboard's
         // RTF flavour) annotates the commented text instead of leaving its markers dangling.
+        // Each story gets a fresh part id, not the source's: this document's parts may already
+        // hold a story of that id (a Spike piece's text boxes are renumbered without regard to
+        // the comments' parts), and the comment's record follows its story to the new id.
+        let mut next_part = d.parts.keys().next_back().map_or(0, |k| k.saturating_add(1));
         for (id, c) in &self.comments {
-            d.parts.insert(c.comment.part, c.story.clone());
-            d.comments.insert(*id, c.comment.clone());
+            let part = next_part;
+            next_part = next_part.saturating_add(1);
+            d.parts.insert(part, c.story.clone());
+            d.comments.insert(*id, crate::Comment { part, ..c.comment.clone() });
         }
         d.media = self.media.clone();
         d
@@ -1479,9 +1485,22 @@ impl Document {
         // Another document's comment: a box whose story the fragment doesn't carry keeps none,
         // never this document's story of that id.
         budget.local = false;
+        // Every new id first, so a reply keeps its parent even when the reply's own id is the
+        // lower one (an imported document's replies needn't follow their parent's). `ids`
+        // below holds only the comments actually made, which is what the remap may point at.
+        let mut alloc = BTreeMap::new();
+        let mut largest = self.comments.keys().next_back().copied();
+        for old in &coming {
+            if !frag.comments.contains_key(old) {
+                continue;
+            }
+            let Some(new) = crate::free_id(largest, self.comments.keys().copied().chain(alloc.values().copied()), 0) else { break };
+            largest = Some(new);
+            alloc.insert(*old, new);
+        }
         for old in coming {
             let Some(c) = frag.comments.get(&old) else { continue };
-            let Some(new) = crate::free_id(self.comments.keys().next_back().copied(), self.comments.keys().copied(), 0) else { break };
+            let Some(&new) = alloc.get(&old) else { continue };
             let mut story: Vec<Block> = c.story.blocks.iter().map(|b| (**b).clone()).collect();
             if !media.is_empty() {
                 story.iter_mut().for_each(|b| remap_media_block(b, media));
@@ -1489,11 +1508,21 @@ impl Document {
             self.adopt_text_boxes_with(&mut story, parts, 0, budget, add_part);
             let Ok(part) = self.try_add_part(PartKind::Comment, story.into_iter().map(Arc::new).collect()) else { break };
             texts.push(part);
-            // Replies come after their comment, which has its new id by then.
-            let parent = c.comment.parent.and_then(|p| ids.get(&p).copied());
+            let parent = c.comment.parent.and_then(|p| alloc.get(&p).copied());
             // Its durable id is unique in its own document only: the writer gives the copy one.
             self.comments.insert(new, crate::Comment { parent, part, durable_id: None, ..c.comment.clone() });
             ids.insert(old, new);
+        }
+        // A parent whose part couldn't be made leaves no dangling link on a reply that was.
+        {
+            let made: BTreeSet<u32> = ids.values().copied().collect();
+            for new in ids.values() {
+                if let Some(c) = self.comments.get_mut(new)
+                    && c.parent.is_some_and(|p| !made.contains(&p))
+                {
+                    c.parent = None;
+                }
+            }
         }
         let mut remap = |p: &mut Paragraph| remap_comment_marks(p, &foreign, &ids, &starts);
         for b in blocks.iter_mut() {
@@ -1502,13 +1531,24 @@ impl Document {
         // The new stories too: the text boxes' (the comments' own included) and the comments'.
         // Their blocks may still be shared with `frag`, which stays as it was.
         let stories: BTreeSet<u32> = budget.made.iter().chain(&texts).copied().collect();
+        // A block several stories share is remapped once and shared again, not copied once
+        // per story past what the paste was charged for it. The original stays held in the
+        // cache, so its address can't be reused by a different block while it is looked up.
+        let mut remapped: BTreeMap<usize, (Arc<Block>, Arc<Block>)> = BTreeMap::new();
         for id in stories {
             let Some(part) = self.parts.get_mut(&id) else { continue };
             for b in part.blocks.iter_mut() {
+                let key = Arc::as_ptr(b) as usize;
+                if let Some((_, done)) = remapped.get(&key) {
+                    *b = done.clone();
+                    continue;
+                }
                 let mut any = false;
                 each_para(b, 0, &mut |p| any |= comment_ids(p).any(|id| foreign.contains(&id)));
                 if any {
+                    let orig = b.clone();
                     each_para_mut(Arc::make_mut(b), 0, &mut remap);
+                    remapped.insert(key, (orig, b.clone()));
                 }
             }
         }
