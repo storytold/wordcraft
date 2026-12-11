@@ -94,6 +94,65 @@ fn title_stem_omits_nul_from_each_title_source() {
     }
 }
 
+/// File › Recover draws the recovered documents' names with the interface faces: painting a
+/// recovered row asks the interface font stack for a Han face so a Chinese name does not render
+/// as a row of boxes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn non_latin_names_in_the_recover_list_get_a_face() {
+    use std::sync::Arc;
+
+    use craft::ui::fonts::FontCandidates;
+
+    use crate::test_harness::RecordingCandidates;
+
+    let with_copy = |name: &str| {
+        let root = std::env::temp_dir().join(format!(
+            "wordcraft-recover-fonts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let id = "0123456789abcdef0123456789abcdef";
+        std::fs::create_dir_all(root.join(id)).unwrap();
+        let snapshot = json!({
+            "version": 1, "generation": 1, "info": {"id": id, "name": name, "savedAt": "2026-10-11T10:42:00Z"},
+            "document": wordcraft_doc::Document::from_text("Recovered work")
+        });
+        std::fs::write(root.join(id).join("snapshot-00000000000000000001.json"), serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let mut a = app();
+        a.session.enable_recovery(root.clone(), Arc::new(|| {})).unwrap();
+        let spy = RecordingCandidates::new();
+        let spy_for_fonts = Arc::clone(&spy);
+        let mut h = crate::test_harness::builder_with_fonts(move || {
+            crate::ui_fonts(crate::i18n::Lang::EN).on_demand(spy_for_fonts as Arc<dyn FontCandidates>)
+        })
+        .with_size(egui::vec2(800.0, 600.0))
+        .build_eframe(|_| a);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            h.run_steps(1);
+            if h.state().session.recovery_ready() && !h.state().session.recovery_documents().is_empty() {
+                // One more frame draws the Recover list with the names it found.
+                h.run_steps(2);
+                break;
+            }
+            assert!(std::time::Instant::now() < end, "the recovery copy was never found");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        (h, spy)
+    };
+    let (h_latin, spy_latin) = with_copy("Synthetic draft");
+    assert!(h_latin.query_by_label("Synthetic draft").is_some(), "Latin names are listed");
+    assert!(!spy_latin.scripts().iter().any(|s| s == "Hani"), "Latin recovered name asks for no Hani font: {:?}", spy_latin.scripts());
+    // Include U+3400 (outside the translation catalog subsets) so an embedded Chinese interface
+    // face still asks the on-demand loader for a Hani face (#9507).
+    let cjk_name = "会议记录-草稿\u{3400}";
+    let (h_cjk, spy_cjk) = with_copy(cjk_name);
+    assert!(h_cjk.query_by_label(cjk_name).is_some(), "a CJK name in Recover is listed");
+    assert!(spy_cjk.scripts().iter().any(|s| s == "Hani"), "CJK recovered name asks for a Hani font: {:?}", spy_cjk.scripts());
+}
+
 /// A harness on a document with text whose page has the keyboard.
 fn canvas_harness() -> egui_kittest::Harness<'static, WordApp> {
     let mut a = app();
@@ -397,8 +456,7 @@ fn hyperlink_shortcut_focuses_address_and_preserves_document() {
     let mut a = app();
     a.run("text.insert", json!({"text": "Keep this text"})).unwrap();
     a.run("select.text", json!({"text": "Keep this text"})).unwrap();
-    let mut h = harness(a);
-    h.run_steps(2);
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(600.0, 400.0)).build_eframe(|_| a);
 
     for (event, expected) in [
         (egui::Event::Paste("https://example.com".into()), "https://example.com"),
@@ -407,7 +465,7 @@ fn hyperlink_shortcut_focuses_address_and_preserves_document() {
         press(&mut h, egui::Key::K, egui::Modifiers::COMMAND);
         assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("link")), "Link dialog open");
         h.event(event);
-        h.run_steps(2);
+        h.step();
         let address = h.get_by_label("Address:").value().unwrap_or_default();
         assert_eq!(address, expected, "input replaces the initial address");
         let display = h.get_by_label("Text to display:").value().unwrap_or_default();
@@ -687,7 +745,7 @@ fn drop_files(a: &mut WordApp, files: Vec<DroppedFile>) {
 
 /// An in-memory dropped file.
 fn dropped_bytes(name: &str, bytes: Vec<u8>) -> DroppedFile {
-    DroppedFile { path: None, name: name.into(), bytes: Some(bytes.into()) }
+    DroppedFile { path: None, name: name.into(), bytes: Some(bytes.into()), handle: None }
 }
 
 /// #2184: the Linux display server is a UI command, kept in `ui.json` for the desktop app to
@@ -815,8 +873,8 @@ fn ctrl_wheel_zoom_keeps_the_place_under_the_pointer() {
         modifiers,
         source: egui::MouseWheelSource::Unknown,
     };
-    // Away from the caret, several pages down (a wheel line scrolls less under the framework's page view).
-    for _ in 0..240 {
+    // Away from the caret, several pages down.
+    for _ in 0..40 {
         frame(&mut a, vec![wheel(-1.0, egui::Modifiers::NONE)]);
     }
     for _ in 0..60 {
@@ -1539,7 +1597,11 @@ fn prompt_message(a: &WordApp) -> Option<String> {
 fn prompt(a: &WordApp) -> Option<&'static str> {
     // The close operation is the app's, the question is the drawn window's: a prompt asked in the window of a document
     // that another window replaced is no longer the question this window asks.
-    if a.closing.as_ref().and_then(|c| c.prompt).is_some_and(|id| a.dialog_host.get_by_id::<craft::ui::dialog::UnsavedChangesDialog>(id).is_some()) {
+    if a.closing
+        .as_ref()
+        .and_then(|c| c.prompt)
+        .is_some_and(|id| a.dialog_host.get_by_id::<craft::ui::dialog::HostedUnsavedChangesDialog>(id).is_some())
+    {
         return Some("saveChanges");
     }
     let (key, _) = open_dialog(a)?;
@@ -1698,7 +1760,7 @@ fn a_command_line_file_still_asks_for_its_password_after_the_startup_document_is
     s.run("file.save", &json!({"path": path.to_string_lossy(), "password": "sesame"})).unwrap();
 
     let mut a = app();
-    let blank = a.session.blank_document();
+    let blank = a.session.normal_document();
     a.replace_startup_document(blank);
     a.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(prompt(&a), Some("password"));
@@ -1852,6 +1914,26 @@ fn a_direct_close_keeps_unsaved_changes_unless_forced() {
     }
     a.execute("file.close", json!({"force": true})).unwrap();
     assert!(!a.has_document() && !a.quit_requested);
+}
+
+/// A direct programmatic `ui.quit` never opens the Save prompt either: it refuses unsaved
+/// work unless `force` is true (#8793).
+#[test]
+fn a_direct_quit_keeps_unsaved_changes_unless_forced() {
+    let mut a = typed();
+    for params in [json!({}), json!({"force": "yes"}), json!({"force": 1})] {
+        let e = a.execute("ui.quit", params.clone()).unwrap_err();
+        assert!(e.contains("unsaved") && e.contains("force"), "{params}: {e}");
+        assert!(a.has_document() && !a.quit_requested && prompt(&a).is_none() && a.closing.is_none(), "{params}");
+    }
+    let r = a.execute("ui.quit", json!({"force": true})).unwrap();
+    assert_eq!(r, json!({"quit": true}));
+    assert!(a.quit_requested && prompt(&a).is_none());
+
+    let mut clean = app();
+    let r = clean.execute("ui.quit", json!({})).unwrap();
+    assert_eq!(r, json!({"quit": true}));
+    assert!(clean.quit_requested);
 }
 
 /// The window's close button quit at once; now it asks (the host cancels the close on false).
@@ -2010,13 +2092,16 @@ fn save_prompt_shows_why_the_save_failed() {
     h.run_steps(4);
     // The prompt shows it, and so does the status line the failed save wrote it to (`prompt_message` above is the prompt's own).
     assert!(h.query_all_by_label(reason.as_str()).next().is_some(), "the reason is in the prompt");
-    // The accepting button: the platform's word for Save (the framework asks Yes, No, Cancel off macOS). macOS also
-    // keeps a hidden, greyed Save in the title bar, so ask for the one on screen.
-    let accept = if cfg!(target_os = "macos") { "Save" } else { "Yes" };
+    // The accepting button: Save on every platform (the framework asks Save, Don't Save, Cancel). The title bar
+    // also keeps a hidden, greyed Save, so ask for the one on screen.
     let offered = h
-        .query_all_by_role_and_label(egui::accesskit::Role::Button, accept)
+        .query_all_by_role_and_label(egui::accesskit::Role::Button, "Save")
         .any(|n| !n.accesskit_node().is_hidden() && !n.accesskit_node().is_disabled());
-    assert!(offered, "{accept} again is offered");
+    assert!(offered, "Save again is offered");
+    let dont_save = h
+        .query_all_by_role_and_label(egui::accesskit::Role::Button, "Don't Save")
+        .any(|n| !n.accesskit_node().is_hidden() && !n.accesskit_node().is_disabled());
+    assert!(dont_save, "the prompt itself is up, not just the title bar's Save");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2404,8 +2489,7 @@ fn clicks_on_ribbon_and_status_bar_chrome_keep_typing_in_the_document() {
     let menu_open = |ctx: &egui::Context| craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Any);
     assert!(menu_open(&h.ctx), "the language menu opened");
     // Bare status bar: past the language item, and past the missing-fonts item after it when the
-    // document's fonts aren't installed (Aptos Display for Heading 1, on most machines without
-    // Office), however many there are.
+    // document's fonts aren't installed, however many there are.
     let right = h.query_by_label_contains(" not installed").map_or(lang.max.x, |n| n.rect().max.x);
     let elsewhere = egui::pos2(right + 40.0, lang.center().y);
     for pressed in [true, false] {
@@ -2433,6 +2517,43 @@ fn clicks_on_ribbon_and_status_bar_chrome_keep_typing_in_the_document() {
     h.step();
     assert!(!h.state().canvas.focused(&h.ctx), "the font size box keeps focus while edited");
     assert_eq!(body_text(h.state()), before, "typing went into the font size box, not the page");
+}
+
+/// #7757: Windows draws its system text I-beam in white over the app's surface, so the ribbon's font
+/// fields looked cursorless there. Like the page, the font size box must ask for craft's painted
+/// I-beam on a native Windows shell; other shells keep the system text cursor.
+#[test]
+fn the_ribbon_font_size_box_shows_a_painted_ibeam_on_windows() {
+    use craft::host::target::{Caps, Os, Runtime, ShellInfo};
+    use craft::ui::InstallSpec;
+    use egui::accesskit::Role;
+
+    let hover_font_size = |os: Os| {
+        let shell = ShellInfo::current().os(os).runtime(Runtime::Native).caps(Caps::native(os));
+        let spec = move || InstallSpec::new(shell, std::sync::Arc::new(craft::ui::testing::windows::NoWindows));
+        let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+        h.run_steps(4);
+        let size = h
+            .get_all_by_role(Role::TextInput)
+            .find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok()))
+            .expect("the font size box")
+            .rect();
+        h.hover_at(size.center());
+        h.step();
+        h.step();
+        h
+    };
+
+    let win = hover_font_size(Os::Windows);
+    assert!(win.output().platform_output.cursor_image.is_some(), "the font size box asks for the painted I-beam on Windows native");
+    assert_eq!(
+        craft::ui::runtime::cursor::current(&win.ctx),
+        Some(craft::behavior::cursor::Cursor::Painted(craft::behavior::cursor::PaintedCursor::IBeam)),
+        "the font size box asks for the painted I-beam"
+    );
+
+    let linux = hover_font_size(Os::Linux);
+    assert_eq!(linux.output().platform_output.cursor_icon, egui::CursorIcon::Text, "other shells keep the text cursor");
 }
 
 /// #1538: inserting WordArt leaves its text selected, so Delete erased only the text and the
@@ -3218,10 +3339,8 @@ fn autosave_is_blocked_with_a_reason_for_files_it_cannot_keep() {
     assert!(why.contains("notes.md") && why.contains(".docx"), "{why}");
     let err = a.run("file.autosave", json!({"value": true})).unwrap_err();
     assert_eq!(err, why, "scripts are told why");
-    assert!(a.run("file.autosave", json!({"value": false})).is_ok(), "turning it off always works");
-    a.autosave = true;
 
-    // Save As .docx (what the greyed switch offers) lifts the block.
+    // Without an explicit opt-out, saving a supported copy makes it eligible for AutoSave.
     let docx = dir.join("notes.docx");
     a.run("file.saveAs", json!({"path": docx.to_string_lossy()})).unwrap();
     assert_eq!(a.autosave_block(), None);
@@ -3231,6 +3350,18 @@ fn autosave_is_blocked_with_a_reason_for_files_it_cannot_keep() {
     assert!(!a.session.dirty, "AutoSave wrote the .docx");
     assert_eq!(a.run("file.autosave", json!({})).unwrap(), json!({"value": false}), "toggling turns it off");
     assert!(!a.autosaves());
+
+    // Turning it off while blocked is also a user choice. Save As lifts the format block,
+    // but it takes the document switch to enable AutoSave again.
+    let mut opted_out = app();
+    opted_out.run("file.open", json!({"path": md.to_string_lossy()})).unwrap();
+    assert_eq!(opted_out.run("file.autosave", json!({"value": false})).unwrap(), json!({"value": false}));
+    let copy = dir.join("opted-out.docx");
+    opted_out.run("file.saveAs", json!({"path": copy.to_string_lossy()})).unwrap();
+    assert_eq!(opted_out.autosave_block(), None);
+    assert!(!opted_out.autosaves(), "Save As must preserve the explicit opt-out");
+    opted_out.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(opted_out.autosaves(), "the document switch explicitly enables AutoSave");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3245,6 +3376,107 @@ fn autosave_is_unavailable_in_the_browser() {
     assert!(!a.autosaves());
     let err = a.run("file.autosave", json!({"value": true})).unwrap_err();
     assert!(err.contains("browser"), "{err}");
+}
+
+/// #3307: an opened file isn't rewritten until the user says so, but the switch says so
+/// without Save As: turning it on lets AutoSave write the file.
+#[test]
+fn turning_autosave_on_covers_a_file_only_opened_here() {
+    let dir = scratch("autosave-opened");
+    let path = dir.join("report.docx");
+    let mut a = typed();
+    a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    let mut b = app();
+    b.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(b.autosave_block(), Some(AutoSaveBlock::NotSavedHere));
+    assert_eq!(b.autosave_switch_block(), None, "the switch lifts it itself");
+    b.run("text.insert", json!({"text": "Opened "})).unwrap();
+    b.autosave_tick(monotonic_ms() + 10_000.0);
+    assert!(b.session.dirty, "opening alone never rewrites the file");
+    assert!(b.run("file.autosave", json!({"value": "false"})).is_err());
+    assert!(!b.autosaves(), "a value that isn't a bool grants nothing");
+    assert_eq!(b.run("file.autosave", json!({})).unwrap(), json!({"value": true}));
+    assert!(b.autosaves());
+    b.autosave_tick(monotonic_ms() + 20_000.0);
+    assert!(!b.session.dirty, "AutoSave wrote the opened file");
+    assert!(b.run("file.autosave", json!({"value": false})).is_ok());
+    assert!(!b.autosaves());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `file.open` with `data` only names the file: the switch mustn't let AutoSave write a file of
+/// that name, which may hold something else entirely.
+#[test]
+fn the_autosave_switch_refuses_a_document_opened_from_bytes() {
+    let dir = scratch("autosave-bytes");
+    let path = dir.join("other.docx");
+    let mut a = typed();
+    a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    let on_disk = std::fs::read(&path).unwrap();
+    let files = Arc::new(ScriptedFiles::new());
+    let mut b = app_with_files(files.clone());
+    let data = wordcraft_engine::cmd::insert::base64_encode(&on_disk);
+    b.execute("file.open", json!({"path": path.to_string_lossy(), "data": data})).unwrap();
+    assert_eq!(b.autosave_block(), Some(AutoSaveBlock::NotSavedHere));
+    assert_eq!(b.autosave_switch_block(), Some(AutoSaveBlock::NotSavedHere), "the switch shows the block");
+    assert!(b.run("file.autosave", json!({"value": true})).is_err());
+    b.status = None;
+    let err = b.run("file.autosave", json!({})).unwrap_err();
+    assert_eq!(status_text(&b), Some(err.as_str()), "the status bar says why");
+    b.run("text.insert", json!({"text": "Bytes "})).unwrap();
+    b.autosave_tick(monotonic_ms() + 10_000.0);
+    assert!(b.session.dirty);
+    assert_eq!(std::fs::read(&path).unwrap(), on_disk, "the named file is untouched");
+    // Open without a path only asks for the picker: it isn't a read of the shown file.
+    script_pick(&files, None);
+    b.run("file.open", json!({"path": null})).unwrap();
+    assert!(b.run("file.autosave", json!({"value": true})).is_err(), "the picker request grants nothing");
+    // A `data` that isn't a string is ignored and the file is read from disk.
+    let mut c = app();
+    c.run("file.open", json!({"path": path.to_string_lossy(), "data": null})).unwrap();
+    assert!(c.run("file.autosave", json!({"value": true})).is_ok(), "read from disk");
+    // Saving is still the way: then AutoSave covers the file.
+    b.run("file.save", json!({})).unwrap();
+    assert!(b.autosaves());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AutoSave turned off in one document stays off there when another document turns it on: the
+/// preference is shared, but a manual Save must keep the document's switch choice.
+#[test]
+fn manual_save_preserves_a_documents_autosave_opt_out() {
+    let dir = scratch("autosave-two");
+    let (first_path, second_path) = (dir.join("first.docx"), dir.join("second.docx"));
+    let mut c = typed();
+    c.run("file.save", json!({"path": second_path.to_string_lossy()})).unwrap();
+    let mut a = typed();
+    a.run("file.save", json!({"path": first_path.to_string_lossy()})).unwrap();
+    let first = a.session.document_id();
+    assert!(a.autosaves(), "saving normally enables the default");
+    a.run("file.autosave", json!({"value": false})).unwrap();
+    a.run("file.open", json!({"path": second_path.to_string_lossy()})).unwrap();
+    assert_ne!(a.session.document_id(), first, "the second file opens beside the first");
+    a.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(a.autosaves());
+    a.show_document(first).unwrap();
+    assert!(!a.autosaves(), "the first document's switch is still off");
+    a.run("text.insert", json!({"text": "Manual save. "})).unwrap();
+    a.run("file.save", json!({})).unwrap();
+    assert!(!a.session.dirty, "manual Save still writes");
+    assert!(!a.autosaves(), "manual Save must not turn the switch back on");
+    let saved = std::fs::read(&first_path).unwrap();
+    a.run("text.insert", json!({"text": "Later edit. "})).unwrap();
+    a.autosave_tick(monotonic_ms() + 10_000.0);
+    assert!(a.session.dirty);
+    assert_eq!(std::fs::read(&first_path).unwrap(), saved, "the later edit must not reach the file");
+    // Turned back on, it covers the file it was saved to without another manual save.
+    a.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(a.autosaves());
+    a.autosave_tick(monotonic_ms() + 20_000.0);
+    assert!(!a.session.dirty);
+    let reloaded = wordcraft_engine::io::open_path(&first_path).unwrap();
+    assert!(reloaded.plain_text(wordcraft_doc::StoryRef::Body).contains("Later edit."));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Cancelling the Open picker (Mod+O) left the document as it was but turned AutoSave off.
@@ -3415,6 +3647,32 @@ fn navigation_pane_visibility_survives_restart() {
     let mut old = app();
     old.apply_prefs(serde_json::from_str(r#"{"navTab": "headings"}"#).unwrap());
     assert!(!old.session.view.nav_pane, "no saved value: closed");
+}
+
+/// #8812: the Numerals choice (File › Options › Advanced) is the one in use at the next launch, a
+/// new or reopened document keeps it, and settings from before it was saved, or with junk in
+/// it, start at the default.
+#[test]
+fn numerals_choice_survives_restart() {
+    use wordcraft_layout::NumeralMode;
+    let mut first = app();
+    let default = first.session.view.numeral;
+    first.run("view.numeral", json!({"value": "hindi"})).unwrap();
+    assert_ne!(first.session.view.numeral, default);
+    let saved = serde_json::to_vec(&first.prefs()).unwrap();
+
+    let mut second = app();
+    second.apply_prefs(serde_json::from_slice(&saved).unwrap());
+    assert_eq!(second.session.view.numeral, NumeralMode::Hindi, "the choice is back");
+    second.run("file.new", json!({})).unwrap();
+    assert_eq!(second.session.view.numeral, NumeralMode::Hindi, "and a new document keeps it");
+
+    for old in [r#"{"navTab": "headings"}"#, r#"{"numerals": "roman", "navPane": true}"#, r#"{"numerals": 7, "navPane": true}"#] {
+        let mut app = app();
+        app.apply_prefs(serde_json::from_str(old).unwrap());
+        assert_eq!(app.session.view.numeral, default, "{old}");
+        assert_eq!(app.session.view.nav_pane, old.contains("navPane"), "the rest of {old} still loads");
+    }
 }
 
 /// The same across windows: Check spelling as you type turned off in a second window on a document
@@ -4059,6 +4317,156 @@ fn drawing_ink_keeps_the_view_where_it_is() {
     assert!(a.canvas.scroll_to_caret, "typing still brings the caret into view");
 }
 
+/// #10223: Undo for one ink stroke keeps the drawing in view, even when its
+/// anchor and the text caret live on different pages.
+#[test]
+fn undoing_a_pen_stroke_keeps_the_view_but_undoing_text_reveals_the_caret() {
+    let mut a = typed();
+    a.run("text.newParagraph", json!({})).unwrap();
+    a.run("insert.pageBreak", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Drawing page"})).unwrap();
+    a.run("caret.set", json!({"pos": {"story": "body", "path": [0], "off": 1}})).unwrap();
+    let caret = a.session.sel.clone();
+    for y in [300, 400] {
+        a.run("draw.stroke", json!({"page": 1, "points": [[100, y], [200, y + 20]], "tool": "pen"})).unwrap();
+    }
+    let objects = |a: &WordApp| a.session.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.objects.len()).sum::<usize>();
+    assert_eq!(objects(&a), 2);
+    a.canvas.scroll_to_caret = false;
+    a.run("edit.undo", json!({})).unwrap();
+    assert_eq!(objects(&a), 1, "one Undo removes exactly one stroke");
+    assert_eq!(a.session.sel, caret);
+    assert!(!a.canvas.scroll_to_caret, "stroke Undo must not reveal the off-page text caret");
+
+    let before = body_text(&a);
+    a.run("text.insert", json!({"text": "x"})).unwrap();
+    assert_ne!(body_text(&a), before);
+    a.canvas.scroll_to_caret = false;
+    a.run("edit.undo", json!({})).unwrap();
+    assert_eq!(body_text(&a), before);
+    assert_eq!(objects(&a), 1);
+    assert!(a.canvas.scroll_to_caret, "ordinary text Undo still requests caret reveal");
+
+    a.canvas.scroll_to_caret = false;
+    a.run("edit.redo", json!({})).unwrap();
+    assert_ne!(body_text(&a), before);
+    assert_eq!(objects(&a), 1);
+    assert!(a.canvas.scroll_to_caret, "ordinary text Redo still requests caret reveal");
+    a.run("edit.undo", json!({})).unwrap();
+
+    // The first stroke is still the newest edit. Clicking into page two moves the
+    // selection without adding a history step, so Undo restores the page-one caret.
+    let depth = a.session.undo_depth();
+    a.run("caret.set", json!({"page": 1, "x": 95, "y": 83})).unwrap();
+    let page = a.session.layout().caret_on(&a.session.sel.focus, a.session.page_hint).unwrap().page;
+    assert_eq!(page, 1);
+    assert_ne!(a.session.sel, caret);
+    assert_eq!(a.session.undo_depth(), depth);
+    a.canvas.scroll_to_caret = false;
+    a.run("edit.undo", json!({})).unwrap();
+    assert_eq!(objects(&a), 0, "Undo removes the remaining stroke");
+    assert_eq!(a.session.sel, caret);
+    let page = a.session.layout().caret_on(&a.session.sel.focus, a.session.page_hint).unwrap().page;
+    assert_eq!(page, 0);
+    assert!(a.canvas.scroll_to_caret, "stroke Undo must reveal a restored caret that moved");
+
+    let before = body_text(&a);
+    a.run("text.insert", json!({"text": "x"})).unwrap();
+    a.run("draw.stroke", json!({"page": 1, "points": [[100, 300], [200, 320]], "tool": "pen"})).unwrap();
+    assert_eq!(objects(&a), 1);
+    a.canvas.scroll_to_caret = false;
+    let result = a.run("edit.undoTo", json!({"count": 2})).unwrap();
+    assert_eq!(result["undone"], 2);
+    assert_eq!(objects(&a), 0);
+    assert_eq!(body_text(&a), before);
+    assert_eq!(a.session.sel, caret);
+    assert!(a.canvas.scroll_to_caret, "a mixed Undo-list action still requests caret reveal");
+}
+
+/// A float anchored on page one shifts the caret's byte offset on page two when both
+/// pages share a paragraph. History follows the caret only when its text position changes.
+#[test]
+fn single_stroke_history_compares_caret_positions_across_a_shared_paragraph() {
+    use egui::{Event, Key, Modifiers, PointerButton, vec2};
+    use wordcraft_doc::para::OBJ;
+
+    for move_caret in [false, true] {
+        let mut a = app();
+        a.ui.animations = crate::theme::Animations::Off;
+        a.run("text.insert", json!({"text": "First page"})).unwrap();
+        a.run("layout.break", json!({"kind": "page"})).unwrap();
+        a.run("text.insert", json!({"text": "The same paragraph ends here"})).unwrap();
+        assert_eq!(a.session.doc.body.len(), 1);
+        let saved = a.session.sel.clone();
+        assert_eq!(a.session.layout().caret(&saved.focus).unwrap().page, 1);
+        a.run("draw.pen", json!({})).unwrap();
+
+        let mut h = crate::test_harness::builder().with_size(vec2(1100.0, 750.0)).build_eframe(|_| a);
+        h.run_steps(6);
+        let ctx = h.ctx.clone();
+        h.state_mut().canvas.focus_page(&ctx);
+        h.state_mut().canvas.view.offset.1 = 0.0;
+        h.run_steps(6);
+
+        let start = canvas::page_to_screen(h.state_mut(), 0, 120.0, 255.0).unwrap();
+        let end = start + vec2(100.0, 20.0);
+        assert!(h.state().canvas.canvas_rect().unwrap().contains(end));
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.event(Event::PointerMoved(start));
+        h.step();
+        h.event(button(start, true));
+        h.step();
+        h.event(Event::PointerMoved(end));
+        h.step();
+        h.event(button(end, false));
+        h.run_steps(6);
+
+        let shifted = h.state().session.sel.focus.clone();
+        assert_eq!(shifted.path, saved.focus.path);
+        assert_eq!(shifted.off, saved.focus.off + OBJ.len_utf8());
+        assert_eq!(h.state_mut().session.layout().caret(&shifted).unwrap().page, 1);
+        assert_eq!(h.state().session.doc.para_at(&shifted).unwrap().objects.len(), 1);
+
+        if move_caret {
+            // This byte offset equals the old offset, but points to earlier text
+            // in the document that still has the stroke object.
+            h.state_mut().run("caret.set", json!({"pos": saved.focus})).unwrap();
+            assert_eq!(h.state().session.sel, saved);
+            assert_eq!(h.state_mut().session.layout().caret(&saved.focus).unwrap().page, 1);
+            h.run_steps(6);
+            h.state_mut().canvas.view.offset.1 = 0.0;
+            h.run_steps(6);
+        }
+
+        let redo_selection = h.state().session.sel.clone();
+        for (id, params, selection, objects) in
+            [("edit.undo", json!({}), &saved, 0), ("edit.redo", json!({}), &redo_selection, 1), ("edit.undoTo", json!({"count": 1}), &saved, 0)]
+        {
+            h.state_mut().canvas.view.offset.1 = 0.0;
+            h.run_steps(6);
+            let before = h.state().canvas.view.offset.1;
+            assert!(before.abs() < 1.0, "{id}: the viewport starts on page one");
+            if id == "edit.undo" {
+                press(&mut h, Key::Z, Modifiers::COMMAND);
+            } else {
+                let result = h.state_mut().run(id, params).unwrap();
+                if id == "edit.undoTo" {
+                    assert_eq!(result["undone"], 1);
+                }
+            }
+            h.run_steps(8);
+            assert_eq!(&h.state().session.sel, selection, "{id}: restores the stored selection");
+            assert_eq!(h.state().session.doc.para_at(&selection.focus).unwrap().objects.len(), objects, "{id}: exactly one stroke changes");
+            let scroll = h.state().canvas.view.offset.1 - before;
+            if move_caret {
+                assert!(scroll > 100.0, "{id}: reveal the restored caret after a real move: {scroll}");
+            } else {
+                assert!(scroll.abs() < 1.0, "{id}: stay on the drawing despite the changed offset: {scroll}");
+            }
+        }
+    }
+}
+
 /// #3864: Save (Ctrl+S, the Save button) jumped the view back to the caret, pages away from
 /// where the user was reading. Saving, exporting, printing and the document's properties move
 /// neither the caret nor the text, so the view stays, as in Word; opening another document
@@ -4204,6 +4612,32 @@ fn shift_f10_opens_the_context_menu_at_the_caret() {
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire");
 }
 
+#[test]
+fn context_menu_wrap_text_submenu_returns_focus_to_page() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+    for _ in 0..6 {
+        h.step();
+    }
+    h.state_mut().run("insert.shape", json!({"shape": "rect"})).unwrap();
+    h.step();
+    h.state_mut().run("ui.contextMenu", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert!(h.state().canvas.context_menu_open, "context menu opened");
+
+    h.get_by_role_and_label(Role::MenuItem, "Wrap Text").hover();
+    h.step();
+    h.step();
+    h.get_by_role_and_label(Role::MenuItemRadio, "Square").click();
+    h.step();
+    h.step();
+
+    let ctx = h.ctx.clone();
+    assert!(h.state().canvas.focused(&ctx), "page regains keyboard focus after Wrap Text submenu action");
+}
+
 /// #7673: with nothing selected the text menu greys Cut and Copy, as production did; a selection enables them.
 #[test]
 fn the_context_menu_greys_cut_and_copy_without_a_selection() {
@@ -4235,7 +4669,7 @@ fn a_drop_before_font_warm_up_is_not_lost() {
     let mut app = app();
     let path = std::env::temp_dir().join(format!("wordcraft-drop-warmup-{}.txt", std::process::id()));
     std::fs::write(&path, b"dropped text").expect("write the dropped document");
-    drop_files(&mut app, vec![DroppedFile { path: Some(path.clone()), name: "warmup.txt".into(), bytes: None }]);
+    drop_files(&mut app, vec![DroppedFile { path: Some(path.clone()), name: "warmup.txt".into(), bytes: None, handle: None }]);
     let mut h = harness(app);
     h.run_steps(4);
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).trim_end_matches(['\r', '\n']), "dropped text");
@@ -4251,7 +4685,7 @@ fn a_drop_behind_a_modal_dialog_does_nothing() {
     app.run("ui.dialog", json!({"name": "font"})).unwrap();
     let path = std::env::temp_dir().join(format!("wordcraft-drop-modal-{}.txt", std::process::id()));
     std::fs::write(&path, b"dropped text").expect("write the dropped document");
-    drop_files(&mut app, vec![DroppedFile { path: Some(path.clone()), name: "modal.txt".into(), bytes: None }]);
+    drop_files(&mut app, vec![DroppedFile { path: Some(path.clone()), name: "modal.txt".into(), bytes: None, handle: None }]);
     let mut h = harness(app);
     h.run_steps(4);
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "", "nothing opened behind the dialog");
@@ -4407,4 +4841,239 @@ fn touchpad_and_mouse_scroll_speed_scaling_and_preferences() {
     restored.apply_prefs(a.prefs());
     assert_eq!(restored.ui.touchpad_scroll_speed, ScrollSpeed::Fast);
     assert_eq!(restored.ui.scroll_speed, ScrollSpeed::Fast);
+}
+
+/// #5580: selecting font or font size from the ribbon returns keyboard focus to the document
+/// and preserves pending formatting for immediate typing.
+#[test]
+fn ribbon_font_and_size_return_focus_and_preserve_typing_font() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, Queryable};
+
+    let mut a = typed();
+    a.run("format.font", json!({"name": "Recent Font Alpha"})).unwrap();
+    a.run("format.font", json!({"name": "Recent Font Beta"})).unwrap();
+    let end = a.session.doc.end_of(wordcraft_doc::StoryRef::Body);
+    a.run("caret.set", json!({"pos": end})).unwrap();
+
+    let catalog = craft::font_manager::Catalog::global();
+    catalog.scan_in_background();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !catalog.is_ready() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(catalog.is_ready(), "font catalog finished scanning");
+
+    let mut h = harness(a);
+    h.run_steps(6);
+
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+
+    // Pick "Recent Font Alpha" from the font combo via the ribbon UI
+    h.get(By::new().role(Role::TextInput).value("Recent Font Beta")).focus();
+    h.step();
+    assert!(!h.state().canvas.focused(&h.ctx), "the font box took keyboard focus");
+
+    h.event(key(egui::Key::A, egui::Modifiers::COMMAND));
+    h.step();
+    h.event(egui::Event::Text("Recent Font Alpha".into()));
+    h.step();
+    h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.run_steps(3);
+
+    // Font combo in home.rs dispatched through run_from_ribbon:
+    assert!(h.state().canvas.focused(&h.ctx), "picking a font from the ribbon returns focus to the document");
+    assert_eq!(h.state().session.pending.as_ref().and_then(|p| p.font.as_deref()), Some("Recent Font Alpha"));
+
+    // Pick a new size from the size combo via the ribbon UI
+    let size = h
+        .state_mut()
+        .session
+        .run("format.state", &json!({}))
+        .unwrap()
+        .get("size")
+        .and_then(Value::as_f64)
+        .map(|s| if s.fract() == 0.0 { format!("{s:.0}") } else { format!("{s}") })
+        .expect("format.state reports a size");
+    h.get(By::new().role(Role::TextInput).value(&size)).focus();
+    h.step();
+    assert!(!h.state().canvas.focused(&h.ctx), "the font size box took keyboard focus");
+
+    h.event(key(egui::Key::A, egui::Modifiers::COMMAND));
+    h.step();
+    h.event(egui::Event::Text("18".into()));
+    h.step();
+    h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.run_steps(3);
+
+    assert!(h.state().canvas.focused(&h.ctx), "committing font size returns focus to the document");
+    assert_eq!(h.state().session.pending.as_ref().and_then(|p| p.size), Some(18.0));
+
+    // Clicking where the caret already rests keeps pending font and size (#5580)
+    let before_pos = h.state().session.sel.focus.clone();
+    let (caret_pos, height) = canvas::caret_screen(h.state_mut()).expect("caret is on screen");
+    let at = caret_pos + egui::vec2(0.0, height / 2.0);
+    h.event(egui::Event::PointerMoved(at));
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(3);
+
+    assert_eq!(h.state().session.sel.focus, before_pos, "caret remains in place after click");
+    assert_eq!(h.state().session.pending.as_ref().and_then(|p| p.font.as_deref()), Some("Recent Font Alpha"));
+    assert_eq!(h.state().session.pending.as_ref().and_then(|p| p.size), Some(18.0));
+
+    // Typing immediately inherits both font and size across the whole inserted run
+    h.state_mut().run("text.insert", json!({"text": " extra"})).unwrap();
+    let p = h.state().session.doc.para_at(&wordcraft_doc::Pos::body(0, 0)).unwrap();
+    let base_len = UNSAVED.len();
+    for i in base_len..p.len() {
+        assert_eq!(p.props_of_char(i).font.as_deref(), Some("Recent Font Alpha"), "char at {i} has font");
+        assert_eq!(p.props_of_char(i).size, Some(18.0), "char at {i} has size");
+    }
+}
+
+/// Stepping Font Size or Font in the ribbon with arrow keys or mouse wheel updates formatting
+/// across repeated steps without returning focus to the page until committed with Enter or picked.
+#[test]
+fn ribbon_font_and_size_stepping_keeps_focus_until_committed() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, Queryable};
+
+    let mut a = typed();
+    a.run("format.font", json!({"name": "Recent Font Alpha"})).unwrap();
+    a.run("format.font", json!({"name": "Recent Font Beta"})).unwrap();
+    let end = a.session.doc.end_of(wordcraft_doc::StoryRef::Body);
+    a.run("caret.set", json!({"pos": end})).unwrap();
+
+    let catalog = craft::font_manager::Catalog::global();
+    catalog.scan_in_background();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !catalog.is_ready() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(catalog.is_ready(), "font catalog finished scanning");
+
+    let mut h = harness(a);
+    h.run_steps(6);
+
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let fmt_size = |s: f64| if s.fract() == 0.0 { format!("{s:.0}") } else { format!("{s}") };
+    let current_size = |h: &mut egui_kittest::Harness<'static, WordApp>| {
+        h.state_mut().session.run("format.state", &json!({})).unwrap().get("size").and_then(Value::as_f64).expect("format.state reports a size")
+    };
+    let current_font = |h: &mut egui_kittest::Harness<'static, WordApp>| {
+        h.state_mut()
+            .session
+            .run("format.state", &json!({}))
+            .unwrap()
+            .get("font")
+            .and_then(Value::as_str)
+            .expect("format.state reports a font")
+            .to_owned()
+    };
+
+    // 1. Font Size: repeated Down arrows step size while keeping focus in the box
+    let initial_size = current_size(&mut h);
+    let initial_text = fmt_size(initial_size);
+    let size_node = h.get(By::new().role(Role::TextInput).value(initial_text.as_str()));
+    let size_center = size_node.rect().center();
+    size_node.focus();
+    h.step();
+    assert!(!h.state().canvas.focused(&h.ctx), "font size box took keyboard focus");
+
+    h.event(key(egui::Key::ArrowDown, egui::Modifiers::NONE));
+    h.run_steps(3);
+    let step1 = current_size(&mut h);
+    assert_ne!(step1, initial_size, "first Down arrow stepped font size");
+    assert!(!h.state().canvas.focused(&h.ctx), "first Down arrow keeps focus in font size box");
+
+    h.event(key(egui::Key::ArrowDown, egui::Modifiers::NONE));
+    h.run_steps(3);
+    let step2 = current_size(&mut h);
+    assert_ne!(step2, step1, "second Down arrow continues stepping font size");
+    assert!(!h.state().canvas.focused(&h.ctx), "second Down arrow keeps focus in font size box");
+
+    // 2. Font Size: mouse wheel over the box continues stepping without returning focus to page
+    let wheel = || egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    h.event(egui::Event::PointerMoved(size_center));
+    h.step();
+    h.event(wheel());
+    h.run_steps(3);
+    let step3 = current_size(&mut h);
+    assert_ne!(step3, step2, "wheel notch stepped font size");
+    assert!(!h.state().canvas.focused(&h.ctx), "wheel step keeps focus in font size box");
+
+    // Enter commits focus back to the document even after stepping
+    h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.run_steps(3);
+    assert!(h.state().canvas.focused(&h.ctx), "Enter in font size box returns focus to the document");
+
+    // 3. Font Size: Tab blur after editing moves focus onward rather than stealing it to page
+    h.get(By::new().role(Role::TextInput).value(&fmt_size(step3))).focus();
+    h.step();
+    h.event(key(egui::Key::A, egui::Modifiers::COMMAND));
+    h.step();
+    h.event(egui::Event::Text("15".into()));
+    h.step();
+    h.event(key(egui::Key::Tab, egui::Modifiers::NONE));
+    h.run_steps(3);
+    assert_eq!(current_size(&mut h), 15.0, "Tab blur commits typed font size");
+    assert!(!h.state().canvas.focused(&h.ctx), "Tab from font size box must not steal focus back to document");
+
+    // 4. Font Size: picking from the dropdown returns focus to the document
+    h.get(By::new().role(Role::TextInput).value("15")).focus();
+    h.step();
+    h.event(key(egui::Key::ArrowDown, egui::Modifiers::ALT));
+    h.run_steps(4);
+    h.get_by_label("24").click();
+    h.run_steps(4);
+    assert_eq!(current_size(&mut h), 24.0, "dropdown pick applies selected font size");
+    assert!(h.state().canvas.focused(&h.ctx), "picking a size from dropdown returns focus to the document");
+
+    // 5. Font box: arrow stepping keeps focus in Font box until Enter
+    let initial_font = current_font(&mut h);
+    h.get(By::new().role(Role::TextInput).value(&initial_font)).focus();
+    h.step();
+    assert!(!h.state().canvas.focused(&h.ctx), "font box took keyboard focus");
+
+    h.event(key(egui::Key::ArrowUp, egui::Modifiers::NONE));
+    h.run_steps(3);
+    let font1 = current_font(&mut h);
+    assert_ne!(font1, initial_font, "first arrow key stepped font");
+    assert!(!h.state().canvas.focused(&h.ctx), "arrow step keeps focus in font box");
+
+    h.event(key(egui::Key::Enter, egui::Modifiers::NONE));
+    h.run_steps(3);
+    assert!(h.state().canvas.focused(&h.ctx), "Enter in font box returns focus to the document");
+}
+
+/// #7069: AutoSave doesn't write over a file another program changed after it was saved here: it
+/// says so in the status bar and stops until the user saves.
+#[test]
+fn autosave_leaves_a_file_another_program_changed() {
+    let dir = scratch("autosave-theirs");
+    let path = dir.join("shared.docx");
+    let mut a = typed();
+    a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    assert!(a.autosaves());
+    let theirs = wordcraft_engine::io::save_bytes("shared.docx", &wordcraft_doc::Document::from_text("Theirs")).unwrap();
+    std::fs::write(&path, &theirs).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    a.run("text.insert", json!({"text": "More "})).unwrap();
+    a.status = None;
+    a.autosave_tick(monotonic_ms() + 10_000.0);
+    assert_eq!(std::fs::read(&path).unwrap(), theirs, "their changes stay");
+    let msg = status_text(&a).unwrap_or_default().to_string();
+    assert!(msg.contains("AutoSave") && msg.contains("shared.docx"), "{msg:?}");
+    assert!(!a.autosaves(), "AutoSave stops for the file");
+    assert!(a.session.dirty);
+    let _ = std::fs::remove_dir_all(&dir);
 }
