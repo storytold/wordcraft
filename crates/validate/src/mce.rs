@@ -471,11 +471,32 @@ impl<'a> MceProjector<'a> {
 
     /// Construct a projector over decoded XML `text` with explicit raw-event and nesting-depth bounds.
     pub(crate) fn with_limits(text: &'a str, max_events: usize, max_depth: usize) -> Self {
-        Self::from_reader(XmlReader::new(text), max_events, max_depth)
+        Self::from_empty_scope_reader(XmlReader::new(text), max_events, max_depth)
     }
 
     /// Construct a projector wrapping an existing [`XmlReader`] with explicit raw-event and depth bounds.
-    pub(crate) fn from_reader(mut reader: XmlReader<'a>, max_events: usize, max_depth: usize) -> Self {
+    ///
+    /// Fails closed with [`std::io::ErrorKind::InvalidInput`] if `reader` is positioned inside an
+    /// open element (after flushing any deferred scope pop from an already-closed element). Only
+    /// at element depth 0 is the active ancestor MCE scope (`mc:Ignorable`, `mc:ProcessContent`,
+    /// `mc:AlternateContent` branch state, and skipped-subtree nesting) provably empty; adopting
+    /// inside an open ancestor would discard that ancestor's MCE state and make projection depend
+    /// on the adoption point.
+    pub(crate) fn from_reader(mut reader: XmlReader<'a>, max_events: usize, max_depth: usize) -> quick_xml::Result<Self> {
+        // Flush any deferred scope pop from an already-closed Event::Empty / Event::End read
+        // before adoption so resolver_level() equals the true count of open ancestor elements.
+        let _ = reader.apply_event(&Event::Eof);
+        if reader.resolver_level() > 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot adopt XmlReader inside an open element: active ancestor MCE scope is unavailable",
+            )
+            .into());
+        }
+        Ok(Self::from_empty_scope_reader(reader, max_events, max_depth))
+    }
+
+    fn from_empty_scope_reader(reader: XmlReader<'a>, max_events: usize, max_depth: usize) -> Self {
         observation_contract! {
             rules: "-";
             collections: "type.Vec*5";
@@ -485,18 +506,13 @@ impl<'a> MceProjector<'a> {
             package_loss: "independent";
         }
 
-        // Flush any deferred scope pop from an already-closed Event::Empty / Event::End read
-        // before adoption so resolver_level() equals the true count of open ancestor elements.
-        let _ = reader.apply_event(&Event::Eof);
-        let open_depth = usize::from(reader.resolver_level());
-
         Self {
             reader,
             max_events,
             max_depth,
             raw_events: 0,
             buffered: VecDeque::new(),
-            open_depth,
+            open_depth: 0,
             skip_depth: 0,
             frames: Vec::new(),
             alt_stack: Vec::new(),
@@ -523,8 +539,7 @@ impl<'a> MceProjector<'a> {
         self.raw_events
     }
 
-    /// Current raw open-element nesting depth, including ancestors already open when
-    /// constructed via [`Self::from_reader`] (0 at EOF for balanced XML).
+    /// Current raw open-element nesting depth (0 at EOF for balanced XML).
     pub(crate) fn depth(&self) -> usize {
         self.open_depth
     }
