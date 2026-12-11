@@ -1287,6 +1287,46 @@ fn numbered_ref_with_t_switch_updates_and_suppresses_non_numbers() {
     }
 }
 
+/// `\t` suppression searches each label part for the formatted values as that label itself
+/// renders them: legal numbering (every level in decimal) follows the `legal` flag of the
+/// level whose template the label is, so an ancestor part and the own part can render the same
+/// counter differently (`Chapter 1.` with `(a)`, or `Chapter a.` with `(1)`). Suppressing a
+/// part with the other part's rendering would find no number in it and keep its whole label
+/// (`Chapter 1(a)` / `Chapter a(1)`).
+#[test]
+fn ref_t_suppression_uses_each_labels_own_legal_rendering() {
+    use std::sync::Arc;
+    use wordcraft_doc::numbering::Level;
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::section::NumFormat;
+    use wordcraft_doc::{Document, ListKind};
+
+    // (ancestor level legal, own level legal, `\n\t` result, `\w\t` result)
+    for (ancestor_legal, own_legal, plain, full) in [(true, false, "(a)", "1(a)"), (false, true, "(1)", "a(1)")] {
+        let mut doc = Document::from_text("Parent\nTarget\nRefs ");
+        let numbering = Arc::make_mut(&mut doc.numbering);
+        let num = numbering.add_list(ListKind::Numbered);
+        numbering.nums[0].level_overrides = vec![
+            (0, Level { format: NumFormat::LowerLetter, text: "Chapter %1.".into(), legal: ancestor_legal, ..Default::default() }),
+            (1, Level { format: NumFormat::LowerLetter, text: "(%2)".into(), legal: own_legal, ..Default::default() }),
+        ];
+        for level in 0..=1u8 {
+            doc.para_mut(StoryRef::Body, &Path::top(usize::from(level))).unwrap().props.numbering = Some(NumRef { num, level });
+        }
+        let mut s = Session::new(doc);
+        s.run("select.text", &json!({"text": "Target"})).unwrap();
+        s.run("insert.bookmark", &json!({"name": "Mark"})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        for instr in [r"REF Mark \n \t", r"REF Mark \w \t"] {
+            s.run("insert.field", &json!({"instr": instr})).unwrap();
+            s.run("text.insert", &json!({"text": " "})).unwrap();
+        }
+        let refs = stale_last_paragraph(&mut s, "stale");
+        update_fields(&mut s).unwrap();
+        assert_eq!(results_in(&s.doc, &refs), [plain, full], "ancestor legal {ancestor_legal}, own legal {own_legal}");
+    }
+}
+
 /// A REF showing the bookmarked paragraph's number (`\r`, `\n`, `\w`), which output doesn't
 /// compute, keeps its stored number when printed or exported rather than show the paragraph's
 /// text; a plain REF to the same bookmark is filled in.

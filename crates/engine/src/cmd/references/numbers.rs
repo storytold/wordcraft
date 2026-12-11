@@ -112,16 +112,20 @@ fn ref_part(label: &str) -> &str {
 }
 
 /// `\t` on one label part: the label without the text around its numbers, with the semantics of
-/// layout's STYLEREF suppression (`wordcraft_layout::styleref::suppress`): each word keeps the
-/// span holding a shown level's formatted value, with the delimiters around it (`Chapter 2.` →
-/// `2`, `(iv)` stays). A part whose level has no number of its own (`none`) and shows none is
-/// left with nothing; any other part that shows none recognisably keeps its whole label. The
-/// span logic is replicated here, against the per-part formatted values captured in
+/// layout's STYLEREF suppression (`wordcraft_layout::styleref::suppress`): each part keeps the
+/// spans holding a shown level's formatted value, with the delimiters around them (`Chapter 2.`
+/// → `2`, `(iv)` stays). A complete formatted value is matched against the whole label first
+/// ([`whole_spans`]), because a value can itself hold spaces (`one hundred one` in cardinal
+/// text), which per-word matching could never find; the per-word matching is the fallback when
+/// no complete value matches. A part whose level has no number of its own (`none`) and shows
+/// none is left with nothing; any other part that shows none recognisably keeps its whole label.
+/// The span logic is replicated here, against the per-part formatted values captured in
 /// [`para_numbers`], because a REF suppresses several label parts, each in its own template and
 /// legal context, where STYLEREF suppresses one paragraph's label in its own.
 fn suppressed_part(t: &ParaNumber, k: usize, label: &str) -> String {
     let numbers = t.label_numbers.get(k).map(Vec::as_slice).unwrap_or(&[]);
-    let kept: Vec<&str> = label.split_whitespace().filter_map(|w| number_span(w, numbers)).collect();
+    let whole: Vec<&str> = whole_spans(label, numbers).into_iter().filter_map(|(a, b)| label.get(a..b)).collect();
+    let kept: Vec<&str> = if whole.is_empty() { label.split_whitespace().filter_map(|w| number_span(w, numbers)).collect() } else { whole };
     let none = !t.has_number.get(k).copied().unwrap_or(false);
     let s = match kept.is_empty() {
         true if none => String::new(),
@@ -129,6 +133,49 @@ fn suppressed_part(t: &ParaNumber, k: usize, label: &str) -> String {
         false => kept.join(" "),
     };
     s.trim_end_matches('.').trim_end().to_string()
+}
+
+/// The spans of `label` holding a complete formatted value, delimiters around each included
+/// (`(3)`, `1.1`, `2.`, `(one hundred one)`): values are tried longest first, so a shorter
+/// value inside a longer one's span does not also count, and an alphabetic value counts only
+/// standing apart from other letters, as in [`number_span`]. Delimiter expansion stops at
+/// whitespace, so a span never swallows the separator before the next word. Adjacent or
+/// overlapping spans merge (`1` and `2` in `1.2` → `1.2`).
+fn whole_spans(label: &str, numbers: &[(usize, String)]) -> Vec<(usize, usize)> {
+    let alpha = |c: Option<char>| c.is_some_and(char::is_alphabetic);
+    let delimiter = |c: char| !c.is_alphanumeric() && !c.is_whitespace();
+    let mut values: Vec<&str> = numbers.iter().map(|(_, v)| v.as_str()).filter(|v| !v.is_empty()).collect();
+    values.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for v in values {
+        let letters = v.chars().any(char::is_alphabetic);
+        for (i, _) in label.match_indices(v) {
+            let end = i.saturating_add(v.len());
+            let before = label.get(..i).and_then(|s| s.chars().next_back());
+            let after = label.get(end..).and_then(|s| s.chars().next());
+            if letters && (alpha(before) || alpha(after)) {
+                continue;
+            }
+            if spans.iter().any(|&(a, b)| i < b && a < end) {
+                continue;
+            }
+            spans.push((i, end));
+        }
+    }
+    spans.sort_unstable();
+    let expanded = spans.into_iter().map(|(a, b)| {
+        let lead = label.get(..a).map_or(0, |s| s.chars().rev().take_while(|&c| delimiter(c)).map(char::len_utf8).sum());
+        let trail = label.get(b..).map_or(0, |s| s.chars().take_while(|&c| delimiter(c)).map(char::len_utf8).sum());
+        (a.saturating_sub(lead), b.saturating_add(trail))
+    });
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in expanded {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    merged
 }
 
 /// The part of `word` that holds a shown level's formatted value, with the delimiters around it
@@ -247,5 +294,14 @@ mod tests {
         assert_eq!(suppressed("1.2", &[(0, "1"), (1, "2")], true), "1.2");
         assert_eq!(suppressed("Appendix", &[], true), "Appendix", "kept whole when the level has a number");
         assert_eq!(suppressed("Note", &[], false), "", "a none level's label");
+        // A formatted value holding spaces (cardinal text) matches the whole label, not per word.
+        assert_eq!(suppressed("Chapter one hundred one", &[(0, "one hundred one")], true), "one hundred one");
+        assert_eq!(suppressed("(one hundred one)", &[(0, "one hundred one")], true), "(one hundred one)", "delimiters stay");
+        assert_eq!(
+            suppressed("Chapter one hundred one", &[(0, "one"), (1, "one hundred one")], true),
+            "one hundred one",
+            "the longest complete value wins over the ones inside it"
+        );
+        assert_eq!(suppressed("Chapter 2.", &[(0, "one hundred one")], true), "Chapter 2", "no complete value matching keeps the whole label");
     }
 }
