@@ -1418,3 +1418,15 @@ fn odt_list_item_later_paragraphs_stay_in_the_item() {
     assert!(one < still && still < two, "{html}");
     assert!(html[one..still].matches("</li>").count() == 0, "later paragraph left item 1: {html}");
 }
+
+/// #1938: rows without their `<table>` (a partial table copy) read as a table; a lone cell and a
+/// page that has its own table are left as they were.
+#[test]
+fn html_rows_without_a_table_read_as_a_table() {
+    let tables = |h: &str| crate::html::import(h).unwrap().body.iter().filter(|b| b.as_table().is_some()).count();
+    let rows = "<tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr>";
+    assert_eq!(tables(rows), 1);
+    assert_eq!(tables(&format!("<p>x</p><TBODY>{rows}</TBODY><p>y</p>")), 1);
+    assert_eq!(tables(&format!("<table>{rows}</table>")), 1);
+    assert_eq!(tables("<td>a</td><td>b</td>"), 0);
+}
