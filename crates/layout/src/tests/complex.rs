@@ -167,6 +167,57 @@ fn a_missing_thai_font_draws_the_whole_run_in_one_thai_face() {
     }
 }
 
+/// Body paragraph 0 of `text` at 16 pt, its run set in `font` whose font table alternate
+/// (`w:altName`) is `alt`, and the face of every cluster: (cluster start, face).
+fn cluster_faces_with_alternate(text: &str, font: &str, alt: &str) -> Vec<(usize, wordcraft_fonts::FaceRef)> {
+    let mut d = Document::from_text(text);
+    d.settings.font_alt_names = vec![(font.into(), alt.into())];
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.runs[0].props.font = Some(font.into());
+    p.runs[0].props.size = Some(16.0);
+    let l = lay(&d);
+    let pl = para_layout(&l, 0);
+    pl.clusters.iter().map(|c| (c.start, pl.styles[c.style as usize].face)).collect()
+}
+
+#[test]
+fn a_missing_thai_font_with_a_latin_alternate_still_draws_the_run_in_one_face() {
+    if !thai_font_installed() {
+        eprintln!("skipped: no Thai font installed");
+        return;
+    }
+    // #2702 draws a missing font in its font table alternate. When the font is Thai and the
+    // installed alternate has no Thai letters, the run still takes one face for its Thai and
+    // Latin text (#1549), not the alternate for the Latin and per-letter fallback for the Thai.
+    let alt = "Source Sans 3";
+    let alt_face = wordcraft_fonts::word::resolve(alt, false, false).face;
+    assert!(!alt_face.covers('\u{0E19}'), "{} has no Thai, so the run must move", alt_face.family);
+    let db = wordcraft_fonts::FontDb::global();
+    // One face for the run needs a Thai font with Latin letters and digits too.
+    let thai_latin = thai_latin_font_installed();
+    if !thai_latin {
+        eprintln!("skipped the one-face cases: no Thai font with Latin letters installed");
+    }
+    for font in ["TH Sarabun New", "Angsana New"] {
+        if !thai_latin || db.has_family(font) {
+            continue;
+        }
+        let faces = cluster_faces_with_alternate(THAI_RUN, font, alt);
+        let first = faces[0].1;
+        let names: Vec<&str> = faces.iter().map(|(_, f)| f.family.as_str()).collect();
+        assert!(faces.iter().all(|(_, f)| f.id() == first.id()), "{font} (alternate {alt}): one face for the run, not {names:?}");
+        assert!(first.covers('\u{0E19}') && first.covers('D') && first.covers('1') && first.covers('\u{0E3F}'), "{font} → {}", first.family);
+        // A Latin-only run in the same font is drawn in the alternate, as #2702 has it.
+        let latin = cluster_faces_with_alternate("Lanterns 1,250", font, alt);
+        assert!(latin.iter().all(|(_, f)| f.id() == alt_face.id()), "{font}: Latin text in {alt}");
+    }
+    // A missing Latin font with the same alternate isn't Thai: its Latin text stays in the
+    // alternate and only the Thai letters fall back.
+    let faces = cluster_faces_with_alternate("Hello \u{0E2A}\u{0E27}\u{0E31}\u{0E2A}\u{0E14}\u{0E35}", "No Such Latin Font 2702", alt);
+    assert!(faces.iter().filter(|(at, _)| *at < 5).all(|(_, f)| f.id() == alt_face.id()), "Hello stays in {alt}");
+    assert!(faces.iter().any(|(at, f)| *at >= 6 && f.id() != alt_face.id()), "the Thai letters fall back");
+}
+
 #[test]
 fn a_thai_substitute_without_latin_hands_the_run_to_one_face_covering_it() {
     crate::test_fonts();
@@ -199,10 +250,9 @@ fn latin_text_in_a_missing_latin_font_stays_in_its_substitute_beside_thai() {
         return;
     }
     // Word keeps Latin text in the Latin font's substitute; only the Thai (or Myanmar) letters
-    // fall back. A missing Latin family (and the default body font, Aptos, wherever it is
-    // missing) must not move "Hello" into a Thai face.
+    // fall back. A missing Latin family (and the default body font) must not move "Hello" into a Thai face.
     let myanmar = myanmar_face().is_some();
-    for font in [Some("No Such Latin Font 1549"), None] {
+    for font in [Some("No Such Latin Font 1549"), Some("Aptos"), None] {
         let requested = font.unwrap_or(wordcraft_doc::styles::BODY_FONT);
         let latin = wordcraft_fonts::word::resolve(requested, false, false).face;
         for text in ["Hello \u{0E2A}\u{0E27}\u{0E31}\u{0E2A}\u{0E14}\u{0E35}", "Hello \u{1019}\u{103C}\u{1014}\u{103A}\u{1019}\u{102C}"] {
@@ -303,4 +353,27 @@ fn khmer_ignores_the_ligature_setting() {
     let hd = Ligatures { historical: true, discretional: true, ..Default::default() };
     assert_eq!(gids(Some(hd)), gids(None));
     assert_eq!(gids(Ligatures::from_ooxml("none")), gids(None));
+}
+
+#[test]
+fn a_complex_script_run_is_drawn_in_its_script_font_lookup() {
+    crate::test_fonts();
+    // A missing complex-script font is looked up as a script font (#7064): it keeps its name,
+    // and neither the core font its name starts with nor Calibri draws it. The text it covers is
+    // shaped in that face, the one checked for coverage and reported as the substitute, not in
+    // the run font lookup's (Courier New for a missing `Courier Foo`).
+    let font = "Courier Foo 7064";
+    let mut d = Document::from_text("Hello");
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.runs[0].props.cs = Some(true);
+    p.runs[0].props.font_cs = Some(font.into());
+    let l = lay(&d);
+    let pl = para_layout(&l, 0);
+    let script = wordcraft_fonts::word::resolve(font, false, false).face;
+    let core = wordcraft_fonts::word::resolve("Courier New", false, false).face;
+    assert_ne!(script.id(), core.id(), "the two lookups differ on this machine");
+    assert!(script.covers('H'));
+    for c in &pl.clusters {
+        assert_eq!(pl.styles[c.style as usize].face.id(), script.id(), "{}", pl.styles[c.style as usize].face.family);
+    }
 }

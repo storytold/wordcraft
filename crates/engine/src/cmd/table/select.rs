@@ -1,7 +1,7 @@
 use super::cells::{cell, cell_at, grid_cols, row_ends, selected_cells};
 use super::{CmdError, CmdResult, Paragraph, Path, Pos, Selection, Session, StoryRef, Value, sel_result};
 
-/// Ctrl+A in a table, as in Word: the cell, then its row, then the table. A nested table that
+/// Explicit staged select-all in a table: the cell, then its row, then the table. A nested table that
 /// is already fully selected grows to the cell around it. Returns `None` when the next step is
 /// the whole story (not in a table, or the top-level table is already selected).
 pub(crate) fn grow_select_all(s: &mut Session) -> Option<CmdResult> {
