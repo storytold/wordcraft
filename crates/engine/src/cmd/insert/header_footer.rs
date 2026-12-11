@@ -139,12 +139,27 @@ pub(super) fn edit_hf(s: &mut Session, v: &Value, header: bool) -> CmdResult {
     let shown = match page {
         Some(page) => shown_hf(s, page, header)?,
         None => {
-            // The caret's section's own, else the one it is linked to from a section before it, as
-            // layout shows it (#3639): editing that one keeps the link.
+            // The caret is outside the body (e.g. Go to Header/Footer): prefer the part shown on
+            // the page being edited (preserving First/Even slots and Link to Previous), else walk
+            // back from the caret's section (#3639).
             let section = crate::cmd::page::hf_section_of_focus(s);
-            let sections = s.doc.sections();
-            let set = sections.iter().take(section + 1).rev().find_map(|(_, sp)| if header { sp.headers.default } else { sp.footers.default });
-            set.filter(|id| s.doc.parts.contains_key(id))
+            let layout = s.layout();
+            let page_shown = if let StoryRef::Part(cur) = s.sel.focus.story {
+                layout.pages.get(s.page_hint).filter(|pg| pg.header_story == Some(cur) || pg.footer_story == Some(cur)).or_else(|| {
+                    layout.pages.iter().find(|pg| pg.section == section && (pg.header_story == Some(cur) || pg.footer_story == Some(cur)))
+                })
+            } else {
+                None
+            };
+            match page_shown {
+                Some(pg) => (if header { pg.header_story } else { pg.footer_story }).filter(|id| s.doc.parts.contains_key(id)),
+                None => {
+                    let sections = s.doc.sections();
+                    let set =
+                        sections.iter().take(section + 1).rev().find_map(|(_, sp)| if header { sp.headers.default } else { sp.footers.default });
+                    set.filter(|id| s.doc.parts.contains_key(id))
+                }
+            }
         }
     };
     let Some(id) = shown else {
