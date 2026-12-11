@@ -639,6 +639,31 @@ fn cut_box_does_not_relink_to_a_box_with_a_picture() {
     assert!(d.story(StoryRef::Part(b)).unwrap().iter().any(|bl| bl.as_para().is_some_and(|p| !p.objects.is_empty())));
 }
 
+/// #10051 review: after the cut, B is deleted and a new empty box takes B's freed id. The pasted
+/// box doesn't link to that other box; with B itself back (as undo brings it), it links to B.
+#[test]
+fn cut_box_does_not_relink_to_a_new_box_with_its_targets_id() {
+    let mut d = doc(&["one", "two", "end"]);
+    let b = text_box(&mut d, &Pos::body(1, 3), "");
+    let a = text_box(&mut d, &Pos::body(0, 3), "Flows on");
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    let f = d.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+    d.delete_range(&Pos::body(0, 0), &Pos::body(1, 0)).unwrap();
+    d.prune_text_boxes();
+    let with_b = d.clone();
+    // Delete B, then draw a new empty box.
+    d.delete_range(&Pos::body(0, 0), &Pos::body(1, 0)).unwrap();
+    d.prune_text_boxes();
+    let c = text_box(&mut d, &Pos::body(0, 3), "");
+    assert_eq!(c, b, "the new box has B's old id");
+    d.insert_fragment_linked(&Pos::body(0, 0), &f).unwrap();
+    assert!(d.text_box_chains().is_empty(), "{:?}", d.text_box_chains());
+    let mut back = with_b;
+    back.insert_fragment_linked(&Pos::body(0, 0), &f).unwrap();
+    assert_eq!(back.text_box_chains().len(), 1);
+    assert_eq!(back.text_box_chains()[0].last(), Some(&b));
+}
+
 /// #10051 review: a fragment without its parts, showing this document's own stories, keeps a
 /// moved box's link too.
 #[test]
