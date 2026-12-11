@@ -496,11 +496,15 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
 /// Whether a request is a command that opens a document or brings one to the front: the turn
 /// goes on there.
 fn switches_document(req: &ControlRequest) -> bool {
-    req.method == "engine.execute"
-        && matches!(
-            req.params.get("command").and_then(Json::as_str),
-            Some("file.new" | "file.open" | "file.newFromTemplate" | "view.newWindow" | "view.switchWindows")
-        )
+    if req.method != "engine.execute" {
+        return false;
+    }
+    match req.params.get("command").and_then(Json::as_str) {
+        Some("file.new" | "file.open" | "file.newFromTemplate" | "view.newWindow") => true,
+        // Only with an `id` does it bring a document to the front; without one it lists them.
+        Some("view.switchWindows") => req.params.get("params").and_then(|p| p.get("id")).is_some_and(|id| !id.is_null()),
+        _ => false,
+    }
 }
 
 fn run_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest, origin: Option<u64>) -> Json {
@@ -1686,6 +1690,13 @@ mod tests {
         let typed = call(&mut app, &requests, "run_command", json!({"command": "text.insert", "params": {"text": "Fresh"}}));
         assert_eq!(typed["ok"], json!(true), "{typed}");
         assert!(body_text(&app).contains("Fresh"), "{}", body_text(&app));
+        // Listing the documents is no switch: the turn keeps its document.
+        app.session.run("view.switchWindows", &json!({"id": second})).expect("the person goes back");
+        let listed = call(&mut app, &requests, "run_command", json!({"command": "view.switchWindows", "params": {}}));
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        let typed = call(&mut app, &requests, "run_command", json!({"command": "text.insert", "params": {"text": "Again"}}));
+        assert_eq!(typed["ok"], json!(true), "{typed}");
+        assert!(!body_text(&app).contains("Again"), "the document in front is untouched");
     }
 
     /// A browser sign-in the API refused: the pane offers the sign-in again, and keeps the chat.
