@@ -68,20 +68,19 @@ pub struct Decoded {
     pub whole: bool,
 }
 
-/// The copy in the session's clipboard as a document of its own: the fragment's blocks and text
-/// box stories with the source document's styles, lists, tracked changes and the pictures it
-/// shows. What Copy exports as HTML, RTF and WordCraft Fragment, so other programs and windows
-/// see it as it looks here (not in the built-in styles). `None` when nothing was copied.
-pub fn copy_document(s: &Session) -> Option<Document> {
-    let f = s.clipboard.as_ref()?;
-    let mut d = Document::new();
-    d.body = f.blocks.iter().cloned().map(Arc::new).collect();
-    d.parts = f.parts.clone();
+/// The copy `f` as a document of its own: the fragment's blocks and text box stories with the
+/// session document's styles, lists, tracked changes and the pictures it shows. What Copy exports
+/// as HTML, RTF and WordCraft Fragment, so other programs and windows see it as it looks here (not
+/// in the built-in styles).
+pub fn copy_document(s: &Session, f: &Fragment) -> Document {
+    let mut d = f.to_document();
     d.styles = s.doc.styles.clone();
     d.numbering = s.doc.numbering.clone();
     d.revisions = s.doc.revisions.clone();
-    d.media = used_media(f, &s.doc.media);
-    Some(d)
+    if d.media.is_empty() {
+        d.media = used_media(f, &s.doc.media);
+    }
+    d
 }
 
 /// The pictures of `media` that the fragment refers to (by key, anywhere in its blocks or text
@@ -109,15 +108,13 @@ fn used_media(f: &Fragment, media: &BTreeMap<String, Arc<Vec<u8>>>) -> BTreeMap<
     used
 }
 
-/// The session's copy as a WordCraft Fragment payload; `None` when nothing was copied or it is
-/// larger than [`MAX_NATIVE_BYTES`].
-pub fn encode(s: &Session, doc: Option<&Document>) -> Option<String> {
-    let mut doc = match doc {
-        Some(d) => d.clone(),
-        None => copy_document(s)?,
-    };
+/// The copy `doc` (see [`copy_document`]), whose clipboard text is `text`, as a WordCraft Fragment
+/// payload; `None` when it is larger than [`MAX_NATIVE_BYTES`]. `whole`: see
+/// `Session::clipboard_whole`.
+pub fn encode(doc: &Document, text: &str, whole: bool) -> Option<String> {
+    let mut doc = doc.clone();
     let media = std::mem::take(&mut doc.media).iter().map(|(k, v)| (k.clone(), base64_encode(v))).collect();
-    let payload = Payload { format: MAGIC.into(), version: VERSION, text: s.clipboard_text.clone(), doc, media, whole: s.clipboard_whole };
+    let payload = Payload { format: MAGIC.into(), version: VERSION, text: text.to_string(), doc, media, whole };
     let json = serde_json::to_string(&payload).ok()?;
     (json.len() <= MAX_NATIVE_BYTES).then_some(json)
 }
@@ -158,7 +155,7 @@ pub fn id(json: &str) -> u64 {
 /// Another window's copy as a fragment of this document, keeping its look (see the module docs).
 pub(crate) fn adopt(s: &mut Session, mut src: Document) -> Fragment {
     // The styles here once the paste brings in those this document lacks, as `paste::adopt` does.
-    let mut here = s.doc.styles.clone();
+    let mut here = (*s.doc.styles).clone();
     for st in &src.styles.styles {
         if here.get(&st.id).is_none() {
             here.upsert(st.clone());
@@ -313,7 +310,7 @@ mod tests {
     /// after, 1.5 lines; with a heading, then an indented paragraph in bold.
     fn source() -> Session {
         let mut doc = Document::from_text("Title\nIndented body\nSecond");
-        if let Some(n) = doc.styles.get_mut("Normal") {
+        if let Some(n) = Arc::make_mut(&mut doc.styles).get_mut("Normal") {
             n.chr.font = Some("Georgia".into());
             n.chr.size = Some(14.0);
             n.para.space_after = Some(0.0);

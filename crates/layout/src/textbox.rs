@@ -5,16 +5,18 @@
 //! The text is laid out in the box's own frame (lines `len` long, stacking `across` deep), cut to
 //! what fits, aligned, then turned onto the page as a table cell's turned text is. A chain of
 //! linked boxes lays out the first box's story and gives each box the next stretch of it: the
-//! sizes come from the boxes' shapes, so a box shows the same text wherever it is laid out.
+//! sizes come from the boxes' shapes, so a box shows the same text wherever it is laid out (one
+//! sized as a share of the page or a margin, at its size on the page the pass before drew it on).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use wordcraft_doc::para::{Float, InlineObject, Wrap};
 use wordcraft_doc::props::{TextDirection, TextVert, VAlign};
 use wordcraft_doc::{Block, Blocks, Path, StoryRef, TextBody};
 use wordcraft_geom::Rect;
 
-use crate::{BoxContext, Ctx, Placed, fit_box, layout_box};
+use crate::{BoxInput, Ctx, Placed, fit_box, layout_box};
 
 /// Linked text boxes for one layout, worked out when a linked box is first laid out.
 #[derive(Default)]
@@ -25,9 +27,17 @@ pub(crate) struct Chains {
     chains: Vec<Vec<u32>>,
     /// Each chain's text split over its boxes: per box, items in its unturned frame.
     flows: HashMap<usize, Vec<Vec<Placed>>>,
+    /// Linked boxes sized as a share of the page or a margin that the pass before drew on an even
+    /// page ([`chain_pages`]): their text is split at the size they have there.
+    even: Arc<BTreeSet<u32>>,
 }
 
 impl Chains {
+    /// Chains for a layout pass, with the boxes `even` the pass before drew on an even page.
+    pub(crate) fn with_even(even: Arc<BTreeSet<u32>>) -> Self {
+        Chains { even, ..Default::default() }
+    }
+
     fn build(&mut self, doc: &wordcraft_doc::Document) {
         if self.built {
             return;
@@ -90,9 +100,9 @@ fn lay(ctx: &mut Ctx, id: u32, blocks: &Blocks, len: f32, vert: TextVert, depth:
                 _ => b.clone(),
             })
             .collect();
-        return layout_box(ctx, story, &stacked, &[], STACK_WIDTH, BoxContext::Other, depth + 1, None).items;
+        return layout_box(ctx, BoxInput::other(story, &stacked, STACK_WIDTH, depth + 1, None)).items;
     }
-    layout_box(ctx, story, blocks, &[], len, BoxContext::Other, depth + 1, None).items
+    layout_box(ctx, BoxInput::other(story, blocks, len, depth + 1, None)).items
 }
 
 /// The items showing text box `id` in its frame `rect` (page coordinates): its text, or its
@@ -190,6 +200,88 @@ fn extent(items: &[Placed]) -> f32 {
     bottom
 }
 
+/// The boxes `ids` of the body sized as a share of the page or a margin (#6770), floating (one in
+/// line with text keeps its own size), each with its own size, placement and anchor block.
+fn shared_boxes<'d>(doc: &'d wordcraft_doc::Document, ids: Option<&BTreeSet<u32>>) -> Vec<(u32, f32, f32, &'d Float, usize)> {
+    let mut out = Vec::new();
+    for (bi, b) in doc.body.iter().enumerate() {
+        let Block::Para(p) = &**b else { continue };
+        out.extend(p.objects.iter().filter_map(|o| shared_box(o, ids)).map(|(id, w, h, float)| (id, w, h, float, bi)));
+    }
+    out
+}
+
+/// Object `o` of a story's top-level paragraph, if it is a box of `ids` sized as a share of the
+/// page or a margin and floating: its id, own size and placement.
+fn shared_box<'d>(o: &'d InlineObject, ids: Option<&BTreeSet<u32>>) -> Option<(u32, f32, f32, &'d Float)> {
+    let (InlineObject::Shape { story: Some(id), .. }, Some((w, h, float))) = (o, o.frame()) else { return None };
+    if ids.is_some_and(|ids| !ids.contains(id)) || float.wrap == Wrap::Inline || (float.rel_w.is_none() && float.rel_h.is_none()) {
+        return None;
+    }
+    Some((*id, w, h, float))
+}
+
+/// The sizes a chain's boxes `ids` split its text at: their shapes', or for a floating box in the
+/// body or in a header or footer sized as a share of the page or a margin (#6770), that share of
+/// its page, as it is drawn there ([`crate::floats::relative_size`]). The text is split before the
+/// boxes are placed, so a body box's page is the one the pass before drew it on ([`chain_pages`]),
+/// at first an odd one: only inside and outside margins, and left and right ones with mirror
+/// margins, tell the two apart. A header's or footer's box takes the first section naming its
+/// part, on an even page when that is the even pages' part (#9786).
+fn chain_sizes(ctx: &Ctx, ids: &BTreeSet<u32>) -> std::collections::BTreeMap<u32, (f32, f32)> {
+    let mut sizes = ctx.doc.text_box_sizes(ids);
+    let sections = ctx.doc.sections();
+    let mut share = |id: u32, w: f32, h: f32, float: &Float, sect: &wordcraft_doc::SectionProps, even: bool| {
+        let number = if even || ctx.chains.even.contains(&id) { 2 } else { 1 };
+        let page = crate::page::PageFrame { sect, margin_area: None, origin: (0.0, 0.0), number, mirror: ctx.mirror };
+        sizes.insert(id, crate::floats::relative_size(&page, float, w, h));
+    };
+    for (id, w, h, float, bi) in shared_boxes(ctx.doc, Some(ids)) {
+        let sect = sections.iter().find(|(end, _)| *end >= bi).map_or(&ctx.doc.last_section, |(_, s)| *s);
+        share(id, w, h, float, sect, false);
+    }
+    let mut named = BTreeSet::new();
+    for (_, sect) in &sections {
+        for set in [sect.headers, sect.footers] {
+            for (part, even) in [(set.first, false), (set.default, false), (set.even, true)] {
+                let Some(part) = part.filter(|p| named.insert(*p)).and_then(|p| ctx.doc.parts.get(&p)) else { continue };
+                for b in &part.blocks {
+                    let Block::Para(p) = &**b else { continue };
+                    for (id, w, h, float) in p.objects.iter().filter_map(|o| shared_box(o, Some(ids))) {
+                        share(id, w, h, float, sect, even);
+                    }
+                }
+            }
+        }
+    }
+    sizes
+}
+
+/// Most layout passes done again for [`chain_pages`]: a box the text split anew moves to a page of
+/// the other kind can move back, so the passes stop.
+pub(crate) const MAX_CHAIN_PASSES: usize = 2;
+
+/// The linked boxes sized as a share of the page or a margin that `pages` draw on an even page,
+/// for the next pass to split their chains' text at the size they have there ([`chain_sizes`]).
+pub(crate) fn chain_pages(doc: &wordcraft_doc::Document, pages: &[crate::Page]) -> BTreeSet<u32> {
+    let linked: BTreeSet<u32> = doc.text_box_chains().into_iter().flatten().collect();
+    if linked.is_empty() {
+        return BTreeSet::new();
+    }
+    let shared: HashMap<u32, usize> = shared_boxes(doc, Some(&linked)).into_iter().map(|(id, .., bi)| (id, bi)).collect();
+    let mut even = BTreeSet::new();
+    for page in pages.iter().filter(|p| p.number.is_multiple_of(2)) {
+        for it in &page.items {
+            let Placed::Object { story: StoryRef::Body, path, off, .. } = it else { continue };
+            let Some(InlineObject::Shape { story: Some(id), .. }) = doc.para(StoryRef::Body, path).and_then(|p| p.object_at(*off)) else { continue };
+            if shared.get(id).is_some_and(|&bi| path.0.len() == 1 && path.0.first().map(|&b| b as usize) == Some(bi)) {
+                even.insert(*id);
+            }
+        }
+    }
+    even
+}
+
 /// Box `id`'s share of its chain's text (items in its unturned frame), if it is linked.
 fn chain_share(ctx: &mut Ctx, id: u32, depth: usize) -> Option<Vec<Placed>> {
     ctx.chains.build(ctx.doc);
@@ -208,6 +300,74 @@ struct Cut {
     byte: usize,
 }
 
+/// Most work a chain's story is laid out for, summed over its layouts. Each distinct line length
+/// (and text direction) lays the whole story out again and is kept while the chain is split, so
+/// a chain of boxes that each differ in width multiplies its story's layout work and memory by
+/// its widths. A layout costs the lines and other items it gives, or its story's text at
+/// [`STORY_BYTES_PER_WORK`] bytes a unit, whichever is more: text that gives few lines (hidden,
+/// deleted, very wide lines, or cut by a box inside) still costs what shaping it does. So the
+/// layouts of a chain shape at most about 64 MB of text, plus the one that crosses the cap and
+/// the first in each other direction. Within this every box of an ordinary story (even all
+/// [`wordcraft_doc::MAX_LINKED_BOXES`]) keeps its exact width; past it, a box whose length isn't
+/// among those laid out takes the nearest narrower one laid out in its text direction, so its
+/// lines still fit across it (they stop short of its far edge), else the narrowest, whose lines
+/// are longer than the box. Only a huge story gets there.
+pub(crate) const MAX_FLOW_WORK: usize = 1_000_000;
+
+/// Bytes of story text that cost one unit of [`MAX_FLOW_WORK`]: about a line's worth.
+pub(crate) const STORY_BYTES_PER_WORK: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    /// A smaller cap for tests, so a short story can reach it.
+    pub(crate) static FLOW_WORK_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_FLOW_WORK) };
+    /// How many times chains' stories have been laid out, for tests.
+    pub(crate) static FLOW_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn flow_work_cap() -> usize {
+    #[cfg(test)]
+    return FLOW_WORK_CAP.with(|c| c.get());
+    #[cfg(not(test))]
+    MAX_FLOW_WORK
+}
+
+/// What laying `items` out cost: its lines and other items (a clipped group's members, nested
+/// ones too, each count, its lines each).
+pub(crate) fn flow_work(items: &[Placed]) -> usize {
+    let cap = flow_work_cap();
+    items.iter().map(|it| super::placed_cost_by(it, cap, line_count)).fold(0, usize::saturating_add)
+}
+
+/// One for an item, or its lines for a run of lines.
+fn line_count(it: &Placed) -> usize {
+    match it {
+        Placed::Lines { l0, l1, .. } => l1.saturating_sub(*l0).max(1),
+        _ => 1,
+    }
+}
+
+/// The work laying `blocks` out costs whatever it gives (see [`MAX_FLOW_WORK`]): its text's
+/// bytes, tables' cells too, over [`STORY_BYTES_PER_WORK`].
+fn story_work(blocks: &Blocks) -> usize {
+    let mut bytes = 0usize;
+    let mut stack: Vec<&Arc<Block>> = blocks.iter().collect();
+    while let Some(b) = stack.pop() {
+        match &**b {
+            Block::Para(p) => bytes = bytes.saturating_add(p.text.len()),
+            Block::Table(t) => stack.extend(t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks)),
+        }
+    }
+    bytes / STORY_BYTES_PER_WORK
+}
+
+/// Line lengths are told apart to a twentieth of a point (a twip): resized boxes a hair apart
+/// share one layout. Stacked text is laid out at [`STACK_WIDTH`] whatever the box's size.
+fn flow_key(len: f32, vert: TextVert) -> (i32, TextVert) {
+    let len = if vert == TextVert::Stacked { STACK_WIDTH } else { len };
+    ((len * 20.0).round() as i32, vert)
+}
+
 /// Split the text of `chain`'s first box over its boxes.
 fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
     let Some(&head) = chain.first() else { return Vec::new() };
@@ -215,13 +375,16 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
         return vec![Vec::new(); chain.len()];
     }
     let ids: BTreeSet<u32> = chain.iter().copied().collect();
-    let sizes = ctx.doc.text_box_sizes(&ids);
+    let sizes = chain_sizes(ctx, &ids);
     let blocks = ctx.doc.parts.get(&head).map(|p| p.blocks.clone()).unwrap_or_default();
     // Each box lays the whole story out at its own line length (the same list numbers every
     // time), sharing a layout with the boxes before it of the same length.
     let snap = (ctx.counters.clone(), ctx.eq_count);
     let mut after = None;
-    let mut layouts: Vec<((u32, TextVert), Vec<Placed>)> = Vec::new();
+    let mut layouts: Vec<((i32, TextVert), Vec<Placed>)> = Vec::new();
+    // Work done by the layouts so far (see `MAX_FLOW_WORK`).
+    let mut work = 0usize;
+    let floor = story_work(&blocks);
     let mut out = Vec::with_capacity(chain.len());
     // Where the next box's text starts: `Some(None)` at the beginning, `None` when all is shown.
     let mut start: Option<Option<Cut>> = Some(None);
@@ -233,13 +396,21 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
         let body = ctx.doc.parts.get(id).map(|p| p.body).unwrap_or_default();
         let (w, h) = sizes.get(id).copied().unwrap_or((0.0, 0.0));
         let (len, across) = frame(&body, w, h);
-        let key = (len.to_bits(), body.vert);
-        let items = match layouts.iter().find(|(k, _)| *k == key) {
+        let key = flow_key(len, body.vert);
+        // Past the work cap the box takes the nearest layout in its direction: the widest line length
+        // that fits it, else the narrowest. The first box in a direction is laid out (one more
+        // layout for each of the few directions at most).
+        let near = || layouts.iter().filter(|((_, v), _)| *v == key.1).min_by_key(|((k, _), _)| (*k > key.0, k.abs_diff(key.0)));
+        let kept = layouts.iter().find(|(k, _)| *k == key).or_else(|| if work >= flow_work_cap() { near() } else { None });
+        let items = match kept {
             Some((_, items)) => items.clone(),
             None => {
                 (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
                 let items = lay(ctx, head, &blocks, len, body.vert, depth);
                 after.get_or_insert_with(|| (ctx.counters.clone(), ctx.eq_count));
+                #[cfg(test)]
+                FLOW_LAYOUTS.with(|c| c.set(c.get().saturating_add(1)));
+                work = work.saturating_add(flow_work(&items).max(floor));
                 layouts.push((key, items.clone()));
                 items
             }

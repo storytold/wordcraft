@@ -1,6 +1,6 @@
 # Clipboard: WordCraft Fragment
 
-> **Last reviewed:** 2026-10-18 · **Last updated:** 2026-10-18 · **Change:** new (copy and paste between WordCraft windows keep the formatting)
+> **Last reviewed:** 2026-10-18 · **Last updated:** 2026-12-11 · **Change:** minor (ported onto the craft clipboard; the desktop transport and the HTML and RTF spacing wait for craft-libs)
 
 Each WordCraft window is a process of its own, and a copy's rich fragment lived only in the window
 it was made in. Pasting into another window went through the system clipboard's HTML, which loses
@@ -8,17 +8,16 @@ what HTML can't say: paragraph and character styles, a document's own Normal and
 definitions, spacing and indents that come from styles, text box stories. The HTML was also
 exported in the built-in styles, so even the font of the source's Normal was lost.
 
-Copy now also puts the copy on the system clipboard as a **WordCraft Fragment**, so another
-WordCraft window pastes it as it was:
+Copy now also offers the copy to the clipboard as a **WordCraft Fragment** (`ClipItem::custom` with
+the MIME type `application/x-wordcraft-fragment`, UTF-8 JSON), so another WordCraft window pastes it
+as it was. `ui-egui`'s `system_clipboard` writes it with the copy and reads it back (`wordcraft`
+param of the paste commands).
 
-| Platform | Written | Read |
-|---|---|---|
-| Windows | registered clipboard format `WordCraft Fragment` (UTF-8 JSON), beside arboard's text and HTML | yes |
-| Wayland | not yet: arboard's offer can't take another type (a data-control offer of our own can, see the RTF work) | `application/x-wordcraft-fragment` |
-| X11, macOS | not yet | — |
-
-Without it another window pastes the HTML as before: on macOS and X11 a copy reaches another
-WordCraft window only as HTML, RTF or text, with what those formats can carry.
+The clipboard of craft-libs (the pinned `craft-platform`) writes and reads only the flavours it
+lists (text, HTML, RTF, MathML, pictures, SVG, PDF), so on the desktop system clipboards the
+fragment is not carried yet: another window pastes the HTML, RTF or text as before. It works on
+any clipboard that keeps custom flavours (the in-memory clipboard of the tests). Carrying it on
+Windows (a registered format), macOS, X11 and Wayland is a craft-libs change.
 
 ## Payload
 
@@ -65,15 +64,13 @@ Merge Formatting and Keep Text Only work on it as on any other paste.
 
 ## Other programs
 
-Copy's HTML is now exported with the source document's styles, lists and pictures, so Word,
-LibreOffice and browsers see a copy's Normal font and style sizes as they are in WordCraft. The
-clipboard's HTML and RTF (and a document saved as RTF) also carry each paragraph's spacing before
-and after, line spacing and indents as they resolve in its document: HTML `margin-top`/`-bottom`,
-a unitless `line-height` for multiple spacing (spans inherit the factor), `line-height` in points
-with `mso-line-height-rule` for exact and at-least spacing, `margin-left`/`-right` and
-`text-indent`; RTF `\sb \sa \sl\slmult \li \ri \fi`. They used to be left out (RTF wrote fixed
-values per kind of paragraph). A page saved as HTML keeps its paragraphs plain under its own style
-sheet.
+Copy's HTML and RTF are exported with the source document's styles, lists, tracked changes and
+pictures (`native_clip::copy_document`). The writers (craft-html, craft-rtf) and the flow model
+are craft-libs': paragraph spacing, line spacing and indents as they resolve in the source
+document (style chain, table style, document defaults) reach HTML and RTF only where the paragraph
+sets them itself. Writing the resolved values (HTML `margin-*`, `line-height`, `text-indent`; RTF
+`\sb \sa \sl \li \ri \fi`) is a craft-libs change; `html_and_rtf_carry_paragraph_spacing` and
+`table_cells_take_their_table_style_spacing` in `crates/formats/src/tests.rs` pin it.
 
 Tests: `crates/engine/src/cmd/native_clip.rs` (round trip, keep source look, own copy, stale and
 hostile payloads, pictures) and `crates/ui-egui/src/system_clipboard.rs`
@@ -84,3 +81,4 @@ hostile payloads, pictures) and `crates/ui-egui/src/system_clipboard.rs`
 | Date | Change | Summary |
 |---|---|---|
 | 2026-10-18 | new | WordCraft Fragment on the Windows clipboard; Paste keeps another window's formatting; own copies keep paragraph spacing; HTML and RTF carry spacing, line spacing and indents |
+| 2026-12-11 | minor | Ported onto the craft clipboard (`ClipItem::custom`); the desktop transport and the resolved paragraph spacing in HTML and RTF need craft-libs |
