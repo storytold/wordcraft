@@ -1,5 +1,8 @@
 //! PDF/UA: the krilla configuration and why a document can't conform, readably.
 
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use super::exporter::Exporter;
 use super::options::{PdfError, PdfUa};
 use super::{krilla, write};
@@ -23,21 +26,26 @@ pub(crate) fn configuration(part: PdfUa) -> Result<Configuration, PdfError> {
 }
 
 /// A refusal naming each distinct problem once, the first few, and how many more there are.
+///
+/// Every distinct problem is remembered by its hash, not only the ones shown, so a repeat of the
+/// sixth is not counted again.
 pub(crate) fn refusal(part: PdfUa, problems: impl IntoIterator<Item = String>) -> PdfError {
-    let mut seen: Vec<String> = Vec::new();
-    let mut total = 0usize;
+    let mut distinct: HashSet<u64> = HashSet::new();
+    let mut shown: Vec<String> = Vec::new();
     for line in problems {
-        if seen.contains(&line) {
+        let mut hasher = DefaultHasher::new();
+        line.hash(&mut hasher);
+        if !distinct.insert(hasher.finish()) {
             continue;
         }
-        total = total.saturating_add(1);
-        if seen.len() < SHOWN {
-            seen.push(line);
+        if shown.len() < SHOWN {
+            shown.push(line);
         }
     }
-    let mut msg = format!("the document can't be saved as {}: {}", part.name(), seen.join("; "));
-    if total > seen.len() {
-        msg.push_str(&format!(" (and {} more)", total - seen.len()));
+    let mut msg = format!("the document can't be saved as {}: {}", part.name(), shown.join("; "));
+    let more = distinct.len().saturating_sub(shown.len());
+    if more > 0 {
+        msg.push_str(&format!(" (and {more} more)"));
     }
     PdfError::Conformance(msg)
 }
@@ -71,5 +79,36 @@ impl Exporter<'_> {
             ValidationError::EmbeddedPDF(_) => "an embedded PDF can't be checked".to_string(),
             other => format!("{other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(problems: Vec<String>) -> String {
+        match refusal(PdfUa::Ua1, problems) {
+            PdfError::Conformance(m) => m,
+            other => panic!("not a conformance refusal: {other:?}"),
+        }
+    }
+
+    /// Repeats of a problem past the first five shown are one problem, not one per repeat.
+    #[test]
+    fn repeats_beyond_the_shown_count_once() {
+        let mut problems: Vec<String> = (1..=7).map(|n| format!("problem {n}")).collect();
+        problems.extend(std::iter::repeat_n("problem 6".to_string(), 50));
+        problems.extend(std::iter::repeat_n("problem 1".to_string(), 50));
+        let m = message(problems);
+        assert!(m.ends_with(" (and 2 more)"), "{m}");
+        assert!(m.contains("problem 5") && !m.contains("problem 6"), "{m}");
+    }
+
+    /// Five distinct problems, however often repeated, are all shown with nothing more to count.
+    #[test]
+    fn five_distinct_problems_have_no_remainder() {
+        let problems: Vec<String> = (0..40).map(|n| format!("problem {}", n % 5)).collect();
+        let m = message(problems);
+        assert!(!m.contains("more)"), "{m}");
     }
 }
