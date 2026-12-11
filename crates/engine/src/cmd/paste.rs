@@ -179,6 +179,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
     };
     let frag = match fmt {
         "text" => {
+            smart_space(s, src.chars().next())?;
             super::paste_text(s, &src.replace("\r\n", "\r").replace('\n', "\r"))?;
             let mut r = sel_result(s)?;
             r["pastedAs"] = json!(fmt);
@@ -193,6 +194,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         "html" => adopt(s, import_html(&src).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?),
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
+    smart_space(s, first_char(&frag))?;
     insert(s, frag)?;
     let mut r = sel_result(s)?;
     r["pastedAs"] = json!(fmt);
@@ -379,6 +381,7 @@ pub(super) fn merge_fragment(s: &mut Session, v: &Value) -> Result<Fragment, Cmd
 pub fn insert_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
     // Only our own cut, pasted straight after it, becomes a move (see `insert`).
     s.pending_move = None;
+    smart_space(s, text.chars().next())?;
     super::paste_text(s, &text.replace("\r\n", "\r").replace('\n', "\r"))
 }
 
@@ -492,6 +495,33 @@ fn stored_field_text(object: &InlineObject) -> Option<&str> {
     match wordcraft_layout::fields::field_name(instr).as_str() {
         "ASK" | "SET" | "PAGE" | "NUMPAGES" | "SECTION" | "SECTIONPAGES" | "PAGEREF" | "STYLEREF" | "EQ" => None,
         _ => Some(result),
+    }
+}
+
+/// Smart spacing (#6931): words pasted right after a sentence's punctuation get the space the
+/// punctuation is missing. `first` is the first character about to be pasted. Nothing is added
+/// before a digit or symbol (`3.` + `14`), after punctuation that does not follow a word
+/// (`...`), or in front of a letter or digit (inside `e.g`).
+pub(super) fn smart_space(s: &mut Session, first: Option<char>) -> Result<(), CmdError> {
+    if !first.is_some_and(char::is_alphabetic) {
+        return Ok(());
+    }
+    let (a, b) = s.sel.ordered();
+    let mut before = s.doc.para_at(&a).and_then(|p| p.text.get(..a.off)).unwrap_or_default().chars().rev();
+    let punctuated = matches!(before.next(), Some('.' | ',' | ';' | ':' | '!' | '?'))
+        && before.next().is_some_and(|c| c.is_alphanumeric() || matches!(c, ')' | ']' | '}' | '"' | '\u{201D}' | '\u{2019}'));
+    let inside_word = s.doc.para_at(&b).and_then(|p| p.text.get(b.off..)).and_then(|t| t.chars().next()).is_some_and(char::is_alphanumeric);
+    if punctuated && !inside_word {
+        super::paste_text(s, " ")?;
+    }
+    Ok(())
+}
+
+/// The first character of the text a fragment starts with.
+pub(super) fn first_char(frag: &Fragment) -> Option<char> {
+    match frag.blocks.first() {
+        Some(Block::Para(p)) => p.text.chars().next(),
+        _ => None,
     }
 }
 

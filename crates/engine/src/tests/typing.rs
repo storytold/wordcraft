@@ -5317,3 +5317,48 @@ fn arrow_keys_navigate_vertical_text() {
     run(&mut tbl, "caret.right", json!({}));
     assert_eq!(tbl.sel.focus, cell0(2), "single-line vertical cell Right falls back forwards along text");
 }
+
+#[test]
+fn pasting_words_right_after_punctuation_adds_the_missing_space() {
+    // Issue #6931: "word3." + paste "word4" gave "word3.word4".
+    let after = |before: &str, id: &str, v: serde_json::Value| {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": before, "raw": true}));
+        run(&mut s, id, v);
+        s.doc.plain_text(StoryRef::Body)
+    };
+    for (id, v) in [
+        ("edit.paste", json!({"text": "word4"})),
+        ("edit.paste", json!({"html": "<p><b>word4</b></p>"})),
+        ("edit.pasteText", json!({"text": "word4"})),
+        ("edit.pasteMerge", json!({"html": "<p><i>word4</i></p>"})),
+        ("edit.pasteSpecial", json!({"as": "text", "text": "word4"})),
+        ("edit.pasteSpecial", json!({"as": "html", "html": "<p>word4</p>"})),
+    ] {
+        assert_eq!(after("word1 word2 word3.", id, v.clone()), "word1 word2 word3. word4", "{id} {v}");
+    }
+    // No space where one would change what the text means.
+    for (before, pasted) in [("word3. ", "word4"), ("word", "s"), ("3.", "14"), ("(", "word4"), ("...", "word4"), ("word3.", " word4")] {
+        assert_eq!(after(before, "edit.paste", json!({"text": pasted})), format!("{before}{pasted}"));
+    }
+    // Inside a word.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "a.b", "raw": true}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 2}}));
+    run(&mut s, "edit.paste", json!({"text": "x"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "a.xb");
+}
+
+#[test]
+fn the_space_added_by_paste_is_one_step_with_it_and_tracked() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "One.", "raw": true}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "edit.paste", json!({"text": "two"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "One. two");
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "One.");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "One.", "one undo takes out the space with the paste");
+}
