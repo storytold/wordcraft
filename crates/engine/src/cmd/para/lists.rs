@@ -4,11 +4,31 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use wordcraft_doc::Block;
 
+fn same_kind_for(s: &Session, v: &Value, kind: ListKind, n: &NumRef) -> bool {
+    let want = wordcraft_doc::numbering::levels_for(kind);
+    // Is the list's level `i` (with this list's own overrides) the preset's level `i`?
+    let level_is = |i: u8, with_text: bool| match (s.doc.numbering.level(n.num, i), want.get(usize::from(i))) {
+        (Some(l), Some(w)) => {
+            (w.format == wordcraft_doc::section::NumFormat::Bullet) == (l.format == wordcraft_doc::section::NumFormat::Bullet)
+                // A named preset is the same one only in its number style and text: "1." and "A." are
+                // both `%1.`, so picking one over the other changes the list, not switches it off (#4281).
+                && (!with_text || (w.text == l.text && w.format == l.format))
+        }
+        _ => false,
+    };
+    let named = p::str(v, "kind").is_some();
+    // A named preset is told by its first level as well as the paragraph's own, as deeper levels of
+    // two presets can look alike; unless the list starts with the other kind of marker (a bullet
+    // above numbers, or the reverse), where the paragraph's own level decides.
+    let is_bullet = |i: u8| s.doc.numbering.level(n.num, i).map(|l| l.format == wordcraft_doc::section::NumFormat::Bullet);
+    let one_kind_throughout = is_bullet(0) == is_bullet(n.level);
+    level_is(n.level, named) && (!named || !one_kind_throughout || level_is(0, true))
+}
+
 /// Toggle lists using effective paragraph numbering; an explicit off request removes numbering.
 pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
     let kind = p::str(v, "kind").and_then(ListKind::parse).unwrap_or(default);
     let off = p::bool(v, "off").unwrap_or(false);
-    let a = s.sel.ordered().0;
     // Toggle: if every selected paragraph already has this kind of list, remove it.
     let current: Vec<Option<NumRef>> = crate::cmd::selected_positions(s)
         .iter()
@@ -19,27 +39,9 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
                 .filter(|n| n.num != 0)
         })
         .collect();
-    let same_kind = |n: &NumRef| {
-        let want = wordcraft_doc::numbering::levels_for(kind);
-        // Is the list's level `i` (with this list's own overrides) the preset's level `i`?
-        let level_is = |i: u8, with_text: bool| match (s.doc.numbering.level(n.num, i), want.get(usize::from(i))) {
-            (Some(l), Some(w)) => {
-                (w.format == wordcraft_doc::section::NumFormat::Bullet) == (l.format == wordcraft_doc::section::NumFormat::Bullet)
-                    // A named preset is the same one only in its number style and text: "1." and "A." are
-                    // both `%1.`, so picking one over the other changes the list, not switches it off (#4281).
-                    && (!with_text || (w.text == l.text && w.format == l.format))
-            }
-            _ => false,
-        };
-        let named = p::str(v, "kind").is_some();
-        // A named preset is told by its first level as well as the paragraph's own, as deeper levels of
-        // two presets can look alike; unless the list starts with the other kind of marker (a bullet
-        // above numbers, or the reverse), where the paragraph's own level decides.
-        let is_bullet = |i: u8| s.doc.numbering.level(n.num, i).map(|l| l.format == wordcraft_doc::section::NumFormat::Bullet);
-        let one_kind_throughout = is_bullet(0) == is_bullet(n.level);
-        level_is(n.level, named) && (!named || !one_kind_throughout || level_is(0, true))
-    };
-    let remove = off || (!current.is_empty() && current.iter().all(|n| n.as_ref().is_some_and(same_kind)));
+    let remove = off || (!current.is_empty() && current.iter().all(|n| {
+        n.as_ref().is_some_and(|n| same_kind_for(s, v, kind, n))
+    }));
     if remove {
         let keep_list_style = s.doc.styles.resolve_para(&ParaProps { style: Some("ListParagraph".into()), ..Default::default() }).numbering.is_some();
         return fmt(s, &|p| {
@@ -53,33 +55,47 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
             }
         });
     }
-    // Continue the list of the previous paragraph if it has the same kind; else a new list.
-    let prev_num = s
-        .doc
-        .prev_para(a.story, &a.path)
-        .and_then(|q| s.doc.para(a.story, &q).and_then(|x| x.props.numbering))
-        .filter(|n| n.num != 0 && same_kind(&NumRef { level: 0, ..*n }));
-    let num = match prev_num {
-        Some(n) => n.num,
-        None => match kind {
-            ListKind::Bullet | ListKind::BulletChar(_) => match s.doc.numbering.find_kind(kind) {
+    // Continue the list of the previous paragraph *in the same story* when it has the same
+    // kind. A disjoint selection can span body and header paragraphs; the old focus-story
+    // lookup wrote the body's list id into a header target (#10123 review).
+    let positions = crate::cmd::selected_positions(s);
+    let mut new_num: Option<u32> = None;
+    for at in positions {
+        let prev_num = s
+            .doc
+            .prev_para(at.story, &at.path)
+            .and_then(|q| s.doc.para(at.story, &q).and_then(|x| x.props.numbering))
+            .filter(|n| n.num != 0 && same_kind_for(s, v, kind, &NumRef { level: 0, ..*n }));
+        let num = match prev_num {
+            Some(n) => n.num,
+            None => match new_num {
                 Some(n) => n,
-                None => Arc::make_mut(&mut s.doc.numbering).try_add_list(kind)?,
+                None => {
+                    let n = match kind {
+                        ListKind::Bullet | ListKind::BulletChar(_) => match s.doc.numbering.find_kind(kind) {
+                            Some(n) => n,
+                            None => Arc::make_mut(&mut s.doc.numbering).try_add_list(kind)?,
+                        },
+                        _ => Arc::make_mut(&mut s.doc.numbering).try_add_list(kind)?,
+                    };
+                    new_num = Some(n);
+                    n
+                }
             },
-            _ => Arc::make_mut(&mut s.doc.numbering).try_add_list(kind)?,
-        },
-    };
-    fmt(s, &|p| {
-        let level = p.numbering.filter(|n| n.num != 0).map(|n| n.level).unwrap_or(0);
-        p.numbering = Some(NumRef { num, level });
-        p.indent_left = None;
-        p.indent_first = None;
-        p.indent_left_chars = None;
-        p.indent_first_chars = None;
-        if p.style.is_none() || p.style.as_deref() == Some("Normal") {
-            p.style = Some("ListParagraph".into());
+        };
+        let para = s.doc.para_mut(at.story, &at.path)?;
+        let level = para.props.numbering.filter(|n| n.num != 0).map(|n| n.level).unwrap_or(0);
+        para.props.numbering = Some(NumRef { num, level });
+        para.props.indent_left = None;
+        para.props.indent_first = None;
+        para.props.indent_left_chars = None;
+        para.props.indent_first_chars = None;
+        if para.props.style.is_none() || para.props.style.as_deref() == Some("Normal") {
+            para.props.style = Some("ListParagraph".into());
         }
-    })
+        para.touch();
+    }
+    sel_result(s)
 }
 
 pub(super) fn restart_numbering(s: &mut Session, _: &Value) -> CmdResult {

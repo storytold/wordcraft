@@ -345,6 +345,12 @@ struct StyleInstance {
 // tell a linked character run that covers all text (mark not selected) from a paragraph instance.
 const STYLE_COLUMN_X: f32 = -1.0;
 
+/// Whether the disjoint selection came from Styles › Select All Instances. Command gating uses
+/// this to keep Copy/Cut enabled when the only instance is a collapsed paragraph mark.
+pub(crate) fn is_style_column(s: &Session) -> bool {
+    s.column.as_ref().is_some_and(|c| c.anchor_x == STYLE_COLUMN_X && c.focus_x == STYLE_COLUMN_X)
+}
+
 /// Clamp an instance end to the text length; the `+1` mark marker is only an internal flag.
 fn instance_end(s: &Session, inst: &StyleInstance) -> usize {
     s.doc.para(inst.story, &inst.path).map_or(inst.to, |p| inst.to.min(p.len()))
@@ -355,13 +361,29 @@ fn instance_end(s: &Session, inst: &StyleInstance) -> usize {
 /// counts, so a header/footer use is not reported as used but skipped by Select All / Reapply.
 /// A linked character run is counted separately even when the host paragraph also matches, as the
 /// Styles pane counts both; the overlapping run is marked `count_only` so Reapply edits it once.
-fn styled_ranges(s: &Session, id: &str, kind: StyleKind) -> Vec<StyleInstance> {
+fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool) -> Vec<StyleInstance> {
     let mut out = Vec::new();
     // A paragraph with no explicit style is Normal in Word. resolve_para() makes the same
     // substitution, and style usage counts it as Normal, so Select All / Reapply must too.
     let default_id = style_id(s, "Normal").unwrap_or_else(|_| "Normal".into());
     let linked_chars = if kind == StyleKind::Paragraph { linked_character_style_ids(s, id) } else { Vec::new() };
-    let stories = [StoryRef::Body].into_iter().chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k)));
+    let mut stories: Vec<StoryRef> = vec![StoryRef::Body];
+    if visible_only {
+        // Select All moves the caret, so only stories layout actually places this revision may
+        // be selected. A stored first-page header whose "Different First Page" is now off is
+        // still counted as a use, but has no caret geometry and must not receive the selection.
+        let layout = s.layout();
+        for page in &layout.pages {
+            for id in [page.header_story, page.footer_story].into_iter().flatten() {
+                let story = StoryRef::Part(id);
+                if !stories.contains(&story) {
+                    stories.push(story);
+                }
+            }
+        }
+    } else {
+        stories.extend(s.doc.parts.keys().map(|k| StoryRef::Part(*k)));
+    }
     for story in stories {
         for path in s.doc.para_paths(story) {
             let Some(p) = s.doc.para(story, &path) else { continue };
@@ -417,7 +439,7 @@ pub(super) fn select_all_of_style(s: &mut Session, v: &Value) -> CmdResult {
     let id = style_id(s, p::req_str(v, "style")?)?;
     let kind = s.doc.styles.get(&id).map(|x| x.kind).unwrap_or_default();
     ensure_selectable_kind(kind)?;
-    let ranges = styled_ranges(s, &id, kind);
+    let ranges = styled_ranges(s, &id, kind, true);
     // With no instance to select, leave the whole prior selection alone — including a disjoint
     // column block. Dropping the block here would strand `sel` on its first segment only.
     if let Some(first) = ranges.first() {
@@ -543,6 +565,20 @@ fn locked_control_covers_para(locked: &[(Pos, Pos)], path: &Path) -> bool {
     })
 }
 
+/// Reapply clears direct presentation formatting but proofing metadata stays with the text:
+/// the Style Inspector classifies language and no-proof as metadata, not direct formatting
+/// (#10123 review).
+fn reapply_cleared(from: &CharProps) -> CharProps {
+    let style = from.style.clone();
+    let mut cleared = from.cleared();
+    cleared.style = style;
+    cleared.lang = from.lang.clone();
+    cleared.lang_bidi = from.lang_bidi.clone();
+    cleared.lang_ea = from.lang_ea.clone();
+    cleared.no_proof = from.no_proof;
+    cleared
+}
+
 pub(super) fn reapply_style(s: &mut Session, v: &Value) -> CmdResult {
     let id = style_id(s, p::req_str(v, "style")?)?;
     // Reapplying clears direct formatting, which is forbidden for locked styles under
@@ -552,7 +588,7 @@ pub(super) fn reapply_style(s: &mut Session, v: &Value) -> CmdResult {
     }
     let kind = s.doc.styles.get(&id).map(|x| x.kind).unwrap_or_default();
     ensure_selectable_kind(kind)?;
-    let ranges = styled_ranges(s, &id, kind);
+    let ranges = styled_ranges(s, &id, kind, false);
     if s.doc.settings.protect_formatting {
         if let Some(locked) = locked_linked_char_in_use(s, &ranges) {
             return Err(CmdError::Disabled(format!("styles.reapply: the linked character style {locked:?} is locked in this document")));
@@ -636,17 +672,18 @@ pub(super) fn reapply_style(s: &mut Session, v: &Value) -> CmdResult {
         para.format(inst.from, to, &|c| {
             // Reapply clears direct formatting (bold, size, colour, …) but keeps a character
             // style layered on top of the paragraph style, just as Word does.
-            let style = c.style.as_deref().map(&normalize);
-            let mut cleared = c.cleared();
-            cleared.style = style;
-            *c = cleared;
+            *c = reapply_cleared(c);
+            if let Some(stored) = c.style.as_deref() {
+                c.style = Some(normalize(stored));
+            }
         })?;
         if inst.paragraph_instance {
             // A character-style run does not use the paragraph mark: clearing the mark here would
             // remove direct bold/size/colour the mark never got from the reapplied style.
-            let style = para.mark.style.as_deref().map(&normalize);
-            para.mark = para.mark.cleared();
-            para.mark.style = style;
+            para.mark = reapply_cleared(&para.mark);
+            if let Some(stored) = para.mark.style.as_deref() {
+                para.mark.style = Some(normalize(stored));
+            }
         }
         // `para.format()` returns early for an empty paragraph, so direct `props`/`mark` edits
         // above would otherwise leave the paragraph revision unchanged and reuse a stale layout.

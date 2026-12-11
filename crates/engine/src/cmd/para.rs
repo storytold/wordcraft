@@ -14,7 +14,7 @@ use crate::{CmdError, CmdResult, CommandSpec, Session, p};
 mod format;
 mod lists;
 mod outline;
-mod styles;
+pub(crate) mod styles;
 mod tabs_borders;
 mod tools;
 

@@ -301,6 +301,10 @@ impl Session {
         if let Some((r, _)) = &mut self.find.results_revision {
             *r = rev.wrapping_sub(1);
         }
+        // A rejected command can publish style counts at the revision it temporarily touched,
+        // then restore the document to that same revision. The revision number alone cannot
+        // detect that rollback, so the count cache must always be dropped here (#10123 review).
+        *self.style_counts.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         if self.rev == rev {
             return;
         }

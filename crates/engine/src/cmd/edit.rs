@@ -55,7 +55,16 @@ fn has_sel(s: &Session) -> Option<&'static str> {
                     && s.doc.para(a.story, &a.path).is_some_and(|p| p.clamp(a.off) < p.clamp(b.off))
             })
         });
-        if !column_has_text {
+        // Styles › Select All Instances can produce a collapsed 0..1 paragraph-mark segment on
+        // an empty paragraph. Both offsets clamp to 0, so it has no text length, but the mark is
+        // explicitly selected and the column copier must still see it (#10123 review).
+        let mark_instance = crate::cmd::para::styles::is_style_column(s)
+            && s.column_segments().is_some_and(|segs| {
+                segs.iter().any(|(a, _)| {
+                    s.doc.para(a.story, &a.path).is_some_and(|p| p.is_empty())
+                })
+            });
+        if !column_has_text && !mark_instance {
             return Some("nothing is selected");
         }
     }
