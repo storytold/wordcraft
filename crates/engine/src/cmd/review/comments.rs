@@ -130,7 +130,8 @@ fn anchor_reply(s: &mut Session, parent: u32, id: u32) -> Result<(), CmdError> {
     for (at, object) in marks {
         s.doc.insert_object(&at, object, &props)?;
         // Keep the caret or selection on the text it was on: the marker went in before it.
-        for pt in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().chain(s.pending_at.iter_mut()) {
+        let saved = s.hf_return.iter_mut().flat_map(|sel| [&mut sel.anchor, &mut sel.focus]);
+        for pt in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().chain(s.pending_at.iter_mut()).chain(saved) {
             if pt.story == at.story && pt.path == at.path && pt.off >= at.off {
                 pt.off += width;
             }
