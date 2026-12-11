@@ -345,6 +345,36 @@ fn an_english_normal_alone_stays_the_only_default_through_a_save() {
     assert_eq!(flagged_paragraph_styles(&s), ["Normal"], "{s}");
 }
 
+/// The names of the paragraph styles flagged as the default after a save of a `styles.xml`
+/// holding `styles`, by name: the reader may give the styles other ids.
+fn flagged_after_save(styles: &str) -> Vec<String> {
+    let styles = format!(r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{styles}</w:styles>"#);
+    let bytes =
+        package("<w:p><w:r><w:t>x</w:t></w:r></w:p>", &[("rId1", &format!("{REL}/styles"), "styles.xml")], &[], &[("word/styles.xml", &styles)]);
+    let s = text(&save(&wordcraft_docx::read(&bytes).unwrap()), "word/styles.xml");
+    s.split("<w:style ")
+        .skip(1)
+        .filter(|st| {
+            let open = &st[..st.find('>').unwrap_or(st.len())];
+            open.contains(r#"w:type="paragraph""#) && open.contains(r#"w:default="1""#)
+        })
+        .filter_map(|st| st.split(r#"<w:name w:val=""#).nth(1)?.split('"').next())
+        .map(String::from)
+        .collect()
+}
+
+/// A style defined twice counts by its later definition: an English `Normal` keeps its flag only
+/// when that definition is the last flagged paragraph style in the file, and then stays the last
+/// flagged one through a save.
+#[test]
+fn an_english_normal_defined_twice_keeps_the_default_word_takes() {
+    let p = |id: &str, flag: &str| format!(r#"<w:style w:type="paragraph"{flag} w:styleId="{id}"><w:name w:val="{id}"/></w:style>"#);
+    let on = r#" w:default="1""#;
+    assert_eq!(flagged_after_save(&[p("Normalny", on), p("Normal", on), p("Normal", "")].concat()), ["Normalny"]);
+    assert_eq!(flagged_after_save(&[p("Normalny", on), p("Normal", on), p("Normalny", on)].concat()), ["Normalny"]);
+    assert_eq!(flagged_after_save(&[p("Normal", on), p("Normalny", on), p("Normal", on)].concat()), ["Normal"]);
+}
+
 #[test]
 fn list_identities_survive_and_a_copied_definition_gets_none() {
     let numbering = r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0"><w:nsid w:val="1F2E3D4C"/><w:multiLevelType w:val="hybridMultilevel"/><w:tmpl w:val="0415000F"/><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#;
