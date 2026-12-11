@@ -1,0 +1,1 @@
+- 2026-12-11 · When a chart or SmartArt label needs a fallback font only for check boxes, ticking a box keeps it in the same face as body text (#8506).
