@@ -310,13 +310,14 @@ impl Assistant {
 
     /// Starts a turn with the person's message and the files attached in the pane. When it can't
     /// start, the files stay attached and the reason is shown; the error says why.
-    pub fn send(&mut self, ctx: &egui::Context, text: String) -> Result<(), String> {
+    /// `origin` is the window or document the turn works on: the one in front when it starts.
+    pub fn send(&mut self, ctx: &egui::Context, text: String, origin: Option<u64>) -> Result<(), String> {
         let text = text.trim().to_string();
         if (text.is_empty() && self.pending.is_empty()) || self.busy() {
             return Err("Nothing to send.".into());
         }
         let files = std::mem::take(&mut self.pending);
-        let started = self.start_turn(ctx, &text, &files);
+        let started = self.start_turn(ctx, &text, &files, origin);
         if let Err(e) = &started {
             self.pending = files;
             self.transcript.push(Entry::Notice(e.clone()));
@@ -327,7 +328,7 @@ impl Assistant {
 
     /// Starts a turn with `text` and `files`. The message joins the conversation only once its
     /// thread runs; otherwise nothing changes and the error says why.
-    fn start_turn(&mut self, ctx: &egui::Context, text: &str, files: &[attach::Attachment]) -> Result<(), String> {
+    fn start_turn(&mut self, ctx: &egui::Context, text: &str, files: &[attach::Attachment], origin: Option<u64>) -> Result<(), String> {
         if self.busy() {
             return Err(tl!("The assistant is still answering the last message.").to_owned());
         }
@@ -361,7 +362,7 @@ impl Assistant {
         })?;
         self.history = history;
         self.push_message(text, files.iter().map(|f| f.name.clone()).collect());
-        self.job = Some(Job { requests: req_rx, events: ev_rx, stop, origin: None });
+        self.job = Some(Job { requests: req_rx, events: ev_rx, stop, origin });
         self.stick_to_bottom = true;
         Ok(())
     }
@@ -387,7 +388,7 @@ impl Assistant {
 /// focus stays in the message box: whether it started.
 fn send_now(app: &mut WordApp, ctx: &egui::Context, text: String) -> bool {
     let shown = app.assistant.transcript.len();
-    match app.assistant.send(ctx, text) {
+    match app.assistant.send(ctx, text, Some(app.session.document_id())) {
         Ok(()) => true,
         Err(e) => {
             if app.assistant.transcript.len() > shown {
@@ -473,9 +474,11 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
                     app.assistant.transcript.push(Entry::Notice(e));
                 }
                 if signed_out {
-                    // The pane shows the sign-in form again; the conversation stays.
+                    // The pane shows the sign-in form again; the conversation stays. The sign-in is
+                    // not looked for again until the person signs in: the CLI may still hand out
+                    // the token the API just refused.
                     app.assistant.profile = None;
-                    app.assistant.checked = false;
+                    app.assistant.checked = true;
                 }
                 finished = true;
             }
@@ -648,8 +651,8 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     }
     let area = ui.available_rect_before_wrap();
     if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-        // While no pointer position comes with the drag, the open pane takes the files.
-        app.assistant.drop_over = Some(ctx.input(|i| i.pointer.latest_pos()).is_none_or(|p| area.contains(p)));
+        // Only a drag seen over the pane is for it: with no pointer position, the files open.
+        app.assistant.drop_over = Some(ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| area.contains(p)));
         if app.assistant.drop_over == Some(true) {
             ui.painter().rect_stroke(area, 10.0, egui::Stroke::new(2.0, ink.accent), egui::StrokeKind::Inside);
             ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, tl!("Drop files to attach them"), bold(BODY_SIZE), ink.link);
@@ -934,10 +937,10 @@ fn attachment_chips(app: &mut WordApp, ui: &mut Ui, ink: &Ink) {
 /// Files dropped on the window: while the assistant's pane is open and ready, those dropped on it
 /// are attached to the next message; the others are given back, to open or insert as usual.
 pub(crate) fn take_drops(app: &mut WordApp, files: Vec<DroppedFile>) -> Vec<DroppedFile> {
-    // A drop the window saw no drag for (some platforms report none) goes to the open pane: only
-    // a drag seen elsewhere keeps the files out of it.
+    // Only a drop the window saw dragged over the pane is attached. One it saw no drag for (some
+    // platforms report none) may be meant for the page: it opens, as it did before the pane.
     let over = app.assistant.drop_over.take();
-    if files.is_empty() || !app.assistant.open || !app.assistant.ready() || over == Some(false) {
+    if files.is_empty() || !app.assistant.open || !app.assistant.ready() || over != Some(true) {
         return files;
     }
     let (paths, rest): (Vec<DroppedFile>, Vec<DroppedFile>) = files.into_iter().partition(|f| f.path.is_some() || f.bytes.is_some());
@@ -985,7 +988,7 @@ pub fn ask(app: &mut WordApp, ctx: &egui::Context, p: &Json) -> Result<Json, Str
     }
     // This request's files only: none of the pane's attachments, and nothing kept if one fails.
     let attached = files.iter().map(|f| attach::load(std::path::Path::new(f))).collect::<Result<Vec<_>, _>>()?;
-    a.start_turn(ctx, &text, &attached)?;
+    a.start_turn(ctx, &text, &attached, Some(app.session.document_id()))?;
     Ok(json!({"sent": true}))
 }
 
@@ -1695,7 +1698,8 @@ mod tests {
         events.send(Event::Finished { history: Vec::new(), error: Some("refused".into()), signed_out: true }).expect("listening");
         poll(&mut app, &crate::test_harness::context());
         assert!(app.assistant.profile.is_none());
-        assert!(!app.assistant.checked, "the sign-in is looked for again");
+        app.assistant.check_sign_in();
+        assert!(app.assistant.check.is_none(), "the refused sign-in isn't taken up again by itself");
         assert!(matches!(app.assistant.transcript.first(), Some(Entry::User(_))));
     }
 
@@ -1729,6 +1733,21 @@ mod tests {
         assert!(!app.assistant.busy());
         assert_eq!(app.assistant.pending.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["mine.txt"]);
         assert!(app.assistant.history.is_empty());
+    }
+
+    /// A drop the window saw no drag over the pane for opens as usual, even with the pane ready;
+    /// one dragged over the pane is attached.
+    #[test]
+    fn only_a_drop_seen_over_the_pane_is_attached() {
+        let (mut app, _requests, _events) = app_with_job();
+        app.assistant.open = true;
+        app.assistant.saved_key = Some("test-key".into());
+        let dropped = || vec![DroppedFile { name: "notes.txt".into(), path: None, bytes: Some(Arc::from(&b"notes"[..])), handle: None }];
+        assert_eq!(take_drops(&mut app, dropped()).len(), 1, "no drag seen: the file opens");
+        assert!(app.assistant.pending.is_empty());
+        app.assistant.drop_over = Some(true);
+        assert!(take_drops(&mut app, dropped()).is_empty());
+        assert_eq!(app.assistant.pending.len(), 1);
     }
 
     /// A message that can't start is said, not only shown: focus stays in the message box.

@@ -320,7 +320,12 @@ fn inline_into(job: &mut LayoutJob, src: &str, look: &Look, font: &FontId, color
         if !no_link && let Some(r) = rest.strip_prefix('[') {
             match r.find("](").and_then(|close| r[close + 2..].find(')').map(|end| (close, end))) {
                 Some((close, end)) => {
-                    job.append(&r[..close], 0.0, link.clone());
+                    let (text, address) = (&r[..close], &r[close + 2..close + 2 + end]);
+                    job.append(text, 0.0, link.clone());
+                    // The answer is text, not a page: the address stays in it, to read or copy.
+                    if !address.is_empty() && address != text {
+                        job.append(&format!(" ({address})"), 0.0, plain.clone());
+                    }
                     rest = &r[close + 2 + end + 1..];
                     continue;
                 }
@@ -352,7 +357,7 @@ mod tests {
     #[test]
     fn markup_is_taken_out_of_the_text() {
         let job = inline("Set **A1** to `=SUM(B:B)`, see [the docs](https://example.com).", &look(), &FontId::proportional(14.0), Color32::BLACK);
-        assert_eq!(job.text, "Set A1 to =SUM(B:B), see the docs.");
+        assert_eq!(job.text, "Set A1 to =SUM(B:B), see the docs (https://example.com).");
         let odd = inline("2 * 3 and a lone ` tick", &look(), &FontId::proportional(14.0), Color32::BLACK);
         assert_eq!(odd.text, "2 * 3 and a lone ` tick");
     }
@@ -388,6 +393,17 @@ mod tests {
         let src = "[".repeat(20_000) + &"`".repeat(3) + "**";
         let job = inline(&src, &look(), &FontId::proportional(14.0), Color32::BLACK);
         assert_eq!(job.text.len(), src.len() - 2);
+    }
+
+    #[test]
+    fn links_keep_their_address() {
+        let job = inline(
+            "See [the report](https://example.com/r) or [https://a.example](https://a.example).",
+            &look(),
+            &FontId::proportional(14.0),
+            Color32::BLACK,
+        );
+        assert_eq!(job.text, "See the report (https://example.com/r) or https://a.example.");
     }
 
     #[test]
