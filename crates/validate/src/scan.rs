@@ -667,6 +667,8 @@ struct Frame {
     is_tc: bool,
     /// A `w:p` frame: math placement is judged against paragraph ancestry.
     is_p: bool,
+    /// A later noncanonical spelling in this paragraph can still suppress these ends (#8911).
+    pending_field_ends: usize,
     /// A `w:footnotePr` frame: its `w:footnote` children are listing entries.
     is_footnote_pr: bool,
     /// A `w:mailMerge` frame: a `w:headerSource` child is HEADERSOURCE-PRESENT.
@@ -759,7 +761,7 @@ struct State {
     wrapper_depth: i64,
     fld_depth: i64,
     fld_extra_end: usize,
-    /// A noncanonical spelling makes field balance unreliable for this story (#8850).
+    /// A noncanonical spelling makes open and subsequent field pairings unreliable (#8850).
     fld_noncanonical: bool,
     fld_state_unknown: bool,
     move_from_start: BTreeSet<DecimalId>,
@@ -1264,12 +1266,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     // scoped to the branch element's subtree).
                     restore_branch(&mut state, f.alt_branch_prev);
                     if !f.suppressed {
-                        if f.is_del {
-                            state.del_depth -= 1;
-                        }
-                        if f.is_wrapper {
-                            state.wrapper_depth -= 1;
-                        }
+                        close_structure(&mut state, &f);
                         close_cell(&mut state, &f, part, role, acc);
                     }
                 }
@@ -1650,6 +1647,7 @@ fn frame_for(id: &ElemId) -> Frame {
         unresolved: unresolved_roles(id),
         is_tc: w && local == "tc",
         is_p: w && local == "p",
+        pending_field_ends: 0,
         is_footnote_pr: w && local == "footnotePr",
         is_mail_merge: w && local == "mailMerge",
         is_txbx_content: w && local == "txbxContent",
@@ -1689,6 +1687,19 @@ fn frame_for(id: &ElemId) -> Frame {
         alt: false,
         alt_branch_prev: None,
         suppressed: false,
+    }
+}
+
+/// Leave the scopes entered by `record_structure` and commit the paragraph's proven ends.
+fn close_structure(state: &mut State, frame: &Frame) {
+    if frame.is_del {
+        state.del_depth -= 1;
+    }
+    if frame.is_wrapper {
+        state.wrapper_depth -= 1;
+    }
+    if !state.fld_noncanonical {
+        state.fld_extra_end += frame.pending_field_ends;
     }
 }
 
@@ -3393,7 +3404,7 @@ fn push_capped<T>(into: &mut Observed<Vec<(T, String)>>, cap: usize, capped: &mu
 fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, part: &str, acc: &mut Acc, empty: bool) {
     observation_contract! {
         rules: "CUSTOMXML-SCHEMA,STRUCT-DELTEXT";
-        collections: "field.frames*1,field.move_from_end*1,field.move_from_names*1,field.move_from_start*2,field.move_start_ids*4,field.move_to_end*1,field.move_to_names*1,field.move_to_start*2,field.withheld*1";
+        collections: "field.frames*2,field.move_from_end*1,field.move_from_names*1,field.move_from_start*2,field.move_start_ids*4,field.move_to_end*1,field.move_to_names*1,field.move_to_start*2,field.withheld*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -3409,15 +3420,16 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
                 match crate::xml::attr_value_legacy(attr).as_deref() {
                     Some("begin") => state.fld_depth += 1,
                     Some("end") => {
-                        if state.fld_depth == 0 {
-                            if state.fld_state_unknown {
-                            } else if state.fld_unresolved_seen {
+                        if state.fld_depth > 0 {
+                            state.fld_depth -= 1;
+                        } else if !state.fld_state_unknown && !state.fld_noncanonical {
+                            if state.fld_unresolved_seen {
                                 state.fld_end_withheld = true;
+                            } else if let Some(para) = state.frames.iter_mut().rev().find(|f| f.is_p) {
+                                para.pending_field_ends += 1;
                             } else {
                                 state.fld_extra_end += 1;
                             }
-                        } else {
-                            state.fld_depth -= 1;
                         }
                     }
                     Some("separate") => {}
@@ -3728,9 +3740,9 @@ fn completed_pairs<K: Eq + std::hash::Hash>(values: &BTreeSet<K>) -> Option<Comp
 /// are monotone (a longer scan cannot make them false) and are emitted on every scan, complete or
 /// not. The rules in this class are:
 ///
-/// - `FLD-UNBALANCED` for a `w:fldChar` `end` seen at field depth 0 — field nesting is ordered, so
-///   the prefix proves the end is unbalanced unless a noncanonical field spelling makes the
-///   story's field balance unreliable.
+/// - `FLD-UNBALANCED` for a `w:fldChar` `end` seen at field depth 0 outside a paragraph or
+///   in a paragraph that has closed without a noncanonical marker. A later paragraph cannot
+///   supply the missing earlier begin. Open fields can still span paragraphs.
 /// - `STRUCT-MOVE-UNPAIRED` for a duplicate move range-start id — once an id has appeared twice in
 ///   the prefix, the duplicate exists regardless of the rest.
 /// - `PARAID-DUP` for a repeated `w14:paraId` value in the part — same reasoning.
@@ -3756,7 +3768,7 @@ fn finish_prefix(state: &State, part: &str, acc: &mut Acc) {
             );
         }
     }
-    if state.fld_extra_end > 0 && !state.fld_noncanonical {
+    if state.fld_extra_end > 0 {
         acc.add(&crate::FLD_UNBALANCED, Some(part.to_string()), format!("{part} has {} w:fldChar end(s) with no open begin", state.fld_extra_end));
     }
 }
@@ -3805,20 +3817,20 @@ fn finish_completion(state: &State, part: &str, acc: &mut Acc) {
     }
 }
 
-/// Whether running [`finish_completion`] on the accumulated state would emit at least one report.
+/// Whether completing the open paragraphs and running [`finish_completion`] would emit a report.
 /// A matched pair before the break emits nothing; an unmatched begin or end does. (A duplicate move
 /// id is prefix-established, so it is not part of this test.)
 fn completion_dependent_pending(state: &State) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.bookmark_ends*1,field.bookmark_starts*1,field.comment_range_end_ids*1,field.comment_range_start_ids*1,field.move_from_end*1,field.move_from_names*1,field.move_from_start*1,field.move_to_end*1,field.move_to_names*1,field.move_to_start*1";
+        collections: "field.bookmark_ends*1,field.bookmark_starts*1,field.comment_range_end_ids*1,field.comment_range_start_ids*1,field.frames*1,field.move_from_end*1,field.move_from_names*1,field.move_from_start*1,field.move_to_end*1,field.move_to_names*1,field.move_to_start*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    (state.fld_depth > 0 && !state.fld_noncanonical)
+    (!state.fld_noncanonical && (state.fld_depth > 0 || state.frames.iter().any(|f| f.pending_field_ends > 0)))
         || state.move_from_start != state.move_from_end
         || state.move_to_start != state.move_to_end
         || state.move_from_names != state.move_to_names
@@ -5950,6 +5962,17 @@ mod tests {
         assert!(!scan.syntax_complete);
         assert!(!scan.facts_complete);
         assert!(!scan.facts.bookmarks.is_complete());
+    }
+
+    #[test]
+    fn an_extra_field_end_in_a_truncated_paragraph_leaves_pairing_incomplete() {
+        let xml = format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r>"#);
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let scan = scan_part("word/document.xml", &xml, PartRole::Main, &mut acc);
+        assert!(scan.malformed.is_some());
+        let report = acc.finish();
+        assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
+        assert!(report.coverage_notes.iter().any(|note| note.contains("pairing")), "{report:?}");
     }
 
     #[test]

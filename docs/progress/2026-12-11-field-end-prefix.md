@@ -1,0 +1,1 @@
+- 2026-12-11 · DOCX validation waits for the paragraph to close before reporting an extra field end, so stopping early cannot turn a tolerated spelling later in that paragraph into a failure (#8911).

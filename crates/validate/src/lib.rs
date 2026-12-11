@@ -8309,6 +8309,32 @@ mod budget_tests {
         assert_eq!(stopped.verdict, Verdict::Fail, "an established Error outranks the stop's INCOMPLETE: {:?}", stopped.findings);
     }
 
+    /// #8911: a spelling later in the same paragraph can still suppress the extra end.
+    /// Once its paragraph closes, the end is evidence even if a later paragraph uses that spelling.
+    #[test]
+    fn a_budget_stop_does_not_change_which_field_ends_are_proven() {
+        for (boundary, proven) in [("", false), ("</w:p><w:p>", true)] {
+            let filler = "<w:r><w:t>x</w:t></w:r>".repeat(80);
+            let doc = format!(
+                r#"<w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r>{boundary}{filler}<w:r><w:fldChar w:fldCharType="Begin"/></w:r></w:p></w:body></w:document>"#
+            );
+            let zip = tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc.into_bytes()),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ]);
+            let stopped = validate_bytes_limited(&zip, Limits { events: 25, ..Limits::default() });
+            assert!(stopped.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("XML events")), "{stopped:?}");
+            let full = validate_bytes(&zip);
+            for report in [&stopped, &full] {
+                assert_eq!(report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), proven, "{boundary:?}: {report:?}");
+            }
+            assert_eq!(stopped.verdict, if proven { Verdict::Fail } else { Verdict::Incomplete });
+            assert_eq!(full.verdict, if proven { Verdict::Fail } else { Verdict::Pass });
+        }
+    }
+
     /// §3 canary (b): a malformed part whose scanned prefix leaves a `fldChar begin` unclosed marks
     /// the run INCOMPLETE with a note naming the part, and reports no FLD-UNBALANCED Error, because
     /// the completion-dependent check that would decide it could not run.
