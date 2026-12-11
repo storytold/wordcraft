@@ -2550,7 +2550,7 @@ fn reachability(
 ) -> (HashSet<String>, HashSet<String>, bool, (usize, usize)) {
     observation_contract! {
         rules: "-";
-        collections: "access.missing*2,field.rels*1,type.CompleteSet*1,type.HashMap*2,type.HashSet*5,type.Vec*2";
+        collections: "access.missing*2,field.rels*1,type.CompleteSet*1,type.HashMap*2,type.HashSet*6,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2560,7 +2560,8 @@ fn reachability(
     let has_unexamined_dup =
         |lower: &str| unexamined_reader_dups && unexamined_duplicate_names.is_none_or(|names| !names.folded.missing(&lower.to_string()));
     let in_suffix = |lower: &str| suffix_rels.is_none_or(|names| !names.missing(&lower.to_string()));
-    let is_reader_collapsed = |lower: &str| reader_collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(lower));
+    let collapsed_lower: HashSet<String> = reader_collapsed_names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    let is_reader_collapsed = |lower: &str| collapsed_lower.contains(lower);
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, r) in rels.iter().enumerate() {
         by_name.entry(r.name.to_ascii_lowercase()).or_default().push(i);
@@ -4085,6 +4086,46 @@ mod tests {
         let (_, _, dup_truncated, (_, dup_keys)) = reachability(&rels, &HashSet::new(), empty_suffix.as_ref(), true, Some(&dup_hit));
         assert!(dup_truncated, "missing group in unexamined duplicates must mark reachability truncated");
         assert!(dup_keys <= rels.len());
+    }
+
+    /// PR #8303 CR perf: `reachability()` folds mixed-case `reader_collapsed_names` once before
+    /// the walk so lowercase lookups match mixed-case root and target `.rels` entries without
+    /// falsely matching unrelated names.
+    #[test]
+    fn cr8303_reachability_reader_collapsed_mixed_case_membership() {
+        let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+        let rels = vec![RelsPart {
+            name: "_rels/.rels".to_string(),
+            rels: vec![Rel {
+                id: "r1".into(),
+                role: RelationKind::parse(office),
+                kind: office.to_string(),
+                target_abs: Some("word/document.xml".to_string()),
+                external: false,
+                dtd_defaulted_external: false,
+            }],
+            incomplete: false,
+            edges_incomplete: false,
+            truncated: false,
+            unreadable: false,
+            inventory_complete: true,
+        }];
+        let empty_suffix = Observed::complete(HashSet::new()).into_complete_set();
+
+        // Mixed-case root `.rels` stored in `reader_collapsed_names` matches lowercase `_rels/.rels`.
+        let root_collapsed = HashSet::from(["_RELS/.Rels".to_string()]);
+        let (_, _, root_truncated, _) = reachability(&rels, &root_collapsed, empty_suffix.as_ref(), false, None);
+        assert!(root_truncated, "mixed-case root .rels in reader_collapsed_names must mark reachability truncated");
+
+        // Mixed-case reached target `.rels` stored in `reader_collapsed_names` matches lowercase lookup.
+        let target_collapsed = HashSet::from(["Word/_RELS/Document.XML.Rels".to_string()]);
+        let (_, _, target_truncated, _) = reachability(&rels, &target_collapsed, empty_suffix.as_ref(), false, None);
+        assert!(target_truncated, "mixed-case target .rels in reader_collapsed_names must mark reachability truncated");
+
+        // Unrelated mixed-case entry in `reader_collapsed_names` must not mark reachability truncated.
+        let unrelated_collapsed = HashSet::from(["Word/_RELS/Other.XML.Rels".to_string()]);
+        let (_, _, unrelated_truncated, _) = reachability(&rels, &unrelated_collapsed, empty_suffix.as_ref(), false, None);
+        assert!(!unrelated_truncated, "unrelated mixed-case entry must not mark reachability truncated");
     }
 
     /// PR #8303 review 6210005610 finding 3: a suffix owner part whose name differs only in case
