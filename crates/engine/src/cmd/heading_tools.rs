@@ -560,9 +560,22 @@ fn style_has_numbering(s: &Session, id: &str) -> bool {
         .is_some_and(|n| n.num != 0)
 }
 
+/// The document's Body destination: its default paragraph style, with the built-in `Normal` as
+/// fallback. DOCX can mark any id as default (`Normalny` in localized files), so the literal
+/// `Normal` id cannot be used for preview, preflight, no-op checks and the write (#10126 review).
+/// Resolving once here keeps all four call sites on the same style.
+fn body_style_id(s: &Session) -> Option<String> {
+    s.doc.styles.styles.iter()
+        .find(|st| st.default && st.kind == StyleKind::Paragraph)
+        .or_else(|| s.doc.styles.styles.iter().find(|st| st.id == "Normal" && st.kind == StyleKind::Paragraph))
+        .map(|st| st.id.clone())
+}
+
 /// Whether applying `id` must clear a direct numbering override. `NumRef { num: 0, level: 0 }`
 /// left by "turn numbering off" suppresses a style-linked number just like a real numPr.
-fn numbering_needs_clear(s: &Session, p: &wordcraft_doc::Paragraph, id: &str) -> bool {
+/// `body_id` lets a localized default Body style clear stale direct numbering without relying
+/// on the literal `Normal` id (#10126 review).
+fn numbering_needs_clear(s: &Session, p: &wordcraft_doc::Paragraph, id: &str, body_id: Option<&str>) -> bool {
     if style_has_numbering(s, id) {
         return p.props.numbering.is_some();
     }
@@ -571,7 +584,7 @@ fn numbering_needs_clear(s: &Session, p: &wordcraft_doc::Paragraph, id: &str) ->
     // though the target style is unnumbered. Use the resolved role, not an id prefix, so a
     // localized target such as `FirstSubsection` behaves like `Heading2` (#10126 review).
     let heading_role = resolved_level(s, id).is_some() || is_cover_or_title_style(id, &style_name(s, id));
-    (id == "Normal" || heading_role)
+    (body_id == Some(id) || heading_role)
         && p.props.numbering.is_some_and(|n| n.num != 0)
 }
 
@@ -624,12 +637,12 @@ fn numbering_participation(s: &Session, props: &ParaProps) -> Option<wordcraft_d
 /// Whether submitting `target` would replace or discard a generated label the paragraph already
 /// has, or change which list it participates in. The direct-override check alone misses a custom
 /// body style that supplies the number through its style chain (#10126 review).
-fn numbering_label_would_change(s: &Session, p: &wordcraft_doc::Paragraph, target: &str) -> bool {
+fn numbering_label_would_change(s: &Session, p: &wordcraft_doc::Paragraph, target: &str, body_id: Option<&str>) -> bool {
     let current = automatic_numbering(s, &p.props);
     let current_list = numbering_participation(s, &p.props);
     let mut props = p.props.clone();
     props.style = Some(target.to_string());
-    if numbering_needs_clear(s, p, target) {
+    if numbering_needs_clear(s, p, target, body_id) {
         props.numbering = None;
     }
     let target_number = automatic_numbering(s, &props);
@@ -643,10 +656,10 @@ fn numbering_label_would_change(s: &Session, p: &wordcraft_doc::Paragraph, targe
 }
 
 /// A style is only really applied when no direct outline or numbering override still wins over it.
-fn style_applied(s: &Session, p: &wordcraft_doc::Paragraph, id: &str) -> bool {
+fn style_applied(s: &Session, p: &wordcraft_doc::Paragraph, id: &str, body_id: Option<&str>) -> bool {
     s.doc.styles.resolve_para(&p.props).style == id
         && p.props.outline_level.is_none()
-        && !numbering_needs_clear(s, p, id)
+        && !numbering_needs_clear(s, p, id, body_id)
 }
 
 /// Validate every target the command would apply before changing any paragraph. Format-only
@@ -654,6 +667,10 @@ fn style_applied(s: &Session, p: &wordcraft_doc::Paragraph, id: &str) -> bool {
 /// changed silently.
 fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bool) -> Result<(), CmdError> {
     let cache = heading_style_cache(s);
+    // Resolve the Body destination once and use it for availability, preflight and the write so
+    // a localized default (`Normalny`) is treated exactly like `Normal` (#10126 review).
+    let body_id = body_style_id(s);
+    let body_blocked = body_id.as_deref().is_some_and(|id| resolved_level(s, id).is_some());
     // An explicit level the document cannot supply must fail before any edit; otherwise the
     // dialog closes with only a silent `skipped` increment.
     if use_map {
@@ -663,11 +680,11 @@ fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bo
             {
                 return Err(CmdError::Params(format!("no heading style for level {level}")));
             }
-            // An explicit `body` mapping cannot demote anything when Normal itself carries an
-            // outline level. Refuse it before writing instead of reporting a silent skip that a
-            // script cannot distinguish from tables and fields (#10126 review).
-            if matches!(target, Target::Body) && resolved_level(s, "Normal").is_some() {
-                return Err(CmdError::Params("body target is unavailable: Normal has an outline level".into()));
+            // An explicit `body` mapping cannot demote anything when the Body destination itself
+            // carries an outline level. Refuse it before writing instead of reporting a silent
+            // skip that a script cannot distinguish from tables and fields (#10126 review).
+            if matches!(target, Target::Body) && body_blocked {
+                return Err(CmdError::Params("body target is unavailable: the default paragraph style has an outline level".into()));
             }
         }
     }
@@ -691,18 +708,18 @@ fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bo
                 .map(Target::Heading)
         });
         let target_id = match derived {
-            // Apply skips a `body` row when Normal itself supplies an outline level (assigning it
-            // would not demote the paragraph). Preflight must use the same eligibility rule, or a
-            // locked Normal rejects the whole map even though that row would never write (#10126
-            // review). Keep the lock check when Apply would actually write Normal.
-            Some(Target::Body) if resolved_level(s, "Normal").is_none() => Some("Normal".to_string()),
+            // Apply skips a `body` row when the Body destination itself supplies an outline level
+            // (assigning it would not demote the paragraph). Preflight must use the same eligibility
+            // rule, or a locked localized default rejects the whole map even though that row would
+            // never write (#10126 review). Keep the lock check when Apply would actually write it.
+            Some(Target::Body) if !body_blocked => body_id.clone(),
             Some(Target::Body) => None,
             Some(Target::Heading(level)) => cache[level as usize].clone(),
             Some(Target::Keep) | None => None,
         };
         // A true no-op writes nothing, so a locked style may stay locked for that paragraph.
         if let Some(id) = target_id
-            && !style_applied(s, p, &id)
+            && !style_applied(s, p, &id, body_id.as_deref())
         {
             targets.insert(id);
         }
@@ -718,10 +735,11 @@ fn set_style(s: &mut Session, path: &Path, id: &str) {
     // numbering override the target style replaces. Compute the decision before taking the
     // mutable paragraph borrow; an id-prefix rule here would disagree with `style_applied` for
     // localized/custom heading styles (#10126 round-10 review).
+    let body_id = body_style_id(s);
     let clear_numbering = s
         .doc
         .para(StoryRef::Body, path)
-        .is_some_and(|p| numbering_needs_clear(s, p, id));
+        .is_some_and(|p| numbering_needs_clear(s, p, id, body_id.as_deref()));
     let Ok(p) = s.doc.para_mut(StoryRef::Body, path) else { return };
     p.props.style = Some(id.to_string());
     // The target style must decide the outline role; a stale direct override would still show
@@ -786,14 +804,17 @@ fn preview_heading_style_map(s: &mut Session, _v: &Value) -> CmdResult {
     // (#10126 round-10 review).
     let mut stats: BTreeMap<String, (String, usize, BTreeMap<u8, usize>, String, bool, Vec<Path>)> = BTreeMap::new();
     let field_paths = field_path_set(s);
-    // Assigning Body text is a no-op when Normal itself carries an outline level. Use exactly the
-    // same rule as Apply: `resolved_level` treats level 9 as body text, so an explicit
-    // `outlineLevel: 9` must not block a valid Body choice (#10126 round-10 review).
-    let body_blocked = resolved_level(s, "Normal").is_some();
-    // With formatting protection on, a Body row Apply would actually write targets locked
-    // Normal and the whole map is rejected. Tell the picker per row so it never offers a
-    // choice Apply cannot honour; a locked style that needs no write is still fine (#10126 review).
-    let normal_locked = s.doc.settings.protect_formatting && style_is_locked(s, "Normal");
+    // Resolve the Body destination once so preview and Apply agree even when the default
+    // paragraph style is localized (`Normalny`) rather than literally `Normal` (#10126 review).
+    let body_id = body_style_id(s);
+    // Assigning Body text is a no-op when the Body destination itself carries an outline level.
+    // Use exactly the same rule as Apply: `resolved_level` treats level 9 as body text, so an
+    // explicit `outlineLevel: 9` must not block a valid Body choice (#10126 round-10 review).
+    let body_blocked = body_id.as_deref().is_some_and(|id| resolved_level(s, id).is_some());
+    // With formatting protection on, a Body row Apply would actually write a locked default
+    // paragraph style and the whole map is rejected. Tell the picker per row so it never offers
+    // a choice Apply cannot honour; a locked style that needs no write is still fine (#10126 review).
+    let body_locked = s.doc.settings.protect_formatting && body_id.as_deref().is_some_and(|id| style_is_locked(s, id));
     for path in s.doc.para_paths(StoryRef::Body) {
         if skip_para(s, &path, &field_paths) {
             continue;
@@ -843,7 +864,8 @@ fn preview_heading_style_map(s: &mut Session, _v: &Value) -> CmdResult {
                     .iter()
                     .filter_map(|path| s.doc.para(StoryRef::Body, path))
                     .any(|p| {
-                        numbering_needs_clear(s, p, target) || numbering_label_would_change(s, p, target)
+                        numbering_needs_clear(s, p, target, body_id.as_deref())
+                            || numbering_label_would_change(s, p, target, body_id.as_deref())
                     });
                 if changes_numbering {
                     (TARGET_KEEP.to_string(), "keep")
@@ -880,15 +902,19 @@ fn preview_heading_style_map(s: &mut Session, _v: &Value) -> CmdResult {
         } else {
             (TARGET_KEEP.to_string(), "keep")
         };
-        // Exactly Apply's Body eligibility: a no-op (Normal already applied, including the
-        // direct-override checks in `style_applied`) writes nothing, and a Normal that supplies
-        // an outline level makes the row a skip. Only a real write to a locked Normal is unsafe.
-        let body_available = !normal_locked
-            || body_blocked
-            || paths
-                .iter()
-                .filter_map(|path| s.doc.para(StoryRef::Body, path))
-                .all(|p| style_applied(s, p, "Normal"));
+        // Exactly Apply's Body eligibility: a no-op (the Body destination already applied,
+        // including the direct-override checks in `style_applied`) writes nothing, and a
+        // destination that supplies an outline level makes the row a skip. Only a real write
+        // to a locked localized default is unsafe (#10126 review). No default style means Body
+        // is not offered at all.
+        let body_available = body_id.as_deref().is_some_and(|id| {
+            !body_locked
+                || body_blocked
+                || paths
+                    .iter()
+                    .filter_map(|path| s.doc.para(StoryRef::Body, path))
+                    .all(|p| style_applied(s, p, id, body_id.as_deref()))
+        });
         styles.push(json!({
             "id": id,
             "name": name,
@@ -925,6 +951,9 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
     // Resolve heading styles once per command: large documents can apply hundreds of paragraphs,
     // and the stylesheet cannot change while the command runs.
     let cache = heading_style_cache(s);
+    // Resolve the Body destination once so the write, preflight and preview all target the same
+    // default paragraph style, even when it is localized (`Normalny`) (#10126 review).
+    let body_id = body_style_id(s);
 
     // The preview dialog sends `map: [{styleId, target}]` so the person decides which style goes
     // where. Scripts/agents omit it and get VBA v1.4 behaviour: apply by numbering prefix only,
@@ -982,27 +1011,23 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
                 }
                 Some(Target::Body) => {
                     // The document's default paragraph style is not necessarily named `Normal`
-                    // (DOCX can mark any id as default). Writing the literal id would reference
-                    // a style the file does not define (#10126 review).
-                    let body_id = s.doc.styles.styles.iter()
-                        .find(|st| st.default && st.kind == StyleKind::Paragraph)
-                        .or_else(|| s.doc.styles.styles.iter().find(|st| st.id == "Normal" && st.kind == StyleKind::Paragraph))
-                        .map(|st| st.id.clone());
-                    let Some(body_id) = body_id else {
+                    // (DOCX can mark any id as default). `body_id` was resolved once at command
+                    // start; writing a literal id would reference a style the file lacks (#10126).
+                    let Some(body_ref) = body_id.as_deref() else {
                         skipped += 1;
                         continue;
                     };
                     // If the body style carries an outline level, assigning it does not produce
                     // body text — the paragraph would stay in the outline while the report claims
                     // a successful demotion. Refuse that target instead.
-                    if resolved_level(s, &body_id).is_some() {
+                    if resolved_level(s, body_ref).is_some() {
                         skipped += 1;
                         continue;
                     }
-                    if style_applied(s, p, &body_id) {
+                    if style_applied(s, p, body_ref, body_id.as_deref()) {
                         unchanged += 1;
                     } else {
-                        set_style(s, &path, &body_id);
+                        set_style(s, &path, body_ref);
                         set_body += 1;
                     }
                     continue;
@@ -1012,7 +1037,7 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
                         skipped += 1;
                         continue;
                     };
-                    if style_applied(s, p, &style_id) {
+                    if style_applied(s, p, &style_id, body_id.as_deref()) {
                         unchanged += 1;
                     } else {
                         set_style(s, &path, &style_id);
@@ -1037,7 +1062,7 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
                 skipped += 1;
                 continue;
             };
-            if style_applied(s, p, &id) {
+            if style_applied(s, p, &id, body_id.as_deref()) {
                 unchanged += 1;
             } else {
                 let form = prefix.map(|x| x.form);
@@ -1479,6 +1504,64 @@ mod tests {
         let r = s.run("tools.applyHeadingStyles", &map).unwrap();
         assert_eq!(r["setBody"], json!(1), "{r}");
         assert_eq!(style(&s, 0), "Normalny", "body must use the document's default style id");
+    }
+
+    #[test]
+    fn body_demotion_to_localized_default_clears_stale_direct_numbering() {
+        // A directly numbered heading mapped to an unnumbered localized default (`Normalny`)
+        // must have its stale list reference cleared: layout renders the label from that
+        // reference even though the destination style is unnumbered (#10126 review).
+        let mut s = cover_style_session();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            if let Some(normal) = styles.styles.iter_mut().find(|st| st.id == "Normal") {
+                normal.default = false;
+            }
+            styles.styles.push(Style {
+                id: "Normalny".into(),
+                name: "Normalny".into(),
+                kind: StyleKind::Paragraph,
+                default: true,
+                ..Default::default()
+            });
+        }
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering =
+            Some(wordcraft_doc::props::NumRef { num: 7, level: 0 });
+        s.run("tools.applyHeadingStyles", &json!({"map": [
+            {"styleId": "CoverTitle", "target": "body"}
+        ]})).unwrap();
+        assert_eq!(style(&s, 0), "Normalny", "body must use the localized default");
+        assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props.numbering.is_none(),
+            "a Body role must clear stale direct numbering even when the default is not named Normal");
+    }
+
+    #[test]
+    fn locked_localized_default_is_rejected_by_body_preflight() {
+        // With formatting protection on, writing a locked `Normalny` (the default paragraph
+        // style) must fail preflight; checking only the literal `Normal` would let it through
+        // (#10126 review).
+        let mut s = cover_style_session();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            if let Some(normal) = styles.styles.iter_mut().find(|st| st.id == "Normal") {
+                normal.default = false;
+            }
+            styles.styles.push(Style {
+                id: "Normalny".into(),
+                name: "Normalny".into(),
+                kind: StyleKind::Paragraph,
+                default: true,
+                locked: true,
+                ..Default::default()
+            });
+        }
+        s.doc.settings.protect_formatting = true;
+        let err = s.run("tools.applyHeadingStyles", &json!({"map": [
+            {"styleId": "CoverTitle", "target": "body"}
+        ]})).unwrap_err().to_string();
+        assert!(err.contains("locked") || err.contains("protected") || err.contains("formatting"),
+            "a locked localized default must block the Body write: {err}");
+        assert_eq!(style(&s, 0), "CoverTitle", "preflight must refuse before writing");
     }
 
     #[test]
