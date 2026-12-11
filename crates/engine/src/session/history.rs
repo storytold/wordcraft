@@ -7,17 +7,18 @@ use wordcraft_doc::{InlineObject, Paragraph};
 impl Session {
     /// Allocate foreign form identities away from forms that can reappear in this document.
     /// The clipboard is shared by all open documents, while Undo and Redo belong to this one.
-    pub(crate) fn remap_clipboard_radio_forms(&self, fragment: &mut Fragment) -> wordcraft_doc::Result<()> {
+    pub(crate) fn remap_pasted_radio_forms(&self, fragment: &mut Fragment) -> wordcraft_doc::Result<()> {
         let origin = self.document_id();
-        if !fragment.is_foreign_radio_copy(origin) {
+        if !fragment.needs_radio_form_remap(origin) {
             return Ok(());
         }
         let documents = std::iter::once(&self.doc).chain(self.history.iter().chain(&self.redo).map(|entry| &entry.doc));
         let mut used = document_radio_form_ids(documents);
-        for copied in self.clipboard.iter().chain(self.clip_history.items().iter().map(|item| &item.fragment)) {
+        let clipboard = self.clipboard.iter().chain(self.clip_history.items().iter().map(|item| &item.fragment));
+        for copied in clipboard.chain(self.building_blocks.get(crate::cmd::edit::SPIKE)) {
             copied.reserve_local_radio_forms(origin, &mut used);
         }
-        fragment.remap_clipboard_radio_forms(used)
+        fragment.remap_pasted_radio_forms(origin, used)
     }
 
     /// Snapshot for undo before a change. Returns whether it took a step: typing that is

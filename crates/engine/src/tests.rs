@@ -18282,6 +18282,94 @@ fn paste_all_gives_each_copied_radio_form_its_own_destination_identity() {
     assert_eq!(s.doc, original);
 }
 
+fn spike_radio(s: &mut Session, label: &str) {
+    let range = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.title == label).unwrap();
+    let end = Pos { off: range.end.off + wordcraft_doc::para::OBJ.len_utf8(), ..range.end };
+    run(s, "select.range", json!({"anchor": range.start, "focus": end}));
+    run(s, "edit.spike", json!({}));
+}
+
+#[test]
+fn spike_autotext_preserves_a_local_radio_form_without_emptying_it() {
+    let mut s = Session::new(crate::io::open_bytes("directions.odt", &odt_radio_fixture()).unwrap());
+    let form = clipboard_radio(&s.doc, "South").0;
+    spike_radio(&mut s, "North");
+    let after_cut = s.doc.clone();
+
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.autoText", json!({"insert": "Spike"}));
+    assert_eq!(clipboard_radio(&s.doc, "North"), (form, true, false));
+    assert!(s.building_blocks.contains_key("Spike"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, after_cut);
+
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.insertSpike", json!({}));
+    assert_eq!(clipboard_radio(&s.doc, "North"), (form, true, false));
+    assert!(!s.building_blocks.contains_key("Spike"));
+}
+
+#[test]
+fn spike_preserves_radio_group_and_piece_order_across_documents() {
+    let open = |prefix| crate::io::open_bytes("directions.odt", &odt_radio_fixture_with_prefix(prefix)).unwrap();
+    let mut s = Session::new(open(""));
+    let destination = s.document_id();
+    let local = clipboard_radio(&s.doc, "East").0;
+
+    let first = s.add_document(open("First"));
+    assert_eq!(clipboard_radio(&s.doc, "FirstEast").0, local);
+    spike_radio(&mut s, "FirstEast");
+    s.activate(destination).unwrap();
+    spike_radio(&mut s, "East");
+    s.activate(first).unwrap();
+    spike_radio(&mut s, "FirstWest");
+    s.add_document(open("Second"));
+    assert_eq!(clipboard_radio(&s.doc, "SecondEast").0, local);
+    spike_radio(&mut s, "SecondEast");
+    s.activate(destination).unwrap();
+    spike_radio(&mut s, "West");
+
+    s.add_document(open("Clipboard"));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    s.activate(destination).unwrap();
+    s.reset_history(); // The pending Spike is the only remaining copy of the local form.
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    assert_ne!(clipboard_radio(&s.doc, "ClipboardNorth").0, local);
+    let before_spike = s.doc.clone();
+
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.autoText", json!({"insert": "Spike"}));
+    let first_form = clipboard_radio(&s.doc, "FirstEast").0;
+    assert_eq!(clipboard_radio(&s.doc, "FirstWest"), (first_form, false, false));
+    assert_eq!(clipboard_radio(&s.doc, "East"), (local, true, true));
+    assert_ne!(first_form, local);
+    assert!(s.building_blocks.contains_key("Spike"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before_spike);
+
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.insertSpike", json!({}));
+    assert!(!s.building_blocks.contains_key("Spike"));
+    let ranges = s.doc.control_ranges(StoryRef::Body);
+    let labels: Vec<_> = ranges.iter().rev().take(5).map(|r| r.control.title.as_str()).collect();
+    assert_eq!(labels, ["West", "SecondEast", "FirstWest", "East", "FirstEast"]);
+
+    let first_form = clipboard_radio(&s.doc, "FirstEast").0;
+    let second = clipboard_radio(&s.doc, "SecondEast").0;
+    let clip_first = clipboard_radio(&s.doc, "ClipboardNorth").0;
+    let clip_second = clipboard_radio(&s.doc, "ClipboardEast").0;
+    let forms = std::collections::BTreeSet::from([local, first_form, second, clip_first, clip_second]);
+    assert_eq!(forms.len(), 5);
+    assert_eq!(clipboard_radio(&s.doc, "West"), (local, false, false));
+    run(&mut s, "developer.toggleCheckBox", json!({"control": "FirstWest"}));
+    assert_eq!(clipboard_radio(&s.doc, "FirstWest"), (first_form, false, true));
+    assert_eq!(clipboard_radio(&s.doc, "FirstEast"), (first_form, true, false));
+    assert_eq!(clipboard_radio(&s.doc, "East"), (local, true, true));
+    assert_eq!(clipboard_radio(&s.doc, "SecondEast"), (second, true, true));
+}
+
 #[test]
 fn foreign_radio_paste_reserves_form_ids_from_a_cut_in_the_destination() {
     for (keep_active_copy, evict_undo) in [(false, false), (false, true), (true, true)] {

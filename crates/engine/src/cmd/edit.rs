@@ -287,7 +287,7 @@ fn cut(s: &mut Session, _: &Value) -> CmdResult {
 }
 
 /// The AutoText entry the Spike collects into.
-const SPIKE: &str = "Spike";
+pub(crate) const SPIKE: &str = "Spike";
 
 /// Ctrl+F3: cut the selection to the end of the Spike. The clipboard is left alone.
 fn spike(s: &mut Session, _: &Value) -> CmdResult {
@@ -302,13 +302,15 @@ fn spike(s: &mut Session, _: &Value) -> CmdResult {
     }
     delete_selection(s)?;
     super::controls::restore_placeholder(s)?;
-    s.building_blocks.entry(SPIKE.to_string()).or_default().append_piece(piece);
+    let document_id = s.document_id();
+    s.building_blocks.entry(SPIKE.to_string()).or_default().append_spike_piece(piece, document_id)?;
     sel_result(s)
 }
 
 /// Ctrl+Shift+F3: insert everything the Spike collected, in order, and empty it.
 fn insert_spike(s: &mut Session, _: &Value) -> CmdResult {
-    let frag = s.building_blocks.get(SPIKE).cloned().ok_or_else(|| CmdError::Disabled("edit.insertSpike: the Spike is empty".into()))?;
+    let mut frag = s.building_blocks.get(SPIKE).cloned().ok_or_else(|| CmdError::Disabled("edit.insertSpike: the Spike is empty".into()))?;
+    s.remap_pasted_radio_forms(&mut frag)?;
     super::paste::insert(s, frag)?;
     s.building_blocks.remove(SPIKE);
     sel_result(s)
@@ -468,7 +470,7 @@ fn clip_index(s: &Session, v: &Value) -> Result<usize, CmdError> {
 
 /// Paste a collected item through the normal paste path. The clipboard itself stays as it was.
 fn paste_clip(s: &mut Session, mut f: Fragment) -> CmdResult {
-    s.remap_clipboard_radio_forms(&mut f)?;
+    s.remap_pasted_radio_forms(&mut f)?;
     s.forget_carried();
     insert_pasted(s, super::paste::Pasted::Fragment(f))
 }
@@ -485,7 +487,7 @@ fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
     let multiple = all.len() > 1;
     for mut f in all {
         if multiple {
-            s.remap_clipboard_radio_forms(&mut f)?;
+            s.remap_pasted_radio_forms(&mut f)?;
             // Insert each item at the end of the last one. Cell paste can overwrite a
             // previous item or insert rows ahead of it.
             super::paste::insert_as_is(s, f)?;
