@@ -939,7 +939,7 @@ fn drag_preview_uses_the_replacement_objects_pixels_at_the_same_anchor() {
     let app = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
     let mut h = rotation_window(app);
 
-    let drag = |h: &mut H, grab: (f32, f32)| {
+    let start_drag = |h: &mut H, grab: (f32, f32)| {
         let o = h.state_mut().session.layout().object(&at, 0).unwrap();
         let start = crate::canvas::page_to_screen(h.state_mut(), 0, o.rect.x + grab.0, o.rect.y + grab.1).unwrap();
         let end = start + egui::vec2(290.0, 205.0);
@@ -949,6 +949,10 @@ fn drag_preview_uses_the_replacement_objects_pixels_at_the_same_anchor() {
         h.step();
         h.event(egui::Event::PointerMoved(end));
         steps(h, 3);
+        end
+    };
+    let sample_drag = |h: &mut H| {
+        assert!(h.ctx.input(|i| i.pointer.primary_down()));
         let d = h.state().canvas.object_gesture().expect("held-button drag");
         assert_eq!(d.object.as_ref().unwrap().pos(), at);
         assert_eq!(selected(h.state()).map(|(p, _)| p), Some(at.clone()));
@@ -956,15 +960,28 @@ fn drag_preview_uses_the_replacement_objects_pixels_at_the_same_anchor() {
         let sample = crate::canvas::page_to_screen(h.state_mut(), page, rect.x + rect.w * 0.6, rect.y + rect.h * 0.6).unwrap();
         let ppp = h.ctx.pixels_per_point();
         let pixel = h.render().unwrap().get_pixel((sample.x * ppp).round() as u32, (sample.y * ppp).round() as u32).0;
-        h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
-        h.step();
-        button(h, end, false);
-        steps(h, 2);
-        assert!(h.state().canvas.object_gesture().is_none());
-        (pixel, scale)
+        (pixel, (page, rect, scale, sample))
     };
-    let (blue, scale) = drag(&mut h, (9.0, 9.0));
-    assert!(blue[2] > blue[0], "initial drag paints the blue picture: {blue:?}");
+    let cancel_drag = |h: &mut H, end| {
+        // Blur cancels the tool's captured press before releasing the button can commit a drop.
+        h.input_mut().focused = false;
+        h.event(egui::Event::WindowFocused(false));
+        h.step();
+        assert!(h.state().canvas.object_gesture().is_none(), "the held drag was canceled before release");
+        button(h, end, false);
+        h.input_mut().focused = true;
+        h.event(egui::Event::WindowFocused(true));
+        steps(h, 2);
+    };
+
+    let before = h.state().session.doc.clone();
+    let undo = h.state().session.undo_depth();
+    let blue_end = start_drag(&mut h, (9.0, 9.0));
+    let (blue, (_, _, scale, _)) = sample_drag(&mut h);
+    assert!(blue[2].saturating_sub(blue[0]) > 40, "initial drag paints the blue picture: {blue:?}");
+    cancel_drag(&mut h, blue_end);
+    assert_eq!(h.state().session.doc, before, "the blue drag left the picture at the replacement anchor");
+    assert_eq!(h.state().session.undo_depth(), undo);
 
     let object_end = |pos: &Pos| Pos { off: pos.off + OBJ.len_utf8(), ..pos.clone() };
     let box_end = object_end(&box_at);
@@ -983,12 +1000,18 @@ fn drag_preview_uses_the_replacement_objects_pixels_at_the_same_anchor() {
     let pasted = h.state().session.doc.para_at(&at).and_then(|p| p.object_at(at.off));
     assert!(matches!(pasted, Some(InlineObject::Shape { kind: ShapeKind::TextBox, story: Some(new), .. }) if *new != id));
 
-    let (warm, warm_scale) = drag(&mut h, (2.0, 36.0));
+    let red_end = start_drag(&mut h, (2.0, 36.0));
+    let (warm, warm_geometry) = sample_drag(&mut h);
+    // The drag painter looks its texture up each frame. Repaint the same held gesture cold.
     TextureCache::clear(&h.ctx);
-    let (fresh, fresh_scale) = drag(&mut h, (2.0, 36.0));
-    assert_eq!((warm_scale, fresh_scale), (scale, scale));
-    assert!(fresh[0] > fresh[2], "the fresh preview paints the red text box: {fresh:?}");
-    assert!(warm[0] > warm[2], "the previously cached picture must not appear in the red box preview: {warm:?}");
+    assert!(TextureCache::is_empty(&h.ctx));
+    h.step();
+    let (fresh, fresh_geometry) = sample_drag(&mut h);
+    assert_eq!(fresh_geometry, warm_geometry);
+    assert_eq!(warm_geometry.2, scale);
+    assert!(fresh[0].saturating_sub(fresh[2]) > 40, "the fresh preview paints the red text box: {fresh:?}");
+    assert!(warm[0].saturating_sub(warm[2]) > 40, "the cached picture must not appear in the red box preview: {warm:?}");
+    cancel_drag(&mut h, red_end);
 }
 
 /// A 100×60 pt rectangle filled E2EFDA: [`fill_pixels`] counts the page's pixels of that colour.
