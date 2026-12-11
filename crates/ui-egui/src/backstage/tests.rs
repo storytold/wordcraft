@@ -909,6 +909,11 @@ fn web_export_reports_delivery_failure_on_the_file_page() {
         assert_eq!(files.requests().len(), 1, "a save was requested on {page}");
         assert!(h.state().export_error.is_empty());
         assert!(h.state().status.as_ref().is_none_or(|status| !status.text.starts_with("Exported")), "the save is still pending");
+        activate(&mut h);
+        assert_eq!(files.requests().len(), 1, "a second click does not overwrite the pending request");
+        let busy = h.state().export_error.clone();
+        assert!(!busy.is_empty());
+        h.get_by_label(&busy);
         files.answer(Picked::Failed("host refused".into()));
         h.run_steps(4);
         let error = h.state().export_error.clone();

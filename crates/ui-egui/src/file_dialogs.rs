@@ -663,6 +663,7 @@ impl WordApp {
         let after = AfterPick::Export { ext: ext.to_string() };
         if self.browser_saves() {
             if self.saves_in_flight.iter().any(|save| save.export_copy) {
+                self.fail_export(tl!("An export is still in progress. Try again when it finishes.").to_owned());
                 return;
             }
             let file_ext = crate::print_page::export_file_ext(ext);

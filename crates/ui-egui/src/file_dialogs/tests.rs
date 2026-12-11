@@ -499,7 +499,7 @@ fn a_second_dialog_while_one_is_open_is_ignored() {
 #[test]
 fn failed_web_saves_restore_the_save_stamps() {
     for id in ["file.save", "file.saveAs"] {
-        for (name, dirty) in [("draft.unsupported", true), ("draft.docx", true), ("draft.docx", false)] {
+        for (name, dirty) in [("draft.unsupported", true), ("draft.docx", true), ("draft.docx", false), ("draft.pdf", true)] {
             // PLAN(shell-w6): the web save is a `Files::save` ticket answered `Picked::Failed`.
             let files = Arc::new(ScriptedFiles::answering([Picked::Failed("host refused".into())]).in_browser());
             let mut a = app_over(&files, wordcraft_doc::Document::from_text(UNSAVED));
@@ -524,6 +524,7 @@ fn failed_web_saves_restore_the_save_stamps() {
                 a.settle_saves();
                 assert!(status_text(&a).contains("host refused"), "{id}: {name}: {}", status_text(&a));
             }
+            assert!(a.export_error.is_empty(), "{id}: {name} is a save, even when the format leaves the document dirty");
             assert_eq!(a.session.doc.core, core_before, "{id}: {name}");
             assert_eq!(a.session.doc.settings.zoom, zoom_before, "{id}: {name}");
             assert_eq!(a.session.undo_depth(), undo_before, "{id}: {name}");
