@@ -388,6 +388,12 @@ pub(crate) fn adopt_fragment_styles(s: &mut Session, frag: &mut Fragment, source
             collect_table_styles(b, &mut used);
         }
     }
+    // A list label can take its colour/font from a character style on a numbering level. That
+    // reference is not on any run, so a run-only scan would import the list definition but leave
+    // the label style behind (#10122 review).
+    if !Arc::ptr_eq(source_numbering, &s.doc.numbering) {
+        collect_numbering_char_styles(source_numbering, &mut used);
+    }
     let missing = used.iter().any(|id| s.doc.styles.get(id).is_none() && source_styles.get(id).is_some());
     if !missing && !has_numbers {
         return;
@@ -422,6 +428,20 @@ fn scan_para_styles(b: &mut wordcraft_doc::Block, used: &mut Vec<String>, has_nu
     });
 }
 
+/// Character styles referenced by list levels, both abstract definitions and per-list overrides.
+fn collect_numbering_char_styles(numbering: &Numbering, used: &mut Vec<String>) {
+    for a in &numbering.abstracts {
+        for level in &a.levels {
+            push_style(used, level.chr.style.as_deref());
+        }
+    }
+    for n in &numbering.nums {
+        for (_, level) in &n.level_overrides {
+            push_style(used, level.chr.style.as_deref());
+        }
+    }
+}
+
 fn para_has_number(p: &Paragraph) -> bool {
     let numbered = |n: Option<NumRef>| n.is_some_and(|n| n.num != 0);
     numbered(p.props.numbering) || p.props.fmt_change.as_ref().is_some_and(|c| numbered(c.old.numbering))
@@ -453,7 +473,6 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     if Arc::ptr_eq(source, &s.doc.numbering) {
         return BTreeMap::new();
     }
-    let next_abs = s.doc.numbering.abstracts.iter().map(|a| a.id.saturating_add(1)).max().unwrap_or(0);
     // Snapshot before the loop: an abstract pushed for an earlier source list must not be
     // matched by a later equal-definition source abstract. Counters are keyed by abstract id,
     // so folding two distinct source abstracts onto one destination abstract makes their
@@ -461,7 +480,7 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     let existing_abstracts: Vec<AbstractNum> = s.doc.numbering.abstracts.iter().cloned().collect();
     let mut reused_dest_abs_ids = HashSet::new();
     let mut abstracts = BTreeMap::new();
-    for (i, a) in source.abstracts.iter().enumerate() {
+    for a in &source.abstracts {
         let probe = AbstractNum { id: 0, ..a.clone() };
         let reused = existing_abstracts.iter().find(|d| {
             !reused_dest_abs_ids.contains(&d.id) && {
@@ -475,11 +494,16 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
             abstracts.insert(a.id, existing.id);
             continue;
         }
-        let id = next_abs.saturating_add(i as u32);
+        // Allocate against the live destination: each abstract pushed above is already in it.
+        // Saturating at max+1 would reuse an existing u32::MAX id and shadow its definition.
+        let id = wordcraft_doc::free_id(
+            s.doc.numbering.abstracts.iter().map(|a| a.id).max(),
+            s.doc.numbering.abstracts.iter().map(|a| a.id),
+            0,
+        ).unwrap_or(a.id);
         abstracts.insert(a.id, id);
         Arc::make_mut(&mut s.doc.numbering).abstracts.push(AbstractNum { id, ..a.clone() });
     }
-    let next_num = s.doc.numbering.nums.iter().map(|n| n.id.saturating_add(1)).max().unwrap_or(1).max(1);
     // Deduplicate only against the destination definitions that existed *before* this loop.
     // A `Num` pushed on an earlier iteration is a distinct source list (e.g. one restarted via
     // `Numbering::restart`), and a later source `Num` with the same definition must keep its own
@@ -491,7 +515,7 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     // otherwise a later pasted list continues the first one's numbering.
     let mut reused_dest_ids = HashSet::new();
     let mut nums = BTreeMap::new();
-    for (i, n) in source.nums.iter().enumerate() {
+    for n in &source.nums {
         let abstract_id = abstracts.get(&n.abstract_id).copied().unwrap_or(n.abstract_id);
         let probe = Num { id: 0, abstract_id, ..n.clone() };
         let reused = existing_nums.iter().find(|d| {
@@ -506,7 +530,12 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
             nums.insert(n.id, existing.id);
             continue;
         }
-        let id = next_num.saturating_add(i as u32);
+        // Same allocation rule as `Numbering::free_num_id`: num 0 means "no list".
+        let id = wordcraft_doc::free_id(
+            s.doc.numbering.nums.iter().map(|n| n.id).max(),
+            s.doc.numbering.nums.iter().map(|n| n.id),
+            1,
+        ).unwrap_or(n.id);
         nums.insert(n.id, id);
         Arc::make_mut(&mut s.doc.numbering).nums.push(Num { id, abstract_id, ..n.clone() });
     }
@@ -972,5 +1001,66 @@ mod numbering_tests {
         let r = s.run("edit.pasteSpecial", &json!({"as": "formatted"})).unwrap();
         assert_eq!(r["pastedAs"], "formatted");
         assert!(s.doc.styles.styles.iter().any(|st| st.id == "CustomPaste"), "formatted paste across documents must import the source style");
+    }
+
+    #[test]
+    fn pasted_list_imports_its_label_character_style() {
+        // A label can get its colour from `Level.chr.style`, which is not on any run. The
+        // fragment scan must import that style too or the pasted list loses its label colour
+        // (#10122 review).
+        let mut src = Document::from_text("Item");
+        Arc::make_mut(&mut src.styles).styles.push(wordcraft_doc::Style {
+            id: "LabelRed".into(),
+            name: "LabelRed".into(),
+            kind: StyleKind::Character,
+            ..Default::default()
+        });
+        let mut numbering = Numbering::default();
+        let num = numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let aid = numbering.num(num).unwrap().abstract_id;
+        numbering.abstracts.iter_mut().find(|a| a.id == aid).unwrap().levels[0].chr.style = Some("LabelRed".into());
+        src.numbering = Arc::new(numbering);
+        src.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0))
+            .unwrap()
+            .props
+            .numbering = Some(NumRef { num, level: 0 });
+
+        let mut s = Session::new(src);
+        s.run("select.all", &json!({})).unwrap();
+        s.run("edit.copy", &json!({})).unwrap();
+        s.set_document(Document::from_text("Dest"));
+        assert!(s.doc.styles.get("LabelRed").is_none());
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        assert!(s.doc.styles.get("LabelRed").is_some(), "the list label style must travel with the list");
+    }
+
+    #[test]
+    fn imported_ids_do_not_collide_with_an_existing_maximum_id() {
+        // `max + 1` saturates at u32::MAX and would silently reuse the destination's own list.
+        let mut src = Document::from_text("Body");
+        Arc::make_mut(&mut src.numbering).abstracts.push(AbstractNum { id: 1, ..Default::default() });
+        Arc::make_mut(&mut src.numbering).nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
+        let source = src.numbering.clone();
+        let mut s = Session::new(Document::from_text("Dest"));
+        {
+            let numbering = Arc::make_mut(&mut s.doc.numbering);
+            // Give the existing max-id list a distinct definition: an identical one would be
+            // legitimately reused, which is not the collision this test is about.
+            numbering.abstracts.push(AbstractNum { id: u32::MAX, name: Some("Other".into()), ..Default::default() });
+            numbering.nums.push(Num {
+                id: u32::MAX,
+                abstract_id: u32::MAX,
+                start_overrides: vec![(0, 9)],
+                ..Default::default()
+            });
+        }
+
+        let map = import_numbering(&mut s, &source);
+        let new_num = map.get(&1).copied().expect("list imported");
+        let new_abs = s.doc.numbering.num(new_num).unwrap().abstract_id;
+        assert_ne!(new_num, u32::MAX, "a new Num must not shadow the existing maximum id");
+        assert_ne!(new_abs, u32::MAX, "a new abstract must not shadow the existing maximum id");
+        assert_eq!(s.doc.numbering.num(u32::MAX).unwrap().abstract_id, u32::MAX, "the original list stays intact");
     }
 }
