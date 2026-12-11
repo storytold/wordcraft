@@ -415,10 +415,34 @@ impl WordApp {
             let from_key = fired.source == FireSource::Key;
             let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
 
-            let (id, params) = if id == "edit.pasteFormat" && from_key { self.paste_format_command(ctx, fired.mods, params) } else { (id, params) };
+            let (id, mut params) =
+                if id == "edit.pasteFormat" && from_key { self.paste_format_command(ctx, fired.mods, params) } else { (id, params) };
             if from_key && id != "edit.pasteFormat" {
                 self.canvas.ignore_next_paste = false;
                 self.canvas.paste_wait_since = None;
+            }
+            let no_explicit_payload =
+                |p: &Value| p.as_object().is_some_and(|o| !["text", "html", "rtf", "picture"].iter().any(|k| o.contains_key(*k)));
+            if id == "edit.paste" && no_explicit_payload(&params) {
+                if let Some(pasted) = &fired.pasted {
+                    if let Some(text) = pasted.text.as_deref().filter(|t| !t.is_empty())
+                        && let Some(o) = params.as_object_mut()
+                    {
+                        o.insert("text".into(), json!(text));
+                    } else if crate::system_clipboard::is_unavailable(ctx) {
+                        self.status(crate::system_clipboard::nothing_to_paste(self));
+                        if !from_key {
+                            self.canvas.focus_page(ctx);
+                        }
+                        continue;
+                    }
+                } else if fired.source != FireSource::Automation && crate::system_clipboard::is_unavailable(ctx) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    if !from_key {
+                        self.canvas.focus_page(ctx);
+                    }
+                    continue;
+                }
             }
             // An Undo or Redo that is not a focused field's own edit (S-L187 sends that one to the
             // field) first takes back the gesture under way and every running one (S-L364).
@@ -604,5 +628,52 @@ mod tests {
             app.command_states.get(&CommandRef::new("test.ephemeral")).is_none(),
             "swapping back to the default registry clears removed commands from command_states"
         );
+    }
+
+    #[test]
+    fn run_fired_requests_paste_and_delivers_pasted_for_edit_paste_when_clipboard_unavailable() {
+        let ctx = crate::test_harness::context_with(|| {
+            crate::test_harness::install_spec().clipboard(crate::system_clipboard::testing::unavailable_clipboard())
+        });
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Internal")), Default::default());
+        app.ctx = Some(ctx.clone());
+        app.run("select.all", json!({})).unwrap();
+        app.run("format.bold", json!({"value": true})).unwrap();
+        app.run("edit.copy", json!({})).unwrap();
+        app.run("document.setText", json!({"text": ""})).unwrap();
+        app.run("format.bold", json!({"value": false})).unwrap();
+
+        // Pointer/Menu Paste without `pasted` on an unavailable clipboard asks the platform for paste
+        // instead of failing or resurrecting the stale internal copy.
+        let mut out = FrameOutput::default();
+        out.fired.push(Fired::new(CommandRef::new("edit.paste"), FireSource::Pointer, FirePhase::Press, 0.0));
+        app.run_fired(&ctx, &out);
+        let full = ctx.run_ui(Default::default(), |_| {});
+        assert!(
+            full.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))),
+            "edit.paste on unavailable clipboard should emit RequestPaste"
+        );
+        full.drop_without_applying_deltas();
+        assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "");
+        assert!(app.status.is_none());
+
+        // When `fired.pasted` carries text, it pastes into the document.
+        let mut content = craft::ui::runtime::commands::ClipContent::default();
+        content.text = Some(std::sync::Arc::from("from platform"));
+        let mut paste_out = FrameOutput::default();
+        let mut fired = Fired::new(CommandRef::new("edit.paste"), FireSource::Pointer, FirePhase::Press, 0.0);
+        fired.pasted = Some(content);
+        paste_out.fired.push(fired);
+        app.run_fired(&ctx, &paste_out);
+        assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "from platform");
+
+        // An empty `fired.pasted` on an unavailable clipboard reports empty without resurrecting internal copy.
+        let mut empty_out = FrameOutput::default();
+        let mut empty_fired = Fired::new(CommandRef::new("edit.paste"), FireSource::Pointer, FirePhase::Press, 0.0);
+        empty_fired.pasted = Some(craft::ui::runtime::commands::ClipContent::default());
+        empty_out.fired.push(empty_fired);
+        app.run_fired(&ctx, &empty_out);
+        assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "from platform");
+        assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some("the clipboard is empty"));
     }
 }

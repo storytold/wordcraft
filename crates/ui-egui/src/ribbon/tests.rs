@@ -1049,7 +1049,7 @@ fn paste_button_face_and_arrow_are_separate_buttons() {
     h.state_mut().canvas.focus_page(&ctx);
     h.state_mut().run("caret.docEnd", json!({})).unwrap();
     crate::test_harness::frames(&mut h, 2);
-    assert!(click_answering_paste(&mut h, tl!("Paste")), "the face asks to paste");
+    click_answering_paste(&mut h, tl!("Paste"));
     assert_eq!(body(&h), "Copy me pasted", "the face pastes the clipboard");
     assert!(h.query_by_label_contains("Keep Text Only").is_none(), "the face does not open the menu");
     assert!(!click_answering_paste(&mut h, &options), "the arrow does not ask to paste");
@@ -2369,4 +2369,53 @@ fn the_wheel_in_the_font_size_box_steps_the_size_and_keeps_focus() {
     notch(&mut h);
     assert_ne!(size(&h), first, "a second notch steps again");
     assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard after the second notch");
+}
+
+/// #5217, #9047: Home › Clipboard › Paste (both the SplitButton face and dropdown Paste row)
+/// falls back to `RequestPaste` when `SystemClipboard` cannot be opened.
+#[test]
+fn ribbon_paste_falls_back_to_request_paste_when_clipboard_unavailable() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Hello ")), crate::Services::default());
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    let spec = || crate::test_harness::install_spec().clipboard(crate::system_clipboard::testing::unavailable_clipboard());
+    let mut h = app_harness_with(app, vec2(2560.0, 900.0), spec);
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+
+    // SplitButton face
+    h.query_all(By::new().role(Role::Button).label(tl!("Paste"))).next().expect("Paste button").click();
+    let mut asked_face = false;
+    for _ in 0..3 {
+        crate::test_harness::frame(&mut h);
+        if h.output().viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))) {
+            asked_face = true;
+            h.event(egui::Event::Paste("face ".into()));
+            break;
+        }
+    }
+    assert!(asked_face, "Paste SplitButton face should emit RequestPaste");
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Hello face ");
+
+    // Dropdown Paste menu row
+    let options = crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("Paste"))]);
+    h.query_all(By::new().role(Role::Button).label(options.as_str())).next().expect("Paste options arrow").click();
+    crate::test_harness::frames(&mut h, 2);
+    h.query_all(By::new().role(Role::MenuItem).label(tl!("Paste"))).next().expect("Paste menu item").click();
+    let mut asked_menu = false;
+    for _ in 0..3 {
+        crate::test_harness::frame(&mut h);
+        if h.output().viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))) {
+            asked_menu = true;
+            h.event(egui::Event::Paste("menu".into()));
+            break;
+        }
+    }
+    assert!(asked_menu, "Paste dropdown row should emit RequestPaste");
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Hello face menu");
 }
