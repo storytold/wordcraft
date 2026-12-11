@@ -287,7 +287,7 @@ fn cut(s: &mut Session, _: &Value) -> CmdResult {
 }
 
 /// The AutoText entry the Spike collects into.
-pub(crate) const SPIKE: &str = "Spike";
+const SPIKE: &str = "Spike";
 
 /// Ctrl+F3: cut the selection to the end of the Spike. The clipboard is left alone.
 fn spike(s: &mut Session, _: &Value) -> CmdResult {

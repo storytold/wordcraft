@@ -18282,6 +18282,89 @@ fn paste_all_gives_each_copied_radio_form_its_own_destination_identity() {
     assert_eq!(s.doc, original);
 }
 
+#[test]
+fn session_building_block_radios_keep_local_groups_and_separate_foreign_groups() {
+    let open = |prefix| crate::io::open_bytes("directions.odt", &odt_radio_fixture_with_prefix(prefix)).unwrap();
+    for command in ["insert.quickParts", "insert.autoText"] {
+        let mut s = Session::new(open("First"));
+        let original = s.doc.clone();
+        let local_north = clipboard_radio(&s.doc, "FirstNorth").0;
+        let local_east = clipboard_radio(&s.doc, "FirstEast").0;
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, command, json!({"save": "Directions"}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, command, json!({"insert": "Directions"}));
+        let ranges = s.doc.control_ranges(StoryRef::Body);
+        for (title, form) in [("FirstNorth", local_north), ("FirstSouth", local_north), ("FirstEast", local_east), ("FirstWest", local_east)] {
+            let copied: Vec<_> = ranges.iter().filter(|r| r.control.title == title).collect();
+            assert_eq!(copied.len(), 2, "{command}");
+            assert!(copied.iter().all(|r| r.control.radio_state().unwrap().form == form), "{command}");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, original, "{command}");
+
+        s.add_document(open(""));
+        let destination = s.doc.clone();
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, command, json!({"insert": "Directions"}));
+        let south = clipboard_radio(&s.doc, "South");
+        let east = clipboard_radio(&s.doc, "East");
+        let foreign_north = clipboard_radio(&s.doc, "FirstNorth").0;
+        let foreign_east = clipboard_radio(&s.doc, "FirstEast").0;
+        let forms = std::collections::BTreeSet::from([south.0, east.0, foreign_north, foreign_east]);
+        assert_eq!(forms.len(), 4, "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "FirstSouth"), (foreign_north, false, true), "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "FirstWest"), (foreign_east, false, false), "{command}");
+        run(&mut s, "developer.toggleCheckBox", json!({"control": "FirstWest"}));
+        assert_eq!(clipboard_radio(&s.doc, "FirstWest"), (foreign_east, false, true), "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "FirstEast"), (foreign_east, true, false), "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "East"), east, "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "South"), south, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, destination, "{command}");
+        assert!(s.building_blocks.contains_key("Directions"), "{command}");
+    }
+}
+
+#[test]
+fn foreign_building_block_reserves_local_form_retained_only_in_a_session_entry() {
+    let open = |prefix| crate::io::open_bytes("directions.odt", &odt_radio_fixture_with_prefix(prefix)).unwrap();
+    let mut s = Session::new(open(""));
+    let destination = s.document_id();
+    let local = clipboard_radio(&s.doc, "East").0;
+    let end = s.doc.end_of(StoryRef::Body);
+    run(&mut s, "select.range", json!({"anchor": Pos::body(3, 0), "focus": end}));
+    run(&mut s, "insert.quickParts", json!({"save": "Local directions"}));
+    run(&mut s, "text.delete", json!({}));
+    assert!(s.doc.control_ranges(StoryRef::Body).iter().all(|r| !matches!(r.control.title.as_str(), "East" | "West")));
+    s.reset_history();
+    assert!(s.clipboard.is_none() && s.clip_history.is_empty());
+    let without_local = s.doc.clone();
+
+    s.add_document(open("Foreign"));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "insert.autoText", json!({"save": "Foreign directions"}));
+    s.activate(destination).unwrap();
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.autoText", json!({"insert": "Foreign directions"}));
+    assert_ne!(clipboard_radio(&s.doc, "ForeignNorth").0, local);
+    assert_ne!(clipboard_radio(&s.doc, "ForeignEast").0, local);
+
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.quickParts", json!({"insert": "Local directions"}));
+    assert_eq!(clipboard_radio(&s.doc, "East"), (local, true, true));
+    assert_eq!(clipboard_radio(&s.doc, "West"), (local, false, false));
+    run(&mut s, "developer.toggleCheckBox", json!({"control": "ForeignNorth"}));
+    assert!(clipboard_radio(&s.doc, "East").2);
+    assert!(clipboard_radio(&s.doc, "ForeignNorth").2);
+    assert!(!clipboard_radio(&s.doc, "ForeignSouth").2);
+    for _ in 0..3 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(s.doc, without_local);
+}
+
 fn spike_radio(s: &mut Session, label: &str) {
     let range = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.title == label).unwrap();
     let end = Pos { off: range.end.off + wordcraft_doc::para::OBJ.len_utf8(), ..range.end };
