@@ -2071,7 +2071,8 @@ impl Document {
                 // A fully copied final paragraph landing in an empty destination tail must keep
                 // its own numbering/style; the destination tail has no formatting worth saving.
                 // An endpoint placeholder or a non-empty tail still keeps the destination props.
-                let keep = if is_dest_empty && !frag.trailing_endpoint_is_placeholder { p.props.clone() } else { r.props.clone() };
+                let tail_empty = r.is_empty();
+                let keep = if (is_dest_empty || tail_empty) && !frag.trailing_endpoint_is_placeholder { p.props.clone() } else { r.props.clone() };
                 let tail = std::mem::replace(r, p.clone());
                 let off = r.len();
                 let sect = tail.section.clone();

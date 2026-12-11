@@ -564,18 +564,38 @@ fn collect_table_styles(b: &Block, out: &mut Vec<String>) {
 }
 
 fn import_style_chain(s: &mut Session, source: &StyleSheet, id: &str, num_map: &BTreeMap<u32, u32>, visited: &mut HashSet<String>) {
-    if !visited.insert(id.to_string()) || s.doc.styles.get(id).is_some() {
-        return;
+    // Import dependencies iteratively: a long acyclic `next`/`based_on`/`linked` chain is
+    // common in copied stylesheets, and recursive descent can exhaust the thread stack. The
+    // two-phase stack preserves the original dependency-first insertion order.
+    let mut queued: HashSet<String> = HashSet::new();
+    let mut stack: Vec<(String, bool)> = vec![(id.to_string(), false)];
+    while let Some((current, deps_done)) = stack.pop() {
+        if deps_done {
+            if s.doc.styles.get(&current).is_some() {
+                continue;
+            }
+            let Some(mut st) = source.get(&current).cloned() else { continue };
+            remap_para_props(&mut st.para, num_map);
+            if let Some(c) = &mut st.para_change {
+                remap_para_props(&mut c.old, num_map);
+            }
+            Arc::make_mut(&mut s.doc.styles).upsert(st);
+            visited.insert(current);
+            continue;
+        }
+        if visited.contains(&current) || !queued.insert(current.clone()) || s.doc.styles.get(&current).is_some() {
+            continue;
+        }
+        let Some(st) = source.get(&current).cloned() else { continue };
+        stack.push((current, true));
+        for dep in [st.linked.as_deref(), st.next.as_deref(), st.based_on.as_deref()]
+            .into_iter()
+            .flatten()
+            .rev()
+        {
+            stack.push((dep.to_string(), false));
+        }
     }
-    let Some(mut st) = source.get(id).cloned() else { return };
-    for dep in [st.based_on.as_deref(), st.next.as_deref(), st.linked.as_deref()].into_iter().flatten() {
-        import_style_chain(s, source, dep, num_map, visited);
-    }
-    remap_para_props(&mut st.para, num_map);
-    if let Some(c) = &mut st.para_change {
-        remap_para_props(&mut c.old, num_map);
-    }
-    Arc::make_mut(&mut s.doc.styles).upsert(st);
 }
 
 fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>, Arc<Numbering>), CmdError> {
