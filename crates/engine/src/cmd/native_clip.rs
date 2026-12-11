@@ -114,9 +114,70 @@ fn used_media(f: &Fragment, media: &BTreeMap<String, Arc<Vec<u8>>>) -> BTreeMap<
 pub fn encode(doc: &Document, text: &str, whole: bool) -> Option<String> {
     let mut doc = doc.clone();
     let media = std::mem::take(&mut doc.media).iter().map(|(k, v)| (k.clone(), base64_encode(v))).collect();
+    // Only the revisions the copy refers to travel: the rest are the source document's own
+    // history (authors, dates, move names), which another window's paste would append.
+    let doc = keep_referenced_revisions(&doc)?;
     let payload = Payload { format: MAGIC.into(), version: VERSION, text: text.to_string(), doc, media, whole };
     let json = serde_json::to_string(&payload).ok()?;
     (json.len() <= MAX_NATIVE_BYTES).then_some(json)
+}
+
+/// `doc` with a revision table of only the records its content refers to (tracked insertions,
+/// deletions and formatting changes by their index into it), those ids renumbered to match. An
+/// index the table doesn't have becomes one that no table has, so it can't name another record
+/// later. `None` when `doc` can't be rewritten.
+fn keep_referenced_revisions(doc: &Document) -> Option<Document> {
+    let mut doc = doc.clone();
+    let table = std::mem::take(&mut doc.revisions);
+    if table.is_empty() {
+        return Some(doc);
+    }
+    let mut value = serde_json::to_value(&doc).ok()?;
+    // Revision ids are the numbers under `ins` and `del` (a run's or paragraph mark's tracked
+    // text) and `rev` (a tracked change of formatting or of a cell merge).
+    let is_ref = |key: &str, v: &Value| matches!(key, "ins" | "del" | "rev") && v.is_u64();
+    let mut used = std::collections::BTreeSet::new();
+    // Iterative, so a deeply nested document can't exhaust the stack.
+    let mut stack = vec![&value];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Array(items) => stack.extend(items),
+            Value::Object(fields) => {
+                for (k, x) in fields {
+                    match x.as_u64() {
+                        Some(n) if is_ref(k, x) => {
+                            if usize::try_from(n).is_ok_and(|n| n < table.len()) {
+                                used.insert(n);
+                            }
+                        }
+                        _ => stack.push(x),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let renumbered: BTreeMap<u64, u64> = used.iter().enumerate().filter_map(|(new, old)| Some((*old, u64::try_from(new).ok()?))).collect();
+    let mut stack = vec![&mut value];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Array(items) => stack.extend(items.iter_mut()),
+            Value::Object(fields) => {
+                for (k, x) in fields.iter_mut() {
+                    if is_ref(k, x) {
+                        let old = x.as_u64().unwrap_or(u64::MAX);
+                        *x = Value::from(renumbered.get(&old).copied().unwrap_or(u64::from(u32::MAX)));
+                    } else {
+                        stack.push(x);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut kept: Document = serde_json::from_value(value).ok()?;
+    kept.revisions = used.iter().filter_map(|i| table.get(usize::try_from(*i).ok()?).cloned()).collect();
+    Some(kept)
 }
 
 /// Whether `json` starts like a WordCraft Fragment payload (a cheap test; [`decode`] reads it).
@@ -131,7 +192,7 @@ pub fn decode(json: &str) -> Option<Decoded> {
         return None;
     }
     let p: Payload = serde_json::from_str(json).ok()?;
-    if p.format != MAGIC || p.version == 0 {
+    if p.format != MAGIC || p.version != VERSION {
         return None;
     }
     let mut doc = p.doc;
@@ -425,6 +486,7 @@ mod tests {
             "",
             "{",
             "{\"format\":\"wordcraft-fragment\"}",
+            "{\"format\":\"wordcraft-fragment\",\"version\":2,\"doc\":{}}",
             "{\"format\":\"wordcraft-fragment\",\"version\":1,\"doc\":{\"body\":[{\"Para\":{\"text\":\"abc\",\"runs\":[{\"len\":99999}]}}]}}",
             "{\"format\":\"wordcraft-fragment\",\"version\":1,\"doc\":{},\"media\":{\"x\":\"!!!\"}}",
             deep.as_str(),
@@ -435,6 +497,64 @@ mod tests {
             let _ = b.run("edit.pasteSpecial", &json!({"as": "formatted", "text": "abc", "wordcraft": j}));
             let _ = b.run("edit.pasteMerge", &json!({"text": "abc", "wordcraft": j}));
         }
+    }
+
+    #[test]
+    fn only_the_exact_version_is_read() {
+        let a = source();
+        let mut s = a;
+        let payload = select_all_and_copy(&mut s)["wordcraft"].as_str().unwrap().to_string();
+        assert!(decode(&payload).is_some());
+        for v in [0, 2, 99] {
+            let other = payload.replacen("\"version\":1", &format!("\"version\":{v}"), 1);
+            assert!(decode(&other).is_none(), "version {v}");
+        }
+    }
+
+    #[test]
+    fn paste_special_offers_only_a_fragment_it_can_paste() {
+        let mut a = source();
+        let r = select_all_and_copy(&mut a);
+        let good = r["wordcraft"].as_str().unwrap().to_string();
+        let mut b = Session::new(Document::new());
+        let formats = |b: &Session, p: &Value| super::super::paste::available(b, p);
+        let ok = json!({"text": r["text"], "wordcraft": good});
+        assert!(formats(&b, &ok).contains(&"formatted"));
+        // Looks native but does not read.
+        let broken = json!({"text": "abc", "html": "<p>abc</p>", "wordcraft": "{\"format\":\"wordcraft-fragment\",\"version\":1,\"doc\":5}"});
+        let list = formats(&b, &broken);
+        assert!(!list.contains(&"formatted"), "{list:?}");
+        assert!(list.contains(&"html") && list.contains(&"text"));
+        // Another program copied since: the fragment's text is stale.
+        let stale = json!({"text": "something else", "wordcraft": good});
+        assert!(!formats(&b, &stale).contains(&"formatted"));
+        assert!(b.run("edit.pasteSpecial", &json!({"as": "text", "text": "something else", "wordcraft": good})).is_ok());
+    }
+
+    #[test]
+    fn a_copy_carries_only_the_revisions_it_uses() {
+        use wordcraft_doc::{Revision, RevisionKind};
+        let mut doc = Document::from_text("keep\nplain");
+        doc.revisions.push(Revision::new(RevisionKind::Insert, "Unrelated Author", "2026-01-01T00:00:00Z"));
+        doc.revisions.push(Revision::new(RevisionKind::Insert, "Used Author", "2026-02-02T00:00:00Z"));
+        if let Some(Block::Para(p)) = doc.body.get_mut(0).map(Arc::make_mut) {
+            for r in &mut p.runs {
+                r.props.ins = Some(1);
+            }
+        }
+        let mut a = Session::new(doc);
+        let payload = select_all_and_copy(&mut a)["wordcraft"].as_str().unwrap().to_string();
+        assert!(!payload.contains("Unrelated Author"));
+        let copied = decode(&payload).unwrap().doc;
+        assert_eq!(copied.revisions.len(), 1);
+        assert_eq!(copied.revisions[0].author, "Used Author");
+        let Some(Block::Para(p)) = copied.body.first().map(|b| &**b) else { panic!("a paragraph") };
+        assert!(p.runs.iter().all(|r| r.props.ins == Some(0)), "the id follows its record");
+        // Another window's paste brings only that record.
+        let mut b = Session::new(Document::new());
+        b.run("edit.paste", &json!({"text": "keep\nplain", "wordcraft": payload})).unwrap();
+        assert_eq!(b.doc.revisions.len(), 1);
+        assert_eq!(b.doc.revisions[0].author, "Used Author");
     }
 
     #[test]

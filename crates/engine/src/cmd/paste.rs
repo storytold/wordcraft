@@ -100,6 +100,17 @@ fn native_param(v: &Value) -> Option<&str> {
     p::str(v, "wordcraft").filter(|n| super::native_clip::looks_native(n))
 }
 
+/// Another window's WordCraft Fragment, when the params carry one this window can paste: it
+/// decodes, its text is the system clipboard's (else another program copied since: it is stale)
+/// and it has content. The one test both Paste Special's list and the paste go by.
+fn readable_native(v: &Value) -> Option<super::native_clip::Decoded> {
+    let copied = super::native_clip::decode(native_param(v)?)?;
+    if p::str(v, "text").is_some_and(|t| t.replace("\r\n", "\n") != copied.text.replace("\r\n", "\n")) {
+        return None;
+    }
+    (!copied.doc.body.is_empty()).then_some(copied)
+}
+
 /// Whether the clipboard payload matches WordCraft's session clipboard copy, so the session's
 /// formatted fragment can be used.
 pub(crate) fn matches_session_clipboard(s: &Session, v: &Value) -> bool {
@@ -127,7 +138,7 @@ pub(crate) fn matches_session_clipboard(s: &Session, v: &Value) -> bool {
 fn source(s: &Session, v: &Value, fmt: &str) -> Option<String> {
     let non_empty = |t: String| if t.is_empty() { None } else { Some(t) };
     match fmt {
-        "formatted" if matches_session_clipboard(s, v) || native_param(v).is_some() => Some(String::new()),
+        "formatted" if matches_session_clipboard(s, v) || readable_native(v).is_some() => Some(String::new()),
         "formatted" => None,
         "rtf" => p::str(v, "rtf").map(str::to_string).or_else(|| clip_text(s, v).filter(|t| looks_like_rtf(t))).and_then(non_empty),
         "html" => p::str(v, "html").map(str::to_string).or_else(|| clip_text(s, v).filter(|t| looks_like_html(t))).and_then(non_empty),
@@ -399,10 +410,7 @@ fn own_fragment(s: &mut Session, v: &Value) -> Option<(Fragment, Arc<StyleSheet>
         let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
         return Some((f.clone(), styles, s.clipboard_whole, true));
     }
-    let copied = super::native_clip::decode(native_param(v)?)?;
-    if p::str(v, "text").is_some_and(|t| t.replace("\r\n", "\n") != copied.text.replace("\r\n", "\n")) {
-        return None;
-    }
+    let copied = readable_native(v)?;
     let styles = copied.doc.styles.clone();
     let frag = super::native_clip::adopt(s, copied.doc);
     (!frag.blocks.is_empty()).then_some((frag, styles, copied.whole, false))
