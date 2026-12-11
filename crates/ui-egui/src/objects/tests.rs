@@ -966,15 +966,19 @@ fn drag_preview_uses_the_replacement_objects_pixels_at_the_same_anchor() {
     let (blue, scale) = drag(&mut h, (9.0, 9.0));
     assert!(blue[2] > blue[0], "initial drag paints the blue picture: {blue:?}");
 
-    let select = |h: &mut H, pos: &Pos| {
-        let end = Pos { off: pos.off + OBJ.len_utf8(), ..pos.clone() };
-        h.state_mut().run_keep_view("select.range", json!({"anchor": pos, "focus": end})).unwrap();
-    };
-    select(&mut h, &box_at);
-    h.state_mut().run_keep_view("edit.copy", json!({})).unwrap();
+    let object_end = |pos: &Pos| Pos { off: pos.off + OBJ.len_utf8(), ..pos.clone() };
+    let box_end = object_end(&box_at);
+    // Copy before moving the source away, so its replacement keeps the original bounds.
+    let fragment = h.state().session.doc.copy_range(&box_at, &box_end);
+    h.state_mut().run_keep_view("select.range", json!({"anchor": box_at, "focus": box_end})).unwrap();
     h.state_mut().run_keep_view("arrange.bounds", json!({"page": 0, "x": 420, "y": 480})).unwrap();
-    select(&mut h, &at);
-    h.state_mut().run_keep_view("edit.paste", json!({})).unwrap();
+    // Use the document's paste operation without the harness's platform clipboard.
+    let session = &mut h.state_mut().session;
+    let insert_at = session.doc.delete_range(&at, &object_end(&at)).unwrap();
+    assert_eq!(insert_at, at);
+    let end = session.doc.insert_fragment(&insert_at, &fragment).unwrap();
+    session.sel = wordcraft_engine::Selection::caret(end);
+    session.touch();
     steps(&mut h, 3);
     let pasted = h.state().session.doc.para_at(&at).and_then(|p| p.object_at(at.off));
     assert!(matches!(pasted, Some(InlineObject::Shape { kind: ShapeKind::TextBox, story: Some(new), .. }) if *new != id));
