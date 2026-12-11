@@ -103,7 +103,7 @@ fn show_editor(app: &mut WordApp, ui: &mut Ui) {
             .tab_inserts(true)
             .caret(Bind::bound(&mut src.caret))
             .sizing(Sizing::Fill)
-            .id_salt(("md-source", app.md_source_visit))
+            .id(egui::Id::unique(("md-source", app.md_source_visit)))
             .show(ui);
         // The field limits by characters and the engine's limit is in bytes, so the refusal is ours.
         if src.text.len() > max {

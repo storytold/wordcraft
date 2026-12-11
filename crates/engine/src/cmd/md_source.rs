@@ -125,7 +125,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         // Not `pure`: leaving edits the document. Entering changes nothing, so it adds no undo step.
         CommandSpec::new(TOGGLE, LABEL, "View › Views", toggle).params(r#"{"value"?: bool}"#).when(can_toggle),
-        CommandSpec::new(PREVIEW, "Markdown Preview", "View › Views", preview).params(r#"{"value"?: bool}"#).when(can_toggle),
+        CommandSpec::new(PREVIEW, "Markdown Preview", "View › Views", preview).params(r#"{"value"?: bool}"#).pure().when(can_toggle),
         CommandSpec::new(TEXT, "Markdown Source Text", "View › Views", text)
             .params(r#"{"text"?: string (up to 2 MB), "caret"?: integer >= 0}"#)
             .when(|s| s.md_source.is_none().then_some("only in Markdown Source")),
