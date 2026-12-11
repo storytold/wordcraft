@@ -518,7 +518,21 @@ fn import_num(doc: &mut Document, src: &Document, num: u32, map: &HashMap<String
     let new_num = doc.numbering.nums.iter().map(|n| n.id).max().map_or(Some(1), |m| m.checked_add(1))?;
     let mut levels = abs.levels.clone();
     for l in &mut levels {
-        l.style = l.style.as_deref().and_then(|s| map.get(s).cloned().or_else(|| doc.styles.get(s).map(|x| x.id.clone())));
+        // Resolve a level's numbering style through the copied map, or through the source
+        // style's name+kind. Never fall back to a coincident destination id: a source level
+        // can link a style left outside the copy closure whose id happens to name an unrelated
+        // style in the destination, which would attach numbering to the wrong style (#10125
+        // post-push review).
+        l.style = l.style.as_deref().and_then(|s| {
+            map.get(s).cloned().or_else(|| {
+                src.styles
+                    .get(s)
+                    .and_then(|src_style| doc.styles.styles.iter().find(|d| {
+                        d.name.eq_ignore_ascii_case(&src_style.name) && d.kind == src_style.kind
+                    }))
+                    .map(|d| d.id.clone())
+            })
+        });
     }
     Arc::make_mut(&mut doc.numbering).abstracts.push(AbstractNum {
         id: new_abs,
@@ -978,6 +992,57 @@ mod tests {
         assert!(crate::io::open_path(&out).unwrap().styles.get("Callout").is_some());
         let _ = std::fs::remove_dir_all(target.parent().unwrap());
         let _ = std::fs::remove_dir_all(out.parent().unwrap());
+    }
+
+    #[test]
+    fn numbering_level_style_never_binds_by_a_coincident_destination_id() {
+        // A numbered style's list level can link a style left outside the copy closure. If the
+        // destination happens to hold an unrelated style with the same id, resolving by id alone
+        // attaches the numbering to the wrong style (#10125 post-push review). Resolution must go
+        // through the source style's name+kind and clear the link when no counterpart exists.
+        let mut src = Document::new();
+        // "Third" lives in src but is NOT a dependency of "Lead" (no based_on/next/linked).
+        Arc::make_mut(&mut src.styles).upsert(Style {
+            id: "Third".into(), name: "Source Heading".into(), kind: StyleKind::Paragraph,
+            ..Default::default()
+        });
+        let num = Arc::make_mut(&mut src.numbering).add_list(ListKind::Numbered);
+        {
+            let numbering = Arc::make_mut(&mut src.numbering);
+            let abs_id = numbering.nums.iter().find(|n| n.id == num).unwrap().abstract_id;
+            numbering.abstracts.iter_mut().find(|a| a.id == abs_id).unwrap().levels[0].style = Some("Third".into());
+        }
+        Arc::make_mut(&mut src.styles).upsert(Style {
+            id: "Lead".into(), name: "Lead".into(), kind: StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps { numbering: Some(NumRef { num, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+
+        let mut dst = Document::new();
+        // The destination has a same-id style with a different name: a coincident id must not win.
+        Arc::make_mut(&mut dst.styles).upsert(Style {
+            id: "Third".into(), name: "Target Aside".into(), kind: StyleKind::Paragraph,
+            ..Default::default()
+        });
+        copy_styles(&mut dst, &src, &["Lead".to_string()]);
+
+        let steps_num = dst.styles.get("Lead").unwrap().para.numbering.unwrap().num;
+        let abs_id = dst.numbering.nums.iter().find(|n| n.id == steps_num).unwrap().abstract_id;
+        let linked = dst.numbering.abstracts.iter().find(|a| a.id == abs_id).unwrap().levels[0].style.clone();
+        assert_ne!(linked.as_deref(), Some("Third"), "the coincident destination id must not be used: {linked:?}");
+        assert!(linked.is_none(), "a source style with no same-name/kind counterpart must clear the link: {linked:?}");
+
+        // When the destination DOES hold a same-name+kind counterpart, resolve to it.
+        let mut dst2 = Document::new();
+        Arc::make_mut(&mut dst2.styles).upsert(Style {
+            id: "OtherId".into(), name: "Source Heading".into(), kind: StyleKind::Paragraph,
+            ..Default::default()
+        });
+        copy_styles(&mut dst2, &src, &["Lead".to_string()]);
+        let steps_num = dst2.styles.get("Lead").unwrap().para.numbering.unwrap().num;
+        let abs_id = dst2.numbering.nums.iter().find(|n| n.id == steps_num).unwrap().abstract_id;
+        let linked = dst2.numbering.abstracts.iter().find(|a| a.id == abs_id).unwrap().levels[0].style.clone();
+        assert_eq!(linked.as_deref(), Some("OtherId"), "resolve through source name+kind: {linked:?}");
     }
 
     #[test]
