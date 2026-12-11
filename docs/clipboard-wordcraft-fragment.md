@@ -1,6 +1,6 @@
 # Clipboard: WordCraft Fragment
 
-> **Last reviewed:** 2026-10-18 · **Last updated:** 2026-12-11 · **Change:** minor (ported onto the craft clipboard; the desktop transport and the HTML and RTF spacing wait for craft-libs)
+> **Last reviewed:** 2026-10-18 · **Last updated:** 2026-12-11 · **Change:** minor (table styles travel with a copied table; ported onto the craft clipboard; the desktop transport and the HTML and RTF spacing wait for craft-libs)
 
 Each WordCraft window is a process of its own, and a copy's rich fragment lived only in the window
 it was made in. Pasting into another window went through the system clipboard's HTML, which loses
@@ -67,6 +67,18 @@ whenever it had any, so a DOCX's spacing before and after and line spacing were 
 a whole paragraph (copied from its start to its end, as Word's smart paragraph selection takes its
 mark) pasted into an empty one. A piece of a paragraph pasted into text takes that paragraph's.
 
+**Table styles.** A copied table carries the table styles it uses (with the ones they are based on),
+because the copy's document has the source's style sheet. Pasting adds the definitions the
+destination lacks (`native_clip::carry_table_styles`), for another window's copy and for this
+window's copy pasted into another document (a new one, say). When the destination has a table style
+of that id with another definition, both stay: the copied definition is added under a new id
+(`Name (Id1)`) and the pasted table uses it. A definition that is the same is not added again.
+Paragraph and character styles are different: `Document::adopt` leaves a style the destination has
+by id as it is, and the source's look is set as direct formatting (above); a table style has no
+such fallback, so it is renamed instead. A program or window that only gets the HTML or text has no
+style to carry: the HTML writer gives each cell the look the style resolves to as direct shading and
+borders, so the table looks the same but is no longer in the style.
+
 Merge Formatting and Keep Text Only work on it as on any other paste.
 
 ## Other programs
@@ -80,7 +92,8 @@ sets them itself. Writing the resolved values (HTML `margin-*`, `line-height`, `
 `table_cells_take_their_table_style_spacing` in `crates/formats/src/tests.rs` pin it.
 
 Tests: `crates/engine/src/cmd/native_clip.rs` (round trip, keep source look, own copy, stale and
-hostile payloads, pictures) and `crates/ui-egui/src/system_clipboard.rs`
+hostile payloads, pictures, `clipboard_table_style_survives_new_document_and_html_only_transport`,
+`clipboard_table_style_collision_preserves_both_definitions`) and `crates/ui-egui/src/system_clipboard.rs`
 (`a_copy_pastes_with_its_formatting_in_another_window`).
 
 ## Revision history
@@ -89,3 +102,4 @@ hostile payloads, pictures) and `crates/ui-egui/src/system_clipboard.rs`
 |---|---|---|
 | 2026-10-18 | new | WordCraft Fragment on the Windows clipboard; Paste keeps another window's formatting; own copies keep paragraph spacing; HTML and RTF carry spacing, line spacing and indents |
 | 2026-12-11 | minor | Ported onto the craft clipboard (`ClipItem::custom`); the desktop transport and the resolved paragraph spacing in HTML and RTF need craft-libs |
+| 2026-12-11 | minor | A copied table brings its table styles; a name the destination already has keeps both definitions (#6175, by Mastermegamind) |

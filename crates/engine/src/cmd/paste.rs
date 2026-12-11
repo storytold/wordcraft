@@ -408,7 +408,12 @@ fn own_fragment(s: &mut Session, v: &Value) -> Option<(Fragment, Arc<StyleSheet>
         && let Some(f) = &s.clipboard
     {
         let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
-        return Some((f.clone(), styles, s.clipboard_whole, true));
+        // Copied in another document of this window: its tables bring their table styles.
+        let mut f = f.clone();
+        if !Arc::ptr_eq(&styles, &s.doc.styles) {
+            super::native_clip::carry_table_styles(s, &styles, f.blocks.iter_mut(), f.parts.values_mut().map(|p| &mut p.blocks));
+        }
+        return Some((f, styles, s.clipboard_whole, true));
     }
     let copied = readable_native(v)?;
     let styles = copied.doc.styles.clone();

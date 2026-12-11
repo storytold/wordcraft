@@ -216,8 +216,94 @@ pub fn id(json: &str) -> u64 {
     h.finish().max(1)
 }
 
+/// The table styles the copied `blocks` and text box stories `parts` use, as `src` defines them,
+/// come to the document `s` (the paste's destination), so a pasted table keeps its fills, borders
+/// and text formatting: a table style the document lacks is added, with the styles it is based on;
+/// one it has by that id with another definition is added under a new id (`Name (Id1)`), and the
+/// copied tables take it, so both definitions stay.
+pub(crate) fn carry_table_styles<'a>(
+    s: &mut Session,
+    src: &StyleSheet,
+    blocks: impl IntoIterator<Item = &'a mut Block>,
+    parts: impl IntoIterator<Item = &'a mut Vec<Arc<Block>>>,
+) {
+    let mut here = (*s.doc.styles).clone();
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    let mut changed = false;
+    let mut todo: Vec<&mut Block> = blocks.into_iter().collect();
+    for part in parts {
+        todo.extend(part.iter_mut().map(Arc::make_mut));
+    }
+    while let Some(b) = todo.pop() {
+        let Block::Table(t) = b else { continue };
+        if let Some(id) = t.props.style.clone() {
+            let new = match map.get(&id) {
+                Some(new) => new.clone(),
+                None => {
+                    let new = bring_table_style(&mut here, src, &id, &mut map, &mut changed);
+                    map.insert(id.clone(), new.clone());
+                    new
+                }
+            };
+            if new != id {
+                t.props.style = Some(new);
+            }
+        }
+        for row in &mut t.rows {
+            for cell in &mut row.cells {
+                todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
+            }
+        }
+    }
+    if changed {
+        s.doc.styles = Arc::new(here);
+    }
+}
+
+/// Table style `id` of `src` in `here`, and the id it has there: the same one when `here` has it
+/// with the same definition or lacks it, a new one when `here` has another definition under it.
+fn bring_table_style(here: &mut StyleSheet, src: &StyleSheet, id: &str, map: &mut BTreeMap<String, String>, changed: &mut bool) -> String {
+    let Some(style) = src.get(id).filter(|st| st.kind == StyleKind::Table) else { return id.to_string() };
+    let mut style = style.clone();
+    // The style it is based on first, so this one can name where that went.
+    if let Some(base) = style.based_on.clone() {
+        let new = match map.get(&base) {
+            Some(new) => new.clone(),
+            None => {
+                // Guards a based-on cycle: the base counts as itself while it is brought.
+                map.insert(base.clone(), base.clone());
+                let new = bring_table_style(here, src, &base, map, changed);
+                map.insert(base.clone(), new.clone());
+                new
+            }
+        };
+        style.based_on = Some(new);
+    }
+    match here.get(id) {
+        None => {
+            here.upsert(style);
+            *changed = true;
+            id.to_string()
+        }
+        Some(have) if *have == style => id.to_string(),
+        Some(_) => {
+            let fresh = (1..).map(|n| format!("{id}{n}")).find(|f| here.get(f).is_none() && src.get(f).is_none()).unwrap_or_else(|| id.to_string());
+            style.name = format!("{} ({fresh})", style.name);
+            style.id = fresh.clone();
+            style.default = false;
+            here.upsert(style);
+            *changed = true;
+            fresh
+        }
+    }
+}
+
 /// Another window's copy as a fragment of this document, keeping its look (see the module docs).
 pub(crate) fn adopt(s: &mut Session, mut src: Document) -> Fragment {
+    let styles = src.styles.clone();
+    let mut body: Vec<Block> = src.body.iter().map(|b| (**b).clone()).collect();
+    carry_table_styles(s, &styles, body.iter_mut(), src.parts.values_mut().map(|p| &mut p.blocks));
+    src.body = body.into_iter().map(Arc::new).collect();
     // The styles here once the paste brings in those this document lacks, as `paste::adopt` does.
     let mut here = (*s.doc.styles).clone();
     for st in &src.styles.styles {
@@ -719,5 +805,74 @@ mod tests {
         let Decoded { doc, .. } = decode(r["wordcraft"].as_str().unwrap()).unwrap();
         assert_eq!(doc.media.len(), 1);
         assert!(doc.media.values().any(|d| **d == png(10)));
+    }
+}
+
+#[cfg(test)]
+mod table_style_tests {
+    use serde_json::json;
+    use wordcraft_doc::props::Rgb;
+    use wordcraft_doc::styles::{Style, TableStyleParts};
+
+    use super::*;
+
+    /// A document whose table uses a table style that fills its cells yellow.
+    fn source() -> Session {
+        let mut doc = Document::from_text("After");
+        Arc::make_mut(&mut doc.styles).upsert(Style {
+            id: "ClipboardYellow".into(),
+            name: "Clipboard Yellow".into(),
+            kind: StyleKind::Table,
+            table: Some(TableStyleParts { fill: Some(Rgb(255, 255, 0)), ..Default::default() }),
+            ..Default::default()
+        });
+        let mut table = wordcraft_doc::Table::new(2, 2, 300.0);
+        table.props.style = Some("ClipboardYellow".into());
+        doc.body.insert(0, Arc::new(Block::Table(table)));
+        Session::new(doc)
+    }
+
+    /// The fill the pasted table gets from its table style, whatever the style's id became.
+    fn pasted_fill(s: &Session) -> Option<Rgb> {
+        let table = s.doc.body.iter().find_map(|b| if let Block::Table(t) = b.as_ref() { Some(t) } else { None })?;
+        s.doc.styles.table_style(table.props.style.as_deref()?)?.parts.fill
+    }
+
+    /// The copied table keeps its table style's definition in a new document and in another
+    /// window (through its WordCraft Fragment); a program or window that only gets the HTML and
+    /// text of the copy keeps the look as the cells' own shading, as the HTML writer gives it.
+    #[test]
+    fn clipboard_table_style_survives_new_document_and_html_only_transport() {
+        let mut a = source();
+        a.run("select.all", &json!({})).unwrap();
+        let copied = a.run("edit.copy", &json!({})).unwrap();
+        a.run("file.new", &json!({})).unwrap();
+        a.run("edit.paste", &json!({})).unwrap();
+        assert_eq!(pasted_fill(&a), Some(Rgb(255, 255, 0)));
+        let mut b = Session::new(Document::new());
+        b.run("edit.paste", &json!({"text": copied["text"], "html": copied["html"], "wordcraft": copied["wordcraft"]})).unwrap();
+        assert_eq!(pasted_fill(&b), Some(Rgb(255, 255, 0)));
+        assert!(b.doc.styles.get("ClipboardYellow").is_some());
+        let mut c = Session::new(Document::new());
+        c.run("edit.paste", &json!({"text": copied["text"], "html": copied["html"]})).unwrap();
+        let Some(Block::Table(t)) = c.doc.body.iter().map(|b| b.as_ref()).find(|b| matches!(b, Block::Table(_))) else { panic!("no table pasted") };
+        assert!(t.rows.iter().flat_map(|r| &r.cells).all(|cell| cell.props.shading == Some(Rgb(255, 255, 0))));
+    }
+
+    /// A destination that already has a table style of that name keeps its own definition, and
+    /// the pasted table gets the copied one under another name.
+    #[test]
+    fn clipboard_table_style_collision_preserves_both_definitions() {
+        let mut a = source();
+        a.run("select.all", &json!({})).unwrap();
+        let copied = a.run("edit.copy", &json!({})).unwrap();
+        let mut destination = Document::new();
+        destination.styles = a.doc.styles.clone();
+        let mut b = Session::new(destination);
+        Arc::make_mut(&mut b.doc.styles).get_mut("ClipboardYellow").unwrap().table.as_mut().unwrap().fill = Some(Rgb(0, 255, 0));
+        b.run("select.all", &json!({})).unwrap();
+        b.run("edit.paste", &json!({"text": copied["text"], "html": copied["html"], "wordcraft": copied["wordcraft"]})).unwrap();
+        assert_eq!(pasted_fill(&b), Some(Rgb(255, 255, 0)));
+        assert_eq!(b.doc.styles.table_style("ClipboardYellow").unwrap().parts.fill, Some(Rgb(0, 255, 0)));
     }
 }
