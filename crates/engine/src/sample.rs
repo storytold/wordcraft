@@ -246,7 +246,7 @@ fn add_gost_styles(d: &mut Document) {
         page_break_before: Some(true),
         ..Default::default()
     };
-    d.styles.styles.push(Style {
+    std::sync::Arc::make_mut(&mut d.styles).styles.push(Style {
         id: "GostHeading".into(),
         name: "GOST heading".into(),
         based_on: Some("Normal".into()),
@@ -259,7 +259,7 @@ fn add_gost_styles(d: &mut Document) {
     for (id, name, based_on, outline_level) in
         [("GostSectionHeading1", "GOST section heading 1", "Heading1", 0), ("GostSectionHeading2", "GOST section heading 2", "Heading2", 1)]
     {
-        d.styles.styles.push(Style {
+        std::sync::Arc::make_mut(&mut d.styles).styles.push(Style {
             id: id.into(),
             name: name.into(),
             kind: StyleKind::Paragraph,

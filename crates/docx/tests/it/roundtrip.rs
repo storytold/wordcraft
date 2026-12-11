@@ -132,6 +132,7 @@ fn every_char_prop_round_trips() {
         cs: Some(true),
         font_cs: Some("B Nazanin".into()),
         font_ea: Some("宋体".into()),
+        font_ea_theme: Some(wordcraft_doc::props::ThemeFont::MinorEastAsia),
         size_cs: Some(13.0),
         bold_cs: Some(false),
         italic_cs: Some(true),
@@ -229,6 +230,7 @@ fn every_para_prop_round_trips() {
         fmt_change: None,
         snap_to_grid: Some(false),
         text_alignment: Some(TextAlignment::Top),
+        list_item: None, // not a DOCX property
     };
     let variants = [
         ParaProps { line_spacing: Some(LineSpacing::AtLeast(14.0)), indent_first: Some(24.0), align: Some(Align::Center), ..Default::default() },
@@ -272,6 +274,8 @@ fn styles_and_lists_round_trip() {
         builtin: false,
         locked: true,
         default: false,
+        numbering_from_base: false,
+        old_numbering_from_base: false,
         table: None,
         para_change: None,
         chr_change: None,
@@ -315,7 +319,13 @@ fn styles_and_lists_round_trip() {
 #[test]
 fn tracked_style_definition_change_round_trips() {
     let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Format, author: "Ana".into(), date: "2026-10-17T10:00:00Z".into(), move_name: None });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Format,
+        author: "Ana".into(),
+        date: "2026-10-17T10:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
     std::sync::Arc::make_mut(&mut d.styles).upsert(Style {
         id: "Mine".into(),
         name: "Mine".into(),
@@ -989,7 +999,8 @@ fn toc_field_skips_nested_stories() {
     let mut zip = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
     let xml = String::from_utf8(zip.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
     let boxes: Vec<(usize, usize)> = xml.match_indices("<w:txbxContent>").map(|(a, _)| (a, a + xml[a..].find("</w:txbxContent>").unwrap())).collect();
-    assert_eq!(boxes.len(), 2, "{xml}");
+    // Each text box is written twice: in the drawing and in its VML fallback.
+    assert_eq!(boxes.len(), 4, "{xml}");
     let in_box = |i: usize| boxes.iter().any(|(a, b)| (*a..*b).contains(&i));
     for kind in ["begin", "separate", "end"] {
         let at: Vec<usize> = xml.match_indices(&format!(r#"fldCharType="{kind}""#)).map(|(i, _)| i).collect();
@@ -997,14 +1008,26 @@ fn toc_field_skips_nested_stories() {
         assert!(!in_box(at[0]), "field {kind} written inside a text box: {xml}");
     }
     let (begin, end) = (xml.find(r#"fldCharType="begin""#).unwrap(), xml.find(r#"fldCharType="end""#).unwrap());
-    assert!(begin > boxes[0].1 && end > boxes[1].1 && end < xml.find("</w:sdt>").unwrap(), "{xml}");
+    assert!(begin > boxes[1].1 && end > boxes[3].1 && end < xml.find("</w:sdt>").unwrap(), "{xml}");
 }
 
 #[test]
 fn tracked_changes_round_trip() {
     let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Alice".into(), date: "2026-05-01T10:00:00Z".into(), move_name: None });
-    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Bob".into(), date: "2026-05-02T10:00:00Z".into(), move_name: None });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "Alice".into(),
+        date: "2026-05-01T10:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Delete,
+        author: "Bob".into(),
+        date: "2026-05-02T10:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
     d.settings.track_changes = true;
     let ins = CharProps { ins: Some(0), ..Default::default() };
     let del = CharProps { del: Some(1), bold: Some(true), ..Default::default() };
@@ -1032,8 +1055,20 @@ fn tracked_changes_round_trip() {
 fn tracked_equations_round_trip() {
     // Issue #6011: equations saved with tracked revision marks (w:ins / w:del) around math.
     let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Alice".into(), date: "2026-05-01T10:00:00Z".into(), move_name: None });
-    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Bob".into(), date: "2026-05-02T10:00:00Z".into(), move_name: None });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "Alice".into(),
+        date: "2026-05-01T10:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Delete,
+        author: "Bob".into(),
+        date: "2026-05-02T10:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
     d.settings.track_changes = true;
     let ins = CharProps { ins: Some(0), ..Default::default() };
     let del = CharProps { del: Some(1), ..Default::default() };
@@ -1087,8 +1122,20 @@ fn tracked_equations_round_trip() {
 fn nested_omath_para_revisions_read() {
     // Defensive reader check: w:ins and w:del nested inside m:oMathPara.
     let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: "2026-05-01T10:00:00Z".into(), move_name: None });
-    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Charles".into(), date: "2026-05-02T10:00:00Z".into(), move_name: None });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "Ada".into(),
+        date: "2026-05-01T10:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Delete,
+        author: "Charles".into(),
+        date: "2026-05-02T10:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
     let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p><m:oMathPara><w:ins w:id="1" w:author="Ada" w:date="2026-05-01T10:00:00Z"><m:oMath><m:r><m:t>x+1</m:t></m:r></m:oMath></w:ins><w:del w:id="2" w:author="Charles" w:date="2026-05-02T10:00:00Z"><m:oMath><m:r><m:t>y-1</m:t></m:r></m:oMath></w:del></m:oMathPara></w:p></w:body></w:document>"#;
     let base = wordcraft_docx::write(&d).unwrap();
     let bytes = replace_part(&base, "word/document.xml", doc_xml.as_bytes());
@@ -1106,8 +1153,20 @@ fn tracked_paragraph_marks_round_trip() {
     // Issue #229: an inserted / deleted paragraph mark is `w:ins` / `w:del` in the mark's
     // `w:rPr` (ECMA-376 §17.13.5.16, §17.13.5.15), alone or with mark formatting.
     let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Alice".into(), date: "2026-05-01T10:00:00Z".into(), move_name: None });
-    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Bob".into(), date: "2026-05-02T10:00:00Z".into(), move_name: None });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "Alice".into(),
+        date: "2026-05-01T10:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    d.revisions.push(Revision {
+        kind: RevisionKind::Delete,
+        author: "Bob".into(),
+        date: "2026-05-02T10:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
     let mut split = Paragraph::with_text("Owned ALPHA ", CharProps::default());
     split.mark.ins = Some(0);
     let mut joined = Paragraph::with_text("Owned BETA", CharProps::default());
@@ -1509,11 +1568,11 @@ fn table_contextual_spacing_compatibility_flag_round_trips() {
     for mode in [11, 12, 14, 15] {
         for allow in [false, true] {
             let mut d = Document::new();
-            d.settings.compat_mode = mode;
+            d.settings.compat_mode = Some(mode);
             d.settings.allow_space_of_same_style_in_table = allow;
             let r = rt(&d);
             assert_eq!(r.settings.allow_space_of_same_style_in_table, allow);
-            assert_eq!(r.settings.compat_mode, mode);
+            assert_eq!(r.settings.compat_mode, Some(mode));
             if allow {
                 let bytes = wordcraft_docx::write(&d).unwrap();
                 let mut zip = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
@@ -1529,11 +1588,11 @@ fn table_contextual_spacing_compatibility_flag_round_trips() {
 fn compatibility_mode_round_trips() {
     // New documents are Word 2013+ documents; an older file keeps its mode, so saving it doesn't
     // change how Word lays it out.
-    assert_eq!(rt(&Document::new()).settings.compat_mode, wordcraft_doc::COMPAT_MODE_CURRENT);
+    assert_eq!(rt(&Document::new()).settings.compat_mode, Some(wordcraft_doc::COMPAT_MODE_CURRENT));
     for mode in [11, 12, 14, 15] {
         let mut d = Document::new();
-        d.settings.compat_mode = mode;
-        assert_eq!(rt(&d).settings.compat_mode, mode);
+        d.settings.compat_mode = Some(mode);
+        assert_eq!(rt(&d).settings.compat_mode, Some(mode));
     }
 }
 
@@ -1565,6 +1624,29 @@ fn attached_template_and_link_styles_round_trip() {
     let plain = rt(&Document::new());
     assert_eq!(plain.settings.attached_template, None);
     assert!(!plain.settings.link_styles);
+}
+
+/// Gutter position Top (`w:gutterAtTop`) is kept when a document is opened and saved again, and
+/// is not written when it is off.
+#[test]
+fn gutter_at_top_survives_open_and_save() {
+    let settings_xml = |bytes: &[u8]| {
+        let mut zip = craft_zip::Archive::open(bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+        String::from_utf8(zip.read("word/settings.xml", 16 << 20).unwrap().unwrap()).unwrap()
+    };
+    let mut d = Document::new();
+    d.settings.gutter_at_top = true;
+    let first = wordcraft_docx::write(&d).expect("write");
+    assert_eq!(settings_xml(&first).matches("<w:gutterAtTop/>").count(), 1);
+
+    let opened = wordcraft_docx::read(&first).expect("read");
+    assert!(opened.settings.gutter_at_top);
+    let saved = wordcraft_docx::write(&opened).expect("write again");
+    assert_eq!(settings_xml(&saved).matches("<w:gutterAtTop/>").count(), 1);
+    assert!(wordcraft_docx::read(&saved).expect("read again").settings.gutter_at_top);
+
+    let plain = wordcraft_docx::write(&Document::new()).expect("write plain");
+    assert!(!settings_xml(&plain).contains("gutterAtTop"));
 }
 
 /// #995: the zoom a document was saved at (`w:zoom`), One Page (`fullPage`) included, is read
@@ -1838,7 +1920,7 @@ fn kitchen_sink() -> Document {
     let f = d.add_part(PartKind::Footnote, vec![para_block(Paragraph::with_text("Note", CharProps::default()))]);
     let c = d.add_part(PartKind::Comment, vec![para_block(Paragraph::with_text("Comment", CharProps::default()))]);
     d.comments.insert(3, Comment { author: "X".into(), part: c, ..Default::default() });
-    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "A".into(), date: String::new(), move_name: None });
+    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "A".into(), date: String::new(), move_name: None, date_utc: None });
     d.last_section.headers.default = Some(h);
     let mut blocks: Blocks = Vec::new();
     let mut p = para_runs(&[
@@ -1922,8 +2004,21 @@ fn flat_opc_round_trip_equals_docx() {
     assert!(text.starts_with("<?xml") && text.contains("<?mso-application progid=\"Word.Document\"?>"));
     assert!(text.contains("pkg:name=\"/word/document.xml\"") && text.contains("<pkg:binaryData>"));
     assert_eq!(wordcraft_docx::sniff_xml(&xml), wordcraft_docx::XmlKind::FlatOpc);
-    let back = wordcraft_docx::read_xml(&xml).expect("read flat");
-    assert_eq!(back, rt(&d));
+    let mut back = wordcraft_docx::read_xml(&xml).expect("read flat");
+    // `pkg:xmlData` inlines a part without its XML declaration, so a kept XML part (the font
+    // table) comes back without one; the markup is the same.
+    let mut want = rt(&d);
+    for doc in [&mut back, &mut want] {
+        for v in doc.passthrough.values_mut() {
+            if let Some(rest) =
+                v.strip_prefix(b"<?xml").and_then(|r| r.iter().position(|&b| b == b'>').map(|e| r[e + 1..].trim_ascii_start().to_vec()))
+            {
+                *v = Arc::new(rest);
+            }
+        }
+    }
+    assert!(back.passthrough.contains_key("word/fontTable.xml"));
+    assert_eq!(back, want);
     assert_eq!(back.media.len(), 1);
 }
 
@@ -2398,6 +2493,10 @@ fn bibliography_sources_round_trip() {
 
     assert_bibliography_parts(&bytes);
     assert_bibliography_sources_round_trip(&bytes);
+    // Saved again after reading, the store keeps one relationship, from the main part.
+    let again = wordcraft_docx::write(&wordcraft_docx::read(&bytes).expect("read")).expect("write again");
+    assert_bibliography_parts(&again);
+    assert_eq!(wordcraft_docx::read(&again).expect("read again").sources.len(), d.sources.len());
 }
 
 /// #4848: a corporate author saves as Word's `b:Corporate`, in place of a name list (a role holds
@@ -2438,9 +2537,12 @@ fn assert_bibliography_parts(bytes: &[u8]) {
     assert!(zip.contains("customXml/itemProps1.xml"));
     assert!(zip.contains("customXml/_rels/item1.xml.rels"));
 
-    let rels_xml = String::from_utf8(zip.read("_rels/.rels", 16 << 20).unwrap().unwrap()).unwrap();
-    assert!(rels_xml.contains("relationships/customXml"), "{rels_xml}");
-    assert!(rels_xml.contains("Target=\"customXml/item1.xml\""), "{rels_xml}");
+    // The sources' data store is related from the main part's relationships only.
+    let rels_xml = String::from_utf8(zip.read("word/_rels/document.xml.rels", 16 << 20).unwrap().unwrap()).unwrap();
+    assert_eq!(rels_xml.matches("relationships/customXml\"").count(), 1, "{rels_xml}");
+    assert!(rels_xml.contains("Target=\"../customXml/item1.xml\""), "{rels_xml}");
+    let root_xml = String::from_utf8(zip.read("_rels/.rels", 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(!root_xml.contains("relationships/customXml\""), "{root_xml}");
 
     let ct_xml = String::from_utf8(zip.read("[Content_Types].xml", 16 << 20).unwrap().unwrap()).unwrap();
     assert!(ct_xml.contains("PartName=\"/customXml/item1.xml\""), "{ct_xml}");
@@ -2924,4 +3026,169 @@ fn drop_cap_options_round_trip() {
         (b.props.drop_cap, b.props.drop_cap_margin, b.props.drop_cap_distance, b.props.drop_cap_font.as_deref()),
         (Some(4), Some(true), None, None)
     );
+}
+
+/// #5841: a style definition holding tracked property changes writes `w:pPrChange` and
+/// `w:rPrChange` to `styles.xml` and reads them back.
+#[test]
+fn style_definition_property_changes_roundtrip() {
+    let mut doc = Document::new();
+    doc.revisions.push(Revision {
+        kind: RevisionKind::Format,
+        author: "Editor".into(),
+        date: "2026-11-07T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    let old_para = ParaProps { space_after: Some(6.0), align: Some(Align::Left), ..ParaProps::default() };
+    let old_chr = CharProps { size: Some(14.0), bold: Some(false), ..CharProps::default() };
+    let st = Style {
+        id: "CustomCallout".into(),
+        name: "Custom Callout".into(),
+        kind: StyleKind::Paragraph,
+        para: ParaProps {
+            space_after: Some(18.0),
+            align: Some(Align::Center),
+            fmt_change: wordcraft_doc::props::PropChange::boxed(0, old_para),
+            ..ParaProps::default()
+        },
+        chr: CharProps {
+            size: Some(18.0),
+            bold: Some(true),
+            fmt_change: wordcraft_doc::props::PropChange::boxed(0, old_chr),
+            ..CharProps::default()
+        },
+        ..Default::default()
+    };
+    Arc::make_mut(&mut doc.styles).styles.push(st);
+
+    let bytes = wordcraft_docx::write(&doc).expect("write");
+    let mut z = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let xml = String::from_utf8(z.read("word/styles.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(xml.contains("<w:pPrChange"), "styles.xml contains pPrChange: {xml}");
+    assert!(xml.contains("<w:rPrChange"), "styles.xml contains rPrChange: {xml}");
+
+    let read_back = wordcraft_docx::read(&bytes).expect("read");
+    let back_st = read_back.styles.get("CustomCallout").expect("CustomCallout style kept");
+    assert_eq!(back_st.para.space_after, Some(18.0));
+    assert_eq!(back_st.para.align, Some(Align::Center));
+    let pch = back_st.para_change.as_deref().expect("pPrChange preserved");
+    assert_eq!(pch.old.space_after, Some(6.0));
+    assert_eq!(pch.old.align, Some(Align::Left));
+
+    assert_eq!(back_st.chr.size, Some(18.0));
+    assert_eq!(back_st.chr.bold, Some(true));
+    let rch = back_st.chr_change.as_deref().expect("rPrChange preserved");
+    assert_eq!(rch.old.size, Some(14.0));
+    assert_eq!(rch.old.bold, Some(false));
+}
+
+/// A style definition's old properties in `w:pPrChange` with level-only numbering resolve the
+/// list from their based-on style chain once the parsed style sheet is available, rather than
+/// inheriting the revised style's own list or being discarded against unparsed styles.
+#[test]
+fn style_definition_level_only_numbering_resolves_from_based_on_chain() {
+    const W_XML: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    let root = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="{W_XML}"><w:body><w:p><w:r><w:t>Sample</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let styles_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="{W_XML}">
+        <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+        <w:style w:type="paragraph" w:styleId="CustomBase">
+            <w:name w:val="Custom Base"/>
+            <w:pPr>
+                <w:numPr>
+                    <w:ilvl w:val="0"/>
+                    <w:numId w:val="42"/>
+                </w:numPr>
+            </w:pPr>
+        </w:style>
+        <w:style w:type="paragraph" w:styleId="CustomChild">
+            <w:name w:val="Custom Child"/>
+            <w:basedOn w:val="CustomBase"/>
+            <w:pPr>
+                <w:numPr>
+                    <w:ilvl w:val="1"/>
+                    <w:numId w:val="99"/>
+                </w:numPr>
+                <w:pPrChange w:id="1" w:author="Editor" w:date="2026-11-07T00:00:00Z">
+                    <w:pPr>
+                        <w:numPr>
+                            <w:ilvl w:val="2"/>
+                        </w:numPr>
+                    </w:pPr>
+                </w:pPrChange>
+            </w:pPr>
+        </w:style>
+        </w:styles>"#
+    );
+    let mut zw = craft_zip::Writer::new();
+    for (name, content) in [
+        ("_rels/.rels", root),
+        ("word/document.xml", doc_xml.as_str()),
+        ("word/_rels/document.xml.rels", rels),
+        ("word/styles.xml", styles_xml.as_str()),
+    ] {
+        zw.add(name, content.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    }
+    let bytes = zw.finish().unwrap();
+    let doc = wordcraft_docx::read(&bytes).expect("read");
+
+    let child = doc.styles.get("CustomChild").expect("CustomChild style exists");
+    assert_eq!(child.para.numbering, Some(wordcraft_doc::props::NumRef { num: 99, level: 1 }));
+    let pch = child.para_change.as_deref().expect("pPrChange preserved");
+    // Resolved list from CustomBase (num: 42), not from revised style's list (num: 99):
+    assert_eq!(pch.old.numbering, Some(wordcraft_doc::props::NumRef { num: 42, level: 2 }));
+}
+
+/// Tracked change `w:id` values in `styles.xml` continue from the document's revision sequence
+/// instead of restarting at 1 when the body contains revisions.
+#[test]
+fn style_revisions_continue_xml_id_sequence_past_body() {
+    let mut doc = Document::new();
+    doc.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "Author1".into(),
+        date: "2026-11-07T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    doc.revisions.push(Revision {
+        kind: RevisionKind::Format,
+        author: "Editor".into(),
+        date: "2026-11-07T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+
+    // Body run with tracked insertion (revision 0 -> w:id="1"):
+    doc.body = vec![Arc::new(wordcraft_doc::Block::Para(wordcraft_doc::Paragraph {
+        text: "Hello".into(),
+        runs: vec![wordcraft_doc::Run { len: 5, props: CharProps { ins: Some(0), ..Default::default() } }],
+        ..Default::default()
+    }))];
+
+    // Style with tracked formatting change (revision 1 -> w:id="2", not restarting at 1):
+    let old_chr = CharProps { bold: Some(false), ..CharProps::default() };
+    let st = Style {
+        id: "CustomHeading".into(),
+        name: "Custom Heading".into(),
+        kind: StyleKind::Paragraph,
+        chr: CharProps { bold: Some(true), fmt_change: wordcraft_doc::props::PropChange::boxed(1, old_chr), ..CharProps::default() },
+        ..Default::default()
+    };
+    Arc::make_mut(&mut doc.styles).styles.push(st);
+
+    let bytes = wordcraft_docx::write(&doc).expect("write");
+    let mut z = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+
+    let doc_xml = String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(doc_xml.contains(r#"<w:ins w:id="1""#), "document.xml has ins with w:id=1: {doc_xml}");
+
+    let styles_xml = String::from_utf8(z.read("word/styles.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(styles_xml.contains(r#"<w:rPrChange w:id="2""#), "styles.xml continues with w:id=2: {styles_xml}");
+    assert!(!styles_xml.contains(r#"<w:rPrChange w:id="1""#), "styles.xml must not restart at w:id=1: {styles_xml}");
 }
