@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::props::{
-    Align, Border, BorderStyle, Borders, CharProps, LineSpacing, ParaProps, Rgb, TabAlign, TabLeader, TabStop, TableLook, TextColor, Underline,
-    VAlign,
+    Align, Border, BorderStyle, Borders, CharProps, LineSpacing, ParaProps, PropChange, Rgb, TabAlign, TabLeader, TabStop, TableLook, TextColor,
+    Underline, VAlign,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -46,10 +46,26 @@ pub struct Style {
     /// (`w:locked`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
+    /// A tracked change of the style's paragraph properties (`w:pPrChange`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub para_change: Option<Box<PropChange<ParaProps>>>,
+    /// A tracked change of the style's run properties (`w:rPrChange`). Kept separate because a
+    /// foreign DOCX can attribute the two property changes to different revisions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chr_change: Option<Box<PropChange<CharProps>>>,
     /// The default style of its kind (`w:default`), whatever its id: localized documents call
     /// the default character, table and list styles something other than the English ids.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub default: bool,
+    /// The style's list came from a based-on style's level-only numbering at read time; rejecting
+    /// a change in that style recomputes it. Native JSON keeps it; DOCX writes the style with
+    /// level-only numbering, and the reader derives it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub numbering_from_base: bool,
+    /// The old side of the style's paragraph change named only a level; rejecting keeps that
+    /// list inherited from the based-on style, while an explicit old list stays explicit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_numbering_from_base: bool,
     /// Table style: conditional formatting for header row, banding etc.
     pub table: Option<TableStyleParts>,
 }
@@ -232,6 +248,40 @@ impl PartSet {
     }
 }
 
+/// A cell's borders from the table style's parts it is in, later parts winning. Row parts give
+/// their left/right edges at the table's sides and `inside_v` between cells; column parts their
+/// top/bottom edges at the table's top and bottom and `between` between rows; corner cells their
+/// four edges.
+pub fn part_borders(parts: &[(TablePart, Borders)], (ri, nrows): (usize, usize), (first_g, last_g): (bool, bool)) -> Borders {
+    let mut out = Borders::default();
+    for (part, b) in parts {
+        let b = *b;
+        let mapped = if part.is_row() {
+            Borders {
+                top: b.top,
+                bottom: b.bottom,
+                left: if first_g { b.left } else { b.inside_v },
+                right: if last_g { b.right } else { b.inside_v },
+                between: None,
+                inside_v: None,
+            }
+        } else if part.is_column() {
+            Borders {
+                top: if ri == 0 { b.top } else { b.between },
+                bottom: if ri + 1 >= nrows { b.bottom } else { b.between },
+                left: b.left,
+                right: b.right,
+                between: None,
+                inside_v: None,
+            }
+        } else {
+            Borders { between: None, inside_v: None, ..b }
+        };
+        out.overlay(&mapped);
+    }
+    out
+}
+
 /// What one table style part gives its cells.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -390,6 +440,12 @@ impl TableStyleParts {
 }
 
 impl Style {
+    /// Whether this is Word's built-in Normal Table. Word goes by the name, in either order and
+    /// any case, not by the id or `w:default`; `TableNormal` in one word is just another style
+    /// (measured in Word for Windows).
+    pub fn is_normal_table(&self) -> bool {
+        self.kind == StyleKind::Table && ["Normal Table", "Table Normal"].iter().any(|n| self.name.eq_ignore_ascii_case(n))
+    }
     /// Table style part `p` as this style alone sets it (the whole table's text formatting and
     /// paragraph alignment are the style's own).
     pub fn table_part(&self, p: TablePart) -> PartFormat {
@@ -457,9 +513,14 @@ impl Default for StyleSheet {
 
 /// The default heading colour.
 pub const HEADING_BLUE: Rgb = Rgb(0x0F, 0x47, 0x61);
-/// Default body/heading fonts (theme minor/major). Substituted by layout when not installed.
-pub const BODY_FONT: &str = "Aptos";
-pub const HEADING_FONT: &str = "Aptos Display";
+/// Default body/heading fonts (theme minor/major): Inter, which is bundled, so a new document never
+/// names a missing font. Both constants name the same family.
+pub const BODY_FONT: &str = "Inter";
+pub const HEADING_FONT: &str = "Inter";
+/// The font of text that no run, style or document default names a font for: Word draws it in
+/// Times New Roman, so a file that names no font anywhere opens as it does in Word (#10367). New
+/// documents name [`BODY_FONT`] in their defaults, so they never fall back to it.
+pub const UNNAMED_FONT: &str = "Times New Roman";
 
 fn chr() -> CharProps {
     CharProps::default()
@@ -544,7 +605,7 @@ impl StyleSheet {
                     outline_level: Some(i as u8),
                     ..para()
                 },
-                chr: CharProps { font: Some(font.into()), size: Some(size), italic, color: color(c), ..chr() },
+                chr: CharProps { font: Some(font.into()), size: Some(size), italic, italic_cs: italic, color: color(c), ..chr() },
                 priority: Some(9 + n as u32),
                 quick: n <= 3,
                 ..p_style()
@@ -582,17 +643,27 @@ impl StyleSheet {
             builtin: true,
             ..Default::default()
         };
-        add(c_style("SubtleEmphasis", "Subtle Emphasis", 19, CharProps { italic: Some(true), color: color(Rgb(0x40, 0x40, 0x40)), ..chr() }));
-        add(c_style("Emphasis", "Emphasis", 20, CharProps { italic: Some(true), ..chr() }));
-        add(c_style("IntenseEmphasis", "Intense Emphasis", 21, CharProps { italic: Some(true), color: color(HEADING_BLUE), ..chr() }));
-        add(c_style("Strong", "Strong", 22, CharProps { bold: Some(true), ..chr() }));
+        add(c_style(
+            "SubtleEmphasis",
+            "Subtle Emphasis",
+            19,
+            CharProps { italic: Some(true), italic_cs: Some(true), color: color(Rgb(0x40, 0x40, 0x40)), ..chr() },
+        ));
+        add(c_style("Emphasis", "Emphasis", 20, CharProps { italic: Some(true), italic_cs: Some(true), ..chr() }));
+        add(c_style(
+            "IntenseEmphasis",
+            "Intense Emphasis",
+            21,
+            CharProps { italic: Some(true), italic_cs: Some(true), color: color(HEADING_BLUE), ..chr() },
+        ));
+        add(c_style("Strong", "Strong", 22, CharProps { bold: Some(true), bold_cs: Some(true), ..chr() }));
         add(Style {
             id: "Quote".into(),
             name: "Quote".into(),
             based_on: Some("Normal".into()),
             next: Some("Normal".into()),
             para: ParaProps { align: Some(Align::Center), space_before: Some(8.0), ..para() },
-            chr: CharProps { italic: Some(true), color: color(Rgb(0x40, 0x40, 0x40)), ..chr() },
+            chr: CharProps { italic: Some(true), italic_cs: Some(true), color: color(Rgb(0x40, 0x40, 0x40)), ..chr() },
             priority: Some(29),
             quick: true,
             ..p_style()
@@ -612,7 +683,7 @@ impl StyleSheet {
                 borders: Some(Borders { top: Some(blue_line), bottom: Some(blue_line), ..Default::default() }),
                 ..para()
             },
-            chr: CharProps { italic: Some(true), color: color(HEADING_BLUE), ..chr() },
+            chr: CharProps { italic: Some(true), italic_cs: Some(true), color: color(HEADING_BLUE), ..chr() },
             priority: Some(30),
             quick: true,
             ..p_style()
@@ -622,9 +693,14 @@ impl StyleSheet {
             "IntenseReference",
             "Intense Reference",
             32,
-            CharProps { bold: Some(true), small_caps: Some(true), spacing: Some(0.25), color: color(HEADING_BLUE), ..chr() },
+            CharProps { bold: Some(true), bold_cs: Some(true), small_caps: Some(true), spacing: Some(0.25), color: color(HEADING_BLUE), ..chr() },
         ));
-        add(c_style("BookTitle", "Book Title", 33, CharProps { bold: Some(true), italic: Some(true), spacing: Some(0.25), ..chr() }));
+        add(c_style(
+            "BookTitle",
+            "Book Title",
+            33,
+            CharProps { bold: Some(true), bold_cs: Some(true), italic: Some(true), italic_cs: Some(true), spacing: Some(0.25), ..chr() },
+        ));
         add(Style {
             id: "ListParagraph".into(),
             name: "List Paragraph".into(),
@@ -644,7 +720,7 @@ impl StyleSheet {
             based_on: Some("Normal".into()),
             next: Some("Normal".into()),
             para: ParaProps { space_after: Some(10.0), line_spacing: Some(LineSpacing::Multiple(1.0)), ..para() },
-            chr: CharProps { italic: Some(true), size: Some(9.0), color: color(Rgb(0x0E, 0x28, 0x41)), ..chr() },
+            chr: CharProps { italic: Some(true), italic_cs: Some(true), size: Some(9.0), color: color(Rgb(0x0E, 0x28, 0x41)), ..chr() },
             priority: Some(35),
             ..p_style()
         });
@@ -716,6 +792,8 @@ impl StyleSheet {
             id: "TableGrid".into(),
             name: "Table Grid".into(),
             kind: StyleKind::Table,
+            // Without this base Word gives a saved table no cell margins.
+            based_on: Some("TableNormal".into()),
             para: ParaProps { space_after: Some(0.0), line_spacing: Some(LineSpacing::Multiple(1.0)), ..para() },
             priority: Some(59),
             builtin: true,
@@ -778,6 +856,14 @@ impl StyleSheet {
         }
         let mut out = TableStyleProps::default();
         for s in chain {
+            // Word gives a table nothing from Normal Table, whatever the file's definition of it
+            // says, whether the table names it or a style based on it: no paragraph or text
+            // formatting, lines, margins or shading, and no conditional parts (measured in Word
+            // for Windows). The styles based on it add theirs to that.
+            if s.is_normal_table() {
+                out = TableStyleProps::default();
+                continue;
+            }
             out.para.overlay(&s.para);
             out.chr.overlay(&s.chr);
             if let Some(t) = &s.table {
@@ -786,7 +872,12 @@ impl StyleSheet {
         }
         out.para.style = None;
         out.chr.style = None;
+        out.chr.fmt_change = None;
         Some(out)
+    }
+    /// Whether table style `id` is Normal Table or based on it.
+    pub fn table_style_has_normal_table(&self, id: &str) -> bool {
+        self.chain(id).into_iter().any(Style::is_normal_table)
     }
     /// Add or replace a style.
     pub fn upsert(&mut self, st: Style) {
@@ -884,9 +975,9 @@ fn table_styles() -> Vec<Style> {
             "Plain Table 1",
             TableStyleParts {
                 borders: Some(Borders::all(thin(Rgb(0xBF, 0xBF, 0xBF)))),
-                header_chr: CharProps { bold: Some(true), ..CharProps::default() },
+                header_chr: CharProps { bold: Some(true), bold_cs: Some(true), ..CharProps::default() },
                 band_fill: Some(Rgb(0xF2, 0xF2, 0xF2)),
-                first_col_chr: CharProps { bold: Some(true), ..CharProps::default() },
+                first_col_chr: CharProps { bold: Some(true), bold_cs: Some(true), ..CharProps::default() },
                 ..Default::default()
             },
         ),
@@ -895,8 +986,8 @@ fn table_styles() -> Vec<Style> {
             "Grid Table 1 Light",
             TableStyleParts {
                 borders: Some(Borders::all(thin(Rgb(0x99, 0x99, 0x99)))),
-                header_chr: CharProps { bold: Some(true), ..CharProps::default() },
-                first_col_chr: CharProps { bold: Some(true), ..CharProps::default() },
+                header_chr: CharProps { bold: Some(true), bold_cs: Some(true), ..CharProps::default() },
+                first_col_chr: CharProps { bold: Some(true), bold_cs: Some(true), ..CharProps::default() },
                 ..Default::default()
             },
         ),
@@ -908,9 +999,9 @@ fn table_styles() -> Vec<Style> {
             TableStyleParts {
                 borders: Some(Borders::all(thin(light))),
                 header_fill: Some(dark),
-                header_chr: CharProps { bold: Some(true), color: Some(TextColor::Rgb(Rgb::WHITE)), ..CharProps::default() },
+                header_chr: CharProps { bold: Some(true), bold_cs: Some(true), color: Some(TextColor::Rgb(Rgb::WHITE)), ..CharProps::default() },
                 band_fill: Some(light),
-                first_col_chr: CharProps { bold: Some(true), ..CharProps::default() },
+                first_col_chr: CharProps { bold: Some(true), bold_cs: Some(true), ..CharProps::default() },
                 ..Default::default()
             },
         ));
@@ -920,7 +1011,7 @@ fn table_styles() -> Vec<Style> {
             TableStyleParts {
                 borders: Some(Borders::box_(thin(dark))),
                 header_fill: Some(dark),
-                header_chr: CharProps { bold: Some(true), color: Some(TextColor::Rgb(Rgb::WHITE)), ..CharProps::default() },
+                header_chr: CharProps { bold: Some(true), bold_cs: Some(true), color: Some(TextColor::Rgb(Rgb::WHITE)), ..CharProps::default() },
                 total_border_top: Some(thin(dark)),
                 ..Default::default()
             },
@@ -932,6 +1023,40 @@ fn table_styles() -> Vec<Style> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resolve::ResolvedPara;
+
+    #[test]
+    fn inherited_numbering_flag_survives_json() {
+        let st = Style { id: "Mid".into(), numbering_from_base: true, ..Default::default() };
+        let json = serde_json::to_string(&st).unwrap_or_default();
+        assert!(json.contains("\"numberingFromBase\":true"), "{json}");
+        let back: Style = serde_json::from_str(&json).unwrap_or_default();
+        assert!(back.numbering_from_base, "the inheritance flag is persisted in native JSON");
+    }
+
+    #[test]
+    fn adjust_right_indent_inherits_and_can_be_overridden() {
+        let resolved = StyleSheet::empty().resolve_para(&ParaProps::default());
+        assert!(resolved.adjust_right_indent);
+
+        let mut older_json = serde_json::to_value(&resolved).unwrap();
+        older_json.as_object_mut().unwrap().remove("adjustRightIndent");
+        assert!(serde_json::from_value::<ResolvedPara>(older_json).unwrap().adjust_right_indent);
+
+        let mut s = StyleSheet::empty();
+        s.styles.push(Style {
+            id: "Normal".into(),
+            name: "Normal".into(),
+            para: ParaProps { adjust_right_indent: Some(true), ..Default::default() },
+            ..Default::default()
+        });
+        assert!(s.resolve_para(&ParaProps::default()).adjust_right_indent);
+        assert!(!s.resolve_para(&ParaProps { adjust_right_indent: Some(false), ..Default::default() }).adjust_right_indent);
+
+        let json = serde_json::to_value(ParaProps { adjust_right_indent: Some(false), ..Default::default() }).unwrap();
+        assert_eq!(json["adjustRightIndent"], false);
+        assert_eq!(serde_json::from_value::<ParaProps>(json).unwrap().adjust_right_indent, Some(false));
+    }
 
     #[test]
     fn builtins_present() {
@@ -1012,6 +1137,69 @@ mod tests {
         assert_eq!(t.map(|t| (t.band_size, t.col_band_size)), Some((Some(1), Some(1))));
     }
 
+    /// Word gives a table nothing from Normal Table, whatever the file says, and goes by the name:
+    /// measured in Word for Windows with each set in the style, the table naming it or a style
+    /// based on it.
+    #[test]
+    fn normal_table_gives_a_table_nothing() {
+        let mut s = StyleSheet::builtin();
+        let parts = || TableStyleParts {
+            borders: Some(Borders::all(Border::single(2.0))),
+            fill: Some(Rgb(0xFF, 0, 0)),
+            cell_margins: Some([0.0, 10.0, 0.0, 10.0]),
+            header_fill: Some(Rgb(0xFF, 0, 0)),
+            ..Default::default()
+        };
+        let table = |id: &str, name: &str, based_on: Option<&str>, table: Option<TableStyleParts>| Style {
+            id: id.into(),
+            name: name.into(),
+            kind: StyleKind::Table,
+            based_on: based_on.map(Into::into),
+            para: ParaProps { align: table.as_ref().map(|_| Align::Center), ..Default::default() },
+            chr: CharProps { size: table.as_ref().map(|_| 24.0), ..Default::default() },
+            table,
+            ..Default::default()
+        };
+        // Nor from Normal Table's own base: measured with Normal Table based on a style that sets a
+        // centred paragraph, larger text and cell margins, which a table naming that style gets.
+        s.upsert(Style {
+            id: "Base".into(),
+            name: "Base".into(),
+            kind: StyleKind::Table,
+            para: ParaProps { space_after: Some(7.0), ..Default::default() },
+            chr: CharProps { bold: Some(true), ..Default::default() },
+            table: Some(TableStyleParts { band_fill: Some(Rgb(0, 0, 0xFF)), first_col_fill: Some(Rgb(0, 0xFF, 0)), ..Default::default() }),
+            ..Default::default()
+        });
+        let base = s.table_style("Base").unwrap();
+        assert_eq!((base.para.space_after, base.chr.bold, base.parts.band_fill), (Some(7.0), Some(true), Some(Rgb(0, 0, 0xFF))));
+        s.upsert(table("TableNormal", "Normal Table", Some("Base"), Some(parts())));
+        s.upsert(table("Child", "Child", Some("TableNormal"), None));
+        s.upsert(table("Own", "Own", Some("TableNormal"), Some(parts())));
+        s.upsert(table("Grandchild", "Grandchild", Some("Own"), None));
+        s.upsert(table("Alone", "Alone", None, None));
+        for id in ["TableNormal", "Child"] {
+            assert_eq!(s.table_style(id).unwrap(), TableStyleProps::default(), "{id}");
+            assert!(s.table_style_has_normal_table(id), "{id}");
+        }
+        for id in ["Own", "Grandchild"] {
+            let st = s.table_style(id).unwrap();
+            assert_eq!((st.parts, st.para.align, st.chr.size), (parts(), Some(Align::Center), Some(24.0)), "{id}");
+            assert_eq!((st.para.space_after, st.chr.bold), (None, None), "{id}: nothing from Normal Table's base");
+            assert!(s.table_style_has_normal_table(id), "{id}");
+        }
+        assert!(!s.table_style_has_normal_table("Alone"));
+        assert!(!s.table_style_has_normal_table("Gone"));
+        let named = |name: &str| table("X", name, None, None).is_normal_table();
+        assert!(named("Normal Table") && named("normal table") && named("Table Normal"));
+        assert!(!named("TableNormal") && !named("Foo"), "one word, or another name");
+        let not_a_table = Style { name: "Normal Table".into(), kind: StyleKind::Paragraph, ..Default::default() };
+        assert!(!not_a_table.is_normal_table());
+        // Table Grid has Normal Table as its base as in Word's files, or Word gives a saved table
+        // no cell margins.
+        assert!(StyleSheet::builtin().table_style_has_normal_table("TableGrid"));
+    }
+
     /// A table style based on another inherits what it doesn't set itself; borders merge edge by
     /// edge.
     #[test]
@@ -1047,11 +1235,32 @@ mod tests {
         assert!(s.table_style("RedGrid").is_some());
     }
 
+    /// Derived style ids strip non-alphanumeric characters and append a counter when taken.
     #[test]
     fn new_ids_unique() {
         let s = StyleSheet::builtin();
         assert_eq!(s.new_id("My Style"), "MyStyle");
         assert_eq!(s.new_id("Normal"), "Normal1");
         assert_eq!(s.new_id("!!!"), "Style");
+    }
+
+    /// #4198: Word and LibreOffice make a complex-script (Arabic, Hebrew…) run bold or italic only
+    /// through `w:bCs` / `w:iCs`, so every built-in style and table-style part that sets `bold` or
+    /// `italic` sets `bold_cs` or `italic_cs` alongside it.
+    #[test]
+    fn builtin_styles_pair_complex_script_bold_and_italic() {
+        let s = StyleSheet::builtin();
+        for st in &s.styles {
+            assert_eq!(st.chr.bold_cs, st.chr.bold, "{}: chr.bold", st.id);
+            assert_eq!(st.chr.italic_cs, st.chr.italic, "{}: chr.italic", st.id);
+            for part in TablePart::ALL {
+                let f = st.table_part(part);
+                assert_eq!(f.chr.bold_cs, f.chr.bold, "{} {part:?}: bold", st.id);
+                assert_eq!(f.chr.italic_cs, f.chr.italic, "{} {part:?}: italic", st.id);
+            }
+        }
+        let blue = s.get("GridTable4AccentBlue").unwrap();
+        assert_eq!((blue.table_part(TablePart::FirstRow).chr.bold, blue.table_part(TablePart::FirstRow).chr.bold_cs), (Some(true), Some(true)));
+        assert_eq!((blue.table_part(TablePart::FirstCol).chr.bold, blue.table_part(TablePart::FirstCol).chr.bold_cs), (Some(true), Some(true)));
     }
 }
