@@ -843,7 +843,9 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
         if !app.canvas.context_menu_open {
             return None;
         }
-        secondary_release_at(ui.ctx()).filter(|at| out.response.rect.contains(*at)).map(ContextAsk::AtPointer)
+        secondary_release_at(ui.ctx())
+            .filter(|at| out.response.rect.contains(*at) && !app.row_menu_body_contains(ui.ctx(), *at))
+            .map(ContextAsk::AtPointer)
     });
     // Read Mode has no tool pass, so no `PageBody` sets the selection before the menu opens. Both
     // a fresh right click and the fallback that moves the open menu must select the clicked text,
@@ -1161,7 +1163,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             return None;
         }
         let at = secondary_release_at(ui.ctx())?;
-        if !out.canvas.response.rect.contains(at) {
+        if !out.canvas.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) {
             return None;
         }
         // The tool path set the clicked text as the selection when the menu first opened. The

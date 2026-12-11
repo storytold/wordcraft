@@ -4255,6 +4255,135 @@ fn a_second_right_click_moves_the_open_canvas_menu() {
     );
 }
 
+/// A secondary release on a menu row is not a document click. The fallback that moves an already
+/// open canvas menu must exclude the row-menu overlay family, or right-clicking a row both moved
+/// the menu and changed the selection under it (#10132 review).
+#[test]
+fn secondary_release_on_menu_row_does_not_move_the_canvas_menu() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh alpha beta gamma delta epsilon zeta eta theta")), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 1));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let at = h
+        .state()
+        .canvas
+        .page_rects()
+        .next()
+        .map(|(_, rect)| rect.left_top() + egui::vec2(120.0, 80.0))
+        .expect("a laid-out page");
+    h.event(egui::Event::PointerMoved(at));
+    h.app_frame();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the first right click opens the menu");
+
+    let suggestion = h
+        .state()
+        .canvas
+        .context_issue
+        .as_ref()
+        .and_then(|v| v.get("suggestions"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .expect("a spelling suggestion row")
+        .to_string();
+    let row = h.get_by_label(&suggestion).rect().center();
+    let menu_before = h.get_by_role(egui::accesskit::Role::Menu).rect();
+    let focus = h.state().session.sel.focus.clone();
+
+    h.event(egui::Event::PointerMoved(row));
+    h.app_frame();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: row, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(&mut h, 3);
+
+    assert!(h.state().canvas.context_menu_open, "a secondary release on a menu row keeps the menu open");
+    let menu_after = h.get_by_role(egui::accesskit::Role::Menu).rect();
+    assert!(
+        menu_after.left_top().distance(menu_before.left_top()) < 4.0,
+        "a menu row release must not move the menu: {menu_before:?} -> {menu_after:?}"
+    );
+    assert_eq!(h.state().session.sel.focus, focus, "a menu row release must not select the text under it");
+}
+
+/// The Read Mode fallback has the same overlay gap: a secondary release on a menu row lies inside
+/// the reading columns, so it must not be treated as a click on the document (#10132 review).
+#[test]
+fn read_mode_secondary_release_on_menu_row_does_not_change_selection() {
+    use super::context_menu::ContextAsk;
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 1));
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let zoom = h.state().session.view.read_zoom.clamp(0.75, 1.5);
+    let columns = h.state().canvas.shown.rect;
+    let layout = h.state_mut().session.layout();
+    let pages = super::reading::reading_pages(&layout, columns, zoom, 12.0, 0, false);
+    let at = pages
+        .first()
+        .map(|page| page.rect.left_top() + egui::vec2(60.0, 60.0))
+        .expect("a laid-out reading page");
+    h.state_mut().canvas.context_request = Some(ContextAsk::AtPointer(at));
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the first ask opens the Read Mode menu");
+
+    let suggestion = h
+        .state()
+        .canvas
+        .context_issue
+        .as_ref()
+        .and_then(|v| v.get("suggestions"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .expect("a spelling suggestion row")
+        .to_string();
+    let row = h.get_by_label(&suggestion).rect().center();
+    let menu_before = h.get_by_role(egui::accesskit::Role::Menu).rect();
+    let focus = h.state().session.sel.focus.clone();
+
+    h.event(egui::Event::PointerMoved(row));
+    h.app_frame();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: row, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(&mut h, 3);
+
+    assert!(h.state().canvas.context_menu_open, "a menu row release keeps the Read Mode menu open");
+    let menu_after = h.get_by_role(egui::accesskit::Role::Menu).rect();
+    assert!(
+        menu_after.left_top().distance(menu_before.left_top()) < 4.0,
+        "a menu row release must not move the Read Mode menu: {menu_before:?} -> {menu_after:?}"
+    );
+    assert_eq!(h.state().session.sel.focus, focus, "a menu row release must not select the text under it");
+}
+
 /// A second right click that moves the open menu must move the selection with it: the menu's
 /// commands act on the text under the pointer, not the text from the first click (#10132).
 #[test]

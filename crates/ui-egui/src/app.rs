@@ -462,6 +462,39 @@ impl WordApp {
         }
     }
 
+    /// The row menu's own rects, inset by a pixel so a document click exactly on the toolbar's
+    /// lower edge still moves the menu. The menu body is recorded as the entry's anchor; `rect`
+    /// covers its companion toolbar. The whole canvas is neither, so document clicks remain free.
+    pub(crate) fn row_menu_body_contains(&self, ctx: &egui::Context, at: egui::Pos2) -> bool {
+        [self.window_id("canvas_row_menu"), self.window_id("nav_row_menu")]
+            .iter()
+            .any(|menu| {
+                craft::ui::runtime::overlay::family(ctx, *menu)
+                    .iter()
+                    .filter_map(|id| craft::ui::runtime::overlay::entry(ctx, *id))
+                    .any(|entry| {
+                        entry.rect.expand(-1.0).contains(at)
+                            || entry.anchor.is_some_and(|rect| rect.expand(-1.0).contains(at))
+                    })
+            })
+    }
+
+    /// A primary release on the menu body, its anchor or a companion control must not dismiss
+    /// the menu: the anchor is part of the menu's dismissal zone, unlike the canvas fallback's.
+    fn row_menu_contains(&self, ctx: &egui::Context, at: egui::Pos2) -> bool {
+        if self.row_menu_body_contains(ctx, at) {
+            return true;
+        }
+        [self.window_id("canvas_row_menu"), self.window_id("nav_row_menu")]
+            .iter()
+            .any(|menu| {
+                craft::ui::runtime::overlay::family(ctx, *menu)
+                    .iter()
+                    .filter_map(|id| craft::ui::runtime::overlay::entry(ctx, *id))
+                    .any(|entry| entry.anchor.is_some_and(|rect| rect.contains(at)))
+            })
+    }
+
     /// A left click outside a context menu closes it. The overlay absorbs the primary press, so
     /// the app only sees its release; on a busy frame the press and release arrive together. The
     /// old press latch treated that pair as a click on a menu row and left the menu up, which is
@@ -481,17 +514,7 @@ impl WordApp {
             })
         });
         let Some(at) = at else { return };
-        let inside_menu = [self.window_id("canvas_row_menu"), self.window_id("nav_row_menu")].iter().any(|menu| {
-            craft::ui::runtime::overlay::family(ctx, *menu)
-                .iter()
-                .filter_map(|id| craft::ui::runtime::overlay::entry(ctx, *id))
-                .any(|entry| {
-                    entry.rect.contains(at)
-                        || entry.anchor.is_some_and(|rect| rect.contains(at))
-                        || entry.peers.iter().any(|rect| rect.contains(at))
-                })
-        });
-        if inside_menu {
+        if self.row_menu_contains(ctx, at) {
             return;
         }
         let mut dismissed = false;
