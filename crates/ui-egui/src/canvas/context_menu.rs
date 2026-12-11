@@ -1,4 +1,24 @@
-use super::{Ui, WordApp, json};
+use std::cell::RefCell;
+
+use craft::keymap::CommandRef;
+use craft::ui::contract::overlay::Anchor;
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::display::Divider;
+use craft::ui::menu::{Menu, MenuItem};
+use egui::{Pos2, Response, Ui, vec2};
+use serde_json::{Value, json};
+
+use crate::WordApp;
+
+/// Where the canvas context menu opens. The framework's `ContextRequest` cannot be stored by the
+/// app, so the pass's one ask is this.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ContextAsk {
+    /// At a point on screen: a right click, or the equation strip's lower left corner.
+    AtPointer(Pos2),
+    /// Below the caret: the Menu key, Shift+F10 or `ui.contextMenu`.
+    AtCaret,
+}
 
 /// The spelling suggestions and synonyms the context menu offers for the selection or the word
 /// at the caret.
@@ -7,45 +27,11 @@ pub(super) fn context_suggestions(app: &mut WordApp) {
     app.canvas.context_synonyms = app.session.run("review.thesaurus", &json!({})).ok().and_then(|v| v.get("synonyms").cloned());
 }
 
-/// Right-click inside an equation: its structures' actions, display and conversion.
-fn equation_menu(app: &mut WordApp, ui: &mut Ui) {
-    ui.set_min_width(260.0);
-    let acts = app.session.run("equation.structureActions", &json!({})).ok().and_then(|v| v.get("actions").cloned()).unwrap_or_default();
-    let mut last_level = None;
-    for a in acts.as_array().into_iter().flatten() {
-        let (Some(action), Some(label), Some(level)) =
-            (a.get("action").and_then(|v| v.as_str()), a.get("label").and_then(|v| v.as_str()), a.get("level").and_then(|v| v.as_u64()))
-        else {
-            continue;
-        };
-        if last_level.is_some_and(|l| l != level) {
-            ui.separator();
-        }
-        last_level = Some(level);
-        if ui.button(tl!(label)).clicked() {
-            let _ = app.run("equation.structure", json!({"action": action, "level": level}));
-            app.canvas.want_focus = true;
-            ui.close();
-        }
-    }
-    if last_level.is_some() {
-        ui.separator();
-    }
-    let display = app.session.run("equation.get", &json!({})).ok().and_then(|v| v.get("display").and_then(|d| d.as_bool())).unwrap_or(false);
-    let items: [(&str, &str, serde_json::Value); 5] = [
-        (if display { "Change to Inline" } else { "Change to Display" }, "equation.display", json!({"value": !display})),
-        ("Professional", "equation.convert", json!({"to": "professional"})),
-        ("Linear", "equation.convert", json!({"to": "linear"})),
-        ("Equation Number", "equation.number", json!({})),
-        ("Close Equation", "equation.exit", json!({})),
-    ];
-    for (label, id, params) in items {
-        if ui.button(tl!(label)).clicked() {
-            let _ = app.run(id, params);
-            app.canvas.want_focus = true;
-            ui.close();
-        }
-    }
+/// Hands the keyboard back to the page from a menu action, in this same pass, and asks for a
+/// repaint so the page redraws with the focused caret (#6715).
+fn refocus_canvas(app: &mut WordApp, ui: &Ui) {
+    app.canvas.focus_page(ui.ctx());
+    ui.ctx().request_repaint();
 }
 
 /// The heading of a proofing issue's context menu, in the interface language like the rest of
@@ -59,152 +45,243 @@ pub(crate) fn issue_heading(issue: &serde_json::Value) -> String {
     tl!(issue.get("message").and_then(|m| m.as_str()).unwrap_or("")).to_string()
 }
 
-pub(super) fn context_menu(app: &mut WordApp, ui: &mut Ui) {
-    if app.session.math.is_some() {
-        return equation_menu(app, ui);
-    }
-    ui.set_min_width(220.0);
-    let item = |ui: &mut Ui, app: &mut WordApp, label: &str, id: &str, params: serde_json::Value| {
-        let sc = crate::widgets::shortcut_text(app, id);
-        let on = crate::widgets::enabled(app, id);
-        if ui.add_enabled(on, crate::rtl::menu_item(ui, tl!(label), &sc, 0.0)).clicked() {
-            let _ = app.run(id, params);
-            ui.close();
+/// Shows the canvas context menu, opened from `opener` (the page view's canvas) by `ask`; `None`
+/// opens nothing new and keeps an open menu up. The open state is `CanvasState::context_menu_open`
+/// and its point `CanvasState::context_menu_at`: the framework keeps an anchor only for a context
+/// opening, and this menu opens by the app's one ask.
+pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Option<ContextAsk>) {
+    let mut open = app.canvas.context_menu_open;
+    match ask {
+        Some(ContextAsk::AtCaret) => {
+            context_suggestions(app);
+            if let Some((p, h)) = super::cursor::caret_screen(app) {
+                app.canvas.context_menu_at = Some(p + vec2(0.0, h));
+            }
+            open = true;
         }
-    };
+        Some(ContextAsk::AtPointer(p)) => {
+            app.canvas.context_menu_at = Some(p);
+            // The equation strip's menu is the equation's own: it has no proofing rows.
+            if app.session.math.is_none() {
+                if wordcraft_engine::cmd::objects::selected(&app.session).is_some() {
+                    app.canvas.context_issue = None;
+                    app.canvas.context_synonyms = None;
+                } else {
+                    context_suggestions(app);
+                }
+            }
+            open = true;
+        }
+        None => {}
+    }
+    if !open || app.modal_open() {
+        app.canvas.context_menu_open = false;
+        app.canvas.context_menu_at = None;
+        return;
+    }
+    let at = app.canvas.context_menu_at.unwrap_or(opener.rect.left_top());
+    let menu = Menu::new(tl!("Context Menu").to_string()).opened_by(opener, Trigger::Manual).anchor(Anchor::Point(at)).open(Bind::bound(&mut open));
+
+    if app.session.math.is_some() {
+        let rows = super::equation_frame::equation_menu_rows(app);
+        let pick = menu.pick(ui, &rows);
+        if let Some(act) = pick.picked {
+            super::equation_frame::run_equation_act(app, &act);
+            refocus_canvas(app, ui);
+        }
+    } else {
+        // The companion bar and the rows both need the app; they run one after the other, never nested.
+        let bar_visible = crate::mini_toolbar::context_menu_visible(app);
+        let cell = RefCell::new(&mut *app);
+        let mut bar = |ui: &mut Ui| {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                crate::mini_toolbar::members(&mut app, ui, false);
+            }
+        };
+        let menu = if bar_visible { menu.companion(&mut bar) } else { menu };
+        let _ = menu.show(ui, |ui, _cx| {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                rows(&mut app, ui);
+            }
+        });
+    }
+    app.canvas.context_menu_open = open;
+    if !open {
+        app.canvas.context_menu_at = None;
+    }
+}
+
+/// A menu row for `edit.paste` that runs `WordApp::run("edit.paste", ...)` directly instead of
+/// `MenuItem::command`: `edit.paste` is linked to the framework's `EditCommands::Paste`, which
+/// routes through `ViewportCommand::RequestPaste` when the page canvas has focus and silently does
+/// nothing if the platform paste event never arrives or carries no text (#8849).
+pub(crate) fn paste_menu_item(app: &mut WordApp, ui: &mut Ui) {
+    let resolved = craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.paste"));
+    let mut row = MenuItem::new(tl!("Paste").to_string()).enabled(resolved.enabled);
+    if let Some(chord) = &resolved.chord {
+        row = row.shortcut(chord.display(craft::ui::runtime::windows::os_of(ui.ctx())));
+    }
+    if !resolved.enabled
+        && let Some(hint) = &resolved.hint
+    {
+        row = row.tooltip(craft::ui::contract::TooltipSpec::new(hint.clone()).disabled_text(hint.clone()));
+    }
+    if row.show(ui).ran {
+        let _ = app.run("edit.paste", json!({}));
+        refocus_canvas(app, ui);
+    }
+}
+
+/// A row labelled `label` that runs command `id` with `params`; its chord, enabled state and
+/// action come from the command, its wording from the menu (one command id serves several rows).
+fn item(app: &mut WordApp, ui: &mut Ui, label: &str, id: &str, params: Value) {
+    // `MenuItem::command`, not `new(..).command(..)`: only the row's own binding shows the command's chord.
+    if MenuItem::command(CommandRef::with_params(id, params)).label(tl!(label).to_string()).show(ui).ran
+        && !id.starts_with("ui.")
+        && id != "review.newComment"
+    {
+        refocus_canvas(app, ui);
+    }
+}
+
+fn rule(ui: &mut Ui) {
+    let _ = Divider::horizontal().show(ui);
+}
+
+/// The text menu's rows.
+fn rows(app: &mut WordApp, ui: &mut Ui) {
     if let Some(issue) = app.canvas.context_issue.clone() {
         let sugg: Vec<String> = issue
             .get("suggestions")
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
-        ui.label(egui::RichText::new(issue_heading(&issue)).small().weak());
+        let _ = MenuItem::heading(issue_heading(&issue)).show(ui);
         if sugg.is_empty() {
-            ui.label(egui::RichText::new(tl!("(no suggestions)")).italics());
+            let _ = MenuItem::heading(tl!("(no suggestions)").to_string()).show(ui);
         }
         for sgt in sugg {
-            if ui.button(egui::RichText::new(&sgt).strong()).clicked() {
+            if MenuItem::new(sgt.clone()).show(ui).ran {
                 let _ = app.run("review.applySuggestion", json!({"text": sgt}));
-                ui.close();
+                refocus_canvas(app, ui);
             }
         }
         if issue.get("kind").and_then(|k| k.as_str()) == Some("spelling") {
-            item(ui, app, "Ignore All", "review.ignoreAll", json!({}));
-            item(ui, app, "Add to Dictionary", "review.addToDictionary", json!({}));
+            item(app, ui, "Ignore All", "review.ignoreAll", json!({}));
+            item(app, ui, "Add to Dictionary", "review.addToDictionary", json!({}));
         }
-        ui.separator();
+        rule(ui);
     }
-    item(ui, app, "Cut", "edit.cut", json!({}));
-    item(ui, app, "Copy", "edit.copy", json!({}));
+    item(app, ui, "Cut", "edit.cut", json!({}));
+    item(app, ui, "Copy", "edit.copy", json!({}));
     // How to paste, chosen before pasting (#2583): the ribbon's Paste menu, item for item. Paste
     // keeps the clipboard's formatting (Word's Keep Source Formatting).
-    item(ui, app, "Paste", "edit.paste", json!({}));
-    item(ui, app, "Keep Text Only", "edit.pasteText", json!({}));
-    item(ui, app, "Merge Formatting", "edit.pasteMerge", json!({}));
-    item(ui, app, "Paste Special…", "edit.pasteSpecial", json!({}));
-    ui.separator();
+    paste_menu_item(app, ui);
+    item(app, ui, "Keep Text Only", "edit.pasteText", json!({}));
+    item(app, ui, "Merge Formatting", "edit.pasteMerge", json!({}));
+    item(app, ui, "Paste Special…", "edit.pasteSpecial", json!({}));
+    rule(ui);
     if let Some(syn) = app.canvas.context_synonyms.clone().and_then(|v| v.as_array().cloned()).filter(|a| !a.is_empty()) {
-        ui.menu_button(tl!("Synonyms"), |ui| {
-            crate::rtl::root(ui, |ui| {
-                for w in syn.iter().filter_map(|x| x.as_str()) {
-                    if ui.button(w).clicked() {
-                        let _ = app.run("select.word", json!({}));
-                        let (a, b) = app.session.sel.ordered();
-                        let trimmed = app.session.doc.para_at(&a).and_then(|p| p.text.get(a.off..b.off)).map(|t| t.trim_end().len()).unwrap_or(0);
-                        let end = wordcraft_doc::Pos { off: a.off + trimmed, ..b };
-                        app.session.sel = wordcraft_engine::Selection { anchor: a, focus: end };
+        let _ = Menu::submenu_row(ui, tl!("Synonyms").to_string(), |ui, _cx| {
+            for w in syn.iter().filter_map(|x| x.as_str()) {
+                if MenuItem::new(w.to_string()).show(ui).ran {
+                    // The word the synonyms were looked up for: quotes around it stay (#6517).
+                    if let Some((a, b)) = wordcraft_engine::cmd::review::thesaurus_word(&app.session) {
+                        app.session.set_selection(wordcraft_engine::Selection { anchor: a, focus: b });
                         let _ = app.run("text.insert", json!({"text": w, "raw": true}));
-                        ui.close();
+                        refocus_canvas(app, ui);
                     }
                 }
-            })
+            }
         });
     }
-    item(ui, app, "Font…", "ui.dialog", json!({"name": "font"}));
-    item(ui, app, "Paragraph…", "ui.dialog", json!({"name": "paragraph"}));
-    item(ui, app, "Link…", "ui.dialog", json!({"name": "link"}));
-    item(ui, app, "New Comment", "review.newComment", json!({}));
+    item(app, ui, "Font…", "ui.dialog", json!({"name": "font"}));
+    item(app, ui, "Paragraph…", "ui.dialog", json!({"name": "paragraph"}));
+    item(app, ui, "Link…", "ui.dialog", json!({"name": "link"}));
+    item(app, ui, "New Comment", "review.newComment", json!({}));
     if !wordcraft_engine::cmd::fields::selected(&app.session).is_empty() {
-        ui.separator();
-        item(ui, app, tl!("Update Field"), "references.updateFields", json!({}));
-        item(ui, app, tl!("Edit Field…"), "fields.setCode", json!({}));
-        item(ui, app, tl!("Toggle Field Codes"), "fields.toggleCode", json!({}));
+        rule(ui);
+        item(app, ui, "Update Field", "references.updateFields", json!({}));
+        item(app, ui, "Edit Field…", "fields.setCode", json!({}));
+        item(app, ui, "Toggle Field Codes", "fields.toggleCode", json!({}));
     } else if wordcraft_engine::cmd::references::caret_in_toc(&app.session) {
         // The TOC field sits in the table's heading; its entries are plain paragraphs.
-        ui.separator();
-        item(ui, app, tl!("Update Field"), "references.updateToc", json!({}));
-        item(ui, app, tl!("Remove Table of Contents"), "references.removeToc", json!({}));
+        rule(ui);
+        item(app, ui, "Update Field", "references.updateToc", json!({}));
+        item(app, ui, "Remove Table of Contents", "references.removeToc", json!({}));
     }
     let selected_object = wordcraft_engine::cmd::objects::selected(&app.session).is_some();
     if selected_object || app.session.sel.focus.path.cell().is_some() {
-        item(ui, app, "View Alt Text…", "view.altTextPane", json!({"value": true}));
+        item(app, ui, "View Alt Text…", "view.altTextPane", json!({"value": true}));
     }
     // A selected picture, shape, text box or chart: its own items, then Wrap Text (#513).
     let picture = crate::ribbon::has_picture_selected(&app.session);
     let object = wordcraft_engine::cmd::objects::object_selection(&app.session).is_some();
     if picture || object {
-        ui.separator();
+        rule(ui);
     }
     if picture {
-        item(ui, app, "Change Picture…", "ui.changePicture", json!({}));
-        item(ui, app, "Reset Picture", "picture.reset", json!({}));
-        item(ui, app, "Size and Crop…", "ui.tab", json!({"tab": "Picture Format"}));
-        item(ui, app, "Crop", "ui.crop", json!({}));
+        item(app, ui, "Change Picture…", "ui.changePicture", json!({}));
+        item(app, ui, "Reset Picture", "picture.reset", json!({}));
+        item(app, ui, "Size and Crop…", "ui.tab", json!({"tab": "Picture Format"}));
+        item(app, ui, "Crop", "ui.crop", json!({}));
     }
     if picture || object {
         // A numbered caption under (or over) the picture, shape, text box or chart (#1230).
-        item(ui, app, "Insert Caption…", "references.caption", json!({}));
+        item(app, ui, "Insert Caption…", "references.caption", json!({}));
     }
     if object {
-        ui.menu_button(tl!("Wrap Text"), |ui| crate::ribbon::wrap_text_items(ui, app));
+        let mut ran = false;
+        let _ = Menu::submenu_row(ui, tl!("Wrap Text").to_string(), |ui, _cx| {
+            ran = crate::ribbon::wrap_text_items(ui, app);
+        });
+        if ran {
+            refocus_canvas(app, ui);
+        }
     }
-    if crate::widgets::enabled(app, "shape.fill") {
-        item(ui, app, "Format Shape…", "view.formatShapePane", json!({"value": true}));
+    if craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("shape.fill")).enabled {
+        item(app, ui, "Format Shape…", "view.formatShapePane", json!({"value": true}));
     }
     if app.session.sel.focus.path.cell().is_some() {
         // The table's items follow what is selected, as in Word (2019, Windows).
         let pick = table_pick(&app.session);
-        ui.separator();
-        ui.menu_button(tl!("Insert"), |ui| {
-            crate::rtl::root(ui, |ui| {
-                item(ui, app, "Insert Columns to the Left", "table.insertColumnLeft", json!({}));
-                item(ui, app, "Insert Columns to the Right", "table.insertColumnRight", json!({}));
-                item(ui, app, "Insert Rows Above", "table.insertRowAbove", json!({}));
-                item(ui, app, "Insert Rows Below", "table.insertRowBelow", json!({}));
-            })
+        rule(ui);
+        let _ = Menu::submenu_row(ui, tl!("Insert").to_string(), |ui, _cx| {
+            item(app, ui, "Insert Columns to the Left", "table.insertColumnLeft", json!({}));
+            item(app, ui, "Insert Columns to the Right", "table.insertColumnRight", json!({}));
+            item(app, ui, "Insert Rows Above", "table.insertRowAbove", json!({}));
+            item(app, ui, "Insert Rows Below", "table.insertRowBelow", json!({}));
         });
         // Every Delete is there whatever is selected, as on Word's Delete button: with the caret
         // in a cell, Delete Table is how the table goes (#1198).
-        ui.menu_button(tl!("Delete"), |ui| {
-            item(ui, app, "Delete Cells", "table.deleteCells", json!({}));
-            item(ui, app, "Delete Columns", "table.deleteColumn", json!({}));
-            item(ui, app, "Delete Rows", "table.deleteRow", json!({}));
-            item(ui, app, "Delete Table", "table.deleteTable", json!({}));
+        let _ = Menu::submenu_row(ui, tl!("Delete").to_string(), |ui, _cx| {
+            item(app, ui, "Delete Cells", "table.deleteCells", json!({}));
+            item(app, ui, "Delete Columns", "table.deleteColumn", json!({}));
+            item(app, ui, "Delete Rows", "table.deleteRow", json!({}));
+            item(app, ui, "Delete Table", "table.deleteTable", json!({}));
         });
         if pick == TablePick::Cell {
-            item(ui, app, "Split Cells", "table.split", json!({}));
+            item(app, ui, "Split Cells", "table.split", json!({}));
         }
         if matches!(pick, TablePick::Cells | TablePick::Rows | TablePick::Columns) {
-            item(ui, app, "Merge Cells", "table.merge", json!({}));
+            item(app, ui, "Merge Cells", "table.merge", json!({}));
         }
         if matches!(pick, TablePick::Rows | TablePick::Columns | TablePick::Table) {
-            item(ui, app, "Distribute Rows", "table.distributeRows", json!({}));
-            item(ui, app, "Distribute Columns", "table.distributeColumns", json!({}));
+            item(app, ui, "Distribute Rows", "table.distributeRows", json!({}));
+            item(app, ui, "Distribute Columns", "table.distributeColumns", json!({}));
         }
         if pick == TablePick::Table {
-            ui.menu_button(tl!("AutoFit"), |ui| {
-                crate::rtl::root(ui, |ui| {
-                    item(ui, app, "AutoFit Contents", "table.autofit", json!({"mode": "contents"}));
-                    item(ui, app, "AutoFit Window", "table.autofit", json!({"mode": "window"}));
-                    item(ui, app, "Fixed Column Width", "table.autofit", json!({"mode": "fixed"}));
-                })
+            let _ = Menu::submenu_row(ui, tl!("AutoFit").to_string(), |ui, _cx| {
+                item(app, ui, "AutoFit Contents", "table.autofit", json!({"mode": "contents"}));
+                item(app, ui, "AutoFit Window", "table.autofit", json!({"mode": "window"}));
+                item(app, ui, "Fixed Column Width", "table.autofit", json!({"mode": "fixed"}));
             });
         }
-        item(ui, app, "Text Direction", "table.textDirection", json!({}));
+        item(app, ui, "Text Direction", "table.textDirection", json!({}));
         if pick == TablePick::Table {
-            item(ui, app, "Insert Caption…", "references.caption", json!({}));
+            item(app, ui, "Insert Caption…", "references.caption", json!({}));
         }
-        item(ui, app, "Table Properties…", "table.properties", json!({}));
+        item(app, ui, "Table Properties…", "table.properties", json!({}));
     }
 }
 

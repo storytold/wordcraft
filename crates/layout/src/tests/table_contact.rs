@@ -11,7 +11,7 @@ const CONTACT: f32 = 403.5;
 
 fn document(mode: u32) -> Document {
     let mut d = Document::new();
-    d.settings.compat_mode = mode;
+    d.settings.compat_mode = Some(mode);
     let ch = CharProps { font: Some("Source Sans 3".into()), size: Some(62.5), ..Default::default() };
     d.body = (1..=6)
         .map(|n| {
@@ -130,7 +130,7 @@ fn exact_spacing_does_not_make_mark_height_a_table_contact_boundary() {
     for mode in [11, 12, 14, 15] {
         for table in [false, true] {
             let mut d = Document::new();
-            d.settings.compat_mode = mode;
+            d.settings.compat_mode = Some(mode);
             let mut p = Paragraph::with_text("P1", CharProps { font: Some("Source Sans 3".into()), size: Some(11.0), ..Default::default() });
             p.mark = CharProps { font: Some("Source Sans 3".into()), size: Some(62.5), ..Default::default() };
             p.props =
@@ -160,7 +160,7 @@ fn exact_spacing_does_not_make_mark_height_a_table_contact_boundary() {
 
 fn exact_document(mode: u32, mark_size: f32) -> Document {
     let mut d = Document::new();
-    d.settings.compat_mode = mode;
+    d.settings.compat_mode = Some(mode);
     let mut p = Paragraph::with_text("WWWWWWWWWWWW", CharProps { font: Some("Source Sans 3".into()), size: Some(11.0), ..Default::default() });
     p.mark = CharProps { font: Some("Source Sans 3".into()), size: Some(mark_size), ..Default::default() };
     p.props = ParaProps { line_spacing: Some(LineSpacing::Exactly(12.0)), space_before: Some(0.0), space_after: Some(0.0), ..Default::default() };
