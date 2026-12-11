@@ -233,12 +233,8 @@ pub fn can_remove_before_next(s: &Session, story: StoryRef, path: &wordcraft_doc
     let Some(next) = path.last().checked_add(1).and_then(|i| s.doc.block(story, &path.with_last(i))) else {
         return false;
     };
-    if matches!(next, wordcraft_doc::Block::Table(_))
-        && path.last().checked_sub(1).is_some_and(|i| matches!(s.doc.block(story, &path.with_last(i)), Some(wordcraft_doc::Block::Table(_))))
-    {
-        return false;
-    }
-    true
+    !(matches!(next, wordcraft_doc::Block::Table(_))
+        && path.last().checked_sub(1).is_some_and(|i| matches!(s.doc.block(story, &path.with_last(i)), Some(wordcraft_doc::Block::Table(_)))))
 }
 
 /// Whether the paragraph at `path` is followed by another paragraph in the same container (so
