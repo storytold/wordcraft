@@ -383,6 +383,21 @@ impl Assistant {
     }
 }
 
+/// Sends a message from the pane. A message that can't start is said as well as shown, since
+/// focus stays in the message box: whether it started.
+fn send_now(app: &mut WordApp, ctx: &egui::Context, text: String) -> bool {
+    let shown = app.assistant.transcript.len();
+    match app.assistant.send(ctx, text) {
+        Ok(()) => true,
+        Err(e) => {
+            if app.assistant.transcript.len() > shown {
+                crate::announce::say(app, e);
+            }
+            false
+        }
+    }
+}
+
 /// `ui.assistant {"value"?: bool}`: shows or hides the AI Assistant pane; no value toggles it.
 pub(crate) fn command(app: &mut WordApp, p: &Json) -> Json {
     let open = p.get("value").and_then(Json::as_bool).unwrap_or(!app.assistant.open);
@@ -416,10 +431,10 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
             }
             let before = app.session.document_id();
             let reply = run_request(app, ctx, &req, job.origin);
-            // A document the request itself switched to (a new or opened one) is where the turn
-            // goes on.
+            // A document the request itself switched to (a new or opened one, or one it brought
+            // to the front, even the one the person already looks at) is where the turn goes on.
             let after = app.session.document_id();
-            if after != before {
+            if after != before || (switches_document(&req) && reply.get("ok") == Some(&Json::Bool(true))) {
                 job.origin = Some(after);
             }
             let _ = req.reply.send(reply);
@@ -475,6 +490,16 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
 /// One tool call from the model, run like an agent's request: confined to the agent folders,
 /// only the methods the tools stand for, the refused commands refused, and only replies the
 /// window gives at once.
+/// Whether a request is a command that opens a document or brings one to the front: the turn
+/// goes on there.
+fn switches_document(req: &ControlRequest) -> bool {
+    req.method == "engine.execute"
+        && matches!(
+            req.params.get("command").and_then(Json::as_str),
+            Some("file.new" | "file.open" | "file.newFromTemplate" | "view.newWindow" | "view.switchWindows")
+        )
+}
+
 fn run_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest, origin: Option<u64>) -> Json {
     let refuse = |error: String| json!({"ok": false, "error": error});
     if !METHODS.contains(&req.method.as_str()) {
@@ -488,9 +513,11 @@ fn run_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest, ori
     }
     // Reads and edits go to the turn's document, not whichever the person looks at now; a closed
     // one is an error, never another document.
+    // A command that opens or brings a document to the front runs in the window, as the person's
+    // would: addressed to a background document, the window would go back to the one it shows.
     let mut addressed;
     let req = match origin {
-        Some(doc) if req.method != "engine.commands" => {
+        Some(doc) if req.method != "engine.commands" && !switches_document(req) => {
             let mut params = req.params.clone();
             if let Some(o) = params.as_object_mut() {
                 o.insert("doc".into(), json!(doc));
@@ -662,8 +689,8 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
             }
         });
     if let Some(text) = suggestion {
-        // Why it didn't start is shown in the conversation.
-        let _ = app.assistant.send(&ctx, text);
+        // Why it didn't start is shown in the conversation, and said.
+        send_now(app, &ctx, text);
     }
     ui.add_space(6.0);
     composer(app, ui, &ink, &ctx);
@@ -827,7 +854,7 @@ fn composer(app: &mut WordApp, ui: &mut Ui, ink: &Ink, ctx: &egui::Context) {
     }
     if send {
         // The draft is cleared only once the message is on its way; otherwise it stays to retry.
-        if app.assistant.send(ctx, app.assistant.draft.clone()).is_ok() {
+        if send_now(app, ctx, app.assistant.draft.clone()) {
             app.assistant.draft.clear();
         }
         app.assistant.focus_draft = true;
@@ -1506,9 +1533,16 @@ fn cap(mut s: String) -> String {
 fn endpoint(base: &str) -> Result<String, String> {
     let base = base.trim().trim_end_matches('/');
     let lower = base.to_ascii_lowercase();
-    let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"]
-        .iter()
-        .any(|p| lower.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/'])));
+    // The host is all up to the path, and only a port may follow it: `user@host` is refused, so
+    // `http://localhost:80@example.com` doesn't pass for this computer.
+    let local = lower.strip_prefix("http://").is_some_and(|rest| {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        ["localhost", "127.0.0.1", "[::1]"].iter().any(|host| {
+            authority
+                .strip_prefix(host)
+                .is_some_and(|port| port.is_empty() || port.strip_prefix(':').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+        })
+    });
     if lower.starts_with("https://") || local {
         Ok(format!("{base}/v1/messages"))
     } else {
@@ -1557,7 +1591,9 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".new");
+    // Named for this process: another instance saving at the same moment has its own file, and
+    // neither moves or removes the other's.
+    name.push(format!(".{}.new", std::process::id()));
     let temp = path.with_file_name(name);
     // A leftover from an interrupted write would keep its own permissions: start afresh.
     match std::fs::remove_file(&temp) {
@@ -1639,6 +1675,14 @@ mod tests {
         assert!(!body_text(&app).contains("Goodbye"), "the document in front is untouched");
         let read = call(&mut app, &requests, "inspect_document", json!({}));
         assert!(read.to_string().contains("Goodbye"), "{read}");
+        // A document the assistant makes comes to the front, and the turn goes on there.
+        let second = app.session.document_id();
+        let made = call(&mut app, &requests, "run_command", json!({"command": "file.new", "params": {}}));
+        assert_eq!(made["ok"], json!(true), "{made}");
+        assert_ne!(app.session.document_id(), second, "the new document is in front");
+        let typed = call(&mut app, &requests, "run_command", json!({"command": "text.insert", "params": {"text": "Fresh"}}));
+        assert_eq!(typed["ok"], json!(true), "{typed}");
+        assert!(body_text(&app).contains("Fresh"), "{}", body_text(&app));
     }
 
     /// A browser sign-in the API refused: the pane offers the sign-in again, and keeps the chat.
@@ -1687,6 +1731,19 @@ mod tests {
         assert!(app.assistant.history.is_empty());
     }
 
+    /// A message that can't start is said, not only shown: focus stays in the message box.
+    #[test]
+    fn a_message_that_cannot_start_is_said() {
+        let (mut app, _requests, _events) = app_with_job();
+        app.assistant.job = None;
+        app.assistant.saved_key = Some("test-key".into());
+        app.assistant.history = vec![json!({"role": "user", "content": "x".repeat(MAX_REQUEST)})];
+        app.announcement = None;
+        assert!(!send_now(&mut app, &crate::test_harness::context(), "hi".into()));
+        assert!(app.announcement.is_some(), "the reason is said");
+        assert!(!app.assistant.busy());
+    }
+
     /// Replacing a saved key leaves a file only its owner can read, whatever the old one allowed.
     #[cfg(unix)]
     #[test]
@@ -1713,6 +1770,9 @@ mod tests {
         assert!(endpoint("http://127.0.0.1").is_ok());
         assert!(endpoint("http://example.com").is_err());
         assert!(endpoint("http://localhost.example.com").is_err());
+        assert!(endpoint("http://localhost:80@example.com").is_err());
+        assert!(endpoint("http://127.0.0.1@example.com/").is_err());
+        assert!(endpoint("http://[::1]:8080/proxy").is_ok());
     }
 
     fn body_text(app: &WordApp) -> String {
