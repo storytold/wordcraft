@@ -484,7 +484,9 @@ fn strip_section(s: &wordcraft_doc::SectionProps) -> wordcraft_doc::SectionProps
 /// `fmt_change` (`w:sectPrChange`) so Accept All gets the revised setup and Reject All restores the
 /// original setup. When formatting comparison is disabled, the revised input is plain text, or the
 /// page setups are equal, the original section (including any pre-existing `fmt_change`) is kept
-/// unchanged.
+/// unchanged. When the original section already carries a pending `fmt_change` and the setups
+/// differ, preserve the existing revision untouched and increment `ctx.section_fallbacks` so
+/// `"sections"` is reported in `"notHonoured"`.
 fn merge_section(
     doc: &mut Document,
     ctx: &mut DiffCtx<'_>,
@@ -499,6 +501,10 @@ fn merge_section(
     if orig_clean == rev_clean {
         return orig.clone();
     }
+    if orig.fmt_change.is_some() {
+        *ctx.section_fallbacks = ctx.section_fallbacks.saturating_add(1);
+        return orig.clone();
+    }
     let fmt_rev = ctx.format_revision(doc);
     ctx.changes = ctx.changes.saturating_add(1);
     let fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_rev, orig_clean);
@@ -508,7 +514,8 @@ fn merge_section(
 /// Compare the trailing section's page setup (`doc.last_section` vs `revised.last_section`) so
 /// both Accept All and Reject All reproduce each side's final section properties. No-op when
 /// formatting comparison is disabled, revised is plain text, or the setups match. When the
-/// trailing section's header/footer assignments or contents differ, fall back without mutating
+/// trailing section's header/footer assignments or contents differ, or when `doc.last_section`
+/// already carries a pending `fmt_change` and the setups differ, fall back without mutating
 /// `doc.last_section` and increment `ctx.section_fallbacks` so `"sections"` is reported in
 /// `"notHonoured"`.
 fn compare_last_section(doc: &mut Document, revised: &Document, ctx: &mut DiffCtx<'_>) {
@@ -522,6 +529,10 @@ fn compare_last_section(doc: &mut Document, revised: &Document, ctx: &mut DiffCt
     let orig_clean = strip_section(&doc.last_section);
     let rev_clean = strip_section(&revised.last_section);
     if orig_clean == rev_clean {
+        return;
+    }
+    if doc.last_section.fmt_change.is_some() {
+        *ctx.section_fallbacks = ctx.section_fallbacks.saturating_add(1);
         return;
     }
     let fmt_rev = ctx.format_revision(doc);
@@ -703,6 +714,22 @@ fn para_has_revisions(p: &Paragraph) -> bool {
         || p.section.as_deref().is_some_and(|s| s.fmt_change.is_some())
 }
 
+/// Whether a paragraph carries a tracked insertion or deletion on its paragraph mark.
+fn para_has_mark_ins_del(p: &Paragraph) -> bool {
+    p.mark.ins.is_some() || p.mark.del.is_some()
+}
+
+/// Whether a paragraph carries any tracked insertion or deletion on its runs or paragraph mark.
+fn para_has_ins_del(p: &Paragraph) -> bool {
+    para_has_mark_ins_del(p) || p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some())
+}
+
+/// Whether paragraph `p` retains at least one character after resolving run-level
+/// insertions/deletions (`accept = true` removes `del` runs; `accept = false` removes `ins` runs).
+fn para_nonempty_after_run_resolution(p: &Paragraph, accept: bool) -> bool {
+    p.runs.iter().any(|r| r.len > 0 && if accept { r.props.del.is_none() } else { r.props.ins.is_none() })
+}
+
 /// Non-revision character properties carried by `word_diff` tokens (formatting plus hyperlink).
 fn non_rev_char_props(c: &CharProps) -> CharProps {
     CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
@@ -806,12 +833,14 @@ struct GateInput<'a, 'b> {
 ///    strictly between the relocated endpoints).
 /// 5. No genuine section addition/removal and identical header/footer assignments per slot across
 ///    all sections (including `last_section`) by 1-to-1 part identity and content.
-/// 6. Base-resolver exactness preconditions hold: no empty join-side carrier, no styled empty
-///    carrier on either endpoint, no non-default first-run formatting on the non-empty side of an
-///    empty↔text carrier transition, no mixed-formatting token on either earlier carrier at the
-///    comparison's effective diff granularity, matching paragraph properties (without pre-existing
-///    property revisions) on the original and revised break carriers, and no terminal-paragraph
-///    involvement in the comparison's changes.
+/// 6. Base-resolver exactness preconditions hold: no empty join-side carrier (including after
+///    run-level resolution), no styled empty carrier on either endpoint, no non-default first-run
+///    formatting on the non-empty side of an empty↔text carrier transition, no mixed-formatting
+///    token on either earlier carrier at the comparison's effective diff granularity, matching
+///    paragraph properties (without pre-existing property revisions) on the original and revised
+///    break carriers, no pending paragraph-mark or section-setup revisions on either carrier or
+///    pending revisions on any split-group source that the rewrite would overwrite, and no
+///    terminal-paragraph involvement in the comparison's changes.
 fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> Option<GatedRelocation<'a>> {
     let &GateInput { doc, old, revised, new, out, origins, deleted_breaks, inserted_breaks, characters } = input;
     // Conditions 1 & 4: exactly one deleted break and one inserted break.
@@ -869,24 +898,35 @@ fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> Option<GatedRelocatio
     }
 
     // Base-resolver exactness preconditions on carriers:
-    // - `lo` must be a matched paragraph that is non-empty on the side where `join_next_para` runs.
+    // - `lo` must be a matched paragraph that remains non-empty after run resolution on the side
+    //   where `join_next_para` runs.
     let BlockOrigin::Matched { orig_para: lo_orig, rev_para: lo_rev } = *origins.get(lo)? else {
         return None;
     };
     let moving_earlier = ins_idx < del_idx;
-    if (moving_earlier && lo_rev.is_empty()) || (!moving_earlier && lo_orig.is_empty()) {
+    let lo_out = out.get(lo)?.as_para()?;
+    if (moving_earlier
+        && (lo_rev.is_empty() || !para_nonempty_after_run_resolution(lo_rev, true) || !para_nonempty_after_run_resolution(lo_out, true)))
+        || (!moving_earlier
+            && (lo_orig.is_empty() || !para_nonempty_after_run_resolution(lo_orig, false) || !para_nonempty_after_run_resolution(lo_out, false)))
+    {
         return None;
     }
     // - Any empty carrier on either endpoint with non-default mark formatting falls back, as does
     //   an empty non-join carrier paired with non-default first-run formatting (whose resolution
     //   would overwrite the empty paragraph's mark in `Paragraph::delete`), any mixed-formatting
     //   token on either earlier carrier at the effective diff granularity (whose mid-token
-    //   formatting `word_diff` would flatten), or differing paragraph properties between the
-    //   original and revised break carriers (so the surviving carrier at `hi` cannot diverge from
-    //   the break-bearing paragraph's properties across the mark join).
+    //   formatting `word_diff` would flatten), differing paragraph properties between the original
+    //   and revised break carriers (so the surviving carrier at `hi` cannot diverge from the
+    //   break-bearing paragraph's properties across the mark join), any pending paragraph-mark
+    //   revision on either carrier that the relocation rewrite would overwrite, or a pending
+    //   section-property revision on the relocated break when page setup also changes.
     let hi_origin = origins.get(hi)?;
     let styled_empty_carrier = |p: &Paragraph| p.is_empty() && !p.mark.is_empty();
     if [Some(lo_orig), Some(lo_rev), hi_origin.orig_para(), hi_origin.rev_para()].into_iter().flatten().any(styled_empty_carrier) {
+        return None;
+    }
+    if [Some(lo_orig), Some(lo_rev), Some(lo_out), hi_origin.orig_para(), hi_origin.rev_para()].into_iter().flatten().any(para_has_mark_ins_del) {
         return None;
     }
     if !earlier_carriers_exact(lo_orig, lo_rev, characters) {
@@ -897,12 +937,19 @@ fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> Option<GatedRelocatio
     if !break_carriers_match_para_props(orig_carrier, rev_carrier) {
         return None;
     }
+    if orig_sec.fmt_change.is_some() && strip_section(orig_sec) != strip_section(rev_sec) {
+        return None;
+    }
 
     let span = origins.get(lo + 1..=hi)?;
     let needs_split_groups = if moving_earlier { span.iter().any(|o| o.rev_para().is_some()) } else { span.iter().any(|o| o.orig_para().is_some()) };
     if needs_split_groups {
-        // Avoid duplicating inline objects (note refs, text boxes, comments) across split groups.
-        let clean = span.iter().all(|o| o.orig_para().is_none_or(|p| p.objects.is_empty()) && o.rev_para().is_none_or(|p| p.objects.is_empty()));
+        // Avoid duplicating inline objects (note refs, text boxes, comments) or overwriting
+        // pending revisions across split-group alternatives.
+        let clean = span.iter().all(|o| {
+            o.orig_para().is_none_or(|p| p.objects.is_empty() && !para_has_ins_del(p))
+                && o.rev_para().is_none_or(|p| p.objects.is_empty() && !para_has_revisions(p))
+        });
         if !clean {
             return None;
         }
