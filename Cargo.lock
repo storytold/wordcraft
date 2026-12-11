@@ -1115,7 +1115,7 @@ dependencies = [
  "craft-automation",
  "craft-behavior",
  "craft-browse",
- "craft-codepage",
+ "craft-codepage 0.1.0 (git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320)",
  "craft-color",
  "craft-color-ui",
  "craft-control",
@@ -1258,7 +1258,7 @@ dependencies = [
 [[package]]
 name = "craft-cfb"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 
 [[package]]
 name = "craft-cloud-ui"
@@ -1281,6 +1281,11 @@ dependencies = [
 name = "craft-codepage"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+
+[[package]]
+name = "craft-codepage"
+version = "0.1.0"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 
 [[package]]
 name = "craft-color"
@@ -1339,7 +1344,7 @@ dependencies = [
 [[package]]
 name = "craft-dds"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "rayon",
 ]
@@ -1373,11 +1378,11 @@ dependencies = [
 [[package]]
 name = "craft-doc-binary"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "chrono",
  "craft-cfb",
- "craft-codepage",
+ "craft-codepage 0.1.0 (git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b)",
  "craft-offcrypto",
  "craft-wordmodel",
  "image",
@@ -1398,7 +1403,7 @@ dependencies = [
 [[package]]
 name = "craft-docx"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1407,7 +1412,7 @@ dependencies = [
  "craft-offcrypto",
  "craft-opc",
  "craft-wordmodel",
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b)",
  "log",
  "quick-xml 0.41.0",
  "thiserror 2.0.21",
@@ -1437,10 +1442,10 @@ dependencies = [
 [[package]]
 name = "craft-drawingml"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "chrono",
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b)",
  "kurbo",
  "log",
  "serde",
@@ -1459,7 +1464,7 @@ dependencies = [
 [[package]]
 name = "craft-flow"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "craft-wordmodel",
  "image",
@@ -1597,9 +1602,9 @@ dependencies = [
 [[package]]
 name = "craft-html"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
- "craft-codepage",
+ "craft-codepage 0.1.0 (git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b)",
  "craft-flow",
  "craft-math",
  "craft-mime",
@@ -1640,10 +1645,11 @@ dependencies = [
 [[package]]
 name = "craft-image-codecs"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
+ "bytemuck",
  "craft-dds",
- "craft-jpeg",
+ "craft-jpeg 0.1.0 (git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b)",
  "craft-metadata",
  "craft-tiff",
  "crc32fast",
@@ -1692,6 +1698,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-jpeg"
+version = "0.1.0"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-keymap"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
@@ -1700,7 +1714,7 @@ dependencies = [
  "craft-i18n",
  "craft-tracked",
  "craft-ui-macros",
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320)",
  "egui",
  "serde",
  "serde_json",
@@ -1709,7 +1723,7 @@ dependencies = [
 [[package]]
 name = "craft-latex"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "craft-flow",
  "craft-math",
@@ -1720,7 +1734,7 @@ dependencies = [
 [[package]]
 name = "craft-markdown"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "craft-flow",
  "craft-html",
@@ -1730,9 +1744,9 @@ dependencies = [
 [[package]]
 name = "craft-math"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b)",
  "roxmltree",
  "serde",
 ]
@@ -1771,7 +1785,7 @@ dependencies = [
 [[package]]
 name = "craft-metadata"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "brotli-decompressor 6.3.1",
  "chrono",
@@ -1783,7 +1797,7 @@ dependencies = [
 [[package]]
 name = "craft-metafile"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "encoding_rs",
  "image",
@@ -1794,11 +1808,11 @@ dependencies = [
 [[package]]
 name = "craft-mime"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "chardetng",
  "chrono",
- "craft-codepage",
+ "craft-codepage 0.1.0 (git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b)",
  "encoding_rs",
 ]
 
@@ -1814,7 +1828,7 @@ dependencies = [
 [[package]]
 name = "craft-odf"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -1823,7 +1837,7 @@ dependencies = [
  "craft-math",
  "craft-metafile",
  "craft-wordmodel",
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b)",
  "craft-zip",
  "flate2",
  "getrandom 0.3.4",
@@ -1840,23 +1854,23 @@ dependencies = [
 [[package]]
 name = "craft-ods"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "craft-odf",
  "craft-sheet",
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b)",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "craft-offcrypto"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "aes",
  "base64 0.23.1",
  "craft-cfb",
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b)",
  "getrandom 0.3.4",
  "hmac 0.13.0",
  "sha1 0.11.0",
@@ -1868,9 +1882,9 @@ dependencies = [
 [[package]]
 name = "craft-opc"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b)",
  "craft-zip",
  "log",
  "thiserror 2.0.21",
@@ -1992,7 +2006,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad
 dependencies = [
  "craft-behavior",
  "craft-host",
- "craft-jpeg",
+ "craft-jpeg 0.1.0 (git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320)",
  "craft-pdf",
  "craft-plist",
  "craft-theme",
@@ -2059,9 +2073,9 @@ dependencies = [
 [[package]]
 name = "craft-rtf"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
- "craft-codepage",
+ "craft-codepage 0.1.0 (git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b)",
  "craft-flow",
  "craft-metafile",
  "craft-wordmodel",
@@ -2089,7 +2103,7 @@ dependencies = [
 [[package]]
 name = "craft-sheet"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 
 [[package]]
 name = "craft-ssip"
@@ -2114,7 +2128,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad
 dependencies = [
  "craft-geom",
  "craft-pathops",
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320)",
  "flate2",
  "kurbo",
  "quick-xml 0.41.0",
@@ -2191,7 +2205,7 @@ dependencies = [
 [[package]]
 name = "craft-tiff"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2265,7 +2279,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad
 dependencies = [
  "accesskit",
  "craft-behavior",
- "craft-codepage",
+ "craft-codepage 0.1.0 (git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320)",
  "craft-font-catalog",
  "craft-fonts-build",
  "craft-host",
@@ -2500,7 +2514,7 @@ dependencies = [
 [[package]]
 name = "craft-wordmodel"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "base64 0.23.1",
  "craft-math",
@@ -2514,7 +2528,7 @@ dependencies = [
 [[package]]
 name = "craft-xls"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "craft-cfb",
  "craft-sheet",
@@ -2527,12 +2541,12 @@ dependencies = [
 [[package]]
 name = "craft-xlsx"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "craft-drawingml",
  "craft-opc",
  "craft-sheet",
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b)",
  "thiserror 2.0.21",
 ]
 
@@ -2547,9 +2561,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-xml"
+version = "0.1.0"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
+dependencies = [
+ "quick-xml 0.41.0",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-zip"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+source = "git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b#38a8c5db27e7b988da3cd6ed10000f7a9d02c65b"
 dependencies = [
  "flate2",
  "thiserror 2.0.21",
@@ -8705,7 +8729,7 @@ name = "wordcraft-doc"
 version = "0.21.0"
 dependencies = [
  "base64 0.23.1",
- "craft-codepage",
+ "craft-codepage 0.1.0 (git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320)",
  "craft-zip",
  "log",
  "proptest",
@@ -8736,15 +8760,17 @@ dependencies = [
  "cfb",
  "craft-docx",
  "craft-wordmodel",
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b)",
  "craft-zip",
  "image",
  "log",
  "proptest",
+ "quick-xml 0.41.0",
  "serde",
  "serde_json",
  "wordcraft-doc",
  "wordcraft-geom",
+ "zip 9.1.0",
 ]
 
 [[package]]
@@ -8753,7 +8779,7 @@ version = "0.21.0"
 dependencies = [
  "cfb",
  "chrono",
- "craft-codepage",
+ "craft-codepage 0.1.0 (git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320)",
  "craft-font-catalog",
  "craft-font-store",
  "craft-keymap",
@@ -8783,6 +8809,7 @@ dependencies = [
  "wordcraft-pdf",
  "wordcraft-render",
  "zeroize",
+ "zip 9.1.0",
 ]
 
 [[package]]
@@ -8950,7 +8977,7 @@ version = "0.21.0"
 dependencies = [
  "craft-image-codecs",
  "craft-tiff",
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/ro-legal-docx/craft-libs?rev=38a8c5db27e7b988da3cd6ed10000f7a9d02c65b)",
  "png 0.18.1",
  "quick-xml 0.41.0",
  "rayon",
