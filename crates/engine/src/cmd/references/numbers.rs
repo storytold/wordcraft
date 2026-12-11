@@ -82,17 +82,25 @@ pub(super) fn para_numbers(doc: &wordcraft_doc::Document) -> std::collections::H
             let shows = counters.current_template_levels(&doc.numbering, n.num, k as u8);
             // The formatted value of each level this label shows, as this label renders it: legal
             // numbering (`2.1` for a letter level) follows this level's definition, as in the doc
-            // counter's label rendering and layout's STYLEREF index.
+            // counter's label rendering and layout's STYLEREF index. The effective format is
+            // computed exactly as that rendering does — `none` and `decimalZero` keep their
+            // format, any other level (a bullet level included) shows decimal under a legal
+            // label — and only a `none`/bullet result is excluded, so a bullet placeholder a
+            // legal label renders as a digit stays searchable.
             let legal = def.is_some_and(|d| d.legal);
             let label_numbers = shows
                 .iter()
                 .filter_map(|&j| {
                     let lv = doc.numbering.level(n.num, j as u8)?;
-                    if matches!(lv.format, NumFormat::None | NumFormat::Bullet) {
+                    let fmt = match lv.format {
+                        f @ (NumFormat::DecimalZero | NumFormat::None) => f,
+                        _ if legal => NumFormat::Decimal,
+                        f => f,
+                    };
+                    if matches!(fmt, NumFormat::None | NumFormat::Bullet) {
                         return None;
                     }
                     let value = counted.get(j).copied().flatten().unwrap_or(lv.start);
-                    let fmt = if legal && lv.format != NumFormat::DecimalZero { NumFormat::Decimal } else { lv.format };
                     Some((j, fmt.format(value)))
                 })
                 .collect();

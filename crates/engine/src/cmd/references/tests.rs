@@ -1327,6 +1327,44 @@ fn ref_t_suppression_uses_each_labels_own_legal_rendering() {
     }
 }
 
+/// #7272: a bullet level shown in a legal label renders in decimal there (the doc counter's
+/// label rendering converts every non-`none`, non-`decimalZero` placeholder to decimal under a
+/// legal label), so `\t` suppression keeps its value: `Item 1.2` → `1.2`. Without legal, the
+/// bullet placeholder renders empty (`Item .2`) and suppression keeps only the `.2` the label
+/// actually shows.
+#[test]
+fn ref_t_suppression_retains_a_bullet_level_a_legal_label_renders_decimal() {
+    use std::sync::Arc;
+    use wordcraft_doc::numbering::Level;
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::section::NumFormat;
+    use wordcraft_doc::{Document, ListKind};
+
+    for (legal, want) in [(true, "1.2"), (false, ".2")] {
+        let mut doc = Document::from_text("Parent\nTarget\nRefs ");
+        let numbering = Arc::make_mut(&mut doc.numbering);
+        let num = numbering.add_list(ListKind::Numbered);
+        numbering.nums[0].level_overrides = vec![
+            (0, Level { format: NumFormat::Bullet, text: "\u{2022}".into(), ..Default::default() }),
+            (1, Level { format: NumFormat::Decimal, text: "Item %1.%2".into(), start: 2, legal, ..Default::default() }),
+        ];
+        for level in 0..=1u8 {
+            doc.para_mut(StoryRef::Body, &Path::top(usize::from(level))).unwrap().props.numbering = Some(NumRef { num, level });
+        }
+        let mut s = Session::new(doc);
+        s.run("select.text", &json!({"text": "Target"})).unwrap();
+        s.run("insert.bookmark", &json!({"name": "Mark"})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        for instr in [r"REF Mark \n \t", r"REF Mark \w \t"] {
+            s.run("insert.field", &json!({"instr": instr})).unwrap();
+            s.run("text.insert", &json!({"text": " "})).unwrap();
+        }
+        let refs = stale_last_paragraph(&mut s, "stale");
+        update_fields(&mut s).unwrap();
+        assert_eq!(results_in(&s.doc, &refs), [want, want], "legal {legal}");
+    }
+}
+
 /// A REF showing the bookmarked paragraph's number (`\r`, `\n`, `\w`), which output doesn't
 /// compute, keeps its stored number when printed or exported rather than show the paragraph's
 /// text; a plain REF to the same bookmark is filled in.
