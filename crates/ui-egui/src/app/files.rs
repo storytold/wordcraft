@@ -459,7 +459,7 @@ impl WordApp {
                         }
                     }
                     // An earlier save of the same text that failed put `dirty` back: this one wrote it.
-                    // Only then: a change made since that leaves the revision alone (a password) isn't in it.
+                    // Only then: a change made since that leaves the revision alone (Markdown Source text) isn't in it.
                     if save.after_failed {
                         self.on_document(save.document, |s| {
                             if s.rev() == save.rev && !source_pending(s) {

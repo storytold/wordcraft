@@ -381,7 +381,9 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
             s.clear_recovery_before_password()?;
         }
         s.password = password;
-        s.dirty = true;
+        // A new revision, not only `dirty`: the password is part of what a save writes, and a
+        // save counts as having written the revision it started at (#8349 review).
+        s.touch();
     }
     Ok(json!({"encrypted": s.password.is_some()}))
 }

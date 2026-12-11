@@ -3133,6 +3133,41 @@ fn web_password_set_during_a_save_stays_unsaved() {
     assert!(a.document_unsaved());
 }
 
+/// Two Saves of the same text with a password set around them, one writing the file and the
+/// other failing: the file written lacks the password either way, so the document stays
+/// unsaved, whichever answer comes first (#8349 review). With the password set between the
+/// Saves, the first writes and the second (which has it) fails; with it set after both, the
+/// first fails and the second writes.
+#[test]
+fn web_overlapping_saves_keep_a_password_set_around_them_unsaved() {
+    for password_between in [true, false] {
+        for first_answered_first in [true, false] {
+            let (mut a, saves) = web_picker_app();
+            a.execute("file.save", json!({})).unwrap();
+            let first = saves.last();
+            if password_between {
+                a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+            }
+            a.execute("file.save", json!({})).unwrap();
+            let second = saves.last();
+            if !password_between {
+                a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+            }
+            let failed = Ended::Failed("the disk is full".into());
+            let (first_end, second_end) = if password_between { (Ended::Saved, failed) } else { (failed, Ended::Saved) };
+            let answers = [(first, first_end), (second, second_end)];
+            let order = if first_answered_first { [0, 1] } else { [1, 0] };
+            for i in order {
+                saves.finish(answers[i].0, answers[i].1.clone());
+                a.settle_saves();
+            }
+            let case = format!("password between the saves: {password_between}, first answered first: {first_answered_first}");
+            assert!(a.session.dirty, "no file has the password: {case}");
+            assert!(a.document_unsaved(), "{case}");
+        }
+    }
+}
+
 /// #1315 review: edited while the picker was open, then the save ends: those edits aren't
 /// in the file, so the prompt asks again instead of running Close.
 #[test]

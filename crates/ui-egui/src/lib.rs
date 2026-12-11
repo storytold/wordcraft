@@ -144,7 +144,7 @@ struct SaveInFlight {
     dirty_before: bool,
     /// An earlier save of the same text failed and marked the document unsaved again: when this
     /// one writes the file, the document is saved. Otherwise a written save leaves `dirty` as it
-    /// is, since a change that doesn't advance the revision (a new password) isn't in the file.
+    /// is, since a change that doesn't advance the revision (Markdown Source text) isn't in the file.
     after_failed: bool,
     /// The revision a later save of this document wrote while this one was unanswered: if this
     /// one fails while the document is still at that revision, its text is in a file.
