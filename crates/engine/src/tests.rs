@@ -2912,6 +2912,22 @@ fn opened_html_blockquote_stays_a_quote() {
     assert_eq!(q.props.style.as_deref(), Some("Quote"));
 }
 
+/// Pasting HTML keeps space and tab character references (`&#9;`, `&#32;`, `&#x20;`) verbatim as
+/// Word does, while raw source white space and `&#10;` still collapse (#6020).
+#[test]
+fn pasted_html_keeps_whitespace_character_references() {
+    let html = "<html><body><div>a&#9;b</div><div>a&#32;&#32;b</div><div>a&#x20;&#x20;b</div><div>a\tb</div><div>a&#10;b</div></body></html>";
+    let expected = "a\tb\na  b\na  b\na b\na b";
+
+    let mut s = s();
+    run(&mut s, "edit.paste", json!({"text": expected, "html": cf_html(html)}));
+    assert_eq!(text(&s), expected);
+
+    let mut s2 = self::s();
+    run(&mut s2, "edit.pasteSpecial", json!({"as": "html", "html": cf_html(html)}));
+    assert_eq!(text(&s2), expected);
+}
+
 /// Paste Special lists a picture on the system clipboard and pastes it (#687).
 #[test]
 fn paste_special_lists_and_pastes_a_picture() {

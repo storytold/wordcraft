@@ -1407,6 +1407,20 @@ fn html_container_shading_is_paragraph_shading_while_inline_highlight_stays_on_r
 }
 
 #[test]
+fn html_import_keeps_whitespace_character_references() {
+    for (src, expected) in [
+        ("<div>a&#9;b</div>", "a\tb"),
+        ("<div>a&#32;&#32;b</div>", "a  b"),
+        ("<div>a&#x20;&#x20;b</div>", "a  b"),
+        ("<div>a\tb</div>", "a b"),
+        ("<div>a&#10;b</div>", "a b"),
+    ] {
+        let d = crate::html::import(src).unwrap();
+        assert_eq!(para_texts(&d), vec![expected.to_string()], "{src}");
+    }
+}
+
+#[test]
 fn odt_list_item_later_paragraphs_stay_in_the_item() {
     // "One" has two paragraphs. The second must stay inside item 1, so HTML's "Two" is item 2.
     let fodt = r#"<?xml version="1.0" encoding="UTF-8"?>
