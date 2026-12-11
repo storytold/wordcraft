@@ -809,6 +809,8 @@ struct HfSigInterner {
     buckets: std::collections::HashMap<u64, Vec<HfSigId>>,
     media: HfMediaInterner,
     built_parts: usize,
+    #[cfg(test)]
+    eq_probes: usize,
 }
 
 impl HfSigInterner {
@@ -817,6 +819,10 @@ impl HfSigInterner {
         let hash = hf_sig_hash(&sig);
         if let Some(ids) = self.buckets.get(&hash) {
             for &id in ids {
+                #[cfg(test)]
+                {
+                    self.eq_probes = self.eq_probes.saturating_add(1);
+                }
                 if self.sigs.get(id as usize).is_some_and(|existing| existing == &sig) {
                     return id;
                 }
@@ -857,6 +863,42 @@ fn hash_f32<H: std::hash::Hasher>(h: &mut H, v: f32) {
     bits.hash(h);
 }
 
+/// Hashes an `Option<f32>` compatibly with IEEE-754 equality.
+fn hash_opt_f32<H: std::hash::Hasher>(h: &mut H, v: Option<f32>) {
+    use std::hash::Hash;
+    v.is_some().hash(h);
+    if let Some(x) = v {
+        hash_f32(h, x);
+    }
+}
+
+/// Hashes frequently varying character formatting fields compatibly with [`CharProps::eq`].
+fn hash_char_props<H: std::hash::Hasher>(h: &mut H, fmt: &CharProps) {
+    use std::hash::Hash;
+    fmt.style.hash(h);
+    fmt.font.hash(h);
+    fmt.sym_font.hash(h);
+    hash_opt_f32(h, fmt.size);
+    fmt.bold.hash(h);
+    fmt.italic.hash(h);
+    fmt.underline.hash(h);
+    fmt.underline_color.hash(h);
+    fmt.strike.hash(h);
+    fmt.double_strike.hash(h);
+    fmt.color.hash(h);
+    fmt.highlight.hash(h);
+    fmt.shading.hash(h);
+    fmt.vert_align.hash(h);
+    fmt.caps.hash(h);
+    fmt.small_caps.hash(h);
+    fmt.hidden.hash(h);
+    hash_opt_f32(h, fmt.spacing);
+    hash_opt_f32(h, fmt.scale);
+    hash_opt_f32(h, fmt.position);
+    fmt.lang.hash(h);
+    fmt.link.hash(h);
+}
+
 /// Hashes structural and formatting fields of header/footer block signatures so `a == b` always
 /// implies `hash(a) == hash(b)`.
 fn hash_hf_blocks<H: std::hash::Hasher>(h: &mut H, blocks: &[HfBlockSig]) {
@@ -868,18 +910,17 @@ fn hash_hf_blocks<H: std::hash::Hasher>(h: &mut H, blocks: &[HfBlockSig]) {
                 0u8.hash(h);
                 p.props.style.hash(h);
                 std::mem::discriminant(&p.props.align).hash(h);
+                hash_opt_f32(h, p.props.indent_left);
+                hash_opt_f32(h, p.props.indent_right);
+                hash_opt_f32(h, p.props.indent_first);
+                hash_opt_f32(h, p.props.space_before);
+                hash_opt_f32(h, p.props.space_after);
+                p.props.shading.hash(h);
+                hash_char_props(h, &p.mark);
                 p.runs.len().hash(h);
                 for (text, fmt) in &p.runs {
                     text.hash(h);
-                    fmt.style.hash(h);
-                    fmt.font.hash(h);
-                    fmt.bold.hash(h);
-                    fmt.italic.hash(h);
-                    fmt.strike.hash(h);
-                    fmt.size.is_some().hash(h);
-                    if let Some(sz) = fmt.size {
-                        hash_f32(h, sz);
-                    }
+                    hash_char_props(h, fmt);
                 }
                 p.objects.len().hash(h);
                 let mut media_keys = Vec::new();
@@ -1230,6 +1271,7 @@ fn collect_section_info(
 pub(super) struct SectionSigStats {
     pub built_parts: usize,
     pub unique_sigs: usize,
+    pub sig_eq_probes: usize,
     pub media_blob_hashes: usize,
     pub orig_eff_sigs: Vec<[Option<HfSigId>; 6]>,
     pub rev_eff_sigs: Vec<[Option<HfSigId>; 6]>,
@@ -1246,6 +1288,7 @@ pub(super) fn test_section_sig_stats_with_ws(orig: &Document, rev: &Document, wh
     let rev_secs = collect_section_info(&rev.body, &rev.last_section, &rev.parts, rev_media, &opts, Some(&mut interner));
     let built_parts = interner.built_parts;
     let unique_sigs = interner.sigs.len();
+    let sig_eq_probes = interner.eq_probes;
     let media_blob_hashes = interner.media.blob_hashes;
 
     let mut direct_ok = true;
@@ -1270,6 +1313,7 @@ pub(super) fn test_section_sig_stats_with_ws(orig: &Document, rev: &Document, wh
     SectionSigStats {
         built_parts,
         unique_sigs,
+        sig_eq_probes,
         media_blob_hashes,
         orig_eff_sigs: orig_secs.into_iter().map(|s| s.eff_sig).collect(),
         rev_eff_sigs: rev_secs.into_iter().map(|s| s.eff_sig).collect(),

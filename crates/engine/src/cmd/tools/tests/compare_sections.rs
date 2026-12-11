@@ -3357,3 +3357,58 @@ fn inherited_slot_first_survivor_check_avoids_quadratic_prefix_rescan_at_10k_sec
         linear_bound
     );
 }
+
+/// #6276 CR6 finding (thread 4872740725): header signatures with identical text and distinct direct
+/// RGB run colors (or other frequently varying character formatting) must hash into separate
+/// buckets instead of colliding into a quadratic probe scan, while identical formatted headers
+/// still deduplicate to the same interned signature ID.
+#[test]
+fn header_signature_bucket_key_separates_run_colors_without_quadratic_probes() {
+    use wordcraft_doc::props::{Highlight, Rgb, TextColor, Underline};
+
+    const COUNT: usize = 2_000;
+    let mut orig = Document::new();
+    orig.body.clear();
+
+    for i in 0..COUNT {
+        let color = TextColor::Rgb(Rgb(((i >> 8) & 0xFF) as u8, (i & 0xFF) as u8, ((i * 7) & 0xFF) as u8));
+        let mut p = Paragraph::with_text("Shared prefix ", CharProps::default());
+        p.insert_text(p.len(), "tail", &CharProps { color: Some(color), ..Default::default() }).unwrap();
+        let hid = orig.add_part(PartKind::Header, vec![Arc::new(Block::Para(p))]);
+        orig.body.push(break_para(SectionProps { headers: HeaderSet { default: Some(hid), ..Default::default() }, ..Default::default() }));
+    }
+    // Also add duplicate formatted headers and formatting-only variants (underline/highlight/shading).
+    let mut rev = Document::new();
+    rev.body.clear();
+    let sample_color = TextColor::Rgb(Rgb(0, 42, ((42 * 7) & 0xFF) as u8));
+    let mut dup = Paragraph::with_text("Shared prefix ", CharProps::default());
+    dup.insert_text(dup.len(), "tail", &CharProps { color: Some(sample_color), ..Default::default() }).unwrap();
+    let rev_dup = rev.add_part(PartKind::Header, vec![Arc::new(Block::Para(dup))]);
+    let rev_under = rev.add_part(
+        PartKind::Header,
+        vec![Arc::new(Block::Para(Paragraph::with_text("Variant", CharProps { underline: Some(Underline::Single), ..Default::default() })))],
+    );
+    let rev_hi = rev.add_part(
+        PartKind::Header,
+        vec![Arc::new(Block::Para(Paragraph::with_text("Variant", CharProps { highlight: Some(Highlight::Yellow), ..Default::default() })))],
+    );
+    let rev_sh = rev.add_part(
+        PartKind::Header,
+        vec![Arc::new(Block::Para(Paragraph::with_text("Variant", CharProps { shading: Some(Rgb(10, 20, 30)), ..Default::default() })))],
+    );
+    rev.body.push(break_para(SectionProps { headers: HeaderSet { default: Some(rev_dup), ..Default::default() }, ..Default::default() }));
+    rev.body.push(break_para(SectionProps { headers: HeaderSet { default: Some(rev_under), ..Default::default() }, ..Default::default() }));
+    rev.body.push(break_para(SectionProps { headers: HeaderSet { default: Some(rev_hi), ..Default::default() }, ..Default::default() }));
+    rev.last_section.headers.default = Some(rev_sh);
+
+    let stats = super::super::compare::test_section_sig_stats(&orig, &rev, false);
+    assert_eq!(stats.unique_sigs, COUNT + 3, "2,000 color variants + 3 formatting variants; duplicate color deduplicates");
+    assert_eq!(stats.orig_eff_sigs[42][0], stats.rev_eff_sigs[0][0], "matching colored header reuses the exact same interned ID");
+    assert_ne!(stats.rev_eff_sigs[1][0], stats.rev_eff_sigs[2][0], "underline vs highlight distinct");
+    assert_ne!(stats.rev_eff_sigs[2][0], stats.rev_eff_sigs[3][0], "highlight vs shading distinct");
+    assert!(
+        stats.sig_eq_probes < 100,
+        "2,000 distinct RGB-colored headers must avoid bucket collision scans (got {} probes; unfixed would be ~1,999,000)",
+        stats.sig_eq_probes
+    );
+}
