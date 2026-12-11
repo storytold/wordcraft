@@ -769,6 +769,29 @@ fn table_style_whole_table_shading_and_margins() {
     assert_eq!(merged.parts.cell_margins, Some([1.0, 14.4, 0.0, 14.4]), "from Base");
 }
 
+/// A built-in heading's tracked change keeps the implicit outline level in its old snapshot, so
+/// rejecting the change leaves the heading in the Navigation pane and TOC.
+#[test]
+fn builtin_heading_change_old_snapshot_keeps_its_outline_level() {
+    let styles = format!(
+        r#"<w:styles {W_NS}>
+ <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+ <w:style w:type="paragraph" w:styleId="Heading1">
+  <w:name w:val="heading 1"/>
+  <w:basedOn w:val="Normal"/>
+  <w:pPr>
+   <w:pPrChange w:id="1" w:author="Editor" w:date="2026-01-01T00:00:00Z"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange>
+  </w:pPr>
+ </w:style>
+</w:styles>"#
+    );
+    let d = wordcraft_docx::read(&docx("<w:p/>", &[("rId1", "styles", "styles.xml")], &[("word/styles.xml", &styles)])).unwrap();
+    let st = d.styles.get("Heading1").expect("Heading1 style");
+    assert_eq!(st.para.outline_level, Some(0), "the built-in heading gets its level");
+    let ch = st.para_change.as_deref().expect("pPrChange read");
+    assert_eq!(ch.old.outline_level, Some(0), "the old snapshot keeps the built-in level");
+}
+
 fn gallery_ids(styles: &str) -> Vec<String> {
     let bytes = docx("<w:p/>", &[("rId1", "styles", "styles.xml")], &[("word/styles.xml", styles)]);
     let d = wordcraft_docx::read(&bytes).unwrap();
@@ -1176,22 +1199,81 @@ fn table_contextual_spacing_compatibility_flag_is_read() {
     }
 }
 
+fn compatibility_settings(value: &str) -> String {
+    format!(r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{value}"/></w:compat>"#)
+}
+
 #[test]
 fn compatibility_mode_is_read_and_defaults_to_word_2007() {
-    let compat = |v: &str| {
-        format!(r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{v}"/></w:compat>"#)
-    };
-    assert_eq!(with_settings(Some(&compat("15"))).settings.compat_mode, 15);
-    assert_eq!(with_settings(Some(&compat("14"))).settings.compat_mode, 14);
+    let compat = compatibility_settings;
+    assert_eq!(with_settings(Some(&compat("15"))).settings.effective_compat_mode(), 15);
+    assert_eq!(with_settings(Some(&compat("14"))).settings.effective_compat_mode(), 14);
     // Unnamed, out of range or junk values.
-    assert_eq!(with_settings(Some("<w:compat/>")).settings.compat_mode, wordcraft_doc::LEGACY_COMPAT_MODE);
-    assert_eq!(with_settings(None).settings.compat_mode, wordcraft_doc::LEGACY_COMPAT_MODE);
-    assert_eq!(with_settings(Some(&compat("-3"))).settings.compat_mode, 11);
-    assert_eq!(with_settings(Some(&compat("99999"))).settings.compat_mode, 99);
-    assert_eq!(with_settings(Some(&compat("abc"))).settings.compat_mode, wordcraft_doc::LEGACY_COMPAT_MODE);
+    assert_eq!(with_settings(Some("<w:compat/>")).settings.effective_compat_mode(), wordcraft_doc::LEGACY_COMPAT_MODE);
+    assert_eq!(with_settings(None).settings.effective_compat_mode(), wordcraft_doc::LEGACY_COMPAT_MODE);
+    assert_eq!(with_settings(Some(&compat("-3"))).settings.effective_compat_mode(), 11);
+    let later_mode = with_settings(Some(&compat("99999")));
+    assert_eq!(later_mode.settings.effective_compat_mode(), 99);
+    assert_eq!(wordcraft_docx::to_shared_model(&later_mode).unwrap().settings.compat_mode, Some(99));
+    assert_eq!(with_settings(Some(&compat("abc"))).settings.effective_compat_mode(), wordcraft_doc::LEGACY_COMPAT_MODE);
     // Another vendor's setting of the same name is ignored.
     let other = r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="urn:example" w:val="15"/></w:compat>"#;
-    assert_eq!(with_settings(Some(other)).settings.compat_mode, wordcraft_doc::LEGACY_COMPAT_MODE);
+    assert_eq!(with_settings(Some(other)).settings.effective_compat_mode(), wordcraft_doc::LEGACY_COMPAT_MODE);
+}
+
+#[test]
+fn compatibility_mode_preserves_omission_and_explicit_values_on_save() {
+    use wordcraft_doc::{COMPAT_MODE_CURRENT, LEGACY_COMPAT_MODE, StoryRef};
+
+    let save_and_check = |doc: &Document, stored_mode: Option<u32>, effective_mode, text: &str| {
+        assert_eq!(doc.settings.effective_compat_mode(), effective_mode);
+        let bytes = wordcraft_docx::write(doc).unwrap();
+        let mut zip = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+        let settings = craft_xml::parse(&zip.read("word/settings.xml", 16 << 20).unwrap().unwrap()).unwrap();
+        let mode_values: Vec<u32> = settings
+            .children("w:compat")
+            .flat_map(|compat| compat.children("w:compatSetting"))
+            .filter(|mode| mode.attr("w:name") == Some("compatibilityMode") && mode.attr("w:uri") == Some("http://schemas.microsoft.com/office/word"))
+            .map(|mode| mode.attr("w:val").unwrap().parse().unwrap())
+            .collect();
+        assert!(mode_values.iter().copied().eq(stored_mode), "{mode_values:?} != {stored_mode:?}");
+
+        let reopened = wordcraft_docx::read(&bytes).unwrap();
+        assert_eq!(reopened.settings.compat_mode, stored_mode);
+        assert_eq!(reopened.settings.effective_compat_mode(), effective_mode);
+        assert_eq!(paras(&reopened)[0].plain_text(), text);
+    };
+
+    for settings in [None, Some("<w:compat/>")] {
+        let doc = with_settings(settings);
+        save_and_check(&doc, None, LEGACY_COMPAT_MODE, "x");
+
+        let snapshot = serde_json::to_vec(&doc).unwrap();
+        let mut restored: Document = serde_json::from_slice(&snapshot).unwrap();
+        restored.insert_text(&restored.start_of(StoryRef::Body), "edited ", &Default::default()).unwrap();
+        save_and_check(&restored, None, LEGACY_COMPAT_MODE, "edited x");
+
+        restored.settings.compat_mode = Some(LEGACY_COMPAT_MODE);
+        save_and_check(&restored, Some(LEGACY_COMPAT_MODE), LEGACY_COMPAT_MODE, "edited x");
+    }
+
+    // The writer emits modes 11 through 15. Larger modes are covered at the bridge above.
+    for mode in [11, 12, 13, 14, 15] {
+        let doc = with_settings(Some(&compatibility_settings(&mode.to_string())));
+        save_and_check(&doc, Some(mode), mode, "x");
+    }
+
+    save_and_check(&Document::new(), Some(COMPAT_MODE_CURRENT), COMPAT_MODE_CURRENT, "");
+}
+
+#[test]
+fn compatibility_mode_defaults_for_snapshots_without_the_key() {
+    use wordcraft_doc::{COMPAT_MODE_CURRENT, Settings};
+
+    let older_snapshot: Settings = serde_json::from_str("{}").unwrap();
+    assert_eq!(older_snapshot.compat_mode, Some(COMPAT_MODE_CURRENT));
+    let numeric_snapshot: Settings = serde_json::from_str(r#"{"compatMode":12}"#).unwrap();
+    assert_eq!(numeric_snapshot.compat_mode, Some(12));
 }
 
 #[test]
@@ -1291,7 +1373,7 @@ fn anchor_stacking_order_is_read_and_kept() {
 
 #[test]
 fn documents_without_a_compatibility_mode_are_laid_out_as_word_2007() {
-    assert_eq!(read_body("<w:p/>").settings.compat_mode, wordcraft_doc::LEGACY_COMPAT_MODE);
+    assert_eq!(read_body("<w:p/>").settings.effective_compat_mode(), wordcraft_doc::LEGACY_COMPAT_MODE);
 }
 
 #[test]

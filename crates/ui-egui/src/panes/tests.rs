@@ -4,6 +4,112 @@ use craft::ui::patterns::dock::{PanePlace, PaneRequest};
 use craft::ui::runtime::env::PaneEdge;
 use egui::vec2;
 
+/// One key press with `modifiers`, then two frames.
+fn press(h: &mut egui_kittest::Harness<'static, crate::WordApp>, key: egui::Key, modifiers: egui::Modifiers) {
+    h.event(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+    h.event(egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers });
+    h.step();
+    h.step();
+}
+
+/// Empties Navigation's search box through the text input: select all, then Backspace.
+fn clear_search_box(h: &mut egui_kittest::Harness<'static, crate::WordApp>) {
+    press(h, egui::Key::A, egui::Modifiers::COMMAND);
+    press(h, egui::Key::Backspace, egui::Modifiers::NONE);
+}
+
+/// Editing before a Navigation hit must not leave the old byte range highlighted (#4891).
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn navigation_results_follow_edits_without_moving_the_caret() {
+    use serde_json::json;
+    use wordcraft_doc::{Document, Pos, StoryRef};
+
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(Document::from_text("identity and identity")), crate::Services::default());
+    app.run("view.navigationPane", json!({"value": true})).unwrap();
+    app.run("edit.find", json!({"text": "identity"})).unwrap();
+    app.nav_query = "identity".into();
+    app.nav_results_gen = Some(app.session.find.results_gen);
+    app.ui.nav_tab = "results".into();
+    let mut h = pane_harness(app);
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, 0)})).unwrap();
+    h.state_mut().run("text.insert", json!({"text": "Earlier words "})).unwrap();
+    let selection = h.state().session.sel.clone();
+    let undo = h.state().session.undo_depth();
+    let revision = h.state().session.rev();
+    h.run_steps(3);
+    let s = &h.state().session;
+    assert_eq!(s.find.results.len(), 2);
+    for (a, b) in &s.find.results {
+        assert_eq!(a.story, StoryRef::Body);
+        assert_eq!(s.doc.para_at(a).unwrap().text.get(a.off..b.off), Some("identity"));
+    }
+    assert_eq!(s.sel, selection, "refresh must not select the first hit again");
+    assert_eq!(s.undo_depth(), undo, "refresh is not an edit");
+    assert_eq!(s.rev(), revision, "refresh does not invalidate layout");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().session.find.results.iter().map(|(a, _)| a.off).collect::<Vec<_>>(), [0, 13]);
+    h.state_mut().run("edit.redo", json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().session.find.results.iter().map(|(a, _)| a.off).collect::<Vec<_>>(), [14, 27]);
+    let qid = h.state().window_id("nav_query");
+    h.ctx.data_mut(|d| d.insert_temp(qid, "identity".to_string()));
+    h.state_mut().nav_search_focus = true;
+    h.run_steps(2);
+    clear_search_box(&mut h);
+    assert!(h.state().session.find.results.is_empty());
+    h.state_mut().run("text.insert", json!({"text": "identity"})).unwrap();
+    h.run_steps(2);
+    assert!(h.state().session.find.results.is_empty(), "cleared Navigation results stay cleared after edits");
+}
+
+/// Replace keeps selection-limited and explicitly cleared Navigation results (#4891).
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn navigation_keeps_its_scope_and_cleared_state_after_replacement() {
+    use serde_json::json;
+    use wordcraft_doc::{Document, Pos};
+
+    for clear in [false, true] {
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(Document::from_text("cat cat cat")), crate::Services::default());
+        app.run("view.navigationPane", json!({"value": true})).unwrap();
+        app.run("select.range", json!({"anchor": Pos::body(0, 4), "focus": Pos::body(0, 7)})).unwrap();
+        app.run("edit.advancedFind", json!({"text": "cat", "in": "selection"})).unwrap();
+        app.nav_query = "cat".into();
+        app.nav_results_gen = Some(app.session.find.results_gen);
+        app.ui.nav_tab = "results".into();
+        let mut h = pane_harness(app);
+        h.run_steps(3);
+        assert_eq!(h.state().session.find.results.len(), 1);
+        if clear {
+            let qid = h.state().window_id("nav_query");
+            h.ctx.data_mut(|d| d.insert_temp(qid, "cat".to_string()));
+            h.state_mut().nav_search_focus = true;
+            h.run_steps(2);
+            clear_search_box(&mut h);
+            assert!(h.state().session.find.results.is_empty());
+            assert!(h.state().session.find.results_revision.is_none());
+        }
+        let result = h.state_mut().run("edit.replace", json!({"with": "dog"})).unwrap();
+        assert_eq!(result["remaining"], 2);
+        let selection = h.state().session.sel.clone();
+        let revision = h.state().session.rev();
+        let undo = h.state().session.undo_depth();
+        h.run_steps(3);
+        assert!(h.state().session.find.results.is_empty(), "Navigation must not show either out-of-scope match");
+        assert_eq!(h.state().session.sel, selection);
+        assert_eq!(h.state().session.rev(), revision);
+        assert_eq!(h.state().session.undo_depth(), undo);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(2);
+        assert_eq!(h.state().session.find.results.len(), if clear { 0 } else { 1 });
+        h.state_mut().run("edit.redo", json!({})).unwrap();
+        h.run_steps(2);
+        assert!(h.state().session.find.results.is_empty());
+    }
+}
+
 /// #1902: Clipboard Delete returns focus to the document like paste does.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]

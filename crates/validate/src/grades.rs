@@ -346,19 +346,36 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec =
 /// opening the integer twin (`27-dml-integer-control.docx`) cleanly, and open
 /// fractional radii inside `mc:Fallback` behind a Supported `mc:Choice`
 /// (`29-dml-fallback-fractional.docx`).
-/// Error requires ALL of: Transitional part profile (root namespace resolved to
-/// a non-Strict URI) + Supported-selected branch at every enclosing level (bare
-/// drawing, Supported `mc:Choice`, or choice-less `mc:Fallback`, with `Requires`
-/// evaluated against a closed exact-URI allowlist of Word MCE capabilities
-/// including `w` and `wps`) + measured fractional geometry (raw XML attribute
-/// values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable whole
-/// part in `a:arcTo` `wR`/`hR` in Transitional or Strict DrawingML namespace).
-/// Every other invalid geometry finding is graded Warning via [`Acc::add_graded`]
-/// using [`DML_COORDINATE_OBSERVED_CONTEXT`] (`Warning` / `Observed`) for Strict
-/// parts and definitively unselected enclosing `mc:AlternateContent` branches, or
-/// [`DML_COORDINATE_UNMEASURED`] (`Warning` / `MsDocumented`) for unresolved part
-/// profiles, unresolved `AlternateContent` selections, unmeasured sibling
-/// attributes, and unmeasured invalid lexical classes.
+/// Direct child branches of an `mc:AlternateContent` are evaluated locally in document order (a
+/// later branch's capability is not its selection state). Matched integer controls (`s1-int`,
+/// `s2-int`, `q1b`) show that a trailing foreign-`Requires` `Choice` and a Fallback-first
+/// construction refuse independently of the radii, so neither is read as a geometry refusal.
+/// An Unresolved `Choice` (or a direct-child named entity whose replacement markup was not
+/// examined) before selection leaves uncertainty persisting forward through later branches, and
+/// never reaches back to an earlier definitively selected Supported `Choice`. A leading
+/// `mc:Fallback` (no selection established, none yet determinable) defers its geometry grading
+/// until its block closes: it reaches `Error` only when the block closes containing exactly one
+/// resolved `Fallback`, no `Choice`, no unresolved branch, no second resolved `Fallback` and no
+/// unexamined direct-child entity (and, when nested in another pending leading `Fallback`, only
+/// once every pending outer block closes the same way). Otherwise, including an unclosed or
+/// budget-stopped block, the deferred findings grade `Warning` / `MsDocumented`.
+///
+/// Error requires ALL of: Transitional part profile (root namespace resolved to a non-Strict
+/// URI), a definitively selected branch at every enclosing level (bare drawing, the first
+/// Supported `mc:Choice` before any uncertainty or leading `Fallback`, or a leading `mc:Fallback`
+/// in a block that closes as above; `Requires` prefixes must be valid XML 1.0 `NCName`s and are
+/// evaluated against a closed exact-URI allowlist of Word MCE capabilities including `w` and
+/// `wps`), and measured fractional geometry (raw XML attribute values matching
+/// `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable whole part in `a:arcTo` `wR`/`hR` in
+/// Transitional or Strict DrawingML namespace).
+/// Every other invalid geometry finding is graded Warning via [`Acc::add_graded`]: using
+/// [`DML_COORDINATE_OBSERVED_CONTEXT`] (`Warning` / `Observed`) for Strict parts, definitively
+/// unselected enclosing `mc:AlternateContent` branches (a later `Choice` or `Fallback` after a
+/// Supported `Choice` with no pending uncertainty) and unresolved part profiles alone (selection
+/// established or bare content); or [`DML_COORDINATE_UNMEASURED`] (`Warning` / `MsDocumented`)
+/// for unresolved `AlternateContent` selection (only in a non-Strict part with no definitively
+/// unselected enclosing branch), unmeasured sibling attributes and unmeasured invalid lexical
+/// classes.
 pub(crate) const DML_COORDINATE: RuleSpec = RuleSpec { id: "DML-COORDINATE", severity: Severity::Error, evidence: Evidence::Observed };
 /// `CONTENTPART-TYPE`: `w:contentPart` whose target content type is not `text/xml` (MS-OI29500
 /// Part 1 §17.3.3.2 note (a)).
@@ -482,11 +499,12 @@ pub(crate) static MATH_PLACEMENT_STRAY_WARN: SiteGrade =
     SiteGrade { rule: "MATH-PLACEMENT", severity: Severity::Warning, evidence: Evidence::MsDocumented };
 /// `DML-COORDINATE` Warning branch for measured fractional `a:arcTo` radii in a Word-measured
 /// tolerated context (Strict part or definitively unselected `mc:AlternateContent` branch;
-/// anchored on `29-dml-fallback-fractional.docx`).
+/// anchored on `29-dml-fallback-fractional.docx`) and for an unresolved part
+/// profile alone.
 pub(crate) static DML_COORDINATE_OBSERVED_CONTEXT: SiteGrade =
     SiteGrade { rule: "DML-COORDINATE", severity: Severity::Warning, evidence: Evidence::Observed };
 /// `DML-COORDINATE` Warning branch for unmeasured sibling attributes, unmeasured lexical classes,
-/// unresolved part profiles, or unresolved `mc:AlternateContent` selections.
+/// or unresolved `mc:AlternateContent` selections.
 pub(crate) static DML_COORDINATE_UNMEASURED: SiteGrade =
     SiteGrade { rule: "DML-COORDINATE", severity: Severity::Warning, evidence: Evidence::MsDocumented };
 

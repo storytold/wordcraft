@@ -115,12 +115,14 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
     );
     if let Some(f) = &picked {
         let _ = app.run("format.font", json!({"name": f}));
-        // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233).
-        // Up, Down and the wheel step the font while keeping focus in the box (#9247).
-        let held = ui.ctx().memory(|m| m.focused());
-        if !stepped_in_box(ui.ctx(), &edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id)) {
-            app.canvas.focus_page(ui.ctx());
-        }
+    }
+    // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233, #5580), also when
+    // Enter follows Up, Down or the wheel steps with nothing left to apply.
+    // Up, Down and the wheel step the font while keeping focus in the box (#9247).
+    let finished = picked.is_some() || (edit.submitted && !edit.unparsed && !current.is_empty());
+    let held = ui.ctx().memory(|m| m.focused());
+    if finished && !stepped_in_box(ui.ctx(), &edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id)) {
+        app.canvas.focus_page(ui.ctx());
     }
 }
 
@@ -144,13 +146,12 @@ fn font_size_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
     {
         let _ = app.run("format.size", json!({"size": x}));
     }
-    // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233).
+    // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233, #5580), also when
+    // Enter follows Up, Down or the wheel steps with nothing left to apply.
     // Up, Down and the wheel step the size while keeping focus in the box (#9351).
     let held = ui.ctx().memory(|m| m.focused());
-    if edit.events.committed().is_some()
-        && !stepped_in_box(ui.ctx(), &edit, wheel_commit)
-        && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id))
-    {
+    let finished = edit.events.committed().is_some() || (edit.submitted && !edit.unparsed && current.trim().parse::<f64>().is_ok());
+    if finished && !stepped_in_box(ui.ctx(), &edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id)) {
         app.canvas.focus_page(ui.ctx());
     }
 }
