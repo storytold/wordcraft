@@ -360,6 +360,7 @@ mod tests {
         assert!(rtl_rank(Some('ع'), true, "Arial") < rtl_rank(Some('ع'), true, "Vazirmatn"));
         assert!(rtl_rank(Some('ع'), true, "Arial") < rtl_rank(Some('ع'), true, "Geeza Pro"));
         assert!(rtl_rank(Some('ع'), true, "Liberation Sans") < rtl_rank(Some('ع'), true, "Noto Naskh Arabic"));
+        assert!(rtl_rank(Some('،'), true, "Arial") < rtl_rank(Some('،'), true, "Noto Naskh Arabic"));
         // Hebrew keeps its RTL_FALLBACKS order rather than jumping to Arial.
         assert_eq!(rtl_rank(Some('ש'), true, "Noto Sans Hebrew").0, 1);
         assert!(rtl_rank(Some('ש'), true, "Noto Sans Hebrew") < rtl_rank(Some('ש'), true, "Arial"));

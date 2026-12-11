@@ -417,8 +417,9 @@ impl FontDb {
         let faces = self.read_faces();
         let rtl = chars.iter().any(|c| crate::is_rtl(*c) || crate::is_arabic(*c));
         let complex = chars.iter().copied().find(|c| crate::needs_layout_tables(*c));
+        let arabic = chars.iter().copied().find(|c| crate::is_arabic(*c));
         let mut candidates: Vec<&Arc<FontFace>> = faces.iter().filter(|f| f.id != exclude && chars.iter().all(|c| f.covers(*c))).collect();
-        let rank = |f: &FontFace| rtl_rank(complex, rtl, &f.family);
+        let rank = |f: &FontFace| rtl_rank(arabic, rtl, &f.family);
         let shaping = |f: &FontFace| match complex {
             Some(c) => (!f.has_layout_tables(), crate::fallback_rank(c, &f.family)),
             None => (false, 0),

@@ -403,4 +403,14 @@ fn missing_font_with_arabic_falls_back_to_arial_chain_not_aptos() {
         let digit = faces.last().expect("digit cluster").1;
         assert_eq!(digit.id(), latin.id(), "unmarked digits use Latin face ({}), not {}", latin.family, digit.family);
     }
+
+    // U+FEFF (BOM / ZWNBSP) alone must not trigger the Arabic Arial override on a complex-script run.
+    let mut bom_doc = Document::from_text("A\u{FEFF}");
+    let p = bom_doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.runs[0].props.cs = Some(true);
+    p.runs[0].props.font_cs = Some("No Such Font 6958".into());
+    let bom_layout = lay(&bom_doc);
+    let bom_pl = para_layout(&bom_layout, 0);
+    let expected = wordcraft_fonts::word::resolve("No Such Font 6958", false, false).face;
+    assert_eq!(bom_pl.styles[bom_pl.clusters[0].style as usize].face.id(), expected.id());
 }
