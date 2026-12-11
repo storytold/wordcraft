@@ -324,6 +324,13 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     // still shows that level as the first tree level; otherwise its leaves miss the disclosure
     // column that `TreeLeaves::Aligned` reserves only at depth 0.
     let base_level = items.iter().map(|(_, level, _)| *level).min().unwrap_or(0);
+    // A heading drag owns its expanded section, not just the grabbed row. Reject drops between
+    // its children: `move_before` would otherwise return a child's path as the destination
+    // (#10132 review).
+    let sections: Vec<Vec<usize>> = (0..items.len()).map(|i| {
+        let level = items[i].1;
+        (i + 1..items.len()).take_while(|j| items[*j].1 > level).collect()
+    }).collect();
     let out = List::<usize>::new(tl!("Headings").to_owned())
         .natural_height(true)
         .tree(true)
@@ -331,7 +338,12 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         .select(SelectMode::Single)
         .reorder(ReorderRule::new())
         .can_drag(|_: &usize| true)
-        .accepts(|drag: &ListDrag<usize>, over: Option<&usize>, _: usize| over.is_none_or(|row| !drag.keys.contains(row)))
+        .accepts(move |drag: &ListDrag<usize>, over: Option<&usize>, _: usize| {
+            over.is_none_or(|row| {
+                !drag.keys.contains(row)
+                    && !drag.keys.iter().any(|key| sections.get(*key).is_some_and(|rows| rows.contains(row)))
+            })
+        })
         .row_menu()
         .selection(Bind::given(current.map_or_else(Selection::default, Selection::single)))
         .show_items(ui, &outline, &mut |key, _| {

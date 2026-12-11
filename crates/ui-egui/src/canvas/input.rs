@@ -367,15 +367,23 @@ pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages
     // equation keeps its editing session and only updates the inner position.
     match layout.equation_hit(page, x, y, app.session.sel.focus.story) {
         Some((pos, inner)) => {
+            // Read Mode keeps hit testing selection-only: its menu must not gain equation
+            // editing commands, and choosing one must not write display flags into the document.
+            if app.session.view.read_mode {
+                app.session.set_selection(wordcraft_engine::Selection::caret(pos));
+                return;
+            }
             if app.session.math.as_ref().is_some_and(|m| m.at != pos) {
-                let _ = app.run("equation.exit", json!({}));
+                let _ = app.run_keep_view("equation.exit", json!({}));
             }
             app.session.set_selection(wordcraft_engine::Selection::caret(pos));
             let _ = app.run("equation.edit", json!({"pos": serde_json::to_value(&inner).unwrap_or_default()}));
             return;
         }
         None if app.session.math.is_some() => {
-            let _ = app.run("equation.exit", json!({}));
+            // Leaving the equation because the right-click moved to text must not scroll the
+            // clicked text away from the menu's stored screen point (#10132 review).
+            let _ = app.run_keep_view("equation.exit", json!({}));
         }
         None => {}
     }
@@ -383,8 +391,18 @@ pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages
         return;
     }
     if !app.session.sel.is_collapsed() {
-        let (from, to) = app.session.sel.ordered();
-        if layout.selection_rects(&app.session.doc, &from, &to, page).into_iter().any(|(pi, r)| pi == page && r.contains(point)) {
+        // A block selection's stream rectangles cover text between its ends, so clicking a
+        // character outside the selected columns must not be mistaken for a click inside it.
+        // Use the same per-segment geometry the selection painter uses (#10132 review).
+        let ranges: Vec<_> = app.session.column_segments()
+            .map(|segs| segs.to_vec())
+            .unwrap_or_else(|| {
+                let (from, to) = app.session.sel.ordered();
+                vec![(from, to)]
+            });
+        if ranges.iter().any(|(from, to)| {
+            layout.selection_rects(&app.session.doc, from, to, page).into_iter().any(|(pi, r)| pi == page && r.contains(point))
+        }) {
             return;
         }
     }

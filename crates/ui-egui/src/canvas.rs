@@ -840,7 +840,7 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
         r.secondary_clicked().then(|| r.interact_pointer_pos()).flatten().map(ContextAsk::AtPointer)
     });
     let ask = ask.or_else(|| {
-        if !app.canvas.context_menu_open {
+        if !app.canvas.context_menu_open || app.modal_open() {
             return None;
         }
         secondary_release_at(ui.ctx())
@@ -1159,7 +1159,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         })
     });
     let ask = ask.or_else(|| {
-        if !app.canvas.context_menu_open {
+        if !app.canvas.context_menu_open || app.modal_open() {
             return None;
         }
         let at = secondary_release_at(ui.ctx())?;

@@ -4424,13 +4424,11 @@ fn moving_the_open_menu_updates_the_selection_to_the_clicked_text() {
 
     secondary_click(&mut h, second);
     assert!(h.state().canvas.context_menu_open, "the menu stays open");
-    let focus = h.state().session.sel.focus.clone();
-    assert_ne!(focus, Pos::body(0, 0), "the second click must move the selection off the first text");
-    assert_eq!(focus.story, wordcraft_doc::StoryRef::Body);
-    let off = focus.path == Pos::body(0, 0).path && focus.story == wordcraft_doc::StoryRef::Body;
-    assert!(off, "the selection is in the body: {focus:?}");
-    let caret = h.state_mut().session.layout().caret(&focus).expect("the moved caret");
-    assert!(caret.top > 0.0 || caret.x > 20.0, "caret moved to the clicked text: {caret:?}");
+    assert_eq!(
+        h.state().session.sel.focus,
+        Pos::body(0, 24),
+        "the second click must select the exact byte it hit, not one character from the old caret"
+    );
 }
 
 /// Read Mode has no page tool, so a context menu asked for at a pointer must set the clicked
@@ -4597,6 +4595,9 @@ fn a_right_click_outside_the_selected_cells_moves_the_selection() {
     let mut h = table_window();
     // Put text in column 1, then select column 0. The column selection's endpoints span column 1's
     // text, so the ordinary selection-rect check would otherwise keep the cells on a click there.
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![0, 0, 0, 1]), 0)));
+    h.state_mut().run("text.insert", json!({"text": "Neighbor"})).unwrap();
+    steps(&mut h, 3);
     h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![0, 0, 0, 0]), 0)));
     h.state_mut().run("table.selectColumn", json!({})).unwrap();
     steps(&mut h, 3);
@@ -4622,6 +4623,11 @@ fn a_right_click_outside_the_selected_cells_moves_the_selection() {
         super::input::select_secondary_text(h.state_mut(), &layout, &pages, at);
     }
     assert!(h.state().session.cell_range().is_none(), "the cells outside the clicked text were dropped");
+    assert_eq!(
+        h.state().session.sel.focus.path,
+        wordcraft_doc::Path(vec![0, 0, 0, 1]),
+        "the caret must move into the clicked neighboring cell"
+    );
 }
 
 /// Editing an equation then selecting whole cells can leave equation mode active. A right-click on
