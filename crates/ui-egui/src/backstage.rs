@@ -176,7 +176,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         match command {
             BackstagePageCommand::Back => {
                 let _ = app.run("ui.backstage", json!({"value": false}));
-                app.canvas.focus_page(&ctx);
+                app.canvas.focus_page_after_pass();
             }
             // PLAN: `print_requested(app, ctx)` is chrome-w10's new `pub(crate)` fn in print_page.rs (S-L263).
             BackstagePageCommand::Print if app.ui.backstage_page == "print" => crate::print_page::print_requested(app, &ctx),
@@ -209,7 +209,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         });
     });
     if let Some(id) = choice.page.take() {
-        go_to_page(app, id, &ctx);
+        go_to_page(app, id);
     }
     if choice.about.get() {
         let _ = crate::dialogs::open(app, "about", &json!({}));
@@ -250,11 +250,21 @@ fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_dis
         .least_width(LeastWidth::SideMenu)
         .surface(SurfaceKind::Brand)
         .label(label("File"))
-        .gap(Gap::None)
+        // v0.19.1's row pitch (~42 pt against the 38 pt rows): the theme's tight gap between the page rows.
+        .gap(Gap::Tight)
         .scroll(Scroll::vertical())
         .header(move |ui, _| {
             ui.add_space(band);
-            let _ = IconButton::command(IconSpec::svg(IconId::new("chevronLeft")), BackstagePageCommand::Back).show(ui);
+            // The side menu place, so the arrow reads in the rail's white ink, not a panel button's dark ink (#7707).
+            with_env(
+                ui,
+                |overrides| {
+                    overrides.values.set(ControlPlace::SideMenu);
+                },
+                |ui| {
+                    let _ = IconButton::command(IconSpec::svg(IconId::new("chevronLeft")), BackstagePageCommand::Back).show(ui);
+                },
+            );
         })
         // The community link above About, both at the reading start, as production's bottom links: rows of the side
         // menu place too, so they read in the rail's white ink over the brand colour, not a panel button's dark ink.
@@ -309,7 +319,7 @@ fn page_rows(ui: &mut Ui, current: &str, has_document: bool, choice: &MenuChoice
         let on = has_document || works_without_document(id);
         let row = Button::new(label(name))
             .id_salt(("backstage-page", id))
-            .icon(crate::icons::id(icon))
+            .icon(crate::icons::spec(icon))
             .variant(Variant::GHOST)
             .sizing(Sizing::FillWidth)
             // Icon and name at the reading start of the full-width row, as production's menu.
@@ -325,7 +335,7 @@ fn page_rows(ui: &mut Ui, current: &str, has_document: bool, choice: &MenuChoice
 
 /// Opens a side-menu page, as a click on it (or its keytip) does. Without a document only the
 /// pages that work without one open.
-pub(crate) fn go_to_page(app: &mut WordApp, id: &str, ctx: &egui::Context) {
+pub(crate) fn go_to_page(app: &mut WordApp, id: &str) {
     if !app.has_document() && !works_without_document(id) {
         return;
     }
@@ -340,7 +350,7 @@ pub(crate) fn go_to_page(app: &mut WordApp, id: &str, ctx: &egui::Context) {
             let r = app.run("file.save", json!({}));
             if r.is_ok_and(|v| v.get("saved").and_then(serde_json::Value::as_bool) == Some(true) || v.get("downloaded").is_some()) {
                 app.ui.backstage = false;
-                app.canvas.focus_page(ctx);
+                app.canvas.focus_page_after_pass();
             } else {
                 app.ui.backstage_page = "saveAs".into();
             }
@@ -364,7 +374,7 @@ fn works_without_document(page: &str) -> bool {
 
 /// The built-in templates in gallery order: display label and the `file.new` template id.
 const TEMPLATES: [(&str, &str); 5] =
-    [("Blank document", "blank"), ("Studio handbook (sample)", "sample"), ("Letter", "letter"), ("Résumé", "resume"), ("Report", "report")];
+    [("Blank document", "blank"), ("Studio handbook", "sample"), ("Letter", "letter"), ("Résumé", "resume"), ("Report", "report")];
 
 /// How many templates Home shows before "More templates" (the rest are on New).
 const HOME_TEMPLATES: usize = 4;
@@ -391,10 +401,10 @@ fn matching_personal(query: &str, list: &[PersonalTemplate]) -> Vec<PersonalTemp
 
 /// Make a new document from the personal template at `path` and close File; a template that
 /// can't be read keeps File open so the gallery can say why.
-fn open_personal(app: &mut WordApp, path: &str, ctx: &egui::Context) -> Result<(), String> {
+fn open_personal(app: &mut WordApp, path: &str) -> Result<(), String> {
     app.run("file.newFromTemplate", json!({"path": path}))?;
     app.ui.backstage = false;
-    app.canvas.focus_page(ctx);
+    app.canvas.focus_page_after_pass();
     Ok(())
 }
 

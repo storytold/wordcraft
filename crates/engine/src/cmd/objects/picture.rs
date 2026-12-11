@@ -1,5 +1,6 @@
-use super::select::{obj_size, selected, with_obj};
-use super::{CmdError, CmdResult, InlineObject, Rgb, Session, Value, Wrap, p};
+use super::select::{edit_obj, has_picture, is_shape_or_canvas, obj_size, select_object, selected, target_objects, with_obj};
+use super::{CmdError, CmdResult, InlineObject, Pos, Rgb, Session, Value, Wrap, json, p};
+use wordcraft_doc::para::Float;
 use wordcraft_doc::picfx::PicFx;
 
 /// `picture.crop`: the crop, and optionally the new display size, as one edit. With a size, a
@@ -70,19 +71,21 @@ pub fn cropped_original_size(s: &Session, o: &InlineObject) -> Option<(f32, f32)
     Some((orig.w * part(crop[0], crop[2]), orig.h * part(crop[1], crop[3])))
 }
 
-/// Size: `scale` is a percentage of the current size, or with `original` of what the crop leaves
-/// of the original size (`original` alone gives that back: the Size dialog's Reset); then `width`
-/// and `height`, where one alone keeps the proportions unless `lockAspect` is false.
-pub(super) fn size(s: &mut Session, v: &Value) -> CmdResult {
-    let (_, o) = selected(s).ok_or_else(|| CmdError::Disabled("no object".into()))?;
+/// A drawing's size on the hinted page when it has a page or margin share.
+/// A fixed or unplaced drawing keeps its stored frame.
+pub fn drawn_frame_size(s: &mut Session, pos: &Pos, (w, h, float): (f32, f32, &Float)) -> (f32, f32) {
+    if float.rel_w.is_some() || float.rel_h.is_some() { s.layout().object(pos, s.page_hint).map_or((w, h), |r| (r.rect.w, r.rect.h)) } else { (w, h) }
+}
+
+fn planned_size(s: &mut Session, pos: &Pos, o: &InlineObject, v: &Value) -> Result<(f32, f32), CmdError> {
     let lock = p::bool(v, "lockAspect").unwrap_or(true);
-    let (w0, h0) = obj_size(&o);
+    let (w0, h0) = o.frame().map_or_else(|| obj_size(o), |frame| drawn_frame_size(s, pos, frame));
     let (mut w, mut h) = (w0, h0);
     let scale = p::f32(v, "scale");
     let original = p::bool(v, "original").unwrap_or(false);
     if original {
         let (ow, oh) =
-            cropped_original_size(s, &o).ok_or_else(|| CmdError::Disabled("only a picture whose image can be read has an original size".into()))?;
+            cropped_original_size(s, o).ok_or_else(|| CmdError::Disabled("only a picture whose image can be read has an original size".into()))?;
         let k = scale.unwrap_or(100.0) / 100.0;
         (w, h) = (ow * k, oh * k);
     } else if let Some(sc) = scale {
@@ -115,24 +118,85 @@ pub(super) fn size(s: &mut Session, v: &Value) -> CmdResult {
         (None, None) => true,
         _ => lock,
     };
+    // A side that keeps its page or margin share (one the call doesn't set, as `size_matching`
+    // decides) keeps its own length too, not the length the share draws it at (#9932).
+    let kept = |n: Option<f32>, other: Option<f32>| !original && scale.is_none() && n.is_none() && !(lock && other.is_some());
+    let (own_w, own_h) = match o.frame() {
+        Some((ow, oh, f)) => (f.rel_w.filter(|_| kept(nw, nh)).map(|_| ow), f.rel_h.filter(|_| kept(nh, nw)).map(|_| oh)),
+        None => (None, None),
+    };
     // Sides set in proportion (from the original, or from a size whose sides both have a length)
     // fit the limits together. Otherwise each side the call sets fits on its own, and a side it
     // leaves as it was keeps its size, a straight line's 0 too.
-    let (w, h) = if keep && (original || (w0 > 0.0 && h0 > 0.0 && (w, h) != (w0, h0))) {
-        fit_size(w, h, true)
+    if keep && (original || (w0 > 0.0 && h0 > 0.0 && (w, h) != (w0, h0))) {
+        Ok(fit_size(w, h, true))
     } else {
         let (fw, fh) = fit_size(w, h, false);
         let left = |new: f32, old: f32| !original && new == old;
-        (if left(w, w0) { w } else { fw }, if left(h, h0) { h } else { fh })
-    };
+        Ok((own_w.unwrap_or(if left(w, w0) { w } else { fw }), own_h.unwrap_or(if left(h, h0) { h } else { fh })))
+    }
+}
+
+fn size_matching(s: &mut Session, v: &Value, pred: impl Fn(&InlineObject) -> bool, empty_msg: &str) -> CmdResult {
+    let targets = target_objects(s, pred);
+    if targets.is_empty() {
+        return Err(CmdError::Disabled(empty_msg.into()));
+    }
+    let mut planned = Vec::with_capacity(targets.len());
+    for (pos, o) in targets {
+        let (w, h) = planned_size(s, &pos, &o, v)?;
+        planned.push((pos, w, h));
+    }
+    let lock = p::bool(v, "lockAspect").unwrap_or(true);
+    let (has_w, has_h) = (p::f32(v, "width").is_some(), p::f32(v, "height").is_some());
+    let both = p::bool(v, "original").unwrap_or(false) || p::f32(v, "scale").is_some() || (lock && (has_w || has_h));
+    let (clear_w, clear_h) = (both || has_w, both || has_h);
     // Any drawing: a group's members scale with its frame (its child space is kept); a chart or
     // SmartArt graphic lays itself out again at the new size.
     let theme = s.doc.settings.theme_colors.clone();
-    with_obj(s, |o| {
-        o.set_size(w, h);
-        crate::cmd::chart::redraw(o, &theme);
-        crate::cmd::smart_art::redraw(o, &theme);
-    })
+    let mut last = Value::Null;
+    for (pos, w, h) in &planned {
+        let o = edit_obj(s, pos, |o| {
+            let saved = o.frame().map(|(_, _, f)| (f.rel_w, f.rel_h));
+            o.set_size(*w, *h);
+            if let Some(f) = o.float_mut() {
+                if clear_w {
+                    f.rel_w = None;
+                } else if let Some((rw, _)) = saved {
+                    f.rel_w = rw;
+                }
+                if clear_h {
+                    f.rel_h = None;
+                } else if let Some((_, rh)) = saved {
+                    f.rel_h = rh;
+                }
+            }
+            crate::cmd::chart::redraw(o, &theme);
+            crate::cmd::smart_art::redraw(o, &theme);
+        })?;
+        last = serde_json::to_value(o).unwrap_or(Value::Null);
+    }
+    Ok(json!({"object": last, "count": planned.len()}))
+}
+
+/// Size: `scale` is a percentage of the current size, or with `original` of what the crop leaves
+/// of the original size (`original` alone gives that back: the Size dialog's Reset); then `width`
+/// and `height`, where one alone keeps the proportions unless `lockAspect` is false.
+pub(super) fn size(s: &mut Session, v: &Value) -> CmdResult {
+    size_matching(
+        s,
+        v,
+        |o| match o {
+            InlineObject::Graphic { graphic, .. } => graphic.chart.is_some() || graphic.smart_art.is_some(),
+            _ => o.is_drawing(),
+        },
+        "no object",
+    )
+}
+
+/// Shape Size: resizes only selected shapes, text boxes, and drawing canvases (or the active text box).
+pub(super) fn shape_size(s: &mut Session, v: &Value) -> CmdResult {
+    size_matching(s, v, is_shape_or_canvas, "no shape selected")
 }
 
 /// An object size within 1–4000 pt. With `keep`, both sides scale by one factor, the one nearest
@@ -154,6 +218,30 @@ pub fn fit_size(w: f32, h: f32, keep: bool) -> (f32, f32) {
         }
     }
     (side(w), side(h))
+}
+
+/// Runs a one-picture command on each selected picture in turn (several selected with Shift or
+/// Ctrl+click, #8832), one undo step. The selection is as it was afterwards.
+pub(super) fn each_picture(s: &mut Session, run: impl Fn(&mut Session) -> CmdResult) -> CmdResult {
+    let picks = target_objects(s, |o| matches!(o, InlineObject::Image { .. }));
+    if picks.is_empty() || (picks.len() == 1 && has_picture(s).is_none()) {
+        return run(s);
+    }
+    let (sel, also) = (s.sel.clone(), s.also_selected.clone());
+    // The failed command's rollback restores the document but not these maps: put them back too.
+    let (originals, looks) = (s.originals.clone(), s.picture_looks.clone());
+    let mut out = Ok(Value::Null);
+    for (pos, _) in &picks {
+        select_object(s, pos);
+        s.also_selected.clear();
+        out = run(s);
+        if out.is_err() {
+            (s.originals, s.picture_looks) = (originals, looks);
+            break;
+        }
+    }
+    (s.sel, s.also_selected) = (sel, also);
+    out
 }
 
 /// Apply an image operation to the selected picture's bitmap (stored as a new PNG).
@@ -286,11 +374,12 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook)) -> 
                 Some(e) => artistic_effect(img, e),
                 None => img,
             };
+            let border = l.border.map(|(c, w)| ([c.0, c.1, c.2, 255], w));
             if let Some(st) = &l.style {
-                img = picture_style(img, st)?;
+                img = picture_style(img, st, border.map(|(c, _)| c))?;
             }
-            if let Some((c, w)) = l.border {
-                img = frame(img, w, [c.0, c.1, c.2, 255])?;
+            if let Some((c, w)) = border {
+                img = frame(img, w, c)?;
             }
             Ok(img)
         },
@@ -464,11 +553,26 @@ fn push_open_runs(stack: &mut Vec<(u32, u32)>, x0: u32, x1: u32, ny: u32, open: 
 fn frame(img: image::DynamicImage, border: u32, color: [u8; 4]) -> Result<image::DynamicImage, CmdError> {
     let (w, h) = grown(img.width(), img.height(), border).ok_or_else(too_large)?;
     let mut out = canvas(w, h, color)?;
-    image::imageops::overlay(&mut out, &img.to_rgba8(), border as i64, border as i64);
+    // Copied, not blended: the frame goes around the picture and never shows through it (#6444).
+    image::imageops::replace(&mut out, &img.to_rgba8(), border as i64, border as i64);
     Ok(image::DynamicImage::ImageRgba8(out))
 }
 
-pub(super) fn picture_style(img: image::DynamicImage, style: &str) -> Result<image::DynamicImage, CmdError> {
+/// `p` covering `a` of its pixel (of 255) with `color` covering `b` more of it beside `p`, not
+/// under it: `color` fills what a style left clear and never shows through the picture.
+fn beside(p: image::Rgba<u8>, a: f32, color: [u8; 4], b: f32) -> image::Rgba<u8> {
+    if b <= 0.0 {
+        return p;
+    }
+    let mix = |i: usize| ((p.0[i] as f32 * a + color[i] as f32 * b) / (a + b)).round() as u8;
+    image::Rgba([mix(0), mix(1), mix(2), (a + b).round() as u8])
+}
+
+/// `img` in a picture style. `behind` is the colour of the border that goes around it next, if
+/// one does: it fills what the style cuts away (Rounded, Soft Edge) or adds around the picture
+/// (Shadow), as it did when the border was blended under the whole picture, so no gap opens
+/// between the two. The picture's own clear pixels stay as the style alone draws them (#6444).
+pub(super) fn picture_style(img: image::DynamicImage, style: &str, behind: Option<[u8; 4]>) -> Result<image::DynamicImage, CmdError> {
     let m = (img.width().max(img.height()) / 40).max(4);
     Ok(match style {
         "thickFrame" => frame(frame(img, m * 2, [255, 255, 255, 255])?, m / 2, [40, 40, 40, 255])?,
@@ -486,7 +590,13 @@ pub(super) fn picture_style(img: image::DynamicImage, style: &str) -> Result<ima
                     let inside = if r > 0.0 && dx > 0.0 && dy > 0.0 { r - (dx * dx + dy * dy).sqrt() } else { edge };
                     let k = (inside / feather).clamp(0.0, 1.0);
                     let p = rgba.get_pixel_mut(x, y);
-                    p.0[3] = (p.0[3] as f32 * k) as u8;
+                    let own = p.0[3] as f32;
+                    let a = own * k;
+                    p.0[3] = a as u8;
+                    if let Some(c) = behind {
+                        // Only what the style removed of the picture's own alpha: clear stays clear.
+                        *p = beside(*p, a, c, own * (1.0 - k));
+                    }
                 }
             }
             image::DynamicImage::ImageRgba8(rgba)
@@ -506,6 +616,13 @@ pub(super) fn picture_style(img: image::DynamicImage, style: &str) -> Result<ima
                 p.0[3] = (90.0 * k).round() as u8;
             }
             image::imageops::overlay(&mut out, &img.to_rgba8(), 0, 0);
+            if let Some(c) = behind {
+                // The margin the shadow falls on, not the picture.
+                for (_, _, p) in out.enumerate_pixels_mut().filter(|(x, y, _)| *x >= w || *y >= h) {
+                    let a = p.0[3] as f32;
+                    *p = beside(*p, a, c, 255.0 - a);
+                }
+            }
             image::DynamicImage::ImageRgba8(out)
         }
         _ => frame(img, m, [255, 255, 255, 255])?,

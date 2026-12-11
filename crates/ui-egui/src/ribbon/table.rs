@@ -1,11 +1,17 @@
-use craft::behavior::IconId;
+use craft::behavior::{ColumnWidth, EditEvent, EditEvents, IconId, Mixed};
 use craft::keymap::CommandRef;
 use craft::menu::ribbon::{RibbonGroup, RibbonRow};
+use craft::theme::ControlSize;
 use craft::ui::buttons::{Arrangement, Button, IconButton, ToggleButton};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _};
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::display::Text;
+use craft::ui::layout::{GridFit, empty_cell};
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::menu::MenuItem;
+use craft::ui::runtime::env::{Env, LengthUnits};
+use craft::ui::runtime::focus;
+use craft::ui::style::TypeRole;
 use craft::ui::text::NumberField;
 
 use super::common::menu_button;
@@ -17,25 +23,33 @@ use crate::undo_marks::apply_edits;
 /// The row height and column width a Cell Size field accepts, in points (0.02 to 22 inches).
 const CELL_SIZE_RANGE: std::ops::RangeInclusive<f64> = 1.44..=1584.0;
 
+/// Two checkbox columns separated by two empty gutter cells: `Grid::gap` sets both axes, so the
+/// empty gutter widens the column gap to `3 * Gap::Tight` (at least `Gap::Stack`) while keeping
+/// rows `Gap::Tight` apart inside the ribbon group.
+const TABLE_STYLE_OPTION_COLUMNS: [ColumnWidth; 4] = [ColumnWidth::Content; 4];
+
 pub(super) fn table_design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     let look = app.session.sel.focus.path.cell().and_then(|(tp, _, _)| app.session.doc.table(app.session.sel.focus.story, &tp).map(|t| t.props.look));
     if let Some(l) = look {
-        // Three rows of two, so Tab runs Header Row, First Column, Total Row, Last Column, Banded Rows, Banded Columns.
+        // Row-major pairs, so Tab runs Header Row, First Column, Total Row, Last Column, Banded Rows, Banded Columns.
         let options = [
-            [("Header Row", "headerRow", l.header_row), ("First Column", "firstColumn", l.first_column)],
-            [("Total Row", "totalRow", l.total_row), ("Last Column", "lastColumn", l.last_column)],
-            [("Banded Rows", "bandedRows", l.banded_rows), ("Banded Columns", "bandedColumns", l.banded_columns)],
+            ("Header Row", "headerRow", l.header_row),
+            ("First Column", "firstColumn", l.first_column),
+            ("Total Row", "totalRow", l.total_row),
+            ("Last Column", "lastColumn", l.last_column),
+            ("Banded Rows", "bandedRows", l.banded_rows),
+            ("Banded Columns", "bandedColumns", l.banded_columns),
         ];
         row.group(RibbonGroup::new("tableStyleOptions", tl!("Table Style Options").to_string(), IconId::new("tableStyleOptions").into()), |ui| {
-            Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-                for line in options {
-                    Row::new().show(ui, |ui, _| {
-                        for (label, key, value) in line {
-                            let out = Checkbox::new(Bind::given(value)).label(tl!(label).to_string()).show(ui);
-                            apply_edits(app, out.events, |app, v| {
-                                let _ = app.run("table.look", json!({ key: v }));
-                            });
-                        }
+            Grid::new(&TABLE_STYLE_OPTION_COLUMNS).fit(GridFit::Fixed).gap(Gap::Tight).show(ui, |ui, _| {
+                for (index, (label, key, value)) in options.into_iter().enumerate() {
+                    if index % 2 == 1 {
+                        empty_cell(ui);
+                        empty_cell(ui);
+                    }
+                    let out = Checkbox::new(Bind::given(value)).label(tl!(label).to_string()).show(ui);
+                    apply_edits(app, out.events, |app, v| {
+                        let _ = app.run("table.look", json!({ key: v }));
                     });
                 }
             });
@@ -59,7 +73,7 @@ pub(super) fn table_design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             let _ = menu_button(
                 ui,
-                Button::new(tl!("Styles").to_string()).icon(IconId::new("styles")),
+                Button::new(tl!("Styles").to_string()).icon(crate::icons::spec("styles")),
                 tl!("Styles").to_string(),
                 Some("table.style"),
                 |ui, _| {
@@ -101,21 +115,26 @@ pub(super) fn table_design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     });
 }
 
-/// Table Layout › Cell Size: the caret cell's row height and column width. They show the size on the
-/// page (a row without a set height shows the height its text gives it) and editing runs
-/// `table.rowHeight` / `table.columnWidth`; a drag is one undo step.
+/// Table Layout › Cell Size: edit the caret cell's row height and starting grid column width. An
+/// automatic row shows the height its text gives it. A drag is one undo step.
 fn cell_size_boxes(ui: &mut Ui, app: &mut WordApp) {
     let story = app.session.sel.focus.story;
     let Some((tp, r, c)) = app.session.sel.focus.path.cell() else { return };
     let Some(t) = app.session.doc.table(story, &tp) else { return };
     let row = t.rows.get(r).map(|x| x.props.clone()).unwrap_or_default();
-    let stored_w = t.grid.get(t.grid_col(r, c)).copied();
-    let laid = app.session.layout().pages.iter().flat_map(|pg| pg.items.iter()).find_map(|it| match it {
-        wordcraft_layout::Placed::Cell { rect, table, row, cell, story: st, .. } if *table == tp && *row == r && *cell == c && *st == story => {
-            Some(*rect)
-        }
-        _ => None,
-    });
+    let column_w = t.grid.get(t.grid_col(r, c)).copied();
+    let w0 = column_w
+        .or_else(|| {
+            app.session.layout().pages.iter().flat_map(|pg| pg.items.iter()).find_map(|it| match it {
+                wordcraft_layout::Placed::Cell { rect, table, row, cell, story: st, .. }
+                    if *table == tp && *row == r && *cell == c && *st == story =>
+                {
+                    Some(rect.w)
+                }
+                _ => None,
+            })
+        })
+        .unwrap_or(0.0);
     // The row's own height: a vertically merged cell's box spans several rows, so take the
     // shortest box in this row.
     let row_h = app
@@ -130,18 +149,50 @@ fn cell_size_boxes(ui: &mut Ui, app: &mut WordApp) {
         })
         .reduce(f32::min);
     let h0 = row.height.or(row_h).unwrap_or(0.0);
-    let w0 = laid.map(|x| x.w).or(stored_w).unwrap_or(0.0);
     let exact = row.height_rule == wordcraft_doc::props::HeightRule::Exact;
-    let (height_units, width_units) = (crate::options::lengths(app.session.units()), crate::options::lengths(app.session.units()));
-    Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-        let out = NumberField::length(tl!("Height:").to_string(), Bind::given(Some(f64::from(h0))), height_units).range(CELL_SIZE_RANGE).show(ui);
-        apply_edits(app, out.edit.events, |app, v| {
+    let units = crate::options::lengths(app.session.units());
+    // As the old ribbon and Layout › Paragraph: a visible label beside each field, two decimals ("0.20"). The fields are
+    // as tall as the small buttons, so their rows line up with Distribute Rows and Distribute Columns beside them.
+    let caption = |label: &'static str| Text::new(tl!(label)).role(TypeRole::Caption);
+    let edit_field = |ui: &mut Ui, app: &WordApp, label: String, value: f32, units: LengthUnits| -> EditEvents<Option<f64>> {
+        let out = NumberField::length(label, Bind::given(Some(f64::from(value))), units)
+            .range(CELL_SIZE_RANGE)
+            .edit_target((&app.session.sel.anchor, &app.session.sel.focus))
+            .fixed_decimals(2)
+            .size(ControlSize::Md)
+            .show(ui);
+        // Keep typing in the field until commit, while a scrub updates the table during the drag.
+        let typing = focus::focused_rec(ui.ctx()).is_some_and(|rec| rec.stop.id == out.edit.response.id && rec.stop.text);
+        let env_units = Env::of(ui).units();
+        let scale = env_units.length_scale(units).unwrap_or(1.0);
+        let unchanged = |before: Option<f64>, after: Option<f64>| match (before, after) {
+            (Some(b), Some(a)) => b == a || env_units.number(b * scale, 2..=2) == env_units.number(a * scale, 2..=6),
+            _ => before == after,
+        };
+        out.edit
+            .events
+            .into_iter()
+            .filter_map(|event| match event {
+                EditEvent::Update { .. } => (!typing).then_some(event),
+                EditEvent::Set { before: Mixed::Same(before), after, .. } if unchanged(before, after) => None,
+                EditEvent::Commit { id, before: Mixed::Same(before), after, .. } if unchanged(before, after) => {
+                    Some(EditEvent::commit(id, Mixed::Same(before), before))
+                }
+                _ => Some(event),
+            })
+            .collect()
+    };
+    Grid::new(&[ColumnWidth::Content; 2]).gap(Gap::Tight).show(ui, |ui, _| {
+        caption("Height:").show(ui);
+        let events = edit_field(ui, app, tl!("Height:").to_string(), h0, units);
+        apply_edits(app, events, |app, v| {
             if let Some(h) = v {
                 let _ = app.run("table.rowHeight", json!({"height": h, "rule": if exact { "exact" } else { "atLeast" }}));
             }
         });
-        let out = NumberField::length(tl!("Width:").to_string(), Bind::given(Some(f64::from(w0))), width_units).range(CELL_SIZE_RANGE).show(ui);
-        apply_edits(app, out.edit.events, |app, v| {
+        caption("Width:").show(ui);
+        let events = edit_field(ui, app, tl!("Width:").to_string(), w0, units);
+        apply_edits(app, events, |app, v| {
             if let Some(w) = v {
                 let _ = app.run("table.columnWidth", json!({"width": w}));
             }
@@ -152,8 +203,12 @@ fn cell_size_boxes(ui: &mut Ui, app: &mut WordApp) {
 pub(super) fn table_layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     row.group(RibbonGroup::new("table", tl!("Table").to_string(), IconId::new("table").into()), |ui| {
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-            let _ =
-                menu_button(ui, Button::new(tl!("Select").to_string()).icon(IconId::new("selectTable")), tl!("Select").to_string(), None, |ui, _| {
+            let _ = menu_button(
+                ui,
+                Button::new(tl!("Select").to_string()).icon(IconId::new("selectTable")),
+                tl!("Select").to_string(),
+                Some("table.selectTable"),
+                |ui, _| {
                     for (label, id) in [
                         ("Select Cell", "table.selectCell"),
                         ("Select Column", "table.selectColumn"),
@@ -162,7 +217,8 @@ pub(super) fn table_layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     ] {
                         MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);
                     }
-                });
+                },
+            );
             ToggleButton::command(CommandRef::new("table.viewGridlines"))
                 .label(tl!("View Gridlines").to_string())
                 .icon(IconId::new("gridlines"))
@@ -256,7 +312,7 @@ pub(super) fn table_layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         });
         Button::command(CommandRef::new("table.textDirection"))
             .label(tl!("Text\nDirection").to_string())
-            .icon(IconId::new("textDirection"))
+            .icon(crate::icons::spec("textDirection"))
             .arrangement(Arrangement::Stacked)
             .show(ui);
         Button::command(CommandRef::new("table.cellMargins"))
@@ -265,10 +321,10 @@ pub(super) fn table_layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             .arrangement(Arrangement::Stacked)
             .show(ui);
     });
-    row.group(RibbonGroup::new("data", tl!("Data").to_string(), IconId::new("sort").into()), |ui| {
+    row.group(RibbonGroup::new("data", tl!("Data").to_string(), crate::icons::spec("sort")), |ui| {
         Button::command(CommandRef::new("table.sort"))
             .label(tl!("Sort").to_string())
-            .icon(IconId::new("sort"))
+            .icon(crate::icons::spec("sort"))
             .arrangement(Arrangement::Stacked)
             .show(ui);
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
@@ -277,7 +333,7 @@ pub(super) fn table_layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 .icon(IconId::new("repeatHeader"))
                 .show(ui);
             Button::command(CommandRef::new("table.toText")).label(tl!("Convert to Text").to_string()).icon(IconId::new("toText")).show(ui);
-            Button::command(CommandRef::new("table.formula")).label(tl!("Formula").to_string()).icon(IconId::new("formula")).show(ui);
+            Button::command(CommandRef::new("table.formula")).label(tl!("Formula").to_string()).icon(crate::icons::spec("formula")).show(ui);
         });
     });
 }

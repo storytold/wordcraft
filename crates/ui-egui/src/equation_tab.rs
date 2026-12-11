@@ -21,8 +21,8 @@ use wordcraft_doc::math::{MNode, MRun, parse_linear};
 use wordcraft_engine::math_gallery::{BUILT_INS, STRUCTURES, SYMBOL_SETS};
 
 use crate::WordApp;
-use crate::previews::{MathSource, math_key, math_picture, math_thumbnails};
-use crate::ribbon::common::menu_button;
+use crate::previews::{MathSource, math_key, math_painter, math_picture, math_thumbnails};
+use crate::ribbon::common::{labelled, menu_button};
 
 /// What each structure button shows.
 pub(crate) fn button_picture(id: &str) -> &'static str {
@@ -44,7 +44,8 @@ pub(crate) fn button_picture(id: &str) -> &'static str {
 
 /// The ink math pictures are rendered in: the theme's text colour.
 fn ink(ui: &Ui) -> Color32 {
-    ui.visuals().text_color()
+    // The craft theme's token, not egui's visuals, which the craft theme does not drive (grey ink in the light theme, #7975).
+    craft::ui::style::rgba_color(craft::ui::runtime::env::Env::of(ui).tokens.color.text.normal)
 }
 
 /// The keys `0..n` as a collection source.
@@ -154,10 +155,14 @@ fn math_menu_button(ui: &mut Ui, picture: &str, label: &str, body: impl FnMut(&m
     let _ = menu_button(ui, face, tl!(label).to_string(), None, body);
 }
 
+/// The size a symbol is set at. The strip's tiles are 24 pt wide and the picture is fitted to them, so it reads at
+/// about 16 pt (11 pt drew a speck).
+const SYMBOL_PT: f32 = 22.0;
+
 /// The picture source of one symbol, as a literal run.
-fn symbol_source(c: char, ink: Color32) -> MathSource {
+pub(crate) fn symbol_source(c: char, ink: Color32) -> MathSource {
     let nodes = vec![MNode::Run(MRun { text: c.to_string(), lit: true, ..Default::default() })];
-    MathSource::new(nodes, false, 11.0, [1, 1], ink)
+    MathSource::new(nodes, false, SYMBOL_PT, [1, 1], ink).fitted()
 }
 
 /// A grid of rendered math tiles, `(name, picture key)` each over its own source, shaped as the sources are;
@@ -208,7 +213,7 @@ fn builtin_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
 pub fn insert_button(ui: &mut Ui, app: &mut WordApp) {
     SplitButton::<bool>::command("insert.equation", SplitMenu::Body(Box::new(|ui, cx| builtin_menu(ui, cx, app))))
         .label(tl!("Equation").to_string())
-        .icon(IconId::new("equation"))
+        .icon(crate::icons::spec("equation"))
         .arrangement(Arrangement::Stacked)
         .show(ui);
 }
@@ -221,16 +226,17 @@ fn symbols(ui: &mut Ui, app: &mut WordApp) {
     let ink = ink(ui);
     let thumbs = math_thumbnails(ui.ctx());
     let sources: Vec<MathSource> = all.iter().map(|c| symbol_source(*c, ink)).collect();
+    let painters: Vec<_> = all.iter().zip(&sources).map(|(c, source)| math_painter(math_key(&format!("sym:{c}")), &thumbs, source)).collect();
     let items: Vec<GalleryItem<'_, char>> = all
         .iter()
-        .zip(&sources)
-        .map(|(c, source)| GalleryItem {
+        .zip(&painters)
+        .map(|(c, paint)| GalleryItem {
             key: *c,
             label: Label::from(symbol_tooltip(*c, &math_placeholder(ui, &c.to_string()))),
-            face: GalleryFace::rendered(math_key(&format!("sym:{c}")), &thumbs, source),
+            face: GalleryFace::Paint(paint),
         })
         .collect();
-    let mut sets = |ui: &mut Ui| {
+    let mut sets = |ui: &mut Ui, _: &mut BodyCx| {
         let mut chosen = None;
         Row::new().wrap(true).show(ui, |ui, _| {
             for (i, (name, _)) in SYMBOL_SETS.iter().enumerate() {
@@ -254,8 +260,10 @@ fn symbols(ui: &mut Ui, app: &mut WordApp) {
             app.canvas.focus_page(ui.ctx());
         }
     };
-    let out = Gallery::new(tl!("Symbols").to_string(), &items, None).tiles(30, 10).more(GalleryMore::Body(&mut sets)).show(ui);
-    if let Some(c) = out.picked {
+    let out = crate::ribbon::common::gallery_rows(ui, |ui| {
+        Gallery::new(tl!("Symbols").to_string(), &items, None).tiles(30, 10).more(GalleryMore::Body(&mut sets)).show(ui)
+    });
+    if let Some(c) = out.and_then(|out| out.picked) {
         let _ = app.run("equation.insertSymbol", json!({"char": c.to_string()}));
         app.canvas.focus_page(ui.ctx());
     }
@@ -279,52 +287,54 @@ pub fn show(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     let numbered = info.is_some_and(|(_, linear)| linear.contains('#'));
     let latex = app.session.math_latex;
     let normal_text = app.session.math_normal_text;
-    row.group(RibbonGroup::new("tools", tl!("Tools").to_string(), IconId::new("equation").into()), |ui| {
-        math_menu_button(ui, EQUATION_PICTURE, "Equation", |ui, cx| builtin_menu(ui, cx, app));
-        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-            ToggleButton::command(CommandRef::with_params("equation.inputFormat", json!({"format": "unicode"})))
-                .label(tl!("Unicode").to_string())
-                .icon(IconId::new("equation"))
-                .tooltip(tl!("Type equations in the linear format (UnicodeMath)").to_string())
-                .selected(!latex)
-                .show(ui);
-            ToggleButton::command(CommandRef::with_params("equation.inputFormat", json!({"format": "latex"})))
-                .label(tl!("LaTeX").to_string())
-                .icon(IconId::new("formula"))
-                .tooltip(tl!("Type equations in LaTeX").to_string())
-                .selected(latex)
-                .show(ui);
-            let face = Button::new(tl!("Convert").to_string()).icon(IconId::new("replace"));
-            let _ = menu_button(ui, face, tl!("Convert").to_string(), None, |ui, _| {
-                for (label, to, all) in [
-                    ("Current - Professional", "professional", false),
-                    ("Current - Linear", "linear", false),
-                    ("All - Professional", "professional", true),
-                    ("All - Linear", "linear", true),
-                ] {
-                    MenuItem::command(CommandRef::with_params("equation.convert", json!({"to": to, "all": all})))
-                        .label(tl!(label).to_string())
-                        .show(ui);
-                }
+    row.group(RibbonGroup::new("tools", tl!("Tools").to_string(), crate::icons::spec("equation")), |ui| {
+        labelled(ui, |ui| {
+            math_menu_button(ui, EQUATION_PICTURE, "Equation", |ui, cx| builtin_menu(ui, cx, app));
+            Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+                ToggleButton::command(CommandRef::with_params("equation.inputFormat", json!({"format": "unicode"})))
+                    .label(tl!("Unicode").to_string())
+                    .icon(crate::icons::spec("equation"))
+                    .tooltip(tl!("Type equations in the linear format (UnicodeMath)").to_string())
+                    .selected(!latex)
+                    .show(ui);
+                ToggleButton::command(CommandRef::with_params("equation.inputFormat", json!({"format": "latex"})))
+                    .label(tl!("LaTeX").to_string())
+                    .icon(crate::icons::spec("formula"))
+                    .tooltip(tl!("Type equations in LaTeX").to_string())
+                    .selected(latex)
+                    .show(ui);
+                let face = Button::new(tl!("Convert").to_string()).icon(crate::icons::spec("replace"));
+                let _ = menu_button(ui, face, tl!("Convert").to_string(), None, |ui, _| {
+                    for (label, to, all) in [
+                        ("Current - Professional", "professional", false),
+                        ("Current - Linear", "linear", false),
+                        ("All - Professional", "professional", true),
+                        ("All - Linear", "linear", true),
+                    ] {
+                        MenuItem::command(CommandRef::with_params("equation.convert", json!({"to": to, "all": all})))
+                            .label(tl!(label).to_string())
+                            .show(ui);
+                    }
+                });
             });
-        });
-        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-            ToggleButton::command(CommandRef::new("equation.normalText"))
-                .label(tl!("Normal Text").to_string())
-                .icon(IconId::new("case"))
-                .tooltip(tl!("Type normal (non-math) text in the equation").to_string())
-                .selected(normal_text)
-                .show(ui);
-        });
+            Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+                ToggleButton::command(CommandRef::new("equation.normalText"))
+                    .label(tl!("Normal Text").to_string())
+                    .icon(crate::icons::spec("case"))
+                    .tooltip(tl!("Type normal (non-math) text in the equation").to_string())
+                    .selected(normal_text)
+                    .show(ui);
+            });
+        })
     });
-    row.group(RibbonGroup::new("symbols", tl!("Symbols").to_string(), IconId::new("symbol").into()), |ui| symbols(ui, app));
-    row.group(RibbonGroup::new("structures", tl!("Structures").to_string(), IconId::new("equation").into()), |ui| {
+    row.group(RibbonGroup::new("symbols", tl!("Symbols").to_string(), crate::icons::spec("symbol")), |ui| symbols(ui, app));
+    row.group(RibbonGroup::new("structures", tl!("Structures").to_string(), crate::icons::spec("equation")), |ui| {
         for g in STRUCTURES {
             let id = g.id;
             math_menu_button(ui, button_picture(id), g.label, |ui, cx| structure_menu(ui, cx, app, id));
         }
     });
-    row.group(RibbonGroup::new("equationOptions", tl!("Equation Options").to_string(), IconId::new("equation").into()), |ui| {
+    row.group(RibbonGroup::new("equationOptions", tl!("Equation Options").to_string(), crate::icons::spec("equation")), |ui| {
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             ToggleButton::command(CommandRef::with_params("equation.display", json!({"value": true})))
                 .label(tl!("Display").to_string())
@@ -340,7 +350,7 @@ pub fn show(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 .show(ui);
             ToggleButton::command(CommandRef::new("equation.number"))
                 .label(tl!("Number").to_string())
-                .icon(IconId::new("numbering"))
+                .icon(crate::icons::spec("numbering"))
                 .tooltip(tl!("Number the equation; the number sits at the right margin (or type # then the number)").to_string())
                 .selected(numbered)
                 .show(ui);
@@ -382,6 +392,21 @@ mod placeholder_tests {
             assert!(!ui.fonts_mut(|fonts| fonts.has_glyph(&font, '∁')));
             assert_eq!(super::math_placeholder(ui, "x+\u{2201}"), "x+\\complement");
             assert_eq!(super::math_placeholder(ui, "x+y"), "x+y");
+        });
+        output.textures_delta.clear();
+    }
+
+    /// The pictures' ink is the craft theme's text colour, so it reads against the window in the light theme (egui's
+    /// own visuals are not driven by the craft theme and gave grey ink there, #7975).
+    #[test]
+    fn the_equation_ink_contrasts_with_the_theme_surface() {
+        let ctx = crate::test_harness::context();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let env = craft::ui::runtime::env::Env::of(ui);
+            let luma = |c: egui::Color32| 0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b());
+            let ink = super::ink(ui);
+            let surface = craft::ui::style::rgba_color(env.tokens.color.surface.background);
+            assert!((luma(ink) - luma(surface)).abs() > 100.0, "ink {ink:?} against {surface:?}");
         });
         output.textures_delta.clear();
     }

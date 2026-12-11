@@ -20,11 +20,12 @@ use craft::ui::contract::{
 };
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, PromptChoice, StackDialog, StandardPrompt, dialog_id};
 use craft::ui::display::Text;
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::{List, ListRow, ToggleCell, ToggleState};
 use craft::ui::notices::Notice;
 use craft::ui::runtime::env::Label;
 use craft::ui::sections::{DialogRole, FooterButton};
+use craft::ui::style::SurfaceKind;
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::TextField;
 use egui::{Context, Ui};
@@ -51,6 +52,8 @@ pub struct TreeItem {
     pub command: Option<String>,
 }
 
+/// The body's panes: the command pickers, the Add and Remove buttons, then the ribbon or toolbar list.
+const PANES: [ColumnWidth; 3] = [ColumnWidth::fill(1.0), ColumnWidth::Content, ColumnWidth::fill(1.0)];
 /// The column of show boxes in the ribbon tree.
 const SHOWN: ColumnKey = ColumnKey::new("shown");
 
@@ -143,10 +146,10 @@ impl RibbonDialog {
     fn body(&mut self, ui: &mut Ui) {
         self.page_tabs(ui);
         search(ui, &mut self.filter);
-        Row::new().show(ui, |ui, _| {
-            Stack::new().show(ui, |ui, _| {
+        Grid::new(&PANES).fill_width().show(ui, |ui, _| {
+            Stack::new().fill_width().show(ui, |ui, _| {
                 Text::new(word("Choose a command")).show(ui);
-                Row::new().show(ui, |ui, _| {
+                Row::new().fill_width().show(ui, |ui, _| {
                     if let Some(category) = pick(ui, "rb_categories", "Categories:", &self.categories, &self.category) {
                         self.category = category;
                         self.filter.clear();
@@ -190,7 +193,7 @@ impl RibbonDialog {
             &mut |page, _| Tab::new(tabs.iter().find(|tab| tab.0 == *page).map_or_else(String::new, |tab| tab.1.clone())),
         );
         for event in out.response.events {
-            if let CollectionEvent::Selection(SelectionChange::Set(pages)) = event
+            if let CollectionEvent::Selection { change: SelectionChange::Set(pages), .. } = event
                 && let Some(page) = pages.last()
                 && *page != self.page
             {
@@ -219,9 +222,9 @@ impl RibbonDialog {
                 self.file("remove", Value::Object(address(&sel)));
             }
         });
-        Stack::new().show(ui, |ui, _| {
+        Stack::new().fill_width().show(ui, |ui, _| {
             Text::new(word("Ribbon tabs")).show(ui);
-            Row::new().show(ui, |ui, _| {
+            Row::new().fill_width().show(ui, |ui, _| {
                 self.tree(ui);
                 Stack::new().show(ui, |ui, _| {
                     for (text, by) in [("Up", -1), ("Down", 1)] {
@@ -253,13 +256,14 @@ impl RibbonDialog {
         let source = TreeSource(&self.tree);
         let mut selection = Selection::single(self.selected.clone());
         let renamable: Vec<TreeItem> = self.tree.iter().filter(|row| self.renamable(&row.item)).map(|row| row.item.clone()).collect();
-        let columns = vec![
-            ColumnSpec::toggle(SHOWN, word("Show"), ToggleColumn::default()),
-            ColumnSpec::new(ColumnKey::new("name"), word("Ribbon tabs"), ColumnWidth::fill(1.0)),
-        ];
+        let mut show = ColumnSpec::toggle(SHOWN, word("Show"), ToggleColumn::default());
+        // As wide as its header, not just its check box: "Show" read "S…".
+        show.width = ColumnWidth::Content;
+        let columns = vec![show, ColumnSpec::new(ColumnKey::new("name"), word("Ribbon tabs"), ColumnWidth::fill(1.0))];
         let rows = &self.tree;
         let out = List::new(word("Ribbon tabs"))
             .id(self.tree_id(ui))
+            .surface(SurfaceKind::Frame)
             .tree(true)
             .select(SelectMode::Single)
             .columns(columns)
@@ -309,9 +313,9 @@ impl RibbonDialog {
                 self.file("qatRemove", json!(self.qat_selected));
             }
         });
-        Stack::new().show(ui, |ui, _| {
+        Stack::new().fill_width().show(ui, |ui, _| {
             Text::new(word("Quick Access Toolbar")).show(ui);
-            Row::new().show(ui, |ui, _| {
+            Row::new().fill_width().show(ui, |ui, _| {
                 if let Some(id) = pick(ui, "rb_qat", "Quick Access Toolbar", &self.qat, &self.qat_selected) {
                     self.qat_selected = id;
                 }
@@ -403,6 +407,7 @@ fn pick(ui: &mut Ui, salt: &'static str, label: &str, rows: &[(String, String)],
     let mut selection = at.map_or_else(Selection::default, Selection::single);
     List::new(word(label))
         .id(ui.scope_id().with(salt))
+        .surface(SurfaceKind::Frame)
         .select(SelectMode::Single)
         // The list scrolls its own rows, as main's fixed-height boxes did, so the dialog's body does not scroll it too.
         .max_rows(12)
@@ -788,6 +793,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use egui_kittest::kittest::Queryable;
     use serde_json::json;
     use wordcraft_engine::Session;
@@ -858,5 +864,43 @@ mod tests {
         h.get_by_label("Ruler").click();
         crate::test_harness::frames(&mut h, 3);
         assert_ne!(h.state().session.view.ruler, ruler, "the custom group's button runs its command");
+    }
+
+    /// #1845: typing in the command filter searches across all commands regardless of category,
+    /// and Add >> places the selected command on the Quick Access Toolbar.
+    #[test]
+    fn command_filter_narrows_the_picker_and_add_works() {
+        let mut a = app();
+        a.run("tools.customizeRibbon", json!({})).unwrap();
+        let id = craft::ui::dialog::dialog_id("customizeRibbon");
+        assert!(a.dialog_host.open_dialogs().iter().any(|d| d.id == id), "the dialog is open");
+
+        let (category, current) = {
+            let d = a.dialog_host.get_by_id::<RibbonDialog>(id).expect("dialog exists");
+            (d.category.clone(), d.command.clone())
+        };
+
+        // Empty filter keeps the category scope.
+        let unfiltered = matching_commands(&a, &category, "");
+        assert!(!unfiltered.is_empty());
+
+        // Typing searches every command, ignoring the category.
+        let filter = "bold";
+        let cmds = matching_commands(&a, &category, filter);
+        assert!(cmds.iter().any(|(cmd_id, _)| cmd_id == "format.bold"));
+        assert!(cmds.len() < a.session.registry.all().len());
+
+        let ctx = egui::Context::default();
+        a.dialog_host.set_json_field(&ctx, id, "filter", json!(filter)).unwrap();
+        prepare(&mut a, id);
+
+        let picked = select_in(&cmds, &current);
+        assert!(!picked.is_empty());
+        a.dialog_host.set_json_field(&ctx, id, "command", json!(picked)).unwrap();
+
+        // The dialog's Add >> adds the filtered pick to the Quick Access Toolbar.
+        a.run("tools.customizeRibbon", json!({"qatAdd": picked})).unwrap();
+        assert!(a.session.ribbon.qat().contains(&picked.as_str()));
+        assert!(a.session.ribbon.qat().contains(&"format.bold"));
     }
 }

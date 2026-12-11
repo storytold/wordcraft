@@ -630,3 +630,35 @@ fn citation_at_document_end_stays_closed() {
     let back = wordcraft_engine::io::open_bytes("probe.docx", &bytes).unwrap();
     assert_eq!(back.field_ranges(StoryRef::Body).len(), 1);
 }
+
+#[test]
+fn note_style_bibliography_populates_after_switching_citations_to_footnotes() {
+    let mut z = Z::new("Claim one.\n\nBibliography:\n", 9);
+    z.begin();
+    let cite = z.cite(0, "(Doe 2020)");
+    z.ok("Document_complete", json!([1]));
+
+    // Switch to a notes-and-bibliography style (e.g. Chicago 18th): citation moves to a footnote.
+    z.begin();
+    z.ok("Document_convert", json!([1, [cite], ["ReferenceMark"], [1], 1]));
+    z.ok("Document_complete", json!([1]));
+    assert_eq!(note_count(&z.s.doc, wordcraft_doc::PartKind::Footnote), 1);
+
+    // Place the caret at the end of the body and insert the bibliography.
+    let last_path = z.s.doc.para_paths(StoryRef::Body).pop().unwrap();
+    z.s.sel = Selection::caret(Pos::new(StoryRef::Body, last_path, 0));
+    z.begin();
+    let r = z.ok("Document_insertField", json!([1, "ReferenceMark", 0]));
+    let bib_id = r[0].as_u64().unwrap();
+    z.ok("Field_setCode", json!([1, bib_id, "TEMP"]));
+    assert!(!z.ok("Field_getText", json!([1, bib_id])).as_str().unwrap().is_empty());
+    z.ok("Field_setCode", json!([1, bib_id, BIBL]));
+    z.ok("Document_setBibliographyStyle", json!([1, -720, 720, 240, 240, [], 0]));
+    z.ok("Field_setText", json!([1, bib_id, r"{\rtf Doe, John. {\i Title}. 2020.\par}", true]));
+    z.ok("Document_complete", json!([1]));
+
+    assert!(z.text().contains("Doe, John. Title. 2020."), "body was {:?}", z.text());
+    let f = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(f[0], json!([cite, bib_id]));
+    assert_eq!(f[2], json!([1, 0]));
+}
