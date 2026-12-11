@@ -1676,3 +1676,31 @@ fn an_open_equation_types_a_paste_whatever_its_chord_holds() {
         assert_eq!(linear(&mut h), "abczzz", "merge={merge}: the paste reaches the open equation");
     }
 }
+
+/// #10114: a capital V typed with Shift in the same pass as the platform's paste event for a moved Mod+V is typing,
+/// not the paste's chord: Mod+V still merges.
+#[test]
+fn a_shift_letter_beside_a_moved_paste_chord_is_not_its_chord() {
+    let mut app = new_app();
+    bind(&mut app, "edit.paste", &["Shift+Insert"]);
+    bind(&mut app, "edit.pasteMerge", &["Mod+V"]);
+    let mut h = app_harness(app);
+    let typing = size(&mut h);
+    offer(&h, large_flavours("external"));
+    let shift = Modifiers { shift: true, ..Modifiers::NONE };
+    let m = mod_held();
+    batch_frame(
+        &mut h,
+        vec![
+            egui::Event::ModifiersChanged(shift),
+            key_event(Key::V, true, shift),
+            key_event(Key::V, false, shift),
+            egui::Event::ModifiersChanged(m),
+            egui::Event::Paste("external".into()),
+        ],
+    );
+    batch_frame(&mut h, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(body(h.state()), "external", "pasted once");
+    assert_eq!(size(&mut h), typing, "by Merge Formatting");
+}

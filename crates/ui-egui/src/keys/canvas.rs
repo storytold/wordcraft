@@ -186,18 +186,29 @@ fn clip_keys(cmd: EditCommand) -> Option<(&'static str, Key, Key)> {
     }
 }
 
+/// Whether a press could have made the platform's clipboard event: the Mod letter, or Windows' Ctrl+Insert for
+/// Copy, Shift+Insert for Paste and Shift+Delete for Cut. A letter with Shift alone is typing a capital.
+fn makes_clip_event(cmd: EditCommand, key: Key, letter: Key, windows_key: Key, m: Modifiers) -> bool {
+    if key == letter {
+        return m.command;
+    }
+    key == windows_key
+        && match cmd {
+            EditCommand::Copy => m.command && !m.shift,
+            _ => m.shift && !m.command,
+        }
+}
+
 /// The chord a clipboard edit stands for. Where the platform sends the press as well (the web, a test's key press)
 /// it is that press's chord. A native window gets only the clipboard event, sent for the chord of the modifiers
-/// held: Shift alone is Windows' Shift+Delete or Shift+Insert, anything else the Mod letter (Ctrl+Insert arrives as
-/// the same Copy as Ctrl+C, so it reads as Mod+C).
+/// held: Shift alone is Windows' Shift+Delete or Shift+Insert (no Copy chord), anything else the Mod letter
+/// (Ctrl+Insert arrives as the same Copy as Ctrl+C, so it reads as Mod+C).
 fn clip_chord(ctx: &egui::Context, cmd: EditCommand, letter: Key, windows_key: Key) -> Option<craft::keymap::Chord> {
     let mac = craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac;
     let (pressed, held) = ctx.input(|i| {
         let pressed = i.events.iter().find_map(|ev| match ev {
-            // A plain letter typed in the same pass is typing, no chord.
-            egui::Event::Key { key, pressed: true, modifiers, .. }
-                if [letter, windows_key].contains(key) && (modifiers.command || modifiers.ctrl || modifiers.shift) =>
-            {
+            // A letter typed plain or with Shift in the same pass is typing, no chord.
+            egui::Event::Key { key, pressed: true, modifiers, .. } if makes_clip_event(cmd, *key, letter, windows_key, *modifiers) => {
                 Some((*key, *modifiers))
             }
             _ => None,
@@ -206,7 +217,10 @@ fn clip_chord(ctx: &egui::Context, cmd: EditCommand, letter: Key, windows_key: K
     });
     let (key, m) = match pressed {
         Some(press) => press,
-        None if held.shift && !held.command && !held.ctrl && cmd != EditCommand::Copy => (windows_key, held),
+        None if held.shift && !held.command && !held.ctrl => match cmd {
+            EditCommand::Copy => return None,
+            _ => (windows_key, held),
+        },
         None => (letter, held),
     };
     let mut text = String::new();
