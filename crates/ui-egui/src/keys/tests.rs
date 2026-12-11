@@ -1658,3 +1658,21 @@ fn a_moved_paste_chord_with_its_press_merges_once() {
     assert_eq!(body(h.state()), "external", "pasted once");
     assert_eq!(size(&mut h), typing, "by Merge Formatting");
 }
+
+/// #10114: an equation being edited types the clipboard's text on the platform's paste event even with Mod+V moved
+/// off Paste or removed, as it did before chords followed the keymap.
+#[test]
+fn an_open_equation_types_a_paste_whatever_its_chord_holds() {
+    for merge in [false, true] {
+        let mut app = new_app();
+        bind(&mut app, "edit.paste", &["Shift+Insert"]);
+        if merge {
+            bind(&mut app, "edit.pasteMerge", &["Mod+V"]);
+        }
+        let mut h = app_harness(app);
+        offer(&h, vec![ClipItem::Text("zzz".into())]);
+        run(&mut h, "insert.equation", json!({"linear": "abc"}));
+        clip_frame(&mut h, mod_held(), egui::Event::Paste("zzz".into()));
+        assert_eq!(linear(&mut h), "abczzz", "merge={merge}: the paste reaches the open equation");
+    }
+}

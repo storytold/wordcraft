@@ -98,7 +98,10 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
             crate::crop::leave(app);
             continue;
         }
-        if moved_clip_chord(ctx, e) {
+        // An equation being edited types the clipboard's text on any Paste event, whatever its chord is bound to: the
+        // keymap's paste commands are the body's.
+        let equation_paste = app.session.math.is_some() && matches!(e, EditorInput::Edit(EditCommand::Paste));
+        if !equation_paste && moved_clip_chord(ctx, e) {
             continue;
         }
         if drop_refused_replacement(app, e, &mut batch) || equation_input(app, ctx, pass, e, &mut batch) {
