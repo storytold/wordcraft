@@ -240,6 +240,67 @@ pub fn check(crates: &[Crate]) -> Vec<Violation> {
     out
 }
 
+/// Catch new facade features and aliases after a craft-libs repin (#9650). The
+/// manifest checks above still give a more specific diagnostic for known features.
+pub fn check_craft_trees(crates: &[Crate], tree: impl Fn(&str) -> Result<String, String>) -> Result<Vec<Violation>, String> {
+    let mut violations = Vec::new();
+    for c in crates {
+        let Some(layer) = classify(&c.name).and_then(Class::layer) else { continue };
+        if layer >= UI_MIN_LAYER || !c.deps.iter().any(|d| d.name == "craft") {
+            continue;
+        }
+        let resolved = tree(&c.name)?;
+        if let Some(ui) = craft_ui_dependency(&resolved).map_err(|e| format!("{}: {e}", c.name))? {
+            violations.push(Violation::UiBelowL6 { krate: c.name.clone(), dep: format!("{ui} via craft"), layer });
+        }
+    }
+    Ok(violations)
+}
+
+/// Walk only the direct `craft` dependency's subtree. Cargo prints a shared
+/// subtree once and marks later references with (*), so index the edges first.
+/// Keep version, source and enabled features in the key to distinguish builds.
+fn craft_ui_dependency(tree: &str) -> Result<Option<&str>, String> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut path = Vec::new();
+    let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut pending = Vec::new();
+    for line in tree.lines() {
+        let (depth, package) = line.split_once(' ').ok_or("cargo tree: missing package")?;
+        let depth = depth.parse::<usize>().map_err(|_| "cargo tree: invalid depth")?;
+        if depth > path.len() {
+            return Err("cargo tree: missing parent".into());
+        }
+        let package = package.strip_suffix(" (*)").unwrap_or(package);
+        path.truncate(depth);
+        if let Some(&parent) = path.last() {
+            edges.entry(parent).or_default().push(package);
+        }
+        if depth == 1 && package.starts_with("craft ") {
+            pending.push(package);
+        }
+        path.push(package);
+    }
+    if pending.is_empty() {
+        return Err("cargo tree: missing direct craft dependency".into());
+    }
+    let mut seen = HashSet::new();
+    while let Some(package) = pending.pop() {
+        if !seen.insert(package) {
+            continue;
+        }
+        let name = package.split_whitespace().next().ok_or("cargo tree: empty package")?;
+        if is_ui_crate(name) {
+            return Ok(Some(name));
+        }
+        if let Some(children) = edges.get(package) {
+            pending.extend(children);
+        }
+    }
+    Ok(None)
+}
+
 /// Extract `dep/feature` and `dep?/feature` activations from a package's `[features]` map (#9648).
 fn feature_table_dep_features(pkg: &Value) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
@@ -386,6 +447,30 @@ mod tests {
         assert!(matches!(&v[..], [Violation::UiBelowL6 { dep, .. }] if dep == "craft[ui-app]"), "{v:?}");
         assert!(check(&[c_feat("wordcraft-mcp", "craft", &["automation", "control", "settings"])]).is_empty());
         assert!(check(&[c_feat("wordcraft-ui-egui", "craft", &["ui", "window"])]).is_empty());
+    }
+
+    #[test]
+    fn resolved_craft_features_catch_new_ui_aliases_below_l6() {
+        let crates =
+            [c_feat("wordcraft-mcp", "craft", &["new-alias"]), c_feat("wordcraft-ui-egui", "craft", &["new-alias"]), c("wordcraft-doc", &[])];
+        let violations = check_craft_trees(&crates, |name| {
+            assert_eq!(name, "wordcraft-mcp");
+            Ok("0 wordcraft-mcp v1 []\n1 common v1 [picker]\n2 rfd v1 []\n1 craft v1 [new-alias]\n2 common v1 [picker] (*)".into())
+        })
+        .unwrap();
+        assert!(matches!(&violations[..], [Violation::UiBelowL6 { layer: 5, dep, .. }] if dep.contains("rfd")));
+    }
+
+    #[test]
+    fn resolved_craft_features_do_not_inherit_a_siblings_ui() {
+        let tree = "0 wordcraft-mcp v1 []\n1 common v1 [picker]\n2 rfd v1 []\n1 craft v1 [control]\n2 common v1 []";
+        assert_eq!(craft_ui_dependency(tree).unwrap(), None);
+    }
+
+    #[test]
+    fn incomplete_craft_tree_cannot_pass_the_layer_check() {
+        assert!(craft_ui_dependency("0 wordcraft-mcp v1 []").is_err());
+        assert!(craft_ui_dependency("0 wordcraft-mcp v1 []\n1 craft v1 []\n3 egui v1 []").is_err());
     }
 
     #[test]
