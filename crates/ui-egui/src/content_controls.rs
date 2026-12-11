@@ -15,6 +15,7 @@ use craft::ui::menu::Menu;
 use craft::ui::pickers::{Calendar, CalendarView, DatePrecision, PickedDate};
 use craft::ui::popover::Popover;
 use craft::ui::primitives::{PaintShape, StrokeWidth, TextRun};
+use craft::ui::runtime::commands::FireSource;
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::style::{ComponentStyle, Flags, StyleColor, StyleCx, TypeRole};
 use egui::{CornerRadius, Rect, Response, Ui, Vec2, pos2, vec2};
@@ -216,8 +217,12 @@ impl Component for ContentControls<'_> {
 
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
         self.button_at = self.button.map(|last| button_rect(last, cx.style));
-        for i in 0..self.checks.len() {
-            if cx.part_if_declared(CHECK.at(i as u64)).is_some_and(|r| clicked(&r.press.phase)) {
+        for (i, target) in self.checks.iter().enumerate() {
+            let part = CHECK.at(i as u64);
+            let primary_click = cx.part_if_declared(part).is_some_and(|r| clicked(&r.press.phase));
+            let access_click =
+                target.radio.as_ref().is_some_and(|radio| !radio.locked) && matches!(cx.part_activated(part), Some(FireSource::Access));
+            if primary_click || access_click {
                 self.toggled = Some(i);
             }
         }
@@ -572,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_an_imported_radio_selects_only_that_choice() {
+    fn pointer_and_accesskit_clicks_select_an_imported_radio_through_one_undo_step() {
         let input = br#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
             xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:form="urn:oasis:names:tc:opendocument:xmlns:form:1.0"
             xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
@@ -587,16 +592,45 @@ mod tests {
         let mut h = harness(app);
         focus_page(&mut h);
         let north = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "North").rect().center();
-        let south = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "South");
-        assert_eq!(south.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+        let check = |h: &egui_kittest::Harness<'static, WordApp>, selected: &str| {
+            let node = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, selected);
+            assert_eq!(node.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+            let ranges = h.state().session.doc.control_ranges(wordcraft_doc::StoryRef::Body);
+            let checked: Vec<_> = ranges.iter().filter(|r| matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. })).collect();
+            assert_eq!(checked.len(), 1);
+            assert_eq!(checked[0].control.title, selected);
+        };
+        check(&h, "South");
+        let depth = h.state().session.undo_depth();
+
+        h.event(egui::Event::PointerMoved(north));
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: north, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+            h.step();
+        }
+        check(&h, "South");
+        assert_eq!(h.state().session.undo_depth(), depth);
+        h.key_press(egui::Key::Escape);
+        crate::test_harness::frames(&mut h, 2);
+
         click_at(&mut h, north);
-        let north = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "North");
-        assert_eq!(north.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
-        let ranges = h.state().session.doc.control_ranges(wordcraft_doc::StoryRef::Body);
-        let selected = ranges.iter().find(|r| matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. })).unwrap();
-        assert_eq!(selected.control.title, "North");
-        assert_eq!(ranges.iter().filter(|r| matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. })).count(), 1);
+        check(&h, "North");
         assert!(page_focused(&h));
+        assert_eq!(h.state().session.undo_depth(), depth + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        check(&h, "South");
+
+        focus_font_size(&mut h);
+        h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "North").click_accesskit();
+        crate::test_harness::frames(&mut h, 3);
+        check(&h, "North");
+        assert!(page_focused(&h));
+        assert_eq!(h.state().session.undo_depth(), depth + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        check(&h, "South");
     }
 
     /// Verifies that a real key reaches the document after the control's popup closes.

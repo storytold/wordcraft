@@ -18097,11 +18097,16 @@ fn a_checked_save_writes_only_over_the_file_it_expects() {
 
 /// Original packaged ODT: two forms use the same radio group name beside a normal checkbox.
 fn odt_radio_fixture() -> Vec<u8> {
+    odt_radio_fixture_with_prefix("")
+}
+
+fn odt_radio_fixture_with_prefix(prefix: &str) -> Vec<u8> {
     let mut forms = String::new();
     let mut anchors = String::new();
     for (form, choices) in [("A", [("North", true, false), ("South", false, true)]), ("B", [("East", true, true), ("West", false, false)])] {
         forms.push_str(&format!(r#"<form:form form:name="{form}">"#));
         for (label, default, current) in choices {
+            let label = format!("{prefix}{label}");
             forms.push_str(&format!(
                 r#"<form:radio form:id="{label}" form:name="Direction" form:label="{label}" form:selected="{default}" form:current-selected="{current}"/>"#
             ));
@@ -18175,6 +18180,124 @@ fn odt_radio_choices_keep_current_default_and_form_scope_through_edits_and_reope
 
     let edited = crate::io::save_bytes("directions.odt", &s.doc).unwrap();
     check(&crate::io::open_bytes("directions.odt", &edited).unwrap(), false);
+}
+
+fn clipboard_radio(doc: &wordcraft_doc::Document, label: &str) -> (u32, bool, bool) {
+    let range = doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.title == label).unwrap();
+    let radio = range.control.radio_state().unwrap();
+    assert_eq!(radio.group, "Direction");
+    let checked = matches!(range.control.kind, wordcraft_doc::ControlKind::CheckBox { checked: true, .. });
+    (radio.form, radio.default_selected, checked)
+}
+
+#[test]
+fn pasting_radios_keeps_copied_forms_separate_from_destination_forms() {
+    let open = |prefix| crate::io::open_bytes("directions.odt", &odt_radio_fixture_with_prefix(prefix)).unwrap();
+    for (command, args) in [
+        ("edit.paste", json!({})),
+        ("edit.pasteMerge", json!({})),
+        ("edit.pasteNestedTable", json!({})),
+        ("edit.pasteSpecial", json!({"as": "formatted"})),
+        ("edit.pasteClipboardItem", json!({"index": 1})),
+    ] {
+        let mut s = Session::new(open("Copied"));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "edit.copy", json!({}));
+        s.add_document(open(""));
+        if command == "edit.pasteClipboardItem" {
+            // A newer copy from the destination must not replace the history item's origin.
+            let end = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+            select(&mut s, (0, 0), (0, end));
+            run(&mut s, "edit.copy", json!({}));
+        }
+        run(&mut s, "caret.docEnd", json!({}));
+        let original = s.doc.clone();
+        run(&mut s, command, args);
+
+        let ordinary: Vec<_> = s.doc.control_ranges(StoryRef::Body).into_iter().filter(|r| r.control.title == "Ordinary").collect();
+        assert_eq!(ordinary.len(), 2, "{command}");
+        assert!(
+            ordinary
+                .iter()
+                .all(|r| r.control.radio_state().is_none() && matches!(r.control.kind, wordcraft_doc::ControlKind::CheckBox { checked: true, .. })),
+            "{command}"
+        );
+
+        let south = clipboard_radio(&s.doc, "South");
+        let east = clipboard_radio(&s.doc, "East");
+        let north = clipboard_radio(&s.doc, "CopiedNorth");
+        let west = clipboard_radio(&s.doc, "CopiedWest");
+        assert_eq!((north.1, north.2, west.1, west.2), (true, false, false, false), "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "CopiedSouth"), (north.0, false, true), "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "CopiedEast"), (west.0, true, true), "{command}");
+        let forms = std::collections::BTreeSet::from([south.0, east.0, north.0, west.0]);
+        assert_eq!(forms.len(), 4, "{command}");
+
+        let at = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.title == "CopiedNorth").unwrap().content_start();
+        let pasted = s.doc.clone();
+        run(&mut s, "developer.toggleCheckBox", json!({"at": at}));
+        assert!(!clipboard_radio(&s.doc, "CopiedSouth").2, "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "South"), south, "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "East"), east, "{command}");
+        assert!(clipboard_radio(&s.doc, "CopiedEast").2, "{command}");
+
+        let saved = crate::io::save_bytes("directions.odt", &s.doc).unwrap();
+        let reopened = crate::io::open_bytes("directions.odt", &saved).unwrap();
+        let north = clipboard_radio(&reopened, "CopiedNorth");
+        assert_eq!((north.1, north.2), (true, true), "{command}");
+        assert_eq!(clipboard_radio(&reopened, "CopiedSouth"), (north.0, false, false), "{command}");
+        let dest_south = clipboard_radio(&reopened, "South");
+        assert_ne!(dest_south.0, north.0, "{command}");
+        assert!(dest_south.2, "{command}");
+        assert!(clipboard_radio(&reopened, "CopiedEast").2, "{command}");
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, pasted, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, original, "{command}");
+    }
+}
+
+#[test]
+fn paste_all_gives_each_copied_radio_form_its_own_destination_identity() {
+    let open = |prefix| crate::io::open_bytes("directions.odt", &odt_radio_fixture_with_prefix(prefix)).unwrap();
+    let mut s = Session::new(open("First"));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    s.add_document(open("Second"));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    s.add_document(open(""));
+    run(&mut s, "caret.docEnd", json!({}));
+    let original = s.doc.clone();
+    run(&mut s, "edit.pasteAllClipboard", json!({}));
+    let forms = ["", "First", "Second"].map(|prefix| {
+        let north = clipboard_radio(&s.doc, &format!("{prefix}North"));
+        let south = clipboard_radio(&s.doc, &format!("{prefix}South"));
+        assert_eq!(north.0, south.0);
+        north.0
+    });
+    assert_eq!(std::collections::BTreeSet::from(forms).len(), 3);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, original);
+}
+
+#[test]
+fn copying_or_moving_a_radio_within_its_document_preserves_its_form() {
+    for (command, count) in [("edit.copy", 2), ("edit.cut", 1)] {
+        let mut s = Session::new(crate::io::open_bytes("directions.odt", &odt_radio_fixture()).unwrap());
+        let form = clipboard_radio(&s.doc, "North").0;
+        let end = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+        select(&mut s, (0, 0), (0, end));
+        run(&mut s, command, json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.paste", json!({}));
+        let choices = s.doc.control_ranges(StoryRef::Body);
+        let north: Vec<_> = choices.iter().filter(|r| r.control.title == "North").collect();
+        assert_eq!(north.len(), count, "{command}");
+        assert!(north.iter().all(|r| r.control.radio_state().unwrap().form == form), "{command}");
+        assert_eq!(clipboard_radio(&s.doc, "South"), (form, false, true), "{command}");
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

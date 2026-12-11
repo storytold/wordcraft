@@ -225,7 +225,7 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
 ///
 /// The copy goes on the clipboard whole or not at all: a copy whose HTML or RTF cannot be made
 /// is refused, and the clipboard keeps what it held.
-pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResult {
+pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String) -> CmdResult {
     let mut d = f.to_document();
     d.styles = s.doc.styles.clone();
     if d.media.is_empty() {
@@ -248,6 +248,7 @@ pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResu
     }
     // The copy is on the clipboard now: its text, its fragment and its HTML and RTF flavours,
     // all at once.
+    f.record_radio_origin(s.document_id());
     s.clipboard_text = text;
     s.clipboard = Some(f);
     s.clipboard_styles = Some(d.styles);
@@ -479,8 +480,9 @@ fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
 fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
     let all: Vec<Fragment> = s.clip_history.items.iter().rev().map(|x| x.fragment.clone()).collect();
     let multiple = all.len() > 1;
-    for f in all {
+    for mut f in all {
         if multiple {
+            f.remap_clipboard_radio_forms(&s.doc, s.document_id())?;
             // Insert each item at the end of the last one. Cell paste can overwrite a
             // previous item or insert rows ahead of it.
             super::paste::insert_as_is(s, f)?;
