@@ -146,7 +146,7 @@ Navigation search reliability (#4891): result snippets and their selectable rang
 | 27 | **View windows**: Switch Windows, Arrange All, View Side by Side and Synchronous Scrolling work across the native windows, one per open document or New Window (#322). Left: Split is a placeholder; Wayland doesn't let apps place windows | | [parity-checklist.md](parity-checklist.md) (View 29/29 ids) | Comparing documents | 2–4 | [ui-parity.md](ui-parity.md) |
 | 26 | **Minor formats**: saving MHT, Works/WordPerfect | | Word XML Document (Flat OPC) opens and saves, Word 2003 XML opens (#548) and saves (#1081, not yet checked in Word); MHT opens and documents' `w:altChunk` content is brought in | Rare | 12–23 | [file-format-parity.md](file-format-parity.md) |
 | 28 | **Dictate** | | `tools.dictate` missing | Dictation users | 8–15 + owner (speech model) | [hardware-parity.md](hardware-parity.md) |
-| 29 | **Equations**: ink equations | | #191 notes; long display equations wrap at operators (#326); typed `\int`, `\sum`… + Space wait for their limits, and `\int_0^1` corrects on `_`, as observed in Word for Windows on #4938 (#4917); a copy holding an equation puts MathML in HTML on the clipboard (#816), and a copy of one equation alone also its MathML in the "MathML" clipboard formats Word reads first (Windows, macOS; #1297); a sentence holding an equation, copied and pasted into Word 365, keeps the equation as an equation where it stood (checked by hand, #1297; LibreOffice paste not yet checked) | Maths-heavy documents | 2–3 | [layout-parity.md](layout-parity.md) |
+| 29 | **Equations**: ink equations | | #191 notes; long display equations wrap at operators (#326); typed `\int`, `\sum`… + Space wait for their limits, and `\int_0^1` corrects on `_`, as observed in Word for Windows on #4938 (#4917); a copy holding an equation puts MathML in HTML on the clipboard (#816), and a copy of one equation alone also its MathML in the "MathML" clipboard formats Word reads first (Windows, macOS; #1297); a sentence holding an equation, copied and pasted into Word 365, keeps the equation as an equation where it stood (checked by hand, #1297); LibreOffice 26.8 Writer pastes it as linear text, as it does MathML from any program, while its formula editor's Import MathML from Clipboard turns the copy into the formula (Linux, #1297) | Maths-heavy documents | 2–3 | [layout-parity.md](layout-parity.md) |
 
 **Beta needs #1–#7** (~150–230 h with the stability and layout work they imply): they are the
 blocking gaps, and closing them lifts file formats, layout, stability and UI enough to take the
@@ -176,8 +176,8 @@ The same gaps grouped the way the parity documents are, for agents working in on
   still missing: the Paste Options button after a paste. Copy puts HTML and RTF beside the text
   on the clipboard, so other programs keep the formatting (#1523), with equations as MathML
   (#816), and a lone equation also in the MathML clipboard formats on Windows and macOS (#1297;
-  a sentence with an equation pastes into Word 365 with the equation in place; LibreOffice not
-  yet checked); RTF is written on Windows, macOS and Wayland,
+  a sentence with an equation pastes into Word 365 with the equation in place; LibreOffice
+  Writer pastes linear text, its formula editor imports the MathML); RTF is written on Windows, macOS and Wayland,
   while an X11 copy still carries text and HTML only (arboard owns the selection there); a
   copy of only pictures puts its PNG (and HTML where the host writes it) on the clipboard, while
   a copy of only shapes carries neither, so WordCraft pastes its own copy. Paste reads RTF on
@@ -236,7 +236,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-11 | trivial | #29 narrowed: a sentence holding an equation, copied from WordCraft and pasted into Word 365, keeps the equation as an equation in place (checked by hand, #1297); MathML on the clipboard is enough, no OMML needed. Ink equations remain; LibreOffice paste not yet checked |
+| 2026-12-11 | trivial | #29 narrowed: a sentence holding an equation, copied from WordCraft and pasted into Word 365, keeps the equation as an equation in place (checked by hand, #1297); MathML on the clipboard is enough, no OMML needed. In LibreOffice 26.8 a Writer paste gives linear text (Writer makes no formula from MathML on the clipboard, whatever program put it there), and Import MathML from Clipboard in a formula gives the equation. Ink equations remain |
 | 2026-11-03 | trivial | Single replacement preserves selection-limited and cleared Navigation results (#4891); replacement movement and whole-story counts unchanged |
 | 2026-11-03 | trivial | Rejected protected replacements refresh Navigation matches against the restored document (#4891); existing search scope and protection retained |
 | 2026-11-03 | trivial | Navigation result refresh integrated with current engine tests and language packs (#4891); original search behavior retained |
