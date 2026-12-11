@@ -374,11 +374,12 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook)) -> 
                 Some(e) => artistic_effect(img, e),
                 None => img,
             };
+            let border = l.border.map(|(c, w)| ([c.0, c.1, c.2, 255], w));
             if let Some(st) = &l.style {
-                img = picture_style(img, st)?;
+                img = picture_style(img, st, border.map(|(c, _)| c))?;
             }
-            if let Some((c, w)) = l.border {
-                img = frame(img, w, [c.0, c.1, c.2, 255])?;
+            if let Some((c, w)) = border {
+                img = frame(img, w, c)?;
             }
             Ok(img)
         },
@@ -552,11 +553,26 @@ fn push_open_runs(stack: &mut Vec<(u32, u32)>, x0: u32, x1: u32, ny: u32, open: 
 fn frame(img: image::DynamicImage, border: u32, color: [u8; 4]) -> Result<image::DynamicImage, CmdError> {
     let (w, h) = grown(img.width(), img.height(), border).ok_or_else(too_large)?;
     let mut out = canvas(w, h, color)?;
-    image::imageops::overlay(&mut out, &img.to_rgba8(), border as i64, border as i64);
+    // Copied, not blended: the frame goes around the picture and never shows through it (#6444).
+    image::imageops::replace(&mut out, &img.to_rgba8(), border as i64, border as i64);
     Ok(image::DynamicImage::ImageRgba8(out))
 }
 
-pub(super) fn picture_style(img: image::DynamicImage, style: &str) -> Result<image::DynamicImage, CmdError> {
+/// `p` covering `a` of its pixel (of 255) with `color` covering `b` more of it beside `p`, not
+/// under it: `color` fills what a style left clear and never shows through the picture.
+fn beside(p: image::Rgba<u8>, a: f32, color: [u8; 4], b: f32) -> image::Rgba<u8> {
+    if b <= 0.0 {
+        return p;
+    }
+    let mix = |i: usize| ((p.0[i] as f32 * a + color[i] as f32 * b) / (a + b)).round() as u8;
+    image::Rgba([mix(0), mix(1), mix(2), (a + b).round() as u8])
+}
+
+/// `img` in a picture style. `behind` is the colour of the border that goes around it next, if
+/// one does: it fills what the style cuts away (Rounded, Soft Edge) or adds around the picture
+/// (Shadow), as it did when the border was blended under the whole picture, so no gap opens
+/// between the two. The picture's own clear pixels stay as the style alone draws them (#6444).
+pub(super) fn picture_style(img: image::DynamicImage, style: &str, behind: Option<[u8; 4]>) -> Result<image::DynamicImage, CmdError> {
     let m = (img.width().max(img.height()) / 40).max(4);
     Ok(match style {
         "thickFrame" => frame(frame(img, m * 2, [255, 255, 255, 255])?, m / 2, [40, 40, 40, 255])?,
@@ -574,7 +590,13 @@ pub(super) fn picture_style(img: image::DynamicImage, style: &str) -> Result<ima
                     let inside = if r > 0.0 && dx > 0.0 && dy > 0.0 { r - (dx * dx + dy * dy).sqrt() } else { edge };
                     let k = (inside / feather).clamp(0.0, 1.0);
                     let p = rgba.get_pixel_mut(x, y);
-                    p.0[3] = (p.0[3] as f32 * k) as u8;
+                    let own = p.0[3] as f32;
+                    let a = own * k;
+                    p.0[3] = a as u8;
+                    if let Some(c) = behind {
+                        // Only what the style removed of the picture's own alpha: clear stays clear.
+                        *p = beside(*p, a, c, own * (1.0 - k));
+                    }
                 }
             }
             image::DynamicImage::ImageRgba8(rgba)
@@ -594,6 +616,13 @@ pub(super) fn picture_style(img: image::DynamicImage, style: &str) -> Result<ima
                 p.0[3] = (90.0 * k).round() as u8;
             }
             image::imageops::overlay(&mut out, &img.to_rgba8(), 0, 0);
+            if let Some(c) = behind {
+                // The margin the shadow falls on, not the picture.
+                for (_, _, p) in out.enumerate_pixels_mut().filter(|(x, y, _)| *x >= w || *y >= h) {
+                    let a = p.0[3] as f32;
+                    *p = beside(*p, a, c, 255.0 - a);
+                }
+            }
             image::DynamicImage::ImageRgba8(out)
         }
         _ => frame(img, m, [255, 255, 255, 255])?,

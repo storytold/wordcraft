@@ -1020,8 +1020,12 @@ fn widened(path: &BezPath, d: f64) -> BezPath {
 }
 
 fn draw_mark(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
-    let Draw::Mark { x, baseline, size, ch, color: mark } = it else { return };
-    let face = wordcraft_fonts::word::resolve("Source Sans 3", false, false).face;
+    let Draw::Mark { x, baseline, size, ch, color: mark, font } = it else { return };
+    // The mark's own font where it has the character (the ¶ in its paragraph mark's font, weight
+    // and slant), otherwise the fixed mark face.
+    let own = font.filter(|f| f.face.glyph_for(*ch) != 0);
+    let (synth_bold, synth_italic) = own.map_or((false, false), |f| (f.synth_bold, f.synth_italic));
+    let face = own.map_or_else(|| wordcraft_fonts::word::resolve("Source Sans 3", false, false).face, |f| f.face);
     let gid = face.glyph_for(*ch);
     let face = if gid == 0 {
         match FontDb::global().fallback_for(*ch, face.id()) {
@@ -1034,9 +1038,15 @@ fn draw_mark(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     let gid = face.glyph_for(*ch);
     let o = FontDb::global().outline(&face, gid);
     let k = *size as f64 / face.upem.max(1.0);
+    // Synthetic italic and bold as for text (see `draw_glyphs`).
+    let skew = if synth_italic { Affine::new([1.0, 0.0, -0.21, 1.0, 0.0, 0.0]) } else { Affine::IDENTITY };
     ctx.set_paint(color(fr.opts.ink(mark.unwrap_or(fr.opts.mark_color)), 0.9));
-    ctx.set_transform(fr.view * Affine::translate((*x as f64, *baseline as f64)) * Affine::scale(k));
+    ctx.set_transform(fr.view * Affine::translate((*x as f64, *baseline as f64)) * skew * Affine::scale(k));
     ctx.fill_path(&o);
+    if synth_bold {
+        ctx.set_stroke(kurbo::Stroke::new(face.upem * 0.03).with_join(kurbo::Join::Miter));
+        ctx.stroke_path(&o);
+    }
 }
 
 fn draw_mark_text(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
