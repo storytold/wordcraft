@@ -199,6 +199,30 @@ fn numbered_destination(numbering: &NumberingIndex<'_>, n: &NumRef) -> bool {
     !literal.trim().is_empty()
 }
 
+/// Read-only version of the numbering check in `shift_one`. A whole-section change must run it
+/// for every heading before mutating any of them, or a later invalid level can leave earlier
+/// headings already shifted (#10131 review).
+fn check_shift_numbering(s: &Session, path: &Path, from: u8, up: bool, numbering: &NumberingIndex<'_>, styles: &HeadingStyles) -> Result<(), CmdError> {
+    let to = if up { from.saturating_sub(1).max(1) } else { from.saturating_add(1).min(9) };
+    let source = s.doc.para(StoryRef::Body, path).ok_or_else(|| CmdError::Params(format!("no paragraph at {path:?}")))?;
+    let effective = source
+        .props
+        .numbering
+        .or_else(|| s.doc.styles.resolve_para(&source.props).numbering)
+        .filter(|n| n.num != 0);
+    let target_style = styles.get(to).map(str::to_string);
+    let target_numbering = target_style.as_deref().and_then(|id| style_numbering(s, id));
+    let shifted = effective.map(|n| shifted_list_level(n.level, up));
+    let carried = effective.and_then(|n| shifted.map(|level| NumRef { num: n.num, level }));
+    let destination = target_numbering.or(carried);
+    if effective.is_some_and(|n| numbered_destination(numbering, &n))
+        && destination.is_some_and(|n| !numbered_destination(numbering, &n))
+    {
+        return Err(CmdError::Params("the destination list level has no number".into()));
+    }
+    Ok(())
+}
+
 /// Change one heading by one level, keeping the style and numbering relationship the document
 /// already uses. This is the engine-side equivalent of the VBA `para.Range.Style = "标题 " & n`.
 fn shift_one(s: &mut Session, path: &Path, from: u8, up: bool, numbering: &NumberingIndex<'_>, styles: &HeadingStyles) -> Result<u8, CmdError> {
@@ -354,6 +378,11 @@ fn step(s: &mut Session, v: &Value, up: bool) -> CmdResult {
     // change instead of rehashing every list for every heading.
     let numbering_snapshot = (*s.doc.numbering).clone();
     let numbering = NumberingIndex::new(&numbering_snapshot);
+    // The numbering check must cover the whole section before the first write; otherwise a
+    // later heading with no visible destination level leaves the earlier ones already shifted.
+    for (p, old) in &headings {
+        check_shift_numbering(s, p, *old, up, &numbering, &styles)?;
+    }
     let mut changed = Vec::new();
     for (p, old) in headings {
         let to = shift_one(s, &p, old, up, &numbering, &styles)?;
@@ -1258,6 +1287,28 @@ mod tests {
         let err = s.run("nav.demote", &json!({"path": [4]})).unwrap_err().to_string();
         assert!(err.contains("list level"), "{err}");
         assert_eq!(texts(&s), before, "the heading must keep its visible number");
+    }
+
+    #[test]
+    fn demoting_a_section_preflights_numbering_for_every_heading() {
+        // The first heading can demote to list level 1, but the second one would need level 2,
+        // which this list does not define. The whole section must stay unchanged (#10131 review).
+        let mut s = two_sections();
+        let mut numbering = wordcraft_doc::Numbering::default();
+        let num = numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        for a in &mut numbering.abstracts {
+            a.levels.truncate(2);
+        }
+        s.doc.numbering = std::sync::Arc::new(numbering);
+        for (block, level) in [(0usize, 0u8), (2usize, 1u8)] {
+            s.doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap().props.numbering = Some(NumRef { num, level });
+        }
+        s.touch();
+        let before = levels(&s);
+
+        let err = s.run("nav.demote", &json!({"path": [0]})).unwrap_err().to_string();
+        assert!(err.contains("list level"), "{err}");
+        assert_eq!(levels(&s), before, "no heading may be shifted before the whole section passes preflight");
     }
 
     #[test]
