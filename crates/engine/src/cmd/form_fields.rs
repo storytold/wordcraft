@@ -35,7 +35,7 @@ const MAX_TEXT: usize = 32_767;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("developer.formFields", "Legacy Form Fields", LOC, list)
-            .params(r#"{} → [{"pos", "kind": "text|checkBox|dropDown", "name", "value", "entries"?, "maxLength"?, "enabled"}] (every legacy form field, in document order)"#)
+            .params(r#"{} → [{"pos", "kind": "text|checkBox|dropDown", "name", "value", "entries"?, "maxLength"?, "fillable": bool (enabled, not one Word computes, and not locked where it sits)}] (every legacy form field, in document order)"#)
             .pure(),
         CommandSpec::new("developer.fillFormField", "Fill In Legacy Form Field", LOC, fill).params(
             r#"{"field"?: name (w:name), "at"?: pos (else the field at the selection), "text"?: string (a text field), "checked"?: bool (a check box; omitted, it toggles), "index"?: int | "entry"?: string (a drop-down)} → the field"#,
@@ -308,6 +308,7 @@ fn fill(s: &mut Session, v: &Value) -> CmdResult {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use wordcraft_doc::props::CharProps;
 
     pub(crate) const TEXT: &str =
@@ -365,6 +366,17 @@ pub(crate) mod tests {
         // Wrong value for the kind, or no such field.
         assert!(s.run("developer.fillFormField", &json!({"field": "Name"})).is_err());
         assert!(s.run("developer.fillFormField", &json!({"field": "Nobody", "text": "x"})).is_err());
+    }
+
+    #[test]
+    fn the_list_gives_the_keys_its_params_document() {
+        let spec = specs().into_iter().find(|c| c.id == "developer.formFields").unwrap();
+        let (_, out) = spec.params.split_once('→').unwrap();
+        // The quoted words after the arrow, less the `"text|checkBox|dropDown"` value.
+        let documented: BTreeSet<&str> = out.split('"').skip(1).step_by(2).filter(|k| !k.contains('|')).collect();
+        let all = form_session().run("developer.formFields", &json!({})).unwrap();
+        let given: BTreeSet<&str> = all.as_array().unwrap().iter().flat_map(|f| f.as_object().unwrap().keys().map(String::as_str)).collect();
+        assert_eq!(documented, given);
     }
 
     #[test]
