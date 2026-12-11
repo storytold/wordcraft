@@ -179,6 +179,7 @@ impl Session {
             math_normal_text: _,
             // The save password, like the file path: not an edit to the document.
             password: _,
+            password_rev: _,
             #[cfg(not(target_arch = "wasm32"))]
                 recovery: _,
             #[cfg(not(target_arch = "wasm32"))]

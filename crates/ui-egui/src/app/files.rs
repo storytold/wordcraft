@@ -4,6 +4,8 @@ use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
 use craft::ui::dialog::{DialogId, DialogResult, HostedUnsavedChangesDialog, UnsavedChangesDialog};
 use craft::ui::shell::embed::CloseDecision;
 
+use crate::{SaveState, save_state};
+
 use super::{AutoSaveBlock, PromptSave, Session, Value, WordApp, file_dialogs, i18n, json, keeps_everything, panes, printing};
 
 /// The close operation in progress: the unsaved-changes guard, the command it holds back and the
@@ -432,17 +434,29 @@ impl WordApp {
             let Some(i) = self.saves_in_flight.iter().position(|s| s.ticket == ticket) else { continue };
             let mut save = self.saves_in_flight.swap_remove(i);
             let current = self.session.document_id();
-            // A save that never reached its destination leaves no stamp of it, when the document is as
-            // the save left it (an edit since keeps its own marks and stays unsaved).
+            // What a later save of this document has, when one of it wrote the file or is still
+            // unanswered: a failure of this one leaves that save's marks alone (#8349 review).
+            let covered: Vec<SaveState> = self
+                .saves_in_flight
+                .iter()
+                .filter(|s| s.marked_saved && s.document == save.document)
+                .map(|s| s.rev)
+                .chain(save.written_rev)
+                .collect();
+            // A save that never reached its destination leaves no stamp of it, when the text is as
+            // the save left it (an edit since keeps its own marks and stays unsaved). A password set
+            // since is no edit to the text: the stamps go back, and the document stays unsaved.
             let mut undone = false;
+            let now = save_state(&self.session);
             if !matches!(picked, Picked::Paths(_) | Picked::Saved { .. } | Picked::Downloaded(_))
                 && save.document == current
-                && save.rev == self.session.rev()
+                && save.rev.0 == now.0
+                && (save.rev == now || !covered.contains(&now))
                 && let Some(undo) = save.undo_stamp.take()
             {
                 undo(&mut self.session);
                 // Text typed in Markdown Source since sets `dirty` without a new revision: it isn't saved.
-                self.session.dirty = save.dirty_before || source_pending(&self.session);
+                self.session.dirty = save.dirty_before || source_pending(&self.session) || save.rev != now;
                 undone = true;
             }
             // A download the browser accepted is a finished save too: the page holds no file of it.
@@ -462,7 +476,7 @@ impl WordApp {
                     // Only then: a change made since that leaves the revision alone (Markdown Source text) isn't in it.
                     if save.after_failed {
                         self.on_document(save.document, |s| {
-                            if s.rev() == save.rev && !source_pending(s) {
+                            if save_state(s) == save.rev && !source_pending(s) {
                                 s.dirty = false;
                             }
                         });
@@ -483,16 +497,9 @@ impl WordApp {
             } else if save.marked_saved {
                 // Text edited since this save is a later save's to settle, when one of it wrote the
                 // file or is still unanswered: this failure leaves its `dirty` as it is (#8349 review).
-                let covered: Vec<u64> = self
-                    .saves_in_flight
-                    .iter()
-                    .filter(|s| s.marked_saved && s.document == save.document)
-                    .map(|s| s.rev)
-                    .chain(save.written_rev)
-                    .collect();
                 if save.document == current {
                     // The undone stamp already put `dirty` back as it was before the save (a clean document stays clean).
-                    if !undone && !covered.contains(&self.session.rev()) {
+                    if !undone && !covered.contains(&now) {
                         self.session.dirty = true;
                     }
                 } else {
@@ -500,9 +507,9 @@ impl WordApp {
                     // was before the save when nothing changed since (a later save that wrote the same
                     // text cleared `dirty_before`).
                     let _ = self.session.with_document(save.document, |s| {
-                        if s.rev() == save.rev {
+                        if save_state(s) == save.rev {
                             s.dirty = save.dirty_before || source_pending(s);
-                        } else if !covered.contains(&s.rev()) {
+                        } else if !covered.contains(&save_state(s)) {
                             s.dirty = true;
                         }
                     });
@@ -535,7 +542,7 @@ impl WordApp {
             let result = match picked {
                 // Only when nothing changed since and no later save of it is still unconfirmed.
                 Picked::Paths(_) | Picked::Saved { .. } | Picked::Downloaded(_)
-                    if !self.session.dirty && self.session.rev() == save.rev && !self.save_unconfirmed() =>
+                    if !self.session.dirty && save_state(&self.session) == save.rev && !self.save_unconfirmed() =>
                 {
                     let step = self.with_guard(|g| g.saved());
                     self.drive_guard(step, None)

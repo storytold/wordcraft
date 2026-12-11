@@ -308,10 +308,9 @@ impl WordApp {
             // A Save while an earlier one of the same text is still unanswered finds the document
             // marked saved by that one: if both fail, it is as unsaved as before the first.
             let dirty_before = self.session.dirty
-                || self
-                    .saves_in_flight
-                    .iter()
-                    .any(|s| s.marked_saved && s.document == self.session.document_id() && s.rev == self.session.rev() && s.dirty_before);
+                || self.saves_in_flight.iter().any(|s| {
+                    s.marked_saved && s.document == self.session.document_id() && s.rev == crate::save_state(&self.session) && s.dirty_before
+                });
             let before_stamp = (
                 self.session.doc.settings.zoom,
                 self.session.doc.core.last_modified_by.clone(),
@@ -375,7 +374,7 @@ impl WordApp {
             // The browser's picker writes the file later (#1315): until it says how that went
             // (`settle_saves` reads the ticket), the document's save isn't confirmed.
             let document = self.session.document_id();
-            let rev = self.session.rev();
+            let rev = crate::save_state(&self.session);
             let pending = ticket.0;
             self.saves_in_flight.push(SaveInFlight {
                 ticket,

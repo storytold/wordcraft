@@ -3133,6 +3133,24 @@ fn web_password_set_during_a_save_stays_unsaved() {
     assert!(a.document_unsaved());
 }
 
+/// A Save that fails after a password was set puts back what it stamped (the modified time,
+/// author and revision count), since the text is as it left it; the document stays unsaved, as
+/// the password is in no file (#8349 review).
+#[test]
+fn web_failed_save_with_a_password_set_since_puts_its_stamps_back() {
+    let (mut a, saves) = web_picker_app();
+    let before = (a.session.doc.core.revision, a.session.doc.core.modified.clone(), a.session.doc.core.last_modified_by.clone());
+    a.execute("file.save", json!({})).unwrap();
+    assert_ne!(a.session.doc.core.revision, before.0, "the save stamped the document");
+    a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+    saves.finish(saves.last(), Ended::Failed("the disk is full".into()));
+    a.settle_saves();
+    let after = (a.session.doc.core.revision, a.session.doc.core.modified.clone(), a.session.doc.core.last_modified_by.clone());
+    assert_eq!(after, before, "the failed save left no stamp");
+    assert!(a.session.dirty, "the password is in no file");
+    assert!(a.document_unsaved());
+}
+
 /// Two Saves of the same text with a password set around them, one writing the file and the
 /// other failing: the file written lacks the password either way, so the document stays
 /// unsaved, whichever answer comes first (#8349 review). With the password set between the
