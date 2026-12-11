@@ -16,8 +16,15 @@ param of the paste commands).
 The clipboard of craft-libs (the pinned `craft-platform`) writes and reads only the flavours it
 lists (text, HTML, RTF, MathML, pictures, SVG, PDF), so on the desktop system clipboards the
 fragment is not carried yet: another window pastes the HTML, RTF or text as before. It works on
-any clipboard that keeps custom flavours (the in-memory clipboard of the tests). Carrying it on
-Windows (a registered format), macOS, X11 and Wayland is a craft-libs change.
+any clipboard that keeps custom flavours (the in-memory clipboard of the tests).
+
+The transport depends on the craft-libs custom-format change
+(`SystemClipboard::custom_format(mime, windows_name)`). Once the craft-libs rev is bumped, the app
+registers `.custom_format("application/x-wordcraft-fragment", "WordCraft Fragment")` where it builds
+its `SystemClipboard` (`apps/wordcraft/src/main.rs`, marked `TODO(craft-libs custom formats)`), and
+the fragment travels on Windows (a registered format), macOS and Wayland. On X11 it can be read but
+not written: arboard owns the selection, so a copy made on X11 offers the HTML, RTF and text only.
+A Windows block may be read back with trailing NUL bytes; `native_clip::decode` trims them.
 
 ## Payload
 

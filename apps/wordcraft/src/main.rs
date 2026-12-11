@@ -908,6 +908,9 @@ fn main() -> eframe::Result {
         let mut spec = InstallSpec::new(shell, Arc::new(SystemWindows))
             .app_id(wordcraft_ui_egui::os_window::app_id())
             .system(SystemReader::start(wake))
+            // TODO(craft-libs custom formats): with the craft-libs rev bump, chain
+            // `.custom_format("application/x-wordcraft-fragment", "WordCraft Fragment")` here so the
+            // WordCraft Fragment travels on the system clipboard.
             .clipboard(Clipboard::new(SystemClipboard::new().decoder(decode_png)))
             .placement(placement);
         // The runtime and eframe must agree on the root.

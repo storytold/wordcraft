@@ -188,6 +188,8 @@ pub fn looks_native(json: &str) -> bool {
 /// A payload's text and document, its pictures restored and its runs repaired; `None` for
 /// anything that isn't a payload we can read.
 pub fn decode(json: &str) -> Option<Decoded> {
+    // A Windows clipboard block may come back padded with NUL bytes.
+    let json = json.trim_end_matches('\0');
     if !looks_native(json) {
         return None;
     }
@@ -207,6 +209,7 @@ pub fn decode(json: &str) -> Option<Decoded> {
 /// different builds hashing alike or not only decides whether the copy is pasted as this window's
 /// own or adopted as another's, and both give the same document.
 pub fn id(json: &str) -> u64 {
+    let json = json.trim_end_matches('\0');
     let mut h = std::collections::hash_map::DefaultHasher::new();
     json.hash(&mut h);
     // 0 means "no copy" in the session.
@@ -491,6 +494,15 @@ mod tests {
             "{\"format\":\"wordcraft-fragment\",\"version\":1,\"doc\":{},\"media\":{\"x\":\"!!!\"}}",
             deep.as_str(),
         ];
+        // A valid payload followed by NUL bytes (a Windows block's padding) still reads.
+        let mut a = source();
+        let good = select_all_and_copy(&mut a)["wordcraft"].as_str().unwrap().to_string();
+        let padded = format!("{good}\0\0\0");
+        assert!(decode(&padded).is_some());
+        assert_eq!(id(&padded), id(&good));
+        let mut b = Session::new(Document::new());
+        b.run("edit.paste", &json!({"text": a.clipboard_text, "wordcraft": padded})).unwrap();
+        assert_eq!(b.doc.body.len(), a.doc.body.len());
         for j in junk {
             let mut b = Session::new(Document::new());
             let _ = b.run("edit.paste", &json!({"text": "abc", "wordcraft": j}));
