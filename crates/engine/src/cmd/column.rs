@@ -246,7 +246,8 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     }
     let text = rows.join("\n");
     let media = s.doc.media_of_blocks(&blocks);
-    let f = Fragment::new(blocks, parts, media);
+    // The boxes the rows' boxes link to are marked, so a cut box pasted back keeps its link (#10051).
+    let f = s.doc.with_link_marks(Fragment::new(blocks, parts, media));
     super::edit::copy_result(s, f, text)
 }
 

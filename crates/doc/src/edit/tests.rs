@@ -664,6 +664,24 @@ fn cut_box_does_not_relink_to_a_new_box_with_its_targets_id() {
     assert_eq!(back.text_box_chains()[0].last(), Some(&b));
 }
 
+/// #10051 review: the cut box pasted into B's own story would show its anchor in B's text,
+/// which its chain hides, so it stands alone; pasted in the body it links to B.
+#[test]
+fn cut_box_pasted_into_its_target_stands_alone() {
+    let mut d = doc(&["one", "two", "end"]);
+    let a = text_box(&mut d, &Pos::body(0, 3), "Flows on");
+    let b = text_box(&mut d, &Pos::body(1, 3), "");
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    let f = d.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+    d.delete_range(&Pos::body(0, 0), &Pos::body(1, 0)).unwrap();
+    d.prune_text_boxes();
+    let mut body = d.clone();
+    body.insert_fragment_linked(&Pos::body(1, 3), &f).unwrap();
+    assert_eq!(body.text_box_chains().len(), 1, "a body paste links to B");
+    d.insert_fragment_linked(&d.start_of(StoryRef::Part(b)), &f).unwrap();
+    assert!(d.text_box_chains().is_empty(), "{:?}", d.text_box_chains());
+}
+
 /// #10051 review: a fragment without its parts, showing this document's own stories, keeps a
 /// moved box's link too.
 #[test]
