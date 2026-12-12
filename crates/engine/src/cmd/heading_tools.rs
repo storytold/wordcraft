@@ -768,14 +768,18 @@ fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bo
             continue;
         }
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
-        // A paragraph already carrying a heading style this map would write is a no-op in Apply
-        // (the `heading_target_styles` guard skips it), so preflight must not derive a *different*
-        // heading from its prefix and reject the whole map over a lock Apply never writes
-        // (#10126 round-2 review).
-        if use_map && heading_target_styles(map, &cache).contains(&paragraph_style_id(s, p)) {
+        let mapped = if use_map { map.get(&paragraph_style_id(s, p)).copied() } else { None };
+        // A paragraph already carrying a heading style this map would write is a no-op in Apply's
+        // *prefix-inferred* path (the `heading_target_styles` guard), so preflight must not derive
+        // a different heading from its prefix and reject the whole map over a lock Apply never
+        // writes. Only skip when there is no explicit row: Apply still processes explicit rows and
+        // clears their numbering override, so their lock checks must stay (#10126 round-3 review).
+        if mapped.is_none()
+            && use_map
+            && heading_target_styles(map, &cache).contains(&paragraph_style_id(s, p))
+        {
             continue;
         }
-        let mapped = if use_map { map.get(&paragraph_style_id(s, p)).copied() } else { None };
         // A style absent from the map (including an empty `map: []`) still falls through to the
         // numbering-prefix path in apply_heading_styles, so validate the derived target too.
         let derived = mapped.or_else(|| {
@@ -2046,6 +2050,24 @@ mod tests {
         assert_eq!(style(&s, 0), "Heading1", "the Normal paragraph is promoted");
         assert_eq!(style(&s, 1), "Heading1", "the existing Heading1 is left alone, not rejected");
         assert_eq!(r["newHeadings"], json!(1), "{r}");
+    }
+
+    #[test]
+    fn preflight_keeps_the_lock_check_for_an_explicit_map_row() {
+        // An explicit `Heading2 -> h2` row on a locked, outline-overridden Heading2 is NOT a no-op:
+        // Apply still clears the direct outline override, changing a protected paragraph. The
+        // destination-style skip must apply only to paragraphs without an explicit row
+        // (#10126 round-3 review).
+        let mut s = session("1.1 Scope");
+        let i = Path::top(0);
+        s.doc.para_mut(StoryRef::Body, &i).unwrap().props.style = Some("Heading2".into());
+        s.doc.para_mut(StoryRef::Body, &i).unwrap().props.outline_level = Some(0);
+        std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Heading2").unwrap().locked = true;
+        s.doc.settings.protect_formatting = true;
+        let map = json!({"map": [{"styleId": "Heading2", "target": "h2"}]});
+        let err = s.run("tools.applyHeadingStyles", &map).unwrap_err().to_string();
+        assert!(err.contains("locked"), "{err}");
+        assert_eq!(s.doc.para(StoryRef::Body, &i).unwrap().props.outline_level, Some(0), "no write");
     }
 
     #[test]
