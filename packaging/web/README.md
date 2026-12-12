@@ -7,7 +7,7 @@ static site in `wordcraft-web-<version>/`:
 |---|---|
 | `index.html` | The page. It loads everything through relative URLs. |
 | `wordcraft-web-<hash>.js` | wasm-bindgen glue (generated, ES module) |
-| `wordcraft-web-<hash>_bg.wasm` | The app, about 13 MB, or 5 MB with compression |
+| `wordcraft-web-<hash>_bg.wasm` | The app, about 71 MB, or 25 MB with gzip and 14 MB with Brotli (0.19.1) |
 | `_headers`, `.htaccess` | Sample header rules for Netlify/Cloudflare Pages and Apache |
 
 There is no server-side code. Upload the folder's contents anywhere that serves static files.
@@ -25,7 +25,7 @@ hash, so they can be cached forever. Only `index.html` needs revalidation.
   any other type, and the app then loads slowly or not at all. Serve `.js` as `text/javascript`.
   Most hosts already do both. For nginx, check that `mime.types` has `application/wasm wasm;`.
 - **Compression:** turn on gzip or Brotli for `.wasm`, `.js` and `.html`. That takes the
-  download from about 13 MB to about 5 MB. You can also precompress (`brotli -k *.wasm`) and let
+  download from about 71 MB to about 25 MB (gzip) or 14 MB (Brotli). You can also precompress (`brotli -k *.wasm`) and let
   the server send `Content-Encoding: br`.
 - **Caching:** `Cache-Control: public, max-age=31536000, immutable` on the hashed `.wasm` and
   `.js` files, and `no-cache` on `index.html`.
@@ -49,6 +49,32 @@ location /wordcraft/ {
 ```
 
 Local test: `python3 -m http.server 8765` inside the folder, then open http://localhost:8765/.
+
+## Content Security Policy
+
+WordCraft needs no CSP. If your site sends one, this is what the app needs.
+
+- **WebAssembly:** `script-src` needs `'wasm-unsafe-eval'`. Without it the browser refuses to
+  compile the app. `'unsafe-eval'` isn't needed.
+- **The shipped `index.html`** has one inline `<script type="module">` and one inline `<style>`.
+  Under `default-src 'self'` both are blocked and the page stays at "Loading WordCraft…". Allow
+  them by their SHA-256 hashes:
+
+  ```
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-<script>'; style-src 'self' 'sha256-<style>'
+  ```
+
+  The script names the hashed asset files, so its hash changes with the build. Compute both
+  hashes again after each update. Run this in the site's folder:
+
+  ```sh
+  python3 -I -c 'import re,hashlib,base64; [print(t, "sha256-" + base64.b64encode(hashlib.sha256(b.encode()).digest()).decode()) for t, b in re.findall(r"<(script|style)\b[^>]*>(.*?)</\1>", open("index.html", encoding="utf-8").read(), re.S)]'
+  ```
+
+- **[Same-document host mode](#same-document-host-mode-no-iframe)** doesn't use `index.html`.
+  With your script and styles in files of their own, no hashes are needed:
+  `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'` is enough when the app's files are
+  on the page's origin. Keep the wasm-bindgen `.js` file, `snippets/` and the `.wasm` together.
 
 ## Embedding in a page (iframe)
 
@@ -100,7 +126,13 @@ It opts in with `data-host="page"` on that canvas — the exact value `page` —
 the id the app looks up (`id="wordcraft_canvas"`).
 
 ```html
-<canvas id="wordcraft_canvas" data-host="page" style="width: 100%; height: 720px; display: block;"></canvas>
+<link rel="stylesheet" href="editor.css">
+<canvas id="wordcraft_canvas" data-host="page"></canvas>
+```
+
+```css
+/* editor.css: a file of its own, so a CSP without 'unsafe-inline' allows it */
+#wordcraft_canvas { width: 100%; height: 720px; display: block; }
 ```
 
 The page and the app then talk with DOM `CustomEvent`s on the canvas instead of `postMessage`.
