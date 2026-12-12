@@ -4257,6 +4257,26 @@ fn a_second_right_click_moves_the_open_canvas_menu() {
 
 /// A secondary release on a menu row is not a document click. The fallback that moves an already
 /// open canvas menu must exclude the row-menu overlay family, or right-clicking a row both moved
+/// A release pairs with the press BEFORE it in the same event batch, not a later press.
+/// The old reverse searches found the last press independently, so a menu-row release over the
+/// document followed by a new document press in one frame paired with the later press and could
+/// move the open menu (#10132 follow-up, finding 4897923491).
+#[test]
+fn a_secondary_release_pairs_with_the_press_before_it_in_the_same_frame() {
+    let ctx = egui::Context::default();
+    let menu_press = egui::pos2(10.0, 10.0);
+    let doc_press = egui::pos2(200.0, 200.0);
+    let release = egui::pos2(200.0, 210.0);
+    let btn = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+    };
+    // Same frame: a menu-row press, a new document press, then the release. The release must
+    // pair with `menu_press` (the nearest press preceding it), not the later `doc_press`.
+    ctx.input_mut(|i| i.events = vec![btn(menu_press, true), btn(doc_press, true), btn(release, false)]);
+    let paired = super::secondary_release_at(&ctx, None);
+    assert_eq!(paired, Some((release, menu_press)), "the release pairs with its preceding press, not a later one");
+}
+
 /// the menu and changed the selection under it (#10132 review).
 #[test]
 fn secondary_release_on_menu_row_does_not_move_the_canvas_menu() {

@@ -829,18 +829,25 @@ const SECONDARY_PRESS_MAX_AGE: f64 = 2.0;
 
 fn secondary_release_at(ctx: &egui::Context, stored_press: Option<(Pos2, f64)>) -> Option<(Pos2, Pos2)> {
     ctx.input(|i| {
-        let (release, time) = i.events.iter().rev().find_map(|event| match event {
+        // Pair the release with a press that came BEFORE it in this event batch. Searching for
+        // the last press independently can pair a release with a press that follows it in the
+        // same frame (a menu-row release over the document, then a new document press), which
+        // would let the fallback move the menu and selection (#10132 follow-up, finding
+        // 4897923491). Only when no earlier press is in the batch do we use the stored one.
+        let (release_idx, release) = i.events.iter().enumerate().rev().find_map(|(idx, event)| match event {
             egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Secondary,
                 pressed: false,
                 ..
-            } => Some((*pos, i.time)),
+            } => Some((idx, *pos)),
             _ => None,
         })?;
+        let time = i.time;
         let press = i
             .events
             .iter()
+            .take(release_idx)
             .rev()
             .find_map(|event| match event {
                 egui::Event::PointerButton {
