@@ -81,7 +81,7 @@ impl WordPages {
         };
         let (smoothing, screen_text) = (app.session.prefs.text_smoothing, crate::screen_text::current());
         let options = page_render_options(app, dim_body);
-        let doc = if let Some((_, preview, _, _)) = &app.canvas.table_preview_layout {
+        let doc = if let Some((preview, _, _)) = app.canvas.shown_preview() {
             Arc::new(preview.clone())
         } else {
             let key = (app.session.document_id(), app.session.rev());

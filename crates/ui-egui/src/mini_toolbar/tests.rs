@@ -439,6 +439,32 @@ fn the_bar_stays_put_under_an_alignment_preview() {
     assert_eq!(h.state().canvas.mini_anchor, Some(anchor), "the alignment preview must not move the toolbar");
 }
 
+/// #10591: a wide window has room for a second sheet beside the first. Hovering Grow Font
+/// must not move the button out from under the pointer when the larger text spills onto it.
+#[test]
+fn grow_font_waits_for_a_click_before_adding_a_sheet() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("layout.margins", json!({"top":36,"bottom":36,"left":36,"right":36})).unwrap();
+    a.run("layout.size", json!({"width":360,"height":360})).unwrap();
+    a.run("text.insert", json!({"text":"Delivery schedule\nMonday\nTuesday\nWednesday\nThursday\nFriday\nSaturday\nSunday"})).unwrap();
+    a.run("select.all", json!({})).unwrap();
+    a.run("format.size", json!({"size":26})).unwrap();
+    let mut h = bar_over_app(a);
+    let sheets = h.state().canvas.laid_page_rects().to_vec();
+    assert_eq!(sheets.len(), 1);
+    let grow = member(&h, "Increase Font Size").unwrap();
+    h.event(egui::Event::PointerMoved(grow.center()));
+    for _ in 0..8 {
+        crate::test_harness::frame(&mut h);
+        assert_eq!(h.state().canvas.laid_page_rects(), sheets, "the preview keeps the sheet in place");
+        assert_eq!(member(&h, "Increase Font Size"), Some(grow));
+    }
+    assert_eq!(format_state(&mut h)["size"], json!(26.0));
+    click_at(&mut h, grow.center());
+    assert_eq!(format_state(&mut h)["size"], json!(28.0));
+    assert_eq!(h.state().canvas.laid_page_rects().len(), 2, "committing the edit adds the second sheet");
+}
+
 /// While a preview is shown the page holds its scroll position, though the previewed text
 /// reflows and the caret would be scrolled into view.
 #[test]
