@@ -496,6 +496,18 @@ mod tests {
 
     use super::{WordApp, json};
 
+    #[test]
+    fn linked_tabs_follow_the_builtin_registry() {
+        use craft::ui::runtime::commands::CommandSet as _;
+        let registry = wordcraft_engine::cmd::registry();
+        for command in super::LINKED_EDIT {
+            let id = command.id();
+            assert!(registry.get(id).is_some(), "missing linked command {id}");
+            assert_eq!(super::linked_command_tab(id), super::linked_command_tab_in(id, &registry), "{id}");
+        }
+        assert_eq!(super::linked_command_tab("format.bold"), None);
+    }
+
     /// A size-field gesture is live through `apply_edits`; a fired Undo takes the gesture back first
     /// (`GestureHost::before_undo`), then undoes the step from before it. The gesture's later
     /// Commit adds no step (S-L364).
