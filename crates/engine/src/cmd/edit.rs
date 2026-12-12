@@ -862,6 +862,13 @@ fn replace_stories(s: &Session) -> Vec<StoryRef> {
 /// content in any story stops it before anything changes.
 fn replace_all(s: &mut Session, v: &Value) -> CmdResult {
     need_query(s, v)?;
+    if let Some(key) = v.as_object().and_then(|params| {
+        let known =
+            ["text", "with", "matchCase", "wholeWord", "regex", "wildcards", "special", "matchPrefix", "matchSuffix", "ignorePunct", "ignoreSpace"];
+        params.keys().find(|key| !known.contains(&key.as_str()))
+    }) {
+        return Err(CmdError::Params(format!("unknown parameter `{key}`")));
+    }
     read_opts(s, v);
     let mut found = Vec::new();
     // A protected document only lets the editable regions change: matches elsewhere (in a header,
