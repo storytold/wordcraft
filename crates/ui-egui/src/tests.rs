@@ -4900,6 +4900,50 @@ fn format_painter_double_click_drag_and_copy_paste_preserve_target_scope() {
     }
 }
 
+#[test]
+fn palette_copy_paste_formatting_applies_to_target() {
+    use craft::ui::runtime::commands::{CommandRef, FirePhase, FireSource, Fired};
+    use craft::ui::runtime::frame::FrameOutput;
+
+    let mut a = app();
+    let text = "ORIGEM formatada e DESTINO comum";
+    a.run("text.insert", json!({"text": text})).unwrap();
+    let mut source_start = a.session.sel.focus.clone();
+    source_start.off = 0;
+    let mut source_end = source_start.clone();
+    source_end.off = "ORIGEM".len();
+    a.run("caret.set", json!({"pos": source_start})).unwrap();
+    a.run("caret.set", json!({"pos": source_end, "extend": true})).unwrap();
+    for id in ["format.bold", "format.italic", "format.underline"] {
+        a.run(id, json!({})).unwrap();
+    }
+    let source = a.session.doc.para_at(&source_start).unwrap().props_of_char(0).clone();
+
+    let ctx = egui::Context::default();
+    let palette_fire = |id: &'static str| {
+        let mut out = FrameOutput::default();
+        out.fired.push(Fired::new(CommandRef::new(id), FireSource::Palette, FirePhase::Release, 0.0));
+        out
+    };
+    a.run_fired(&ctx, &palette_fire("edit.copyFormat"));
+    assert!(a.session.copied_format.is_some());
+
+    let mut target_start = source_start.clone();
+    target_start.off = text.find("DESTINO").unwrap();
+    let mut target_end = target_start.clone();
+    target_end.off += "DESTINO".len();
+    a.run("caret.set", json!({"pos": target_start})).unwrap();
+    a.run("caret.set", json!({"pos": target_end, "extend": true})).unwrap();
+    a.run_fired(&ctx, &palette_fire("edit.pasteFormat"));
+
+    let para = a.session.doc.para_at(&target_start).unwrap();
+    for off in target_start.off..target_end.off {
+        let got = para.props_of_char(off);
+        assert_eq!((&got.bold, &got.italic, &got.underline), (&source.bold, &source.italic, &source.underline));
+    }
+    assert_ne!(para.props_of_char(target_end.off).bold, source.bold);
+}
+
 /// Issue #6146: touchpad scrolling on Linux/Wayland is scaled by `touchpad_factor` in
 /// `raw_input_hook` so swiping matches the desktop's speed instead of crawling 1:1.
 /// Wheel notches scale with `ui.scrollSpeed`. Both settings persist in `ui.json` and are set on
