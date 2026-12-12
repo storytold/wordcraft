@@ -1,5 +1,5 @@
 //! Table formulas (Table Layout › Data › Formula): `=SUM(ABOVE)`, cell references and ranges
-//! (`=SUM(B2:B4)`, `=A1*2`), arithmetic, and the functions Word offers in tables. A formula field
+//! (`=SUM(B2:B4)`, `=A1*2`, `=SUM(R2C2:R4C2)`), arithmetic, and the functions Word offers in tables. A formula field
 //! is re-evaluated by Update Field (F9), so its result follows the cells it reads.
 //!
 //! Cell references count rows from 1 at the top and columns from A at the left, by grid column.
@@ -612,6 +612,10 @@ impl Parser {
                     self.leave();
                     return Ok(Expr::Call(name, args));
                 }
+                // A declared row/column address must stay an address even when it is out of bounds.
+                if row_column_parts(&name).is_some() && cell_ref(&name).is_none() {
+                    return Err(syntax(format!("`{name}` isn't a cell reference or a function")));
+                }
                 let side = match name.as_str() {
                     "ABOVE" => Some(Side::Above),
                     "LEFT" => Some(Side::Left),
@@ -643,8 +647,20 @@ impl Parser {
     }
 }
 
-/// `B4` → (row 3, column 1): the row counts from 1 and the column from A.
+/// The decimal row and column of a fully specified same-table `RnCn` operand.
+fn row_column_parts(name: &str) -> Option<(&str, &str)> {
+    let (row, col) = name.strip_prefix('R')?.split_once('C')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|ch| ch.is_ascii_digit());
+    (digits(row) && digits(col)).then_some((row, col))
+}
+
+/// `B4` and `R4C2` both refer to zero-based row 3, grid column 1.
 fn cell_ref(name: &str) -> Option<(usize, usize)> {
+    if let Some((row, col)) = row_column_parts(name) {
+        let row = row.parse::<usize>().ok()?.checked_sub(1)?;
+        let col = col.parse::<usize>().ok()?.checked_sub(1)?;
+        return (row < MAX_ROWS && col < MAX_COLS).then_some((row, col));
+    }
     let letters: String = name.chars().take_while(char::is_ascii_alphabetic).collect();
     let digits = name.get(letters.len()..)?;
     if letters.is_empty() || digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
@@ -1031,6 +1047,57 @@ mod tests {
         assert_eq!(ev(&t, 1, 0, "=SUM(A1:B1)"), Ok(50.0), "spanning cell A1:B1 is evaluated once");
         assert_eq!(ev(&t, 1, 0, "=COUNT(A1:B1)"), Ok(1.0), "spanning cell A1:B1 has count 1");
         assert_eq!(ev(&t, 1, 0, "=SUM(A1:C1)"), Ok(60.0), "spanning cell A1:B1 plus cell C1 = 60");
+        assert_eq!(ev(&t, 1, 0, "=SUM(R1C1:R1C3)"), Ok(60.0), "row/column addresses use the same grid");
+    }
+
+    #[test]
+    fn row_column_references_use_the_existing_cell_and_range_rules() {
+        let t = table(&[&["2", "3", "11"], &["5", "7", "13"], &["", "", ""]]);
+        assert_eq!(ev(&t, 2, 2, "=B1"), Ok(3.0));
+        assert_eq!(ev(&t, 2, 2, "=r1c2"), Ok(3.0));
+        assert_eq!(ev(&t, 2, 2, "=SUM(A1:B2)"), Ok(17.0));
+        assert_eq!(ev(&t, 2, 2, "=SUM(R1C1:R2C2)"), Ok(17.0));
+        assert_eq!(ev(&t, 2, 2, "=C1"), Ok(11.0));
+        assert_eq!(ev(&t, 2, 2, "=SUM(ABOVE)"), Ok(24.0));
+        for invalid in ["=R1C", "=RC2", "=R[1]C2", "=OtherTable R1C2", "=DEFINED(R0C1)", "=SUM(R1C1:R2C64)", "=R999999999999999999999C1"] {
+            assert!(ev(&t, 2, 2, invalid).is_err(), "{invalid} must remain an error");
+        }
+    }
+
+    #[test]
+    fn updating_docx_table_formulas_keeps_row_column_instructions() {
+        use serde_json::json;
+        use wordcraft_doc::{Block, Document, InlineObject, Path, Pos, StoryRef};
+
+        let mut doc = Document::from_text("After the table");
+        let grid = table(&[&["2", "3", "11", "0"], &["5", "7", "13", "0"], &["", "", "", ""]]);
+        doc.body.insert(0, std::sync::Arc::new(Block::Table(grid)));
+        let fields = [("=r1c2", "3"), ("=B1", "3"), ("=SUM(R1C1:R2C2)", "17"), ("=SUM(A1:B2)", "17")];
+        for (col, (instr, _)) in fields.iter().enumerate() {
+            let at = Pos::new(StoryRef::Body, Path(vec![0, 2, col as u32, 0]), 0);
+            let field =
+                InlineObject::Field { instr: (*instr).into(), result: "stale".into(), locked: false, dirty: true, code: false, form: String::new() };
+            doc.insert_object(&at, field, &Default::default()).unwrap();
+        }
+        let round_trip = |doc: &Document| {
+            let bytes = crate::io::save_bytes("row-column-formulas.docx", doc).unwrap();
+            crate::io::open_bytes("row-column-formulas.docx", &bytes).unwrap()
+        };
+        let mut session = crate::Session::new(round_trip(&doc));
+        let assert_fields = |doc: &Document, updated: bool| {
+            let table = doc.table(StoryRef::Body, &Path::top(0)).unwrap();
+            for (cell, (expected_instr, expected_value)) in table.rows[2].cells.iter().zip(fields) {
+                let p = cell.blocks[0].as_para().unwrap();
+                let [InlineObject::Field { instr, result, dirty, .. }] = p.objects.as_slice() else { panic!("expected a formula field") };
+                assert_eq!(instr, expected_instr);
+                assert_eq!(result, if updated { expected_value } else { "stale" });
+                assert!(!updated || !dirty);
+            }
+        };
+        assert_fields(&session.doc, false);
+        session.run("references.updateFields", &json!({"all": true})).unwrap();
+        assert_fields(&session.doc, true);
+        assert_fields(&round_trip(&session.doc), true);
     }
 
     #[test]
