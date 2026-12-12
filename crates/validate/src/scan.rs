@@ -4127,16 +4127,22 @@ fn deliberately_expand_ignorable_entities(raw: &[u8], decls: &BTreeMap<String, S
             "apos" => out.push('\''),
             "quot" => out.push('"'),
             _ => {
-                let expansion = if let Some(number) = name.strip_prefix('#') {
+                if let Some(number) = name.strip_prefix('#') {
                     let code = match number.strip_prefix(['x', 'X']) {
                         Some(hex) => u32::from_str_radix(hex, 16).ok()?,
                         None => number.parse().ok()?,
                     };
-                    char::from_u32(code)?.to_string()
+                    out.push(char::from_u32(code)?);
                 } else {
-                    decls.get(name).filter(|text| text.find(['&', '<']).is_none())?.clone()
-                };
-                out.push_str(&expansion);
+                    let replacement = decls.get(name).filter(|text| text.find(['&', '<']).is_none())?;
+                    // Test the bound against the borrowed replacement before
+                    // copying it: a large replacement is never appended only
+                    // to be rejected by the length check below.
+                    if out.len() > 8192usize.saturating_sub(replacement.len()) {
+                        return None;
+                    }
+                    out.push_str(replacement);
+                }
             }
         }
         if out.len() > 8192 {
@@ -5939,6 +5945,22 @@ mod tests {
         branch_zero_pair[len as usize - 1].1 = 1;
         assert!(paths_conflict(&a, &branch_zero_pair), "branch 0 in either occurrence does not excuse a collision");
         assert!(start.elapsed() < std::time::Duration::from_secs(1), "deep path comparison took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn deliberately_expand_ignorable_entities_bounds_entity_expansion() {
+        let mut decls = BTreeMap::new();
+        decls.insert("big".to_string(), "x".repeat(9000));
+        decls.insert("small".to_string(), "begin".to_string());
+        // A replacement past the 8 KiB output bound yields no value.
+        assert_eq!(deliberately_expand_ignorable_entities(b"&big;", &decls), None);
+        // A short replacement is delivered verbatim, as are predefined and
+        // character references.
+        assert_eq!(deliberately_expand_ignorable_entities(b"&small;", &decls).as_deref(), Some("begin"));
+        assert_eq!(deliberately_expand_ignorable_entities(b"a&amp;b&#33;", &decls).as_deref(), Some("a&b!"));
+        // A replacement containing markup is not plain text and yields no value.
+        decls.insert("markup".to_string(), "<w:p/>".to_string());
+        assert_eq!(deliberately_expand_ignorable_entities(b"&markup;", &decls), None);
     }
 
     #[test]
