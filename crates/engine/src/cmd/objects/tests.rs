@@ -389,10 +389,7 @@ fn copying_a_lone_heading_object_into_text_keeps_the_destination_paragraph() {
     assert_eq!(dest.text.matches(wordcraft_doc::para::OBJ).count(), 1, "the copy is inline in the destination");
     assert_eq!(body_text(&s), "▣\ntarget▣");
     // The standalone source heading is untouched.
-    assert_eq!(
-        s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style.as_deref(),
-        Some("Heading2")
-    );
+    assert_eq!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style.as_deref(), Some("Heading2"));
 }
 
 /// Ctrl+drag of an inline picture into the text: a copy lands there, inline and selected; the

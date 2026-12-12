@@ -496,11 +496,8 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
         }
         // Allocate against the live destination: each abstract pushed above is already in it.
         // Saturating at max+1 would reuse an existing u32::MAX id and shadow its definition.
-        let id = wordcraft_doc::free_id(
-            s.doc.numbering.abstracts.iter().map(|a| a.id).max(),
-            s.doc.numbering.abstracts.iter().map(|a| a.id),
-            0,
-        ).unwrap_or(a.id);
+        let id = wordcraft_doc::free_id(s.doc.numbering.abstracts.iter().map(|a| a.id).max(), s.doc.numbering.abstracts.iter().map(|a| a.id), 0)
+            .unwrap_or(a.id);
         abstracts.insert(a.id, id);
         Arc::make_mut(&mut s.doc.numbering).abstracts.push(AbstractNum { id, ..a.clone() });
     }
@@ -531,11 +528,8 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
             continue;
         }
         // Same allocation rule as `Numbering::free_num_id`: num 0 means "no list".
-        let id = wordcraft_doc::free_id(
-            s.doc.numbering.nums.iter().map(|n| n.id).max(),
-            s.doc.numbering.nums.iter().map(|n| n.id),
-            1,
-        ).unwrap_or(n.id);
+        let id =
+            wordcraft_doc::free_id(s.doc.numbering.nums.iter().map(|n| n.id).max(), s.doc.numbering.nums.iter().map(|n| n.id), 1).unwrap_or(n.id);
         nums.insert(n.id, id);
         Arc::make_mut(&mut s.doc.numbering).nums.push(Num { id, abstract_id, ..n.clone() });
     }
@@ -588,11 +582,7 @@ fn import_style_chain(s: &mut Session, source: &StyleSheet, id: &str, num_map: &
         }
         let Some(st) = source.get(&current).cloned() else { continue };
         stack.push((current, true));
-        for dep in [st.linked.as_deref(), st.next.as_deref(), st.based_on.as_deref()]
-            .into_iter()
-            .flatten()
-            .rev()
-        {
+        for dep in [st.linked.as_deref(), st.next.as_deref(), st.based_on.as_deref()].into_iter().flatten().rev() {
             stack.push((dep.to_string(), false));
         }
     }
@@ -823,7 +813,10 @@ pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError>
     // Structural insertion does not reformat an existing paragraph: the added heading is a new
     // paragraph. Recording its style against the destination's old props invents a format
     // revision that Reject All would apply to a paragraph nobody changed (#10122 review).
-    if track && !structural && let Some(before) = before_props {
+    if track
+        && !structural
+        && let Some(before) = before_props
+    {
         crate::cmd::fmt_revisions::record_para_props(s, at.story, &at.path, &before)?;
     }
     // The paragraph marks the paste added are inserted too, so rejecting it joins the
@@ -999,9 +992,7 @@ mod numbering_tests {
         assert_ne!(a1, a2, "equal-definition source abstracts must not share one counter key");
 
         let mut counters = wordcraft_doc::numbering::Counters::default();
-        let first_labels: Vec<String> = (0..3)
-            .map(|_| counters.next_label(numbering, first, 0).expect("label").0)
-            .collect();
+        let first_labels: Vec<String> = (0..3).map(|_| counters.next_label(numbering, first, 0).expect("label").0).collect();
         let second_label = counters.next_label(numbering, second, 0).expect("label").0;
         assert_eq!(first_labels, ["1.", "2.", "3."]);
         assert_eq!(second_label, "1.", "the second list restarts at 1, not 4");
@@ -1047,10 +1038,7 @@ mod numbering_tests {
         let aid = numbering.num(num).unwrap().abstract_id;
         numbering.abstracts.iter_mut().find(|a| a.id == aid).unwrap().levels[0].chr.style = Some("LabelRed".into());
         src.numbering = Arc::new(numbering);
-        src.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0))
-            .unwrap()
-            .props
-            .numbering = Some(NumRef { num, level: 0 });
+        src.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
 
         let mut s = Session::new(src);
         s.run("select.all", &json!({})).unwrap();
@@ -1069,10 +1057,7 @@ mod numbering_tests {
     #[test]
     fn structural_heading_paste_keeps_the_destination_style() {
         let mut src = Document::from_text("Heading\nnext");
-        src.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0))
-            .unwrap()
-            .props
-            .style = Some("Heading2".into());
+        src.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("Heading2".into());
         let frag = src.copy_range(&wordcraft_doc::Pos::body(0, 0), &wordcraft_doc::Pos::body(1, 0));
         assert!(frag.includes_paragraph_boundary && frag.trailing_endpoint_is_placeholder);
 
@@ -1080,7 +1065,11 @@ mod numbering_tests {
         s.sel = Selection::caret(wordcraft_doc::Pos::body(0, 6)); // end of "target"
         insert_as_is(&mut s, frag).unwrap();
 
-        assert_eq!(s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style, None, "the original Normal paragraph keeps its style");
+        assert_eq!(
+            s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style,
+            None,
+            "the original Normal paragraph keeps its style"
+        );
         assert_eq!(
             s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().props.style.as_deref(),
             Some("Heading2"),
@@ -1094,10 +1083,7 @@ mod numbering_tests {
     #[test]
     fn structural_heading_paste_records_no_destination_format_revision() {
         let mut src = Document::from_text("Heading");
-        src.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0))
-            .unwrap()
-            .props
-            .style = Some("Heading2".into());
+        src.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("Heading2".into());
         let frag = src.copy_range(&wordcraft_doc::Pos::body(0, 0), &wordcraft_doc::Pos::body(0, 7));
 
         let mut s = Session::new(Document::from_text("target"));
@@ -1131,12 +1117,7 @@ mod numbering_tests {
             // Give the existing max-id list a distinct definition: an identical one would be
             // legitimately reused, which is not the collision this test is about.
             numbering.abstracts.push(AbstractNum { id: u32::MAX, name: Some("Other".into()), ..Default::default() });
-            numbering.nums.push(Num {
-                id: u32::MAX,
-                abstract_id: u32::MAX,
-                start_overrides: vec![(0, 9)],
-                ..Default::default()
-            });
+            numbering.nums.push(Num { id: u32::MAX, abstract_id: u32::MAX, start_overrides: vec![(0, 9)], ..Default::default() });
         }
 
         let map = import_numbering(&mut s, &source);
