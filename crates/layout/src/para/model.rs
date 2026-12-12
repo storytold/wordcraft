@@ -157,6 +157,8 @@ pub struct Cluster {
     pub obj_h: f32,
     /// Depth below the baseline for objects (equations), points.
     pub obj_d: f32,
+    /// Tallest individual component height inside a merged atomic text cluster, points (0 = use `a + d`).
+    pub(crate) run_h: f32,
     /// The cluster is a decimal separator (decimal tabs align on it).
     pub dot: bool,
     /// The kerning between this cluster and the next (part of `adv`, usually negative): a line

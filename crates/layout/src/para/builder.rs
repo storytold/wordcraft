@@ -12,8 +12,8 @@ use wordcraft_fonts::{ShapeContext, word};
 pub(super) struct Builder<'a> {
     pub(super) env: &'a ParaEnv<'a>,
     pub(super) styles: Vec<StyleRun>,
-    /// Hash of a style's format → (index in `styles`, small caps), see `style`.
-    pub(super) style_index: std::collections::HashMap<u64, Vec<(u32, bool)>>,
+    /// Hash of a style's format → (index in `styles`, small caps, twin fallback height), see `style`.
+    pub(super) style_index: std::collections::HashMap<u64, Vec<(u32, bool, bool)>>,
     pub(super) glyphs: Vec<Glyph>,
     pub(super) clusters: Vec<Cluster>,
     /// Bidi level per byte of the paragraph text (empty: all left to right).
@@ -168,9 +168,12 @@ impl<'a> Builder<'a> {
             // complex-script text it stays with its letter (#7865). A cluster is matched once, at
             // its first mark the face lacks: matching it again at every later mark would make a
             // long run of marks quadratic.
+            let twin_for = |face: Option<FaceRef>, ch: char| {
+                face.is_some_and(|f| is_times_twin(&primary.family) && !f.is_east_asian() && times_new_roman_covers(ch))
+            };
             let mut with_base = false;
             let mut moved = None;
-            if let Some(k) = cur.filter(|_| mark) {
+            if let Some(mut k) = cur.filter(|_| mark) {
                 let current = k.face.unwrap_or(primary);
                 with_base = !draws_something(c) || current.covers(dc);
                 if !with_base {
@@ -188,8 +191,10 @@ impl<'a> Builder<'a> {
                                     seg_start = at;
                                 }
                                 let face = (f.id() != primary.id()).then_some(f);
-                                cur = Some(SegKey { face, ..k });
-                                moved = Some(face);
+                                let twin_height = face.is_some_and(|f| is_times_twin(&primary.family) && !f.is_east_asian())
+                                    && all.chars().all(|ch| !draws_something(ch) || times_new_roman_covers(ch));
+                                cur = Some(SegKey { face, twin_height, ..k });
+                                moved = Some((face, twin_height));
                             } else {
                                 with_base = k.complex || k.rtl;
                             }
@@ -198,19 +203,33 @@ impl<'a> Builder<'a> {
                         (None, _) => with_base = k.complex || k.rtl,
                     }
                 }
+                if with_base && k.twin_height && draws_something(dc) && !times_new_roman_covers(dc) {
+                    let cluster_start = base.map(|(at, _)| at).filter(|&at| at >= seg_start).unwrap_or(seg_start);
+                    if cluster_start > seg_start {
+                        segs.push((seg_start, cluster_start, k));
+                        seg_start = cluster_start;
+                    }
+                    k.twin_height = false;
+                    cur = Some(k);
+                }
             }
             if !mark {
                 base = (!c.is_control() && c != OBJ).then_some((i, dc));
             }
-            let face = match (moved, cur) {
-                (Some(face), _) => face,
-                (None, Some(k)) if with_base => k.face,
-                _ if !complex && east_asian(c) && primary_ea.is_some_and(|f| f.covers(c)) => primary_ea,
-                _ if !c.is_control() && c != SOFT_HYPHEN && run_face.is_some_and(|f| f.covers(dc)) => run_face,
-                _ if primary.covers(dc) || c.is_whitespace() || c.is_control() || c == SOFT_HYPHEN => None,
-                (None, Some(SegKey { face: Some(face), .. })) if face.covers(dc) => Some(face),
-                _ if !complex && ea_face.is_some() && crate::kinsoku::is_east_asian(c) => ea_face,
-                _ => wordcraft_fonts::FontDb::global().fallback_styled(dc, primary.id(), bold, italic).map(|f| FaceRef::of(&f)),
+            let (face, twin_height) = match (moved, cur) {
+                (Some((face, twin_height)), _) => (face, twin_height),
+                (None, Some(k)) if with_base => (k.face, k.twin_height),
+                _ => {
+                    let face = match cur {
+                        _ if !complex && east_asian(c) && primary_ea.is_some_and(|f| f.covers(c)) => primary_ea,
+                        _ if !c.is_control() && c != SOFT_HYPHEN && run_face.is_some_and(|f| f.covers(dc)) => run_face,
+                        _ if primary.covers(dc) || c.is_whitespace() || c.is_control() || c == SOFT_HYPHEN => None,
+                        Some(SegKey { face: Some(face), .. }) if face.covers(dc) => Some(face),
+                        _ if !complex && ea_face.is_some() && crate::kinsoku::is_east_asian(c) => ea_face,
+                        _ => wordcraft_fonts::FontDb::global().fallback_styled(dc, primary.id(), bold, italic).map(|f| FaceRef::of(&f)),
+                    };
+                    (face, twin_for(face, dc))
+                }
             };
             // A mark is set like the character it belongs to, as for `complex`: in small capitals at
             // that character's size, even when the run's font already draws the mark, so the two
@@ -222,7 +241,7 @@ impl<'a> Builder<'a> {
                 Some(k) if mark => k.small,
                 _ => rc.small_caps && !rc.caps && (c.is_lowercase() || c == ' ' || c == '\u{3000}'),
             };
-            let key = SegKey { face, small, complex, rtl };
+            let key = SegKey { face, small, complex, rtl, twin_height };
             match cur {
                 Some(previous) if previous.same(&key) => {}
                 Some(previous) => {
@@ -239,10 +258,12 @@ impl<'a> Builder<'a> {
         segs
     }
 
-    /// Style index for a resolved char in `face` (caps-scaled `size` override for small caps).
-    pub(super) fn style(&mut self, rc: &Arc<ResolvedChar>, face_override: Option<FaceRef>, small: bool) -> u32 {
+    /// Style index for a resolved char in `face` (caps-scaled `size` override for small caps,
+    /// `twin_height` when a fallback char keeps a Times New Roman twin's line height).
+    pub(super) fn style(&mut self, rc: &Arc<ResolvedChar>, face_override: Option<FaceRef>, small: bool, twin_height: bool) -> u32 {
         let r = wordcraft_fonts::word::resolve(lookup_family(self.env.doc, &rc.font), rc.bold, rc.italic);
         let face = face_override.unwrap_or(r.face);
+        let twin_height = twin_height && face_override.is_some() && is_times_twin(&r.face.family) && !face.is_east_asian();
         // The display list reads every run's format (link target, strike kind, underline colour,
         // baseline shift…) from its StyleRun, so runs share one only when their formats are equal.
         // Keyed by a hash of the commonly varying fields (no allocation: this runs for every shaped
@@ -250,15 +271,16 @@ impl<'a> Builder<'a> {
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (face.id(), small, &rc.font, rc.size.to_bits(), rc.bold, rc.italic, rc.color, rc.highlight, rc.shading).hash(&mut h);
+            (face.id(), small, twin_height, &rc.font, rc.size.to_bits(), rc.bold, rc.italic, rc.color, rc.highlight, rc.shading).hash(&mut h);
             (rc.underline_color, rc.strike, rc.double_strike, &rc.link, rc.ins, rc.del, rc.hidden).hash(&mut h);
             h.finish()
         };
         let bucket = self.style_index.entry(key).or_default();
         // Formats that never compare equal (a NaN from a hostile file) get their own styles; a capped
         // scan keeps such a bucket from turning quadratic.
-        for &(i, s) in bucket.iter().rev().take(64) {
+        for &(i, s, th) in bucket.iter().rev().take(64) {
             if s == small
+                && th == twin_height
                 && let Some(st) = self.styles.get(i as usize)
                 && st.face.id() == face.id()
                 && (Arc::ptr_eq(&st.rc, rc) || *st.rc == **rc)
@@ -273,11 +295,11 @@ impl<'a> Builder<'a> {
         // the height Word gives it.
         let (a, d) = match wordcraft_fonts::word::symbol_line(&rc.font, &r) {
             Some((a, d)) => (a * face.upem, d * face.upem),
-            // A character Times New Roman or its metric twin lacks: the twin lacks more than
-            // Times New Roman ("‒", "₽" in Liberation Serif), so the line is as tall as the run's
-            // font, as with Times New Roman in Word, not as the taller fallback. East Asian text
-            // keeps its face's height.
-            None if face_override.is_some() && is_times_twin(&r.face.family) && !face.is_east_asian() => {
+            // A character Times New Roman's metric twin lacks that Times New Roman covers: Word
+            // sets it in Times New Roman, so the line is as tall as the twin's, not the taller
+            // fallback. Characters Times New Roman lacks too, East Asian fallback faces, and the
+            // real Times New Roman keep the fallback face's height.
+            None if twin_height => {
                 let (a, d) = wordcraft_fonts::word::line_metrics(&r.face);
                 let k = face.upem / r.face.upem.max(1.0);
                 (a * k, d * k)
@@ -308,7 +330,7 @@ impl<'a> Builder<'a> {
         // hold in memory, so every format keeps its own style.
         let i = u32::try_from(self.styles.len()).unwrap_or(u32::MAX);
         self.styles.push(st);
-        self.style_index.entry(key).or_default().push((i, small));
+        self.style_index.entry(key).or_default().push((i, small, twin_height));
         i
     }
 
@@ -522,7 +544,7 @@ impl<'a> Builder<'a> {
             // looked up as a script font ([`lookup_script_family`]): `style` would look its font
             // up as a run font, in Calibri or a core font, which have no Arabic or Hebrew.
             let face = key.face.or(primary_cs.filter(|_| key.complex));
-            let si = self.style(rc, face, small);
+            let si = self.style(rc, face, small, key.twin_height);
             let Some(st) = self.styles.get(si as usize).cloned() else { continue };
             let upper = rc.caps || small;
             // All Caps and Small Caps draw a letter's full capital, which can be several
@@ -659,6 +681,7 @@ impl<'a> Builder<'a> {
                     break_after: false,
                     obj_h: 0.0,
                     obj_d: 0.0,
+                    run_h: 0.0,
                     dot: s == "." || s == ",",
                     kern,
                 });
@@ -726,7 +749,7 @@ impl<'a> Builder<'a> {
         self.shape_with(text, start, rc, None, if lv.is_empty() { Dir::Guess } else { Dir::Own(&lv) });
         let added: Vec<Cluster> = self.clusters.drain(before..).collect();
         let Some(first) = added.first() else {
-            let si = self.style(rc, None, false);
+            let si = self.style(rc, None, false, false);
             let g = self.glyphs.len() as u32;
             self.clusters.push(Cluster {
                 start,
@@ -739,6 +762,7 @@ impl<'a> Builder<'a> {
                 break_after: false,
                 obj_h: 0.0,
                 obj_d: 0.0,
+                run_h: 0.0,
                 dot: false,
                 kern: 0.0,
                 font_notice: 0,
@@ -772,8 +796,34 @@ impl<'a> Builder<'a> {
             ranges.extend((c.g0..c.g1).map(|_| a..b));
         }
         let g0 = first.g0;
-        let style = first.style;
         let g1 = added.last().map(|c| c.g1).unwrap_or(g0);
+        // Spaces, tabs and markers never make a line taller (see `Breaker::extents`), so the
+        // merged cluster's line metrics come from the components that do: a leading or trailing
+        // space in a larger Latin size does not raise a field of small complex-script text above
+        // the same text outside a field. Its style is the first height-bearing component's, which
+        // `Breaker::extents` sizes the line by; a field of only whitespace keeps its first
+        // component's. Glyph order and ranges stay as shaped.
+        let bears_height = |c: &&Cluster| !matches!(c.kind, ClKind::Marker | ClKind::Space | ClKind::Tab);
+        let style = added.iter().find(bears_height).unwrap_or(first).style;
+        let (first_a, first_d, shift) = self.styles.get(style as usize).map_or((0.0, 0.0, 0.0), |s| {
+            let (a, d) = s.line_extent();
+            (a, d, s.shift)
+        });
+        let (max_a, max_d, max_h) = added
+            .iter()
+            .filter(bears_height)
+            .map(|c| {
+                let (a, d) = self.styles.get(c.style as usize).map_or((0.0, 0.0), StyleRun::line_extent);
+                let ca = a.max(c.obj_h + shift);
+                let cd = d.max(c.obj_d);
+                let ch = if c.run_h > 0.0 { c.run_h } else { ca + cd };
+                (ca, cd, ch)
+            })
+            .reduce(|(a0, d0, h0), (a1, d1, h1)| (a0.max(a1), d0.max(d1), h0.max(h1)))
+            .unwrap_or((first_a, first_d, first_a + first_d));
+        let obj_h = if max_a > first_a { (max_a - shift).max(0.0) } else { 0.0 };
+        let obj_d = if max_d > first_d { max_d } else { 0.0 };
+        let run_h = if obj_h > 0.0 || obj_d > 0.0 { max_h } else { 0.0 };
         self.shown.push((self.clusters.len(), text.to_string(), ranges));
         let font_notice = self.merge_font_notices(added.iter().map(|cluster| cluster.font_notice));
         self.clusters.push(Cluster {
@@ -786,8 +836,9 @@ impl<'a> Builder<'a> {
             g0,
             g1,
             break_after: false,
-            obj_h: 0.0,
-            obj_d: 0.0,
+            obj_h,
+            obj_d,
+            run_h,
             dot: false,
             kern: 0.0,
         });
@@ -834,7 +885,7 @@ impl<'a> Builder<'a> {
         let (g0, g1) = if g0 <= g1 { (g0, g1) } else { (g, g) };
         let style = match added.iter().find(|c| c.kind == ClKind::Text) {
             Some(c) => c.style,
-            None => self.style(rc, None, false),
+            None => self.style(rc, None, false, false),
         };
         let font_notice = self.merge_font_notices(added.iter().map(|cluster| cluster.font_notice));
         let k = self.clusters.len();
@@ -853,6 +904,7 @@ impl<'a> Builder<'a> {
             break_after: false,
             obj_h: 0.0,
             obj_d: 0.0,
+            run_h: 0.0,
             dot: false,
             kern: 0.0,
         });
@@ -869,9 +921,119 @@ fn pair_with_next(g: &wordcraft_fonts::ShapedGlyph, plain_advance: f64) -> f32 {
     added - before
 }
 
-/// Times New Roman or one of its metric twins.
-fn is_times_twin(family: &str) -> bool {
-    ["Times New Roman", "Liberation Serif", "Tinos"].iter().any(|f| family.eq_ignore_ascii_case(f))
+/// Metric twins of Times New Roman (not Times New Roman itself: when the real font is installed
+/// there is no twin coverage gap).
+pub(crate) fn is_times_twin(family: &str) -> bool {
+    ["Liberation Serif", "Tinos"].iter().any(|f| family.eq_ignore_ascii_case(f))
+}
+
+/// Characters Times New Roman covers, so a character its metric twin lacks ("₽", "‒",
+/// Armenian, Arabic…) keeps the twin's line height when drawn from a non-East-Asian fallback,
+/// while characters Times New Roman lacks too (emoji, Devanagari, Thai, Misc Symbols like "☐"…)
+/// take the fallback face's height.
+fn times_new_roman_covers(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        // Basic Latin through Cyrillic Supplement
+        0x0020..=0x007E
+            | 0x00A0..=0x052F
+            // Armenian
+            | 0x0531..=0x0556
+            | 0x0559..=0x055F
+            | 0x0561..=0x0587
+            | 0x0589..=0x058A
+            | 0x058D..=0x058F
+            // Hebrew
+            | 0x0591..=0x05C7
+            | 0x05D0..=0x05EA
+            | 0x05EF..=0x05F4
+            // Arabic & Arabic Supplement
+            | 0x0600..=0x06FF
+            | 0x0750..=0x077F
+            // Phonetic Extensions, Latin Extended Additional, Greek Extended
+            | 0x1D00..=0x1DBF
+            | 0x1E00..=0x1FFF
+            // General Punctuation (includes U+2011 non-breaking hyphen, U+2012 figure dash)
+            | 0x2000..=0x206F
+            // Superscripts and Subscripts
+            | 0x2070..=0x2071
+            | 0x2074..=0x208E
+            | 0x2090..=0x209C
+            // Currency Symbols (includes U+20BD ruble sign, U+20BA lira, U+20B9 rupee, U+20BF bitcoin)
+            | 0x20A0..=0x20BF
+            // Letterlike Symbols and Number Forms
+            | 0x2100..=0x218F
+            // WGL4 Arrows, Mathematical Operators, Miscellaneous Technical
+            | 0x2190..=0x2195
+            | 0x21A8
+            | 0x2202
+            | 0x2206
+            | 0x220F
+            | 0x2211..=0x2212
+            | 0x2215
+            | 0x2219..=0x221A
+            | 0x221E..=0x221F
+            | 0x2229
+            | 0x222B
+            | 0x2248
+            | 0x2260..=0x2261
+            | 0x2264..=0x2265
+            | 0x2302
+            | 0x2310
+            | 0x2320..=0x2321
+            // WGL4 Box Drawing, Block Elements, Geometric Shapes, Miscellaneous Symbols (excludes ☐ U+2610)
+            | 0x2500
+            | 0x2502
+            | 0x250C
+            | 0x2510
+            | 0x2514
+            | 0x2518
+            | 0x251C
+            | 0x2524
+            | 0x252C
+            | 0x2534
+            | 0x253C
+            | 0x2550..=0x256C
+            | 0x2580
+            | 0x2584
+            | 0x2588
+            | 0x258C
+            | 0x2590..=0x2593
+            | 0x25A0..=0x25A1
+            | 0x25AA..=0x25AC
+            | 0x25B2
+            | 0x25BA
+            | 0x25BC
+            | 0x25C4
+            | 0x25CA..=0x25CC
+            | 0x25CF
+            | 0x25D8..=0x25D9
+            | 0x25E6
+            | 0x263A..=0x263C
+            | 0x2640
+            | 0x2642
+            | 0x2660
+            | 0x2663
+            | 0x2665..=0x2666
+            | 0x266A..=0x266B
+            | 0x266F
+            // Latin Extended-C, Latin Extended-D, Latin Extended-E
+            | 0x2C60..=0x2C7F
+            | 0xA720..=0xA7AE
+            | 0xAB30..=0xAB65
+            // Alphabetic Presentation Forms
+            | 0xFB00..=0xFB06
+            | 0xFB13..=0xFB17
+            | 0xFB1D..=0xFB36
+            | 0xFB38..=0xFB3C
+            | 0xFB3E
+            | 0xFB40..=0xFB41
+            | 0xFB43..=0xFB44
+            | 0xFB46..=0xFB4F
+            // Combining Half Marks, Arabic Presentation Forms-B
+            | 0xFE20..=0xFE23
+            | 0xFE70..=0xFEFC
+    )
 }
 
 /// Lay out an `EQ \o` field (ECMA-376 Part 1 §17.16.5.20): its arguments drawn on top of one
@@ -1014,6 +1176,7 @@ impl Builder<'_> {
         }
         c.adv = w;
         c.obj_h = raise + ascent;
+        c.run_h = 0.0;
         Some(RubyLayout { cluster: ci, glyphs, text: ruby.to_string(), ranges, raise })
     }
 }
