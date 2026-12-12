@@ -89,6 +89,8 @@ The Language dialog reads effective character formatting, including document def
 
 The `table.sort` command requires an explicit `column` to be a non-negative JSON integer naming a column in the table, indexed from 0 (#5531). Omitting it still sorts by column 0. Invalid selectors return an error before changing rows or history; the Sort dialog and collation rules are unchanged.
 
+> **Table gridlines update:** 2026-12-11 · Table gridlines start hidden. Table Layout › View Gridlines shows the guides without printing them (#7990).
+
 ## Screen paper colors (#3398)
 
 File › Options › General › Screen paper color selects Document background (the default),
@@ -255,6 +257,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-21 | trivial | File › Recover uses the same fills and text colours as the other Backstage pages; it no longer draws black with forced white text in the light theme (#3243, part of #2348) |
 | 2026-10-21 | trivial | The ribbon's font name and size boxes, and the dropdown arrows beside them, say what they are to a screen reader (#3172) |
 | 2026-10-20 | trivial | Tables on the page: the move and resize handles show while the caret is in the table, not only under the pointer (#2428) |
+| 2026-12-11 | trivial | Table gridlines start hidden. Table Layout › View Gridlines shows the guides without printing them (#7990). |
 | 2026-10-20 | trivial | Closing the header or footer (Esc, Close Header and Footer) puts the caret back where it was in the body, not on page 1 (#3331) |
 | 2026-10-22 | trivial | File › Options disables the User name field while Restrict Editing is active (#3279 follow-up). |
 | 2026-10-20 | trivial | Read only and comments-only protection without an exception the author may edit grey out every edit, their tooltips saying why, and tracked-changes protection greys out Accept, Reject and Track Changes; what decides it is cached per document revision, so the ribbon doesn't walk the document on every frame |

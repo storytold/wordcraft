@@ -51,6 +51,8 @@ An otherwise empty section at page start retains its line before continuous cont
 
 Consistent cell widths override stale table grid proportions when their totals agree. A percentage-width table before Word 2013 adds its first row's outer cell margins to the text width it takes its share of, as in Word; in a cell it takes its share of the cell's room alone. Percentage cell widths size their columns whichever rows give them, as in Word: rows that disagree give each column its largest, and a merged cell's percentage is shared by the columns under it (in grid proportions, where Word shares it by their content). Mixed absolute and percentage widths still need the shared-grid algorithm.
 
+> **Table gridlines update:** 2026-12-11 · Table gridlines start hidden. Table Layout › View Gridlines shows the guides without printing them (#7990).
+
 Protected typing boundary discovery (#3614) counts earlier objects once and uses an editable-ID set when moving through consecutive permission markers. Permission matching, protection enforcement and saved formats are unchanged. This narrows gap #3; broader stability and mutation costs remain.
 
 Security hardening also bounds hostile input and replaces per-item scans with indexes in the importers, exporters, font reader, picture decoders and layout code listed in the revision history (#5332-#5471); valid input behaves as before, except that PDF export leaves the author out when personal information is removed (#5452). This narrows gap #3; broader stability and mutation costs remain.
@@ -567,6 +569,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-11 | trivial | UI/UX gaps: the table context menu landed, its items following the selection as in Word (Delete Cells, Rows, Columns or Table, Merge and Split Cells, Distribute, AutoFit, Text Direction, Insert Caption…, Table Properties…); objects' menus and Border Styles remain |
 | 2026-10-11 | trivial | Tables: ordinary drags, Shift+arrows and Shift+click over cells select a rectangle of whole cells (into or out of a table, whole rows); removed from the UI/UX gaps |
 | 2026-10-11 | trivial | Tables: selection areas, insert buttons, move handle and double-click AutoFit on the page landed; ordinary drags over cells of several rows (a run of text, not a rectangle) added to the UI/UX gaps |
+| 2026-12-11 | trivial | Table gridlines start hidden. Table Layout › View Gridlines shows the guides without printing them (#7990). |
 | 2026-10-11 | trivial | #8 narrowed: runs in a proofing language without a dictionary are skipped instead of flagged against the English dictionary (#100); dictionaries still English-only |
 | 2026-10-11 | trivial | #16: DOCX open/save preserves independent complex-script formatting inheritance; RTL sections, tables and typography remain open |
 | 2026-10-11 | trivial | `.doc` pictures, shapes and text boxes read (#551); gap #14 narrowed to the writer and Word 6/95 files |
