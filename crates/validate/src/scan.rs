@@ -749,7 +749,7 @@ struct State {
     unresolved_families: u8,
     /// An unresolved `fldChar` was seen: a `w:fldChar` end that follows it may close a begin the scan never saw.
     fld_unresolved_seen: bool,
-    /// An `mc:AlternateContent` was entered: its skipped branches may hold a `w:fldChar` begin that a later end closes.
+    /// A skipped `mc:AlternateContent` branch held a `w:fldChar` begin (or one of unreadable type) that a later end may close.
     fld_alt_skipped: bool,
     /// An unresolved `contentPart` was seen (see `PartScan::content_part_unresolved`).
     content_part_unresolved: bool,
@@ -1196,6 +1196,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                         &mut out.content_part_exemptions_capped,
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
+                    note_skipped_fld_begin(&mut state, &id, &attrs, reader.resolver());
                 }
                 let frame = Frame {
                     alt: is_alt,
@@ -1246,6 +1247,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                         &mut out.content_part_exemptions_capped,
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
+                    note_skipped_fld_begin(&mut state, &id, &attrs, reader.resolver());
                 }
                 if is_alt {
                     exit_alt(&mut state, part, &mut out, acc);
@@ -1537,7 +1539,6 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
     let is_mc = id.ns == Some(NS_MC.as_bytes());
     let is_alt = id.local == "AlternateContent" && (is_mc || id.unresolved);
     if is_alt {
-        state.fld_alt_skipped = true;
         state.alt_depth += 1;
         state.alt_seq += 1;
         state.alt_stack.push(AltCtx {
@@ -3388,6 +3389,19 @@ fn push_capped<T>(into: &mut Observed<Vec<(T, String)>>, cap: usize, capped: &mu
     }
     if let Some(value) = value {
         *capped |= into.push_bounded((value, part.to_string()), cap);
+    }
+}
+
+/// Note a `w:fldChar` in skipped `mc:AlternateContent` content that may be a field begin (a `begin`, or a type
+/// that cannot be read as `end` or `separate`): a depth-0 end later in the part may close it, so it is not extra.
+fn note_skipped_fld_begin(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver) {
+    if !id.w() || id.local != "fldChar" {
+        return;
+    }
+    if let Some(attr) = select_fld_char_type(attrs, res)
+        && !matches!(crate::xml::attr_value_legacy(attr).as_deref(), Some("end" | "separate"))
+    {
+        state.fld_alt_skipped = true;
     }
 }
 

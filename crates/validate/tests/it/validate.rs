@@ -2133,6 +2133,20 @@ fn fld_end_before_alternate_content_is_still_unbalanced() {
     assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
 }
 
+/// An mc:AlternateContent that holds no field cannot hide a begin: a stray field end after it is still unbalanced.
+#[test]
+fn fld_end_after_alternate_content_without_field_is_still_unbalanced() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"w\"><w:t/></mc:Choice>",
+        "<mc:Fallback><w:t/></mc:Fallback></mc:AlternateContent></w:r></w:p>",
+        "<w:p><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+}
+
 // Original in-memory fixtures derived from the spelling observations in #8850.
 #[test]
 fn fld_word_accepted_spellings() {
