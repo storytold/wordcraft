@@ -487,7 +487,11 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
     mutations.update({
       'delta16 destructuring assignment': ('lib.rs', lambda s:s+'\nfn unregistered_read(pkg: Package) -> usize { let items; Package { entries: items, .. } = pkg; items.len() }'),
       'delta16 parenthesized destructuring assignment': ('lib.rs', lambda s:s+'\nfn unregistered_read(pkg: Package) -> usize { let items; (Package { entries: items, .. }) = pkg; items.len() }'),
-      'delta16 macro-produced closure pattern': ('lib.rs', lambda s:s+'\nfn unregistered_read(pkg: &Package) -> usize { (|package_pattern!(items): &Package| items.len())(pkg) }'),
+      # The recognizer checks the macro template as an item before visiting the closure.
+      'delta16 macro-produced closure pattern': ('lib.rs', lambda s:s+'''
+macro_rules! package_pattern { ($items:ident) => { Package { entries: $items, .. } }; }
+fn unregistered_read(pkg: &Package) -> usize { (|package_pattern!(items): &Package| items.len())(pkg) }
+'''),
       'delta16 raw field read': ('lib.rs', lambda s:s+'\nfn unregistered_read(pkg: &Package) -> usize { pkg.r#entries.len() }'),
       'delta16 raw registry method': ('ownership.rs', lambda s:s.replace('impl PackageRegistryContext {', 'impl PackageRegistryContext { fn unregistered_registry(&self) -> usize { self.r#contexts("x").len() }', 1)),
       'delta16 module callback body': ('lib.rs', lambda s:s+'\nconst UNREGISTERED_READ: fn(&Package) -> usize = |pkg| pkg.entries.len();'),
@@ -504,6 +508,7 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
       'unsupported attribute macro': ('lib.rs', lambda s:s+'\n#[hidden] fn read() {}'),
       'unsupported pattern macro in binding': ('lib.rs', lambda s:s+'\nfn read(pkg: &Package) { let hidden!(items) = pkg; }'),
       'unsupported pattern macro in parameter': ('lib.rs', lambda s:s+'\nfn read(hidden!(items): &Package) {}'),
+      'unsupported pattern macro in closure': ('lib.rs', lambda s:s+'\nfn unregistered_read(pkg: &Package) -> usize { (|package_pattern!(items): &Package| items.len())(pkg) }'),
       'unsupported pattern macro in match': ('lib.rs', lambda s:s+'\nfn read(pkg: &Package) { match pkg { hidden!(items) => {} } }'),
       'unsupported pattern macro in assignment': ('lib.rs', lambda s:s+'\nfn read(pkg: Package) { hidden!(items) = pkg; }'),
       'unsupported expression macro': ('lib.rs', lambda s:s+'\nfn read(pkg: &Package) { hidden!(pkg.entries); }'),
@@ -790,6 +795,7 @@ MUTATION_INVENTORY = (
     'unsupported macro repetition',
     'unsupported pattern macro in assignment',
     'unsupported pattern macro in binding',
+    'unsupported pattern macro in closure',
     'unsupported pattern macro in match',
     'unsupported pattern macro in parameter',
     'unsupported production module',
@@ -867,7 +873,7 @@ EXPECTED_REJECTIONS = {
     'module registry method pointer': 'lib.rs::<initializer QUERY>: undeclared package-registry exception',
     'delta16 destructuring assignment': 'lib.rs: unrecognized assignment target: Package { entries : items , .. }',
     'delta16 parenthesized destructuring assignment': 'lib.rs: unrecognized assignment target: (Package { entries : items , .. })',
-    'delta16 macro-produced closure pattern': 'lib.rs: unrecognized pattern: package_pattern ! (items)',
+    'delta16 macro-produced closure pattern': 'lib.rs: unsupported item macro expansion: expected `!`',
     'delta16 raw field read': "lib.rs::unregistered_read: bounded consumption has no observation contract: ['field.entries*1']",
     'delta16 raw registry method': 'ownership.rs::unregistered_registry: undeclared package-registry exception',
     'delta16 module callback body': "lib.rs::<initializer UNREGISTERED_READ>: bounded consumption has no observation contract: ['field.entries*1']",
@@ -884,6 +890,7 @@ EXPECTED_REJECTIONS = {
     'unsupported attribute macro': 'lib.rs: unrecognized attribute: # [hidden]',
     'unsupported pattern macro in binding': 'lib.rs: unrecognized pattern: hidden ! (items)',
     'unsupported pattern macro in parameter': 'lib.rs: unrecognized pattern: hidden ! (items)',
+    'unsupported pattern macro in closure': 'lib.rs: unrecognized pattern: package_pattern ! (items)',
     'unsupported pattern macro in match': 'lib.rs: unrecognized pattern: hidden ! (items)',
     'unsupported pattern macro in assignment': 'lib.rs: unrecognized assignment target: hidden ! (items)',
     'unsupported expression macro': 'lib.rs: unrecognized expression/pattern macro: hidden ! (pkg . entries)',
@@ -991,7 +998,7 @@ def checked_mutations():
     mutations = mutation_cases()
     inventory_check(mutations, MUTATION_INVENTORY, 'mutation')
     inventory_check(EXPECTED_REJECTIONS, MUTATION_INVENTORY, 'expected rejection')
-    if len(MUTATION_INVENTORY) != 140 or inventory_digest() != 'cb823adedb87fc9ba64516406abdf954635f7579ed2e695ae42599fcbd7f51d7':
+    if len(MUTATION_INVENTORY) != 141 or inventory_digest() != 'f6ce70e7eff10f6437047d91feec549f16ab2d50066895d4735ed785fbae2e59':
         raise ValueError('pinned round-18 mutation inventory changed')
     return mutations
 
