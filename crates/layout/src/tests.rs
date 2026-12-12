@@ -9684,12 +9684,12 @@ fn justified_line_with_non_left_tab_preserves_anchor_and_does_not_shrink() {
     // must keep its final edge at the stop rather than shrinking left of it.
     let right_text = "lead\tnnnn nnnn nnnn";
     let right_stop = 280.0;
-    let text_left = 240.0;
+    let right_edge = 240.0;
     let right_tabs = vec![TabStop { pos: right_stop, align: TabAlign::Right, leader: Default::default() }];
     let right_unconstrained = para(right_text, 0.0, right_tabs.clone());
     let full = right_unconstrained.last_section.text_width();
     let pl_right_unconstrained = first_pl(&right_unconstrained);
-    let pl_right = first_pl(&para(right_text, full - text_left, right_tabs));
+    let pl_right = first_pl(&para(right_text, full - right_edge, right_tabs));
     assert_eq!(pl_right.lines.len(), 1, "absorbed multiword run after right tab stays on line 0");
     assert!(
         (pl_right.x_of(0, right_text.len()).unwrap() - right_stop).abs() < 0.01,
