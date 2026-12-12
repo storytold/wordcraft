@@ -1,7 +1,50 @@
 use super::doc_state::{CellRange, EDIT_MARKS, Selection};
 use super::{CharProps, Document, PartKind, Path, Pos, Session, StoryRef, ViewMode, untitled_name};
 
+use std::sync::{Arc, Mutex, PoisonError};
+
+#[derive(Default)]
+pub(super) struct TextBoxAnchorReads {
+    last: Option<((u64, u64, u32, u64), Pos)>,
+}
+
+struct TextBoxAnchorScope {
+    reads: Arc<Mutex<Option<TextBoxAnchorReads>>>,
+    previous: Option<TextBoxAnchorReads>,
+}
+
+impl Drop for TextBoxAnchorScope {
+    fn drop(&mut self) {
+        *self.reads.lock().unwrap_or_else(PoisonError::into_inner) = self.previous.take();
+    }
+}
+
 impl Session {
+    /// Share successful anchor reads during one UI pass. The document and revision still gate
+    /// reuse because a control can run a command before the rest of the ribbon is drawn.
+    pub fn reuse_text_box_anchors(&self) -> impl Drop + use<> {
+        let reads = Arc::clone(&self.text_box_anchor_reads);
+        let previous = reads.lock().unwrap_or_else(PoisonError::into_inner).replace(TextBoxAnchorReads::default());
+        TextBoxAnchorScope { reads, previous }
+    }
+
+    pub(crate) fn text_box_anchor(&self, part: u32) -> Option<Pos> {
+        let mut reads = self.text_box_anchor_reads.lock().unwrap_or_else(PoisonError::into_inner);
+        let (Some(epoch), Some(cache)) = (self.text_box_anchor_epoch, reads.as_mut()) else {
+            drop(reads);
+            return self.doc.text_box_anchor(part);
+        };
+        let key = (self.document_id(), self.rev(), part, epoch);
+        if let Some((cached, pos)) = &cache.last
+            && *cached == key
+        {
+            return Some(pos.clone());
+        }
+        let pos = self.doc.text_box_anchor(part)?;
+        cache.last = Some((key, pos.clone()));
+        Some(pos)
+    }
+
     /// Remember the caret as the place of an edit, for Go Back. Edits in the same paragraph as
     /// the last one (typing on) update that place rather than adding one.
     pub(super) fn note_edit(&mut self) {
@@ -372,4 +415,41 @@ pub(crate) fn blank_document(region: &wordcraft_geom::Region) -> Document {
     d.last_section.page_w = w;
     d.last_section.page_h = h;
     d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scoped_text_box_anchors_refresh_after_rollback_and_revision_reuse() {
+        let mut session = Session::new(Document::from_text("Body"));
+        let box_info = session.run("insert.textBox", &json!({"text": "Box"})).unwrap();
+        let part = u32::try_from(box_info["story"].as_u64().unwrap()).unwrap();
+        let saved_doc = session.doc.clone();
+        let saved_rev = session.rev();
+        let start = Pos::body(0, 0);
+        let props = CharProps::default();
+
+        let _outer = session.reuse_text_box_anchors();
+        session.doc.insert_text(&start, "discarded ", &props).unwrap();
+        session.touch();
+        let temporary_rev = session.rev();
+        let stale = session.text_box_anchor(part).unwrap();
+        let inner = session.reuse_text_box_anchors();
+        assert_eq!(session.text_box_anchor(part).as_ref(), Some(&stale));
+
+        session.doc = saved_doc;
+        session.restore_rev(saved_rev);
+        session.doc.insert_text(&start, "kept ", &props).unwrap();
+        session.touch();
+
+        assert_eq!(session.rev(), temporary_rev);
+        let fresh = session.doc.text_box_anchor(part).unwrap();
+        assert_ne!(fresh, stale);
+        assert_eq!(session.text_box_anchor(part).as_ref(), Some(&fresh));
+        drop(inner);
+        assert_eq!(session.text_box_anchor(part), Some(fresh));
+    }
 }

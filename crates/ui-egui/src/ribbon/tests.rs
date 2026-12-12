@@ -38,6 +38,88 @@ pub(super) fn tab_harness(app: WordApp, tab: &str) -> Harness {
     app_harness(app, vec2(2560.0, 900.0))
 }
 
+/// One active ribbon draw should inspect the owning paragraph's anchor only once, even though
+/// the tab strip and Shape Format controls ask for the same box.
+#[test]
+fn shape_format_pass_reuses_the_active_text_box_anchor() {
+    use wordcraft_doc::{Document, Path, Pos, StoryRef, para::OBJ, work::count_text_box_anchor_visits};
+    use wordcraft_engine::Selection;
+
+    let mut app = WordApp::new(Session::new(Document::from_text(&("Unrelated\n".repeat(384) + "Anchor"))), Default::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    let result = app.run("insert.textBox", json!({"text": "Inside", "width": 170, "height": 75})).unwrap();
+    let part: u32 = result["story"].as_u64().unwrap().try_into().unwrap();
+    let inside = Pos::new(StoryRef::Part(part), Path::top(0), 0);
+    let end = app.session.doc.text_box_anchor(part).unwrap();
+    let start = Pos { off: end.off - OBJ.len_utf8(), ..end.clone() };
+    let selected = Selection { anchor: start, focus: end };
+    let one_lookup = count_text_box_anchor_visits(|| {
+        assert!(app.session.doc.text_box_anchor(part).is_some());
+    });
+    assert!(one_lookup > 384);
+    app.ui.language = "en".into();
+    app.session.set_selection(Selection::caret(inside.clone()));
+    app.run("ui.tab", json!({"tab": "Shape Format"})).unwrap();
+
+    let mut h = crate::test_harness::builder().with_size(vec2(2560.0, 300.0)).build_ui_state(
+        |ui, (app, visits): &mut (WordApp, usize)| {
+            app.logic(ui.ctx());
+            *visits = count_text_box_anchor_visits(|| {
+                super::show(app, ui);
+            });
+        },
+        (app, 0),
+    );
+    // Match the app frame lifecycle for this harness's tuple state.
+    let app_frame = |h: &mut egui_kittest::Harness<'_, (WordApp, usize)>| {
+        let ctx = h.ctx.clone();
+        craft::ui::shell::embed::before_input(&ctx, |out| h.state_mut().0.frame_input(out));
+        h.step();
+    };
+    app_frame(&mut h);
+    assert_eq!(h.state().0.ui.tab, "Shape Format");
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_some());
+    assert!(h.query_by_label_contains("Rotation").is_some(), "the real Shape Format body drew");
+    assert_eq!(h.state().1, one_lookup, "the active ribbon inspected the anchor once");
+
+    let app = &mut h.state_mut().0;
+    app.session.set_selection(Selection::caret(Pos { off: 3, ..inside.clone() }));
+    assert_eq!(
+        count_text_box_anchor_visits(|| {
+            assert!(app.ribbon_slot_version().is_some());
+        }),
+        0,
+        "the active tab key uses the revision"
+    );
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    assert_eq!(
+        count_text_box_anchor_visits(|| {
+            assert!(app.ribbon_slot_version().is_some());
+        }),
+        one_lookup,
+        "the Home key inspected the anchor once"
+    );
+
+    h.state_mut().0.session.set_selection(selected);
+    app_frame(&mut h);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_some(), "selected shapes still expose the tab");
+    assert_eq!(h.state().1, 0, "a direct selection needs no anchor search");
+
+    h.state_mut().0.session.set_selection(Selection::caret(Pos::body(0, 0)));
+    app_frame(&mut h);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_none(), "the tab disappears outside the box");
+
+    let app = &mut h.state_mut().0;
+    app.session.set_selection(Selection::caret(inside));
+    let previous = app.session.document_id();
+    app.session.add_document(Document::from_text("Another document"));
+    app_frame(&mut h);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_none(), "switching documents cannot keep the box tab");
+    h.state_mut().0.session.switch_document(previous).unwrap();
+    app_frame(&mut h);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_some(), "the original document restores its box tab");
+}
+
 /// Click the ribbon button named `name` (role Button, exact name first).
 fn click_button(h: &mut Harness, name: &str) {
     let node = h

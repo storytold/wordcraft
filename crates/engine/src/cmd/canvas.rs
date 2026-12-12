@@ -45,7 +45,7 @@ pub fn text_box_member(s: &Session) -> Option<(Pos, usize, &InlineObject)> {
     if !s.doc.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox) {
         return None;
     }
-    let after = s.doc.text_box_anchor(id)?;
+    let after = s.text_box_anchor(id)?;
     let pos = Pos { off: after.off.checked_sub(wordcraft_doc::para::OBJ.len_utf8())?, ..after };
     let InlineObject::Group { children, canvas: Some(_), .. } = s.doc.para_at(&pos)?.object_at(pos.off)? else {
         return None;

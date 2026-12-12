@@ -126,6 +126,8 @@ impl Session {
             rev: _,
             protect_facts: _,
             format_state: _,
+            text_box_anchor_reads: _,
+            text_box_anchor_epoch: _,
             cache: _,
             layout: _,
             // The word being typed, like `column`: valid only while `sel` is where typing left it.
@@ -303,6 +305,9 @@ impl Session {
             return;
         }
         self.rev = rev;
+        // A nested read scope can restore an older entry when it exits. Change the key
+        // so both active and suspended reads miss after rollback.
+        self.text_box_anchor_epoch = self.text_box_anchor_epoch.and_then(|epoch| epoch.checked_add(1));
         for slot in &mut self.layout {
             if slot.as_ref().is_some_and(|l| l.0.0 != rev) {
                 *slot = None;

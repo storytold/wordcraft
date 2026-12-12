@@ -173,6 +173,9 @@ pub struct Session {
     protect_facts: std::sync::Mutex<Option<((u64, u64, String), crate::cmd::protect::Facts)>>,
     /// Cached result of [`crate::cmd::format::cached_state`] and the state key it was made for.
     pub(crate) format_state: std::sync::Mutex<Option<crate::cmd::format::StateCache>>,
+    text_box_anchor_reads: Arc<std::sync::Mutex<Option<query::TextBoxAnchorReads>>>,
+    /// A revision can be reused after rollback. Exhaustion disables scoped anchor reuse.
+    text_box_anchor_epoch: Option<u64>,
     /// How many times the document's body was replaced under the same [`Self::document_id`]
     /// (`document.setText`, version restore, compare, Undo/Redo). It is the body's IME
     /// replacement epoch: a composition must not survive the swap, even when the new body has

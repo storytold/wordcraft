@@ -8,6 +8,7 @@
 thread_local! {
     /// The steps counted on this thread.
     static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEXT_BOX_ANCHOR_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Count steps in a walk. Shared by document traversal and callers that measure related work.
@@ -17,6 +18,19 @@ pub fn steps(n: usize) {
     STEPS.with(|s| s.set(s.get().saturating_add(n as u64)));
     #[cfg(not(any(test, feature = "test-support")))]
     let _ = n;
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn text_box_anchor_visit() {
+    TEXT_BOX_ANCHOR_VISITS.with(|steps| steps.set(steps.get().saturating_add(1)));
+}
+
+/// The number of paragraphs inspected by text box anchor lookups during the action.
+#[cfg(any(test, feature = "test-support"))]
+pub fn count_text_box_anchor_visits(f: impl FnOnce()) -> usize {
+    let before = TEXT_BOX_ANCHOR_VISITS.with(std::cell::Cell::get);
+    f();
+    TEXT_BOX_ANCHOR_VISITS.with(std::cell::Cell::get).saturating_sub(before)
 }
 
 /// The steps `f` takes.

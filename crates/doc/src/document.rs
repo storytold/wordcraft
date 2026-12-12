@@ -303,6 +303,8 @@ impl Document {
         let stories = std::iter::once(StoryRef::Body).chain(self.parts.keys().filter(|k| **k != part).map(|k| StoryRef::Part(*k)));
         for story in stories {
             for path in self.para_paths(story) {
+                #[cfg(any(test, feature = "test-support"))]
+                crate::work::text_box_anchor_visit();
                 let Some(p) = self.para(story, &path) else { continue };
                 for (off, o) in p.objects_with_offsets() {
                     if o.text_boxes().contains(&part) {

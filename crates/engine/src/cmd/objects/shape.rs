@@ -44,7 +44,7 @@ pub fn text_box_target(s: &Session) -> Option<(Pos, u32)> {
     if !is_text_box(s, id) {
         return None;
     }
-    let after = s.doc.text_box_anchor(id)?;
+    let after = s.text_box_anchor(id)?;
     let off = after.off.checked_sub(wordcraft_doc::para::OBJ.len_utf8())?;
     Some((Pos { off, ..after }, id))
 }
