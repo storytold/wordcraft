@@ -1493,7 +1493,7 @@ fn eof_malformed_reason(unclosed: bool, root_count: usize) -> Option<String> {
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarScope, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.binding_entities*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*14,field.frames*10,field.ignorable_ns*2,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.process*2,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*2,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.binding_entities*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*14,field.frames*10,field.ignorable_ns*2,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.process*2,field.process_unresolved_locals*2,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*2,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1651,7 +1651,14 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     (&state.declared, &[], complete_entities.as_ref().map(|_| &entity_decls)),
                 );
                 let mc_data = build_mc_data(&mc_ignorable, &mc_process, reader.resolver());
-                let mc = McCompat { ignorable_ns: &mc_data.ignorable_ns, process: &mc_data.process, unresolved: mc_data.unresolved };
+                let mc = McCompat {
+                    ignorable_ns: &mc_data.ignorable_ns,
+                    process: &mc_data.process,
+                    unresolved: mc_data.unresolved,
+                    process_unresolved_locals: &mc_data.process_unresolved_locals,
+                    process_lost: mc_data.process_lost,
+                    ignorable_partial: mc_data.ignorable_partial,
+                };
                 let ev = ElementEvent {
                     ns: id.ns,
                     local: &id.local,
@@ -1746,7 +1753,14 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     (&state.declared, &decls, complete_entities.as_ref().map(|_| &entity_decls)),
                 );
                 let mc_data = build_mc_data(&mc_ignorable, &mc_process, reader.resolver());
-                let mc = McCompat { ignorable_ns: &mc_data.ignorable_ns, process: &mc_data.process, unresolved: mc_data.unresolved };
+                let mc = McCompat {
+                    ignorable_ns: &mc_data.ignorable_ns,
+                    process: &mc_data.process,
+                    unresolved: mc_data.unresolved,
+                    process_unresolved_locals: &mc_data.process_unresolved_locals,
+                    process_lost: mc_data.process_lost,
+                    ignorable_partial: mc_data.ignorable_partial,
+                };
                 let ev = ElementEvent {
                     ns: id.ns,
                     local: &id.local,
@@ -1941,23 +1955,48 @@ struct McData {
     ignorable_ns: Vec<String>,
     process: Vec<(String, String)>,
     unresolved: bool,
+    /// Local names of `mc:ProcessContent` tokens whose prefix could not
+    /// be resolved: the pair itself is lost, but the local name is
+    /// retained so the grammar walk can still withhold absence claims
+    /// for an element that could be the named wrapper.
+    process_unresolved_locals: Vec<String>,
+    /// The `mc:ProcessContent` attribute was present but its value could
+    /// not be delivered, or the attribute's own namespace prefix was
+    /// unresolved: the declared pair set is lost entirely.
+    process_lost: bool,
+    /// The `mc:Ignorable` namespace set may be incomplete: its value
+    /// could not be delivered, or one of its tokens could not be
+    /// resolved.
+    ignorable_partial: bool,
 }
 
 /// Resolve the delivered `mc:Ignorable` / `mc:ProcessContent` values of
 /// one element against the in-scope namespace bindings. A token whose
 /// prefix cannot be resolved, or a value that could not be delivered,
 /// marks the state unresolved instead of guessing an effective parent.
+/// Uncertainty is retained independently of the pairs that did resolve:
+/// a lost `mc:ProcessContent` token keeps its local name in
+/// `process_unresolved_locals`, and an undeliverable `mc:ProcessContent`
+/// value sets `process_lost`, so the grammar walk can withhold absence
+/// claims for any element the lost selector could have named.
 fn build_mc_data(ignorable: &GrammarAttrValue, process: &GrammarAttrValue, res: &NamespaceResolver) -> McData {
     observation_contract! {
         rules: "-";
-        collections: "field.ignorable_ns*2,field.process*2,type.Vec*2";
+        collections: "field.ignorable_ns*2,field.process*2,field.process_unresolved_locals*2,type.Vec*3";
         scope: "one element's mc:Ignorable and mc:ProcessContent tokens resolved against the in-scope namespace bindings";
         loss: "a token whose prefix is unknown or undeclared, or an attribute value that could not be delivered";
-        fallback: "unresolvable tokens and undeliverable values set unresolved so the grammar walk withholds absence claims instead of resolving an effective parent";
+        fallback: "unresolvable tokens and undeliverable values set unresolved so the grammar walk withholds absence claims instead of resolving an effective parent; a lost ProcessContent token retains its local name and an undeliverable ProcessContent value sets process_lost, so uncertainty survives independently of the pairs that did resolve";
         package_loss: "independent";
     }
 
-    let mut data = McData { ignorable_ns: Vec::new(), process: Vec::new(), unresolved: false };
+    let mut data = McData {
+        ignorable_ns: Vec::new(),
+        process: Vec::new(),
+        unresolved: false,
+        process_unresolved_locals: Vec::new(),
+        process_lost: false,
+        ignorable_partial: false,
+    };
     match ignorable {
         GrammarAttrValue::Present(value) => {
             for token in value.split_whitespace() {
@@ -1969,11 +2008,17 @@ fn build_mc_data(ignorable: &GrammarAttrValue, process: &GrammarAttrValue, res: 
                             data.ignorable_ns.push(uri);
                         }
                     }
-                    _ => data.unresolved = true,
+                    _ => {
+                        data.unresolved = true;
+                        data.ignorable_partial = true;
+                    }
                 }
             }
         }
-        GrammarAttrValue::ValueUnreadable | GrammarAttrValue::IdentityUnresolved => data.unresolved = true,
+        GrammarAttrValue::ValueUnreadable | GrammarAttrValue::IdentityUnresolved => {
+            data.unresolved = true;
+            data.ignorable_partial = true;
+        }
         GrammarAttrValue::Missing => {}
     }
     match process {
@@ -1986,11 +2031,20 @@ fn build_mc_data(ignorable: &GrammarAttrValue, process: &GrammarAttrValue, res: 
                             data.process.push(pair);
                         }
                     }
-                    _ => data.unresolved = true,
+                    _ => {
+                        data.unresolved = true;
+                        let local = token.split_once(':').map_or(token, |(_, l)| l);
+                        if !local.is_empty() && !data.process_unresolved_locals.iter().any(|l| l == local) {
+                            data.process_unresolved_locals.push(local.to_string());
+                        }
+                    }
                 }
             }
         }
-        GrammarAttrValue::ValueUnreadable | GrammarAttrValue::IdentityUnresolved => data.unresolved = true,
+        GrammarAttrValue::ValueUnreadable | GrammarAttrValue::IdentityUnresolved => {
+            data.unresolved = true;
+            data.process_lost = true;
+        }
         GrammarAttrValue::Missing => {}
     }
     data
