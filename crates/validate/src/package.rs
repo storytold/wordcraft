@@ -158,9 +158,12 @@ pub(crate) struct Rel {
     pub role: RelationKind,
     /// Resolved package path for internal targets; `None` for external ones.
     pub target_abs: Option<String>,
+    /// The same path as `target_abs`, but as spelled in the relationship (percent-escapes kept);
+    /// `None` for external targets. Matched against stored entry names, which are never decoded.
+    pub target_spelled: Option<String>,
     /// Whether every percent-escape in the resolved target decoded to valid UTF-8 and none encoded a
     /// separator (`%2F`, `%5C`), so `target_abs` carries no lossy replacement text or invented path
-    /// segments and may be matched against decoded entry names.
+    /// segments; a target that is not lossless is never rewritten to a stored entry spelling.
     pub target_lossless: bool,
     pub external: bool,
 }
@@ -1653,22 +1656,22 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
     seen
 }
 
-/// Rewrite each resolved internal target to the stored spelling of its entry when the entry's name
-/// matches only after percent-decoding. Relationship targets are URIs and `resolve` decodes them,
-/// but a zip item name such as `word/media/my%20image.png` is the encoded form of the same part
-/// and is stored undecoded. Rewriting once, here, lets every later comparison of a target against
-/// an entry name (dangling, reachability, ownership, content type) agree. An entry that matches as
-/// stored always wins; otherwise the first entry in archive order that matches after decoding.
-/// An entry whose name does not decode to valid UTF-8 is never a decoded fallback, so distinct
-/// invalid escapes cannot collapse onto the same lossy replacement text, and an entry whose name
-/// encodes a separator (`%2F`, `%5C`) is never one either, since an encoded slash is not a path
-/// separator; likewise a target whose
-/// escapes did not decode to valid UTF-8, or that encoded a separator, is never rewritten to a decoded fallback. When entry discovery is
-/// incomplete no decoded fallback is chosen: the exact spelling may sit beyond the examined prefix.
+/// Rewrite each resolved internal target to the stored spelling of its entry when the entry
+/// matches the target only as spelled. Relationship targets are URIs and `resolve` decodes them,
+/// but a zip item name is never decoded: an entry `word/media/my%20image.png` is the part named
+/// with those literal escapes, and only a target spelled with the same escapes
+/// (`media/my%20image.png`) refers to it; the unescaped `media/my image.png` is a different name.
+/// Rewriting once, here, lets every later comparison of a target against an entry name (dangling,
+/// reachability, ownership, content type) agree. A decoded target that matches an entry as stored
+/// always wins and is left alone; otherwise the as-spelled target is matched against the stored
+/// names and, on a hit, replaces the decoded one. Matching is ASCII case-insensitive. A target whose
+/// escapes did not decode to valid UTF-8, or that encoded a separator, is never rewritten. When
+/// entry discovery is incomplete nothing is rewritten: the exact spelling may sit beyond the
+/// examined prefix.
 fn align_targets_with_entries(entries: &[Entry], rels: &mut [RelsPart], entries_complete: bool) {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*1,type.HashMap*2,type.HashSet*2";
+        collections: "field.rels*1,type.HashMap*1";
         scope: "internal part-name spelling alignment of resolved relationship targets; no absence is concluded";
         loss: "raw entries may be an examined prefix";
         fallback: "an unmatched target, or any target while entry discovery is incomplete, keeps its resolved spelling";
@@ -1678,23 +1681,14 @@ fn align_targets_with_entries(entries: &[Entry], rels: &mut [RelsPart], entries_
     if !entries_complete {
         return;
     }
-    let mut exact: HashSet<String> = HashSet::new();
-    let mut decoded: HashMap<String, &str> = HashMap::new();
-    for e in entries.iter().filter(|e| !e.is_dir) {
-        exact.insert(e.name.to_ascii_lowercase());
-        // An encoded `/` or `\` is a character of a segment, not a path separator, so decoding
-        // it would move the entry into another folder; such an entry only matches as stored.
-        if encodes_separator(&e.name) {
+    let stored: HashMap<String, &str> = entries.iter().filter(|e| !e.is_dir).map(|e| (e.name.to_ascii_lowercase(), e.name.as_str())).collect();
+    for rel in rels.iter_mut().flat_map(|rp| rp.rels.iter_mut()).filter(|r| r.target_lossless) {
+        let (Some(target), Some(spelled)) = (rel.target_abs.as_mut(), rel.target_spelled.as_ref()) else { continue };
+        if stored.contains_key(&target.to_ascii_lowercase()) {
             continue;
         }
-        if let Ok(name) = String::from_utf8(percent_decode_bytes(&e.name)) {
-            decoded.entry(name.to_ascii_lowercase()).or_insert(e.name.as_str());
-        }
-    }
-    for target in rels.iter_mut().flat_map(|rp| rp.rels.iter_mut()).filter(|r| r.target_lossless).filter_map(|r| r.target_abs.as_mut()) {
-        let key = target.to_ascii_lowercase();
-        if let (None, Some(stored)) = (exact.get(&key), decoded.get(&key)) {
-            *target = (*stored).to_string();
+        if let Some(name) = stored.get(&spelled.to_ascii_lowercase()) {
+            *target = (*name).to_string();
         }
     }
 }
@@ -1703,14 +1697,14 @@ fn align_targets_with_entries(entries: &[Entry], rels: &mut [RelsPart], entries_
 /// following the OPC resolution steps: strip any query/fragment (OPC §§6.3.2, 6.4),
 /// percent-decode each segment, and root-clamp `..` segments (a leading `/` is
 /// package-absolute). Part-name equivalence itself is ASCII case-insensitive (§6.2.2.3) and is
-/// applied by the caller when it looks the result up. Also reports whether every decoded segment
-/// was valid UTF-8 and encoded no separator (`%2F`, `%5C`): the bytes are checked before the lossy
-/// conversion, so `false` marks a path that contains replacement text or a decoded separator that
-/// was not one in the target, and must not be matched against decoded entry names.
-pub(crate) fn resolve(dir: &str, target: &str) -> (String, bool) {
+/// applied by the caller when it looks the result up. Returns the decoded path, whether every
+/// decoded segment was valid UTF-8 and encoded no separator (`%2F`, `%5C`) (`false` marks a path
+/// that contains replacement text or a decoded separator that was not one in the target), and the
+/// same path as spelled, with the escapes kept; `.` and `..` are decided on the decoded segment.
+pub(crate) fn resolve(dir: &str, target: &str) -> (String, bool, String) {
     observation_contract! {
         rules: "-";
-        collections: "type.Vec*2";
+        collections: "type.Vec*4";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1732,19 +1726,29 @@ pub(crate) fn resolve(dir: &str, target: &str) -> (String, bool) {
         }
     };
     let target = target.split(['?', '#']).next().unwrap_or(target);
-    let mut parts: Vec<String> =
-        if target.starts_with('/') { Vec::new() } else { dir.split('/').filter(|s| !s.is_empty()).map(&mut decode).collect() };
-    for seg in target.split('/') {
-        let seg = decode(seg);
+    let mut parts: Vec<String> = Vec::new();
+    let mut spelled: Vec<&str> = Vec::new();
+    if !target.starts_with('/') {
+        for seg in dir.split('/').filter(|s| !s.is_empty()) {
+            parts.push(decode(seg));
+            spelled.push(seg);
+        }
+    }
+    for raw in target.split('/') {
+        let seg = decode(raw);
         match seg.as_str() {
             "" | "." => {}
             ".." => {
                 parts.pop();
+                spelled.pop();
             }
-            _ => parts.push(seg),
+            _ => {
+                parts.push(seg);
+                spelled.push(raw);
+            }
         }
     }
-    (parts.join("/"), lossless)
+    (parts.join("/"), lossless, spelled.join("/"))
 }
 
 /// Whether `s` contains a percent-encoded path separator (`%2F` or `%5C`).
@@ -2259,11 +2263,11 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
     }
     let complete = !id.is_empty() && !kind.is_empty() && !target.is_empty();
     let external = attr_plain(e, b"TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
-    let (target_abs, target_lossless) = match (!external).then(|| resolve(dir, &target)) {
-        Some((abs, lossless)) => (Some(abs), lossless),
-        None => (None, true),
+    let (target_abs, target_lossless, target_spelled) = match (!external).then(|| resolve(dir, &target)) {
+        Some((abs, lossless, spelled)) => (Some(abs), lossless, Some(spelled)),
+        None => (None, true, None),
     };
-    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, target_lossless, external }, complete))
+    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, target_spelled, target_lossless, external }, complete))
 }
 
 /// An unqualified OPC attribute; foreign qualified lookalikes never declare OPC metadata.
@@ -2283,12 +2287,13 @@ mod tests {
 
     fn aligned(names: &[&str], target: &str, entries_complete: bool) -> String {
         let entries: Vec<Entry> = names.iter().map(|n| blank_entry((*n).to_string(), false)).collect();
-        let (target_abs, target_lossless) = resolve("word", target);
+        let (target_abs, target_lossless, target_spelled) = resolve("word", target);
         let rel = Rel {
             id: crate::scan::RelId::from("rId1".to_string()),
             kind: String::new(),
             role: RelationKind::Other,
             target_abs: Some(target_abs),
+            target_spelled: Some(target_spelled),
             target_lossless,
             external: false,
         };
@@ -2302,6 +2307,8 @@ mod tests {
     fn decoded_fallback_aligns_only_for_complete_discovery() {
         assert_eq!(aligned(&["word/media/my%20image.png"], "media/my%20image.png", true), "word/media/my%20image.png");
         assert_eq!(aligned(&["word/media/my%20image.png"], "media/my%20image.png", false), "word/media/my image.png");
+        // An encoded entry is not the unescaped name.
+        assert_eq!(aligned(&["word/media/my%20image.png"], "media/my image.png", true), "word/media/my image.png");
     }
 
     #[test]
