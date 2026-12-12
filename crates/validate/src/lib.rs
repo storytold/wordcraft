@@ -1649,6 +1649,9 @@ fn rel_targets_content_type(pkg: &Package, rel: &package::Rel, want: &str) -> bo
         package_loss: "independent";
     }
 
+    if rel.is_effective_external() {
+        return false;
+    }
     rel.target_abs.as_deref().and_then(|target| pkg.content_types.of(target)).is_some_and(|ct| ct.eq_ignore_ascii_case(want))
 }
 
@@ -13497,4 +13500,17 @@ mod cr8303_fix2_tests {
         }
     }
 
+    #[test]
+    fn cr8303_fix2_rel_targets_content_type_requires_an_internal_relationship() {
+        let sees_text_xml = |pkg: &Package| {
+            let rp = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case("word/_rels/document.xml.rels")).unwrap();
+            let rel = rp.rels.iter().find(|r| r.id.as_str() == "c").unwrap();
+            rel_targets_content_type(pkg, rel, "text/xml")
+        };
+        let internal = pkg_with_links(r#" TargetMode="Internal""#);
+        assert!(sees_text_xml(&internal), "internal link must see its target type");
+        for (label, pkg) in [("explicit-external", pkg_with_links(r#" TargetMode="External""#)), ("dtd-defaulted-external", pkg_with_links(""))] {
+            assert!(!sees_text_xml(&pkg), "{label}: an effectively external relationship is not internal");
+        }
+    }
 }
