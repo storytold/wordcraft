@@ -6,6 +6,10 @@ use super::{
     StoryRef, Target, XyzDestination, krilla, write,
 };
 
+/// The start of a link target naming a footnote or endnote story by its id (#7288): no bookmark or
+/// address can start with it.
+pub(crate) const NOTE_TARGET: &str = "\u{1}note:";
+
 /// A leading page or column break can be placed separately from the heading.
 pub(super) fn first_heading_line(para: &wordcraft_layout::para::ParaLayout) -> usize {
     para.lines
@@ -71,6 +75,17 @@ impl Exporter<'_> {
     }
 
     pub(super) fn link_target(&self, target: &str) -> Option<Target> {
+        if let Some(id) = target.strip_prefix(NOTE_TARGET) {
+            let id: u32 = id.parse().ok()?;
+            // The note's first paragraph placed, which is in a cell when the note starts with a table.
+            let story = StoryRef::Part(id);
+            return self
+                .doc
+                .para_paths(story)
+                .iter()
+                .find_map(|path| self.locate(story, path))
+                .map(|(page, x, y)| Target::Destination(XyzDestination::new(page, Point::from_xy(x, y)).into()));
+        }
         if let Some(name) = target.strip_prefix('#') {
             self.bookmark(name).map(|(page, x, y)| Target::Destination(XyzDestination::new(page, Point::from_xy(x, y)).into()))
         } else {
@@ -133,9 +148,70 @@ impl Exporter<'_> {
                 Some((para, child)) => LinkTag::Group { para, child, at: link.at },
                 None => LinkTag::Standalone(link.at),
             };
-            v.push((Annotation::new_link(LinkAnnotation::new(rect, t), Some(link.target.clone())), tag));
+            // A note's link says where it goes, not the target's internal name.
+            let alt = match link.target.strip_prefix(NOTE_TARGET).and_then(|id| id.parse::<u32>().ok()) {
+                Some(id) if self.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Endnote) => "Go to endnote".to_string(),
+                Some(_) => "Go to footnote".to_string(),
+                None => link.target.clone(),
+            };
+            v.push((Annotation::new_link(LinkAnnotation::new(rect, t), Some(alt)), tag));
         }
         v
+    }
+
+    /// Links from the footnote and endnote reference marks on layout page `pi` to their notes, as
+    /// Word's PDF export makes them (#7288): over each mark, to the top of its note's first line.
+    pub(crate) fn note_links(&mut self, pi: usize) {
+        let Some(page) = self.lay.pages.get(pi) else { return };
+        // A mark cut off by its cell (a row of exact height) isn't drawn, so isn't linked.
+        let clips = wordcraft_layout::display::LineClips::new(&page.items);
+        let mut found = Vec::new();
+        for (i, it) in page.items.iter().enumerate() {
+            let Placed::Lines { story, para, l0, l1, .. } = it else { continue };
+            // Read where its line is, as the page's items are ([`Exporter::page`]).
+            let read = (self.at.0, page.reading.get(i).copied().unwrap_or(i).saturating_add(1).min(usize::MAX - 1));
+            let (Some(first), Some(last)) = (para.lines.get(*l0), l1.checked_sub(1).and_then(|l| para.lines.get(l))) else { continue };
+            for &(ci, id) in &para.notes {
+                // Marks on this piece's lines, in another story than the note's own.
+                if !(first.c0..last.c1).contains(&ci) || *story == StoryRef::Part(id) {
+                    continue;
+                }
+                let Some(c) = para.clusters.get(ci) else { continue };
+                // In this piece (a repeated table header row shows the mark again on later pages):
+                // over the mark itself, wherever right-to-left text around it puts it.
+                for r in wordcraft_layout::DocLayout::text_boxes_in(it, c.start, c.end) {
+                    let r = match clips.of(it) {
+                        Some(clip) => {
+                            let (x0, y0) = (r.x.max(clip.x), r.y.max(clip.y));
+                            let (x1, y1) = (r.right().min(clip.right()), r.bottom().min(clip.bottom()));
+                            if x1 <= x0 || y1 <= y0 {
+                                continue;
+                            }
+                            (x0, y0, x1, y1)
+                        }
+                        None => (r.x, r.y, r.right(), r.bottom()),
+                    };
+                    // In a turned text box, turned with its lines about the box's centre: the
+                    // box around the turned mark (a link is upright).
+                    let r = match clips.spin_of(it) {
+                        Some((frame, spin)) => {
+                            let (cx, cy) = (frame.x + frame.w / 2.0, frame.y + frame.h / 2.0);
+                            let corners = [(r.0, r.1), (r.2, r.1), (r.0, r.3), (r.2, r.3)].map(|(x, y)| spin.apply(cx, cy, x, y));
+                            corners
+                                .iter()
+                                .fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |b, &(x, y)| (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y)))
+                        }
+                        None => r,
+                    };
+                    found.push((r.0, r.1, r.2, r.3, id, read));
+                }
+            }
+        }
+        for (x0, y0, x1, y1, id, at) in found {
+            if x1 > x0 && y1 > y0 && self.links.len() < 10_000 {
+                self.links.push(super::LinkRect { x0, y0, x1, y1, target: format!("{NOTE_TARGET}{id}"), tag: None, at });
+            }
+        }
     }
 
     /// The outline from body headings (outline levels 1–9) on the exported pages.

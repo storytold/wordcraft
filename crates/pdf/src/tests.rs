@@ -4958,3 +4958,273 @@ fn devanagari_prebase_vowels_extract_in_logical_order() {
     assert!(text.contains("नमस्ते"), "{text:?}");
     assert_eq!(text.trim(), "किताब दिन हिंदी नमस्ते");
 }
+
+/// #7288: a footnote's and an endnote's reference marks link to their notes, as in Word's PDF.
+#[test]
+fn note_reference_marks_link_to_their_notes() {
+    use wordcraft_doc::para::{InlineObject, NoteKind};
+    let mut d = Document::from_text("Body text here.");
+    let mut note = |kind, part, at: usize, text: &str| {
+        let id = d.add_part(part, vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(text, Default::default()))]);
+        d.insert_object(&wordcraft_doc::Pos::body(0, at), InlineObject::NoteRef { kind, id, custom: String::new() }, &Default::default()).unwrap();
+    };
+    note(NoteKind::Endnote, wordcraft_doc::PartKind::Endnote, 15, "The endnote.");
+    note(NoteKind::Footnote, wordcraft_doc::PartKind::Footnote, 4, "The footnote.");
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap()).into_owned();
+    let links = raw.matches("/Subtype /Link").count() + raw.matches("/Subtype/Link").count();
+    assert_eq!(links, 2, "one link from each mark");
+    assert!(raw.contains("Go to footnote") && raw.contains("Go to endnote"), "each says where it goes");
+    assert!(!raw.contains("note:"), "no internal target name in the file");
+    // Without links, none.
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, links: false, ..Default::default() }).unwrap()).into_owned();
+    assert!(!raw.contains("/Subtype /Link") && !raw.contains("/Subtype/Link"));
+}
+
+/// #9837 review: a note that starts with a table, and a mark in a cell whose text runs down, still
+/// get their links: the target is the note's first paragraph placed, in a cell if need be, and a
+/// turned mark's box spans its line's thickness.
+#[test]
+fn note_links_reach_a_table_and_come_from_turned_text() {
+    use wordcraft_doc::para::{InlineObject, NoteKind};
+    let note_ref = |id| InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() };
+    // A footnote whose story starts with a table.
+    let mut d = Document::from_text("Body text here.");
+    let mut t = wordcraft_doc::Table::new(1, 1, 200.0);
+    t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("In a cell", CharProps::default()))];
+    let id = d.add_part(wordcraft_doc::PartKind::Footnote, vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t)), para_block(Paragraph::new())]);
+    d.insert_object(&wordcraft_doc::Pos::body(0, 4), note_ref(id), &CharProps::default()).unwrap();
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap()).into_owned();
+    assert_eq!(raw.matches("/Subtype /Link").count() + raw.matches("/Subtype/Link").count(), 1, "a note starting with a table");
+    // A mark in a cell whose text runs top to bottom.
+    let mut d = Document::from_text("After");
+    let mut t = wordcraft_doc::Table::new(1, 1, 200.0);
+    t.rows[0].cells[0].props.text_direction = wordcraft_doc::props::TextDirection::Down;
+    t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("Mark", CharProps::default()))];
+    d.body.insert(0, std::sync::Arc::new(wordcraft_doc::Block::Table(t)));
+    let id = d.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("The note.", CharProps::default()))]);
+    let at = wordcraft_doc::Pos { story: wordcraft_doc::StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, 0, 0]), off: 4 };
+    d.insert_object(&at, note_ref(id), &CharProps::default()).unwrap();
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap()).into_owned();
+    assert_eq!(raw.matches("/Subtype /Link").count() + raw.matches("/Subtype/Link").count(), 1, "a mark in turned text");
+}
+
+/// #9837 review: a note link is read where its mark's line is, not after the rest of the page.
+#[test]
+fn a_note_link_is_read_at_its_mark() {
+    use wordcraft_doc::para::{InlineObject, NoteKind};
+    let mut d = Document::from_text("First paragraph.\nSecond, with the mark.\nThird paragraph.");
+    let id = d.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("The note.", CharProps::default()))]);
+    d.insert_object(
+        &wordcraft_doc::Pos::body(1, 6),
+        InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() },
+        &CharProps::default(),
+    )
+    .unwrap();
+    let lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let outlined = HashSet::new();
+    let mut ex = Exporter {
+        doc: &d,
+        lay: &lay,
+        opts: &PdfOptions::default(),
+        out_index: [(0, (0, Fit::of(&lay.pages[0], None)))].into_iter().collect(),
+        fonts: HashMap::new(),
+        font_error: None,
+        outlined: &outlined,
+        cmaps: HashMap::new(),
+        images: HashMap::new(),
+        vectors: HashMap::new(),
+        tags: Vec::new(),
+        tag_index: HashMap::new(),
+        objects: crate::exporter::ObjectLookup::new(&d),
+        at: (1, usize::MAX),
+        links: Vec::new(),
+        last_link: None,
+        bookmarks: std::cell::OnceCell::new(),
+    };
+    ex.note_links(0);
+    let page = &lay.pages[0];
+    let i = page.items.iter().position(|it| matches!(it, Placed::Lines { path, .. } if *path == wordcraft_doc::Path::top(1))).unwrap();
+    let read = page.reading.get(i).copied().unwrap_or(i) + 1;
+    assert_eq!(ex.links.iter().map(|l| l.at).collect::<Vec<_>>(), [(1, read)]);
+}
+
+/// #9837 review: a note mark in a table's header row is linked again where the row repeats at the
+/// top of a later page.
+#[test]
+fn a_note_mark_in_a_repeated_header_row_links_on_each_page() {
+    use wordcraft_doc::para::{InlineObject, NoteKind};
+    let mut d = Document::from_text("After");
+    let mut t = wordcraft_doc::Table::new(80, 1, 200.0);
+    t.rows[0].props.header = true;
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.cells[0].blocks = vec![para_block(Paragraph::with_text(&format!("Row {i}"), CharProps::default()))];
+    }
+    d.body.insert(0, std::sync::Arc::new(wordcraft_doc::Block::Table(t)));
+    let id = d.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("The note.", CharProps::default()))]);
+    let at = wordcraft_doc::Pos { story: wordcraft_doc::StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, 0, 0]), off: 5 };
+    d.insert_object(&at, InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() }, &CharProps::default()).unwrap();
+    let pages = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default()).pages.len();
+    assert!(pages >= 2, "the table runs on to a second page");
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap()).into_owned();
+    assert_eq!(raw.matches("/Subtype /Link").count() + raw.matches("/Subtype/Link").count(), pages, "one link per page the header row is on");
+}
+
+/// The note links made on the first page of `d`, laid out as `lay`: (x0, y0, x1, y1) on the page.
+fn note_link_boxes(d: &Document, lay: &wordcraft_layout::DocLayout) -> Vec<(f32, f32, f32, f32)> {
+    let outlined = HashSet::new();
+    let mut ex = Exporter {
+        doc: d,
+        lay,
+        opts: &PdfOptions::default(),
+        out_index: [(0, (0, Fit::of(&lay.pages[0], None)))].into_iter().collect(),
+        fonts: HashMap::new(),
+        font_error: None,
+        outlined: &outlined,
+        cmaps: HashMap::new(),
+        images: HashMap::new(),
+        vectors: HashMap::new(),
+        tags: Vec::new(),
+        tag_index: HashMap::new(),
+        objects: crate::exporter::ObjectLookup::new(d),
+        at: (1, usize::MAX),
+        links: Vec::new(),
+        last_link: None,
+        bookmarks: std::cell::OnceCell::new(),
+    };
+    ex.note_links(0);
+    ex.links.iter().map(|l| (l.x0, l.y0, l.x1, l.y1)).collect()
+}
+
+/// #9837 review: a note mark cut off by its cell (a row of exact height) isn't drawn, so it gets
+/// no link; one in the part of the cell that shows does.
+#[test]
+fn a_note_mark_cut_off_by_its_cell_is_not_linked() {
+    use wordcraft_doc::para::NoteKind;
+    let mut d = Document::from_text("After");
+    let mut t = Table::new(1, 1, 200.0);
+    t.rows[0].props.height = Some(20.0);
+    t.rows[0].props.height_rule = wordcraft_doc::props::HeightRule::Exact;
+    t.rows[0].cells[0].blocks = ["Shown", "Cut", "Off"].iter().map(|s| para_block(Paragraph::with_text(s, CharProps::default()))).collect();
+    d.body.insert(0, Arc::new(Block::Table(t)));
+    for (para, off) in [(0, 5), (2, 3)] {
+        let id = d.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("The note.", CharProps::default()))]);
+        let at = wordcraft_doc::Pos { story: wordcraft_doc::StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, 0, para]), off };
+        d.insert_object(&at, InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() }, &CharProps::default()).unwrap();
+    }
+    let lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let boxes = note_link_boxes(&d, &lay);
+    assert_eq!(boxes.len(), 1, "only the mark the row shows is linked: {boxes:?}");
+}
+
+/// #9837 review: a note mark right after right-to-left text in a left-to-right paragraph is linked
+/// over itself only, not over the right-to-left text beside it.
+#[test]
+fn a_note_link_after_right_to_left_text_covers_only_its_mark() {
+    use wordcraft_doc::para::NoteKind;
+    let mut d = Document::from_text("אבגדX");
+    let id = d.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("The note.", CharProps::default()))]);
+    let at = wordcraft_doc::Pos::body(0, "אבגד".len());
+    d.insert_object(&at, InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() }, &CharProps::default()).unwrap();
+    let lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let adv = lay.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { story: wordcraft_doc::StoryRef::Body, para, .. } => {
+                para.notes.first().and_then(|n| para.clusters.get(n.0)).map(|c| c.adv)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let boxes = note_link_boxes(&d, &lay);
+    assert_eq!(boxes.len(), 1, "{boxes:?}");
+    let w = boxes[0].2 - boxes[0].0;
+    assert!(w > 0.0 && w <= adv + 0.5, "the link is as wide as the mark ({adv}), not the Hebrew text beside it: {w}");
+}
+
+/// #9837 review: a note mark in a turned text box is linked where it is drawn, turned with the box
+/// about the box's centre.
+#[test]
+fn a_note_link_in_a_turned_text_box_turns_with_it() {
+    use wordcraft_doc::para::{Anchor, Float, NoteKind, ShapeKind, Wrap};
+    let mut d = Document::from_text("Body");
+    let note = d.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("The note.", CharProps::default()))]);
+    let mut p = Paragraph::with_text("Mark", CharProps::default());
+    p.insert_object(4, InlineObject::NoteRef { kind: NoteKind::Footnote, id: note, custom: String::new() }, &CharProps::default()).unwrap();
+    let story = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(p)]);
+    let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 100.0, y: 300.0, rot: 90.0, ..Default::default() };
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 200.0,
+        h: 40.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float,
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    d.insert_object(&wordcraft_doc::Pos::body(0, 4), shape, &Default::default()).unwrap();
+    let lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &lay.pages[0];
+    let frame = page.items.iter().find_map(|it| if let Placed::Object { rect, text_box: Some(_), .. } = it { Some(*rect) } else { None }).unwrap();
+    let (line, para) = page
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { story: wordcraft_doc::StoryRef::Part(id), para, .. } if *id == story => Some((it, para)),
+            _ => None,
+        })
+        .unwrap();
+    let c = para.notes.first().and_then(|n| para.clusters.get(n.0)).unwrap();
+    let mark = wordcraft_layout::DocLayout::text_boxes_in(line, c.start, c.end)[0];
+    let (cx, cy) = (frame.x + frame.w / 2.0, frame.y + frame.h / 2.0);
+    let want = wordcraft_geom::Spin::new(90.0, false, false).apply(cx, cy, mark.x + mark.w / 2.0, mark.y + mark.h / 2.0);
+    let boxes = note_link_boxes(&d, &lay);
+    assert_eq!(boxes.len(), 1, "{boxes:?}");
+    let got = ((boxes[0].0 + boxes[0].2) / 2.0, (boxes[0].1 + boxes[0].3) / 2.0);
+    assert!((got.0 - want.0).abs() < 0.5 && (got.1 - want.1).abs() < 0.5, "the link is over the turned mark at {want:?}: {got:?}");
+    assert!((boxes[0].2 - boxes[0].0 - mark.h).abs() < 0.5, "turned a quarter, the mark is as wide as it was tall: {boxes:?} {mark:?}");
+}
+
+/// #9837 review: a note mark in a table in a turned text box, cut off by its cell (a row of exact
+/// height), isn't linked: the cell clips the box's lines before they are turned.
+#[test]
+fn a_note_mark_cut_off_by_a_cell_in_a_turned_text_box_is_not_linked() {
+    use wordcraft_doc::para::{Anchor, Float, NoteKind, ShapeKind, Wrap};
+    let mut d = Document::from_text("Body");
+    let note = d.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("The note.", CharProps::default()))]);
+    let mut off = Paragraph::with_text("Off", CharProps::default());
+    off.insert_object(3, InlineObject::NoteRef { kind: NoteKind::Footnote, id: note, custom: String::new() }, &CharProps::default()).unwrap();
+    let mut t = Table::new(1, 1, 150.0);
+    t.rows[0].props.height = Some(20.0);
+    t.rows[0].props.height_rule = wordcraft_doc::props::HeightRule::Exact;
+    t.rows[0].cells[0].blocks = vec![
+        para_block(Paragraph::with_text("Shown", CharProps::default())),
+        para_block(Paragraph::with_text("Cut", CharProps::default())),
+        para_block(off),
+    ];
+    let story = d.add_part(wordcraft_doc::PartKind::TextBox, vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())]);
+    let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 100.0, y: 300.0, rot: 90.0, ..Default::default() };
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 200.0,
+        h: 120.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float,
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    d.insert_object(&wordcraft_doc::Pos::body(0, 4), shape, &Default::default()).unwrap();
+    let lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let laid = lay.pages[0].items.iter().any(|it| matches!(it, Placed::Lines { para, .. } if !para.notes.is_empty()));
+    assert!(laid, "the mark's line is laid out (and cut off by its cell)");
+    let boxes = note_link_boxes(&d, &lay);
+    assert!(boxes.is_empty(), "the mark the cell cuts off isn't linked: {boxes:?}");
+}
