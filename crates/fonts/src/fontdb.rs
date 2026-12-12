@@ -143,6 +143,10 @@ pub struct FontDb {
     /// for databases with system font directories, or injected in tests.
     #[cfg(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos")))))]
     fontconfig: RwLock<Option<Arc<crate::fontconfig::FontconfigAliases>>>,
+    /// Bumped whenever `fontconfig` is invalidated or replaced so an in-flight alias load that
+    /// started before a rescan is discarded without prematurely advancing `generation`.
+    #[cfg(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos")))))]
+    fontconfig_epoch: AtomicU64,
 }
 
 impl FontDb {
@@ -205,6 +209,8 @@ impl FontDb {
             catalog_gen: AtomicU32::new(0),
             #[cfg(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos")))))]
             fontconfig: RwLock::new(None),
+            #[cfg(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos")))))]
+            fontconfig_epoch: AtomicU64::new(0),
         }
     }
 
@@ -304,7 +310,7 @@ impl FontDb {
     }
 
     /// Return the cached fontconfig aliases, or compute them via `loader` and cache only if no
-    /// concurrent rescan invalidated `generation` during the load.
+    /// concurrent rescan invalidated `fontconfig_epoch` during the load.
     #[cfg(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos")))))]
     pub(crate) fn get_or_load_fontconfig(
         &self,
@@ -315,10 +321,10 @@ impl FontDb {
             if let Some(aliases) = self.fontconfig.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
                 return aliases;
             }
-            let generation = self.generation.load(Ordering::Acquire);
+            let epoch = self.fontconfig_epoch.load(Ordering::Acquire);
             let loaded = Arc::new(loader());
             let mut slot = self.fontconfig.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.generation.load(Ordering::Acquire) != generation {
+            if self.fontconfig_epoch.load(Ordering::Acquire) != epoch {
                 continue;
             }
             return slot.get_or_insert(loaded).clone();
@@ -373,6 +379,7 @@ impl FontDb {
     pub(crate) fn set_fontconfig_aliases(&self, aliases: crate::fontconfig::FontconfigAliases) {
         let mut slot = self.fontconfig.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = Some(Arc::new(aliases));
+        self.fontconfig_epoch.fetch_add(1, Ordering::AcqRel);
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 }
