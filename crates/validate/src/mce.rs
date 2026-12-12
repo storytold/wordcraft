@@ -43,6 +43,8 @@ use quick_xml::{
     name::{Namespace, NamespaceResolver, QName, ResolveResult},
 };
 
+#[cfg(test)]
+use crate::xml::AttrNamespaceWork;
 use crate::{
     Limits, NS_MC,
     xml::{AttributeNamespace, XmlReader, resolve_element},
@@ -564,8 +566,8 @@ impl<'a> MceProjector<'a> {
     }
 
     #[cfg(test)]
-    pub(crate) fn uri_work_bytes(&self) -> usize {
-        self.reader.uri_work_bytes()
+    pub(crate) fn attr_namespace_work(&self) -> AttrNamespaceWork {
+        self.reader.attr_namespace_work()
     }
 
     #[cfg(test)]
