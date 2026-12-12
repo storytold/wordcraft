@@ -1,5 +1,6 @@
 //! The editing session: document, selection, undo/redo, layout, view state.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -216,6 +217,10 @@ pub struct Session {
     /// Set by `edit.repeat` just before it replays the last mutating command, so a handler can
     /// tell a replay from a first call. Consumed by the handler it is meant for (#10126 review).
     pub replaying: bool,
+    /// Paragraphs the last `applyHeadingStyles` actually wrote (all targets, heading and body).
+    /// An `edit.repeat` replay treats these as products of that earlier application and leaves
+    /// them alone; paragraphs not in the set still get prefix inference (#10126 round-5 review).
+    pub heading_applied_paths: BTreeSet<Path>,
     /// Macro being recorded: (name, steps).
     pub recording: Option<(String, Vec<(String, Value)>)>,
     pub macros: std::collections::BTreeMap<String, Vec<(String, Value)>>,

@@ -712,20 +712,6 @@ fn style_applied(s: &Session, p: &wordcraft_doc::Paragraph, id: &str, body_id: O
         && !numbering_needs_clear(s, p, id, body_id)
 }
 
-/// Style ids this map writes a *heading* to. A paragraph already carrying one of these is a
-/// finished product of the map (its own or a previous application): prefix inference must not
-/// re-derive a different heading level from its `1.1` marker (#10126 round-2 review). Body targets
-/// are deliberately excluded — an existing body paragraph in a partial map still needs prefix
-/// inference, so only heading targets get this no-op treatment.
-fn heading_target_styles(map: &BTreeMap<String, Target>, cache: &[Option<String>; 10]) -> BTreeSet<String> {
-    map.values()
-        .filter_map(|t| match t {
-            Target::Heading(level) => cache[*level as usize].clone(),
-            Target::Body | Target::Keep => None,
-        })
-        .collect()
-}
-
 /// Validate every target the command would apply before changing any paragraph. Format-only
 /// protection does not run a protected-region post-check, so a locked style would otherwise be
 /// changed silently.
@@ -769,18 +755,16 @@ fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bo
         }
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
         let mapped = if use_map { map.get(&paragraph_style_id(s, p)).copied() } else { None };
-        // A paragraph already carrying a heading style this map would write is a no-op in Apply's
-        // *prefix-inferred* path (the `heading_target_styles` guard), so preflight must not derive
-        // a different heading from its prefix and reject the whole map over a lock Apply never
-        // writes. Only skip when there is no explicit row: Apply still processes explicit rows and
-        // clears their numbering override, so their lock checks must stay (#10126 round-3 review).
-        // Only an `edit.repeat` replay skips a heading-target paragraph: on a first call it is a
-        // real prefix-inferred write (an existing `1.1 Scope` Heading1 -> Heading2), so its derived
-        // target must still get the lock check below (#10126 round-4 review).
+        // On an `edit.repeat` replay, Apply skips paragraphs an earlier application of this map
+        // wrote (they are in `heading_applied_paths`, all targets), so preflight must not derive a
+        // different heading from their prefix and reject the whole map over a lock Apply never
+        // writes. Only paragraphs with no explicit row reach that skip: Apply still processes
+        // explicit rows and clears numbering overrides, so their lock checks must stay
+        // (#10126 round-3/5 review). On a first call the set is empty and every real write is
+        // checked. Apply and preflight share this one decision.
         if mapped.is_none()
-            && use_map
             && s.replaying
-            && heading_target_styles(map, &cache).contains(&paragraph_style_id(s, p))
+            && s.heading_applied_paths.contains(&path)
         {
             continue;
         }
@@ -1082,20 +1066,19 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
     }
     check_locked_targets(s, &map, use_map)?;
 
-    // Heading styles this map writes. `edit.repeat` replays the exact params, including an explicit
-    // map, so a paragraph already mapped to Heading1 is no longer keyed by Normal: without this
-    // guard it falls through to the `None` arm and its `1.1` prefix re-promotes it to Heading2,
-    // undoing the person's approved Heading1. Only *heading* targets are no-ops: an existing body
-    // paragraph still needs prefix inference even when it happens to be a `-> body` destination,
-    // otherwise `Heading1 -> body` skips `1.1 Scope` and loses its Heading2 promotion
-    // (#10126 round-2 review). Shared with preflight via the same helper.
-    // The no-op guard is only for paragraphs an *earlier application* of this map changed — i.e.
-    // an `edit.repeat` replay. On a first call, a paragraph that already carries a heading style
-    // the map writes was in the document independently and must still get prefix inference (an
-    // existing `1.1 Scope` Heading1 becomes Heading2), even though its style id is a heading
-    // target (#10126 round-4 review). `Session::replaying` is set by the Repeat handler around the
-    // nested replay, so it is true here only for that path.
-    let applied_headings = if use_map && s.replaying { heading_target_styles(&map, &cache) } else { BTreeSet::new() };
+    // Guard against an `edit.repeat` replay re-reading the numbering prefix of paragraphs an
+    // earlier application of this map already wrote — otherwise their chosen heading/body target
+    // is silently undone (Normal->h1 repeated re-promotes `1.1` to h2; Heading1->body repeated
+    // re-promotes it to h2 again). The guard must key on the *paragraphs actually written*, not on
+    // a style-id heuristic: a body target writes the default style, so a style-based guard cannot
+    // tell an earlier body product from an independent existing body paragraph (#10126 round-5
+    // review). `Session::heading_applied_paths` is recorded by the previous non-replay call and
+    // covers all targets; `edit.repeat` sets `replaying` around the nested replay.
+    let applied_paths: BTreeSet<Path> = if s.replaying { s.heading_applied_paths.clone() } else { BTreeSet::new() };
+    // Paths this call actually writes, recorded for a later repeat. On a replay this ends up
+    // equal to `applied_paths` (guarded paragraphs are skipped, nothing new is written), so the
+    // record survives unchanged; on a first call it captures every heading and body write.
+    let mut written: BTreeSet<Path> = BTreeSet::new();
 
     let paths = s.doc.para_paths(StoryRef::Body);
     let field_paths = field_path_set(s);
@@ -1135,6 +1118,7 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
                         unchanged += 1;
                     } else {
                         set_style(s, &path, body_ref);
+                        written.insert(path.clone());
                         set_body += 1;
                     }
                     continue;
@@ -1148,6 +1132,7 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
                         unchanged += 1;
                     } else {
                         set_style(s, &path, &style_id);
+                        written.insert(path.clone());
                         if heading { releveled += 1 } else { new_headings += 1 }
                         // `forms` counts edits in the prefix path too; bump only on a real write
                         // so an already-correct heading is consistent in both paths (#10126 review).
@@ -1158,12 +1143,14 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
                     continue;
                 }
                 None => {
-                    // A paragraph already carrying a heading style this map writes is its own
-                    // product (the normal repeat case): leave it as the person approved instead
-                    // of re-promoting from its numbering prefix. Body targets are excluded: an
-                    // existing body paragraph must still be inferred from its prefix
-                    // (#10126 round-2 review).
-                    if applied_headings.contains(&id) {
+                    // A paragraph this map's earlier application wrote is its own product: keep the
+                    // target the person approved instead of re-promoting from its numbering prefix.
+                    // Key on the recorded paragraph, not on its style id: a `Heading1 -> body` target
+                    // becomes Normal, which a style-based guard cannot distinguish from an
+                    // independent existing Normal paragraph that still needs prefix inference
+                    // (#10126 round-5 review). On a first call `applied_paths` is empty, so both an
+                    // existing Heading1 and an existing Normal keep their prefix treatment.
+                    if applied_paths.contains(&path) {
                         unchanged += 1;
                         continue;
                     }
@@ -1183,6 +1170,7 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
             } else {
                 let form = prefix.map(|x| x.form);
                 set_style(s, &path, &id);
+                written.insert(path.clone());
                 if heading { releveled += 1 } else { new_headings += 1 }
                 if let Some(form) = form {
                     bump(&mut forms, form);
@@ -1198,6 +1186,9 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
 
+    // Record this call's actual writes for a later `edit.repeat`. On a replay these are the same
+    // paragraphs as the guard (nothing new was written), so the record survives intact.
+    s.heading_applied_paths = written;
     s.status = format!("Heading styles applied: {new_headings} new, {releveled} releveled, {set_body} body");
     Ok(json!({
         "newHeadings": new_headings,
@@ -2103,6 +2094,25 @@ mod tests {
         let map = json!({"map": [{"styleId": "Normal", "target": "h1"}]});
         s.run("tools.applyHeadingStyles", &map).unwrap();
         assert_eq!(style(&s, 1), "Heading2", "an existing Heading1 with a 1.1 prefix is inferred on the first call");
+    }
+
+    #[test]
+    fn repeat_keeps_a_body_target_and_still_infers_an_existing_body_paragraph() {
+        // `Heading1 -> body` (Normal is the Body destination): the first call demotes an existing
+        // Heading1 `1.1 Scope` to Normal, which is an earlier application's product. An
+        // `edit.repeat` must leave that Normal paragraph alone — a style-based guard cannot tell
+        // it from an independent existing Normal paragraph, so the guard keys on the paragraph
+        // actually written. A second, never-written `1.1 Scope` Normal paragraph must still be
+        // inferred to Heading2 on the first call (#10126 round-5 review).
+        let mut s = session("1.1 Scope\n1.1 Scope");
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+        let map = json!({"map": [{"styleId": "Heading1", "target": "body"}]});
+        s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(style(&s, 0), "Normal", "the first call demotes the Heading1 to the Body target");
+        assert_eq!(style(&s, 1), "Heading2", "an existing Normal paragraph keeps prefix inference");
+        s.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&s, 0), "Normal", "repeat must not re-promote the earlier Body product to Heading2");
+        assert_eq!(style(&s, 1), "Heading2", "repeat leaves the inferred Heading2 intact");
     }
 
     #[test]
