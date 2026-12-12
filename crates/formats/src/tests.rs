@@ -488,6 +488,37 @@ fn a_header_band_as_tall_as_the_page_leaves_the_text_room() {
 }
 
 #[test]
+fn odt_label_margins_leave_half_an_inch_even_without_header_or_footer_bands() {
+    // #8457: original one-inch label with the margins in points.
+    let near = |a: f32, b: f32| (a - b).abs() < 0.05;
+    for (top, bottom, expected_top, expected_bottom) in [
+        (21.6, 21.6, 14.4, 21.6), // Equal 0.3-inch margins lose the excess at the top.
+        (14.4, 28.8, 14.4, 21.6), // The bottom margin is larger.
+        (18.0, 18.0, 18.0, 18.0), // Exactly half an inch left.
+        (12.0, 15.0, 12.0, 15.0), // More than half an inch left.
+    ] {
+        let mut label = Document::from_text("Label");
+        label.last_section.page_h = 72.0;
+        label.last_section.margin_top = top;
+        label.last_section.margin_bottom = bottom;
+        let source = export("odt", &label).unwrap().unwrap();
+        let original = craft_odf::text::import(&source).unwrap().last_section;
+        assert_eq!(original.headers, Default::default());
+        assert_eq!(original.footers, Default::default());
+        assert!(near(original.margin_top, top) && near(original.margin_bottom, bottom), "{original:?}");
+
+        let opened = import("odt", &source).unwrap().unwrap();
+        let page = &opened.last_section;
+        assert!(near(page.page_h, 72.0) && near(page.margin_top, expected_top) && near(page.margin_bottom, expected_bottom), "{page:?}");
+
+        // Read the saved margins before WordCraft's import can apply the minimum again.
+        let saved = export("odt", &opened).unwrap().unwrap();
+        let written = craft_odf::text::import(&saved).unwrap().last_section;
+        assert!(near(written.margin_top, page.margin_top) && near(written.margin_bottom, page.margin_bottom), "{written:?}");
+    }
+}
+
+#[test]
 fn latex_round_trip() {
     check_round_trip("tex", true);
     let tex = String::from_utf8(export("tex", &sample()).unwrap().unwrap()).unwrap();

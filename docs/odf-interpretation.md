@@ -1,6 +1,6 @@
 # How WordCraft interprets OpenDocument files
 
-> **Last reviewed:** 2026-11-02 · **Last updated:** 2026-11-18 · **Change:** trivial (where the text room an oversized header or footer band leaves is kept: WordCraft's import, as the shared reader still caps a band at the page's longer side); previously trivial (header and footer bands leave the text room on the page, #5806); previously trivial (a document's language: kept on any save, and stated when written from the model); previously major (no more settings: one choice for each case the standard leaves open); previously trivial (what is written as read: unchanged paragraphs with drawings, comments, changes or marks too); previously minor (the two presets are Microsoft Word style and LibreOffice style; CLI values listed one by one); previously minor (deviations from the standard listed; ODF 1.2 → 1.3 checked); previously major (new: the ODF interpretation profile and the list of every case)
+> **Last reviewed:** 2026-11-02 · **Last updated:** 2026-12-11 · **Change:** trivial (the vertical margin limit also applies to pages without headers or footers, #8457). Previously trivial (where the text room an oversized header or footer band leaves is kept: WordCraft's import, as the shared reader still caps a band at the page's longer side); previously trivial (header and footer bands leave the text room on the page, #5806); previously trivial (a document's language: kept on any save, and stated when written from the model); previously major (no more settings: one choice for each case the standard leaves open); previously trivial (what is written as read: unchanged paragraphs with drawings, comments, changes or marks too); previously minor (the two presets are Microsoft Word style and LibreOffice style; CLI values listed one by one); previously minor (deviations from the standard listed; ODF 1.2 → 1.3 checked); previously major (new: the ODF interpretation profile and the list of every case)
 
 OpenDocument (ODF 1.3, OASIS) leaves some of a document's look to the application. Part 3 §16.2
 says that when no style sets a property and the standard gives no default, "an
@@ -24,6 +24,7 @@ knows of, so none gets lost.
    stated ones whose meaning the standard leaves open: how a header's stated height and spacing
    combine, what a stated width of 0 draws at, and a frame position stated against something the
    standard doesn't define for its anchor. They are marked *(meaning)* below.
+   The vertical margin limit below can override even explicitly stated margins on a small page.
    `formats::odt::tests_more::unstated` checks that stated values are kept.
 4. **A deviation from the standard is made only out of necessity**: where the files in
    circulation contradict it and following it would damage every such file. Each one is listed
@@ -37,7 +38,7 @@ knows of, so none gets lost.
 | Page margins a page layout doesn't state | §20.206–20.209 refer to XSL §7.10 (initial value 0); whether that default comes with the reference is not said | 0 (XSL's initial value) | 2 cm (its own files always state theirs; some of its templates don't) |
 | Height of a header or footer whose style states none | §20.212.2 `fo:min-height`: no default | 0 (as tall as its text) | 0.5 cm |
 | *(meaning)* Whether a header's stated minimum height includes its stated spacing from the body | §20.212.2, §20.207: not said | no: spacing comes after the height | yes |
-| *(meaning)* Header and footer heights that, with the page margins, leave no room for text (a header as tall as the page, to fit a full-page picture) | §20.212.2: not said | the bands take what leaves the text half an inch (Page Setup's rule for margins), the smaller band kept whole; the header is still drawn as tall as its content. WordCraft trims the margins when it opens the file; the shared `craft-odf` reader still caps a band at the page's longer side | not measured |
+| *(meaning)* Header and footer heights that, with the page margins, leave no room for text (a header as tall as the page, to fit a full-page picture) | §20.212.2: not said | WordCraft applies the vertical margin limit below after the shared `craft-odf` reader has included the bands in the margins. The header still draws as tall as its content. | not measured |
 | A header taller than its height with `style:dynamic-spacing` unstated | §20.264: no default | off: the spacing is kept (on, with no height stated, would always drop the spacing the file states) | off |
 | Where paragraph tab stops, default ones too, are measured from when `settings.xml` doesn't say | §19.512.3 `style:position` doesn't say; §19.861 covers only indexes | the margin (as Word; ONLYOFFICE's files mean this too) | the paragraph's left indent (its `TabsRelativeToIndent` default): explicit stops, the default stops every interval and the hanging indent's stop all move with the indent (measured) |
 | Gap between columns when `style:columns` states none | §19.233 `fo:column-gap`: no default (and explicitly not XSL's) | 0.5 in (Word's) | 0 |
@@ -70,6 +71,16 @@ These are documented so they aren't mistaken for law:
 | A drawing shape's `draw:fill` / `draw:stroke` unstated | §20.118, §20.167: no default | solid (LibreOffice too); a text frame's are none; the colours are listed above |
 | A document's default font and size when no default style gives them | not defined | WordCraft's defaults |
 | A document's language when neither its default style nor Standard states one | `fo:language`: no default | none: WordCraft proofs it in the editing language and writes none, and each reader uses its own default |
+
+## Vertical margin limit
+
+On open, WordCraft reserves half an inch (36 pt) between the top and bottom margins, even
+on a page without a header or footer. It reduces the larger margin first, starting at the
+top on a tie. If that margin reaches zero, the other gives up the remaining excess, down
+to zero. Pages shorter than half an inch can therefore use their full height.
+
+For example, a one-inch label with two 0.3-inch margins opens with 0.2 inches at the top
+and 0.3 inches at the bottom. Saving the label writes the adjusted margins (#8457).
 
 ## How WordCraft writes ODF
 
@@ -165,6 +176,7 @@ from public bug reports and ONLYOFFICE's converter test snapshots):
 
 | Date | Change |
 |---|---|
+| 2026-12-11 | Documented the half-inch margin rule on labels without header or footer bands and checked the margins saved to ODT (#8457). |
 | 2026-11-18 | Where the rule above is kept: WordCraft trims the margins as it opens the file, the header and footer parts keeping their place, because the shared `craft-odf` reader still caps a band at the page's longer side. The behaviour and the pages are the same; the trim moves with the reader when it makes the same choice. |
 | 2026-11-12 | Header and footer heights too tall for the page (#5806): the bands leave the text half an inch, the smaller band kept whole. A header as tall as the page put the text below the paper, and the body was lost from the render and PDF. |
 | 2026-11-05 | A document's language is read from its default style or Standard and written back from the model. It was lost when a style or list definition changed (numbering, a new style), and readers then showed the document in their own default language. Styles written from the model no longer say English for a document that isn't. A language's script (`fo:script`) is kept with it, and a style with no parent takes the default style's language when Standard's differs. |
