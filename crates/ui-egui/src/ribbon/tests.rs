@@ -1631,6 +1631,29 @@ fn table_layout_menu_buttons_disable_when_protected() {
     assert!(h.query_all(menu_row("AutoFit Window")).next().is_none(), "a disabled AutoFit opens no menu");
 }
 
+/// Total Pages inserts a single live page-count field at the document caret.
+#[test]
+fn total_pages_menu_inserts_a_standalone_field() {
+    use wordcraft_doc::{Document, InlineObject, Pos};
+    use wordcraft_engine::Selection;
+
+    let caret = Pos::body(0, "This document has ".len());
+    let mut app = WordApp::new(Session::new(Document::from_text("This document has  pages.")), crate::Services::default());
+    app.session.sel = Selection::caret(caret.clone());
+    let mut h = tab_harness(app, "Insert");
+    let page_number = By::new()
+        .role(egui::accesskit::Role::Button)
+        .predicate(|node| node.label().is_some_and(|label| label.split_whitespace().eq(["Page", "Number"])));
+    h.query(page_number).expect("the Page Number ribbon button").click();
+    crate::test_harness::frames(&mut h, 3);
+    h.query(menu_row("Total Pages")).expect("the Total Pages menu action").click();
+    crate::test_harness::frames(&mut h, 3);
+
+    let para = h.state().session.doc.para_at(&caret).unwrap();
+    assert_eq!(para.text, "This document has \u{fffc} pages.");
+    assert!(matches!(para.objects.as_slice(), [InlineObject::Field { instr, .. }] if instr == "NUMPAGES"));
+}
+
 /// #7374: the Decorative Text / WordArt Styles dropdown menu renders compact tiles (~40×36 pt)
 /// rather than expanding to default card thumbnail size (~132×119 pt).
 #[test]
