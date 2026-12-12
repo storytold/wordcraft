@@ -3996,6 +3996,253 @@ fn a_vertical_merge_keeps_center_bottom_and_turned_text_in_first_page_body() {
     }
 }
 
+/// #8526: adjusting only the restart row's merged cells keeps multi-page grouped merges aligned
+/// inside the page where each restart row lands, without disturbing adjacent non-merged cells.
+#[test]
+fn grouped_vertical_merges_align_within_each_page_and_keep_neighbour_cells() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{HeightRule, VAlign, VMerge};
+    for valign in [VAlign::Center, VAlign::Bottom] {
+        for direction in [TextDirection::Horizontal, TextDirection::Up, TextDirection::Down] {
+            let mut d = Document::from_text("before");
+            let mut t = Table::new(60, 2, 468.0);
+            for (i, row) in t.rows.iter_mut().enumerate() {
+                row.props.height = Some(40.0);
+                row.props.height_rule = HeightRule::Exact;
+                let start = i % 5 == 0;
+                row.cells[0].props.vmerge = if start { VMerge::Restart } else { VMerge::Continue };
+                if start {
+                    row.cells[0].props.valign = Some(valign);
+                    row.cells[0].props.text_direction = direction;
+                    row.cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(&format!("GROUP {i} LABEL"), Default::default()))];
+                }
+                row.cells[1].props.valign = Some(VAlign::Center);
+                row.cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("neighbour", Default::default()))];
+            }
+            d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+            let l = lay(&d);
+            assert!(l.pages.len() >= 3, "table spans several pages: {}", l.pages.len());
+            let mut crossed = 0usize;
+            for page in &l.pages {
+                let body = page.body;
+                for item in &page.items {
+                    let Placed::Cell { rect, row, cell: 0, covered: false, .. } = item else { continue };
+                    if *row % 5 != 0 {
+                        continue;
+                    }
+                    let room = body.bottom() - rect.y;
+                    let span_h = 200.0f32;
+                    let visible_h = span_h.min(room);
+                    let crosses = span_h > room + 0.01;
+                    if crosses {
+                        crossed += 1;
+                    }
+                    let label = page.items.iter().find(|it| matches!(it, Placed::Lines { path, .. } if path.0 == [1, *row as u32, 0, 0]));
+                    let Some(label) = label else {
+                        panic!("{valign:?} {direction:?} row {row}: label missing on page {}", page.number);
+                    };
+                    if direction.is_turned() {
+                        let b = label.turned_bounds().unwrap();
+                        assert!(
+                            b.y >= rect.y - 0.5 && b.bottom() <= body.bottom() + 0.5,
+                            "{valign:?} {direction:?} row {row}: turned bounds {b:?} outside {rect:?} / {body:?}"
+                        );
+                        let mid = rect.x + rect.w / 2.0;
+                        if direction == TextDirection::Up {
+                            assert!(
+                                (b.bottom() - (rect.y + visible_h)).abs() < 2.0,
+                                "{valign:?} {direction:?} row {row}: Up bottom {} vs expected {}",
+                                b.bottom(),
+                                rect.y + visible_h
+                            );
+                            match valign {
+                                VAlign::Center => assert!(
+                                    (b.x + b.w / 2.0 - mid).abs() < 2.0,
+                                    "{valign:?} {direction:?} row {row}: Up center {} vs {mid}",
+                                    b.x + b.w / 2.0
+                                ),
+                                VAlign::Bottom => assert!(
+                                    b.x > mid,
+                                    "{valign:?} {direction:?} row {row}: Up bottom-aligned should lie on right half ({b:?} vs mid {mid})"
+                                ),
+                                VAlign::Top => {}
+                            }
+                        } else {
+                            match valign {
+                                VAlign::Center => assert!(
+                                    (b.x + b.w / 2.0 - mid).abs() < 2.0,
+                                    "{valign:?} {direction:?} row {row}: Down center {} vs {mid}",
+                                    b.x + b.w / 2.0
+                                ),
+                                VAlign::Bottom => assert!(
+                                    b.right() < mid,
+                                    "{valign:?} {direction:?} row {row}: Down bottom-aligned should lie on left half ({b:?} vs mid {mid})"
+                                ),
+                                VAlign::Top => {}
+                            }
+                        }
+                    } else if let Placed::Lines { para, l0, l1, y: top, .. } = label {
+                        let line_h = para.lines[*l1 - 1].top + para.lines[*l1 - 1].height - para.lines[*l0].top;
+                        let bottom = top + line_h;
+                        assert!(
+                            *top >= rect.y - 0.5 && bottom <= body.bottom() + 0.5,
+                            "{valign:?} {direction:?} row {row}: {top}..{bottom} outside {rect:?} / {body:?}"
+                        );
+                        let expected_top = match valign {
+                            VAlign::Center => rect.y + (visible_h - line_h) / 2.0,
+                            VAlign::Bottom => rect.y + visible_h - line_h,
+                            VAlign::Top => rect.y,
+                        };
+                        assert!(
+                            (*top - expected_top).abs() < 1.0,
+                            "{valign:?} {direction:?} row {row}: top {top}, expected {expected_top} (visible_h {visible_h}, rect {rect:?})"
+                        );
+                    }
+                    // Adjacent non-merged cell stays inside its own row and vertically centred.
+                    let neighbour = page.items.iter().find_map(|it| match it {
+                        Placed::Lines { path, para, l0, y, .. } if path.0 == [1, *row as u32, 1, 0] => Some((*y, para.lines[*l0].height)),
+                        _ => None,
+                    });
+                    let Some((ny, nh)) = neighbour else {
+                        panic!("{valign:?} {direction:?} row {row}: neighbour missing on page {}", page.number);
+                    };
+                    let expected_ny = rect.y + (40.0 - nh) / 2.0;
+                    assert!((ny - expected_ny).abs() < 1.0, "{valign:?} {direction:?} row {row}: neighbour shifted to {ny}, expected {expected_ny}");
+                }
+            }
+            assert!(crossed >= 2, "{valign:?} {direction:?}: expected multiple crossing merges, saw {crossed}");
+        }
+    }
+}
+
+/// #8526: replaying a crossing turned restart cell preserves its list labels and equation numbers
+/// without advancing the outer document's list or equation counters, even when many lists precede it.
+#[test]
+fn crossing_turned_merge_replays_lists_and_equations_without_advancing_outer_counters() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{HeightRule, NumRef, VAlign, VMerge};
+    let mut d = Document::new();
+    let shared_list = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    let cell_list = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    let earlier: Vec<u32> = (0..20).map(|_| Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered)).collect();
+    for &id in &earlier {
+        let mut p = Paragraph::with_text("prior list", Default::default());
+        p.props.numbering = Some(NumRef { num: id, level: 0 });
+        d.body.push(wordcraft_doc::para_block(p));
+    }
+    for text in ["shared one", "shared two"] {
+        let mut p = Paragraph::with_text(text, Default::default());
+        p.props.numbering = Some(NumRef { num: shared_list, level: 0 });
+        d.body.push(wordcraft_doc::para_block(p));
+    }
+    let eq_para = || {
+        let mut p = Paragraph::new();
+        p.insert_object(
+            0,
+            InlineObject::Equation {
+                linear: "a=b#".into(),
+                display: true,
+                math: wordcraft_doc::math::Math { nodes: wordcraft_doc::math::parse_linear("a=b#"), ..Default::default() },
+            },
+            &Default::default(),
+        )
+        .unwrap();
+        p
+    };
+    d.body.push(wordcraft_doc::para_block(eq_para()));
+
+    // A table whose merged turned groups cross page breaks, triggering `align_row_in` replay.
+    let groups = 12usize;
+    let mut t = Table::new(groups * 5, 2, 468.0);
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.props.height = Some(40.0);
+        row.props.height_rule = HeightRule::Exact;
+        let start = i % 5 == 0;
+        row.cells[0].props.vmerge = if start { VMerge::Restart } else { VMerge::Continue };
+        if start {
+            row.cells[0].props.valign = Some(VAlign::Center);
+            row.cells[0].props.text_direction = TextDirection::Up;
+            let mut p_shared = Paragraph::with_text("cell shared", Default::default());
+            p_shared.props.numbering = Some(NumRef { num: shared_list, level: 0 });
+            let mut p_local = Paragraph::with_text("cell local", Default::default());
+            p_local.props.numbering = Some(NumRef { num: cell_list, level: 0 });
+            let p_eq = eq_para();
+            row.cells[0].blocks = vec![wordcraft_doc::para_block(p_shared), wordcraft_doc::para_block(p_local), wordcraft_doc::para_block(p_eq)];
+        }
+        row.cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("neighbour", Default::default()))];
+    }
+    let table_block = d.body.len();
+    d.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+
+    let after_shared_block = d.body.len();
+    let mut after_shared = Paragraph::with_text("after shared", Default::default());
+    after_shared.props.numbering = Some(NumRef { num: shared_list, level: 0 });
+    d.body.push(wordcraft_doc::para_block(after_shared));
+
+    let after_local_block = d.body.len();
+    let mut after_local = Paragraph::with_text("after local", Default::default());
+    after_local.props.numbering = Some(NumRef { num: cell_list, level: 0 });
+    d.body.push(wordcraft_doc::para_block(after_local));
+
+    let after_eq_block = d.body.len();
+    d.body.push(wordcraft_doc::para_block(eq_para()));
+
+    let l = lay(&d);
+    let eq_text = |pl: &ParaLayout| -> String {
+        pl.maths
+            .iter()
+            .flat_map(|(_, m)| m.items.iter())
+            .filter_map(|it| match it {
+                crate::math::MItem::Glyphs { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+    let find_para = |target: &[u32]| {
+        l.pages
+            .iter()
+            .flat_map(|p| p.items.iter())
+            .find_map(|it| match it {
+                Placed::Lines { path, para, .. } if path.0.as_slice() == target => Some(para),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing paragraph at {target:?}"))
+    };
+    let mut crossed = 0usize;
+    for g in 0..groups {
+        let row = g * 5;
+        let (_, rect, body) = l
+            .pages
+            .iter()
+            .find_map(|p| {
+                p.items.iter().find_map(|it| match it {
+                    Placed::Cell { rect, row: r, cell: 0, covered: false, .. } if *r == row => Some((p.number, *rect, p.body)),
+                    _ => None,
+                })
+            })
+            .unwrap_or_else(|| panic!("row {row} restart cell missing"));
+        if 200.0 > (body.bottom() - rect.y) + 0.01 {
+            crossed += 1;
+        }
+        let cell_shared = find_para(&[table_block as u32, row as u32, 0, 0]);
+        let cell_local = find_para(&[table_block as u32, row as u32, 0, 1]);
+        let cell_eq = find_para(&[table_block as u32, row as u32, 0, 2]);
+        assert_eq!(cell_shared.label.as_ref().map(|l| l.text.as_str()), Some(format!("{}.", 3 + g).as_str()));
+        assert_eq!(cell_local.label.as_ref().map(|l| l.text.as_str()), Some(format!("{}.", 1 + g).as_str()));
+        let want_eq = format!("({})", 2 + g);
+        assert!(eq_text(cell_eq).contains(&want_eq), "group {g} eq: {:?} vs {want_eq}", eq_text(cell_eq));
+    }
+    assert!(crossed >= 2, "expected multiple crossing turned merges, saw {crossed}");
+
+    let outer_shared = find_para(&[after_shared_block as u32]);
+    let outer_local = find_para(&[after_local_block as u32]);
+    let outer_eq = find_para(&[after_eq_block as u32]);
+    assert_eq!(outer_shared.label.as_ref().map(|l| l.text.as_str()), Some(format!("{}.", 3 + groups).as_str()));
+    assert_eq!(outer_local.label.as_ref().map(|l| l.text.as_str()), Some(format!("{}.", 1 + groups).as_str()));
+    let want_outer_eq = format!("({})", 2 + groups);
+    assert!(eq_text(outer_eq).contains(&want_outer_eq), "outer eq: {:?} vs {want_outer_eq}", eq_text(outer_eq));
+}
+
 /// A 1×3 table after "before" whose middle cell holds `text` running `dir`.
 fn turned_table(dir: TextDirection, text: &str, row: Option<f32>) -> Document {
     let mut d = Document::from_text("before\nafter");
