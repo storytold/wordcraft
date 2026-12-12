@@ -14,7 +14,7 @@ use crate::{
         BudgetLimit, IGNORABLE_KEPT, IGNORABLE_STRIP_MEASURED, IgnorableAction, IgnorableScopeStatus, MceProjector, ProjectedEvent,
         REQUIRES_SUPPORTED, REQUIRES_UNSUPPORTED_MEASURED, RequiresSupport, UnresolvedReason, classify_ignorable, classify_requires,
     },
-    xml::{AttributeNamespace, XmlReader, resolve_element},
+    xml::{AttrNamespaceWork, AttributeNamespace, XmlReader, resolve_element},
 };
 
 /// All 35 measured `mc:Choice/@Requires` census rows from 2026-12-04
@@ -2661,7 +2661,7 @@ fn projector_rejects_literal_lt_on_process_content_unwrapped_wrapper() {
     );
 }
 
-fn project_and_measure_uri_work(xml: &str) -> (Vec<Step>, usize) {
+fn project_and_measure_attr_work(xml: &str) -> (Vec<Step>, AttrNamespaceWork) {
     let mut proj = MceProjector::new(xml);
     let mut steps = Vec::new();
     loop {
@@ -2682,7 +2682,7 @@ fn project_and_measure_uri_work(xml: &str) -> (Vec<Step>, usize) {
             _ => panic!("unexpected non-element projected event"),
         }
     }
-    (steps, proj.uri_work_bytes())
+    (steps, proj.attr_namespace_work())
 }
 
 #[test]
@@ -2720,16 +2720,24 @@ fn projector_duplicate_expanded_name_interns_long_inherited_uris() {
         xml.push_str("</mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>");
         xml
     };
-    let (steps_100, work_100) = project_and_measure_uri_work(&build_repeated(100));
-    let (steps_200, work_200) = project_and_measure_uri_work(&build_repeated(200));
+    let (steps_100, work_100) = project_and_measure_attr_work(&build_repeated(100));
+    let (steps_200, work_200) = project_and_measure_attr_work(&build_repeated(200));
     assert_eq!(steps_100, expected_ok, "100 skipped elements must stay Clean");
     assert_eq!(steps_200, expected_ok, "200 skipped elements must stay Clean");
-    assert!(
-        work_200 <= 6 * total_declared_uri_bytes,
-        "repeated-binding URI work ({work_200}) exceeded linear bound ({})",
-        6 * total_declared_uri_bytes
+    assert_eq!(work_200.long_uri_hash_calls, 4, "each of the 4 declared long URIs must be hashed once");
+    assert_eq!(work_200.long_uri_hash_bytes, total_declared_uri_bytes, "long URI hash bytes must equal declared bytes once");
+    assert_eq!(work_200.uri_eq_bytes, uri_a.len() + uri_b.len(), "only the 2 alias bindings should compare long URI bytes");
+    assert_eq!(work_200.uri_hash_bytes, work_100.uri_hash_bytes, "adding 100 skipped elements must add zero URI hash work");
+    assert_eq!(work_200.uri_eq_bytes, work_100.uri_eq_bytes, "adding 100 skipped elements must add zero URI compare work");
+    assert_eq!(
+        work_200.raw_resolver_accesses, work_100.raw_resolver_accesses,
+        "skipped attributes must not fall back to raw NamespaceResolver lookups"
     );
-    assert_eq!(work_200, work_100, "adding 100 skipped elements must add zero URI byte work");
+    assert_eq!(
+        work_200.attr_resolve_calls - work_100.attr_resolve_calls,
+        100 * 201,
+        "every added skipped attribute must resolve through AttributeNamespaceTable"
+    );
 
     // 2. Exact duplicate-detection offsets (no wildcards) under long inherited URIs, char-ref
     //    normalized aliases, and built-in `xml:` prefix.
@@ -2782,7 +2790,7 @@ fn projector_distinct_long_common_prefix_uris_have_linear_uri_work() {
     // Astra counter-probe shape: 200 inherited prefixes bound to distinct 16 KiB URIs sharing
     // a long common prefix, across 20 and 40 skipped elements each carrying one bound attribute
     // per prefix with distinct local names. Fails against any quadratic-comparison or
-    // per-element-rehashing interner.
+    // per-element-rehashing interner (and against any fallback to raw NamespaceResolver lookups).
     let prefix_pad = "p".repeat(16 * 1024);
     let mut decls = String::new();
     let mut attrs = String::new();
@@ -2810,16 +2818,154 @@ fn projector_distinct_long_common_prefix_uris_have_linear_uri_work() {
         Step::Empty(NS_W.to_string(), "ok".to_string()),
         Step::End(NS_W.to_string(), "p".to_string()),
     ];
-    let (steps_20, work_20) = project_and_measure_uri_work(&build_xml(20));
-    let (steps_40, work_40) = project_and_measure_uri_work(&build_xml(40));
+    let (steps_20, work_20) = project_and_measure_attr_work(&build_xml(20));
+    let (steps_40, work_40) = project_and_measure_attr_work(&build_xml(40));
     assert_eq!(steps_20, expected);
     assert_eq!(steps_40, expected);
-    assert!(
-        work_20 <= 6 * total_declared_uri_bytes,
-        "URI work bytes ({work_20}) exceeded linear bound ({}) on 200x16KiB distinct common-prefix URIs x 20 skipped elements",
-        6 * total_declared_uri_bytes
+    assert_eq!(work_20.long_uri_hash_calls, 200, "each distinct 16 KiB URI must be hashed once (never rehashed on map growth)");
+    assert_eq!(
+        work_20.long_uri_hash_bytes, total_declared_uri_bytes,
+        "long URI hash bytes ({}) must equal total declared bytes ({total_declared_uri_bytes})",
+        work_20.long_uri_hash_bytes
     );
-    assert_eq!(work_40, work_20, "doubling skipped elements from 20 to 40 must add zero URI byte work");
+    assert!(
+        work_20.uri_hash_bytes <= 2 * total_declared_uri_bytes,
+        "total URI hash bytes ({}) exceeded linear bound ({})",
+        work_20.uri_hash_bytes,
+        2 * total_declared_uri_bytes
+    );
+    assert_eq!(work_40.uri_hash_bytes, work_20.uri_hash_bytes, "doubling skipped elements must add zero URI hash work");
+    assert_eq!(work_40.uri_eq_bytes, work_20.uri_eq_bytes, "doubling skipped elements must add zero URI compare work");
+    assert_eq!(work_40.raw_resolver_accesses, work_20.raw_resolver_accesses, "doubling skipped elements must add zero raw NamespaceResolver lookups");
+    assert_eq!(
+        work_40.attr_resolve_calls - work_20.attr_resolve_calls,
+        20 * 200,
+        "every added skipped attribute must resolve through AttributeNamespaceTable"
+    );
+}
+
+#[test]
+fn projector_binding_churn_does_not_rehash_long_inherited_uri_or_prefix() {
+    // Astra round-9 High churn reproducer: constant depth, <=56 live bindings at once,
+    // many short-lived declarations churning around one long inherited URI (and separately
+    // one long inherited prefix) to force repeated HashMap growth and rebuild-after-deletion.
+    let expected = vec![Step::Start(String::new(), "r".to_string()), Step::End(String::new(), "r".to_string())];
+    let siblings = 1_000usize;
+    let short_decls_per_sibling = 53usize;
+
+    // 1. Long inherited URI (64 KiB) under 1,000 siblings x 53 short-lived declarations.
+    let long_uri = format!("urn:{}", "p".repeat(64 * 1024));
+    let mut uri_churn_xml = format!(r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:strip" xmlns:p="{long_uri}" mc:Ignorable="z"><z:ext>"#);
+    for i in 0..siblings {
+        uri_churn_xml.push_str("<x");
+        for j in 0..short_decls_per_sibling {
+            uri_churn_xml.push_str(&format!(r#" xmlns:q{j}="urn:{}""#, short_decls_per_sibling * i + j));
+        }
+        uri_churn_xml.push_str(r#" p:id="1" q0:id="2"/>"#);
+    }
+    uri_churn_xml.push_str("</z:ext></r>");
+
+    let (uri_steps, uri_work) = project_and_measure_attr_work(&uri_churn_xml);
+    assert_eq!(uri_steps, expected, "URI churn input must project cleanly");
+    assert_eq!(
+        uri_work.long_uri_hash_calls, 1,
+        "long inherited URI must be hashed once at binding time, never rehashed on churn/growth/rebuild/eviction (got {} calls, {} bytes)",
+        uri_work.long_uri_hash_calls, uri_work.long_uri_hash_bytes
+    );
+    assert_eq!(
+        uri_work.long_uri_hash_bytes,
+        long_uri.len(),
+        "long inherited URI bytes hashed ({}) must equal its length once ({})",
+        uri_work.long_uri_hash_bytes,
+        long_uri.len()
+    );
+    assert_eq!(uri_work.uri_eq_bytes, 0, "unrelated short-declaration churn must not compare long URI bytes");
+    assert_eq!(uri_work.attr_resolve_calls, siblings * 2, "all skipped attributes must resolve through AttributeNamespaceTable");
+
+    // 2. Long inherited prefix (64 KiB) under 1,000 siblings x 53 short-lived prefix declarations.
+    let long_prefix = format!("p{}", "k".repeat(64 * 1024));
+    let mut prefix_churn_xml = format!(r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:strip" xmlns:{long_prefix}="urn:long-prefix" mc:Ignorable="z"><z:ext>"#);
+    for i in 0..siblings {
+        prefix_churn_xml.push_str("<x");
+        for j in 0..short_decls_per_sibling {
+            prefix_churn_xml.push_str(&format!(r#" xmlns:q{j}="urn:{}""#, short_decls_per_sibling * i + j));
+        }
+        prefix_churn_xml.push_str(r#" q0:id="1" q1:id="2"/>"#);
+    }
+    prefix_churn_xml.push_str("</z:ext></r>");
+
+    let (prefix_steps, prefix_work) = project_and_measure_attr_work(&prefix_churn_xml);
+    assert_eq!(prefix_steps, expected, "prefix churn input must project cleanly");
+    assert_eq!(
+        prefix_work.long_prefix_hash_calls, 1,
+        "long inherited prefix must be hashed once at binding time, never rehashed on churn/growth/rebuild/eviction (got {} calls, {} bytes)",
+        prefix_work.long_prefix_hash_calls, prefix_work.long_prefix_hash_bytes
+    );
+    assert_eq!(
+        prefix_work.long_prefix_hash_bytes,
+        long_prefix.len(),
+        "long inherited prefix bytes hashed ({}) must equal its length once ({})",
+        prefix_work.long_prefix_hash_bytes,
+        long_prefix.len()
+    );
+}
+
+#[test]
+fn xml_reader_forced_hash_collisions_preserve_exact_byte_equality_and_eviction() {
+    // Force every URI and every prefix into the exact same 64-bit hash bucket and verify full
+    // byte equality separates distinct URIs/prefixes, aliases still unify, and popping one
+    // colliding entry leaves its colliding partners intact.
+    let xml =
+        r#"<root xmlns:p="urn:alpha" xmlns:q="urn:&#97;lpha" xmlns:r="urn:beta"><inner xmlns:s="urn:gamma" xmlns:t="urn:beta"/><after/></root>"#;
+    let mut reader = XmlReader::with_forced_hash_collisions(xml);
+    assert!(matches!(reader.read_event().expect("root"), Event::Start(_)));
+    let p_id = reader.resolve_attribute(QName(b"p:a")).0;
+    let q_id = reader.resolve_attribute(QName(b"q:a")).0;
+    let r_id = reader.resolve_attribute(QName(b"r:a")).0;
+    assert!(matches!(p_id, AttributeNamespace::Bound(_)));
+    assert!(p_id == q_id, "colliding aliases must still share one canonical URI ID");
+    assert!(p_id != r_id, "distinct URIs with colliding hashes must get distinct canonical URI IDs");
+
+    assert!(matches!(reader.read_event().expect("inner"), Event::Empty(_)));
+    let s_id = reader.resolve_attribute(QName(b"s:a")).0;
+    let t_id = reader.resolve_attribute(QName(b"t:a")).0;
+    assert!(s_id != p_id && s_id != r_id, "third colliding distinct URI must get its own ID");
+    assert!(t_id == r_id, "colliding alias of urn:beta must reuse r's canonical ID");
+
+    // Popping <inner/> evicts `s` and `urn:gamma` and decrements `urn:beta`, while leaving
+    // colliding outer prefixes (`p`, `q`, `r`) and URIs (`urn:alpha`, `urn:beta`) intact.
+    assert!(matches!(reader.read_event().expect("after"), Event::Empty(_)));
+    assert!(reader.resolve_attribute(QName(b"s:a")).0 == AttributeNamespace::Undeclared);
+    assert!(reader.resolve_attribute(QName(b"t:a")).0 == AttributeNamespace::Undeclared);
+    assert!(reader.resolve_attribute(QName(b"p:a")).0 == p_id);
+    assert!(reader.resolve_attribute(QName(b"q:a")).0 == q_id);
+    assert!(reader.resolve_attribute(QName(b"r:a")).0 == r_id);
+
+    // End-to-end skipped duplicate check under forced collisions: distinct colliding URIs stay
+    // Clean, while colliding alias duplicates still reject with exact offsets (11, 2).
+    let distinct_xml = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="urn:alpha" xmlns:r="urn:beta"><mc:AlternateContent><mc:Choice Requires="mac"><x p:id="1" r:id="2"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let proj_distinct = MceProjector::from_reader(XmlReader::with_forced_hash_collisions(&distinct_xml), 64, 64).expect("adopt distinct");
+    assert_eq!(
+        project_with(proj_distinct).expect("distinct colliding URIs must stay Clean"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Empty(NS_W.to_string(), "ok".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+
+    let dup_xml = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="urn:alpha" xmlns:q="urn:alpha"><mc:AlternateContent><mc:Choice Requires="mac"><x p:id="1" q:id="2"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let mut proj_dup = MceProjector::from_reader(XmlReader::with_forced_hash_collisions(&dup_xml), 64, 64).expect("adopt dup");
+    assert!(matches!(proj_dup.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+    match proj_dup.next_event() {
+        Err(XmlError::InvalidAttr(AttrError::Duplicated(cur, prev))) => assert_eq!((cur, prev), (11, 2)),
+        Err(other) => panic!("expected AttrError::Duplicated(11, 2), got {other}"),
+        Ok(_) => panic!("expected AttrError::Duplicated(11, 2), got Ok"),
+    }
 }
 
 #[test]
