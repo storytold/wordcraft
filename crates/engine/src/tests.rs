@@ -26,6 +26,7 @@ mod normal_template;
 mod page_number_formats_in_lists;
 mod para_tools;
 mod paragraph_sort;
+mod paste_line_breaks;
 mod paste_table_in_cell;
 mod revision_checks;
 mod similar;
@@ -18135,4 +18136,25 @@ fn pasting_table_rows_without_their_table_makes_a_table() {
     let mut plain = s();
     run(&mut plain, "edit.pasteSpecial", json!({"as": "text", "text": "a\tb", "html": cf(rows)}));
     assert_eq!(tables(&plain), 0);
+}
+
+/// #5345: a picture copied in one session and pasted into another (so its internal clipboard is
+/// out of reach) comes through the HTML Copy returns, with its bytes, not as a dropped image.
+#[test]
+fn a_copied_picture_pastes_into_another_session_from_the_copy_html() {
+    let mut a = Session::new(wordcraft_doc::Document::new());
+    run(&mut a, "insert.picture", json!({"data": cmd::insert::base64_encode(&tiny_png())}));
+    run(&mut a, "select.all", json!({}));
+    let copied = run(&mut a, "edit.copy", json!({}));
+    let html = copied["html"].as_str().unwrap_or_default().to_string();
+    assert!(html.contains("data:image/png;base64,"), "the copy's HTML carries the picture: {html:.200}");
+    let mut b = Session::new(wordcraft_doc::Document::new());
+    run(&mut b, "edit.paste", json!({"html": html, "text": ""}));
+    assert_eq!(b.doc.media.len(), 1, "the picture came over with its bytes");
+    let key = b.doc.media.keys().next().unwrap().clone();
+    let found = b.doc.body.iter().any(|blk| match &**blk {
+        wordcraft_doc::Block::Para(p) => p.objects.iter().any(|o| matches!(o, wordcraft_doc::InlineObject::Image { media, .. } if *media == key)),
+        _ => false,
+    });
+    assert!(found, "a paragraph shows the pasted picture");
 }

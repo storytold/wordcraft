@@ -165,6 +165,50 @@ fn pkg_not_zip() {
     assert_eq!(report.findings[0].severity, Severity::Corrupt);
 }
 
+/// An OLE compound file holding the given root streams, built in memory.
+fn compound_file(streams: &[&str]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut cf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    for name in streams {
+        cf.create_stream(format!("/{name}")).unwrap().write_all(b"opaque bytes").unwrap();
+    }
+    cf.flush().unwrap();
+    cf.into_inner().into_inner()
+}
+
+/// A password-protected package is a compound file, not damage: the verdict is Incomplete with a note.
+#[test]
+fn encrypted_package_is_incomplete_not_corrupt() {
+    let report = validate_bytes(&compound_file(&["EncryptionInfo", "EncryptedPackage"]));
+    assert_eq!(report.verdict, Verdict::Incomplete);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("password-protected") && n.contains("not examined")), "{:?}", report.coverage_notes);
+}
+
+/// A compound file without `EncryptedPackage` (a legacy `.doc`, say) and a truncated header stay `PKG-NOT-ZIP`.
+#[test]
+fn compound_file_without_encrypted_package_is_not_zip() {
+    let plain = compound_file(&["WordDocument"]);
+    let truncated = plain[..plain.len().min(300)].to_vec();
+    for bytes in [plain, truncated] {
+        let report = validate_bytes(&bytes);
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert_finding(&report, "PKG-NOT-ZIP", None);
+    }
+}
+
+/// Only an `EncryptedPackage` stream marks a password-protected package: a root storage of that name stays `PKG-NOT-ZIP`.
+#[test]
+fn encrypted_package_storage_is_not_zip() {
+    use std::io::Cursor;
+    let mut cf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    cf.create_storage("/EncryptedPackage").unwrap();
+    cf.flush().unwrap();
+    let report = validate_bytes(&cf.into_inner().into_inner());
+    assert_eq!(report.verdict, Verdict::Fail);
+    assert_finding(&report, "PKG-NOT-ZIP", None);
+}
+
 #[test]
 fn pkg_dup_entry() {
     let mut d = Doc::minimal();
@@ -1454,6 +1498,104 @@ fn ct_dup_main_unreferenced_extra_part() {
         ]
     );
     assert!(!has(&report, "CT-MISMATCH"), "no relationship reaches the extra part, so the pairing check cannot flag it: {:?}", report.findings);
+}
+
+/// A whole `.docx` embedded through `w:altChunk` carries the main content type but is not a second
+/// main document and is not an XML part, whatever its `+xml` type says.
+#[test]
+fn ct_dup_main_and_xml_malformed_ignore_embedded_docx_altchunk() {
+    let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut d = Doc::minimal();
+    let embedded = Doc::minimal().build();
+    d.set("word/document.xml", document_xml(&format!(r#"<w:altChunk xmlns:r="{rel_ns}" r:id="rChunk"/><w:p/>"#)));
+    d.set_doc_rels(&format!(r#"<Relationship Id="rChunk" Type="{rel_ns}/aFChunk" Target="afchunk.docx"/>"#));
+    d.add_with_override("word/afchunk.docx", CT_MAIN, embedded);
+    let report = validate(&d);
+    assert!(!has(&report, "CT-DUP-MAIN") && !has(&report, "XML-MALFORMED"), "{report:?}");
+    assert_ne!(report.verdict, Verdict::Fail, "{report:?}");
+    assert!(report.coverage_notes.iter().any(|n| n.contains("word/afchunk.docx") && n.contains("not examined")), "{report:?}");
+}
+
+/// An embedded altChunk package is noted even when it is the only main-typed part.
+#[test]
+fn ct_dup_main_notes_embedded_docx_altchunk_when_it_is_the_only_main_typed_part() {
+    let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut d = Doc::minimal();
+    let types = String::from_utf8(d.get("[Content_Types].xml").to_vec()).unwrap();
+    d.set("[Content_Types].xml", types.replace(&format!(r#"<Override PartName="/word/document.xml" ContentType="{CT_MAIN}"/>"#), ""));
+    d.set("word/document.xml", document_xml(&format!(r#"<w:altChunk xmlns:r="{rel_ns}" r:id="rChunk"/><w:p/>"#)));
+    d.set_doc_rels(&format!(r#"<Relationship Id="rChunk" Type="{rel_ns}/aFChunk" Target="afchunk.docx"/>"#));
+    d.add_with_override("word/afchunk.docx", CT_MAIN, Doc::minimal().build());
+    let report = validate(&d);
+    assert!(!has(&report, "CT-DUP-MAIN"), "{report:?}");
+    assert!(report.coverage_notes.iter().any(|n| n.contains("word/afchunk.docx") && n.contains("not examined")), "{report:?}");
+}
+
+/// The part the officeDocument relationship selects stays XML-classified even when an aFChunk
+/// relationship also targets it, so a zip in its place is still reported as malformed XML.
+#[test]
+fn xml_malformed_still_checks_main_document_that_is_also_an_altchunk_target() {
+    let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut d = Doc::minimal();
+    d.set("word/document.xml", Doc::minimal().build());
+    d.set_doc_rels(&format!(r#"<Relationship Id="rChunk" Type="{rel_ns}/aFChunk" Target="document.xml"/>"#));
+    let report = validate(&d);
+    assert!(has(&report, "XML-MALFORMED"), "{report:?}");
+}
+
+/// When `_rels/.rels` is unreadable, which part is the main document is unknown, so a zip in an
+/// aFChunk-targeted part is still reported as malformed XML rather than skipped as an embedded package.
+#[test]
+fn xml_malformed_still_checks_altchunk_target_when_package_rels_is_unreadable() {
+    let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut d = Doc::minimal();
+    d.set("word/document.xml", Doc::minimal().build());
+    d.set_doc_rels(&format!(r#"<Relationship Id="rChunk" Type="{rel_ns}/aFChunk" Target="document.xml"/>"#));
+    d.set("_rels/.rels", b"\xff\xfe\xff not utf-8".to_vec());
+    let report = validate(&d);
+    assert!(report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/document.xml")), "{report:?}");
+}
+
+/// A part reached through an XML relationship role stays XML-classified even when an aFChunk
+/// relationship also targets it, so a zip in its place is still reported as malformed XML.
+#[test]
+fn xml_malformed_still_checks_altchunk_target_that_also_has_an_xml_role() {
+    let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut d = Doc::minimal();
+    d.set_doc_rels(&format!(
+        r#"<Relationship Id="rChunk" Type="{rel_ns}/aFChunk" Target="chunk.bin"/><Relationship Id="rStyles" Type="{rel_ns}/styles" Target="chunk.bin"/>"#
+    ));
+    d.add_with_override("word/chunk.bin", "application/octet-stream", Doc::minimal().build());
+    let report = validate(&d);
+    assert!(report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/chunk.bin")), "{report:?}");
+}
+
+/// An embedded altChunk package with a non-main XML content type is excluded from the XML pass and
+/// still receives a coverage note.
+#[test]
+fn notes_embedded_altchunk_package_with_a_non_main_xml_content_type() {
+    let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut d = Doc::minimal();
+    d.set("word/document.xml", document_xml(&format!(r#"<w:altChunk xmlns:r="{rel_ns}" r:id="rChunk"/><w:p/>"#)));
+    d.set_doc_rels(&format!(r#"<Relationship Id="rChunk" Type="{rel_ns}/aFChunk" Target="afchunk.bin"/>"#));
+    d.add_with_override("word/afchunk.bin", "application/xml", Doc::minimal().build());
+    let report = validate(&d);
+    assert!(!has(&report, "XML-MALFORMED"), "{report:?}");
+    assert!(report.coverage_notes.iter().any(|n| n.contains("word/afchunk.bin") && n.contains("not examined")), "{report:?}");
+}
+
+/// When a relationships part is unreadable, XML-role membership is unknown, so a zip in an
+/// aFChunk-targeted XML-typed part is still reported as malformed XML rather than skipped.
+#[test]
+fn xml_malformed_still_checks_altchunk_target_when_a_relationships_part_is_unreadable() {
+    let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut d = Doc::minimal();
+    d.set("word/document.xml", document_xml(&format!(r#"<w:altChunk xmlns:r="{rel_ns}" r:id="rChunk"/><w:p/>"#)));
+    d.set_doc_rels(&format!(r#"<Relationship Id="rChunk" Type="{rel_ns}/aFChunk" Target="afchunk.bin"/>"#));
+    d.add_with_override("word/afchunk.bin", "application/xml", Doc::minimal().build());
+    d.set("word/_rels/afchunk.bin.rels", b"\xff\xfe\xff not utf-8".to_vec());
+    let report = validate(&d);
+    assert!(report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/afchunk.bin")), "{report:?}");
 }
 
 #[test]
@@ -4808,6 +4950,35 @@ fn blip_link_to_external_image_relationship_does_not_fire() {
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Pass, "a genuine external link is legitimate: {:?}", report.findings);
     assert!(!has(&report, "REL-TYPED"), "a genuine external link is legitimate: {:?}", report.findings);
+}
+
+#[test]
+fn vml_imagedata_id_to_external_image_relationship_does_not_fire() {
+    let mut d = Doc::minimal();
+    d.set_doc_rels(
+        r#"<Relationship Id="rIdX" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://example.com/pic.png" TargetMode="External"/>"#,
+    );
+    let doc = format!(
+        r##"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:r="{R_NS}" xmlns:v="urn:schemas-microsoft-com:vml"><w:body><w:p><w:r><w:pict><v:shape id="_x0000_i1025" type="#_x0000_t75" style="width:100pt;height:50pt"><v:imagedata r:id="rIdX"/></v:shape></w:pict></w:r></w:p></w:body></w:document>"##
+    );
+    d.set("word/document.xml", doc.into_bytes());
+    let report = validate(&d);
+    assert!(!has(&report, "REL-TYPED"), "a linked VML picture is legitimate: {:?}", report.findings);
+    assert_ne!(report.verdict, Verdict::Fail, "findings: {:?}", report.findings);
+}
+
+#[test]
+fn vml_imagedata_id_does_not_hide_blip_id_to_same_external_relationship() {
+    let mut d = Doc::minimal();
+    d.set_doc_rels(
+        r#"<Relationship Id="rIdX" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://example.com/pic.png" TargetMode="External"/>"#,
+    );
+    let doc = format!(
+        r##"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:r="{R_NS}" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:body><w:p><w:r><w:pict><v:shape id="_x0000_i1025" type="#_x0000_t75" style="width:100pt;height:50pt"><v:imagedata r:id="rIdX"/></v:shape></w:pict></w:r><w:r><a:blip r:id="rIdX"/></w:r></w:p></w:body></w:document>"##
+    );
+    d.set("word/document.xml", doc.into_bytes());
+    let report = validate(&d);
+    assert!(has(&report, "REL-TYPED"), "the a:blip reference must still be checked: {:?}", report.findings);
 }
 
 #[test]

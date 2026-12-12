@@ -739,20 +739,35 @@ fn is_main_typed(pkg: &Package, name: &str) -> bool {
 fn check_dup_main(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-DUP-MAIN";
-        collections: "access.missing*1,field.content_types*2,field.entries*1,type.Vec*1";
+        collections: "access.missing*1,field.bytes*1,field.content_types*3,field.entries*1,type.Vec*2";
         scope: "main-typed OPC parts; inert classification requires a selected ordinary main and complete internal target discovery";
         loss: "selection unavailable or ambiguous; incomplete content-type or relationship discovery";
         fallback: "retain proven cardinality findings when inertness cannot be established";
         package_loss: "independent";
     }
 
-    // The manifest supplies types to parts but is itself package metadata.
-    let main_typed: Vec<&str> = pkg
-        .entries
-        .iter()
-        .filter(|e| !e.is_dir && !e.name.eq_ignore_ascii_case("[Content_Types].xml") && is_main_typed(pkg, &e.name))
-        .map(|e| e.name.as_str())
-        .collect();
+    // The manifest supplies types to parts but is itself package metadata. A whole package embedded
+    // through an altChunk is content, not a second main document or an XML part: the XML classifier
+    // excludes it (never the part an officeDocument relationship selects), and its contents are not
+    // examined. Every such excluded part with an XML content type is noted, main-typed or not.
+    let alt_chunks = relationship_targets(pkg, "aFChunk");
+    let mut main_typed: Vec<&str> = Vec::new();
+    for e in pkg.entries.iter().filter(|e| !e.is_dir && !e.name.eq_ignore_ascii_case("[Content_Types].xml")) {
+        let name = e.name.as_str();
+        let main = is_main_typed(pkg, name);
+        let embedded = alt_chunks.contains(&name.to_ascii_lowercase())
+            && e.bytes.as_deref().is_some_and(package::is_zip_package)
+            && !package::is_xml_part(pkg, name);
+        if embedded {
+            if main {
+                acc.note(format!("CT-DUP-MAIN: {name} is a package embedded through an altChunk relationship; its contents were not examined"));
+            } else if pkg.content_types.of(name).is_some_and(package::is_xml_content_type) || name.to_ascii_lowercase().ends_with(".rels") {
+                acc.note(format!("{name} is a package embedded through an altChunk relationship; its contents were not examined"));
+            }
+        } else if main {
+            main_typed.push(name);
+        }
+    }
     if main_typed.len() <= 1 {
         return;
     }
@@ -1945,9 +1960,11 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
     for (part, values) in refs {
         let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&rels_part_name(part))) else { continue };
         let by_id = package::relationship_bindings(rp);
-        let mut reported: HashSet<(&str, &str)> = HashSet::new();
+        // `vml` is part of the key: a VML `r:id` is exempt from the external-target finding, so it
+        // must not suppress a non-VML reference to the same relationship ID.
+        let mut reported: HashSet<(&str, &str, bool)> = HashSet::new();
         for r in values.iter().filter(|r| r.image) {
-            if !reported.insert((r.attr.as_str(), r.value.as_str())) {
+            if !reported.insert((r.attr.as_str(), r.value.as_str(), r.vml)) {
                 continue;
             }
             let Resolution::One(rel) = by_id.resolve(r.value.as_str()) else { continue };
@@ -1985,10 +2002,11 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
                         }
                     }
                 }
-            } else if r.attr != "link" {
-                // `r:embed` (and `v:imagedata`'s `r:id`) name an embedded image and must resolve to
-                // a part inside the package; only `r:link` may legitimately point at an external
-                // resource (H4).
+            } else if r.attr != "link" && !(r.vml && r.attr == "id") {
+                // `a:blip`'s `r:embed` names an embedded image and must resolve to a part inside
+                // the package; only `r:link` may legitimately point at an external resource (H4).
+                // A VML `v:imagedata` carries its image in `r:id`, which is how a linked picture
+                // names its external image relationship, so it may be external too (#10686).
                 acc.add_proven(
                     &REL_TYPED,
                     Some(part.clone()),
@@ -9900,7 +9918,7 @@ mod round6_tests {
                 if kind == "image" {
                     check_typed_image_refs(
                         &pkg,
-                        &[("word/document.xml".into(), vec![RefFact { attr: "embed".into(), value: "vendor".into(), image: true }])],
+                        &[("word/document.xml".into(), vec![RefFact { attr: "embed".into(), value: "vendor".into(), image: true, vml: false }])],
                         &mut acc,
                     );
                 } else {

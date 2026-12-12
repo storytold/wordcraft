@@ -264,6 +264,9 @@ pub(crate) struct RefFact {
     pub value: RelId,
     /// The reference is the image target of an image element (`a:blip`, `v:imagedata`).
     pub image: bool,
+    /// The image element is VML (`v:imagedata`), whose `r:id` may name a linked picture (an
+    /// external image relationship) as well as an embedded one.
+    pub vml: bool,
 }
 
 impl StoryFacts {
@@ -3564,7 +3567,8 @@ fn collect_refs(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, out: 
     if id.w() && matches!(id.local.as_str(), "headerReference" | "footerReference") {
         return;
     }
-    let image_elem = (id.ns == Some(NS_A.as_bytes()) && id.local == "blip") || (id.ns == Some(NS_V.as_bytes()) && id.local == "imagedata");
+    let vml_image = id.ns == Some(NS_V.as_bytes()) && id.local == "imagedata";
+    let image_elem = (id.ns == Some(NS_A.as_bytes()) && id.local == "blip") || vml_image;
     for a in attrs {
         let key = a.key;
         let local = key.local_name();
@@ -3600,7 +3604,7 @@ fn collect_refs(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, out: 
             *capped = true;
             return;
         }
-        out.refs.push(RefFact { attr: String::from_utf8_lossy(l).into_owned(), value: v.into(), image: image_elem });
+        out.refs.push(RefFact { attr: String::from_utf8_lossy(l).into_owned(), value: v.into(), image: image_elem, vml: vml_image });
     }
 }
 
