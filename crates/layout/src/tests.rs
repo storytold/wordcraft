@@ -8721,6 +8721,31 @@ fn picture_skips_hidden_box() {
 }
 
 #[test]
+fn odf_inline_pictures_keep_fractional_twips() {
+    let mut doc = Document::new();
+    let height = 72.0 * 2.5 / 2.54;
+    doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, picture(100.0, height, Default::default()), &Default::default()).unwrap();
+    let mut cache = LayoutCache::new();
+    let mut ascent = |doc: &Document| {
+        layout(doc, &mut cache, &LayoutOptions::default()).pages[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Placed::Lines { para, l0, .. } => Some(para.lines[*l0].text_asc),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let word = ascent(&doc);
+    doc.settings.odf = Some(wordcraft_doc::OdfLayout::default());
+    let odf = ascent(&doc);
+    assert!((odf - height).abs() < 0.001, "ODF height {odf} should keep the full {height} pt");
+    assert!(word < odf && odf - word < 0.05);
+    doc.settings.odf = None;
+    assert_eq!(ascent(&doc), word);
+}
+
+#[test]
 fn a_picture_is_as_high_as_its_whole_twips_and_fits_by_them_at_the_page_bottom() {
     // Word drops the EMUs past a whole twip: a picture 1 EMU short of a twip taller than the room
     // left is 400pt high and stays, one 1.2tw taller is 400.05pt and moves on (Word for Mac and

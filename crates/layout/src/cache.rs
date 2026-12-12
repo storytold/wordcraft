@@ -160,6 +160,8 @@ pub(crate) fn env_hash(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOpt
     doc.passthrough.get("wordcraft:theme.fonts").hash(&mut h);
     // The compatibility mode changes paragraph layout too (widow control in table cells).
     doc.settings.effective_compat_mode().hash(&mut h);
+    // ODF changes inline drawing heights and the origin of default tab stops.
+    doc.settings.odf.as_ref().map(|odf| odf.tabs_from_indent).hash(&mut h);
     opts.show_hidden.hash(&mut h);
     opts.hide_deleted.hash(&mut h);
     opts.hide_marked.hash(&mut h);
