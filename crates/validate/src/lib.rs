@@ -184,7 +184,8 @@ pub struct Finding {
 mod grades;
 pub(crate) use grades::{
     Acc, BOOKMARK_COUNT, BOOKMARK_UNPAIRED, COMMENT_RANGE_COUNT, COMMENT_RANGE_UNPAIRED, COMMENTEX_LINK, CONTENTPART_TYPE, CT_DUP_DEFAULT,
-    CT_DUP_MAIN, CT_DUP_OVERRIDE, CT_MAIN_TYPE, CT_MISMATCH, CT_MISMATCH_EXTENSION, CT_MISMATCH_GLOSSARY, CT_UNDECLARED, CUSTOMXML_SCHEMA,
+    CT_DUP_MAIN, CT_DUP_OVERRIDE, CT_FILENAME_MAIN_TYPE, CT_MAIN_TYPE, CT_MISMATCH, CT_MISMATCH_EXTENSION, CT_MISMATCH_GLOSSARY, CT_UNDECLARED,
+    CUSTOMXML_SCHEMA,
     DML_COORDINATE_OBSERVED_CONTEXT, DML_COORDINATE_UNMEASURED, DOCTYPE_CELLS, DoctypeCell, DoctypeDisposition, DoctypeFormKey, DoctypeRole,
     FLD_UNBALANCED, FONT_DUP_NAME, HEADERSOURCE_PRESENT, ID_BOOKMARK_DUP, ID_COMMENT_DUP, ID_COMMENT_REF, ID_DOCPR_DUP, ID_REVISION_DUP,
     MATH_PLACEMENT, MATH_PLACEMENT_PROHIBITED_PARENT, MATH_PLACEMENT_STRAY_WARN, MEDIA_MAGIC, MEDIA_MAGIC_WARN, MOVE_RANGE_COUNT, NOTE_DUP,
@@ -204,6 +205,10 @@ pub fn validate_bytes(bytes: &[u8]) -> Report {
 
 /// [`validate_bytes`] with explicit [`Limits`] (used by the budget tests).
 pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
+    validate_limited(bytes, limits, None)
+}
+
+fn validate_limited(bytes: &[u8], limits: Limits, path: Option<&Path>) -> Report {
     let mut acc = Acc::with_limits(limits);
     if bytes.len() > limits.input_bytes {
         acc.note(format!("the input is {} bytes, over the {}-byte examination limit; it was not examined", bytes.len(), limits.input_bytes));
@@ -214,6 +219,9 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
         return acc.finish();
     };
     check_doctypes(&pkg, &mut acc);
+    if path.and_then(Path::extension).is_some_and(|ext| ext.eq_ignore_ascii_case("docx")) {
+        check_filename_main_type(&pkg, &mut acc);
+    }
     check_document(&pkg, &mut acc);
     acc.finish()
 }
@@ -616,7 +624,40 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
         acc.set_incomplete();
         return Ok(acc.finish());
     }
-    Ok(validate_bytes_limited(&bytes, limits))
+    Ok(validate_limited(&bytes, limits, Some(path)))
+}
+
+/// Check the measured filename/type disagreements for a supplied .docx path.
+fn check_filename_main_type(pkg: &Package, acc: &mut Acc) {
+    observation_contract! {
+        rules: "CT-FILENAME-MAIN-TYPE";
+        collections: "field.content_types*2,field.incomplete*1";
+        scope: "supplied .docx filename and resolved package main";
+        loss: "unresolved main or incomplete content type declarations";
+        fallback: "retain existing package coverage and skip the comparison";
+        package_loss: "independent";
+    }
+
+    let Resolution::One(main) = &pkg.main else {
+        return;
+    };
+    if pkg.content_types.incomplete {
+        return;
+    }
+    let Some(content_type) = pkg.content_types.of(main) else {
+        return;
+    };
+    acc.ran("CT-FILENAME-MAIN-TYPE");
+    let expected = match content_type {
+        package::TEMPLATE_MAIN_CONTENT_TYPE => ".dotx",
+        package::MACRO_MAIN_CONTENT_TYPE => ".docm",
+        _ => return,
+    };
+    acc.add(
+        &crate::CT_FILENAME_MAIN_TYPE,
+        Some(main.clone()),
+        format!("main part {main} has content type {content_type} ({expected}), which disagrees with the supplied .docx filename"),
+    );
 }
 
 /// Validate `[Content_Types].xml` integrity: undeclared parts, duplicate main parts, and duplicate overrides/defaults.

@@ -210,6 +210,8 @@ pub(crate) const PKG_NO_CONTENT_TYPES: RuleSpec =
 pub(crate) const PKG_NO_MAIN: RuleSpec = RuleSpec { id: "PKG-NO-MAIN", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `CT-UNDECLARED`: a part has no effective content type. Observed: view-only corruption banner.
 pub(crate) const CT_UNDECLARED: RuleSpec = RuleSpec { id: "CT-UNDECLARED", severity: Severity::Error, evidence: Evidence::ByConstruction };
+/// A .docx filename supplies a document format that disagrees with the main part's type.
+pub(crate) const CT_FILENAME_MAIN_TYPE: RuleSpec = RuleSpec { id: "CT-FILENAME-MAIN-TYPE", severity: Severity::Error, evidence: Evidence::Observed };
 /// `CT-MAIN-TYPE`: the main part's effective content type is not one of the WordprocessingML main
 /// types (document, template, or a macro-enabled variant).
 /// Observed: Word web refuses.
@@ -407,7 +409,7 @@ pub(crate) const CUSTOMXML_SCHEMA: RuleSpec = RuleSpec { id: "CUSTOMXML-SCHEMA",
 /// `Inferred` until drawing target selection is one predicate over resolved relationship state.
 pub(crate) const MEDIA_MAGIC: RuleSpec = RuleSpec { id: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Inferred };
 
-/// Every default-graded rule (all 60 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
+/// Every default-graded rule (all 61 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
 /// through [`DOCTYPE_CELLS`] and [`XML_DOCTYPE_UNMEASURED`] and has no `RuleSpec` at all).
 pub(crate) const RULES: &[&RuleSpec] = &[
     &PKG_NOT_ZIP,
@@ -417,6 +419,7 @@ pub(crate) const RULES: &[&RuleSpec] = &[
     &PKG_NO_CONTENT_TYPES,
     &PKG_NO_MAIN,
     &CT_UNDECLARED,
+    &CT_FILENAME_MAIN_TYPE,
     &CT_MAIN_TYPE,
     &CT_DUP_MAIN,
     &CT_DUP_DEFAULT,
