@@ -1523,6 +1523,55 @@ fn find_replace() {
     assert_eq!(r["count"], 4);
 }
 
+/// Replace All walks the document once, not once per match: the blocks the range walks
+/// (`wordcraft_doc::work`) grow with the document, not with the number of matches.
+#[test]
+fn replace_all_walks_the_document_once_not_once_per_match() {
+    fn steps(paragraphs: usize) -> u64 {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": "x\n".repeat(paragraphs)}));
+        wordcraft_doc::work::count(|| {
+            let replaced = run(&mut s, "edit.replaceAll", json!({"text": "x", "with": "y"}));
+            assert_eq!(replaced["replaced"], paragraphs as i64);
+        })
+    }
+    // The steps the walk takes, not a timing: about 8x for 8x the paragraphs when the document
+    // is walked once, about 64x when every match walks it again.
+    let s1 = steps(250);
+    let s8 = steps(2000);
+    let ratio = s8 as f64 / s1.max(1) as f64;
+    eprintln!("replace all steps: {s1} -> {s8}, {ratio:.1}x for 8x paragraphs");
+    assert!(s1 > 0, "no steps counted, so the walk this test watches no longer counts them (wordcraft_doc::work)");
+    assert!(ratio <= 12.0, "replace all walks the document once per match: {ratio:.1}x the steps for 8x paragraphs ({s1} -> {s8})");
+}
+
+/// Replace All walks a table once, not once per match: the rows and cells the range walk visits
+/// (`wordcraft_doc::work`) grow with the table, not with the number of matches.
+#[test]
+fn replace_all_walks_a_table_once_not_once_per_match() {
+    fn steps(rows: usize) -> u64 {
+        let mut table = wordcraft_doc::Table::new(rows, 1, 100.0);
+        for row in table.rows.iter_mut() {
+            row.cells[0] = wordcraft_doc::Cell::with_text("x");
+        }
+        let mut d = wordcraft_doc::Document::new();
+        d.body = vec![Arc::new(wordcraft_doc::Block::Table(table))];
+        let mut s = Session::new(d);
+        wordcraft_doc::work::count(|| {
+            let replaced = run(&mut s, "edit.replaceAll", json!({"text": "x", "with": "y"}));
+            assert_eq!(replaced["replaced"], rows as i64);
+        })
+    }
+    // The steps the walk takes, not a timing: about 8x for 8x the rows when the table is walked
+    // once, about 64x when every match walks the rows above it again.
+    let s1 = steps(250);
+    let s8 = steps(2000);
+    let ratio = s8 as f64 / s1.max(1) as f64;
+    eprintln!("replace all in a table steps: {s1} -> {s8}, {ratio:.1}x for 8x rows");
+    assert!(s1 > 0, "no steps counted, so the walk this test watches no longer counts them (wordcraft_doc::work)");
+    assert!(ratio <= 12.0, "replace all walks the table once per match: {ratio:.1}x the steps for 8x rows ({s1} -> {s8})");
+}
+
 #[test]
 fn find_replace_special_codes() {
     // ^p finds paragraph marks across paragraphs; Replace All with ^p splits paragraphs and is one undo step.
