@@ -833,3 +833,23 @@ fn right_clicking_a_style_in_styles_pane_opens_its_menu_without_applying_it() {
     h.run_steps(3);
     assert_eq!(style_at_caret(h.state()), "Heading1", "primary click applies the style");
 }
+
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn navigation_tabs_switch_the_shown_view() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut app = crate::WordApp::new(
+        wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Chapter\n\nBody")),
+        crate::Services::default(),
+    );
+    app.run("view.navigationPane", serde_json::json!({"value": true})).unwrap();
+    app.ui.nav_tab = "results".into();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app);
+    h.run_steps(4);
+    assert_eq!(h.state().ui.nav_tab, "results");
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, "Headings").click();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.nav_tab, "headings", "clicking the Headings tab switches the pane");
+}

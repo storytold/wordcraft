@@ -207,6 +207,9 @@ pub struct CanvasState {
     pub context_menu_open: bool,
     /// Where the open context menu is anchored: the framework keeps an anchor only for a context opening, and this menu opens by the app's one ask.
     pub(crate) context_menu_at: Option<Pos2>,
+    /// Whether that anchor came from a pointer right click, so the menu hangs at the framework's
+    /// pointer anchor instead of a screen point mapped into the opener's layer.
+    pub(crate) context_menu_pointer: bool,
     /// Screen rect of the selection's first line, for the floating mini toolbar.
     pub mini_anchor: Option<Rect>,
     /// The selection the mini toolbar was put away for by a click outside the document (the
@@ -285,6 +288,24 @@ pub struct CanvasState {
     /// The paired browser paste arrived and was dropped in the same frame as Mod+Shift+V, before
     /// `run_fired` runs in the next frame.
     pub(crate) paste_event_consumed_same_frame: bool,
+    /// Index, within the current frame's `input.events`, of the secondary release that opened or
+    /// moved the row context menu. Post-paint dismissal compares it with the outside primary
+    /// release so an earlier click in the same batch cannot close a menu opened later (#10132
+    /// review). Cleared at the start of each frame, set when a pointer ask shows the menu.
+    pub(crate) context_menu_touch: Option<usize>,
+    /// Screen point where the current secondary press began, with the frame time, kept across
+    /// frames until its release is consumed. The open-menu fallback rejects a drag that started
+    /// on a menu control, even if it ends over document text (#10132 review).
+    pub(crate) secondary_press_origin: Option<(Pos2, f64)>,
+    /// `secondary_press_origin` as it stood before this frame recorded a fresh press. Any
+    /// secondary release in this frame belongs to that earlier press, never to a press that
+    /// arrives alongside the release — a menu-row press from the previous frame dragged onto
+    /// the document, then released while a new document press starts, must stay rejected
+    /// (#10132 cross-frame finding 4897954041).
+    pub(crate) secondary_press_release_base: Option<(Pos2, f64)>,
+    /// Frame time at which `secondary_press_release_base` was captured; repeated layout passes
+    /// in one frame must not rotate the base again.
+    pub(crate) secondary_press_base_time: Option<f64>,
 }
 
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
@@ -483,6 +504,7 @@ impl Default for CanvasState {
             context_synonyms: None,
             context_menu_open: false,
             context_menu_at: None,
+            context_menu_pointer: false,
             mini_anchor: None,
             mini_dismissed: None,
             crop: None,
@@ -512,6 +534,10 @@ impl Default for CanvasState {
             paste_wait_since: None,
             paste_event_follows_chord: cfg!(target_arch = "wasm32"),
             paste_event_consumed_same_frame: false,
+            context_menu_touch: None,
+            secondary_press_origin: None,
+            secondary_press_release_base: None,
+            secondary_press_base_time: None,
         }
     }
 }
@@ -781,6 +807,88 @@ fn paper_color(app: &WordApp) -> Color32 {
     Color32::from_rgb(p.0, p.1, p.2)
 }
 
+/// Remember where a secondary press began, across passes: a press on a menu row dragged onto the
+/// document and released there spans frames, so the press is no longer in `i.events` when the
+/// fallback sees the release (#10132 review). Store it with its time so a later release can tell
+/// a fresh press from a stale one.
+///
+/// The press captured on entry is preserved as `secondary_press_release_base`: a release in this
+/// same batch belongs to that earlier press, while the fresh press found here is the origin for a
+/// *later* release. Without the split, a new document press arriving in the same frame as the
+/// menu-row release overwrites the origin before the fallback reads it, and the menu moves
+/// (#10132 cross-frame finding 4897954041).
+fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
+    let (press, time) = ctx.input(|i| {
+        let time = i.time;
+        let press = i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                ..
+            } => Some((*pos, time)),
+            _ => None,
+        });
+        (press, time)
+    });
+    // Capture the frame's starting origin once. A release in this frame is paired against
+    // that value; a press found now becomes the origin for a *later* release.
+    if app.canvas.secondary_press_base_time != Some(time) {
+        app.canvas.secondary_press_release_base = app.canvas.secondary_press_origin;
+        app.canvas.secondary_press_base_time = Some(time);
+    }
+    if let Some(press) = press {
+        app.canvas.secondary_press_origin = Some(press);
+    }
+}
+
+/// The secondary release of this pass in screen coordinates, paired with where its press began.
+/// The page tool normally reports a secondary click as a context request, but an already-open
+/// context menu can absorb the press and leave the tool without a request. The app still sees the
+/// release, which is enough to move the open menu. A release alone is not proof of a click: a
+/// press on a menu row dragged onto the document also produces one, so the caller checks the press
+/// origin against the menu controls before acting (#10132 review). A press in an earlier pass is
+/// used only when it is recent (`SECONDARY_PRESS_MAX_AGE`).
+const SECONDARY_PRESS_MAX_AGE: f64 = 2.0;
+
+fn secondary_release_at(ctx: &egui::Context, stored_press: Option<(Pos2, f64)>) -> Option<(Pos2, Pos2)> {
+    ctx.input(|i| {
+        // Pair the release with a press that came BEFORE it in this event batch. Searching for
+        // the last press independently can pair a release with a press that follows it in the
+        // same frame (a menu-row release over the document, then a new document press), which
+        // would let the fallback move the menu and selection (#10132 follow-up, finding
+        // 4897923491). Only when no earlier press is in the batch do we use the stored one.
+        let (release_idx, release) = i.events.iter().enumerate().rev().find_map(|(idx, event)| match event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                ..
+            } => Some((idx, *pos)),
+            _ => None,
+        })?;
+        let time = i.time;
+        let press = i
+            .events
+            .iter()
+            .take(release_idx)
+            .rev()
+            .find_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            })
+            .or_else(|| {
+                stored_press.and_then(|(p, t)| (time - t <= SECONDARY_PRESS_MAX_AGE).then_some(p))
+            })?;
+        Some((release, press))
+    })
+}
+
 /// Read Mode: the reading columns, with the page-turn row under them.
 fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rect, metrics: &ReadingMetrics) {
     let zoom = app.session.view.read_zoom.clamp(0.75, 1.5);
@@ -818,6 +926,28 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
         let r = &out.response;
         r.secondary_clicked().then(|| r.interact_pointer_pos()).flatten().map(ContextAsk::AtPointer)
     });
+    let ask = ask.or_else(|| {
+        if !app.canvas.context_menu_open || app.modal_open() {
+            return None;
+        }
+        let (at, press) = secondary_release_at(ui.ctx(), app.canvas.secondary_press_release_base)?;
+        if !out.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) {
+            return None;
+        }
+        // A secondary drag that started on a menu control and ended on the document must not
+        // move the menu or change the selection (#10132 review).
+        if app.row_menu_body_contains(ui.ctx(), press) {
+            return None;
+        }
+        Some(ContextAsk::AtPointer(at))
+    });
+    // Read Mode has no tool pass, so no `PageBody` sets the selection before the menu opens. Both
+    // a fresh right click and the fallback that moves the open menu must select the clicked text,
+    // or Copy and Lookup act on stale text. Hit-test the reading columns' own geometry.
+    if let Some(ContextAsk::AtPointer(at)) = ask {
+        let pages = reading::reading_pages(layout, columns, zoom, metrics.column_gap, app.canvas.reading.column, crate::i18n::current().rtl());
+        input::select_secondary_text(app, layout, &pages, at);
+    }
     context_menu::show(app, ui, &out.response, ask);
     if nav.action {
         let _ = app.run("view.printLayout", json!({}));
@@ -826,6 +956,9 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
 
 /// Render the document canvas for the current frame: the pages (or Read Mode's columns) and everything over them.
 pub fn show(app: &mut WordApp, ui: &mut Ui) {
+    // Remember a fresh secondary press before the fallbacks read it, so an open-menu drag that
+    // began on a menu control can be rejected even when the press was an earlier pass (#10132).
+    track_secondary_press(app, ui.ctx());
     let full = ui.available_rect_before_wrap();
     let Some(metrics) = reading_metrics::read(ui) else { return };
     let side = app.canvas.page_side.unwrap_or(0.0);
@@ -1121,6 +1254,25 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             ContextSource::Key => ContextAsk::AtCaret,
             _ => ContextAsk::AtPointer(request.at),
         })
+    });
+    let ask = ask.or_else(|| {
+        if !app.canvas.context_menu_open || app.modal_open() {
+            return None;
+        }
+        let (at, press) = secondary_release_at(ui.ctx(), app.canvas.secondary_press_release_base)?;
+        if !out.canvas.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) {
+            return None;
+        }
+        // A secondary drag that started on a menu control and ended on the document must not
+        // move the menu or change the selection (#10132 review).
+        if app.row_menu_body_contains(ui.ctx(), press) {
+            return None;
+        }
+        // The tool path set the clicked text as the selection when the menu first opened. The
+        // fallback moves the menu on a second right click, so do the same here or menu commands
+        // would act on the first click's text.
+        input::select_secondary_text(app, &layout, &out.pages, at);
+        Some(ContextAsk::AtPointer(at))
     });
     context_menu::show(app, ui, &out.canvas.response, ask);
 }

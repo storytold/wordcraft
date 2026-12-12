@@ -378,6 +378,9 @@ impl WordApp {
         let math_session = self.session.math.as_ref().map(|m| m.session);
         let composing_before = !self.canvas.ime_preedit.is_empty();
         let old_path = self.session.path.clone();
+        // #10132 review: Undo/Redo of one stroke swaps the history stacks, so this has to be
+        // read while the step is still on top. Computing it after `run` inspects the wrong step
+        // and pulls the view back to the off-page caret.
         let stroke_history_keeps_view = self.stroke_history_keeps_view(id, &params);
         let r = if self.ime_origin { self.session.run_ime(id, &params) } else { self.session.run(id, &params) };
         // Only the engine's no-content result can fall back. Protection and insertion failures
@@ -393,8 +396,10 @@ impl WordApp {
         self.interrupt_ime_after_replacement(body_epoch, math_session, composing_before);
         // Copy and Cut put what they took on the system clipboard, whichever control ran them
         // (the ribbon, a context menu, the native menu, or the Cmd+C/X event). Only the key event
-        // used to write it, so a Cut button deleted the words without copying them.
-        if matches!(id, "edit.copy" | "edit.cut")
+        // used to write it, so a Cut button deleted the words without copying them. Section Copy
+        // and Cut return the same result shape via `copy_result`, so publish them here too (#10132
+        // review): otherwise a section cut deletes text but leaves the old clipboard content.
+        if publishes_clipboard_result(id)
             && let Ok(v) = &r
             && let Some(ctx) = &ctx
         {
@@ -442,15 +447,6 @@ impl WordApp {
             self.status(e.clone());
         }
         r
-    }
-
-    fn stroke_history_keeps_view(&self, id: &str, params: &Value) -> bool {
-        match id {
-            "edit.undo" => self.session.stroke_undo_keeps_selection(),
-            "edit.undoTo" if wordcraft_engine::p::u64(params, "count") == Some(1) => self.session.stroke_undo_keeps_selection(),
-            "edit.redo" => self.session.stroke_redo_keeps_selection(),
-            _ => false,
-        }
     }
 
     /// Web: store a font added from bytes, or forget the removed ones ([`Services::store_font`]).
@@ -541,6 +537,17 @@ impl WordApp {
         // ignored (the file is read from disk).
         if id == "file.open" && params.get("path").and_then(Value::as_str).is_some() && v.get("alreadyOpen").and_then(Value::as_bool) == Some(false) {
             self.read_from = if params.get("data").and_then(Value::as_str).is_some() { None } else { self.session.path.clone() };
+        }
+    }
+
+    /// Single-stroke Undo/Redo leaves the caret in the same text place: following it would pull the
+    /// view away from the ink that is still on the page (#10132 review).
+    fn stroke_history_keeps_view(&self, id: &str, params: &Value) -> bool {
+        match id {
+            "edit.undo" => self.session.stroke_undo_keeps_selection(),
+            "edit.undoTo" if wordcraft_engine::p::u64(params, "count") == Some(1) => self.session.stroke_undo_keeps_selection(),
+            "edit.redo" => self.session.stroke_redo_keeps_selection(),
+            _ => false,
         }
     }
 
@@ -1474,4 +1481,50 @@ fn flushes_comment_drafts(id: &str, params: &Value) -> bool {
 /// replace only an untouched blank document, which has nothing to lose).
 pub(crate) fn discards_document(id: &str, _params: &Value) -> bool {
     id == "file.close"
+}
+
+/// Commands whose successful result is a copied fragment and must be offered to the system
+/// clipboard (#10132 review). Section Copy/Cut return the same shape via `copy_result` as the
+/// ordinary commands; leaving them out deletes or copies a section but keeps the old clipboard.
+fn publishes_clipboard_result(id: &str) -> bool {
+    matches!(id, "edit.copy" | "edit.cut" | "nav.copy" | "nav.cut")
+}
+
+#[cfg(test)]
+mod clipboard_publication_tests {
+    use super::publishes_clipboard_result;
+
+    #[test]
+    fn section_copy_and_cut_publish_to_the_system_clipboard() {
+        for id in ["edit.copy", "edit.cut", "nav.copy", "nav.cut"] {
+            assert!(publishes_clipboard_result(id), "{id} must publish its copied result");
+        }
+        for id in ["edit.paste", "nav.select", "nav.promote", "file.save"] {
+            assert!(!publishes_clipboard_result(id), "{id} must not publish a clipboard result");
+        }
+    }
+}
+
+#[cfg(test)]
+mod comment_focus_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_new_comment_requests_the_pane_field_focus() {
+        let mut app = WordApp::new(
+            wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Beta")),
+            Default::default(),
+        );
+        app.run("view.commentsPane", json!({"value": true})).unwrap();
+        app.run("select.text", json!({"text": "Beta"})).unwrap();
+
+        let created = app.run("review.newComment", json!({})).unwrap();
+        let id = created["id"].as_u64().unwrap() as u32;
+        assert_eq!(app.canvas.pending_comment_focus, Some((app.session.document_id(), id)));
+
+        let supplied = app.run("review.newComment", json!({"text": "Typed"})).unwrap();
+        let other = supplied["id"].as_u64().unwrap() as u32;
+        assert_ne!(other, id);
+        assert_eq!(app.canvas.pending_comment_focus, Some((app.session.document_id(), id)), "a comment created with text keeps the field's focus request");
+    }
 }

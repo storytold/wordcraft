@@ -1,7 +1,7 @@
 use super::cursor::caret_color_at;
 use super::pages::view_key;
 use super::*;
-use crate::table_resize::tests::{H, screen, steps};
+use crate::table_resize::tests::{H, screen, steps, table_window};
 // Frames go through the app's input hook (`embed::before_input`) as in the app: command states, fired commands and
 // focus requests reach the runtime only that way (`test_harness::frame`).
 use crate::test_harness::AppFrames as _;
@@ -4017,6 +4017,772 @@ fn context_menu_spelling_suggestion_returns_focus_when_opened_unfocused() {
         "a character typed in the frame after the click lands in the document"
     );
     assert!(h.state().canvas.focused(&h.ctx), "canvas takes focus after applying a spelling suggestion even when opened unfocused");
+}
+
+/// #nav-bug-1: the context menu hangs from a 1x1 point, not the whole canvas. A left click on
+/// a menu row still runs it; a left click on the page outside the menu closes the menu.
+#[test]
+fn left_click_outside_context_menu_closes_it() {
+    use super::context_menu::ContextAsk;
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 1));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+
+    let click = |h: &mut H, at: egui::Pos2| {
+        h.event(egui::Event::PointerMoved(at));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.app_frame();
+        }
+    };
+
+    // Open the menu where a right click landed, and check its rows still take a left click.
+    let at = egui::pos2(300.0, 300.0);
+    h.state_mut().canvas.context_request = Some(ContextAsk::AtPointer(at));
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "context menu opens on right click");
+    let suggestion = h
+        .state()
+        .canvas
+        .context_issue
+        .as_ref()
+        .and_then(|v| v.get("suggestions"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .expect("spelling suggestion for 'teh'")
+        .to_string();
+    let row = h.get_by_label(&suggestion).rect().center();
+    click(&mut h, row);
+    assert!(!h.state().canvas.context_menu_open, "choosing a row closes the context menu");
+    assert_eq!(
+        h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body),
+        suggestion,
+        "a left click on a context-menu row still runs the command"
+    );
+
+    // Reopen it and left click a point on the page, just outside the menu's 1x1 anchor: the
+    // canvas used to be the whole "outside" zone, so this press was swallowed and lost.
+    h.state_mut().canvas.context_request = Some(ContextAsk::AtPointer(at));
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "context menu reopens");
+    let outside = at - egui::vec2(20.0, 20.0);
+    click(&mut h, outside);
+    steps(&mut h, 2);
+    assert!(!h.state().canvas.context_menu_open, "a left click outside the menu closes it");
+    assert_eq!(
+        h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body),
+        suggestion,
+        "the page click outside the menu did not run a menu row"
+    );
+}
+
+/// Diagnostic: open the canvas menu through a real secondary click, not by stuffing
+/// `ContextAsk` into app state, then left-click outside it.
+#[test]
+fn real_right_click_menu_closes_on_left_click_outside() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 1));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let at = h
+        .state()
+        .canvas
+        .page_rects()
+        .next()
+        .map(|(_, rect)| rect.left_top() + egui::vec2(120.0, 80.0))
+        .expect("a laid-out page");
+    h.event(egui::Event::PointerMoved(at));
+    h.app_frame();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        });
+        h.app_frame();
+    }
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "a real secondary click opens the menu");
+    let menu_rect = h.get_by_role(egui::accesskit::Role::Menu).rect();
+    assert!(
+        menu_rect.left_top().distance(at) < 24.0,
+        "canvas menu must open at the clicked point: menu {:?}, click {:?}",
+        menu_rect,
+        at
+    );
+
+    let outside = at - egui::vec2(24.0, 24.0);
+    h.event(egui::Event::PointerMoved(outside));
+    h.app_frame();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: outside,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        });
+        h.app_frame();
+    }
+    steps(&mut h, 3);
+    assert!(!h.state().canvas.context_menu_open, "a real left click outside closes the menu");
+}
+
+/// On a busy frame the primary press and release can arrive together. The old press latch
+/// treated that as a click on a menu row and left the menu open, so a normal left click outside
+/// the menu did nothing. The release point alone must close it.
+#[test]
+fn coalesced_left_click_outside_context_menu_closes_it() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 1));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let at = h
+        .state()
+        .canvas
+        .page_rects()
+        .next()
+        .map(|(_, rect)| rect.left_top() + egui::vec2(120.0, 80.0))
+        .expect("a laid-out page");
+    h.event(egui::Event::PointerMoved(at));
+    h.app_frame();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        });
+        h.app_frame();
+    }
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the secondary click opens the menu");
+
+    let outside = at - egui::vec2(24.0, 24.0);
+    h.event(egui::Event::PointerMoved(outside));
+    h.app_frame();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: outside,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        });
+    }
+    h.app_frame();
+    steps(&mut h, 3);
+    assert!(!h.state().canvas.context_menu_open, "a coalesced left press and release outside closes the menu");
+}
+
+/// A second right click must move an already open document menu to the new pointer. The
+/// framework keeps `Anchor::Pointer` at the first pointer position until a `Trigger::Context`
+/// opener fires with `Opening::Pointer`; the canvas used `Trigger::Manual`, so the menu stayed put.
+#[test]
+fn a_second_right_click_moves_the_open_canvas_menu() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 1));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let page = h.state().canvas.page_rects().next().map(|(_, rect)| rect).expect("a laid-out page");
+    let first = page.left_top() + egui::vec2(120.0, 80.0);
+    let second = page.left_top() + egui::vec2(400.0, 80.0);
+
+    let secondary_click = |h: &mut H, at: egui::Pos2| {
+        h.event(egui::Event::PointerMoved(at));
+        h.app_frame();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            });
+            h.app_frame();
+        }
+        steps(h, 3);
+    };
+
+    secondary_click(&mut h, first);
+    assert!(h.state().canvas.context_menu_open, "the first right click opens the menu");
+    let first_rect = h.get_by_role(egui::accesskit::Role::Menu).rect();
+    assert!(first_rect.left_top().distance(first) < 24.0, "first menu at {first_rect:?}, click {first:?}");
+
+    secondary_click(&mut h, second);
+    assert!(h.state().canvas.context_menu_open, "the second right click keeps the menu open");
+    let second_rect = h.get_by_role(egui::accesskit::Role::Menu).rect();
+    assert!(
+        second_rect.left_top().distance(second) < 24.0,
+        "a second right click must move the menu: menu {:?}, click {:?}, first {:?}",
+        second_rect,
+        second,
+        first
+    );
+}
+
+/// A secondary release on a menu row is not a document click. The fallback that moves an already
+/// open canvas menu must exclude the row-menu overlay family, or right-clicking a row both moved
+/// A release pairs with the press BEFORE it in the same event batch, not a later press.
+/// The old reverse searches found the last press independently, so a menu-row release over the
+/// document followed by a new document press in one frame paired with the later press and could
+/// move the open menu (#10132 follow-up, finding 4897923491).
+#[test]
+fn a_secondary_release_pairs_with_the_press_before_it_in_the_same_frame() {
+    let ctx = egui::Context::default();
+    let menu_press = egui::pos2(10.0, 10.0);
+    let doc_press = egui::pos2(200.0, 200.0);
+    let release = egui::pos2(200.0, 210.0);
+    let btn = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+    };
+    // Same frame: a menu-row press, the release over the document, then a fresh document press
+    // that starts the NEXT gesture. The release must pair with `menu_press` (the press before
+    // it), not the later `doc_press`. The order matters: `doc_press` is after the release, so it
+    // cannot be that release's origin even though it is the last press in the batch.
+    ctx.input_mut(|i| i.events = vec![btn(menu_press, true), btn(release, false), btn(doc_press, true)]);
+    let paired = super::secondary_release_at(&ctx, None);
+    assert_eq!(paired, Some((release, menu_press)), "the release pairs with its preceding press, not a later one");
+}
+
+/// Cross-frame sequence from finding 4897954041: the menu press is captured in frame 1, then
+/// frame 2 delivers the release over the document together with a NEW document press that starts
+/// the next gesture. `track_secondary_press` must keep the frame-1 press as the release base
+/// before it installs the new press as the origin for a later release; otherwise the fallback
+/// pairs this release with the new document press and moves the open menu (#10132).
+#[test]
+fn a_cross_frame_release_keeps_the_previous_frames_press_as_its_origin() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("alpha beta")), Default::default());
+    let menu_press = egui::pos2(10.0, 10.0);
+    let doc_press = egui::pos2(200.0, 200.0);
+    let release = egui::pos2(200.0, 210.0);
+    let btn = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+    };
+
+    // Frame 1: only the menu-row press, captured as the origin.
+    let ctx = egui::Context::default();
+    ctx.input_mut(|i| {
+        i.time = 1.0;
+        i.events = vec![btn(menu_press, true)];
+    });
+    super::track_secondary_press(&mut app, &ctx);
+    assert_eq!(app.canvas.secondary_press_origin, Some((menu_press, 1.0)));
+
+    // Frame 2: the release over the document and a fresh document press in one batch. Tracking
+    // runs before the fallback; the release base must still be the frame-1 menu press.
+    ctx.input_mut(|i| {
+        i.time = 2.0;
+        i.events = vec![btn(release, false), btn(doc_press, true)];
+    });
+    super::track_secondary_press(&mut app, &ctx);
+    assert_eq!(app.canvas.secondary_press_release_base, Some((menu_press, 1.0)),
+        "the frame-2 release belongs to the frame-1 menu press");
+    assert_eq!(app.canvas.secondary_press_origin, Some((doc_press, 2.0)),
+        "the new press becomes the origin for a later release");
+    let paired = super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base);
+    assert_eq!(paired, Some((release, menu_press)),
+        "the fallback pairs the release with the preserved previous-frame press");
+
+    // Frame 3: the release of the new document press. The frame-2 press must have been retained
+    // as the origin and rotated into the base, otherwise this valid document click would be
+    // paired with the old menu press and rejected (#10132 follow-up 4898265795).
+    let doc_release = egui::pos2(205.0, 215.0);
+    ctx.input_mut(|i| {
+        i.time = 3.0;
+        i.events = vec![btn(doc_release, false)];
+    });
+    super::track_secondary_press(&mut app, &ctx);
+    assert_eq!(app.canvas.secondary_press_release_base, Some((doc_press, 2.0)),
+        "the frame-3 release belongs to the frame-2 document press");
+    let paired = super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base);
+    assert_eq!(paired, Some((doc_release, doc_press)),
+        "the later document press is retained for its own release");
+}
+
+/// the menu and changed the selection under it (#10132 review).
+#[test]
+fn secondary_release_on_menu_row_does_not_move_the_canvas_menu() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh alpha beta gamma delta epsilon zeta eta theta")), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 1));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let at = h
+        .state()
+        .canvas
+        .page_rects()
+        .next()
+        .map(|(_, rect)| rect.left_top() + egui::vec2(120.0, 80.0))
+        .expect("a laid-out page");
+    h.event(egui::Event::PointerMoved(at));
+    h.app_frame();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the first right click opens the menu");
+
+    let suggestion = h
+        .state()
+        .canvas
+        .context_issue
+        .as_ref()
+        .and_then(|v| v.get("suggestions"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .expect("a spelling suggestion row")
+        .to_string();
+    let row = h.get_by_label(&suggestion).rect().center();
+    let menu_before = h.get_by_role(egui::accesskit::Role::Menu).rect();
+    let focus = h.state().session.sel.focus.clone();
+
+    h.event(egui::Event::PointerMoved(row));
+    h.app_frame();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: row, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(&mut h, 3);
+
+    assert!(h.state().canvas.context_menu_open, "a secondary release on a menu row keeps the menu open");
+    let menu_after = h.get_by_role(egui::accesskit::Role::Menu).rect();
+    assert!(
+        menu_after.left_top().distance(menu_before.left_top()) < 4.0,
+        "a menu row release must not move the menu: {menu_before:?} -> {menu_after:?}"
+    );
+    assert_eq!(h.state().session.sel.focus, focus, "a menu row release must not select the text under it");
+}
+
+/// The Read Mode fallback has the same overlay gap: a secondary release on a menu row lies inside
+/// the reading columns, so it must not be treated as a click on the document (#10132 review).
+#[test]
+fn read_mode_secondary_release_on_menu_row_does_not_change_selection() {
+    use super::context_menu::ContextAsk;
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 1));
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let zoom = h.state().session.view.read_zoom.clamp(0.75, 1.5);
+    let columns = h.state().canvas.shown.rect;
+    let layout = h.state_mut().session.layout();
+    let pages = super::reading::reading_pages(&layout, columns, zoom, 12.0, 0, false);
+    let at = pages
+        .first()
+        .map(|page| page.rect.left_top() + egui::vec2(60.0, 60.0))
+        .expect("a laid-out reading page");
+    h.state_mut().canvas.context_request = Some(ContextAsk::AtPointer(at));
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the first ask opens the Read Mode menu");
+
+    let suggestion = h
+        .state()
+        .canvas
+        .context_issue
+        .as_ref()
+        .and_then(|v| v.get("suggestions"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .expect("a spelling suggestion row")
+        .to_string();
+    let row = h.get_by_label(&suggestion).rect().center();
+    let menu_before = h.get_by_role(egui::accesskit::Role::Menu).rect();
+    let focus = h.state().session.sel.focus.clone();
+
+    h.event(egui::Event::PointerMoved(row));
+    h.app_frame();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: row, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(&mut h, 3);
+
+    assert!(h.state().canvas.context_menu_open, "a menu row release keeps the Read Mode menu open");
+    let menu_after = h.get_by_role(egui::accesskit::Role::Menu).rect();
+    assert!(
+        menu_after.left_top().distance(menu_before.left_top()) < 4.0,
+        "a menu row release must not move the Read Mode menu: {menu_before:?} -> {menu_after:?}"
+    );
+    assert_eq!(h.state().session.sel.focus, focus, "a menu row release must not select the text under it");
+}
+
+/// A second right click that moves the open menu must move the selection with it: the menu's
+/// commands act on the text under the pointer, not the text from the first click (#10132).
+#[test]
+fn moving_the_open_menu_updates_the_selection_to_the_clicked_text() {
+    use egui::Event;
+
+    let text = "alpha beta gamma delta epsilon";
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(text)), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 0));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let mut at = |off: usize| {
+        let c = h.state_mut().session.layout().caret(&Pos::body(0, off)).expect("body caret");
+        super::navigation::page_to_screen(h.state_mut(), c.page, c.x as f32, c.top + c.height * 0.5).expect("on screen")
+    };
+    let first = at(0);
+    let second = at(24);
+    let secondary_click = |h: &mut H, at: egui::Pos2| {
+        h.event(Event::PointerMoved(at));
+        h.app_frame();
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+            h.app_frame();
+        }
+        steps(h, 3);
+    };
+
+    secondary_click(&mut h, first);
+    assert!(h.state().canvas.context_menu_open, "the first right click opens the menu");
+    assert_eq!(h.state().session.sel.focus, Pos::body(0, 0), "first click at the start");
+
+    secondary_click(&mut h, second);
+    assert!(h.state().canvas.context_menu_open, "the menu stays open");
+    assert_eq!(
+        h.state().session.sel.focus,
+        Pos::body(0, 24),
+        "the second click must select the exact byte it hit, not one character from the old caret"
+    );
+}
+
+/// Read Mode has no page tool, so a context menu asked for at a pointer must set the clicked
+/// text as the selection itself — on a fresh ask and on the fallback that moves the open menu
+/// (#10132). Raw secondary events do not reach `ReadingView::secondary_clicked` in the harness,
+/// so drive the ask the same way `ui.contextMenu` and the fallback do.
+#[test]
+fn read_mode_right_click_selects_the_clicked_text() {
+    use super::context_menu::ContextAsk;
+
+    let text = "alpha beta gamma delta epsilon";
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(text)), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 0));
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    // Pick two rendered text positions and click their exact screen points. Asserting each
+    // clicked `Pos` (not just "moved") is what makes this a regression test: it fails if the ask
+    // merely nudges the old caret forward (#10132 review). The points come from `layout.caret`
+    // of known text, not from `reading_pages`' hit testing; the placed page is used only to map
+    // page points to screen.
+    let zoom = h.state().session.view.read_zoom.clamp(0.75, 1.5);
+    let columns = h.state().canvas.shown.rect;
+    let layout = h.state_mut().session.layout();
+    let pages = super::reading::reading_pages(&layout, columns, zoom, 12.0, 0, false);
+    let first_word = Pos::body(0, 6); // "beta"
+    let second_word = Pos::body(0, 18); // "delta"
+    let click_at = |pos: &Pos| {
+        let c = layout.caret(pos).expect("clicked text has a caret");
+        let placed = pages.iter().find(|p| p.page == c.page).expect("clicked text is on a placed page");
+        placed.to_screen(wordcraft_geom::Point::new(f64::from(c.x), f64::from(c.top + c.height * 0.5)))
+    };
+    let inside = click_at(&first_word);
+    let outside = click_at(&second_word);
+
+    h.state_mut().canvas.context_request = Some(ContextAsk::AtPointer(inside));
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the first ask opens the menu");
+    assert_eq!(h.state().session.sel.focus, first_word, "a pointer ask selects the exact clicked text");
+
+    h.state_mut().canvas.context_menu_open = true;
+    h.state_mut().canvas.context_request = Some(ContextAsk::AtPointer(outside));
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the menu stays open");
+    assert_eq!(h.state().session.sel.focus, second_word, "moving the open menu selects the exact clicked text");
+}
+
+/// The shared pointer-selection helper must leave equation mode before it moves the caret,
+/// otherwise the menu keeps equation commands and a later exit restores the old anchor (#10132).
+#[test]
+fn selecting_clicked_text_exits_equation_mode_first() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("alpha beta gamma delta")), Default::default());
+    a.run("insert.equation", json!({"linear": "x+y"})).unwrap();
+    assert!(a.session.math.is_some(), "the equation is being edited");
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let c = h.state_mut().session.layout().caret(&Pos::body(0, 12)).expect("body caret");
+    let at = super::navigation::page_to_screen(h.state_mut(), c.page, c.x as f32, c.top + c.height * 0.5).expect("on screen");
+    {
+        let layout = h.state_mut().session.layout();
+        let pages = h.state().canvas.shown.pages.clone();
+        super::input::select_secondary_text(h.state_mut(), &layout, &pages, at);
+    }
+    assert!(h.state().session.math.is_none(), "the equation was left before the caret moved");
+    assert_eq!(h.state().session.sel.focus, Pos::body(0, 12), "the caret is at the clicked text");
+}
+
+/// `equation.edit` resolves the anchor from `session.math`, so a second right-click on another
+/// equation must leave the first equation before the caret moves. Otherwise the menu reopens on
+/// the second equation while its commands still target the first (#10132 review).
+#[test]
+fn secondary_click_on_a_different_equation_switches_the_editing_anchor() {
+    let obj_len = wordcraft_doc::para::OBJ.len_utf8();
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("alpha ")), Default::default());
+    a.session.set_selection(wordcraft_engine::Selection::caret(Pos::body(0, 6)));
+    a.run("insert.equation", json!({"linear": "x+y"})).unwrap();
+    let first = a.session.math.as_ref().expect("the first equation is being edited").at.clone();
+    let _ = a.run("equation.exit", json!({})).unwrap();
+    a.session.set_selection(wordcraft_engine::Selection::caret(Pos { off: first.off + obj_len, ..first.clone() }));
+    a.run("insert.equation", json!({"linear": "a/b"})).unwrap();
+    let second = a.session.math.as_ref().expect("the second equation is being edited").at.clone();
+    assert_ne!(first, second, "the two equations need distinct anchors");
+
+    let _ = a.run("equation.exit", json!({})).unwrap();
+    a.session.set_selection(wordcraft_engine::Selection::caret(first.clone()));
+    a.run("equation.edit", json!({})).unwrap();
+    assert_eq!(a.session.math.as_ref().unwrap().at, first, "editing starts on the first equation");
+
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let (page, x, y) = {
+        let session = &mut h.state_mut().session;
+        let layout = session.layout();
+        let c0 = layout.caret(&second).expect("second equation caret");
+        let c1 = layout.caret(&Pos { off: second.off + obj_len, ..second.clone() }).expect("caret after second equation");
+        (c0.page, (c0.x + c1.x) * 0.5, c0.top + c0.height * 0.5)
+    };
+    let at = super::navigation::page_to_screen(h.state_mut(), page, x as f32, y).expect("on screen");
+    {
+        let layout = h.state_mut().session.layout();
+        let pages = h.state().canvas.shown.pages.clone();
+        super::input::select_secondary_text(h.state_mut(), &layout, &pages, at);
+    }
+    let math = h.state().session.math.as_ref().expect("the menu still edits an equation");
+    assert_eq!(math.at, second, "the menu must target the equation that was right-clicked");
+    assert_eq!(h.state().session.sel.focus, second, "the caret must be on the second equation");
+}
+
+/// A right-click in a selected cell's padding must not drop the cells just because an equation's
+/// two-point hit tolerance reaches that padding (#10132 review). The full handler already keeps
+/// the cells; the Read Mode/open-menu helper must use the same order.
+#[test]
+fn a_cell_selection_survives_an_equation_padding_right_click() {
+    let mut h = table_window();
+    let first_cell = wordcraft_doc::Path(vec![0, 0, 0, 0]);
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::new(wordcraft_doc::StoryRef::Body, first_cell.clone(), 0)));
+    h.state_mut().run("insert.equation", json!({"linear": "x+y", "edit": false})).unwrap();
+    steps(&mut h, 6);
+    h.state_mut().run("table.selectColumn", json!({})).unwrap();
+    steps(&mut h, 3);
+    let before = h.state().session.cell_range().expect("the column is selected").clone();
+
+    // One document point left of the equation start: inside the cell rectangle (padding) and
+    // within `equation_hit`'s two-point tolerance, the exact ordering trap from the review.
+    let (caret_page, x, y) = {
+        let layout = h.state_mut().session.layout();
+        let caret = layout.caret(&Pos::new(wordcraft_doc::StoryRef::Body, first_cell, 0)).expect("equation caret");
+        (caret.page, caret.x - 1.0, caret.top + caret.height * 0.5)
+    };
+    let at = super::navigation::page_to_screen(h.state_mut(), caret_page, x, y).expect("on screen");
+    {
+        let layout = h.state_mut().session.layout();
+        let in_cell_padding = wordcraft_engine::cmd::table_mouse::cell_rects(&layout, &h.state().session.doc, &before)
+            .iter()
+            .any(|(pi, r)| *pi == caret_page && r.contains(wordcraft_geom::Point::new(x, y)));
+        let in_equation_tolerance = layout
+            .equation_hit(caret_page, x, y, wordcraft_doc::StoryRef::Body)
+            .is_some();
+        assert!(in_equation_tolerance, "the point must be inside the equation tolerance");
+        assert!(in_cell_padding, "the point must also be in the cell padding");
+        let pages = h.state().canvas.shown.pages.clone();
+        super::input::select_secondary_text(h.state_mut(), &layout, &pages, at);
+    }
+    assert_eq!(h.state().session.cell_range(), Some(&before), "the selected column survives");
+}
+
+/// A right-click on text outside the selected cells must drop the cells, even when the selection's
+/// endpoints span that text (#10132 review). The full secondary handler clears the cells before
+/// the ordinary selection check; the Read Mode/open-menu helper must do the same.
+#[test]
+fn a_right_click_outside_the_selected_cells_moves_the_selection() {
+    let mut h = table_window();
+    // Put text in column 1, then select column 0. The column selection's endpoints span column 1's
+    // text, so the ordinary selection-rect check would otherwise keep the cells on a click there.
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![0, 0, 0, 1]), 0)));
+    h.state_mut().run("text.insert", json!({"text": "Neighbor"})).unwrap();
+    steps(&mut h, 3);
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![0, 0, 0, 0]), 0)));
+    h.state_mut().run("table.selectColumn", json!({})).unwrap();
+    steps(&mut h, 3);
+    assert!(h.state().session.cell_range().is_some(), "column 0 is selected");
+
+    // Column 1's cell rect: a click there is outside the selected column 0 cells, but still
+    // between the column selection's stream endpoints.
+    let at = {
+        let layout = h.state_mut().session.layout();
+        let rect = layout.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                wordcraft_layout::Placed::Cell { rect, row: 0, cell: 1, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("column 1 cell rect");
+        super::navigation::page_to_screen(h.state_mut(), 0, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5).expect("on screen")
+    };
+    {
+        let layout = h.state_mut().session.layout();
+        let pages = h.state().canvas.shown.pages.clone();
+        super::input::select_secondary_text(h.state_mut(), &layout, &pages, at);
+    }
+    assert!(h.state().session.cell_range().is_none(), "the cells outside the clicked text were dropped");
+    assert_eq!(
+        h.state().session.sel.focus.path,
+        wordcraft_doc::Path(vec![0, 0, 0, 1]),
+        "the caret must move into the clicked neighboring cell"
+    );
+}
+
+/// Editing an equation then selecting whole cells can leave equation mode active. A right-click on
+/// those cells must leave equation mode without dropping the cell selection (#10132 review).
+#[test]
+fn a_right_click_in_selected_cells_leaves_equation_mode_and_keeps_the_cells() {
+    let mut h = table_window();
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![0, 0, 0, 0]), 0)));
+    h.state_mut().run("insert.equation", json!({"linear": "x+y", "edit": true})).unwrap();
+    steps(&mut h, 6);
+    assert!(h.state().session.math.is_some(), "the equation is being edited");
+    h.state_mut().run("table.selectColumn", json!({})).unwrap();
+    steps(&mut h, 3);
+    let before = h.state().session.cell_range().expect("the column is selected").clone();
+
+    let at = {
+        let layout = h.state_mut().session.layout();
+        let caret = layout.caret(&Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![0, 0, 0, 0]), 0)).expect("equation caret");
+        super::navigation::page_to_screen(h.state_mut(), caret.page, caret.x, caret.top + caret.height * 0.5).expect("on screen")
+    };
+    {
+        let layout = h.state_mut().session.layout();
+        let pages = h.state().canvas.shown.pages.clone();
+        h.state_mut().canvas.scroll_to_caret = false;
+        super::input::select_secondary_text(h.state_mut(), &layout, &pages, at);
+    }
+    assert!(h.state().session.math.is_none(), "equation mode was left before opening the menu");
+    assert_eq!(h.state().session.cell_range(), Some(&before), "the selected column survives the equation exit");
+    assert!(!h.state().canvas.scroll_to_caret, "exiting equation mode for the menu keeps the viewport");
+}
+
+/// The framework can absorb the primary press that closes a menu, leaving only its release in
+/// the app's input. The app's own menu state must still clear, or the next pass reopens it.
+#[test]
+fn primary_release_clears_stuck_context_menu_state() {
+    let a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let at = h
+        .state()
+        .canvas
+        .page_rects()
+        .next()
+        .map(|(_, rect)| rect.center())
+        .expect("a laid-out page");
+    h.state_mut().canvas.context_menu_open = true;
+    h.state_mut().canvas.context_menu_at = Some(at);
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the state says the menu is open");
+
+    let outside = at - egui::vec2(24.0, 24.0);
+    h.event(egui::Event::PointerMoved(outside));
+    h.app_frame();
+    h.event(egui::Event::PointerButton {
+        pos: outside,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    });
+    h.app_frame();
+    steps(&mut h, 2);
+    assert!(!h.state().canvas.context_menu_open, "a primary release clears the app's menu state");
 }
 
 /// Deliberately renamed and updated from pre-#7101

@@ -462,10 +462,92 @@ impl WordApp {
         }
     }
 
+    /// The row menu's own rects, inset by a pixel so a document click exactly on the toolbar's
+    /// lower edge still moves the menu. The menu body is recorded as the entry's anchor; `rect`
+    /// covers its companion toolbar. The whole canvas is neither, so document clicks remain free.
+    pub(crate) fn row_menu_body_contains(&self, ctx: &egui::Context, at: egui::Pos2) -> bool {
+        [self.window_id("canvas_row_menu"), self.window_id("nav_row_menu")]
+            .iter()
+            .any(|menu| {
+                craft::ui::runtime::overlay::family(ctx, *menu)
+                    .iter()
+                    .filter_map(|id| craft::ui::runtime::overlay::entry(ctx, *id))
+                    .any(|entry| {
+                        entry.rect.expand(-1.0).contains(at)
+                            || entry.anchor.is_some_and(|rect| rect.expand(-1.0).contains(at))
+                    })
+            })
+    }
+
+    /// A primary release on the menu body, its anchor or a companion control must not dismiss
+    /// the menu: the anchor is part of the menu's dismissal zone, unlike the canvas fallback's.
+    fn row_menu_contains(&self, ctx: &egui::Context, at: egui::Pos2) -> bool {
+        if self.row_menu_body_contains(ctx, at) {
+            return true;
+        }
+        [self.window_id("canvas_row_menu"), self.window_id("nav_row_menu")]
+            .iter()
+            .any(|menu| {
+                craft::ui::runtime::overlay::family(ctx, *menu)
+                    .iter()
+                    .filter_map(|id| craft::ui::runtime::overlay::entry(ctx, *id))
+                    .any(|entry| entry.anchor.is_some_and(|rect| rect.contains(at)))
+            })
+    }
+
+    /// A left click outside a context menu closes it. The overlay absorbs the primary press, so
+    /// the app only sees its release; on a busy frame the press and release arrive together. The
+    /// old press latch treated that pair as a click on a menu row and left the menu up, which is
+    /// why a plain left click could fail to dismiss it. Decide from the release point alone: if it
+    /// is outside the menu family (rows and the companion toolbar included), clear the app state
+    /// that would otherwise reopen the menu on the next pass.
+    fn dismiss_context_menus_after_primary_release(&mut self, ctx: &egui::Context) {
+        let Some((at, primary_idx)) = ctx.input(|i| {
+            i.events.iter().enumerate().rev().find_map(|(idx, event)| match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => Some((*pos, idx)),
+                _ => None,
+            })
+        }) else {
+            return;
+        };
+        if self.row_menu_contains(ctx, at) {
+            return;
+        }
+        // A secondary release later in the same batch may have opened or moved the menu (the
+        // canvas fallback does that during paint). Dismissing on an earlier outside release
+        // would close a menu the user just opened and leave the selection moved (#10132 review).
+        // Only an outside release after the menu's own touch may close it.
+        if self.canvas.context_menu_touch.is_some_and(|touch| touch > primary_idx) {
+            return;
+        }
+        let mut dismissed = false;
+        if self.canvas.context_menu_open {
+            self.canvas.context_menu_open = false;
+            self.canvas.context_menu_at = None;
+            self.canvas.context_menu_touch = None;
+            dismissed = true;
+        }
+        let nav_menu = self.window_id("nav_row_menu");
+        if crate::panes::clear_section_menu_state(ctx, nav_menu) {
+            dismissed = true;
+        }
+        if dismissed {
+            ctx.request_repaint();
+        }
+    }
+
     /// Lay out the drawn window. A command that brings another window's state in (New, Open,
     /// Switch Windows) ends this window's drawing for the frame: the rest would be the other
     /// window's.
     pub(crate) fn window_ui(&mut self, ui: &mut egui::Ui) {
+        // The menu's touch belongs to this frame's event batch; indices are only comparable
+        // within one frame, so drop the previous one (#10132 review).
+        self.canvas.context_menu_touch = None;
         let window = self.windows.shown();
         let moved = |app: &WordApp| app.windows.shown() != window;
         let t0 = monotonic_ms();
@@ -483,6 +565,7 @@ impl WordApp {
         let regions = self.paint_window(ui);
         if !moved(self) {
             self.show_overlays(ui, &ctx, &regions);
+            self.dismiss_context_menus_after_primary_release(&ctx);
         }
         // Last in the pass: the Escape that nothing in the window took.
         if !moved(self) {
