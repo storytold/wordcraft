@@ -2889,3 +2889,90 @@ fn an_ungrouped_member_in_a_turned_section_in_read_mode_keeps_its_size() {
     let page_h = s.doc.last_section.page_h;
     ungroups_keeping_widths(&mut s, RelSize { from: SizeFrom::Page, pct: 2_000_000 }, (page_h * 20.0).min(wordcraft_doc::para::MAX_SHARE_LEN));
 }
+
+fn create_link_fixture() -> (Session, u32, u32) {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let source = s
+        .run(
+            "insert.textBox",
+            &json!({"text": "The first box has enough words to continue into the second box. ".repeat(2), "width": 115, "height": 32}),
+        )
+        .unwrap()["story"]
+        .as_u64()
+        .unwrap() as u32;
+    s.run("caret.set", &json!({"pos": Pos::body(0, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+    let target = s.run("insert.textBox", &json!({"width": 150, "height": 92})).unwrap()["story"].as_u64().unwrap() as u32;
+    (s, source, target)
+}
+
+fn assert_create_link_preserves_occupied_destination(mut s: Session, source: u32, target: u32, visible: impl Fn(&mut Session, StoryRef) -> usize) {
+    let story = StoryRef::Part(target);
+    assert!(s.doc.plain_text(story).trim().is_empty(), "the target contains no plain text");
+    let before = visible(&mut s, story);
+    assert!(before > 0, "the target's content starts visible");
+    let blocks = s.doc.story(story).unwrap().clone();
+    let undo = s.undo_depth();
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    assert_eq!(text_box_target(&s).map(|(_, id)| id), Some(source));
+    let result = s.run("shape.link", &json!({"target": Pos::body(0, wordcraft_doc::para::OBJ.len_utf8())}));
+    let after = visible(&mut s, story);
+    assert_eq!(s.doc.story(story).unwrap(), &blocks, "the same content is stored before and after Create Link");
+    assert_eq!(result, Err(CmdError::Failed("the text box to link to must be empty".into())), "target placements: {before} → {after}");
+    assert_eq!(after, before);
+    assert!(s.doc.text_box_chains().is_empty());
+    assert_eq!(s.undo_depth(), undo);
+}
+
+#[test]
+fn create_link_refuses_a_picture_only_destination() {
+    use wordcraft_layout::display::{Draw, page_display};
+
+    fn pictures(draws: &[Draw]) -> usize {
+        draws
+            .iter()
+            .map(|draw| match draw {
+                Draw::Image { .. } => 1,
+                Draw::Clip { items, .. } | Draw::Rotated { items, .. } | Draw::Turned { items, .. } => pictures(items),
+                Draw::Figure { draws, .. } => pictures(draws),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    let (mut s, source, target) = create_link_fixture();
+    let data = super::super::insert::base64_encode(&png(19, 13));
+    s.run("insert.picture", &json!({"data": data, "width": 38})).unwrap();
+    assert_create_link_preserves_occupied_destination(s, source, target, |s, _| {
+        s.layout().pages.iter().map(|page| pictures(&page_display(&s.doc, page, &Default::default()))).sum()
+    });
+}
+
+#[test]
+fn create_link_refuses_a_table_with_empty_cells() {
+    use wordcraft_layout::Placed;
+
+    let (mut s, source, target) = create_link_fixture();
+    s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+    assert_create_link_preserves_occupied_destination(s, source, target, |s, story| {
+        s.layout().pages.iter().flat_map(|page| &page.items).filter(|it| matches!(it, Placed::Cell { story: st, .. } if *st == story)).count()
+    });
+}
+
+#[test]
+fn create_link_allows_empty_or_whitespace_destinations() {
+    for (text, can_link) in [("", true), ("  \u{a0}\t", true), ("Existing destination text", false)] {
+        let (mut s, source, target) = create_link_fixture();
+        if !text.is_empty() {
+            s.run("text.insert", &json!({"text": text})).unwrap();
+        }
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        let result = s.run("shape.link", &json!({"target": 1}));
+        if can_link {
+            assert!(result.is_ok(), "{text:?}: {result:?}");
+            assert_eq!(s.doc.text_box_chains(), vec![vec![source, target]]);
+        } else {
+            assert_eq!(result, Err(CmdError::Failed("the text box to link to must be empty".into())));
+            assert!(s.doc.text_box_chains().is_empty());
+        }
+    }
+}
