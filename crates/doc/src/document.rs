@@ -14,7 +14,8 @@ use super::{BTreeMap, CharProps, Document, InlineObject, Paragraph, SectionProps
 /// a hit is always checked against `media`, so a stale entry can at worst miss a duplicate.
 #[derive(Clone, Default)]
 pub(crate) struct MediaIndex {
-    by_bytes: std::collections::HashMap<Arc<Vec<u8>>, String>,
+    /// Undo snapshots share the entries until media changes.
+    by_bytes: Arc<std::collections::HashMap<Arc<Vec<u8>>, String>>,
     /// `media.len()` when the index last matched it.
     len: usize,
     /// The number after the last generated `image{n}` key, so taken names are probed once.
@@ -23,10 +24,15 @@ pub(crate) struct MediaIndex {
 
 impl MediaIndex {
     fn rebuild(&mut self, media: &BTreeMap<String, Arc<Vec<u8>>>) {
-        self.by_bytes.clear();
+        // The stale entries do not need to be copied out of the snapshot.
+        if Arc::get_mut(&mut self.by_bytes).is_none() {
+            self.by_bytes = Arc::default();
+        }
+        let by_bytes = Arc::make_mut(&mut self.by_bytes);
+        by_bytes.clear();
         // The first key (in key order) of equal bytes wins, as a scan would find it.
         for (k, v) in media.iter().rev() {
-            self.by_bytes.insert(v.clone(), k.clone());
+            by_bytes.insert(v.clone(), k.clone());
         }
         self.len = media.len();
         self.next = 0;
@@ -870,7 +876,7 @@ impl Document {
         }
         let bytes = Arc::new(bytes);
         self.media.insert(key.clone(), bytes.clone());
-        ix.by_bytes.entry(bytes).or_insert_with(|| key.clone());
+        Arc::make_mut(&mut ix.by_bytes).entry(bytes).or_insert_with(|| key.clone());
         ix.len = self.media.len();
         ix.next = i.saturating_add(1);
         key
