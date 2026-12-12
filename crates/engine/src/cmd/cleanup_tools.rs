@@ -685,6 +685,7 @@ fn select_all_tables(s: &mut Session, _v: &Value) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use serde_json::json;
     use wordcraft_doc::{BuildingBlock, Document, InlineObject, PartKind, Paragraph, Style, StyleKind, Table};
     use wordcraft_doc::props::{CharProps, ParaProps, PropChange};
@@ -990,6 +991,23 @@ mod tests {
             let cell = s.doc.para(StoryRef::Body, &path).unwrap();
             assert_eq!(cell.mark.bold, Some(true), "an empty cell's paragraph mark must take the character format");
         }
+    }
+
+    #[test]
+    fn select_all_tables_keeps_a_collapsed_segment_for_a_single_empty_cell() {
+        let mut s = session();
+        let mut table = Table::new(1, 1, 100.0);
+        table.rows[0].cells[0] = wordcraft_doc::Cell::with_text("");
+        s.doc.body = vec![Arc::new(Block::Table(table))];
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+
+        assert!(s.sel.is_collapsed(), "an empty cell's start and end are the same position");
+        let segments = s.column_segments().expect("the disjoint segment survives a collapsed sel");
+        assert_eq!(segments.len(), 1, "{segments:?}");
+        let (a, b) = &segments[0];
+        assert_eq!(a, b, "the canvas paints the cell bounds from this identical-end segment");
+        let (_, row, cell) = a.path.cell().expect("the segment points at a table cell");
+        assert_eq!((row, cell), (0, 0));
     }
 
     #[test]

@@ -590,6 +590,39 @@ fn hold_scroll_for_preview(app: &mut WordApp, offset: &mut (f64, f64)) -> bool {
     true
 }
 
+/// A single empty table cell has identical selection endpoints, so the text-highlight path draws
+/// nothing. Paint the cell's own bounds from its disjoint segment instead (#10127 review).
+fn collapsed_table_cell_rects(
+    layout: &DocLayout,
+    doc: &wordcraft_doc::Document,
+    segments: &[(Pos, Pos)],
+) -> Vec<(usize, wordcraft_geom::Rect)> {
+    let mut out = Vec::new();
+    for (a, b) in segments {
+        if a != b {
+            continue;
+        }
+        let Some((table, row, cell)) = a.path.cell() else { continue };
+        let Some(t) = doc.table(a.story, &table) else { continue };
+        if t.rows.get(row).and_then(|r| r.cells.get(cell)).is_none() {
+            continue;
+        }
+        for (pi, page) in layout.pages.iter().enumerate() {
+            for item in &page.items {
+                if let Placed::Cell { rect, table: placed_table, row: placed_row, cell: placed_cell, story, covered: false, .. } = item
+                    && *story == a.story
+                    && *placed_table == table
+                    && *placed_row == row
+                    && *placed_cell == cell
+                {
+                    out.push((pi, *rect));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The selection's rects by page, in page points, from the layout `layout` is of (the preview's while one shows).
 fn selection_page_rects(app: &mut WordApp, layout: &DocLayout) -> Vec<(usize, wordcraft_geom::Rect)> {
     if let Some(sel) = preview_sel(app) {
@@ -607,6 +640,8 @@ fn selection_page_rects(app: &mut WordApp, layout: &DocLayout) -> Vec<(usize, wo
                 wordcraft_engine::cmd::table_mouse::selection_rects(layout, &app.session.doc, &a, &b, app.session.page_hint)
             }
         }
+    } else if let Some(segs) = app.session.column_segments() {
+        collapsed_table_cell_rects(layout, &app.session.doc, segs)
     } else {
         Vec::new()
     }
@@ -628,6 +663,8 @@ fn live_selection_screen_rects(app: &mut WordApp, pages: &[PlacedPage]) -> Vec<R
                 wordcraft_engine::cmd::table_mouse::selection_rects(&layout, &app.session.doc, &a, &b, app.session.page_hint)
             }
         }
+    } else if let Some(segs) = app.session.column_segments() {
+        collapsed_table_cell_rects(&layout, &app.session.doc, segs)
     } else {
         Vec::new()
     };
