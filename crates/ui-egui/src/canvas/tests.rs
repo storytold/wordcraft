@@ -4109,3 +4109,44 @@ fn text_cursor_by_shell_uses_painted_ibeam_only_on_native_windows() {
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Linux).runtime(Runtime::Native)), Cursor::System(BehaviorCursorIcon::Text));
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Web)), Cursor::System(BehaviorCursorIcon::Text));
 }
+
+/// A collapsed `tools.selectAllTables` segment in a header/footer table must find the cell in
+/// `page.header`/`page.footer`, while a plain collapsed column caret must not paint full-cell
+/// geometry (#10127 review).
+#[test]
+fn collapsed_cell_paint_scans_header_and_requires_table_paragraphs() {
+    use wordcraft_doc::{Block, Cell as DocCell, Part, Table};
+
+    let mut table = Table::new(1, 1, 100.0);
+    table.rows[0].cells[0] = DocCell::with_text("");
+    let story = StoryRef::Part(7);
+    let mut doc = wordcraft_doc::Document::from_text("Body");
+    doc.parts.insert(7, Part { blocks: vec![std::sync::Arc::new(Block::Table(table))], ..Default::default() });
+    let mut s = wordcraft_engine::Session::new(doc);
+    s.run("tools.selectAllTables", &serde_json::json!({})).unwrap();
+    let segs = s.column_segments().expect("the table selection has disjoint segments").to_vec();
+    let (a, b) = segs.first().expect("a table segment exists");
+    assert_eq!(a, b, "the empty cell has a collapsed segment");
+    assert_eq!(a.story, story, "the only table is in the header part");
+    let (table_path, row, cell) = a.path.cell().expect("the segment points into a table cell");
+
+    let mut layout = wordcraft_layout::DocLayout::default();
+    layout.pages.push(wordcraft_layout::Page {
+        header: vec![Placed::Cell {
+            rect: wordcraft_geom::Rect::new(10.0, 10.0, 20.0, 20.0),
+            covered: false,
+            table: table_path,
+            row,
+            cell,
+            story,
+            clip: false,
+        }],
+        ..Default::default()
+    });
+
+    assert!(collapsed_table_cell_rects(&layout, &s.doc, &segs, false).is_empty(),
+        "a collapsed caret without table-paragraph selection must not paint a whole cell");
+    let painted = collapsed_table_cell_rects(&layout, &s.doc, &segs, true);
+    assert_eq!(painted.len(), 1, "{painted:?}");
+    assert_eq!(painted[0].0, 0, "the header cell is painted on its page");
+}

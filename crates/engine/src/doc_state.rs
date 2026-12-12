@@ -46,6 +46,11 @@ pub struct ColumnBlock {
     /// Set when the block is whole table cells (Select Cell, Row, Column or Table, or the mouse in
     /// a table's selection areas): one segment per paragraph of the cells.
     pub cells: Option<CellRange>,
+    /// Set by `tools.selectAllTables`: the segments are whole table-cell paragraphs, possibly
+    /// spanning several tables and stories, rather than ordinary column lines. Empty cells keep
+    /// their collapsed segment so the paragraph mark is formatted, and the live stream selection
+    /// (which spans the body text between the tables) must never be used as a formatting target.
+    pub table_paragraphs: bool,
 }
 
 /// Whole table cells selected: rows `rows.0..=rows.1` and every cell of them that reaches into
