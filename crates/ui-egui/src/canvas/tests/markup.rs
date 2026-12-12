@@ -98,6 +98,21 @@ fn picture_params(width: u32) -> serde_json::Value {
 // Rulers
 // ---------------------------------------------------------------------------------------
 
+#[test]
+fn double_clicking_the_horizontal_margin_ruler_opens_page_setup() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Page setup")), Default::default());
+    app.run("view.ruler", json!({"value": true})).unwrap();
+    let mut h = window_dt(app, Some(1.0 / 60.0));
+    let margin = h.state_mut().session.layout().pages[0].body.x;
+    let canvas = h.state().canvas.canvas_rect().unwrap();
+    let at = egui::pos2(screen(&mut h, margin * 0.5, 0.0).x, canvas.top() + 8.0);
+
+    click_at(&mut h, at);
+    assert!(!h.state().dialog_host.open_dialogs().iter().any(|dialog| dialog.key.as_deref() == Some("pageSetup")));
+    double_click_at(&mut h, at);
+    assert!(h.state().dialog_host.open_dialogs().iter().any(|dialog| dialog.key.as_deref() == Some("pageSetup")));
+}
+
 /// Dragging a margin edge on the vertical ruler leaves the view where it is. Each step of the
 /// drag runs `layout.margins`, which brought the caret back into view: with the caret off
 /// screen (the bottom margin is far from the text at the top) the page slid under the pointer
