@@ -13,6 +13,7 @@ use crate::{Session, cmd};
 
 mod bidi;
 mod documents;
+mod enter_above_table;
 mod find_apostrophes;
 mod find_refresh;
 mod fit_one_page;
