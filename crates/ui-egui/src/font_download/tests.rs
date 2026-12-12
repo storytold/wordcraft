@@ -78,6 +78,7 @@ fn an_opened_document_missing_a_downloadable_font_is_told_about_once() {
     assert!(h.query_by_label("Pick the font files:").is_some());
     assert!(h.query_by_role_and_label(egui::accesskit::Role::Button, "Add Font…").is_some());
     assert!(h.query_by_label("Don't show this again").is_some());
+    assert!(h.query_by_label(download_notice()).is_none());
     // Download opens the publisher's page in the browser; nothing is downloaded here.
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Download").click();
     let mut opened = false;
@@ -86,6 +87,7 @@ fn an_opened_document_missing_a_downloadable_font_is_told_about_once() {
         opened |= h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(u) if u.url == fonts[0].url));
     }
     assert!(opened, "the page is opened");
+    assert!(h.query_by_label(download_notice()).is_some(), "the dialog confirms the request");
     assert_eq!(shown(&h).as_deref(), Some("fontDownload"), "and the box stays for the next step");
     // Closed, it stays closed for this document.
     // The box's own Close button, below the title bar's.

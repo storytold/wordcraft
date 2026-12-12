@@ -158,6 +158,8 @@ Normal Find and Replace now match a keyboard apostrophe against straight and typ
 
 ## By kind
 
+> **Editing update:** 2026-12-11 · In gap 5, Accept keeps text or a paragraph mark listed as an insertion when it also carries a deletion mark, except at the source of a tracked move (#10076). In gap 7, Cell Size uses the field’s number format for no-op edits and updates while the wheel turns (#9394, #9593). Picture Format has icons for its own adjustments (#9595), and missing-font downloads show a browser prompt (#10175).
+
 List definition commands now refuse malformed explicit IDs before changing numbering (#5517). This prevents an invalid automation request from creating and applying another list or changing a clamped maximum-ID list. Existing list behavior, broader gaps and readiness estimates are unchanged.
 
 List toggles now recognise numbering inherited from paragraph styles (related to #3459). This closes that command-level case; the broader issue and readiness estimates are unchanged. See [typing-parity.md](typing-parity.md) for the original-fixture and round-trip coverage.
@@ -240,6 +242,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-03 | trivial | Navigation result refresh integrated with current engine tests and language packs (#4891); original search behavior retained |
 | 2026-10-29 | trivial | Navigation search results follow document edits without moving the caret or adding an undo step (#4891); readiness estimates unchanged |
 | 2026-10-27 | trivial | Tracked multi-paragraph replacements keep inserted paragraph breaks on Accept All and original marks on Reject All (#4530) |
+| 2026-12-11 | trivial | Updated Picture Format, Cell Size, revision acceptance and font download feedback. Accept removes tracked move sources (#10076). |
 | 2026-11-23 | trivial | #17: in top-to-bottom text the symbols whose Unicode vertical orientation is upright (UAX #50 `U`/`Tu`: ▲ ★ ※ ① Ⅳ ℃, emoji) stand upright instead of lying with the line (#6059); no ranked gap changed |
 | 2026-11-18 | trivial | Gap 4: under at-least spacing off the document grid, a line of only pictures without a list label takes no descent below them (#7006) |
 | 2026-11-08 | trivial | #4 narrowed: a start-aligned, non-floating table nested in a cell of an older-mode document keeps its edge at its cell's text, offset by its indent and half its left border, as in mode 15 (measured in Word for Windows, modes 14 and 15), so its own cell margin insets its text; a right-to-left one is also moved in by half its first row's last cell's left border; an indent set only in a table style isn't applied yet; a left-to-right floating one placed without horizontal alignment still moves out by its margin (unverified in Word), centre- or end-aligned ones follow their alignment (#5443); gap still open |
