@@ -349,7 +349,7 @@ fn open_new_with(app: &mut WordApp, based_on: &str, parent: Option<DialogId>) ->
         let params = vec![
             Param::new("name", label(tl!("Name:")), ParamKind::text(name_default.clone())),
             Param::new("basedOn", label(tl!("Style based on:")), ParamKind::text(based_default.clone())),
-            Param::new("newDocuments", label(tl!("New documents based on this template")), ParamKind::bool(false)),
+            Param::new("newDocuments", label(tl!("Save style for all new documents")), ParamKind::bool(false)),
         ];
         ParamDialog::new(NEW_KEY, label(tl!("Create New Style")), params)
             .footer_note(label(tl!("The new style takes the formatting of the current paragraph.")))

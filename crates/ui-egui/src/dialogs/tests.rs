@@ -3319,7 +3319,7 @@ fn new_style_for_new_documents_saves_to_template() {
     let (app, store) = app_with_template();
     let mut h = app_harness(app);
     open_named(&mut h, "newStyle", json!({}));
-    h.get_by_label("New documents based on this template").click();
+    h.get_by_label("Save style for all new documents").click();
     h.run_steps(2);
     press(&mut h, "OK");
     assert!(!is_open(h.state(), "newStyle"), "dialog closes after OK");
