@@ -36,8 +36,9 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// The on/off settings by their `file.options` name.
-fn flags() -> [(&'static str, fn(&mut Prefs) -> &mut bool); 7] {
+fn flags() -> [(&'static str, fn(&mut Prefs) -> &mut bool); 8] {
     [
+        ("overrideDocumentZoom", |p| &mut p.override_document_zoom),
         ("typingReplacesSelection", |p| &mut p.typing_replaces_selection),
         ("insertKeyOvertype", |p| &mut p.insert_key_overtype),
         ("overtype", |p| &mut p.overtype),
@@ -98,7 +99,6 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
         Some(_) => return Err(CmdError::Params("`initials` must be a string".into())),
     };
     let default_zoom = v.get("defaultZoom").map(default_zoom_param).transpose()?;
-    let override_zoom = bool_param(v, "overrideDocumentZoom")?;
     let units = match v.get("units") {
         None | Some(Value::Null) => None,
         // `auto` forgets the choice: lengths follow the region again (#838).
@@ -174,7 +174,6 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
     let setting = author.is_some()
         || initials.is_some()
         || default_zoom.is_some()
-        || override_zoom.is_some()
         || units.is_some()
         || region.is_some()
         || folder.is_some()
@@ -194,9 +193,6 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(zoom) = default_zoom {
         s.prefs.default_zoom = zoom;
-    }
-    if let Some(override_zoom) = override_zoom {
-        s.prefs.override_document_zoom = override_zoom;
     }
     if let Some(u) = units {
         s.prefs.units = u;
