@@ -1918,12 +1918,14 @@ impl Document {
         self.insert_fragment_with(pos, frag, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
     }
 
-    /// Insert a fragment and, for a structural heading paste under Track Changes, report the
-    /// block range whose paragraph marks are newly inserted. The ordinary `insert_fragment`
-    /// callers keep their existing API; the paste command uses these bounds so a paste at the
-    /// start or end of a paragraph does not leave the new break untracked or mark the original
-    /// paragraph by mistake.
-    pub fn insert_fragment_with_breaks(&mut self, pos: &Pos, frag: &Fragment) -> Result<(Pos, Option<(usize, usize)>)> {
+    /// Insert a fragment and report structural-insertion metadata: the block range whose
+    /// paragraph marks are newly inserted (under Track Changes) and whether the fragment took
+    /// the structural-heading path at all. The structural flag is returned even when Track
+    /// Changes is off, so callers must not infer "ordinary insertion" from `breaks == None`
+    /// (#10122 review). The ordinary `insert_fragment` callers keep their existing API; the
+    /// paste command uses this metadata so a paste at the start or end of a paragraph neither
+    /// reformats the destination nor leaves a new break untracked.
+    pub fn insert_fragment_with_breaks(&mut self, pos: &Pos, frag: &Fragment) -> Result<(Pos, Option<(usize, usize)>, bool)> {
         // Decide structural from the same fitted blocks the insertion path uses, so a too-deep
         // table's inner heading cannot inflate the reported break bounds (#10122 review).
         let structural =
@@ -1949,7 +1951,7 @@ impl Document {
         } else {
             None
         };
-        Ok((end, breaks))
+        Ok((end, breaks, structural))
     }
 
     fn insert_fragment_with<F>(&mut self, pos: &Pos, frag: &Fragment, add_part: &mut F) -> Result<Pos>

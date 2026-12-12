@@ -802,9 +802,13 @@ pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError>
         }
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
-    let (end, structural_breaks) = s.doc.insert_fragment_with_breaks(&at, &frag)?;
-    // The first of several pasted paragraphs brings its paragraph mark and formatting.
-    if frag.blocks.len() > 1
+    let (end, structural_breaks, structural) = s.doc.insert_fragment_with_breaks(&at, &frag)?;
+    // A structural heading paste inserts whole paragraphs around the destination; the first
+    // pasted paragraph does not replace the original destination's properties. Apply the
+    // multi-block property overwrite only to an ordinary inline merge. `structural_breaks`
+    // is None off Track Changes, so it cannot stand in for this flag (#10122 review).
+    if !structural
+        && frag.blocks.len() > 1
         && let Some(Block::Para(first)) = frag.blocks.first()
     {
         let p = s.doc.para_mut(at.story, &at.path)?;
@@ -816,7 +820,10 @@ pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError>
         }
         p.touch();
     }
-    if track && let Some(before) = before_props {
+    // Structural insertion does not reformat an existing paragraph: the added heading is a new
+    // paragraph. Recording its style against the destination's old props invents a format
+    // revision that Reject All would apply to a paragraph nobody changed (#10122 review).
+    if track && !structural && let Some(before) = before_props {
         crate::cmd::fmt_revisions::record_para_props(s, at.story, &at.path, &before)?;
     }
     // The paragraph marks the paste added are inserted too, so rejecting it joins the
@@ -1053,6 +1060,62 @@ mod numbering_tests {
         s.run("caret.docEnd", &json!({})).unwrap();
         s.run("edit.paste", &json!({})).unwrap();
         assert!(s.doc.styles.get("LabelRed").is_some(), "the list label style must travel with the list");
+    }
+
+    /// #10122 review (Major): a structural heading paste must not reformat the destination
+    /// paragraph. Copy Heading2 through the next paragraph's start (so the fragment has a
+    /// trailing endpoint placeholder and more than one block), then paste at the end of a
+    /// Normal paragraph: the heading is inserted after it and its own style must stay.
+    #[test]
+    fn structural_heading_paste_keeps_the_destination_style() {
+        let mut src = Document::from_text("Heading\nnext");
+        src.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0))
+            .unwrap()
+            .props
+            .style = Some("Heading2".into());
+        let frag = src.copy_range(&wordcraft_doc::Pos::body(0, 0), &wordcraft_doc::Pos::body(1, 0));
+        assert!(frag.includes_paragraph_boundary && frag.trailing_endpoint_is_placeholder);
+
+        let mut s = Session::new(Document::from_text("target"));
+        s.sel = Selection::caret(wordcraft_doc::Pos::body(0, 6)); // end of "target"
+        insert_as_is(&mut s, frag).unwrap();
+
+        assert_eq!(s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style, None, "the original Normal paragraph keeps its style");
+        assert_eq!(
+            s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().props.style.as_deref(),
+            Some("Heading2"),
+            "the pasted heading keeps its own style"
+        );
+    }
+
+    /// #10122 review (Minor): with Track Changes + formatting tracking, an inserted heading is
+    /// a new paragraph, not a reformat of the original destination. No format revision may be
+    /// recorded against the destination's old Normal properties.
+    #[test]
+    fn structural_heading_paste_records_no_destination_format_revision() {
+        let mut src = Document::from_text("Heading");
+        src.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0))
+            .unwrap()
+            .props
+            .style = Some("Heading2".into());
+        let frag = src.copy_range(&wordcraft_doc::Pos::body(0, 0), &wordcraft_doc::Pos::body(0, 7));
+
+        let mut s = Session::new(Document::from_text("target"));
+        s.doc.settings.track_changes = true;
+        s.prefs.markup.track_formatting = true;
+        s.sel = Selection::caret(wordcraft_doc::Pos::body(0, 0)); // before Normal text
+        insert_as_is(&mut s, frag).unwrap();
+
+        let revisions = s.doc.revisions.clone();
+        assert!(
+            !revisions.iter().any(|r| format!("{r:?}").contains("Format")),
+            "no bogus Normal-to-Heading2 format revision on the original paragraph: {revisions:?}"
+        );
+        assert_eq!(
+            s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.fmt_change,
+            None,
+            "the inserted heading has no format-change marker"
+        );
     }
 
     #[test]

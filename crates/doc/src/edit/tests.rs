@@ -1704,7 +1704,8 @@ fn tracked_heading_paste_at_boundaries_tracks_the_new_break_only() {
         let mut d = doc(&["target"]);
         d.settings.track_changes = true;
         let at = Pos::body(0, if at_start { 0 } else { 6 });
-        let (end, breaks) = d.insert_fragment_with_breaks(&at, &frag).unwrap();
+        let (end, breaks, structural) = d.insert_fragment_with_breaks(&at, &frag).unwrap();
+        assert!(structural, "a complete Heading2 copy takes the structural path even with Track Changes off");
         let (from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
         for i in from..to {
             if let Ok(p) = d.para_mut(StoryRef::Body, &Path::top(i)) {
@@ -1740,7 +1741,8 @@ fn tracked_heading_table_paste_at_start_keeps_the_original_mark_untracked() {
 
     let mut d = doc(&["target", "next"]);
     d.settings.track_changes = true;
-    let (end, breaks) = d.insert_fragment_with_breaks(&Pos::body(0, 0), &frag).unwrap();
+    let (end, breaks, structural) = d.insert_fragment_with_breaks(&Pos::body(0, 0), &frag).unwrap();
+    assert!(structural, "the heading+table fragment takes the structural path");
     let (from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
     assert_eq!((from, to), (0, 2), "only the pasted heading and table are new");
     for i in from..to {

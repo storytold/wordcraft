@@ -110,7 +110,11 @@ pub(super) fn copy_to(s: &mut Session, v: &Value) -> CmdResult {
             return Err(CmdError::Params("`to` or `x`/`y`, not both".into()));
         }
         let at = landing(s, &pos, &to)?;
-        let frag = s.doc.copy_range(&pos, &end);
+        // An object copied on its own is inline content, even when its source paragraph is a
+        // Heading: carry no paragraph mark so paste takes the inline path and the destination
+        // paragraph is not split into a heading. Standalone heading copies use nav.copy, which
+        // keeps its structural behavior. (#10122 review)
+        let frag = s.doc.copy_range(&pos, &end).with_paragraph_boundary(false);
         s.sel = Selection::caret(at.clone());
         crate::cmd::paste::insert(s, frag)?;
         // The copy starts where it was pasted.
@@ -122,7 +126,9 @@ pub(super) fn copy_to(s: &mut Session, v: &Value) -> CmdResult {
     if p::f32(v, "x").is_none() || p::f32(v, "y").is_none() {
         return Err(CmdError::Params("`x` and `y` are required".into()));
     }
-    let frag = s.doc.copy_range(&pos, &end);
+    // Same inline intent as the `to` path above: a lone object copy must not split the
+    // destination Heading paragraph just because its source paragraph carried a heading style.
+    let frag = s.doc.copy_range(&pos, &end).with_paragraph_boundary(false);
     s.sel = Selection::caret(end.clone());
     crate::cmd::paste::insert(s, frag)?;
     s.touch(); // lay out the copy before moving it
