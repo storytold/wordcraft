@@ -4041,7 +4041,7 @@ fn plausible_ico_header(data: &[u8]) -> bool {
     if header[..2] != [0, 0] || !matches!(header[2..4], [1 | 2, 0]) || count == 0 || data.len() < directory_end {
         return false;
     }
-    data[6..directory_end].as_chunks::<16>().0.iter().take(256).all(|entry| {
+    data[6..directory_end].as_chunks::<16>().0.iter().all(|entry| {
         let size = u64::from(u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]));
         let offset = u64::from(u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]));
         entry[3] == 0 && size > 0 && offset >= directory_end as u64 && offset + size <= data.len() as u64
@@ -4068,7 +4068,11 @@ fn plausible_tga_header(data: &[u8]) -> bool {
 /// SIZ marker segment is consistent.
 fn plausible_jp2_header(data: &[u8]) -> bool {
     if data.starts_with(b"\0\0\0\x0cjP  \r\n\x87\n") {
-        return data.get(12..24).is_some_and(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) >= 16 && &b[4..8] == b"ftyp");
+        // The `ftyp` box must fit inside the data it declares.
+        return data.get(12..24).is_some_and(|b| {
+            let length = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+            length >= 16 && length <= data.len() - 12 && &b[4..8] == b"ftyp"
+        });
     }
     let Some(siz) = data.first_chunk::<42>() else { return false };
     let be32 = |at: usize| u32::from_be_bytes([siz[at], siz[at + 1], siz[at + 2], siz[at + 3]]);
@@ -6774,6 +6778,15 @@ mod budget_tests {
     fn media_magic_keeps_the_error_for_implausible_headers_of_skipped_formats() {
         let mut tga_by_footer = vec![0xAA; 8];
         tga_by_footer.extend_from_slice(b"TRUEVISION-XFILE.\0");
+        // More than 256 directory entries, all valid but the last.
+        let mut ico_bad_tail = vec![0, 0, 1, 0, 0x01, 0x01];
+        let directory_end = 6 + 16 * 257u32;
+        for i in 0..257 {
+            ico_bad_tail.extend_from_slice(&[1, 1, 0, u8::from(i == 256), 1, 0, 32, 0]);
+            ico_bad_tail.extend_from_slice(&1u32.to_le_bytes());
+            ico_bad_tail.extend_from_slice(&directory_end.to_le_bytes());
+        }
+        ico_bad_tail.push(0);
         for (bytes, format) in [
             (b"P1 this is just text".as_slice(), Format::Pnm),
             (b"P6\n0 1\n255\n".as_slice(), Format::Pnm),
@@ -6784,8 +6797,10 @@ mod budget_tests {
             (b"\0\0\0\x0cJXL \r\n\x87\n".as_slice(), Format::Jxl),
             (b"\0\0\x01\0\x01\0".as_slice(), Format::Ico),
             (b"\0\0\x01\0\x01\0\x01\x01\0\0\x01\0\x20\0\x04\0\0\0\x16\0\0\0".as_slice(), Format::Ico),
+            (ico_bad_tail.as_slice(), Format::Ico),
             (tga_by_footer.as_slice(), Format::Tga),
             (b"\0\0\0\x0cjP  \r\n\x87\n".as_slice(), Format::Jp2),
+            (b"\0\0\0\x0cjP  \r\n\x87\n\0\0\0\x14ftypjp2 ".as_slice(), Format::Jp2),
             (b"\xff\x4f\xff\x51".as_slice(), Format::Jp2),
         ] {
             assert_eq!(codecs::detect(bytes), Some(format));
