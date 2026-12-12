@@ -505,7 +505,9 @@ mod tests {
         let png = encode(image::RgbaImage::new(4, 4), ImageFormat::Png);
         assert_eq!(check_for_drawing(&png, 100), Ok(()));
         assert_eq!(check_for_drawing(b"junk", 100), Err(DrawFailure::UnsupportedFormat));
-        assert_eq!(check_for_drawing(&png[..png.len() - 20], 100), Err(DrawFailure::Undecodable));
+        // Cut off before any image data: no row to draw.
+        let idat = png.windows(4).position(|w| w == b"IDAT").unwrap();
+        assert_eq!(check_for_drawing(&png[..idat + 4], 100), Err(DrawFailure::Undecodable));
         // A side past the limit is refused, by the same function the exporters draw with.
         assert_eq!(check_for_drawing(&png, 3), Err(DrawFailure::Undecodable));
         assert!(decode_for_drawing(&png, crate::MAX_DECODED_BYTES, 100).is_ok());
