@@ -637,3 +637,9 @@ Four geometry-dependent regression controls request Source Sans 3 explicitly. Pl
 > 2026-10-29 · Port #2437 to split layout modules: finite border extents and terminal-break keep preflight. Recursive keep lookahead remains outside scope. Source port only; no test execution or new native measurements.
 
 > 2026-11-10 · #2454 merged with main's #3984 rule for lines of only in-line pictures: a text box, or a shape holding text, is no picture, so its line keeps the font's descent like a line with text (`layout::tests::textbox_keeps_line_descent`). Picture-only leading, list labels and hidden anchors follow #3984's measurements. Source merge; no new native measurements.
+
+### Thai dictionary wrapping (#1548) — 2026-11-06
+
+Dictionary word opportunities and safe emergency boundaries are isolated from alignment. See [Thai segmentation](thai-segmentation.md).
+
+Validation is recorded in the pull request; no change to readiness estimates.
