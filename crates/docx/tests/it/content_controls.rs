@@ -1169,3 +1169,35 @@ fn custom_note_mark_stays_paired_with_reference_when_adjacent_text_is_repaired()
     let p2 = d.body[2].as_para().expect("lifted para");
     assert_eq!(p2.plain_text(), "Lifted");
 }
+
+/// Flat OPC `<pkg:binaryData>` stories whose base64 text is split by ignored nested elements
+/// (such as `<x/>` or `<x>ignored</x>`) still repair the wrapped main story while excluding bytes
+/// inside the nested elements.
+#[test]
+fn flat_opc_binary_story_with_ignored_nested_elements_repairs_wrapped_text() {
+    use base64::Engine as _;
+
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {NS}><w:body><w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p></w:body></w:document>"#,
+        p(&t("Split binary story"))
+    );
+    let b64 = base64::engine::general_purpose::STANDARD.encode(doc_xml.as_bytes());
+    let split = (b64.len() / 8) * 4;
+    let (head, tail) = b64.split_at(split);
+    let injected = format!("{head}<x/><y a=\"1&gt;2\">AAAA<![CDATA[BBBB]]>&ignored;</y>{tail}");
+
+    let flat = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+  <pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">
+    <pkg:xmlData>{ROOT_RELS}</pkg:xmlData>
+  </pkg:part>
+  <pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">
+    <pkg:binaryData>{injected}</pkg:binaryData>
+  </pkg:part>
+</pkg:package>"#
+    );
+
+    let d = wordcraft_docx::read_xml(flat.as_bytes()).expect("Flat OPC binary story with nested element must open");
+    assert_eq!(d.plain_text(StoryRef::Body), "Split binary story");
+}

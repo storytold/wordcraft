@@ -841,8 +841,9 @@ fn max_base64_len(bytes: u64) -> u64 {
 }
 
 /// Decode `<pkg:binaryData>` content within `max_decoded` bytes, mirroring `craft_docx::flat`
-/// (stripping ASCII whitespace, handling CDATA and numeric character references, rejecting
-/// named entities and oversized payloads).
+/// (stripping ASCII whitespace, handling CDATA and numeric character references, ignoring
+/// nested elements and their descendants so only depth-3 text contributes, and rejecting
+/// depth-3 named entities and oversized payloads).
 fn decode_flat_binary_data(raw: &[u8], max_decoded: u64) -> Option<Vec<u8>> {
     let max_b64 = max_base64_len(max_decoded);
     let mut b64: Vec<u8> = Vec::new();
@@ -855,6 +856,7 @@ fn decode_flat_binary_data(raw: &[u8], max_decoded: u64) -> Option<Vec<u8>> {
         true
     };
     let mut i = 0usize;
+    let mut nest_depth = 0usize;
     while let Some(&b) = raw.get(i) {
         if b == b'<' {
             let rest = raw.get(i..)?;
@@ -866,13 +868,31 @@ fn decode_flat_binary_data(raw: &[u8], max_decoded: u64) -> Option<Vec<u8>> {
                 i = end + 2;
             } else if rest.starts_with(b"<![CDATA[") {
                 let end = find_slice(raw, i + 9, b"]]>")?;
-                if !push_slice(&mut b64, raw.get(i + 9..end)?) {
+                if nest_depth == 0 && !push_slice(&mut b64, raw.get(i + 9..end)?) {
                     return None;
                 }
                 i = end + 3;
-            } else {
+            } else if rest.starts_with(b"</") {
+                if nest_depth == 0 {
+                    return None;
+                }
+                nest_depth -= 1;
+                let gt = find_byte(raw, i + 2, b'>')?;
+                i = gt + 1;
+            } else if rest.starts_with(b"<!") {
                 return None;
+            } else {
+                let (gt, self_closing) = scan_start_tag_end(raw, i + 1)?;
+                if !self_closing {
+                    nest_depth += 1;
+                    if nest_depth > MAX_DEPTH + 1 {
+                        return None;
+                    }
+                }
+                i = gt + 1;
             }
+        } else if nest_depth > 0 {
+            i += 1;
         } else if b == b'&' {
             let semi = find_byte(raw, i + 1, b';')?;
             let ent = std::str::from_utf8(raw.get(i + 1..semi)?).ok()?;
@@ -897,6 +917,9 @@ fn decode_flat_binary_data(raw: &[u8], max_decoded: u64) -> Option<Vec<u8>> {
             }
             i += 1;
         }
+    }
+    if nest_depth != 0 {
+        return None;
     }
     let mut end = b64.len();
     while end > 0 && b64.get(end - 1) == Some(&b'=') {
