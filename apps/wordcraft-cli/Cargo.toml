@@ -24,6 +24,7 @@ serde_json = { workspace = true }
 sys-locale = "0.3"
 
 [dev-dependencies]
+craft-image-codecs = { workspace = true }
 wordcraft-fonts = { workspace = true }
 wordcraft-geom = { workspace = true, features = ["image"] }
 image = { workspace = true }
