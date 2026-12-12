@@ -520,6 +520,8 @@ mod tests {
 
     /// #3003: a folder that refuses mode changes (a GVFS-mounted NAS share) still takes the
     /// save; a refused mode change for any other reason still stops it and keeps the original.
+    /// The refusal half pins the non-Windows path, since Windows tolerates PermissionDenied (see
+    /// `windows_writable_destination_tolerates_permission_denied_from_set_permissions`).
     #[test]
     fn a_folder_without_unix_modes_still_takes_the_save() {
         let d = Scratch::new();
@@ -545,7 +547,7 @@ mod tests {
             || Ok(()),
             |file| {
                 file.write_all(b"Refused.")?;
-                keep_permissions(Err(io::Error::from(io::ErrorKind::PermissionDenied)))
+                keep_permissions_on(false, Err(io::Error::from(io::ErrorKind::PermissionDenied)))
             },
         )
         .unwrap_err();
