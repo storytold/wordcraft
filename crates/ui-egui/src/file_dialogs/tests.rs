@@ -1096,6 +1096,28 @@ fn open_and_save_as_start_in_the_default_local_file_location() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn pdf_export_choosers_start_beside_the_open_document() {
+    let dir = scratch("pdf-export-location");
+    let project = dir.join("Project");
+    std::fs::create_dir_all(&project).unwrap();
+    let (mut app, files) = async_app();
+    app.session.path = Some(project.join("Report.docx"));
+
+    app.export_dialog("pdf");
+    let native = request(&files, 0);
+    assert_eq!(native.directory.as_deref(), Some(project.as_path()));
+    assert_eq!(native.file_name.as_deref(), Some("Report.pdf"));
+
+    app.run("ui.fileBrowser", json!({"purpose": "export"})).unwrap();
+    let built_in = request(&files, 1);
+    assert!(built_in.fallback);
+    assert_eq!(built_in.directory, native.directory);
+    assert_eq!(built_in.file_name, native.file_name);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The choice of the starting folder, on its own: what a request becomes with a default folder.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
