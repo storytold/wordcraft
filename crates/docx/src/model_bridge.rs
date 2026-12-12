@@ -236,6 +236,137 @@ fn missing_pictures_from_shared(source: craft_wordmodel::MissingPictures) -> Res
     Ok(target)
 }
 
+// ---------------------------------------------------------------------------
+// The markup kept from the file a document was opened from (`Document::kept`)
+// ---------------------------------------------------------------------------
+
+/// How deep [`wc_para_revs`] and [`shared_para_revs`] follow tables in tables (the same limit as
+/// the kept markup's own walk, so both sides list the same paragraphs).
+const MAX_REV_DEPTH: usize = 16;
+
+fn wc_paras(blocks: &wordcraft_doc::Blocks, depth: usize, out: &mut Vec<u64>) {
+    for block in blocks {
+        match &**block {
+            wordcraft_doc::Block::Para(p) => out.push(p.rev),
+            wordcraft_doc::Block::Table(t) if depth < MAX_REV_DEPTH => {
+                for row in &t.rows {
+                    for cell in &row.cells {
+                        wc_paras(&cell.blocks, depth + 1, out);
+                    }
+                }
+            }
+            wordcraft_doc::Block::Table(_) => {}
+        }
+    }
+}
+
+fn shared_paras(blocks: &craft_wordmodel::Blocks, depth: usize, out: &mut Vec<u64>) {
+    for block in blocks {
+        match &**block {
+            craft_wordmodel::Block::Para(p) => out.push(p.rev),
+            craft_wordmodel::Block::Table(t) if depth < MAX_REV_DEPTH => {
+                for row in &t.rows {
+                    for cell in &row.cells {
+                        shared_paras(&cell.blocks, depth + 1, out);
+                    }
+                }
+            }
+            craft_wordmodel::Block::Table(_) => {}
+        }
+    }
+}
+
+/// The `rev` of every paragraph of the body and then of the parts.
+fn wc_para_revs(doc: &wordcraft_doc::Document) -> Vec<u64> {
+    let mut out = Vec::new();
+    wc_paras(&doc.body, 0, &mut out);
+    for part in doc.parts.values() {
+        wc_paras(&part.blocks, 0, &mut out);
+    }
+    out
+}
+
+fn shared_para_revs(doc: &craft_wordmodel::Document) -> Vec<u64> {
+    let mut out = Vec::new();
+    shared_paras(&doc.body, 0, &mut out);
+    for part in doc.parts.values() {
+        shared_paras(&part.blocks, 0, &mut out);
+    }
+    out
+}
+
+/// Old paragraph `rev` to new, for two lists of the same paragraphs in the same order.
+fn rev_map(from: Vec<u64>, to: Vec<u64>) -> HashMap<u64, u64> {
+    from.into_iter().zip(to).collect()
+}
+
+// `rev` is not copied (a paragraph gets a fresh one wherever it is made), so the wrappers kept
+// for paragraphs that have twins (`twin_wraps`, keyed by fingerprint and `rev`) follow them to
+// their new revs. The two `Kept` types are the same type in two crates: every field is copied,
+// named in full, so a field added to one of them stops this from compiling.
+macro_rules! convert_kept {
+    ($name:ident, $from:ident, $to:ident) => {
+        fn $name(source: &$from::kept::Kept, revs: &HashMap<u64, u64>) -> $to::kept::Kept {
+            let Some(x) = source.get() else { return Default::default() };
+            let $from::kept::KeptXml {
+                format,
+                paras,
+                tables,
+                pending_tables,
+                wraps,
+                pending_wraps,
+                twin_wraps,
+                table_wraps,
+                pending_table_wraps,
+                indexes,
+                pending_indexes,
+                groups,
+                pending_groups,
+                story_fps,
+                comment_fps,
+                defs,
+                pending,
+                bytes,
+                order,
+                files,
+                style_prints,
+                style_ids,
+                pages_fp,
+                section_masters,
+            } = x.clone();
+            $to::kept::Kept::new($to::kept::KeptXml {
+                format,
+                paras,
+                tables,
+                pending_tables,
+                wraps,
+                pending_wraps,
+                twin_wraps: twin_wraps.into_iter().filter_map(|((fp, rev), w)| revs.get(&rev).map(|new| ((fp, *new), w))).collect(),
+                table_wraps,
+                pending_table_wraps,
+                indexes,
+                pending_indexes,
+                groups,
+                pending_groups,
+                story_fps,
+                comment_fps,
+                defs,
+                pending,
+                bytes,
+                order,
+                files,
+                style_prints,
+                style_ids,
+                pages_fp,
+                section_masters,
+            })
+        }
+    };
+}
+
+convert_kept!(kept_from_shared, craft_wordmodel, wordcraft_doc);
+convert_kept!(kept_to_shared, wordcraft_doc, craft_wordmodel);
+
 /// Converts the shared reader's model without copying the full document or its embedded media.
 pub fn from_shared_model(mut source: craft_wordmodel::Document) -> Result<wordcraft_doc::Document, DocxError> {
     let mut fit_state = None;
@@ -248,6 +379,9 @@ pub fn from_shared_model(mut source: craft_wordmodel::Document) -> Result<wordcr
         source.passthrough.remove(&key);
     }
 
+    // Paragraph revs are listed only when the kept markup has twin wrappers, which are keyed by them.
+    let twins = source.kept.get().is_some_and(|x| !x.twin_wraps.is_empty());
+    let old_revs = if twins { shared_para_revs(&source) } else { Vec::new() };
     let craft_wordmodel::Document {
         body,
         last_section,
@@ -266,6 +400,7 @@ pub fn from_shared_model(mut source: craft_wordmodel::Document) -> Result<wordcr
         passthrough,
         glossary,
         missing_pictures,
+        kept,
         ..
     } = source;
 
@@ -292,6 +427,7 @@ pub fn from_shared_model(mut source: craft_wordmodel::Document) -> Result<wordcr
     document.glossary = glossary.into_iter().map(|g| glossary_value_from_shared(g, &mut graphics)).collect::<Result<_, _>>()?;
     document.missing_pictures = missing_pictures_from_shared(missing_pictures)?;
     document.fit_state = fit_state;
+    document.kept = kept_from_shared(&kept, &rev_map(old_revs, if twins { wc_para_revs(&document) } else { Vec::new() }));
     Ok(document)
 }
 
@@ -466,6 +602,14 @@ pub fn to_shared_model(source: &wordcraft_doc::Document) -> Result<craft_wordmod
     document.passthrough = source.passthrough.clone();
     document.glossary = source.glossary.iter().map(glossary_value_to_shared).collect::<Result<_, _>>()?;
     document.missing_pictures = missing_pictures_to_shared(&source.missing_pictures)?;
+    document.kept = kept_to_shared(
+        &source.kept,
+        &if source.kept.get().is_some_and(|x| !x.twin_wraps.is_empty()) {
+            rev_map(wc_para_revs(source), shared_para_revs(&document))
+        } else {
+            HashMap::new()
+        },
+    );
 
     // Handle fit_state preservation through custom XML passthrough
     if let Some(fit) = &source.fit_state {
@@ -665,5 +809,54 @@ mod tests {
         assert_eq!(back.body.len(), 2);
         assert_eq!(back.body[0].as_para().map(|p| p.text.as_str()), Some(long_text.as_str()));
         assert!(Arc::ptr_eq(back.media.get("image1.png").expect("media"), &image));
+    }
+
+    /// What a reader kept from the file (the page setup as read, the markup of a paragraph, the
+    /// wrapper of one of two equal paragraphs, a style definition) goes through the bridge both
+    /// ways, and still matches the document on either side of it.
+    #[test]
+    fn the_kept_markup_survives_the_bridge_both_ways() {
+        use craft_wordmodel::kept::{KeptXml, fingerprint, pages_fingerprint};
+        let (a, b) = (craft_wordmodel::para::Paragraph::new(), craft_wordmodel::para::Paragraph::new());
+        let c = craft_wordmodel::para::Paragraph::with_text("Third line", Default::default());
+        let (twin_fp, rev_a, rev_b, rev_c) = (fingerprint(&a), a.rev, b.rev, c.rev);
+        let mut source = craft_wordmodel::Document::new();
+        source.body = vec![craft_wordmodel::para_block(a), craft_wordmodel::para_block(b), craft_wordmodel::para_block(c)];
+        let mut kept = KeptXml { format: "odt".into(), ..Default::default() };
+        kept.twin_wraps.insert((twin_fp, rev_b), (vec![Arc::from(r#"<text:section text:name="Part A">"#)], 1));
+        kept.keep_pending(rev_a, Arc::from("<text:p>first line</text:p>"));
+        kept.keep_pending(rev_c, Arc::from("<text:p>Third line</text:p>"));
+        kept.keep_def("auto:P7".into(), Arc::from("<style:style/>"));
+        kept.style_prints.insert("auto:P7".into(), 41);
+        kept.style_ids.insert("auto:P7".into(), "Quote".into());
+        kept.section_masters = vec![Some("Wide".into())];
+        source.kept = craft_wordmodel::kept::Kept::new(kept);
+        source.seal_kept();
+        let pages = pages_fingerprint(&source);
+        if let Some(k) = source.kept.get_mut() {
+            k.pages_fp = Some(pages);
+        }
+
+        let doc = from_shared_model(source).expect("from_shared_model");
+        let k = doc.kept.of("odt").expect("the kept markup is still there");
+        let para = |i: usize| doc.body[i].as_para().expect("paragraph");
+        assert_eq!(k.para(para(2)).map(|x| &**x), Some("<text:p>Third line</text:p>"));
+        assert!(k.pages_as_read(&doc), "the page setup is the one that was read");
+        // The wrapper belongs to the second of the two equal paragraphs, not the first.
+        assert!(k.wrap(para(1)).is_some() && k.wrap(para(0)).is_none());
+        assert_eq!(k.section_masters, vec![Some("Wide".to_string())]);
+        assert!(k.defs.contains_key("auto:P7") && k.order == ["auto:P7"]);
+        assert_eq!((k.style_prints.get("auto:P7"), k.style_ids.get("auto:P7").map(String::as_str)), (Some(&41), Some("Quote")));
+
+        let back = to_shared_model(&doc).expect("to_shared_model");
+        let k = back.kept.of("odt").expect("the kept markup is still there");
+        let para = |i: usize| back.body[i].as_para().expect("paragraph");
+        assert_eq!(k.para(para(2)).map(|x| &**x), Some("<text:p>Third line</text:p>"));
+        assert!(k.pages_as_read(&back));
+        assert!(k.wrap(para(1)).is_some() && k.wrap(para(0)).is_none());
+        assert_eq!(k.style_prints.get("auto:P7"), Some(&41));
+
+        // A document that was not kept from anything stays so.
+        assert!(to_shared_model(&wordcraft_doc::Document::new()).expect("to_shared_model").kept.get().is_none());
     }
 }
