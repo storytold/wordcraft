@@ -2351,7 +2351,9 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
                         r.value, rel.kind
                     ),
                 );
-            } else if !rel.is_effective_external() && let Some(target) = &rel.target_abs {
+            } else if !rel.is_effective_external()
+                && let Some(target) = &rel.target_abs
+            {
                 // The relationship resolves and targets an internal part. Only the next conclusion
                 // depends on the manifest: when its content could not be read the target's declared
                 // type is unknown, not absent, so it is skipped. (The non-image-relationship and
