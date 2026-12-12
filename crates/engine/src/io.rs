@@ -542,13 +542,32 @@ pub fn open_path_with(path: &std::path::Path, password: Option<&str>) -> Result<
 /// [`open_path_with`] in `region` (see [`open_bytes_in`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wordcraft_geom::Region) -> Result<(Document, bool), String> {
+    let mut warnings = Vec::new();
+    let opened = open_path_noting(path, password, region, &mut warnings);
+    for w in &warnings {
+        log::warn!("{}: {w}", path.display());
+    }
+    opened
+}
+
+/// [`open_path_in`], adding to `warnings` what the file names but could not be brought in: a
+/// picture an HTML file refers to that can't be loaded (#10021), so a caller can say so instead
+/// of the picture going missing silently.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_path_noting(
+    path: &std::path::Path,
+    password: Option<&str>,
+    region: &wordcraft_geom::Region,
+    warnings: &mut Vec<String>,
+) -> Result<(Document, bool), String> {
     let bytes = read_document(path)?;
     let name = path.to_string_lossy();
     if matches!(ext_of(&name).as_str(), "html" | "htm" | "xhtml") {
-        // Pictures referenced by a relative path load from beside the HTML file.
+        // Pictures load from the HTML file's folder, by a relative or absolute path.
         let images = LocalImages::new(path.parent().unwrap_or(std::path::Path::new("")));
         let html = wordcraft_formats::html::decode(&bytes);
         let mut doc = wordcraft_formats::html::import_on(&html, &|src| images.load(src), &region_page(region))?;
+        warnings.extend(images.skipped());
         fit_pictures(&mut doc);
         opened(&mut doc);
         return Ok((doc, false));
@@ -582,13 +601,16 @@ pub fn read_document(path: &std::path::Path) -> Result<Vec<u8>, String> {
     }
 }
 
-/// The pictures an HTML file names by a path relative to its folder.
+/// The pictures an HTML file names by a path, relative to its folder or absolute (a drive or
+/// root path, or a `file:` URI on this computer).
 ///
-/// Only regular files inside the folder (after resolving `..` and symlinks) are read. The folder is
-/// the HTML file's own, which `open_path_with` has already checked against the automation read root. URLs
-/// (`http:`, `file:`…) and absolute paths are not followed. Each file is read at most once and
-/// at most `max_file` bytes of it; every reference, cached or not, counts against a budget for
-/// the whole document, so one large picture can't be multiplied by referencing it many times.
+/// Only regular files inside the folder (after resolving `..` and symlinks) are read, whichever
+/// way the path is written. The folder is the HTML file's own, which `open_path_with` has already
+/// checked against the automation read root; each picture is checked against it too. Web
+/// addresses (`http:`…), other URL schemes and network paths are not followed. Each file is read
+/// at most once and at most `max_file` bytes of it; every reference, cached or not, counts against
+/// a budget for the whole document, so one large picture can't be multiplied by referencing it
+/// many times. Each source that isn't loaded is noted with why ([`LocalImages::skipped`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct LocalImages {
     /// The folder, canonical; `None` when it can't be resolved (nothing loads then).
@@ -597,6 +619,8 @@ pub(crate) struct LocalImages {
     /// Bytes the document may still load.
     left: std::cell::Cell<u64>,
     cache: std::cell::RefCell<Vec<(std::path::PathBuf, std::sync::Arc<Vec<u8>>)>>,
+    /// Each source not loaded, once, with why.
+    skipped: std::cell::RefCell<Vec<String>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -607,6 +631,10 @@ impl LocalImages {
     const BUDGET: u64 = 1 << 30;
     /// Files whose bytes are kept for further references.
     const CACHE: usize = 64;
+    /// Sources noted as not loaded, at most.
+    const NOTES: usize = 100;
+    /// Characters of a source quoted in a note, at most.
+    const QUOTE: usize = 200;
 
     pub(crate) fn new(dir: &std::path::Path) -> LocalImages {
         LocalImages::with_limits(dir, LocalImages::MAX_FILE, LocalImages::BUDGET)
@@ -614,31 +642,62 @@ impl LocalImages {
 
     pub(crate) fn with_limits(dir: &std::path::Path, max_file: u64, budget: u64) -> LocalImages {
         let dir = if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir };
-        LocalImages { dir: std::fs::canonicalize(dir).ok(), max_file, left: std::cell::Cell::new(budget), cache: Default::default() }
+        LocalImages {
+            dir: std::fs::canonicalize(dir).ok(),
+            max_file,
+            left: std::cell::Cell::new(budget),
+            cache: Default::default(),
+            skipped: Default::default(),
+        }
     }
 
-    /// Bytes of the file `src` names, or `None` when it isn't a regular file inside the folder,
-    /// is too large, or the budget is spent.
+    /// Bytes of the file `src` names, or `None` (noted in [`LocalImages::skipped`]) when it isn't
+    /// a regular file inside the folder, is too large, the budget is spent, or it isn't a picture
+    /// format the importer takes (it would drop the bytes without a word).
     pub(crate) fn load(&self, src: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+        let data = self.read(src).and_then(|data| match wordcraft_formats::model::sniff_image(&data) {
+            Some(_) => Ok(data),
+            None => Err("it is not a PNG, JPEG, GIF, BMP or WebP picture"),
+        });
+        data.map_err(|why| self.skip(src, why)).ok()
+    }
+
+    /// The sources that weren't loaded, each once, as warnings to show.
+    pub(crate) fn skipped(&self) -> Vec<String> {
+        self.skipped.borrow().clone()
+    }
+
+    fn skip(&self, src: &str, why: &str) {
+        let quoted: String = src.chars().take(LocalImages::QUOTE).collect();
+        let ellipsis = if quoted.len() < src.len() { "…" } else { "" };
+        let note = format!("picture not loaded: {quoted}{ellipsis}: {why}");
+        let mut skipped = self.skipped.borrow_mut();
+        if skipped.len() < LocalImages::NOTES && !skipped.contains(&note) {
+            skipped.push(note);
+        }
+    }
+
+    fn read(&self, src: &str) -> Result<std::sync::Arc<Vec<u8>>, &'static str> {
+        const TOO_LARGE: &str = "it is too large, or the document's pictures are";
         let path = self.resolve(src)?;
         let cached = self.cache.borrow().iter().find(|(p, _)| *p == path).map(|(_, d)| d.clone());
         if let Some(data) = cached {
-            self.charge(data.len())?;
-            return Some(data);
+            self.charge(data.len()).ok_or(TOO_LARGE)?;
+            return Ok(data);
         }
         let limit = self.max_file.min(self.left.get());
-        let bytes = read_regular_file(&path, limit)?;
+        let bytes = read_regular_file(&path, limit).ok_or("it is not a file that can be read")?;
         // What was read is spent even when it's over the limit.
-        self.charge(bytes.len())?;
+        self.charge(bytes.len()).ok_or(TOO_LARGE)?;
         if bytes.len() as u64 > limit {
-            return None;
+            return Err(TOO_LARGE);
         }
         let data = std::sync::Arc::new(bytes);
         let mut cache = self.cache.borrow_mut();
         if cache.len() < LocalImages::CACHE {
             cache.push((path, data.clone()));
         }
-        Some(data)
+        Ok(data)
     }
 
     /// Take `n` bytes from the budget; `None` (and the budget emptied) when there aren't enough.
@@ -648,25 +707,70 @@ impl LocalImages {
         left.map(|_| ())
     }
 
-    /// The canonical path `src` names, if it's inside the folder and may be read.
-    fn resolve(&self, src: &str) -> Option<std::path::PathBuf> {
+    /// The canonical path `src` names, if it's inside the folder and may be read; else why not.
+    fn resolve(&self, src: &str) -> Result<std::path::PathBuf, &'static str> {
+        use std::path::{Component, Path};
+        const NETWORK: &str = "pictures on another computer are not read";
         let src = src.split(['#', '?']).next().unwrap_or("");
-        if src.is_empty() || src.starts_with("//") || src.split_once(':').is_some_and(|(scheme, _)| !scheme.contains('/')) {
-            return None;
+        if src.is_empty() {
+            return Err("it names no file");
         }
-        let rel = String::from_utf8(wordcraft_formats::model::percent_decode(src)).ok()?;
-        let rel = std::path::Path::new(&rel);
-        if rel.components().any(|c| matches!(c, std::path::Component::Prefix(_) | std::path::Component::RootDir)) {
-            return None;
+        // A scheme has more than one letter: `C:` is a Windows drive.
+        let scheme = src.split_once(':').map(|(s, _)| s).filter(|s| s.len() > 1 && !s.contains(['/', '\\']));
+        let (written, uri) = match scheme {
+            Some(s) if s.eq_ignore_ascii_case("file") => (file_uri_path(&src[s.len() + 1..]).ok_or(NETWORK)?, true),
+            Some(_) => return Err("web addresses and other URLs are not downloaded"),
+            None if src.starts_with("//") || src.starts_with("\\\\") => return Err(NETWORK),
+            None => (src, false),
+        };
+        let mut decoded = String::from_utf8(wordcraft_formats::model::percent_decode(written)).map_err(|_| "its path is not valid text")?;
+        // `file:///C:/x.png` names `C:/x.png` on Windows.
+        if uri && cfg!(windows) && decoded.as_bytes().get(2) == Some(&b':') && decoded.as_bytes()[1].is_ascii_alphabetic() {
+            decoded.remove(0);
         }
-        let dir = self.dir.as_ref()?;
+        let named = Path::new(&decoded);
+        let dir = self.dir.as_ref().ok_or("the HTML file's folder can't be found")?;
+        let full = if named.is_absolute() {
+            // A drive or root path on this computer; never a network share, which would be
+            // reached when the path is resolved.
+            let local = match named.components().next() {
+                Some(Component::Prefix(p)) => matches!(p.kind(), std::path::Prefix::Disk(_)),
+                Some(Component::RootDir) => !cfg!(windows),
+                _ => false,
+            };
+            if !local {
+                return Err(NETWORK);
+            }
+            named.to_path_buf()
+        } else if uri || named.components().any(|c| matches!(c, Component::Prefix(_) | Component::RootDir)) {
+            // A `file:` URI without a full path, or a Windows `\x` or `C:x`, which depend on
+            // the current drive and folder.
+            return Err("its path is not a full path or one relative to the HTML file");
+        } else {
+            dir.join(named)
+        };
         // Canonical paths have `..` and symlinks resolved, so this keeps both inside the folder.
-        let path = std::fs::canonicalize(dir.join(rel)).ok()?;
+        let path = std::fs::canonicalize(full).map_err(|_| "the file is not there")?;
         // The folder is the one the HTML path names, which may be a link from outside the
         // automation read root; the picture itself must be inside it (#3736).
-        crate::file_access::check_read(&path.to_string_lossy()).ok()?;
-        path.starts_with(dir).then_some(path)
+        crate::file_access::check_read(&path.to_string_lossy()).map_err(|_| "it is outside the folders automation may read")?;
+        if !path.starts_with(dir) {
+            return Err("only pictures in the HTML file's folder or below it are read");
+        }
+        Ok(path)
     }
+}
+
+/// The path part of a `file:` URI, after `file:`: `///C:/x.png`, `//localhost/home/x.png` or
+/// `/home/x.png`, still percent-encoded; `None` for one naming another host.
+#[cfg(not(target_arch = "wasm32"))]
+fn file_uri_path(rest: &str) -> Option<&str> {
+    let Some(after) = rest.strip_prefix("//") else {
+        return Some(rest);
+    };
+    let host_end = after.find('/').unwrap_or(after.len());
+    let host = &after[..host_end];
+    (host.is_empty() || host.eq_ignore_ascii_case("localhost")).then_some(&after[host_end..])
 }
 
 /// Up to `limit + 1` bytes of the regular file at `path` (more than `limit` means too large), or
@@ -1073,6 +1177,16 @@ pub fn open_path_with(path: &std::path::Path, _password: Option<&str>) -> Result
 #[cfg(target_arch = "wasm32")]
 pub fn open_path_in(path: &std::path::Path, password: Option<&str>, _region: &wordcraft_geom::Region) -> Result<(Document, bool), String> {
     open_path_with(path, password)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn open_path_noting(
+    path: &std::path::Path,
+    password: Option<&str>,
+    region: &wordcraft_geom::Region,
+    _warnings: &mut Vec<String>,
+) -> Result<(Document, bool), String> {
+    open_path_in(path, password, region)
 }
 
 pub fn save_path(path: &std::path::Path, doc: &Document) -> Result<(), String> {

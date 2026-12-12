@@ -8782,6 +8782,96 @@ fn html_pictures_outside_the_folder_are_not_loaded() {
     assert!(text.contains("Up") && text.contains("Sneak") && !text.contains("In"), "{text:?}");
 }
 
+/// `path` written as an HTML `src` gives it: forward slashes, and as a `file:` URI.
+#[cfg(not(target_arch = "wasm32"))]
+fn html_srcs(path: &std::path::Path) -> (String, String) {
+    let abs = path.to_string_lossy().replace('\\', "/");
+    let uri = format!("file://{}{}", if abs.starts_with('/') { "" } else { "/" }, abs.replace(' ', "%20"));
+    (abs, uri)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn html_pictures_by_absolute_path_or_file_uri_load_like_relative_ones() {
+    // #10021: `C:/work/t/chart.png` and `file:///C:/work/t/chart.png` were dropped.
+    let dir = scratch_dir("html-img-absolute");
+    std::fs::write(dir.join("chart.png"), tiny_png()).unwrap();
+    let (abs, uri) = html_srcs(&dir.join("chart.png"));
+    let open = |name: &str, src: &str| {
+        std::fs::write(dir.join(name), format!(r#"<p><img src="{src}" alt="Chart"></p>"#)).unwrap();
+        let mut warnings = Vec::new();
+        let (doc, _) = crate::io::open_path_noting(&dir.join(name), None, &wordcraft_geom::Region::default(), &mut warnings).unwrap();
+        (doc.media.len(), warnings)
+    };
+    let relative = open("rel.html", "chart.png");
+    let absolute = open("abs.html", &abs);
+    let file_uri = open("uri.html", &uri);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(relative.0 > 0 && relative.1.is_empty(), "{relative:?}");
+    assert_eq!(absolute, relative, "absolute path {abs}");
+    assert_eq!(file_uri, relative, "file URI {uri}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn html_pictures_that_cannot_be_loaded_are_warned_about() {
+    // #10021: a picture that couldn't be loaded vanished with nothing said.
+    let root = scratch_dir("html-img-warn");
+    std::fs::create_dir_all(root.join("site")).unwrap();
+    std::fs::write(root.join("outside.png"), tiny_png()).unwrap();
+    // Read, but not a picture the importer takes, so it would be dropped unsaid.
+    std::fs::write(root.join("site/notes.txt"), "not a picture").unwrap();
+    std::fs::write(root.join("site/chart.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#).unwrap();
+    let (outside_abs, outside_uri) = html_srcs(&root.join("outside.png"));
+    let srcs = [
+        "missing.png",
+        "https://example.com/chart.png",
+        "//example.com/chart.png",
+        "file://example.com/chart.png",
+        &outside_abs,
+        &outside_uri,
+        "notes.txt",
+        "chart.svg",
+    ];
+    let html: String = srcs.iter().map(|s| format!(r#"<p><img src="{s}"></p>"#)).collect();
+    std::fs::write(root.join("site/page.html"), html).unwrap();
+    let mut warnings = Vec::new();
+    let doc = crate::io::open_path_noting(&root.join("site/page.html"), None, &wordcraft_geom::Region::default(), &mut warnings);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(doc.unwrap().0.media.is_empty(), "nothing loads: no fetching, nothing outside the folder");
+    for src in srcs {
+        assert!(warnings.iter().any(|w| w.contains(src)), "no warning names {src}: {warnings:?}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn html_pictures_by_absolute_path_stay_inside_the_read_root() {
+    // #10021: an absolute path or `file:` URI must not reach past `--automation-read-root`.
+    let root = scratch_dir("html-img-abs-root");
+    std::fs::create_dir_all(root.join("in")).unwrap();
+    std::fs::write(root.join("secret.png"), tiny_png()).unwrap();
+    std::fs::write(root.join("in/pic.png"), tiny_png()).unwrap();
+    let (secret_abs, secret_uri) = html_srcs(&root.join("secret.png"));
+    let (inside_abs, _) = html_srcs(&root.join("in/pic.png"));
+    let page = |srcs: &[&str]| srcs.iter().map(|s| format!(r#"<p><img src="{s}" alt="P"></p>"#)).collect::<String>();
+    std::fs::write(root.join("in/out.html"), page(&[&secret_abs, &secret_uri])).unwrap();
+    std::fs::write(root.join("in/in.html"), page(&[&inside_abs])).unwrap();
+    let roots = crate::file_access::AutomationRoots::new(Some(&root.join("in")), None).unwrap();
+    let open = |name: &str| {
+        let mut warnings = Vec::new();
+        let doc = crate::file_access::confine(roots.as_ref(), || {
+            crate::io::open_path_noting(&root.join(name), None, &wordcraft_geom::Region::default(), &mut warnings)
+        });
+        (doc.unwrap().0.media.len(), warnings.len())
+    };
+    let outside = open("in/out.html");
+    let inside = open("in/in.html");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(outside, (0, 2), "both sources outside the read root are refused, each with a warning");
+    assert_eq!(inside, (1, 0), "an absolute path inside the read root loads");
+}
+
 #[cfg(unix)]
 #[test]
 fn html_pictures_through_a_symlink_out_of_the_folder_are_not_loaded() {
@@ -9053,14 +9143,19 @@ fn regular_file_read_within_a_limit_refuses_a_larger_file() {
 fn html_picture_size_limit_holds_whatever_length_the_file_reports() {
     use crate::io::LocalImages;
     let dir = scratch_dir("html-img-limit");
-    std::fs::write(dir.join("ten.bin"), [7u8; 10]).unwrap();
-    std::fs::write(dir.join("eleven.bin"), [7u8; 11]).unwrap();
-    let images = LocalImages::with_limits(&dir, 10, 1000);
-    let ten = images.load("ten.bin").map(|d| d.len());
-    let eleven = images.load("eleven.bin");
+    // Picture bytes, so the size limit is what decides; a trailing byte keeps the second a PNG.
+    let png = tiny_png();
+    let n = png.len() as u64;
+    let mut longer = png.clone();
+    longer.push(0);
+    std::fs::write(dir.join("at-limit.png"), &png).unwrap();
+    std::fs::write(dir.join("over-limit.png"), &longer).unwrap();
+    let images = LocalImages::with_limits(&dir, n, 1000 * n);
+    let at_limit = images.load("at-limit.png").map(|d| d.len() as u64);
+    let over_limit = images.load("over-limit.png");
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(ten, Some(10));
-    assert!(eleven.is_none());
+    assert_eq!(at_limit, Some(n));
+    assert!(over_limit.is_none());
     #[cfg(unix)]
     {
         // A device reports a length of 0 and never ends: it is not a regular file, and the read is
@@ -9090,12 +9185,14 @@ fn html_pictures_share_one_read_and_a_per_document_budget() {
     assert!(images.load("a.png").is_some());
     assert!(images.load("a.png").is_none(), "budget spent");
     // Files over the per-picture limit still cost what was read.
-    std::fs::write(dir.join("big.bin"), vec![1u8; 100]).unwrap();
-    std::fs::write(dir.join("small.bin"), [1u8; 5]).unwrap();
-    let images = LocalImages::with_limits(&dir, 10, 25);
-    assert!(images.load("big.bin").is_none());
-    assert!(images.load("big.bin").is_none());
-    let small = images.load("small.bin");
+    let mut big = png.clone();
+    big.resize(2 * png.len(), 0);
+    std::fs::write(dir.join("big.png"), &big).unwrap();
+    std::fs::write(dir.join("small.png"), &png).unwrap();
+    let images = LocalImages::with_limits(&dir, n, 3 * n);
+    assert!(images.load("big.png").is_none());
+    assert!(images.load("big.png").is_none());
+    let small = images.load("small.png");
     let _ = std::fs::remove_dir_all(&dir);
     assert!(small.is_none(), "two oversized reads used up the budget");
 }
