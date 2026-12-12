@@ -592,7 +592,7 @@ impl<'a> Builder<'a> {
                 wordcraft_fonts::shape_in(&st.face, shape_text, features, map, around)
             };
             let k = st.size / st.face.upem.max(1.0) as f32;
-            let hscale = rc.scale / 100.0;
+            let hscale = st.x_scale();
             // Group glyphs by cluster byte offset; graphemes may span several shaper clusters.
             // Complex-script syllables the graphemes split (Myanmar vowel signs, stacked
             // consonants) stay one cluster: the caret never stops inside them.
@@ -617,7 +617,7 @@ impl<'a> Builder<'a> {
                         break;
                     }
                     self.glyphs.push(Glyph { gid: g.gid, dx: adv + g.x_offset as f32 * k * hscale, dy: g.y_offset as f32 * k });
-                    adv += g.x_advance as f32 * k * hscale;
+                    adv += st.scaled_units(g.x_advance as f32) * k;
                     gi += 1;
                 }
                 let g1 = self.glyphs.len() as u32;
@@ -638,7 +638,10 @@ impl<'a> Builder<'a> {
                     && let Some(g) = shaped.get(gi0)
                 {
                     let gm = unscaled.get_or_insert_with(|| st.face.unscaled_metrics());
-                    pair_with_next(g, gm.advance(g.gid)) * k * hscale
+                    // Both advances rounded as drawn, so the letter ending a line measures as it does alone.
+                    let pair = pair_with_next(g, gm.advance(g.gid));
+                    let x_advance = g.x_advance as f32;
+                    (st.scaled_units(x_advance) - st.scaled_units(x_advance - pair)) * k
                 } else {
                     0.0
                 };

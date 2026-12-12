@@ -81,6 +81,15 @@ pub struct StyleRun {
     pub shift: f32,
 }
 
+/// Character scale `scale` of a face whose average character width is `avg` font units, rounded
+/// as Word applies it: `floor(scale × avg) / avg`, never below one unit.
+fn rounded_scale(scale: f64, avg: f64) -> f64 {
+    if scale == 1.0 || !(avg >= 1.0 && scale.is_finite()) {
+        return scale;
+    }
+    (scale * avg + 1e-9).floor().max(1.0) / avg
+}
+
 impl StyleRun {
     /// How far the run reaches above and below the line's baseline. Word sizes a superscript
     /// or subscript's line at the full font size and leaves out its raise or drop; only a
@@ -106,6 +115,26 @@ impl StyleRun {
             _ => a = a.max(size * 1.32 + raise.max(0.0)),
         }
         (a, d)
+    }
+
+    /// The run's character scale (`w:w`) as Word applies it: the face scaled so its average
+    /// character width (`OS/2.xAvgCharWidth`) lands on whole font units, rounded down
+    /// (docxide-pdf `char-scale-widths`), never below one unit so a tiny scale of a narrow face
+    /// still draws and measures its letters.
+    pub fn x_scale(&self) -> f32 {
+        self.x_scale_f64() as f32
+    }
+
+    fn x_scale_f64(&self) -> f64 {
+        rounded_scale(f64::from(self.rc.scale) / 100.0, self.face.avg_char_width)
+    }
+
+    /// A glyph advance of `units` font units under the run's character scale, in font units:
+    /// Word rounds each scaled advance to whole units, half up. Kept in `f64` so an advance that
+    /// scales to exactly half a unit isn't rounded down by `f32` error.
+    pub fn scaled_units(&self, units: f32) -> f32 {
+        let scale = self.x_scale_f64();
+        if scale == 1.0 { units } else { (f64::from(units) * scale + 0.5 + 1e-9).floor() as f32 }
     }
 
     /// `asc` and `desc` moved by the run's `w:position` raise (negative: lowering).
@@ -431,4 +460,15 @@ pub struct ParaEnv<'a> {
     /// The paragraph goes on from the line of the one before, whose mark is hidden (#3986): its
     /// list number is counted and sets its indents, but isn't drawn.
     pub joined: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_tiny_scale_keeps_one_unit_of_a_narrow_face() {
+        // 1% of a 60-unit average width floors to 0: the scale stays one unit, never zero.
+        assert_eq!(super::rounded_scale(0.01, 60.0), 1.0 / 60.0);
+        assert_eq!(super::rounded_scale(0.66, 519.0), 342.0 / 519.0);
+        assert_eq!(super::rounded_scale(1.0, 60.0), 1.0);
+    }
 }

@@ -29,10 +29,14 @@ pub struct ArtLayer {
 
 /// The outlines of `glyphs` (glyph id, pen x, baseline y in page points) of `face` at `size`, as
 /// one path in page coordinates (slanted for synthetic italics).
-pub fn glyph_path(face: &FaceRef, size: f32, glyphs: &[(u32, f32, f32)], synth_italic: bool) -> BezPath {
+pub fn glyph_path(face: &FaceRef, size: f32, x_scale: f32, glyphs: &[(u32, f32, f32)], synth_italic: bool) -> BezPath {
     let db = wordcraft_fonts::FontDb::global();
     let k = f64::from(size) / face.upem.max(1.0);
+    // A character scale (`w:w`) narrows or widens each letter, as the plain glyphs draw it.
+    let xs = if x_scale.is_finite() && x_scale > 0.0 { f64::from(x_scale) } else { 1.0 };
     let skew = if synth_italic { Affine::new([1.0, 0.0, -0.21, 1.0, 0.0, 0.0]) } else { Affine::IDENTITY };
+    // Scaled after the slant, so the slant narrows with the letter as plain glyphs draw it.
+    let skew = Affine::scale_non_uniform(xs, 1.0) * skew;
     let mut out = BezPath::new();
     for &(gid, x, y) in glyphs {
         if !(x.is_finite() && y.is_finite()) {
@@ -359,6 +363,19 @@ mod tests {
         // Arch down runs along the bottom.
         let d = Warp::new(&TextWarp::new("textArchDown").unwrap(), frame, 0.25).unwrap();
         assert!(d.map(0.5, 1.0).1 > 119.0);
+    }
+
+    /// A character scale narrows a synthetic italic's slant with the letter, as plain glyphs draw it.
+    #[test]
+    fn a_scaled_slanted_outline_is_the_whole_outline_scaled() {
+        crate::test_fonts();
+        let face = wordcraft_fonts::word::resolve("Source Sans 3", false, false).face;
+        let glyphs = [(face.glyph_for('H'), 0.0, 100.0)];
+        let full = glyph_path(&face, 72.0, 1.0, &glyphs, true).bounding_box();
+        let half = glyph_path(&face, 72.0, 0.5, &glyphs, true).bounding_box();
+        for (h, f) in [(half.x0, full.x0), (half.x1, full.x1)] {
+            assert!((h - f / 2.0).abs() < 1e-6, "{half:?} vs {full:?}");
+        }
     }
 
     /// #2534: the legacy font effects become text effects, under any WordArt effects.
