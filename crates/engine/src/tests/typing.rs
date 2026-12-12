@@ -5409,3 +5409,103 @@ fn a_tracked_deleted_period_gets_no_space_and_the_option_turns_it_off() {
     run(&mut s, "edit.paste", json!({"text": "user"}));
     assert_eq!(s.doc.plain_text(StoryRef::Body), "mailto:user");
 }
+
+#[test]
+fn replacing_a_selected_word_with_a_word_adds_no_space() {
+    // Review of #6931: `com` selected in `www.example.com`, paste `org`: no space after the period.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "www.example.com", "raw": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 12}, "focus": {"block": 0, "off": 15}}));
+    run(&mut s, "edit.paste", json!({"text": "org"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "www.example.org");
+    // The same through a formatted paste.
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 12}, "focus": {"block": 0, "off": 15}}));
+    run(&mut s, "edit.paste", json!({"html": "<p><b>net</b></p>"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "www.example.net");
+    // A selection that does not start with a letter or digit still gets the space.
+    run(&mut s, "document.setText", json!({"text": "Hello. x"}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 8}}));
+    run(&mut s, "edit.paste", json!({"text": "word"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello. word");
+}
+
+#[test]
+fn a_placeholders_own_full_stop_does_not_trigger_the_space() {
+    let mut s = s();
+    run(&mut s, "developer.plainText", json!({}));
+    run(&mut s, "developer.properties", json!({"placeholder": "Type here."}));
+    let end = s.doc.control_at(&s.sel.focus).expect("a control at the caret").end;
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": end.off}}));
+    assert!(s.doc.control_at(&s.sel.focus).is_some_and(|c| c.control.showing_placeholder));
+    run(&mut s, "edit.paste", json!({"text": "Ada"}));
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(text.contains("Ada") && !text.contains(" Ada") && !text.contains("here"), "{text:?}");
+}
+
+#[test]
+fn the_space_before_a_tracked_move_goes_with_the_move() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "A. Moved text here. B."}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 3}, "focus": {"block": 0, "off": 19}}));
+    run(&mut s, "edit.cut", json!({}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 2}}));
+    run(&mut s, "edit.paste", json!({}));
+    let pending = |s: &Session| {
+        let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.run_ranges().filter(|(_, c)| c.ins.is_some()).map(|(r, _)| p.text[r].to_string()).collect::<String>()
+    };
+    assert_eq!(pending(&s), " Moved text here.", "the space is part of the inserted text");
+    // Rejecting only the moved text takes the space too.
+    let at = s.doc.plain_text(StoryRef::Body).find("Moved").unwrap();
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": at}, "focus": {"block": 0, "off": at + 16}}));
+    run(&mut s, "review.reject", json!({}));
+    assert_eq!(pending(&s), "", "no insertion is left behind");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A. Moved text here. B.");
+}
+
+#[test]
+fn tracked_deletions_after_the_caret_are_skipped_when_reading_what_follows() {
+    // `Hi.` + deleted `zzz` + `Q`: the pasted word would land before Q as accepted text reads.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Hi.zzzQ", "raw": true}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 3}, "focus": {"block": 0, "off": 6}}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 3}}));
+    run(&mut s, "edit.paste", json!({"text": "x"}));
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hi.xQ");
+}
+
+#[test]
+fn a_caret_after_a_field_result_checks_what_follows_the_field() {
+    use wordcraft_doc::props::CharProps;
+    use wordcraft_doc::{InlineObject, Path};
+    let build = |tail: &str| {
+        let mut doc = wordcraft_doc::Document::from_text("");
+        let c = CharProps::default();
+        let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.insert_object(0, InlineObject::FieldStart { instr: "ADDIN X".into(), locked: false, dirty: false }, &c).unwrap();
+        let n = p.insert_text(p.len(), "One.", &c).unwrap();
+        let end = p.len();
+        p.insert_object(end, InlineObject::FieldEnd, &c).unwrap();
+        let _ = n;
+        p.insert_text(p.len(), tail, &c).unwrap();
+        let mut s = Session::new(doc);
+        // Just before the end marker: where a click after the result lands.
+        s.sel = crate::Selection::caret(Pos::body(0, end));
+        s
+    };
+    // A digit follows the field: the pasted word would land beside it, so no space.
+    let mut t = build("2");
+    run(&mut t, "edit.paste", json!({"text": "two"}));
+    assert!(t.doc.plain_text(StoryRef::Body).ends_with("One.two2"), "{:?}", t.doc.plain_text(StoryRef::Body));
+    // Nothing follows: the space is added, after the field.
+    let mut t = build("");
+    run(&mut t, "edit.paste", json!({"text": "two"}));
+    assert!(t.doc.plain_text(StoryRef::Body).ends_with("One. two"), "{:?}", t.doc.plain_text(StoryRef::Body));
+    let mut t = build(" x");
+    run(&mut t, "edit.paste", json!({"html": "<p>two</p>"}));
+    assert!(t.doc.plain_text(StoryRef::Body).contains("One. two x"), "{:?}", t.doc.plain_text(StoryRef::Body));
+}

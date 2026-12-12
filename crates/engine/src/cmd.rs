@@ -359,24 +359,46 @@ pub(crate) struct InsertEffect {
 
 /// Insert typed text at the caret (replacing the selection), with pending formatting and track changes.
 pub fn type_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
-    insert_text(s, text, true, None).map(|_| ())
+    insert_text(s, text, true, None, Pasting::default()).map(|_| ())
 }
 
 /// [`type_text`] with the effect the insertion had.
 pub(crate) fn type_text_effect(s: &mut Session, text: &str) -> Result<InsertEffect, CmdError> {
-    insert_text(s, text, true, None)
+    insert_text(s, text, true, None, Pasting::default())
 }
 
 /// Insert pasted plain text like [`type_text`], except that its paragraph separators are text
 /// being transferred, not Enter key presses: an empty list item between them stays (Enter on
 /// one would end the list).
 pub fn paste_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
-    insert_text(s, text, false, None).map(|_| ())
+    insert_text(s, text, false, None, Pasting::default()).map(|_| ())
+}
+
+/// [`paste_text`] for a paste that may need the space after sentence punctuation: once a control's
+/// placeholder is gone and the selection deleted, the text gets the same space a pasted fragment
+/// does (see `paste::wants_space`), in the same revision and undo step.
+pub(crate) fn paste_text_spaced(s: &mut Session, text: &str) -> Result<(), CmdError> {
+    insert_text(s, text, false, None, Pasting { smart_space: true, rev: None }).map(|_| ())
+}
+
+/// [`paste_text`] in the given insertion revision (tracked changes on), for text that belongs to
+/// another paste, such as the space in front of a tracked move.
+pub(crate) fn paste_text_in(s: &mut Session, text: &str, rev: Option<u32>) -> Result<(), CmdError> {
+    insert_text(s, text, false, None, Pasting { smart_space: false, rev }).map(|_| ())
+}
+
+/// How [`insert_text`] treats pasted text.
+#[derive(Clone, Copy, Default)]
+struct Pasting {
+    /// Put a space first when the text lands right after sentence punctuation.
+    smart_space: bool,
+    /// The revision of the insertion, instead of a new one.
+    rev: Option<u32>,
 }
 
 /// Insert typed text in a chosen language without losing caret formatting or tracked changes.
 pub fn type_text_with_lang(s: &mut Session, text: &str, language: Option<&str>) -> Result<(), CmdError> {
-    insert_text(s, text, true, language).map(|_| ())
+    insert_text(s, text, true, language, Pasting::default()).map(|_| ())
 }
 
 /// Inserts typed or pasted text at the caret: resolves field ends and content-control placeholders,
@@ -385,7 +407,7 @@ pub fn type_text_with_lang(s: &mut Session, text: &str, language: Option<&str>) 
 /// text; a one-line control suppresses typed breaks only. It gives an otherwise undirected paragraph
 /// right-to-left direction when its first strong letter is RTL, and returns whether content or state
 /// changed.
-fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>) -> Result<InsertEffect, CmdError> {
+fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>, pasting: Pasting) -> Result<InsertEffect, CmdError> {
     // Formatting Backspace carried over is for typing at the place it was deleted (#6518).
     if enter {
         s.drop_stale_carried();
@@ -409,6 +431,9 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>)
     if let Some(language) = language {
         props.lang = Some(language.to_string());
     }
+    // The space is judged with the placeholder gone from the text before the caret and the
+    // selection still there to read, and goes in once it is deleted.
+    let space = pasting.smart_space && paste::wants_space(s, text.chars().next());
     let deletion = delete_selection_effect(s)?;
     // Typed text is new: never deleted, and not a formatting change of the text around it.
     props.fmt_change = None;
@@ -420,12 +445,19 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>)
     // apart, beside the letter.
     props.rtl = if !text.is_empty() && text.chars().all(wordcraft_doc::bidi::attaches_to_previous) { s.caret_props().rtl } else { None };
     if s.doc.settings.track_changes && !text.is_empty() {
-        props.ins = Some(new_revision(s, RevisionKind::Insert));
+        props.ins = Some(pasting.rev.unwrap_or_else(|| new_revision(s, RevisionKind::Insert)));
         props.del = None;
     } else {
         props.ins = None;
         props.del = None;
     }
+    let spaced;
+    let text = if space {
+        spaced = format!(" {text}");
+        &spaced
+    } else {
+        text
+    };
     let mut at = s.sel.focus.clone();
     let mut first = true;
     let mut inserted = false;

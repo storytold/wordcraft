@@ -326,8 +326,7 @@ fn paste(s: &mut Session, v: &Value) -> CmdResult {
     super::column::delete_cell_segments(s)?;
     match pasted {
         super::paste::Pasted::Fragment(frag) => {
-            super::paste::smart_space(s, super::paste::first_char(&frag))?;
-            super::paste::insert(s, frag)?;
+            super::paste::insert_spaced(s, frag)?;
         }
         super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
     }
@@ -339,8 +338,7 @@ fn paste(s: &mut Session, v: &Value) -> CmdResult {
 fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
     match super::paste::paste_content(s, v)? {
         super::paste::Pasted::Fragment(frag) => {
-            super::paste::smart_space(s, super::paste::first_char(&frag))?;
-            super::paste::insert_as_is(s, frag)?;
+            super::paste::insert_as_is_spaced(s, frag)?;
         }
         super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
     }
@@ -351,8 +349,7 @@ fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
 fn paste_merge(s: &mut Session, v: &Value) -> CmdResult {
     let frag = super::paste::merge_fragment(s, v)?;
     if !super::paste_cells::paste_cells_merging_formatting(s, &frag)? {
-        super::paste::smart_space(s, super::paste::first_char(&frag))?;
-        super::paste::insert_as_is(s, frag)?;
+        super::paste::insert_as_is_spaced(s, frag)?;
     }
     sel_result(s)
 }
@@ -486,15 +483,16 @@ fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
 fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
     let all: Vec<Fragment> = s.clip_history.items.iter().rev().map(|x| x.fragment.clone()).collect();
     let multiple = all.len() > 1;
-    // Only the first item meets the text already there; the rest follow each other as copied.
-    if multiple {
-        super::paste::smart_space(s, all.first().and_then(super::paste::first_char))?;
-    }
-    for f in all {
+    for (i, f) in all.into_iter().enumerate() {
         if multiple {
             // Insert each item at the end of the last one. Cell paste can overwrite a
-            // previous item or insert rows ahead of it.
-            super::paste::insert_as_is(s, f)?;
+            // previous item or insert rows ahead of it. Only the first item meets the text
+            // already there (and gets the space it may need); the rest follow each other as copied.
+            if i == 0 {
+                super::paste::insert_as_is_spaced(s, f)?;
+            } else {
+                super::paste::insert_as_is(s, f)?;
+            }
         } else {
             return paste_clip(s, f);
         }
@@ -510,8 +508,7 @@ fn paste_text(s: &mut Session, v: &Value) -> CmdResult {
     if text.is_empty() {
         return Err(CmdError::Failed("the clipboard is empty".into()));
     }
-    super::paste::smart_space(s, text.chars().next())?;
-    super::paste_text(s, &text.replace("\r\n", "\r").replace('\n', "\r"))?;
+    super::paste_text_spaced(s, &text.replace("\r\n", "\r").replace('\n', "\r"))?;
     sel_result(s)
 }
 
