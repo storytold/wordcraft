@@ -31,18 +31,31 @@ const EDIT_ITEMS: [Option<(&str, &str, Option<Chord>)>; 9] = [
 /// Bitmask of enabled states for the 7 commands in [`EDIT_ITEMS`].
 const ALL_EDIT_ENABLED: u8 = (1 << 7) - 1;
 
-#[cfg(target_os = "macos")]
-fn edit_enabled_mask(app: &WordApp, text_editing: bool) -> u8 {
-    if text_editing {
+/// Whether a real text field (a dialog input, the navigation search box) has the keys. The document page does not
+/// count: the framework treats it as a text editor (`WindowHost::typing` is true on it), but its Edit commands are
+/// the engine's, run by id and enabled by the selection.
+fn in_field(typing: bool, page_has_keys: bool) -> bool {
+    typing && !page_has_keys
+}
+
+/// The enabled states of the commands in [`EDIT_ITEMS`]: all of them in a text field, which decides for itself, else
+/// as `enabled` says of each command.
+fn enabled_mask(field: bool, enabled: impl Fn(&str) -> bool) -> u8 {
+    if field {
         return ALL_EDIT_ENABLED;
     }
     let mut mask = 0_u8;
     for (bit, (id, _, _)) in EDIT_ITEMS.into_iter().flatten().enumerate() {
-        if app.command_enabled(id) {
+        if enabled(id) {
             mask |= 1 << bit;
         }
     }
     mask
+}
+
+#[cfg(target_os = "macos")]
+fn edit_enabled_mask(app: &WordApp, field: bool) -> u8 {
+    enabled_mask(field, |id| app.command_enabled(id))
 }
 
 fn edit_chords(keymap: Option<&Keymap>) -> [Option<Chord>; 7] {
@@ -109,11 +122,11 @@ fn layout_in(lang: i18n::Lang, enabled_mask: u8, chords: &[Option<Chord>; 7]) ->
 
 /// Commands that still run from the application menu while a modal dialog is open: `ui.quit` asks
 /// about unsaved documents through `WordApp::quit`, matching the built-in Quit item and the Dock.
-/// While a dialog's text field has focus (`typing`), the Edit commands that [`field_input`] sends to
+/// While a dialog's text field has focus (`field`), the Edit commands that [`field_input`] sends to
 /// the field stay enabled too; document actions stay blocked. The revision differs per state so craft applies the change.
-fn modal_rules(typing: bool) -> ModalRules {
-    let edit = EDIT_ITEMS.into_iter().flatten().map(|(id, ..)| id).filter(|id| typing && field_input(id).is_some());
-    ModalRules::default().in_dialogs(std::iter::once("ui.quit").chain(edit)).with_revision(u64::from(typing))
+fn modal_rules(field: bool) -> ModalRules {
+    let edit = EDIT_ITEMS.into_iter().flatten().map(|(id, ..)| id).filter(|id| field && field_input(id).is_some());
+    ModalRules::default().in_dialogs(std::iter::once("ui.quit").chain(edit)).with_revision(u64::from(field))
 }
 
 /// What a focused text field gets for an Edit menu command.
@@ -123,7 +136,9 @@ enum FieldInput {
     Paste,
 }
 
-/// The field input for an Edit menu command, by command id so it does not depend on the item's shortcut.
+/// The field input for an Edit menu command, by command id so it does not depend on the item's shortcut. Undo and Redo
+/// are the fixed ⌘Z and ⇧⌘Z: egui's text edit undoes on those keys only, and craft's keymap never fires a text-editing
+/// chord while a field has the keys (`TypingRule::fires`), so rebinding ⌘Z for Undo does not reach the field.
 fn field_input(id: &str) -> Option<FieldInput> {
     let tap = |mods, key| FieldInput::Key(KeyEquivalent::Tap(Chord::new(mods, key)));
     Some(match id {
@@ -138,11 +153,29 @@ fn field_input(id: &str) -> Option<FieldInput> {
     })
 }
 
-/// Whether a text field has the keys in the window that has them. egui keeps focus per viewport and the menu is
-/// updated in the root one, where a field focused in a document window does not show.
+/// What an Edit menu command does: goes to the focused text field, or runs by id in the app.
+#[derive(Debug, PartialEq)]
+enum Route {
+    Field(FieldInput),
+    Command,
+}
+
+/// Where Edit menu command `id` goes. In a real field ([`in_field`]) it is the field's; with the page focused, or
+/// nothing, it is the engine's command, so a rebound shortcut cannot change what the item does.
+fn route(field: bool, id: &str) -> Route {
+    match field.then(|| field_input(id)).flatten() {
+        Some(input) => Route::Field(input),
+        None => Route::Command,
+    }
+}
+
+/// Whether a real text field has the keys in the window that has them. egui keeps focus per viewport and the menu is
+/// updated in the root one, where a field focused in a document window does not show; the page, which the framework
+/// counts as a text editor, is told apart by [`WordApp::page_has_keys`].
 #[cfg(target_os = "macos")]
-fn typing(ctx: &egui::Context) -> bool {
-    WindowHost::of(ctx).typing()
+fn field_focused(ctx: &egui::Context, app: &WordApp) -> bool {
+    let host = WindowHost::of(ctx);
+    in_field(host.typing(), app.page_has_keys(host.key_window()))
 }
 
 /// Sends `input` to the window that has the keys, as craft's menu driver sends key equivalents and ⌘V.
@@ -160,11 +193,12 @@ fn send_to_field(ctx: &egui::Context, input: FieldInput) {
 #[cfg(target_os = "macos")]
 pub(super) fn install(ctx: &egui::Context, app: &WordApp) -> Option<NativeMenu> {
     let keymap = craft::ui::runtime::commands::keymap(ctx);
-    let enabled = edit_enabled_mask(app, typing(ctx));
+    let field = field_focused(ctx, app);
+    let enabled = edit_enabled_mask(app, field);
     let chords = edit_chords(keymap.as_deref());
     let mut menu = craft::menu::mac::install(ctx, &layout_in(lang(app), enabled, &chords).bar);
     if let Some(menu) = &mut menu {
-        menu.set_modal_rules(modal_rules(typing(ctx)));
+        menu.set_modal_rules(modal_rules(field));
     } else {
         log::warn!("the WordCraft application menu could not be installed");
     }
@@ -173,13 +207,13 @@ pub(super) fn install(ctx: &egui::Context, app: &WordApp) -> Option<NativeMenu> 
 
 #[cfg(target_os = "macos")]
 pub(super) fn update(menu: &mut NativeMenu, app: &mut WordApp, ctx: &egui::Context) {
-    let typing = typing(ctx);
-    menu.set_modal_rules(modal_rules(typing));
-    let gate = |app: &mut WordApp| Gate::default().modal(app.dialog_host_mut().shows_modal()).text_editing(typing);
+    let field = field_focused(ctx, app);
+    menu.set_modal_rules(modal_rules(field));
+    let gate = |app: &mut WordApp| Gate::default().modal(app.dialog_host_mut().shows_modal()).text_editing(field);
     menu.set_gate(gate(app));
     for command in menu.take_clicks(ctx) {
-        // Editing commands act on the focused text field, whatever shortcut the item shows.
-        if typing && let Some(input) = field_input(&command.id) {
+        // Editing commands act on a focused text field, whatever shortcut the item shows; with the page focused they run by id.
+        if let Route::Field(input) = route(field, &command.id) {
             send_to_field(ctx, input);
             continue;
         }
@@ -189,7 +223,7 @@ pub(super) fn update(menu: &mut NativeMenu, app: &mut WordApp, ctx: &egui::Conte
     }
     menu.set_gate(gate(app));
     let lang = lang(app);
-    let enabled = edit_enabled_mask(app, typing);
+    let enabled = edit_enabled_mask(app, field);
     let keymap = craft::ui::runtime::commands::keymap(ctx);
     let chords = edit_chords(keymap.as_deref());
     for clash in menu.sync_with(&(lang.code(), enabled, chords), || layout_in(lang, enabled, &chords)) {
@@ -340,6 +374,33 @@ mod tests {
         assert_eq!(field_input("edit.paste"), Some(FieldInput::Paste));
         assert_eq!(field_input("text.delete"), Some(FieldInput::Key(KeyEquivalent::Tap(Chord::new(Mods::NONE, Key::Delete)))));
         assert_eq!(field_input("file.save"), None);
+    }
+
+    /// The document page is a text editor to the framework, so `typing` is true on it, but it is not a field: Edit commands
+    /// run by id (also with Undo's ⌘Z rebound, where a fixed ⌘Z would reach nothing), and Cut and Copy follow the selection.
+    #[test]
+    fn page_focus_is_not_a_text_field() {
+        assert!(in_field(true, false), "a dialog's input is a field");
+        assert!(!in_field(true, true), "the page is not");
+        assert!(!in_field(false, false));
+
+        let field = in_field(true, true);
+        for id in ["edit.undo", "edit.redo", "edit.cut", "edit.copy", "edit.paste", "text.delete", "select.all"] {
+            assert_eq!(route(field, id), Route::Command, "{id} runs by id with the page focused");
+        }
+        assert_eq!(route(true, "edit.undo"), Route::Field(FieldInput::Key(KeyEquivalent::Tap(Chord::new(Mods::CMD, Key::Z)))));
+        assert_eq!(route(true, "file.save"), Route::Command);
+
+        // Nothing selected: Cut and Copy are off, Undo is on; a real field leaves all on.
+        let no_selection = |id: &str| id != "edit.cut" && id != "edit.copy";
+        let mask = enabled_mask(field, no_selection);
+        let on = |mask: u8, id: &str| {
+            let bit = EDIT_ITEMS.into_iter().flatten().position(|(item, ..)| item == id).unwrap();
+            mask & (1 << bit) != 0
+        };
+        assert!(!on(mask, "edit.cut") && !on(mask, "edit.copy"), "Cut and Copy need a selection on the page");
+        assert!(on(mask, "edit.undo"));
+        assert_eq!(enabled_mask(in_field(true, false), no_selection), ALL_EDIT_ENABLED);
     }
 
     /// Edit › Cut and Copy follow selection state and dispatch clicks to `WordApp::run` (#7712).

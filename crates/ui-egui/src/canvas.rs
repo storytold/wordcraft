@@ -111,6 +111,9 @@ pub struct CanvasState {
     /// `want_focus` started on). Kept until a real run takes it, because a measuring run moves no focus
     /// (`focus::request` is `false` there).
     pub(crate) focus_pending: bool,
+    /// Whether the page had the keyboard when the window's last pass ended: another window's menu reads it, since egui's
+    /// focus is per viewport ([`WordApp::page_has_keys`]).
+    pub(crate) page_has_keys: bool,
     /// The page asks for the keyboard between this pass and the next ([`CanvasState::focus_page_after_pass`]): always
     /// (no ids), or only while focus is still on one of the ids.
     focus_after_pass: Option<Vec<egui::Id>>,
@@ -440,6 +443,7 @@ impl Default for CanvasState {
             reading: ReadingState::default(),
             shown: ShownPages::default(),
             focus_pending: true,
+            page_has_keys: false,
             focus_after_pass: None,
             settled_pages: Vec::new(),
             resident_pictures: 0,
