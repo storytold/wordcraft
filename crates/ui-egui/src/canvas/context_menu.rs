@@ -49,8 +49,29 @@ pub(crate) fn issue_heading(issue: &serde_json::Value) -> String {
 /// opens nothing new and keeps an open menu up. The open state is `CanvasState::context_menu_open`
 /// and its point `CanvasState::context_menu_at`: the framework keeps an anchor only for a context
 /// opening, and this menu opens by the app's one ask.
+/// Index of this pass's secondary release event, used to tell post-paint dismissal which event
+/// opened or moved the menu so an earlier outside release cannot close it (#10132 review).
+fn touch_index(ctx: &egui::Context) -> Option<usize> {
+    ctx.input(|i| {
+        i.events.iter().enumerate().rev().find_map(|(idx, event)| match event {
+            egui::Event::PointerButton {
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                ..
+            } => Some(idx),
+            _ => None,
+        })
+    })
+}
+
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Option<ContextAsk>) {
     let mut open = app.canvas.context_menu_open;
+    // A pointer ask opens or moves the menu at this pass's secondary release. Remember that
+    // event's index so dismissal compares against it, not an earlier release in the same batch
+    // (#10132 review). A keyboard ask (AtCaret) has no release to touch.
+    if matches!(ask, Some(ContextAsk::AtPointer(_))) {
+        app.canvas.context_menu_touch = touch_index(ui.ctx());
+    }
     match ask {
         Some(ContextAsk::AtCaret) => {
             context_suggestions(app);
@@ -105,7 +126,9 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         .anchor(anchor)
         .open(Bind::bound(&mut open));
 
-    if app.session.math.is_some() {
+    // Defense in depth: a stale editor from before entering Read Mode must never resurrect
+    // equation rows, which would write to the saved (wrong) equation (#10132 review).
+    if app.session.math.is_some() && !app.session.view.read_mode {
         let rows = super::equation_frame::equation_menu_rows(app);
         let pick = menu.pick(ui, &rows);
         if let Some(act) = pick.picked {

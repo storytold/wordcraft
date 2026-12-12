@@ -502,25 +502,34 @@ impl WordApp {
     /// is outside the menu family (rows and the companion toolbar included), clear the app state
     /// that would otherwise reopen the menu on the next pass.
     fn dismiss_context_menus_after_primary_release(&mut self, ctx: &egui::Context) {
-        let at = ctx.input(|i| {
-            i.events.iter().rev().find_map(|event| match event {
+        let Some((at, primary_idx)) = ctx.input(|i| {
+            i.events.iter().enumerate().rev().find_map(|(idx, event)| match event {
                 egui::Event::PointerButton {
                     pos,
                     button: egui::PointerButton::Primary,
                     pressed: false,
                     ..
-                } => Some(*pos),
+                } => Some((*pos, idx)),
                 _ => None,
             })
-        });
-        let Some(at) = at else { return };
+        }) else {
+            return;
+        };
         if self.row_menu_contains(ctx, at) {
+            return;
+        }
+        // A secondary release later in the same batch may have opened or moved the menu (the
+        // canvas fallback does that during paint). Dismissing on an earlier outside release
+        // would close a menu the user just opened and leave the selection moved (#10132 review).
+        // Only an outside release after the menu's own touch may close it.
+        if self.canvas.context_menu_touch.is_some_and(|touch| touch > primary_idx) {
             return;
         }
         let mut dismissed = false;
         if self.canvas.context_menu_open {
             self.canvas.context_menu_open = false;
             self.canvas.context_menu_at = None;
+            self.canvas.context_menu_touch = None;
             dismissed = true;
         }
         let nav_menu = self.window_id("nav_row_menu");
@@ -536,6 +545,9 @@ impl WordApp {
     /// Switch Windows) ends this window's drawing for the frame: the rest would be the other
     /// window's.
     pub(crate) fn window_ui(&mut self, ui: &mut egui::Ui) {
+        // The menu's touch belongs to this frame's event batch; indices are only comparable
+        // within one frame, so drop the previous one (#10132 review).
+        self.canvas.context_menu_touch = None;
         let window = self.windows.shown();
         let moved = |app: &WordApp| app.windows.shown() != window;
         let t0 = monotonic_ms();

@@ -4452,26 +4452,35 @@ fn read_mode_right_click_selects_the_clicked_text() {
         a,
     );
     steps(&mut h, 6);
+    // Pick two rendered text positions and click their exact screen points. Asserting each
+    // clicked `Pos` (not just "moved") is what makes this a regression test: it fails if the ask
+    // merely nudges the old caret forward (#10132 review). The points come from `layout.caret`
+    // of known text, not from `reading_pages`' hit testing; the placed page is used only to map
+    // page points to screen.
     let zoom = h.state().session.view.read_zoom.clamp(0.75, 1.5);
     let columns = h.state().canvas.shown.rect;
     let layout = h.state_mut().session.layout();
     let pages = super::reading::reading_pages(&layout, columns, zoom, 12.0, 0, false);
-    let placed = pages.first().expect("a reading page");
-    let inside = placed.rect.left_top() + egui::vec2(60.0, 60.0);
-    let outside = placed.rect.left_top() + egui::vec2(200.0, 60.0);
+    let first_word = Pos::body(0, 6); // "beta"
+    let second_word = Pos::body(0, 18); // "delta"
+    let click_at = |pos: &Pos| {
+        let c = layout.caret(pos).expect("clicked text has a caret");
+        let placed = pages.iter().find(|p| p.page == c.page).expect("clicked text is on a placed page");
+        placed.to_screen(wordcraft_geom::Point::new(f64::from(c.x), f64::from(c.top + c.height * 0.5)))
+    };
+    let inside = click_at(&first_word);
+    let outside = click_at(&second_word);
 
     h.state_mut().canvas.context_request = Some(ContextAsk::AtPointer(inside));
     steps(&mut h, 3);
     assert!(h.state().canvas.context_menu_open, "the first ask opens the menu");
-    let first = h.state().session.sel.focus.clone();
-    assert_ne!(first, Pos::body(0, 0), "a pointer ask in Read Mode selects the clicked text");
+    assert_eq!(h.state().session.sel.focus, first_word, "a pointer ask selects the exact clicked text");
 
     h.state_mut().canvas.context_menu_open = true;
     h.state_mut().canvas.context_request = Some(ContextAsk::AtPointer(outside));
     steps(&mut h, 3);
     assert!(h.state().canvas.context_menu_open, "the menu stays open");
-    let second = h.state().session.sel.focus.clone();
-    assert_ne!(second, first, "moving the open menu updates the selection to the new text");
+    assert_eq!(h.state().session.sel.focus, second_word, "moving the open menu selects the exact clicked text");
 }
 
 /// The shared pointer-selection helper must leave equation mode before it moves the caret,

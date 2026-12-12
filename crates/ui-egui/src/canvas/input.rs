@@ -327,6 +327,24 @@ impl CanvasTool for PageTextTool<'_> {
 /// A right click on the page, before its menu opens, so the menu acts on what was clicked: a table cell selection it
 /// misses drops; in an equation the caret goes there and the equation is edited (off it, an equation being edited is
 /// left); a picture, shape or text box under it is selected; otherwise a selection it lands in stays and the caret
+/// Whether a right-click point falls inside the current selection, using the same per-segment
+/// geometry the selection painter uses. A block selection's rectangles span text between its
+/// ends, so the segments must be checked separately (#10132 review).
+fn secondary_click_in_selection(app: &WordApp, layout: &DocLayout, page: usize, point: wordcraft_geom::Point) -> bool {
+    if app.session.sel.is_collapsed() {
+        return false;
+    }
+    let ranges: Vec<_> = app.session.column_segments()
+        .map(|segs| segs.to_vec())
+        .unwrap_or_else(|| {
+            let (from, to) = app.session.sel.ordered();
+            vec![(from, to)]
+        });
+    ranges.iter().any(|(from, to)| {
+        layout.selection_rects(&app.session.doc, from, to, page).into_iter().any(|(pi, r)| pi == page && r.contains(point))
+    })
+}
+
 /// goes there.
 /// Make the clicked text the selection when a context menu is (re)opened at `at`. The fallback that
 /// repositions an already-open menu has no `PageBody` (Read Mode has none at all), so the placed
@@ -361,6 +379,23 @@ pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages
             app.session.set_page_hint(page);
         }
     }
+    // Read Mode is selection-only: check the existing selection before any equation hit can
+    // collapse it, and never enter/edit an equation from the menu fallback (#10132 review).
+    // Entering Read Mode already cleared `session.math`; clear any stale editor defensively.
+    if app.session.view.read_mode {
+        if app.session.math.is_some() {
+            app.session.math = None;
+        }
+        if secondary_click_in_selection(app, layout, page, point) {
+            return;
+        }
+        if let Some((pos, _)) = layout.equation_hit(page, x, y, app.session.sel.focus.story) {
+            app.session.set_selection(wordcraft_engine::Selection::caret(pos));
+            app.session.set_page_hint(page);
+            return;
+        }
+        // Ordinary text falls through to `layout.hit`, so the menu acts on the clicked text.
+    }
     // An open equation keeps its own menu commands and its anchor. `equation.edit` resolves the
     // anchor from `session.math` before the caret, so leaving a different equation must happen
     // before the caret moves onto the clicked one (#10132 review). A click inside the same
@@ -375,9 +410,21 @@ pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages
             }
             if app.session.math.as_ref().is_some_and(|m| m.at != pos) {
                 let _ = app.run_keep_view("equation.exit", json!({}));
+                app.session.set_selection(wordcraft_engine::Selection::caret(pos));
+                let _ = app.run_keep_view("equation.edit", json!({"pos": serde_json::to_value(&inner).unwrap_or_default()}));
+            } else if app.session.math.is_some() {
+                // Same equation already being edited: move only the inner caret. Running
+                // `equation.edit` again allocates a fresh `MathEdit.session`, which the command
+                // wrapper treats as a replacement and interrupts a live IME preedit (#10132
+                // review). Changing `pos` in place keeps the session (#10132 review).
+                app.session.set_selection(wordcraft_engine::Selection::caret(pos));
+                if let Some(math) = app.session.math.as_mut() {
+                    math.pos = inner;
+                }
+            } else {
+                app.session.set_selection(wordcraft_engine::Selection::caret(pos));
+                let _ = app.run_keep_view("equation.edit", json!({"pos": serde_json::to_value(&inner).unwrap_or_default()}));
             }
-            app.session.set_selection(wordcraft_engine::Selection::caret(pos));
-            let _ = app.run("equation.edit", json!({"pos": serde_json::to_value(&inner).unwrap_or_default()}));
             return;
         }
         None if app.session.math.is_some() => {
@@ -390,21 +437,8 @@ pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages
     if app.session.math.is_some() {
         return;
     }
-    if !app.session.sel.is_collapsed() {
-        // A block selection's stream rectangles cover text between its ends, so clicking a
-        // character outside the selected columns must not be mistaken for a click inside it.
-        // Use the same per-segment geometry the selection painter uses (#10132 review).
-        let ranges: Vec<_> = app.session.column_segments()
-            .map(|segs| segs.to_vec())
-            .unwrap_or_else(|| {
-                let (from, to) = app.session.sel.ordered();
-                vec![(from, to)]
-            });
-        if ranges.iter().any(|(from, to)| {
-            layout.selection_rects(&app.session.doc, from, to, page).into_iter().any(|(pi, r)| pi == page && r.contains(point))
-        }) {
-            return;
-        }
+    if secondary_click_in_selection(app, layout, page, point) {
+        return;
     }
     if let Some(pos) = layout.hit(page, x, y, app.session.sel.focus.story) {
         app.session.set_selection(wordcraft_engine::Selection::caret(pos));
@@ -432,11 +466,11 @@ pub(crate) fn handle_secondary_selection(app: &mut WordApp, body: &PageBody<'_>,
     match layout.equation_hit(page, x, y, app.session.sel.focus.story) {
         Some((pos, inner)) => {
             app.session.set_selection(wordcraft_engine::Selection::caret(pos));
-            let _ = app.run("equation.edit", json!({"pos": serde_json::to_value(&inner).unwrap_or_default()}));
+            let _ = app.run_keep_view("equation.edit", json!({"pos": serde_json::to_value(&inner).unwrap_or_default()}));
             return;
         }
         None if app.session.math.is_some() => {
-            let _ = app.run("equation.exit", json!({}));
+            let _ = app.run_keep_view("equation.exit", json!({}));
         }
         None => {}
     }

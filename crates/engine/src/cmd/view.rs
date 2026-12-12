@@ -301,6 +301,10 @@ fn full_screen_available(_: &Session) -> Option<&'static str> {
 
 fn mode(s: &mut Session, m: ViewMode, read: bool) -> CmdResult {
     if read && !s.view.read_mode {
+        // Read Mode must not keep an equation editor alive: its menu would still offer equation
+        // commands anchored to the old equation, and `equation.display` resolves `session.math`
+        // before the caret, so the saved change would hit the wrong equation (#10132 review).
+        s.math = None;
         // Width, size and spacing reset on each entry. Page Color follows the saved preference.
         s.view.read_column_width = None;
         s.view.read_zoom = 1.0;
