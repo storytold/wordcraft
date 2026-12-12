@@ -1191,8 +1191,8 @@ fn check_concatenated_archives(bytes: &[u8], readable: bool, acc: &mut Acc) {
     }
 }
 
-/// Package loads of trailing slices one scan may perform: a bounded view and a whole-slice fallback for each
-/// of the two candidate splits. Further attempts are refused, never silently passed.
+/// Package loads of trailing slices one scan may perform: a whole-slice load for each candidate
+/// attempt across the two candidate splits. Further attempts are refused, never silently passed.
 const TRAILING_LOADS: usize = 4;
 
 /// Scan-wide accounting for central-record walks. Every walk of a directory is charged its declared record
@@ -1208,9 +1208,6 @@ struct FooterWalks {
     loads_left: usize,
     /// Package loads of a trailing slice performed so far in this scan.
     loads: usize,
-    /// Bounded views of a trailing slice built so far in this scan. Building a view copies the
-    /// slice, so it is part of the attempt the load allowance pays for, not a prelude to it.
-    views: usize,
     /// (directory start, record count) -> the footer position walked from and its outcome. A walk that
     /// found the directory consistent holds for any later footer, since a later footer only adds room.
     walked_footers: HashMap<(usize, u64), (usize, Footer)>,
@@ -1227,7 +1224,7 @@ impl FooterWalks {
             package_loss: "independent";
         }
 
-        Self { budget: entries.saturating_mul(4), spent: false, loads_left: TRAILING_LOADS, loads: 0, views: 0, walked_footers: HashMap::new() }
+        Self { budget: entries.saturating_mul(4), spent: false, loads_left: TRAILING_LOADS, loads: 0, walked_footers: HashMap::new() }
     }
 
     /// Spend `cost` units of the scan-wide budget; false (and `spent`) when it is exhausted.
@@ -1650,41 +1647,34 @@ fn zip64_directory_for_footer(bytes: &[u8], eocd: usize) -> Option<DirectoryView
     Some(DirectoryView { start: cd_off, count, zip64: true, footer_consistent: true })
 }
 
-/// Load the trailing slice of a split. A footer proven to be the archive's own (its directory, every local
-/// extent and its comment are verified) is read through a view that ends at that footer with an empty comment,
-/// so a record copied into the comment cannot compete with it. Without that proof, or when that view does not
-/// certify, the slice is read whole; either load certifying is enough.
+/// Load the trailing slice of a split. The slice is read whole: no shortened
+/// view is built, so a record copied into the trailing archive's declared
+/// comment can never be made to disappear. When that comment itself holds an
+/// EOCD signature start, the real footer cannot be told apart from the copy,
+/// so certification is withheld and the caller reports the candidate boundary
+/// unresolved rather than guessing which record owns the comment.
 fn standalone_trailing(bytes: &[u8], footer: usize, limits: crate::Limits, walks: &mut FooterWalks) -> Option<bool> {
     observation_contract! {
         rules: "-";
         collections: "-";
-        scope: "one copy of the proven trailing archive, bounded by the input, with a zeroed comment length";
-        loss: "an unverified footer, a directory larger than the entry budget, an exhausted walk budget, or a proven-footer view that does not certify";
-        fallback: "the ordinary whole-slice loader decides whether the slice qualifies and can certify it; this happens on budget refusal, on unsuccessful footer verification, and when the proven-footer view does not certify, so certification is either view certifying and is withheld only when both withhold";
+        scope: "one whole-slice load of the trailing archive, charged to the scan's shared load allowance";
+        loss: "a trailing comment holding an EOCD signature start, a directory larger than the entry budget, or an exhausted load allowance";
+        fallback: "withhold certification; the caller reports the candidate boundary unresolved";
         package_loss: "independent";
     }
 
-    let comment = u16_at(bytes, footer + 20).unwrap_or(0);
-    let proven = comment != 0
-        && directory_at(bytes, footer).is_some_and(|(_, count)| usize::try_from(count).is_ok_and(|count| walks.charge(count)))
-        && matches!(verify_footer(bytes, footer, limits.entries), Footer::Verified(_));
-    if !proven {
-        return walks.load_trailing(bytes, footer, limits);
-    }
-    // Reserve the load before allocating the view: the copy is part of the attempt the allowance
-    // pays for, so a refused charge must not already have built it.
-    if !walks.charge_load() {
+    if eocd_start_in(bytes, footer + 22, bytes.len()) {
         return None;
     }
-    let mut view = bytes.get(..footer + 22)?.to_vec();
-    walks.views += 1;
-    view.get_mut(footer + 20..footer + 22)?.fill(0);
-    // Shortening moves find_eocd's scan window, so the bounded view is not a strict superset of what the whole
-    // slice accepts: a view that does not certify defers to the whole-slice load.
-    match standalone_opc(&view, footer, limits) {
-        Some(true) => Some(true),
-        _ => walks.load_trailing(bytes, footer, limits),
-    }
+    walks.load_trailing(bytes, footer, limits)
+}
+
+/// Whether `[start, end)` holds the start of a 22-byte EOCD record: its
+/// signature, with the whole record in bounds. The span a trailing archive's
+/// comment can cover is bounded by the 16-bit comment length, so this scan is
+/// bounded too.
+fn eocd_start_in(bytes: &[u8], start: usize, end: usize) -> bool {
+    (start..end).any(|at| at + 22 <= bytes.len() && u32_at(bytes, at) == Some(0x0605_4B50))
 }
 
 /// Isolated loading reuses the normal entry, decompression and XML budgets. `None` when the slice is not a

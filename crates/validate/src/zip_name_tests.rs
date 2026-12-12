@@ -210,32 +210,6 @@ mod trailing_budget {
         assert!(concatenated(&report), "{report:?}");
         assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
     }
-    /// A proven footer is read through a bounded view, and building that view is part of the
-    /// attempt the load allowance pays for: once the allowance is spent, a further proven
-    /// candidate is refused before any view is built or load performed.
-    #[test]
-    fn proven_footer_views_stop_when_the_load_allowance_is_spent() {
-        // Loads but certifies nothing: the package relationships part carries trailing text,
-        // so each attempt spends the bounded-view load and then the whole-slice load.
-        let mut doc = Doc::minimal();
-        doc.set("_rels/.rels", [crate::resolution_tests::common::package_rels_xml(), b"trailing text".to_vec()].concat());
-        let bad = doc.build();
-        let trailing = with_comment(bad.clone(), b"note");
-        let footer = bad.len() - 22;
-        let limits = Limits::default();
-        let mut walks = FooterWalks::new(limits.entries);
-        for _ in 0..TRAILING_LOADS / 2 {
-            assert_eq!(standalone_trailing(&trailing, footer, limits, &mut walks), Some(false));
-        }
-        assert_eq!(walks.loads, TRAILING_LOADS);
-        assert_eq!(walks.views, TRAILING_LOADS / 2);
-        // The allowance is spent: the next proven candidate is refused outright.
-        assert_eq!(standalone_trailing(&trailing, footer, limits, &mut walks), None);
-        assert_eq!(walks.loads, TRAILING_LOADS, "a refused attempt performs no load");
-        assert_eq!(walks.views, TRAILING_LOADS / 2, "a refused attempt builds no view");
-        assert!(walks.spent);
-    }
-
     /// A chain of full-count footer copies in the trailing archive's comment: every copy's
     /// directory verifies, so each is a proven candidate, but the archive has no main and no
     /// candidate can certify. The shared allowance bounds the work; the boundary is reported
