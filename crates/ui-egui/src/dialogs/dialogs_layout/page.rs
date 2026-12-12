@@ -36,6 +36,9 @@ pub struct SizeForm {
     pub relative: bool,
     /// The size the dialog opened with.
     pub start: (f32, f32),
+    /// The width and height as the dialog's own controls left them. A field set through automation
+    /// differs from it until [`Self::settle`] applies it as a typed edit is applied.
+    settled: (f32, f32),
     /// What the crop leaves of the picture's original size: Reset's size. None for a shape, or a
     /// picture whose image can't be read.
     pub original: Option<(f32, f32)>,
@@ -48,11 +51,6 @@ pub struct SizeForm {
     /// The user's length unit, which only the app knows; read with the form.
     #[serde(skip)]
     lengths: Option<LengthUnits>,
-    /// Sides changed in this dialog, so OK sends only edited sides and leaves unchanged shares alone (#9845).
-    #[serde(skip)]
-    dirty_w: bool,
-    #[serde(skip)]
-    dirty_h: bool,
 }
 
 /// An object's picture, crop and shown size, bit for bit: what [`SizeForm::follow`] compares.
@@ -83,13 +81,12 @@ impl SizeForm {
             lock: matches!(o, InlineObject::Image { .. }),
             relative: original.is_some(),
             start: (w, h),
+            settled: (w, h),
             original,
             uncropped: full.map(|f| (f.w, f.h)),
             pixels: full.and_then(|f| f.pixels),
             seen: seen(&o, (w, h)),
             lengths: Some(crate::options::lengths(app.session.units())),
-            dirty_w: false,
-            dirty_h: false,
         })
     }
 
@@ -126,24 +123,20 @@ impl SizeForm {
     pub fn set_width(&mut self, w: f32) {
         if self.lock && self.width > 0.0 {
             (self.width, self.height) = fit_size(w, self.height * w / self.width, true);
-            self.dirty_w = true;
-            self.dirty_h = true;
         } else {
             self.width = fit_size(w, self.height, false).0;
-            self.dirty_w = true;
         }
+        self.settled = (self.width, self.height);
     }
 
     /// A new height; locked, the width follows (see [`Self::set_width`]).
     pub fn set_height(&mut self, h: f32) {
         if self.lock && self.height > 0.0 {
             (self.width, self.height) = fit_size(self.width * h / self.height, h, true);
-            self.dirty_w = true;
-            self.dirty_h = true;
         } else {
             self.height = fit_size(self.width, h, false).1;
-            self.dirty_h = true;
         }
+        self.settled = (self.width, self.height);
     }
 
     /// The width as a percentage of [`Self::base`].
@@ -161,18 +154,45 @@ impl SizeForm {
     pub fn reset(&mut self) {
         if let Some((w, h)) = self.original {
             (self.width, self.height) = fit_size(w, h, true);
-            self.dirty_w = true;
-            self.dirty_h = true;
+            self.settled = (self.width, self.height);
         }
+    }
+
+    /// Apply a width or height that was put in the field without the setters (automation sets a
+    /// field through the form's JSON) as a typed one is: within the limits, and with the other side
+    /// following in proportion while the aspect ratio is locked.
+    fn settle(&mut self) {
+        let (w, h) = (self.width, self.height);
+        let was = self.settled;
+        if (w, h) == was {
+            return;
+        }
+        (self.width, self.height) = was;
+        if w != was.0 {
+            self.set_width(w);
+        }
+        if h != was.1 {
+            self.set_height(h);
+        }
+        self.settled = (self.width, self.height);
+    }
+
+    /// Whether the width and the height differ from the size the dialog opened with: the sides OK
+    /// sends, so a side left alone keeps its share (#9845). Read from the values and not kept as
+    /// flags: a field set through automation counts (#9930), and a side typed back to what it
+    /// was does not (#9931).
+    fn edited(&self) -> (bool, bool) {
+        (self.width != self.start.0, self.height != self.start.1)
     }
 
     /// `picture.size` parameters: only the sides changed here.
     pub fn params(&self) -> Value {
+        let (width, height) = self.edited();
         let mut map = serde_json::Map::new();
-        if self.dirty_w {
+        if width {
             map.insert("width".into(), json!(self.width));
         }
-        if self.dirty_h {
+        if height {
             map.insert("height".into(), json!(self.height));
         }
         map.insert("lockAspect".into(), json!(false));
@@ -190,6 +210,7 @@ impl WordForm for SizeForm {
     }
 
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
+        self.settle();
         let lengths = self.lengths.unwrap_or_else(points);
         // A value already outside the range (a 1 px picture is 0.75 pt) is shown as it is; only a typed
         // change is applied.
@@ -232,10 +253,12 @@ impl WordForm for SizeForm {
     }
 
     fn commands(&self) -> Vec<(String, Value)> {
-        if !self.dirty_w && !self.dirty_h {
+        let mut form = self.clone();
+        form.settle();
+        if form.edited() == (false, false) {
             return Vec::new();
         }
-        vec![("picture.size".to_string(), self.params())]
+        vec![("picture.size".to_string(), form.params())]
     }
 }
 

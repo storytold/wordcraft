@@ -1,4 +1,4 @@
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
 use super::*;
@@ -136,6 +136,36 @@ fn symbol_dialog_uses_compact_tile_grids() {
     assert!(symbols.height() < 500.0, "symbols grid should be compact: {}", symbols.height());
     let recent = h.get_by_role_and_label(egui::accesskit::Role::ListBox, "Recently used symbols:").rect();
     assert!(recent.height() < 80.0, "recently used symbols row should be compact: {}", recent.height());
+}
+
+/// #7999: the Symbol dialog's recent symbols get an explicit tip naming the character and font.
+#[test]
+fn symbol_dialog_tiles_name_the_character() {
+    use egui::accesskit::Role;
+
+    let mut a = app();
+    remember_symbol(&mut a, "©", "DejaVu Sans");
+    let mut h = testing::harness(a);
+    crate::dialogs::open(h.state_mut(), "symbol", &json!({})).expect("symbol dialog opens");
+    h.run_steps(3);
+
+    let recent_at = {
+        let recent = h.get_by_role_and_label(Role::ListBox, "Recently used symbols:").rect();
+        h.query_all_by_label("©").find(|n| recent.contains(n.rect().center())).expect("the recent © tile").rect().center()
+    };
+    h.hover_at(recent_at);
+    h.run_steps(40);
+
+    assert!(h.query_by_label_contains("COPYRIGHT SIGN").is_some(), "the tip names the recent symbol");
+    let desc = {
+        let recent = h.get_by_role_and_label(Role::ListBox, "Recently used symbols:").rect();
+        let tile = h.query_all_by_label("©").find(|n| recent.contains(n.rect().center())).expect("the recent © tile");
+        tile.accesskit_node().description().map(|d| d.to_string()).unwrap_or_default()
+    };
+    assert!(
+        desc.contains("COPYRIGHT SIGN") && desc.contains("U+00A9") && desc.contains("DejaVu Sans"),
+        "the description names the character and font: {desc:?}"
+    );
 }
 
 fn h_recent(a: &mut WordApp) {
@@ -607,4 +637,44 @@ fn field_dialog_lists_the_document_information_fields() {
     assert_eq!(f.instruction(), r"REVNUM \* ROMAN");
     f.select("SUBJECT");
     assert_eq!(f.instruction(), "SUBJECT");
+}
+
+/// #10389: a style row under an expanded family in Drop Cap Options' font box (Inter › Medium)
+/// sets that face, not the family's regular one.
+#[test]
+fn drop_cap_font_box_style_row_sets_the_picked_face() {
+    let catalog = crate::test_harness::fixed_catalog();
+    let mut a = app();
+    a.font_catalog = Some(std::sync::Arc::clone(&catalog));
+    let mut h = testing::harness(a);
+    let id = crate::dialogs::open(h.state_mut(), "dropCap", &json!({})).expect("the dialog");
+    h.run_steps(3);
+    // The font box is greyed out until a position other than None is chosen.
+    h.get_by_label("Dropped").click();
+    h.run_steps(3);
+
+    crate::test_harness::pick_font_style(&mut h, "Font:", "Inter", "Medium");
+
+    let font = h.state().dialog_host.get_by_id::<FormHost<DropCapForm>>(id).map(|f| f.form().font.clone()).expect("the dialog is open");
+    crate::test_harness::assert_names_face(&catalog, &font, "Inter", "Medium");
+}
+
+/// #10389: a style row under an expanded family in the Symbol dialog's font box (Inter › Medium)
+/// shows and inserts from that face, not the family's regular one.
+#[test]
+fn symbol_font_box_style_row_sets_the_picked_face() {
+    use craft::ui::dialog::StackDialog;
+    let catalog = crate::test_harness::fixed_catalog();
+    let mut a = app();
+    a.font_catalog = Some(std::sync::Arc::clone(&catalog));
+    let mut h = testing::harness(a);
+    let id = crate::dialogs::open(h.state_mut(), "symbol", &json!({})).expect("symbol dialog opens");
+    h.run_steps(3);
+
+    crate::test_harness::pick_font_style(&mut h, "Font:", "Inter", "Medium");
+
+    let fields = h.state().dialog_host.get_by_id::<symbol::SymbolDialog>(id).and_then(|d| d.json_fields()).expect("the dialog is open");
+    // An empty font is (normal text): the text's own font is shown and inserted.
+    let font = ["font", "textFont"].iter().filter_map(|k| fields.get(*k).and_then(serde_json::Value::as_str)).find(|f| !f.is_empty());
+    crate::test_harness::assert_names_face(&catalog, font.unwrap_or_default(), "Inter", "Medium");
 }

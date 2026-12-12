@@ -103,6 +103,23 @@ impl Session {
         self.dirty = true;
     }
 
+    /// Current Find result ranges, refreshed after edits without moving the selection or
+    /// changing the document. Keep the original story even when the caret has moved elsewhere.
+    pub fn find_results(&mut self) -> &[(Pos, Pos)] {
+        if let Some((rev, story)) = self.find.results_revision
+            && rev != self.rev
+        {
+            let mut found = crate::cmd::edit::search(self, story).unwrap_or_default();
+            if let Some((a, b)) = &self.find.results_selection {
+                found.retain(|(x, y)| x >= a && y <= b);
+            }
+            self.find.current = self.find.current.min(found.len().saturating_sub(1));
+            self.find.results = found;
+            self.find.results_revision = Some((self.rev, story));
+        }
+        &self.find.results
+    }
+
     /// Reading Highlight ranges for the current document (searched again after edits); empty when it's off.
     pub fn find_highlights(&mut self) -> &[(Pos, Pos)] {
         if !self.find.highlight {
@@ -201,9 +218,10 @@ impl Session {
         self.region().format(self.units(), pt)
     }
 
-    /// A new blank document (the Normal template) on the region's paper: Letter in the US and
-    /// other Letter regions, A4 elsewhere (#838). Margins stay 2.54 cm (1") all round.
-    pub fn blank_document(&self) -> Document {
+    /// A built-in blank document on the region's paper: Letter in the US and other Letter
+    /// regions, A4 elsewhere (#838). Margins stay 2.54 cm (1") all round. New documents come
+    /// from [`Session::normal_document`], which starts here and applies the Normal template.
+    pub(crate) fn blank_document(&self) -> Document {
         blank_document(&self.region())
     }
 
@@ -348,7 +366,7 @@ impl Session {
 }
 
 /// A new blank document on `region`'s paper (see [`Session::blank_document`]).
-pub fn blank_document(region: &wordcraft_geom::Region) -> Document {
+pub(crate) fn blank_document(region: &wordcraft_geom::Region) -> Document {
     let mut d = Document::new();
     let (_, w, h) = region.paper();
     d.last_section.page_w = w;
