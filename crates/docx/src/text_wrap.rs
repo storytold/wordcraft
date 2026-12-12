@@ -2428,6 +2428,30 @@ fn is_block_element(ns: &mut NsScope, el: &El) -> bool {
     is_block_element_at_depth(ns, el, 0)
 }
 
+fn sdt_content_has_block(ns: &mut NsScope, container: &El, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    ns.push(container);
+    let has_blk = container.children.iter().any(|cn| match cn {
+        Node::El(b) if ns.mc_local_el(b) == Some("AlternateContent") => {
+            if let Some(branch) = select_mc_branch(ns, b) {
+                ns.push(b);
+                let found = sdt_content_has_block(ns, branch, depth + 2);
+                ns.pop();
+                found
+            } else {
+                false
+            }
+        }
+        Node::El(b) if matches!(ns.w_local_el(b), Some("customXml" | "smartTag" | "ins" | "moveTo")) => sdt_content_has_block(ns, b, depth + 1),
+        Node::El(b) => is_block_element_at_depth(ns, b, depth + 1),
+        _ => false,
+    });
+    ns.pop();
+    has_blk
+}
+
 fn is_block_element_at_depth(ns: &mut NsScope, el: &El, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return false;
@@ -2439,12 +2463,7 @@ fn is_block_element_at_depth(ns: &mut NsScope, el: &El, depth: usize) -> bool {
     let res = match ns.w_local(&el.name) {
         Some("p" | "tbl") => true,
         Some("sdt") => el.children.iter().any(|n| match n {
-            Node::El(c) if ns.w_local_el(c) == Some("sdtContent") => {
-                ns.push(c);
-                let has_blk = c.children.iter().any(|cn| matches!(cn, Node::El(b) if matches!(ns.w_local_el(b), Some("p" | "tbl" | "sdt"))));
-                ns.pop();
-                has_blk
-            }
+            Node::El(c) if ns.w_local_el(c) == Some("sdtContent") => sdt_content_has_block(ns, c, depth + 1),
             _ => false,
         }),
         _ => false,

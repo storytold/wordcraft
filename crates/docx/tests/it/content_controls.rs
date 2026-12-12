@@ -1277,3 +1277,29 @@ fn flat_opc_mc_branch_selection_matches_hoisted_namespace_scope() {
         wordcraft_docx::read_xml(build_flat("", r#" xmlns:w14='urn:bad"quote'"#).as_bytes()).expect("quoted override Flat OPC must open");
     assert_eq!(d_quoted_override.plain_text(StoryRef::Body), "PreChoice", "unhoisted part-level override must not shadow package alias");
 }
+
+/// A wrapped `w:sdt` in a table cell whose `w:sdtContent` holds a paragraph inside the selected
+/// `mc:AlternateContent` branch is classified as a block SDT and lifted to cell level, while an
+/// SDT whose selected branch holds only runs stays inline inside its paragraph.
+#[test]
+fn wrapped_sdt_with_mc_alternate_content_classifies_block_vs_inline_from_selected_branch() {
+    let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:future="urn:future-word""#;
+
+    // 1. Block SDT: selected mc:Fallback contains `<w:p>` inside a table cell.
+    let block_sdt = format!(
+        r#"<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t {mc}><w:sdt><w:sdtPr><w:alias w:val="CellBlock"/></w:sdtPr><w:sdtContent><mc:AlternateContent><mc:Choice Requires="future"><w:r><w:t>Future</w:t></w:r></mc:Choice><mc:Fallback><w:p><w:r><w:t>Cell fallback para</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:sdtContent></w:sdt></w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#
+    );
+    let d_blk = read(&package(&block_sdt)).expect("table cell with MC block SDT must open");
+    let tbl_blk = d_blk.body[0].as_table().expect("table");
+    let blk_paras: Vec<_> = tbl_blk.rows[0].cells[0].blocks.iter().map(|b| b.as_para().expect("para").plain_text()).collect();
+    assert_eq!(blk_paras, vec!["Cell fallback para"]);
+
+    // 2. Inline SDT: selected mc:Choice (`w14`) contains only `<w:r>`, surrounded by text in the same paragraph.
+    let inline_sdt = format!(
+        r#"<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t {mc}>Before <w:sdt><w:sdtPr><w:alias w:val="CellInline"/></w:sdtPr><w:sdtContent><mc:AlternateContent><mc:Choice Requires="w14"><w:r><w:t>inline</w:t></w:r></mc:Choice><mc:Fallback><w:p><w:r><w:t>Unused block</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:sdtContent></w:sdt> after</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#
+    );
+    let d_inl = read(&package(&inline_sdt)).expect("table cell with MC inline SDT must open");
+    let tbl_inl = d_inl.body[0].as_table().expect("table");
+    let inl_paras: Vec<_> = tbl_inl.rows[0].cells[0].blocks.iter().map(|b| b.as_para().expect("para").plain_text()).collect();
+    assert_eq!(inl_paras, vec!["Before inline after"]);
+}
