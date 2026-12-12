@@ -68,6 +68,25 @@ fn a_tracked_cut_with_a_line_break_still_pastes_as_a_move() {
     assert_eq!(moved, 2, "the cut and the paste are the two ends of one move: {:?}", s.doc.revisions);
 }
 
+#[test]
+fn a_tracked_cut_of_two_paragraphs_pasted_as_one_with_a_line_break_is_not_a_move() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "text.insert", json!({"text": "one"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "text.insert", json!({"text": "two"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "text.insert", json!({"text": "three"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 1, "off": 3}}));
+    run(&mut s, "edit.cut", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    // The same characters, but one paragraph with a manual line break.
+    let mut frag = s.clipboard.clone().unwrap();
+    frag.blocks = wordcraft_doc::edit::Fragment::from_text(&s.clipboard_text.replace('\n', "\u{B}")).blocks;
+    crate::cmd::paste::insert_as_is(&mut s, frag).unwrap();
+    assert!(s.doc.revisions.iter().all(|r| r.move_name.is_none()), "{:?}", s.doc.revisions);
+}
+
 /// The lines of a comment, after saving as .docx and opening again.
 fn saved_comment_lines(s: &Session, id: u32) -> Vec<String> {
     let bytes = crate::io::save_bytes("c.docx", &s.doc).unwrap();

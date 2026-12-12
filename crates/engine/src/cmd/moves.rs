@@ -26,8 +26,19 @@ pub struct PendingMove {
 /// The text of a fragment as a move compares it: the characters as stored and a manual line break
 /// told from a paragraph mark. Not the clipboard text, which reads symbol-font characters by their
 /// font, and Merge Formatting changes the font before the paste is taken for a move (#3383).
+/// Built a paragraph at a time, since the stored manual break is the same `\n` that joins paragraphs.
 fn move_key(f: &Fragment) -> String {
-    f.plain_text().replace(wordcraft_doc::para::LINE_BREAK, "\u{B}")
+    let d = f.to_document();
+    let mut key = String::new();
+    for st in std::iter::once(StoryRef::Body).chain(d.parts.keys().map(|k| StoryRef::Part(*k))) {
+        for path in d.para_paths(st) {
+            if let Some(p) = d.para(st, &path) {
+                key.push_str(&p.plain_text().replace(wordcraft_doc::para::LINE_BREAK, "\u{B}"));
+                key.push('\n');
+            }
+        }
+    }
+    key
 }
 
 /// Whether cut text is big enough to be moved rather than deleted and inserted, as Word does: a
