@@ -288,6 +288,8 @@ pub struct CanvasState {
     /// The paired browser paste arrived and was dropped in the same frame as Mod+Shift+V, before
     /// `run_fired` runs in the next frame.
     pub(crate) paste_event_consumed_same_frame: bool,
+    /// Mod+Shift+V was pressed in this frame, before `run_fired` runs in the next frame (#8547).
+    pub(crate) mod_shift_v_pressed: bool,
     /// Index, within the current frame's `input.events`, of the secondary release that opened or
     /// moved the row context menu. Post-paint dismissal compares it with the outside primary
     /// release so an earlier click in the same batch cannot close a menu opened later (#10132
@@ -534,6 +536,7 @@ impl Default for CanvasState {
             paste_wait_since: None,
             paste_event_follows_chord: cfg!(target_arch = "wasm32"),
             paste_event_consumed_same_frame: false,
+            mod_shift_v_pressed: false,
             context_menu_touch: None,
             secondary_press_origin: None,
             secondary_press_release_base: None,

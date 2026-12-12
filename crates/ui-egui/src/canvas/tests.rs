@@ -858,6 +858,67 @@ fn double_clicking_a_word_with_the_format_painter_paints_it() {
     assert!(s.painter.is_none(), "the painter is used up");
 }
 
+/// #1455: a multi-click with no matching unit drag (Shift+double-click, Shift+triple-click: the
+/// press with Shift starts none) completes in `handle_completed_click`'s `select.word` /
+/// `select.paragraph` fallbacks, which paint with the armed Format Painter and use it up too.
+#[test]
+fn shift_multi_click_with_the_format_painter_paints_the_word_or_paragraph() {
+    use egui::{Event, Modifiers, PointerButton};
+    for (clicks, whole_paragraph) in [(2, false), (3, true)] {
+        let text = "Bold source then target words";
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("text.insert", json!({"text": text})).unwrap();
+        a.run("view.commentsPane", json!({"value": false})).unwrap();
+        a.run("select.text", json!({"text": "Bold"})).unwrap();
+        a.run("format.bold", json!({})).unwrap();
+        a.run("edit.formatPainter", json!({})).unwrap();
+        let brush = a.session.painter.clone();
+        // The caret is where the Shift clicks land, so they extend nothing.
+        a.session.set_selection(wordcraft_engine::Selection::caret(Pos::body(0, "Bold source then ".len() + 2)));
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        for _ in 0..6 {
+            h.app_frame();
+        }
+        let word_off = "Bold source then ".len() + 2;
+        let c = h.state_mut().session.layout().caret(&Pos::body(0, word_off)).expect("caret");
+        let at = page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).expect("on screen");
+        let shift = Modifiers::SHIFT;
+        h.event(Event::PointerMoved(at));
+        h.event(Event::ModifiersChanged(shift));
+        h.app_frame();
+        for click in 1..=clicks {
+            if click == clicks {
+                // The earlier clicks paint (and spend) the one-use brush; arm it again so only the
+                // click that completes the multi-click is under test.
+                h.state_mut().session.painter = brush.clone();
+                assert!(h.state().session.painter.is_some());
+            }
+            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: shift });
+            h.app_frame();
+            assert!(h.state().canvas.unit_drag.is_none(), "Shift starts no unit drag, click {click}");
+            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: shift });
+            h.app_frame();
+        }
+        h.event(Event::ModifiersChanged(Modifiers::NONE));
+        for _ in 0..3 {
+            h.app_frame();
+        }
+        let s = &h.state().session;
+        let para = s.doc.para_at(&Pos::body(0, 0)).expect("paragraph");
+        let bold = |off: usize| para.props_of_char(off).bold == Some(true);
+        assert!(bold("Bold source then t".len()), "{clicks} clicks: the clicked word is painted");
+        assert_eq!(bold("Bold source ".len()), whole_paragraph, "{clicks} clicks: other words are painted only with the paragraph");
+        assert!(s.painter.is_none(), "{clicks} clicks: the painter is used up");
+    }
+}
+
 /// #6290: in a footnote or an endnote, a double-click selects the word and a triple-click the
 /// paragraph, as in the body, whether the caret was in the note or in the body; it stays in the
 /// note instead of going back to the body.
