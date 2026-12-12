@@ -1709,6 +1709,64 @@ fn every_cut_entry_point_publishes_to_the_clipboard() {
     assert!(via_key.iter().any(|t| t.contains("My unsaved novel")), "key event Cut: {via_key:?} body={:?}", body_text(h.state()));
 }
 
+/// #7832: cutting a picture (`Event::Cut` / Ctrl+X) and pasting it (`Event::PasteImage` or
+/// empty `Event::Paste` / Ctrl+V) moves the picture to the new caret location.
+#[test]
+fn cut_and_paste_image_via_platform_events() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut h = crate::test_harness::builder_with(spec)
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_eframe(|_| WordApp::new(Session::new(wordcraft_doc::Document::from_text("First\nSecond")), Default::default()));
+    for _ in 0..6 {
+        h.step();
+    }
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("caret.set", json!({"pos": wordcraft_doc::Pos::body(0, 5)})).unwrap();
+    let data = wordcraft_engine::cmd::insert::base64_encode(&png_bytes([200, 30, 30, 255]));
+    h.state_mut().run("insert.picture", json!({"data": data})).unwrap();
+    h.step();
+    assert_eq!(object_count(h.state_mut()), 1);
+    assert!(crate::objects::selected(h.state()).is_some(), "inserted picture is selected");
+
+    // Cut via platform Cut event (Ctrl+X).
+    h.event(egui::Event::Cut);
+    h.step();
+    h.step();
+    assert_eq!(object_count(h.state_mut()), 0, "Cut removed the picture");
+    assert!(h.state().clipboard_published, "Cut published the picture to the system clipboard");
+
+    // Move caret to the second paragraph and paste via PasteImage (what egui-winit sends on Windows for Ctrl+V).
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    h.step();
+    let img = std::sync::Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::RED));
+    h.event(egui::Event::PasteImage(img));
+    h.step();
+    h.step();
+    assert_eq!(object_count(h.state_mut()), 1, "PasteImage pasted the cut picture back");
+    let end_para = &h.state().session.doc.body[1].as_para().unwrap();
+    assert_eq!(end_para.objects.len(), 1, "picture landed in the second paragraph");
+
+    // Floating picture: select it, Event::Cut + empty Event::Paste (when clipboard holds only non-text formats).
+    h.state_mut().run("arrange.wrap", json!({"wrap": "square"})).unwrap();
+    let (obj_pos, _) = wordcraft_engine::cmd::objects::selected(&h.state().session).unwrap();
+    let obj_end = wordcraft_doc::Pos { off: obj_pos.off + wordcraft_doc::para::OBJ.len_utf8(), ..obj_pos.clone() };
+    h.state_mut().run("select.range", json!({"anchor": obj_pos, "focus": obj_end})).unwrap();
+    h.step();
+    h.event(egui::Event::Cut);
+    h.step();
+    h.step();
+    assert_eq!(object_count(h.state_mut()), 0, "Cut removed the floating picture");
+    h.state_mut().run("caret.set", json!({"pos": wordcraft_doc::Pos::body(0, 0)})).unwrap();
+    h.step();
+    h.event(egui::Event::Paste(String::new()));
+    h.step();
+    h.step();
+    assert_eq!(object_count(h.state_mut()), 1, "empty Event::Paste pasted the floating picture back");
+    assert_eq!(h.state().session.doc.body[0].as_para().unwrap().objects.len(), 1, "floating picture landed in the first paragraph");
+}
+
 /// A fresh scratch folder for one test.
 fn scratch(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("wordcraft-ui-{name}-{}", std::process::id()));
