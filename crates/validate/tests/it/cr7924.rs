@@ -768,3 +768,171 @@ fn a_content_type_declaration_without_its_key_does_not_certify_a_second_archive(
     let plain = validate_bytes(&Doc::minimal().build());
     assert_eq!(alone_default.verdict, plain.verdict, "{alone_default:?}");
 }
+
+/// A one-member stored archive (`x` holding `y`) whose records declare absolute
+/// offsets, as a record embedded in another archive's bytes: the local record at
+/// `at`, the central record and footer right after it, the footer declaring
+/// `comment` bytes of comment. Only the 101 record bytes are returned; the
+/// declared comment is whatever follows them in the host.
+fn embedded_archive(at: usize, comment: u16) -> Vec<u8> {
+    let crc = raw_zip::crc32(b"y");
+    let mut blob = Vec::new();
+    blob.extend(0x0403_4B50u32.to_le_bytes());
+    for value in [20u16, 0, 0, 0, 0] {
+        blob.extend(value.to_le_bytes());
+    }
+    blob.extend(crc.to_le_bytes());
+    blob.extend(1u32.to_le_bytes());
+    blob.extend(1u32.to_le_bytes());
+    blob.extend(1u16.to_le_bytes());
+    blob.extend(0u16.to_le_bytes());
+    blob.push(b'x');
+    blob.push(b'y');
+    blob.extend(0x0201_4B50u32.to_le_bytes());
+    for value in [20u16, 20, 0, 0, 0, 0] {
+        blob.extend(value.to_le_bytes());
+    }
+    blob.extend(crc.to_le_bytes());
+    blob.extend(1u32.to_le_bytes());
+    blob.extend(1u32.to_le_bytes());
+    for value in [1u16, 0, 0, 0, 0] {
+        blob.extend(value.to_le_bytes());
+    }
+    blob.extend(0u32.to_le_bytes());
+    blob.extend((at as u32).to_le_bytes());
+    blob.push(b'x');
+    blob.extend(0x0605_4B50u32.to_le_bytes());
+    blob.extend([0u8; 4]);
+    blob.extend(1u16.to_le_bytes());
+    blob.extend(1u16.to_le_bytes());
+    blob.extend(47u32.to_le_bytes());
+    blob.extend(((at + 32) as u32).to_le_bytes());
+    blob.extend(comment.to_le_bytes());
+    assert_eq!(blob.len(), 101);
+    blob
+}
+
+/// A complete archive whose first entry's local extra field embeds a one-member
+/// archive whose declared comment runs one byte past the end of the archive
+/// itself, covering the archive's real footer. Returns (archive, the embedded
+/// local record's offset).
+fn archive_with_embedded_in_extra() -> (Vec<u8>, usize) {
+    let plain = Doc::minimal().build();
+    let name_len = u16::from_le_bytes(plain[26..28].try_into().unwrap()) as usize;
+    let ins = 30 + name_len;
+    let embedded_at = ins + 4;
+    let build = |comment: u16| {
+        let mut extra = Vec::new();
+        extra.extend(0xcafeu16.to_le_bytes());
+        extra.extend(101u16.to_le_bytes());
+        extra.extend(embedded_archive(embedded_at, comment));
+        let mut out = Vec::with_capacity(plain.len() + extra.len());
+        out.extend(&plain[..ins]);
+        out.extend(&extra);
+        out.extend(&plain[ins..]);
+        // The first entry's local extra field grew by the inserted bytes.
+        let grown = u16::from_le_bytes(out[28..30].try_into().unwrap()) + extra.len() as u16;
+        out[28..30].copy_from_slice(&grown.to_le_bytes());
+        // Every later local header and the directory moved by the insertion.
+        let footer = out.len() - 22;
+        let start = u32::from_le_bytes(out[footer + 16..footer + 20].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(out[footer + 10..footer + 12].try_into().unwrap()) as usize;
+        let mut at = start + extra.len();
+        for _ in 0..count {
+            let offset = u32::from_le_bytes(out[at + 42..at + 46].try_into().unwrap());
+            if offset != 0 {
+                out[at + 42..at + 46].copy_from_slice(&(offset + extra.len() as u32).to_le_bytes());
+            }
+            let lengths = u16::from_le_bytes(out[at + 28..at + 30].try_into().unwrap()) as usize
+                + u16::from_le_bytes(out[at + 30..at + 32].try_into().unwrap()) as usize
+                + u16::from_le_bytes(out[at + 32..at + 34].try_into().unwrap()) as usize;
+            at += 46 + lengths;
+        }
+        out[footer + 16..footer + 20].copy_from_slice(&((start + extra.len()) as u32).to_le_bytes());
+        out
+    };
+    let probe = build(0);
+    let comment = u16::try_from(probe.len() + 1 - (embedded_at + 101)).unwrap();
+    let out = build(comment);
+    assert_eq!(out.len(), probe.len());
+    (out, embedded_at)
+}
+
+/// A complete archive whose stored `word/embeddings/blob.bin` part holds the
+/// same embedded archive in its data. Returns (archive, the embedded local
+/// record's offset).
+fn archive_with_embedded_in_part(clear: bool) -> (Vec<u8>, usize) {
+    let build = |comment: u16| {
+        let mut doc = Doc::minimal();
+        doc.set("[Content_Types].xml", content_types_xml(&[("bin", "application/octet-stream")], &[]));
+        // The blob is the last entry; its data starts after every earlier
+        // entry's local record and its own local header.
+        let name = "word/embeddings/blob.bin";
+        let mut data_at = 30 + name.len();
+        for (entry, body) in &doc.entries {
+            data_at += 30 + entry.len() + body.len();
+        }
+        let mut blob = embedded_archive(data_at, comment);
+        if clear {
+            // The one-byte control, applied before the archive is written so
+            // the stored checksums of the part cover the cleared bytes.
+            blob[0] = 0;
+        }
+        doc.set(name, blob);
+        (shaped(doc, Shape::default()), data_at)
+    };
+    let (probe, at) = build(0);
+    let comment = u16::try_from(probe.len() + 1 - (at + 101)).unwrap();
+    let (out, _) = build(comment);
+    assert_eq!(out.len(), probe.len());
+    (out, at)
+}
+
+/// An embedded archive is a record inside an enclosing entry: its footer is
+/// prefix-anchored, but the enclosing archive's verified layout contains it,
+/// so its declared comment cannot own the enclosing archive's real footer.
+/// Two copies of the host are a concatenation at the real boundary, however
+/// the embedded record is carried.
+#[test]
+fn an_embedded_archive_cannot_claim_the_enclosing_footer_as_its_comment() {
+    let ordinary = Doc::minimal().build();
+    for (label, (host, embedded_at), cleared) in [
+        ("extra field", archive_with_embedded_in_extra(), None),
+        ("embedded part", archive_with_embedded_in_part(false), Some(archive_with_embedded_in_part(true).0)),
+    ] {
+        let alone = validate_bytes(&host);
+        assert_eq!(alone.verdict, Verdict::Pass, "{label}: {alone:?}");
+        assert!(!concatenated(&alone), "{label}: {alone:?}");
+        assert!(!noted(&alone), "{label}: {alone:?}");
+        let doubled = pair(&host, &host);
+        assert!(concatenated(&doubled), "{label}: {doubled:?}");
+        assert_eq!(doubled.verdict, Verdict::Fail, "{label}: {doubled:?}");
+        assert!(
+            doubled.findings.iter().any(|f| f.rule == "PKG-CONCATENATED" && f.message.contains(&host.len().to_string())),
+            "{label}: the finding must name the real boundary {}: {doubled:?}",
+            host.len()
+        );
+        // A clean archive after the host is a concatenation at the same boundary.
+        let mixed = pair(&host, &ordinary);
+        assert!(concatenated(&mixed), "{label}: {mixed:?}");
+        assert_eq!(mixed.verdict, Verdict::Fail, "{label}: {mixed:?}");
+        // One-byte control: clearing the embedded local signature removes the
+        // claim; the doubled host is still a concatenation, the host alone
+        // still passes. (For the stored-part embedding the cleared host is
+        // rebuilt with the byte cleared before writing, so the stored
+        // checksums of the part still match its data.)
+        let cleared = match cleared {
+            Some(cleared) => cleared,
+            None => {
+                let mut cleared = host.clone();
+                cleared[embedded_at] = 0;
+                cleared
+            }
+        };
+        let alone = validate_bytes(&cleared);
+        assert_eq!(alone.verdict, Verdict::Pass, "{label} control: {alone:?}");
+        let doubled = pair(&cleared, &cleared);
+        assert!(concatenated(&doubled), "{label} control: {doubled:?}");
+        assert_eq!(doubled.verdict, Verdict::Fail, "{label} control: {doubled:?}");
+    }
+}
