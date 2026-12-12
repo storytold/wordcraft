@@ -120,6 +120,65 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn switching_to_and_from_simplified_chinese_refreshes_the_ui_face() {
+        use craft::font_manager::craft_font_catalog::{Source, read_faces};
+        use craft::i18n::Han;
+        use craft::ui::fonts::{FontCandidates, on_demand_registered};
+
+        // Use a Han character outside the embedded catalog subsets, including Japanese.
+        let han_sample = "㐀";
+        let hans = Lang::from_pref("zh-hans");
+        if hans == Lang::EN {
+            return;
+        }
+        let has_pingfang_sc = SystemCandidates
+            .files("Hani", Some(Han::Simplified))
+            .iter()
+            .any(|path| read_faces(path, Source::System).iter().any(|face| face.postscript_name.as_deref() == Some("PingFangSC-Regular")));
+        if !has_pingfang_sc {
+            return;
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = WordApp::new(crate::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let fonts = ui_fonts_with_optional_faces(Lang::EN, &[]);
+        if [Lang::EN, hans].into_iter().any(|lang| {
+            missing_glyphs(&ui_fonts(lang).stack(), &FontRef::proportional(), [Sample::new(lang.code(), "Hans", han_sample)], false).is_empty()
+        }) {
+            // Production reinstalls the embedded faces on a language change.
+            return;
+        }
+        craft::ui::shell::embed::install(&ctx, crate::test_harness::install_spec(), &fonts).unwrap();
+        app.run("ui.language", serde_json::json!({ "value": "en" })).unwrap();
+        crate::test_harness::pass(&ctx, &mut app, egui::RawInput::default());
+
+        let painted_face = || {
+            for _ in 0..6 {
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.label(han_sample);
+                })
+                .drop_without_applying_deltas();
+            }
+            let list = on_demand_registered(&ctx);
+            let name = ctx.fonts_mut(|fonts| fonts.characters(&egui::FontFamily::Proportional).get(&'㐀')?.first().cloned())?;
+            let (_, path, index) = list.iter().find(|(registered, ..)| registered == &name)?;
+            read_faces(path, Source::System).into_iter().find(|face| face.index == *index)?.postscript_name
+        };
+
+        let original_face = painted_face().expect("the English UI loads a system fallback for Han text");
+        app.run("ui.language", serde_json::json!({ "value": "zh-hans" })).unwrap();
+        crate::test_harness::pass(&ctx, &mut app, egui::RawInput::default());
+        assert_eq!(painted_face().as_deref(), Some("PingFangSC-Regular"));
+
+        app.run("ui.language", serde_json::json!({ "value": "en" })).unwrap();
+        craft::ui::shell::embed::before_input(&ctx, |out| app.frame_input(out));
+        // Even if the OS locale also prefers SC, English must resolve its own fallback again.
+        assert!(on_demand_registered(&ctx).is_empty(), "the Simplified Chinese fallback was retained across the switch");
+        assert_eq!(painted_face().as_deref(), Some(original_face.as_str()));
+    }
+
     /// A name in every script the app ships must draw in the window caption, comments and the
     /// recent list, which use the interface faces.
     #[test]

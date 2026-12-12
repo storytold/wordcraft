@@ -295,6 +295,13 @@ impl WordApp {
         let lang = i18n::Lang::from_pref(&self.ui.language);
         i18n::apply_language(lang);
         if self.host.lang() != lang.craft_lang() {
+            #[cfg(target_os = "macos")]
+            if let Some(ctx) = &self.ctx
+                && (lang.code() == "zh-hans" || i18n::catalogs().code(self.host.lang()) == "zh-hans")
+            {
+                // Drop the previous regional fallback and choose Han forms for the new UI language.
+                fonts::ui_fonts(lang).install(ctx);
+            }
             self.host = std::sync::Arc::new(self.host.with_lang(lang.craft_lang()));
         }
         let commands: CommandInput = self.command_input();
