@@ -4844,6 +4844,30 @@ fn kept_headings_measure_the_next_paragraph_through_the_cache() {
     assert_eq!(starts(&l), starts(&proofed));
 }
 
+/// The same, with a space before the paragraph after the heading: the space before moves the
+/// paragraph only when a Top-and-Bottom object is in the way, so the look-ahead layout is the
+/// one the flow places, and the paragraph is laid out once.
+#[test]
+fn kept_headings_measure_the_next_paragraph_with_space_before_through_the_cache() {
+    let mut d = Document::new();
+    let kept = ParaProps { keep_next: Some(true), ..Default::default() };
+    let before = ParaProps { space_before: Some(6.0), ..Default::default() };
+    for i in 0..40 {
+        let mut heading = wordcraft_doc::Paragraph::with_text(&format!("Heading {i}"), Default::default());
+        heading.props = kept.clone();
+        d.body.push(wordcraft_doc::para_block(heading));
+        let body = format!("Body text {i} under its heading, long enough to wrap onto a second line in the column. ").repeat(3);
+        let mut body = wordcraft_doc::Paragraph::with_text(&body, Default::default());
+        body.props = before.clone();
+        d.body.push(wordcraft_doc::para_block(body));
+    }
+    let mut c = LayoutCache::new();
+    let l = layout(&d, &mut c, &LayoutOptions::default());
+    assert!(l.pages.len() > 2, "{}", l.pages.len());
+    assert_eq!(c.len(), d.body.len(), "one layout per paragraph");
+    assert_eq!(c.misses, d.body.len() as u64, "each paragraph laid out once");
+}
+
 /// Autofit measures every cell at an unbounded width; the cache keeps what it measured, not
 /// those layouts, so a long table holds one layout per cell paragraph. Laying the document out
 /// again after an edit elsewhere measures nothing again.
