@@ -423,6 +423,9 @@ pub struct WordApp {
     pub(crate) fonts_frames: u8,
     /// Only a successfully published copy may reuse this window's private fragment.
     pub clipboard_published: bool,
+    /// Successful writes to the primary selection so far, from any window (#6473): a failed
+    /// write is retried only while no newer one has been published since.
+    pub(crate) primary_published: u64,
     pub printing: printing::State,
     print_feedback_seen: Option<printing::Feedback>,
     /// Which job message is current: bumped when a job starts and whenever the message changes,

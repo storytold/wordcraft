@@ -230,8 +230,8 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
         }
     };
     app.clipboard_published = offer_or_copy_text(ctx, &items, s("text"));
-    if let Some(set) = &app.services.set_primary_text {
-        let _ = set(s("text"));
+    if app.services.set_primary_text.as_ref().is_some_and(|set| set(s("text"))) {
+        app.primary_published += 1;
     }
 }
 
@@ -250,10 +250,14 @@ pub(crate) struct SharedSelection {
     /// The column block's line pieces: a stream and a column selection with the same corners
     /// hold different text, and `select.column` doesn't bump `rev`.
     pub column: Option<Vec<(wordcraft_doc::Pos, wordcraft_doc::Pos)>>,
-    /// Writes of this selection that failed in a row; `0` once it is published or skipped.
+    /// Writes of this selection that failed in a row; `0` once it is published, skipped, or
+    /// superseded by a newer publication.
     pub failures: u32,
     /// The [`monotonic_ms`] reading from which a failed write is tried again.
     pub retry_at: f64,
+    /// [`WordApp::primary_published`] when this record was made: once it has moved on, a newer
+    /// selection (from any window) holds the primary selection and a failed write isn't retried.
+    pub published: u64,
 }
 
 impl SharedSelection {
@@ -289,9 +293,16 @@ fn share_selection_at(app: &mut WordApp, ctx: &egui::Context, now: f64) {
         column: app.session.column_segments().map(<[_]>::to_vec),
         failures: 0,
         retry_at: 0.0,
+        published: app.primary_published,
     };
-    if let Some(last) = app.shared_selection.as_ref().filter(|s| s.same(&current)) {
+    if let Some(last) = app.shared_selection.as_mut().filter(|s| s.same(&current)) {
         if last.failures == 0 {
+            return;
+        }
+        // A newer selection has been published since: retrying would replace it with this
+        // older one. Keep the record, so this selection isn't taken for a fresh one either.
+        if last.published != app.primary_published {
+            last.failures = 0;
             return;
         }
         if now < last.retry_at {
@@ -302,13 +313,18 @@ fn share_selection_at(app: &mut WordApp, ctx: &egui::Context, now: f64) {
     }
     let text = app.session.selected_text();
     // Empty and oversized selections are recorded as skipped, so they aren't read every frame.
-    if !text.is_empty() && text.len() <= MAX_PASTE_BYTES && !set(&text) {
+    let publish = !text.is_empty() && text.len() <= MAX_PASTE_BYTES;
+    if publish && !set(&text) {
         current.failures = current.failures.saturating_add(1);
         let wait = (PRIMARY_RETRY_MS * 2f64.powi(i32::try_from(current.failures - 1).unwrap_or(i32::MAX))).min(PRIMARY_RETRY_MAX_MS);
         current.retry_at = now + wait;
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait / 1000.0));
     } else {
         current.failures = 0;
+        if publish {
+            app.primary_published += 1;
+            current.published = app.primary_published;
+        }
     }
     app.shared_selection = Some(current);
 }
@@ -651,6 +667,52 @@ mod tests {
         assert!(a.shared_selection.as_ref().is_some_and(|s| s.failures == 0));
         share_selection_at(&mut a, &ctx, later + 10.0 * PRIMARY_RETRY_MAX_MS);
         assert_eq!(primary.borrow().len(), 3, "published selections aren't written again");
+    }
+
+    /// #6473: a failed write isn't retried once a newer selection (here another window's) has
+    /// been published, as that would replace the newer one with the older; the older selection
+    /// stays recorded, so it isn't published as a fresh one either. Retries nothing has
+    /// superseded are kept, though another window's write failed meanwhile.
+    #[test]
+    fn failed_primary_write_is_not_retried_over_a_newer_publication() {
+        let (mut a, primary, ok) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+        let first = a.windows.shown();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        ok.set(false);
+        share_selection_at(&mut a, &ctx, 1_000.0);
+        assert_eq!(primary.borrow().as_slice(), ["happy"]);
+
+        // The second window's write fails too: the first window's retry isn't superseded.
+        a.run("file.new", json!({})).unwrap();
+        let second = a.windows.shown();
+        a.run("document.setText", json!({"text": "other"})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        share_selection_at(&mut a, &ctx, 1_100.0);
+        assert_eq!(primary.borrow().len(), 2);
+        assert!(a.enter_window(first));
+        share_selection_at(&mut a, &ctx, 1_000.0 + PRIMARY_RETRY_MS);
+        assert_eq!(primary.borrow().last().map(String::as_str), Some("happy"), "an unsuperseded retry is kept");
+        assert_eq!(primary.borrow().len(), 3);
+
+        // The second window publishes; the first one's pending retry is then dropped.
+        ok.set(true);
+        assert!(a.enter_window(second));
+        share_selection_at(&mut a, &ctx, 1_200.0 + PRIMARY_RETRY_MS);
+        assert_eq!(primary.borrow().last().map(String::as_str), Some("other"));
+        assert_eq!(primary.borrow().len(), 4);
+        assert!(a.enter_window(first));
+        let later = 1_000.0 + 10.0 * PRIMARY_RETRY_MAX_MS;
+        share_selection_at(&mut a, &ctx, later);
+        assert_eq!(primary.borrow().len(), 4, "the older selection didn't replace the newer one");
+        share_selection_at(&mut a, &ctx, later + PRIMARY_RETRY_MAX_MS);
+        assert_eq!(primary.borrow().len(), 4, "the superseded selection isn't taken for a fresh one");
+
+        // A new selection in the first window is still published.
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 11}})).unwrap();
+        share_selection_at(&mut a, &ctx, later + 2.0 * PRIMARY_RETRY_MAX_MS);
+        assert_eq!(primary.borrow().last().map(String::as_str), Some("world"));
     }
 
     /// Which flavours each paste command sends: HTML formatting for Paste and Merge Formatting,
