@@ -1052,7 +1052,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         if let Some(err) = &e.decode_error {
             match err {
                 DecodeError::Malformed(msg) => {
-                    report_malformed(pkg, &e.name, msg, &mut malformed);
+                    report_malformed(pkg, &e.name, msg, &mut malformed, acc.limits.findings_per_rule);
                 }
                 DecodeError::Unsupported(enc) => {
                     acc.note(format!("{} declares the unsupported encoding {enc}; its checks were skipped", e.name));
@@ -1086,7 +1086,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             }
         }
         if let Some(err) = &scanned.malformed {
-            report_malformed(pkg, &e.name, err, &mut malformed);
+            report_malformed(pkg, &e.name, err, &mut malformed, acc.limits.findings_per_rule);
         }
         for prefix in &scanned.unknown_prefixes {
             acc.add(&XML_UNDECLARED_PREFIX, Some(e.name.clone()), format!("the namespace prefix `{prefix}` used in {} is not declared", e.name));
@@ -1698,8 +1698,13 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
 /// Hold an `XML-MALFORMED` finding, graded by whether the malformed part is main, reachable, or
 /// unused, for the severity-ordered flush at the end of the XML pass: the three grades share one
 /// rule id and therefore one per-rule budget, so direct emission in entry order would let an
-/// unused part's Warning spend the budget ahead of the main part's Corrupt.
-fn report_malformed(pkg: &Package, name: &str, err: &str, pending: &mut Vec<PendingMalformed>) {
+/// unused part's Warning spend the budget ahead of the main part's Corrupt. Retention per
+/// grade is bounded at `cap + 1` held findings, where `cap` is the per-rule budget: the flush
+/// spends the shared budget in severity order, so of one grade only the first `cap` findings
+/// in scan order can ever be recorded and one more proves the budget overflowed. Holding the
+/// rest until the flush would only cost memory, and pruning them here cannot change what the
+/// flush records or whether it reports the overflow.
+fn report_malformed(pkg: &Package, name: &str, err: &str, pending: &mut Vec<PendingMalformed>, cap: usize) {
     observation_contract! {
         rules: "XML-MALFORMED";
         collections: "field.reachable*1,type.Vec*1";
@@ -1722,6 +1727,9 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, pending: &mut Vec<Pend
     } else {
         MalformedGrade::Unused
     };
+    if pending.iter().filter(|held| held.grade.severity() == grade.severity()).count() > cap {
+        return;
+    }
     pending.push(PendingMalformed { grade, name: name.to_string(), message: format!("{name} is not well-formed XML: {err}") });
 }
 
