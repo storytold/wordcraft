@@ -106,11 +106,21 @@ pub(super) fn heading_style_level(p: &Paragraph) -> Option<u8> {
 fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
     let o = f.has('o').then(|| f.arg('o').and_then(level_range).unwrap_or((1, 9)));
     let max = o.map(|r| r.1).unwrap_or(9);
-    let styles: Vec<(String, u8)> = f
+    // `\t` names a built-in style as the user's Word shows it (`Kop 5` for `heading 5`), and
+    // Word's id for such a style is that name without its spaces (`Kop5`). That spaceless match
+    // applies only to a name no style has as its name or id.
+    let styles: Vec<(String, u8, bool)> = f
         .arg('t')
         .map(|t| {
             let parts: Vec<&str> = t.split([',', ';']).map(str::trim).collect();
-            parts.chunks(2).filter_map(|c| Some((c.first()?.to_string(), c.get(1)?.parse::<u8>().ok()?.clamp(1, 9)))).collect()
+            parts
+                .chunks(2)
+                .filter_map(|c| {
+                    let name = c.first()?.to_string();
+                    let is_spaceless = s.doc.styles.find(&name).is_none();
+                    Some((name, c.get(1)?.parse::<u8>().ok()?.clamp(1, 9), is_spaceless))
+                })
+                .collect()
         })
         .unwrap_or_default();
     let tc = f.has('f').then(|| f.arg('f').unwrap_or("").to_ascii_uppercase());
@@ -144,8 +154,17 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
             continue;
         }
         let lead = p.text.bytes().take_while(|b| *b == 0x0C).count();
-        let by_style =
-            styles.iter().find(|(n, _)| s.doc.styles.get(style).is_some_and(|st| st.name.eq_ignore_ascii_case(n)) || n == style).map(|(_, l)| *l);
+        let by_style = styles
+            .iter()
+            .find(|(n, _, is_spaceless)| {
+                n == style
+                    || if *is_spaceless {
+                        n.split_whitespace().collect::<String>().eq_ignore_ascii_case(style)
+                    } else {
+                        s.doc.styles.get(style).is_some_and(|st| st.name.eq_ignore_ascii_case(n))
+                    }
+            })
+            .map(|(_, l, _)| *l);
         // `Some(9)` direct outline level is body text: "Do Not Show in Table of Contents".
         let by_outline = f.has('u').then_some(p.props.outline_level).flatten().filter(|l| *l < 9).map(|l| l + 1).filter(|l| *l <= max);
         let hidden = f.has('u') && p.props.outline_level == Some(9);
