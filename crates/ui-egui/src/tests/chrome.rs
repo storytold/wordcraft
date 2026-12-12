@@ -662,6 +662,43 @@ fn the_print_pages_of_two_windows_decide_separately() {
     assert_eq!(a.printing.message, failure);
 }
 
+#[test]
+fn typing_in_print_pages_selects_the_range_and_clearing_it_prints_all() {
+    use egui::accesskit::Role;
+
+    let rec = Recorder::new(Reply::Fail("no paper")).without_choosing();
+    let mut a = app();
+    a.services.print = Some(rec.spool());
+    a.run("text.insert", json!({"text": "first\u{c}second\u{c}third"})).unwrap();
+    a.run("file.print", json!({})).unwrap();
+    let mut h = harness(a);
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    for (text, mode, message) in
+        [("1,3", "custom", "2 of 3 pages will print"), ("4", "custom", "page 4 doesn't exist"), ("", "all", "3 of 3 pages will print")]
+    {
+        h.get_by_role_and_label(Role::TextInput, "Pages").click();
+        h.run_steps(1);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run_steps(1);
+        if text.is_empty() {
+            h.key_press(egui::Key::Backspace);
+        } else {
+            h.get_by_role_and_label(Role::TextInput, "Pages").type_text(text);
+        }
+        h.run_steps(3);
+        assert_eq!(h.state().print.settings.range, mode);
+        assert_eq!(h.state().print.settings.pages, text);
+        assert!(h.query_all_by_label_contains(message).next().is_some(), "{message}");
+        if text == "4" {
+            crate::print_page::print_requested(h.state_mut(), &ctx);
+            assert_eq!(rec.sent_count(), 0, "an invalid range never reaches the spooler");
+        }
+    }
+    crate::print_page::print_requested(h.state_mut(), &ctx);
+    assert_eq!(rec.sent_count(), 1);
+}
+
 /// Return on the Print page prints, as in Word, where ⌘P opens on Print as the default
 /// button; the document isn't typed into.
 #[test]
