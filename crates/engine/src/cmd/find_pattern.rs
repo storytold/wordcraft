@@ -6,7 +6,8 @@
 //!
 //! The search reads a story as text with a paragraph mark (`\r`, [`PARA_MARK`]) between
 //! paragraphs when the pattern can match one, so `^p` finds paragraph ends; a paragraph that ends
-//! a section ends with [`SECT_MARK`] instead (`^b`).
+//! a section ends with [`SECT_MARK`] instead (`^b`). Regular expressions use a newline between
+//! sibling paragraphs and search each section separately.
 
 use regex::escape;
 
@@ -144,7 +145,7 @@ pub fn compile(query: &str, o: &Opts) -> Result<Compiled, String> {
         return Err(format!("the Find what text is longer than {MAX_PATTERN} characters"));
     }
     let (pat, spans) = if o.regex {
-        (query.to_string(), false)
+        (query.to_string(), true)
     } else if o.literal {
         (escape(query), false)
     } else if o.wildcards {
