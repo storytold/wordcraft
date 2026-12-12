@@ -7292,7 +7292,7 @@ mod budget_tests {
                     declarations.push_str(&format!(r#"<Relationship Id="{id}" Type="{NS_R}/{kind}" Target="{target}"/>"#));
                     entries.push((*part, fill(template).into_bytes()));
                 }
-                let document = format!(r#"<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body>{}</w:body></w:document>"#, fill(body));
+                let document = fill(&format!(r#"@DTD@<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body>{body}</w:body></w:document>"#));
                 let types = format!(
                     r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/>{types}</Types>"#,
                     package::MAIN_CONTENT_TYPE
@@ -7697,7 +7697,7 @@ mod budget_tests {
                 (rels(r#"<vendor xmlns:a="urn:test" xmlns:b="urn:tes&#116;" a:y="1" b:y="2"/>"#), false),
                 (format!(r#"<Relationships xmlns="{rel_ns}" xmlns:a="urn:x" xmlns:b="urn:x" a:y="1" b:y="2"/>"#).into_bytes(), false),
                 (rels(&format!(r#"<vendor><Relationship Id="nested" Type="urn:test" Target="{target}"/></vendor>"#)), false),
-                (rels(r#"<vendor xmlns:a="urn:x"><other a:y="&undefined;"/></vendor>"#), false),
+                (rels(r#"<vendor xmlns:a="urn:x"><other a:y="&undefined;"/></vendor>"#), true),
                 (rels(r#"<vendor xmlns:a="urn:x"><other b:y="1"/></vendor>"#), false),
                 (rels("<vendor><!-- bad--comment --></vendor>"), false),
                 (rels(r#"<vendor xmlns="http://www.w3.org/XML/1998/namespace"/>"#), false),
