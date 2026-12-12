@@ -26,6 +26,10 @@ pub(crate) const MAX_PART: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL: u64 = 512 * 1024 * 1024;
 const MAX_DEPTH: usize = 256;
 const MAX_ATTRS: usize = 1024;
+/// Maximum elements in a single parsed XML story part (`craft_docx::xml::MAX_ELEMENTS`).
+const MAX_ELEMENTS: usize = 8_000_000;
+/// Maximum elements in a single Flat OPC `<pkg:part>` child (`craft_docx::flat::MAX_PART_ELEMENTS`).
+const MAX_FLAT_PART_ELEMENTS: usize = 2 + MAX_ELEMENTS;
 /// Maximum total attributes across a single parsed XML story part.
 ///
 /// In `craft-xml`, `Builder::event` counts every attribute retained on `Event::Start`: all
@@ -66,6 +70,7 @@ struct PackageLimits {
     max_added_nodes: usize,
     max_added_bytes: usize,
     max_attrs_total: usize,
+    max_part_elements: usize,
 }
 
 impl PackageLimits {
@@ -76,6 +81,7 @@ impl PackageLimits {
         max_added_nodes: MAX_ADDED_NODES,
         max_added_bytes: MAX_ADDED_BYTES,
         max_attrs_total: MAX_ATTRS_TOTAL,
+        max_part_elements: MAX_FLAT_PART_ELEMENTS,
     };
 }
 
@@ -843,6 +849,7 @@ struct FlatPartState {
     binary_trailing_eq: u64,
     got_data: bool,
     first_payload_active: bool,
+    first_xml_elements: usize,
     pending_span: Option<PendingFlatSpan>,
 }
 
@@ -889,6 +896,8 @@ struct FlatOpcPartSpan {
     part_hoist: FlatHoistFrame,
     xml_data_hoist: FlatHoistFrame,
     preserve_space: bool,
+    part_elements: usize,
+    orig_xml_elements: usize,
 }
 
 impl FlatOpcPartSpan {
@@ -1210,6 +1219,7 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
     let mut events = flat_opc_scan_options().events(src);
     let mut depth = 0usize;
     let mut part_entries = 0u64;
+    let mut cur_child_elements = 0usize;
     let mut ns = NsScope::default();
     let mut hoist_frames: Vec<FlatHoistFrame> = Vec::with_capacity(3);
     let mut pkg_tag_range: std::ops::Range<usize> = 0..0;
@@ -1227,10 +1237,23 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
             craft_xml::Event::Start { name, attrs } => {
                 depth += 1;
                 let span = events.span();
+                if depth == 2 {
+                    cur_child_elements = 1;
+                } else if depth > 2 {
+                    cur_child_elements = cur_child_elements.saturating_add(1);
+                }
+                if depth >= 2 && cur_child_elements > pkg_limits.max_part_elements {
+                    return None;
+                }
                 if depth <= 3 {
                     ns.push_attrs(&attrs);
                     let raw_tag = src.get(span.start..span.end).unwrap_or_default();
                     hoist_frames.push(FlatHoistFrame::from_raw_start_tag(raw_tag));
+                } else if let Some(p) = cur_part.as_mut()
+                    && p.first_payload_active
+                    && p.xml_data_start.is_some()
+                {
+                    p.first_xml_elements = p.first_xml_elements.saturating_add(1);
                 }
                 match depth {
                     1 => {
@@ -1268,6 +1291,7 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                                 binary_trailing_eq: 0,
                                 got_data: false,
                                 first_payload_active: false,
+                                first_xml_elements: 0,
                                 pending_span: None,
                             });
                         }
@@ -1357,6 +1381,8 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                                         part_hoist: popped_hoist,
                                         xml_data_hoist,
                                         preserve_space,
+                                        part_elements: cur_child_elements,
+                                        orig_xml_elements: p.first_xml_elements,
                                     }));
                                 }
                                 PendingFlatSpan::Binary { range } => {
@@ -1425,7 +1451,14 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
                 if budget.exhausted {
                     return None;
                 }
-                if !ctx.changed || !is_tree_ns_well_formed_in_scope_with_limit(&story_root, &outer_frames, pkg_limits.max_attrs_total) {
+                if !ctx.changed {
+                    continue;
+                }
+                let Some(new_xml_elements) = validate_tree_ns_in_scope(&story_root, &outer_frames, pkg_limits.max_attrs_total) else {
+                    continue;
+                };
+                let other_elements = part_span.part_elements.saturating_sub(part_span.orig_xml_elements);
+                if other_elements.saturating_add(new_xml_elements) > pkg_limits.max_part_elements {
                     continue;
                 }
                 let mut w = Writer::new();
@@ -2316,12 +2349,16 @@ fn is_tree_ns_well_formed(root: &El) -> bool {
 }
 
 fn is_tree_ns_well_formed_with_limit(root: &El, max_attrs_total: usize) -> bool {
-    is_tree_ns_well_formed_in_scope_with_limit(root, &[], max_attrs_total)
+    validate_tree_ns_in_scope(root, &[], max_attrs_total).is_some()
 }
 
-fn is_tree_ns_well_formed_in_scope_with_limit(root: &El, outer_frames: &[NsFrame], max_attrs_total: usize) -> bool {
-    fn check(el: &El, ns: &mut NsScope, depth: usize, total_attrs: &mut usize, max_attrs_total: usize) -> bool {
+fn validate_tree_ns_in_scope(root: &El, outer_frames: &[NsFrame], max_attrs_total: usize) -> Option<usize> {
+    fn check(el: &El, ns: &mut NsScope, depth: usize, total_attrs: &mut usize, total_elements: &mut usize, max_attrs_total: usize) -> bool {
         if depth > MAX_DEPTH || el.attrs.len() > MAX_ATTRS {
+            return false;
+        }
+        *total_elements = total_elements.saturating_add(1);
+        if *total_elements > MAX_ELEMENTS {
             return false;
         }
         *total_attrs = total_attrs.saturating_add(el.attrs.len());
@@ -2346,7 +2383,7 @@ fn is_tree_ns_well_formed_in_scope_with_limit(root: &El, outer_frames: &[NsFrame
             });
         let children_ok = attrs_ok
             && el.children.iter().all(|n| match n {
-                Node::El(c) => check(c, ns, depth + 1, total_attrs, max_attrs_total),
+                Node::El(c) => check(c, ns, depth + 1, total_attrs, total_elements, max_attrs_total),
                 _ => true,
             });
         ns.pop();
@@ -2354,11 +2391,12 @@ fn is_tree_ns_well_formed_in_scope_with_limit(root: &El, outer_frames: &[NsFrame
     }
     let hoisted = outer_hoisted_ns_count(root, outer_frames);
     if root.attrs.len().saturating_add(hoisted) > MAX_ATTRS {
-        return false;
+        return None;
     }
     let mut total_attrs = hoisted;
+    let mut total_elements = 0usize;
     let mut ns = NsScope { frames: outer_frames.to_vec(), preserve_space: vec![false; outer_frames.len()] };
-    check(root, &mut ns, 0, &mut total_attrs, max_attrs_total)
+    check(root, &mut ns, 0, &mut total_attrs, &mut total_elements, max_attrs_total).then_some(total_elements)
 }
 
 fn is_block_root(local: &str) -> bool {
@@ -3906,6 +3944,8 @@ mod tests {
             part_hoist: FlatHoistFrame::default(),
             xml_data_hoist: FlatHoistFrame::default(),
             preserve_space: false,
+            part_elements: 0,
+            orig_xml_elements: 0,
         };
         let s2 = FlatOpcPartSpan {
             key: "word/header1.xml".into(),
@@ -3915,6 +3955,8 @@ mod tests {
             part_hoist: FlatHoistFrame::default(),
             xml_data_hoist: FlatHoistFrame::default(),
             preserve_space: true,
+            part_elements: 0,
+            orig_xml_elements: 0,
         };
         let m1 = s1.materialize_scope(&pkg_ns);
         let m2 = s2.materialize_scope(&pkg_ns);
@@ -4450,5 +4492,30 @@ mod tests {
         let in_cap = String::from_utf8(normalize_flat_opc(build_flat(252).as_bytes()).expect("in-cap normalizes")).expect("utf8");
         assert!(in_cap.contains("Choice"), "alias inside 256-decl cap must select Choice: {in_cap}");
         assert!(!in_cap.contains("Fallback"), "unselected Fallback must not be emitted: {in_cap}");
+    }
+
+    #[test]
+    fn flat_opc_checks_enclosing_part_element_count_before_publishing() {
+        // Enclosing `<pkg:part>` has:
+        // - `<pkg:part>` (1) + `<pkg:xmlData>` (1)
+        // - wrapped story: document, body, p, r, t, tab (6)
+        // - ignored sibling subtree: ignored + 4 `<e/>` (5)
+        // Total original part elements = 13.
+        // Splitting `<w:t>a<w:tab/>b</w:t>` adds 3 elements (2 `<w:r>` + 1 `<w:t>`), totaling 16.
+        let flat = format!(
+            r#"<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}"><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData><w:document><w:body><w:p><w:r><w:t>a<w:tab/>b</w:t></w:r></w:p></w:body></w:document></pkg:xmlData><ignored><e/><e/><e/><e/></ignored></pkg:part></pkg:package>"#
+        );
+
+        assert!(
+            normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_part_elements: 13, ..PackageLimits::DEFAULT }).is_none(),
+            "must decline splicing when repaired part exceeds max_part_elements (16 > 13)"
+        );
+        assert!(
+            normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_part_elements: 15, ..PackageLimits::DEFAULT }).is_none(),
+            "must decline splicing one element below repaired total (16 > 15)"
+        );
+        let ok = normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_part_elements: 16, ..PackageLimits::DEFAULT })
+            .expect("must publish when repaired enclosing part fits exact element cap (16 <= 16)");
+        assert!(String::from_utf8(ok).expect("utf8").contains("<w:r><w:tab/></w:r>"));
     }
 }
