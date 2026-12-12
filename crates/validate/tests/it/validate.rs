@@ -1942,6 +1942,38 @@ fn num_dangling_definition_side() {
     assert_finding(&report, "NUM-DANGLING", Some("word/numbering.xml"));
 }
 
+/// No-root fallback: with no officeDocument relationship the package has no
+/// established root, so supporting parts are discovered by content type.
+/// The numbering part carries two disagreeing Overrides, one of them the
+/// numbering type. A conflicted declaration may still select the part, so
+/// type-based discovery must not conclude the part is absent and report the
+/// styles part's retained reference as missing the definition the part
+/// actually holds. (Declaration order matters on this surface: the recorded
+/// effective type is the last declaration, so the numbering type is
+/// declared first.)
+#[test]
+fn num_dangling_conflicting_numbering_type_is_not_absent_in_fallback() {
+    let mut d = Doc::minimal();
+    d.set("_rels/.rels", rels_xml(""));
+    d.set("[Content_Types].xml", content_types_xml(&[], &[("/word/numbering.xml", CT_NUMBERING), ("/word/numbering.xml", "application/xml")]));
+    d.set(
+        "word/numbering.xml",
+        format!(
+            r#"<?xml version="1.0"?><w:numbering xmlns:w="{W_NS}"><w:abstractNum w:abstractNumId="0"/><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+        ),
+    );
+    d.add_with_override(
+        "word/styles.xml",
+        CT_STYLES,
+        format!(
+            r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:styleId="ListPara"><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style></w:styles>"#
+        ),
+    );
+    let report = validate(&d);
+    assert!(!has(&report, "NUM-DANGLING"), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("unknown numbering selection")), "notes: {:?}", report.coverage_notes);
+}
+
 #[test]
 fn num_matched_does_not_fire() {
     let mut d = Doc::minimal();

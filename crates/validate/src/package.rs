@@ -91,9 +91,14 @@ pub(crate) struct Entry {
 #[derive(Default)]
 pub(crate) struct ContentTypes {
     overrides: HashMap<String, String>,
+    /// Every value declared by an Override for a part name, including conflicting
+    /// ones: a conflicted declaration may still carry a type a lookup asks for.
+    override_values: HashMap<String, Vec<String>>,
     /// Later declarations were not examined; absence and Default fallbacks are unestablished.
     pub incomplete: bool,
     defaults: HashMap<String, String>,
+    /// Every value declared by a Default for an extension, including conflicting ones.
+    default_values: HashMap<String, Vec<String>>,
     /// Extensions with more than one Default entry (lowercased).
     pub dup_defaults: BTreeSet<String>,
     /// Part names with more than one Override entry (lowercased, leading `/` stripped).
@@ -122,6 +127,29 @@ impl ContentTypes {
         }
         let ext = part.rsplit_once('.').map(|(_, e)| e)?;
         self.defaults.get(ext).map(String::as_str)
+    }
+
+    /// Whether `ct` is among the values declared for `part`'s selecting
+    /// declaration (its Override when one exists, else the Default for its
+    /// extension), even when those declarations conflict: a conflicted
+    /// candidate may still carry the requested type, so absence must not be
+    /// concluded from it.
+    pub fn could_be(&self, part: &str, ct: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.default_values*1,field.override_values*1";
+            scope: "declared content type candidates for one package part";
+            loss: "unexamined content-type declarations";
+            fallback: "withhold absence conclusions that require an established effective type";
+            package_loss: "independent";
+        }
+
+        let part = part.trim_start_matches('/').to_ascii_lowercase();
+        if let Some(values) = self.override_values.get(&part) {
+            return values.iter().any(|v| v == ct);
+        }
+        let Some(ext) = part.rsplit_once('.').map(|(_, e)| e) else { return false };
+        self.default_values.get(ext).is_some_and(|values| values.iter().any(|v| v == ct))
     }
 }
 
@@ -2094,7 +2122,7 @@ fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
 fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     observation_contract! {
         rules: "-";
-        collections: "field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.overrides*1";
+        collections: "field.default_values*1,field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.override_values*1,field.overrides*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2110,7 +2138,12 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     let Some(key) = key else { return };
     let Some(value) = attr_plain(e, b"ContentType") else { return };
     let key = key.trim_start_matches('/').to_ascii_lowercase();
-    let (map, dups) = if l == b"Override" { (&mut ct.overrides, &mut ct.dup_overrides) } else { (&mut ct.defaults, &mut ct.dup_defaults) };
+    let (map, dups, values) = if l == b"Override" {
+        (&mut ct.overrides, &mut ct.dup_overrides, &mut ct.override_values)
+    } else {
+        (&mut ct.defaults, &mut ct.dup_defaults, &mut ct.default_values)
+    };
+    values.entry(key.clone()).or_default().push(value.clone());
     if map.insert(key.clone(), value).is_some() {
         dups.insert(key);
     }
