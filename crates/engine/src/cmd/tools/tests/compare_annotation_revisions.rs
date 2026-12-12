@@ -3271,3 +3271,75 @@ fn compare_ruby_boundary_interleaved_bookmark_space_scale() {
     assert_eq!(plain_text_after_review_cmd(&unmatched_doc, "review.acceptAll"), "A B new");
     assert_eq!(plain_text_after_review_cmd(&unmatched_doc, "review.rejectAll"), "A B old");
 }
+
+/// #8137: when a matched Ruby guide emits an empty base from the revised side (while the original
+/// side had a whitespace-only base matched via adjacent whitespace), `RubyWsCtx` must track
+/// surviving whitespace from the emitted token so empty emitted bases do not clear the surrounding
+/// whitespace state (in both the forward `advance_a` pass and backward `surviving_after_a` pass).
+#[test]
+fn compare_ruby_empty_emitted_base_preserves_surviving_whitespace_state() {
+    let props = CharProps::default();
+    let push_text = |p: &mut Paragraph, s: &str| {
+        let at = p.len();
+        p.insert_text(at, s, &props).unwrap();
+    };
+    let push_obj = |p: &mut Paragraph, obj: InlineObject| {
+        let at = p.len();
+        p.insert_object(at, obj, &props).unwrap();
+    };
+    let tracked_runs = |doc: &Document| -> Vec<(String, bool, bool)> {
+        let p = doc.body[0].as_para().unwrap();
+        p.run_ranges()
+            .filter(|(_, c)| c.ins.is_some() || c.del.is_some())
+            .map(|(rng, c)| (p.text[rng].to_string(), c.ins.is_some(), c.del.is_some()))
+            .collect()
+    };
+
+    // Forward pass: "X " + Ruby(" ", r1) + Ruby("", r2) + " Y old"
+    //           vs  "X " + Ruby("",  r1) + Ruby("", r2) + "Y new"
+    let mut fwd_orig = Paragraph::new();
+    push_text(&mut fwd_orig, "X ");
+    push_obj(&mut fwd_orig, ruby_with_text(" ", "r1", false));
+    push_obj(&mut fwd_orig, ruby_with_text("", "r2", false));
+    push_text(&mut fwd_orig, " Y old");
+
+    let mut fwd_rev = Paragraph::new();
+    push_text(&mut fwd_rev, "X ");
+    push_obj(&mut fwd_rev, ruby_with_text("", "r1", false));
+    push_obj(&mut fwd_rev, ruby_with_text("", "r2", false));
+    push_text(&mut fwd_rev, "Y new");
+
+    let (_, fwd_doc) = compare_ruby_docs("ruby-empty-emitted-fwd", fwd_orig, fwd_rev, json!({"whiteSpace": false, "level": "word"}));
+    assert_eq!(fwd_doc.body[0].as_para().unwrap().objects.len(), 2, "both Ruby guides must remain matched");
+    assert_eq!(
+        tracked_runs(&fwd_doc),
+        vec![("old".to_string(), false, true), ("new".to_string(), true, false)],
+        "redundant space after empty-base r2 must not be tracked when emitted r1 base is empty"
+    );
+    assert_eq!(plain_text_after_review_cmd(&fwd_doc, "review.acceptAll"), "X Y new");
+    assert_eq!(plain_text_after_review_cmd(&fwd_doc, "review.rejectAll"), "X Y old");
+
+    // Backward pass (symmetric): "old " + Ruby("", r2) + Ruby(" ", r1) + " X"
+    //                        vs  "new"  + Ruby("", r2) + Ruby("",  r1) + " X"
+    let mut bwd_orig = Paragraph::new();
+    push_text(&mut bwd_orig, "old ");
+    push_obj(&mut bwd_orig, ruby_with_text("", "r2", false));
+    push_obj(&mut bwd_orig, ruby_with_text(" ", "r1", false));
+    push_text(&mut bwd_orig, " X");
+
+    let mut bwd_rev = Paragraph::new();
+    push_text(&mut bwd_rev, "new");
+    push_obj(&mut bwd_rev, ruby_with_text("", "r2", false));
+    push_obj(&mut bwd_rev, ruby_with_text("", "r1", false));
+    push_text(&mut bwd_rev, " X");
+
+    let (_, bwd_doc) = compare_ruby_docs("ruby-empty-emitted-bwd", bwd_orig, bwd_rev, json!({"whiteSpace": false, "level": "word"}));
+    assert_eq!(bwd_doc.body[0].as_para().unwrap().objects.len(), 2, "both Ruby guides must remain matched");
+    assert_eq!(
+        tracked_runs(&bwd_doc),
+        vec![("old".to_string(), false, true), ("new".to_string(), true, false)],
+        "redundant trailing space before empty-base r2 must not be tracked when emitted r1 base is empty"
+    );
+    assert_eq!(plain_text_after_review_cmd(&bwd_doc, "review.acceptAll"), "new X");
+    assert_eq!(plain_text_after_review_cmd(&bwd_doc, "review.rejectAll"), "old X");
+}

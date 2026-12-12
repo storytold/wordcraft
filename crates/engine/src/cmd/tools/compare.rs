@@ -2522,10 +2522,10 @@ impl<'a> RubyWsCtx<'a> {
                 continue;
             }
             let Some(tok) = ta.get(k) else { continue };
-            if is_transparent_obj_tok(tok) || tok_plain(tok).is_empty() {
+            let emitted = match_a.get(k).copied().flatten().and_then(|bk| tb.get(bk)).unwrap_or(tok);
+            if is_transparent_obj_tok(emitted) || tok_plain(emitted).is_empty() {
                 continue;
             }
-            let emitted = match_a.get(k).copied().flatten().and_then(|bk| tb.get(bk)).unwrap_or(tok);
             next_emitted_ws_a = tok_plain(emitted).chars().next().is_some_and(char::is_whitespace);
         }
         Self { ta, bounds_a, tb, bounds_b, match_a, match_b, surviving_before_a: vec![false; ta.len()], surviving_after_a, last_emitted_ws_a: false }
@@ -2541,14 +2541,14 @@ impl<'a> RubyWsCtx<'a> {
             return;
         }
         let Some(tok) = self.ta.get(a_idx) else { return };
-        if is_transparent_obj_tok(tok) || tok_plain(tok).is_empty() {
-            return;
-        }
         if op == DiffOp::DelTrimTrailWs {
             self.last_emitted_ws_a = false;
             return;
         }
         let emitted = self.match_a.get(a_idx).copied().flatten().and_then(|bk| self.tb.get(bk)).unwrap_or(tok);
+        if is_transparent_obj_tok(emitted) || tok_plain(emitted).is_empty() {
+            return;
+        }
         self.last_emitted_ws_a = tok_plain(emitted).chars().next_back().is_some_and(char::is_whitespace);
     }
 
