@@ -2101,6 +2101,38 @@ fn fld_unbalanced() {
     assert_finding(&report, "FLD-UNBALANCED", Some("word/document.xml"));
 }
 
+/// A field begin held in both branches of an mc:AlternateContent is balanced by an end after it (#10684):
+/// the skipped begin is unseen, so the end must not be called extra; the field pairing is left undecided.
+#[test]
+fn fld_end_after_alternate_content_is_not_unbalanced() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"begin\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"begin\"/></mc:Fallback>",
+        "</mc:AlternateContent></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(!has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+}
+
+/// An extra field end that precedes any mc:AlternateContent is still unbalanced.
+#[test]
+fn fld_end_before_alternate_content_is_still_unbalanced() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+        "<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"w\"><w:t/></mc:Choice>",
+        "<mc:Fallback><w:t/></mc:Fallback></mc:AlternateContent></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+}
+
 // Original in-memory fixtures derived from the spelling observations in #8850.
 #[test]
 fn fld_word_accepted_spellings() {
