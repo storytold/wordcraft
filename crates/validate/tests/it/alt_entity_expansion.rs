@@ -90,3 +90,39 @@ fn case3_unresolvable_entity_bindings_keep_the_unresolved_wrapper_treatment() {
         assert!(!has_rule(&report, "STRUCT-TC-NO-P"), "binding {binding} under {dtd} must keep STRUCT-TC-NO-P suppressed: {report:?}");
     }
 }
+
+#[test]
+fn case3_entity_names_are_exact_not_unicode_trimmed() {
+    // U+1680 OGHAM SPACE MARK is a legal XML name-start character but not XML whitespace.
+    // A declaration spelled with it declares a DIFFERENT entity from the same spelling
+    // without it; the two names must not merge into one key in the entity table.
+    let ogham = '\u{1680}';
+    let build = |dtd: &str, body: &str| {
+        let mut doc = Doc::minimal();
+        doc.set("word/document.xml", format!(r#"<?xml version="1.0"?>{dtd}<w:document {NS}><w:body>{body}</w:body></w:document>"#));
+        validate_bytes(&doc.build())
+    };
+    let link_body = r#"<w:tbl><w:tr><w:tc><x:AlternateContent xmlns:x="&n;"><x:Fallback><w:p><w:hyperlink r:id="rAbsent"/></w:p></x:Fallback></x:AlternateContent></w:tc></w:tr></w:tbl>"#;
+    let dtd = format!("<!DOCTYPE w:document [<!ENTITY {ogham}n 'urn:other'><!ENTITY n '{MC_NS}'>]>");
+
+    // The wrapper binds through `n`, whose own expansion is the MC namespace: the wrapper
+    // IS the markup-compatibility one and keeps the unresolved treatment.
+    let mc = build(&dtd, link_body);
+    assert!(has_mc_note(&mc), "{mc:?}");
+    assert!(!has_rule(&mc, "STRUCT-TC-NO-P"), "{mc:?}");
+    assert!(!has_rule(&mc, "REL-REF-MISSING"), "{mc:?}");
+
+    // With the MC declaration removed, `n` is simply undeclared: nothing establishes it,
+    // so the wrapper still keeps the unresolved treatment.
+    let undeclared = build(&format!("<!DOCTYPE w:document [<!ENTITY {ogham}n 'urn:other'>]>"), link_body);
+    assert!(has_mc_note(&undeclared), "{undeclared:?}");
+    assert!(!has_rule(&undeclared, "STRUCT-TC-NO-P"), "{undeclared:?}");
+    assert!(!has_rule(&undeclared, "REL-REF-MISSING"), "{undeclared:?}");
+
+    // The mirror: the U+1680-prefixed name is the foreign one, and a wrapper bound
+    // through IT is refuted by its own expansion.
+    let foreign_body = format!(r#"<w:tbl><w:tr><w:tc><x:AlternateContent xmlns:x="&{ogham}n;"><w:p/></x:AlternateContent></w:tc></w:tr></w:tbl>"#);
+    let foreign = build(&dtd, &foreign_body);
+    assert!(!has_mc_note(&foreign), "{foreign:?}");
+    assert!(has_rule(&foreign, "STRUCT-TC-NO-P"), "{foreign:?}");
+}

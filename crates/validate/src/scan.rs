@@ -4895,13 +4895,16 @@ fn expand_into(
 
 /// Extract the name and replacement text of a literal internal general entity.
 fn internal_general_entity(tail: &str) -> Option<(&str, &str)> {
-    let tail = tail.trim_start();
+    // Separators in a declaration are XML whitespace only: Unicode trimming would also
+    // strip legal name-start characters such as U+1680, merging two distinct entity
+    // names into one key. Names here are exact.
+    let tail = tail.trim_start_matches(xml_space);
     if tail.starts_with('%') {
         return None;
     }
     let (name, value) = tail.split_once(|c: char| c.is_ascii_whitespace())?;
-    let (literal, trailing) = split_quoted_literal(value.trim_start())?;
-    (!name.is_empty() && trailing.trim().is_empty()).then_some((name, literal))
+    let (literal, trailing) = split_quoted_literal(value.trim_start_matches(xml_space))?;
+    (!name.is_empty() && trailing.trim_matches(xml_space).is_empty()).then_some((name, literal))
 }
 
 /// Extract a complete quoted literal and the remaining declaration text.
