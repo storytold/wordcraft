@@ -527,6 +527,21 @@ impl Document {
         out
     }
 
+    /// The text box stories some box shows (in the body, another part or a shown text box),
+    /// nested ones too: the ones [`Document::prune_text_boxes`] keeps.
+    pub fn shown_text_boxes(&self) -> std::collections::BTreeSet<u32> {
+        let roots = std::iter::once(StoryRef::Body)
+            .chain(self.parts.iter().filter(|(_, p)| p.kind != PartKind::TextBox).map(|(id, _)| StoryRef::Part(*id)))
+            .collect();
+        let live = self.reachable(roots, &mut |o| o.text_boxes().into_iter().map(|id| (id, &[PartKind::TextBox][..])).collect());
+        live.into_iter()
+            .filter_map(|s| match s {
+                StoryRef::Part(id) if self.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox) => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Drop the text box stories no box shows any more (a deleted or cut box's text), nested
     /// ones too. Undo snapshots and the clipboard keep their own copies. Free for a document
     /// without text boxes; otherwise one pass over its paragraphs. Returns how many went.
@@ -534,12 +549,9 @@ impl Document {
         if !self.parts.values().any(|p| p.kind == PartKind::TextBox) {
             return 0;
         }
-        let roots = std::iter::once(StoryRef::Body)
-            .chain(self.parts.iter().filter(|(_, p)| p.kind != PartKind::TextBox).map(|(id, _)| StoryRef::Part(*id)))
-            .collect();
-        let live = self.reachable(roots, &mut |o| o.text_boxes().into_iter().map(|id| (id, &[PartKind::TextBox][..])).collect());
+        let live = self.shown_text_boxes();
         let before = self.parts.len();
-        self.parts.retain(|id, p| p.kind != PartKind::TextBox || live.contains(&StoryRef::Part(*id)));
+        self.parts.retain(|id, p| p.kind != PartKind::TextBox || live.contains(id));
         let gone = before - self.parts.len();
         if gone > 0 {
             // A link to a box that went ends the chain there (its id may be reused).
