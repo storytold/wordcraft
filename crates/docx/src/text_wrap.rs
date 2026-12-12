@@ -2691,6 +2691,13 @@ fn build_run_template(run: El, ctx: &mut NormCtx) -> Option<(RunTemplate, Vec<No
     Some((RunTemplate { name: run.name, attrs: run.attrs, ns_depth: run_ns_depth, rpr, shell_cost, rpr_cost }, children))
 }
 
+fn text_tag_has_block(ns: &mut NsScope, t: &El) -> bool {
+    ns.push(t);
+    let has_blk = t.children.iter().any(|cn| matches!(cn, Node::El(b) if is_block_element(ns, b)));
+    ns.pop();
+    has_blk
+}
+
 fn lift_blocks_from_run(run: El, ptpl: &ParaTemplate, ctx: &mut NormCtx, cur_inline: &mut Vec<Node>, out: &mut Vec<Node>) {
     ctx.ns.push(&run);
     let Some((rtpl, children)) = build_run_template(run, ctx) else {
@@ -2698,35 +2705,28 @@ fn lift_blocks_from_run(run: El, ptpl: &ParaTemplate, ctx: &mut NormCtx, cur_inl
         return;
     };
 
+    let mut pending: Vec<El> = Vec::new();
     for child in children {
         if ctx.budget.exhausted {
             break;
         }
         match child {
-            Node::El(t) if is_text_tag(&ctx.ns, &t) => {
+            Node::El(t) if is_text_tag(&ctx.ns, &t) && text_tag_has_block(&mut ctx.ns, &t) => {
+                flush_pending_run(&mut pending, &rtpl, &mut ctx.budget, cur_inline);
                 lift_blocks_from_text_tag(t, ptpl, &rtpl, ctx, cur_inline, out);
             }
             Node::El(other) => {
-                if let Some(wrapped) = wrap_in_run(&rtpl, other, &mut ctx.budget) {
-                    cur_inline.push(Node::El(wrapped));
-                }
+                pending.push(other);
             }
             _ => {}
         }
     }
+    flush_pending_run(&mut pending, &rtpl, &mut ctx.budget, cur_inline);
     ctx.ns.pop();
 }
 
 fn lift_blocks_from_text_tag(t: El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ctx: &mut NormCtx, cur_inline: &mut Vec<Node>, out: &mut Vec<Node>) {
     ctx.ns.push(&t);
-    let has_blk = t.children.iter().any(|cn| matches!(cn, Node::El(b) if is_block_element(&mut ctx.ns, b)));
-    if !has_blk {
-        ctx.ns.pop();
-        if let Some(wrapped) = wrap_in_run(rtpl, t, &mut ctx.budget) {
-            cur_inline.push(Node::El(wrapped));
-        }
-        return;
-    }
     let shell_cost = el_shell_cost(&t.name, &t.attrs);
     let tag = TextTag { name: &t.name, attrs: &t.attrs, shell_cost };
     let preserve_space = ctx.ns.preserve_space();
@@ -2807,12 +2807,14 @@ fn flatten_inline_run(run: El, ctx: &mut NormCtx) -> Vec<Node> {
     let run_ns_start = rtpl.ns_depth.saturating_sub(1);
 
     let mut out: Vec<Node> = Vec::new();
+    let mut pending: Vec<El> = Vec::new();
     for child in children {
         if ctx.budget.exhausted {
             break;
         }
         match child {
             Node::El(t) if is_text_tag(&ctx.ns, &t) && has_element_child(&t) => {
+                flush_pending_run(&mut pending, &rtpl, &mut ctx.budget, &mut out);
                 ctx.ns.push(&t);
                 let shell_cost = el_shell_cost(&t.name, &t.attrs);
                 let tag = TextTag { name: &t.name, attrs: &t.attrs, shell_cost };
@@ -2820,13 +2822,12 @@ fn flatten_inline_run(run: El, ctx: &mut NormCtx) -> Vec<Node> {
                 ctx.ns.pop();
             }
             Node::El(other) => {
-                if let Some(wrapped) = wrap_in_run(&rtpl, other, &mut ctx.budget) {
-                    out.push(Node::El(wrapped));
-                }
+                pending.push(other);
             }
             _ => {}
         }
     }
+    flush_pending_run(&mut pending, &rtpl, &mut ctx.budget, &mut out);
     ctx.ns.pop();
     out
 }
@@ -3009,6 +3010,7 @@ fn flatten_mc_run_child(ac: El, rtpl: &RunTemplate, scope_ns_start: usize, ctx: 
     ctx.ns.push(&ac);
     if let Some(Node::El(branch)) = ac.children.into_iter().nth(branch_idx) {
         ctx.ns.push(&branch);
+        let mut pending: Vec<El> = Vec::new();
         for item in branch.children {
             if ctx.budget.exhausted {
                 break;
@@ -3020,13 +3022,13 @@ fn flatten_mc_run_child(ac: El, rtpl: &RunTemplate, scope_ns_start: usize, ctx: 
                 && classify_mc_alternate_content(&mut ctx.ns, &c, depth + 1) == McBranchKind::RunChild
             {
                 if mc_run_child_has_wrapped_text(&mut ctx.ns, &c, depth + 1) {
+                    flush_pending_run(&mut pending, rtpl, &mut ctx.budget, out);
                     flatten_mc_run_child(c, rtpl, scope_ns_start, ctx, out, depth + 1);
-                } else if apply_ns_frames(&mut c, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget)
-                    && let Some(wrapped) = wrap_in_run(rtpl, c, &mut ctx.budget)
-                {
-                    out.push(Node::El(wrapped));
+                } else if apply_ns_frames(&mut c, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget) {
+                    pending.push(c);
                 }
             } else if is_text_tag(&ctx.ns, &c) && has_element_child(&c) {
+                flush_pending_run(&mut pending, rtpl, &mut ctx.budget, out);
                 if !apply_ns_frames(&mut c, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget) {
                     break;
                 }
@@ -3037,11 +3039,11 @@ fn flatten_mc_run_child(ac: El, rtpl: &RunTemplate, scope_ns_start: usize, ctx: 
                 ctx.ns.pop();
             } else if is_run_child_element(&ctx.ns, &c)
                 && apply_ns_frames(&mut c, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget)
-                && let Some(wrapped) = wrap_in_run(rtpl, c, &mut ctx.budget)
             {
-                out.push(Node::El(wrapped));
+                pending.push(c);
             }
         }
+        flush_pending_run(&mut pending, rtpl, &mut ctx.budget, out);
         ctx.ns.pop();
     }
     ctx.ns.pop();
@@ -3169,16 +3171,31 @@ fn inherit_run_props_at_depth(el: &mut El, rtpl: &RunTemplate, ctx: &mut NormCtx
     }
 }
 
-fn wrap_in_run(rtpl: &RunTemplate, child: El, budget: &mut Budget) -> Option<El> {
+fn wrap_children_in_run(rtpl: &RunTemplate, items: Vec<El>, budget: &mut Budget) -> Option<El> {
     if !budget.charge(rtpl.shell_cost.add(rtpl.rpr_cost)) {
         return None;
     }
-    let mut children = Vec::with_capacity(1 + usize::from(rtpl.rpr.is_some()));
+    let mut children = Vec::with_capacity(items.len() + usize::from(rtpl.rpr.is_some()));
     if let Some(pr) = &rtpl.rpr {
         children.push(Node::El(pr.clone()));
     }
-    children.push(Node::El(child));
+    children.extend(items.into_iter().map(Node::El));
     Some(El { name: rtpl.name.clone(), attrs: rtpl.attrs.clone(), children })
+}
+
+fn flush_pending_run(pending: &mut Vec<El>, rtpl: &RunTemplate, budget: &mut Budget, out: &mut Vec<Node>) {
+    if pending.is_empty() || budget.exhausted {
+        pending.clear();
+        return;
+    }
+    let items = std::mem::take(pending);
+    if let Some(wrapped) = wrap_children_in_run(rtpl, items, budget) {
+        out.push(Node::El(wrapped));
+    }
+}
+
+fn wrap_in_run(rtpl: &RunTemplate, child: El, budget: &mut Budget) -> Option<El> {
+    wrap_children_in_run(rtpl, vec![child], budget)
 }
 
 fn make_text_run(rtpl: &RunTemplate, tag: &TextTag<'_>, text: String, budget: &mut Budget) -> Option<El> {

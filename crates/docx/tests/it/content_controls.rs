@@ -1107,3 +1107,65 @@ fn inherited_run_props_descend_through_hyperlinks_without_overriding_explicit_rp
     assert_eq!(p_inline.props_of_char(off_e).italic, Some(true));
     assert_ne!(p_inline.props_of_char(off_e).bold, Some(true));
 }
+
+/// Custom footnote and endnote marks (`w:customMarkFollows` + following `<w:t>`) stay in the same
+/// run as their reference when an adjacent `<w:t>` in the run needs inline or block repair.
+#[test]
+fn custom_note_mark_stays_paired_with_reference_when_adjacent_text_is_repaired() {
+    use wordcraft_doc::InlineObject;
+    use wordcraft_doc::para::NoteKind;
+
+    let footnotes = format!(r#"<w:footnotes {NS}><w:footnote w:id="1"><w:p><w:r><w:t>Foot body</w:t></w:r></w:p></w:footnote></w:footnotes>"#);
+    let endnotes = format!(r#"<w:endnotes {NS}><w:endnote w:id="1"><w:p><w:r><w:t>End body</w:t></w:r></w:p></w:endnote></w:endnotes>"#);
+    let doc_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/><Relationship Id="rIdE1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes" Target="endnotes.xml"/></Relationships>"#;
+
+    // 1. Inline repair: custom footnote reference + `*` before a wrapped `<w:t>`, and a second
+    //    custom footnote reference + `**` after a wrapped `<w:t>` in the same run.
+    // 2. Block-lift repair: custom endnote reference + `†` before a block-wrapped `<w:t><w:p>...</w:p></w:t>`.
+    let body = concat!(
+        r#"<w:p><w:r><w:footnoteReference w:id="1" w:customMarkFollows="1"/><w:t>*</w:t><w:t>a<w:tab/>b</w:t><w:footnoteReference w:id="1" w:customMarkFollows="1"/><w:t>*</w:t><w:t>*</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:endnoteReference w:id="1" w:customMarkFollows="1"/><w:t>†</w:t><w:t><w:p><w:r><w:t>Lifted</w:t></w:r></w:p></w:t></w:r></w:p>"#,
+    );
+    let doc_xml = format!(r#"<w:document {NS}><w:body>{body}</w:body></w:document>"#);
+
+    let mut zw = craft_zip::Writer::new();
+    for (name, bytes) in [
+        ("_rels/.rels", ROOT_RELS.as_bytes()),
+        ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/footnotes.xml", footnotes.as_bytes()),
+        ("word/endnotes.xml", endnotes.as_bytes()),
+    ] {
+        zw.add(name, bytes, craft_zip::Compression::Deflated).unwrap();
+    }
+
+    let d = read(&zw.finish().unwrap()).expect("document with custom note marks must read");
+    assert_eq!(d.body.len(), 3, "inline para + custom endnote para + lifted para");
+
+    let p0 = d.body[0].as_para().expect("first para");
+    assert_eq!(p0.plain_text(), "a\tb", "custom marks must not leak into paragraph text");
+    let p0_notes: Vec<_> = p0
+        .objects
+        .iter()
+        .filter_map(|o| match o {
+            InlineObject::NoteRef { kind, custom, .. } => Some((*kind, custom.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(p0_notes, vec![(NoteKind::Footnote, "*"), (NoteKind::Footnote, "**")]);
+
+    let p1 = d.body[1].as_para().expect("endnote para");
+    assert_eq!(p1.plain_text(), "", "endnote custom mark must stay on the reference, not in plain text");
+    let p1_notes: Vec<_> = p1
+        .objects
+        .iter()
+        .filter_map(|o| match o {
+            InlineObject::NoteRef { kind, custom, .. } => Some((*kind, custom.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(p1_notes, vec![(NoteKind::Endnote, "†")]);
+
+    let p2 = d.body[2].as_para().expect("lifted para");
+    assert_eq!(p2.plain_text(), "Lifted");
+}
