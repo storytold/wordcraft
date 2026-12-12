@@ -1020,3 +1020,339 @@ fn paste_formatting_keeps_an_open_equation_open() {
     s.run("edit.pasteText", &json!({"text": "y"})).unwrap();
     assert!(s.math.is_none(), "edit.pasteText closes the open equation");
 }
+
+/// Dragging the frame's grip moves the equation where it's dropped, in one undo step, and it is
+/// edited there; tracked, the move is a deletion and an insertion.
+#[test]
+fn the_grip_moves_the_equation_where_it_is_dropped() {
+    let text_of = |s: &Session| s.doc.para_at(&Pos::body(0, 0)).map(|p| p.text.replace(OBJ, "[eq]")).unwrap_or_default();
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "Before after."})).unwrap();
+    s.sel = Selection::caret(Pos::body(0, 7));
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    assert_eq!(text_of(&s), "Before [eq]after.");
+    // Forward, past the end of "after".
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, 15)})).unwrap();
+    assert_eq!(text_of(&s), "Before after[eq].");
+    let m = s.math.clone().unwrap();
+    assert_eq!(m.at, Pos::body(0, 12));
+    assert_eq!(linear(&s), "a/b");
+    // Back to the start; then one undo puts it back.
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, 0)})).unwrap();
+    assert_eq!(text_of(&s), "[eq]Before after.");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(text_of(&s), "Before after[eq].");
+    // Dropped on itself it stays; a position outside the document is refused.
+    s.run("equation.edit", &json!({})).unwrap();
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, 12)})).unwrap();
+    assert_eq!(text_of(&s), "Before after[eq].");
+    assert!(s.run("equation.moveTo", &json!({"to": Pos::body(5, 0)})).is_err());
+    assert!(s.run("equation.moveTo", &json!({"to": Pos::body(0, 99)})).is_err());
+    // Ctrl+drag copies.
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, 0), "copy": true})).unwrap();
+    assert_eq!(text_of(&s), "[eq]Before after[eq].");
+    // Tracked: the original stays as a deletion, the new one is an insertion.
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear": "x"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " tail"})).unwrap();
+    s.doc.settings.track_changes = true;
+    s.sel = Selection::caret(Pos::body(0, 0));
+    s.run("equation.edit", &json!({})).unwrap();
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, 8)})).unwrap();
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.text.matches(OBJ).count(), 2, "{:?}", p.text);
+    assert_eq!(s.math.as_ref().map(|m| m.at.off), Some(8));
+    // The original stays as a tracked deletion and the new one is a tracked insertion.
+    assert!(p.runs.iter().any(|r| r.props.del.is_some()), "no deletion mark: {:?}", p.runs);
+    assert!(p.runs.iter().any(|r| r.props.ins.is_some()), "no insertion mark: {:?}", p.runs);
+}
+
+/// Tracked, an equation the author inserted is removed outright when it moves, so a drop further
+/// on in the same paragraph lands where the pointer let go.
+#[test]
+fn a_tracked_insertion_moved_forward_lands_at_the_drop() {
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear": "x"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " tail"})).unwrap();
+    // A tracked paste of the equation at the start: the author's own insertion.
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, OBJ.len_utf8()) };
+    s.run("edit.copy", &json!({})).unwrap();
+    s.doc.settings.track_changes = true;
+    s.sel = Selection::caret(Pos::body(0, 0));
+    s.run("edit.paste", &json!({})).unwrap();
+    s.sel = Selection::caret(Pos::body(0, 0));
+    s.run("equation.edit", &json!({})).unwrap();
+    let end = s.doc.para_at(&Pos::body(0, 0)).unwrap().len();
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, end)})).unwrap();
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.text.matches(OBJ).count(), 2, "{:?}", p.text);
+    let at = s.math.as_ref().unwrap().at.clone();
+    assert_eq!(at.off, p.len() - OBJ.len_utf8(), "{:?}", p.text);
+    assert!(matches!(p.object_at(at.off), Some(InlineObject::Equation { .. })));
+}
+
+/// A move the document refuses (here a control locked against editing around the equation) leaves
+/// the document as it was and the equation still being edited.
+#[test]
+fn a_refused_move_keeps_the_equation_in_editing() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "Before after."})).unwrap();
+    s.sel = Selection::caret(Pos::body(0, 7));
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    s.sel = Selection { anchor: Pos::body(0, 7), focus: Pos::body(0, 7 + OBJ.len_utf8()) };
+    s.run("developer.richText", &json!({"tag": "eq"})).unwrap();
+    s.run("developer.properties", &json!({"control": "eq", "lockEdit": true})).unwrap();
+    let at = s
+        .doc
+        .para_at(&Pos::body(0, 0))
+        .unwrap()
+        .object_offsets()
+        .into_iter()
+        .find(|o| matches!(s.doc.para_at(&Pos::body(0, 0)).unwrap().object_at(*o), Some(InlineObject::Equation { .. })));
+    s.sel = Selection::caret(Pos::body(0, at.unwrap()));
+    s.run("equation.edit", &json!({})).unwrap();
+    let (before, editing) = (s.doc.clone(), s.math.clone());
+    assert!(s.run("equation.moveTo", &json!({"to": Pos::body(0, 0)})).is_err());
+    assert_eq!(s.doc, before);
+    assert_eq!(s.math, editing);
+}
+
+/// A paragraph "[placeholder control] [equation] tail": the control's content start, the
+/// equation's position and the text.
+fn placeholder_then_equation() -> Session {
+    let mut s = session();
+    s.run("developer.plainText", &json!({"tag": "name"})).unwrap();
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    assert!(r.control.showing_placeholder);
+    let end = s.doc.para_at(&Pos::body(0, 0)).unwrap().len();
+    s.sel = Selection::caret(Pos::body(0, end));
+    s.run("text.insert", &json!({"text": "x"})).unwrap();
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "tail"})).unwrap();
+    s
+}
+
+fn equation_offsets(s: &Session) -> Vec<usize> {
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    p.object_offsets().into_iter().filter(|o| matches!(p.object_at(*o), Some(InlineObject::Equation { .. }))).collect()
+}
+
+/// Dropping into a control's placeholder removes the placeholder before the equation lands: the
+/// landing is where the equation really is, and the text after the original stays whole.
+#[test]
+fn a_move_into_a_placeholder_lands_where_the_placeholder_was() {
+    for inside in [false, true] {
+        let mut s = placeholder_then_equation();
+        let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+        let eq = equation_offsets(&s);
+        assert_eq!(eq.len(), 1);
+        s.sel = Selection::caret(Pos::body(0, eq[0]));
+        s.run("equation.edit", &json!({})).unwrap();
+        let cs = r.content_start();
+        let to = if inside { Pos { off: cs.off + 1, ..cs.clone() } } else { cs };
+        s.run("equation.moveTo", &json!({"to": to})).unwrap();
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        assert!(p.text.ends_with("xtail"), "{:?}", p.text);
+        assert!(p.text.contains("tail"), "{:?}", p.text);
+        let eq = equation_offsets(&s);
+        assert_eq!(eq.len(), 1, "{:?}", p.text);
+        let m = s.math.as_ref().unwrap();
+        assert_eq!(m.at.off, eq[0]);
+        // The equation is inside the control now, before the "x" typed after it.
+        let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+        assert!(r.content_start().off <= eq[0] && eq[0] < r.end.off, "{:?}", p.text);
+    }
+}
+
+/// Moving the only equation out of a control leaves the control showing its placeholder.
+#[test]
+fn moving_the_only_equation_out_of_a_control_restores_its_placeholder() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "Tail"})).unwrap();
+    s.sel = Selection::caret(Pos::body(0, 0));
+    s.run("developer.plainText", &json!({"tag": "name"})).unwrap();
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    // Typing replaces the placeholder; the equation then replaces what was typed.
+    s.sel = Selection::caret(r.content_start());
+    s.run("text.insert", &json!({"text": "ab"})).unwrap();
+    s.run("select.text", &json!({"text": "ab"})).unwrap();
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    let eq = equation_offsets(&s);
+    assert_eq!(eq.len(), 1);
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    assert!(!r.control.showing_placeholder, "{:?}", s.doc.para_at(&Pos::body(0, 0)).unwrap().text);
+    s.sel = Selection::caret(Pos::body(0, eq[0]));
+    s.run("equation.edit", &json!({})).unwrap();
+    let end = s.doc.para_at(&Pos::body(0, 0)).unwrap().len();
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, end)})).unwrap();
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    assert!(r.control.showing_placeholder, "the emptied control shows its placeholder");
+    let m = s.math.as_ref().unwrap();
+    assert!(m.at.off >= r.end.off, "the equation landed after the control: {:?}", m.at);
+    assert!(matches!(s.doc.para_at(&m.at).and_then(|p| p.object_at(m.at.off)), Some(InlineObject::Equation { .. })));
+    assert_eq!(equation_offsets(&s).len(), 1);
+}
+
+/// An equation that fits the body but not a deeply nested table cell is refused there, and the
+/// document stays as it was.
+#[test]
+fn a_move_deeper_than_the_destination_allows_is_refused() {
+    let mut s = session();
+    for _ in 0..31 {
+        s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).unwrap();
+    }
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "x\r"})).unwrap();
+    for _ in 0..14 {
+        s.run("table.quick", &json!({"rows": 1, "cols": 1})).unwrap();
+    }
+    let to = s.sel.focus.clone();
+    assert_eq!(to.path.depth(), 14);
+    s.sel = Selection::caret(Pos::body(0, 0));
+    s.run("equation.edit", &json!({})).unwrap();
+    let (before, editing) = (s.doc.clone(), s.math.clone());
+    assert!(editing.is_some());
+    for copy in [false, true] {
+        assert!(s.run("equation.moveTo", &json!({"to": to, "copy": copy})).is_err());
+        assert_eq!(s.doc, before);
+        assert_eq!(s.math, editing);
+    }
+    // Within the body the same equation copies fine, after the "x" beside it.
+    let dest = Pos::body(0, OBJ.len_utf8() + 1);
+    s.run("equation.moveTo", &json!({"to": dest, "copy": true})).unwrap();
+    assert_eq!(s.math.as_ref().map(|m| m.at.clone()), Some(dest.clone()));
+    let p = s.doc.para_at(&dest).unwrap();
+    assert!(matches!(p.object_at(0), Some(InlineObject::Equation { .. })), "the original stays");
+    assert!(matches!(p.object_at(dest.off), Some(InlineObject::Equation { .. })), "the copy landed: {:?}", p.text);
+}
+
+/// A placeholder spanning two paragraphs, replaced by the drop, joins them: the original after it
+/// moves to the joined paragraph, and comes out from there.
+#[test]
+fn a_move_into_a_multi_paragraph_placeholder_takes_the_original_from_where_it_went() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "Name: "})).unwrap();
+    s.run("developer.plainText", &json!({"tag": "name"})).unwrap();
+    s.run("developer.properties", &json!({"control": "name", "multiLine": true})).unwrap();
+    s.run("caret.right", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "Ada\rLovelace", "raw": true})).unwrap();
+    assert_eq!(s.doc.body.len(), 2);
+    let r = s.doc.control_at(&s.sel.focus).unwrap();
+    s.doc.control_mut(&r.start).unwrap().showing_placeholder = true;
+    let end = s.doc.para_at(&Pos::body(1, 0)).unwrap().len();
+    s.sel = Selection::caret(Pos::body(1, end));
+    s.run("text.insert", &json!({"text": " "})).unwrap();
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "tail"})).unwrap();
+    let at = s.sel.focus.clone();
+    s.sel = Selection::caret(Pos { off: at.off - "tail".len() - OBJ.len_utf8(), ..at });
+    s.run("equation.edit", &json!({})).unwrap();
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    s.run("equation.moveTo", &json!({"to": r.content_start()})).unwrap();
+    assert_eq!(s.doc.body.len(), 1, "the placeholder's paragraphs joined");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert!(p.text.starts_with("Name: "), "{:?}", p.text);
+    assert!(p.text.ends_with(" tail"), "{:?}", p.text);
+    let eq = equation_offsets(&s);
+    assert_eq!(eq.len(), 1, "{:?}", p.text);
+    let m = s.math.as_ref().unwrap();
+    assert_eq!(m.at, Pos::body(0, eq[0]));
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    assert!(r.content_start().off <= eq[0] && eq[0] < r.end.off, "{:?}", p.text);
+}
+
+/// An equation in a table deeper than the paragraph walk can't be found again after an earlier
+/// drop: the move is refused and the document stays as it was. A copy leaves it alone, so it
+/// still goes through.
+#[test]
+fn a_move_from_below_the_paragraph_walk_is_refused() {
+    let mut s = session();
+    // Text long enough that a misplaced deletion of the original would land in it.
+    s.run("text.insert", &json!({"text": "hello world\r"})).unwrap();
+    for _ in 0..wordcraft_doc::PARA_WALK_DEPTH + 1 {
+        s.run("table.quick", &json!({"rows": 1, "cols": 1})).unwrap();
+    }
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    let at = s.math.as_ref().unwrap().at.clone();
+    assert!(at.path.depth() > wordcraft_doc::PARA_WALK_DEPTH);
+    assert!(!s.doc.para_paths(at.story).contains(&at.path), "the source is below the walk");
+    let (before, editing) = (s.doc.clone(), s.math.clone());
+    assert!(s.run("equation.moveTo", &json!({"to": Pos::body(0, 0)})).is_err());
+    assert_eq!(s.doc, before);
+    assert_eq!(s.math, editing);
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, 0), "copy": true})).unwrap();
+    assert!(matches!(s.doc.para_at(&Pos::body(0, 0)).unwrap().object_at(0), Some(InlineObject::Equation { .. })));
+    assert!(matches!(s.doc.para_at(&at).unwrap().object_at(at.off), Some(InlineObject::Equation { .. })), "the original stays");
+}
+
+/// "Name: [control showing its placeholder with an equation typed into it] tail words": the
+/// equation sits inside the placeholder, as `insert.equation` doesn't replace it.
+fn equation_inside_a_showing_placeholder() -> Session {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "Name: "})).unwrap();
+    s.run("developer.plainText", &json!({"tag": "name"})).unwrap();
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    assert!(r.control.showing_placeholder);
+    s.sel = Selection::caret(Pos { off: r.end.off + OBJ.len_utf8(), ..r.end.clone() });
+    s.run("text.insert", &json!({"text": " tail words"})).unwrap();
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    assert!(r.control.showing_placeholder);
+    // A click inside the placeholder, then the equation shortcut.
+    s.sel = Selection::caret(Pos { off: r.content_start().off + 4, ..r.content_start() });
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    assert!(r.control.showing_placeholder, "the control still shows its placeholder");
+    assert_eq!(equation_offsets(&s).len(), 1);
+    s
+}
+
+/// An equation inside a placeholder that the drop replaces is gone with it: the move must not
+/// then delete "the original" at its old offset, which holds other text. The landed equation
+/// (moved or copied) is the only one, and the text around the control stays whole.
+#[test]
+fn a_move_inside_its_own_placeholder_deletes_nothing_else() {
+    for copy in [false, true] {
+        for forward in [false, true] {
+            let mut s = equation_inside_a_showing_placeholder();
+            let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+            let eq = equation_offsets(&s)[0];
+            s.sel = Selection::caret(Pos::body(0, eq));
+            s.run("equation.edit", &json!({})).unwrap();
+            let to = if forward { Pos { off: r.end.off, ..r.end.clone() } } else { r.content_start() };
+            s.run("equation.moveTo", &json!({"to": to, "copy": copy})).unwrap();
+            let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+            let ctx = format!("copy={copy} forward={forward}: {:?}", p.text);
+            assert!(p.text.starts_with("Name: "), "{ctx}");
+            assert!(p.text.ends_with(" tail words"), "{ctx}");
+            let eqs = equation_offsets(&s);
+            assert_eq!(eqs.len(), 1, "{ctx}");
+            assert_eq!(s.math.as_ref().map(|m| m.at.off), Some(eqs[0]), "{ctx}");
+            let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+            assert!(!r.control.showing_placeholder, "{ctx}");
+            assert!(r.content_start().off <= eqs[0] && eqs[0] < r.end.off, "{ctx}");
+            // The paragraph is the text, the control's two markers, the equation and the tail.
+            assert_eq!(p.text.chars().count(), "Name: ".chars().count() + 2 + 1 + " tail words".chars().count(), "{ctx}");
+        }
+    }
+}
+
+/// A drop position that isn't a listed paragraph is refused, even one that would pass the
+/// self-drop check.
+#[test]
+fn a_drop_on_an_unlisted_path_is_refused() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "ab"})).unwrap();
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    let before = s.doc.clone();
+    let to: Pos = serde_json::from_value(json!({"story": s.sel.focus.story, "path": [], "off": 0})).unwrap();
+    assert!(s.run("equation.moveTo", &json!({"to": to})).is_err());
+    assert_eq!(s.doc, before);
+    assert!(s.math.is_some());
+}

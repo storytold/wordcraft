@@ -33,6 +33,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .when(near_equation)
             .params(r#"{"pos"?: {"path": [[node, child]…], "off": n}}"#),
         CommandSpec::new("equation.exit", "Leave Equation", "Equation", exit).pure().when(editing).params(r#"{"before"?: bool}"#),
+        CommandSpec::new("equation.moveTo", "Move Equation", "Equation", move_to)
+            .when(near_equation)
+            .params(r#"{"to": {"story", "path", "off"} (where to drop it), "copy"?: bool (keep the original, as Ctrl+drag)}"#),
         CommandSpec::new("equation.type", "Type in Equation", "Equation", type_text).when(editing).params(r#"{"text": string}"#),
         CommandSpec::new("equation.insertStructure", "Insert Structure", "Equation › Structures", insert_structure)
             .params(r#"{"id"?: string (see equation.gallery), "linear"?: string, "latex"?: string}"#),
@@ -345,6 +348,109 @@ pub(super) fn edit_at(s: &mut Session, pos: Option<MathPos>) -> CmdResult {
     };
     s.sel = Selection::caret(at.clone());
     s.math = Some(MathEdit { pos: me::clamp(&nodes, &pos), at, session });
+    result(s)
+}
+
+/// Drag the equation by its frame's grip and drop it at `to` (Word): it moves there in one step
+/// and is edited where it landed. Dropped on itself it stays.
+fn move_to(s: &mut Session, v: &Value) -> CmdResult {
+    // A refused move (a locked control, protection) puts the document back; the equation stays
+    // in editing too.
+    let editing = s.math.clone();
+    let r = move_equation(s, v);
+    if r.is_err() {
+        s.math = editing;
+    }
+    r
+}
+
+fn move_equation(s: &mut Session, v: &Value) -> CmdResult {
+    let to: Pos = v.get("to").and_then(|p| serde_json::from_value(p.clone()).ok()).ok_or_else(|| CmdError::Params("`to` required".into()))?;
+    let at = s
+        .math
+        .as_ref()
+        .map(|m| m.at.clone())
+        .or_else(|| equation_at_caret(s))
+        .ok_or_else(|| CmdError::Disabled("no equation at the caret".into()))?;
+    let n = OBJ.len_utf8();
+    // `to` must be a real, listed paragraph: `{"path": []}` and the like are refused before
+    // anything is compared against the original.
+    if s.doc.para_at(&to).is_none_or(|p| to.off > p.len() || !p.text.is_char_boundary(to.off)) || !s.doc.para_paths(to.story).contains(&to.path) {
+        return Err(CmdError::Params("`to` is not a position in the document".into()));
+    }
+    let same_para = to.story == at.story && to.path == at.path;
+    if same_para && to.off >= at.off && to.off <= at.off + n {
+        return result(s);
+    }
+    let inner = s.math.as_ref().map(|m| m.pos.clone()).unwrap_or_default();
+    let session = match s.math.as_ref().map(|m| m.session) {
+        Some(id) => id,
+        None => crate::next_math_session().ok_or_else(|| CmdError::Failed("no equation editing session available".into()))?,
+    };
+    let frag = s.doc.copy_range(&at, &Pos { off: at.off + n, ..at.clone() });
+    // Pasting doesn't check nesting: refuse, before anything changes, a drop where the
+    // equation would be deeper than the destination allows (a deep table cell).
+    if let Some(nodes) = nodes_of(s, &at) {
+        check_nesting(&[], &nodes, &to)?;
+    }
+    let len_at = |s: &Session, p: &Pos| s.doc.para_at(p).map_or(0, |p| p.len());
+    // Everything the insert changes lies between `to` and the end of a placeholder it replaces,
+    // so an original after the drop keeps its distance from the end of its story: the
+    // paragraphs after it and the text after it in its paragraph. A placeholder spanning
+    // paragraphs moves it to another paragraph, not only along its own.
+    // A source below the paragraph walk (a table deeper than it reaches) can't be found again
+    // after the drop: refuse the move before anything changes. A copy leaves the original alone.
+    let copy = p::bool(v, "copy").unwrap_or(false);
+    let source_from_end = if !copy && at.story == to.story && at > to {
+        let paths = s.doc.para_paths(at.story);
+        let i = paths.binary_search(&at.path).map_err(|_| CmdError::Failed("the equation's paragraph is beyond the paragraph walk".into()))?;
+        Some((paths.len() - 1 - i, len_at(s, &at) - at.off))
+    } else {
+        None
+    };
+    // `insert.equation` doesn't replace a placeholder, so the original can sit inside the
+    // placeholder the drop replaces: the insert (which selects the whole showing placeholder)
+    // then removes it, and nothing is left to delete. A copy lands as the placeholder's content.
+    let replaced_original = s
+        .doc
+        .control_at(&to)
+        .is_some_and(|r| r.control.showing_placeholder && r.control.lock.can_edit() && r.control.kind.takes_typing() && r.contains(&at));
+    // The copy goes in first (tracked, as a paste would), then the original comes out.
+    s.math = None;
+    s.sel = Selection::caret(to.clone());
+    super::paste::insert(s, frag)?;
+    // The insert may have removed a placeholder or moved the caret off `to`: the equation sits
+    // right before the caret it leaves, and the original moved by what its paragraph changed by.
+    let caret = s.sel.focus.clone();
+    let mut new_at = Pos { off: caret.off.saturating_sub(n), ..caret };
+    if !copy && !replaced_original {
+        let mut from = at.clone();
+        if let Some((paras_after, text_after)) = source_from_end {
+            let paths = s.doc.para_paths(at.story);
+            if let Some(path) = paths.len().checked_sub(paras_after + 1).and_then(|i| paths.get(i)) {
+                from.path = path.clone();
+                from.off = len_at(s, &from).saturating_sub(text_after);
+            }
+        }
+        // Never delete unrelated text: what is at `from` must be the equation that moved.
+        if !matches!(s.doc.para_at(&from).and_then(|p| p.object_at(from.off)), Some(InlineObject::Equation { .. })) {
+            return Err(CmdError::Failed("the equation moved by the drop wasn't found again".into()));
+        }
+        s.sel = Selection { anchor: from.clone(), focus: Pos { off: from.off + n, ..from.clone() } };
+        let before = len_at(s, &from);
+        delete_selection(s)?;
+        // A control the original leaves empty shows its placeholder again, as after a cut.
+        super::controls::restore_placeholder(s)?;
+        // What the paragraph lost (or gained back) before the landing shifts it; the original
+        // stays there as a tracked deletion, unless it was the author's own insertion.
+        let after = len_at(s, &from);
+        if new_at.story == from.story && new_at.path == from.path && from.off < new_at.off {
+            new_at.off = (new_at.off + after).saturating_sub(before);
+        }
+    }
+    let nodes = nodes_of(s, &new_at).ok_or_else(|| CmdError::Failed("the equation didn't land".into()))?;
+    s.sel = Selection::caret(new_at.clone());
+    s.math = Some(MathEdit { pos: me::clamp(&nodes, &inner), at: new_at, session });
     result(s)
 }
 
