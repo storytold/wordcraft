@@ -158,8 +158,9 @@ pub(crate) struct Rel {
     pub role: RelationKind,
     /// Resolved package path for internal targets; `None` for external ones.
     pub target_abs: Option<String>,
-    /// Whether every percent-escape in the resolved target decoded to valid UTF-8, so `target_abs`
-    /// carries no lossy replacement text and may be matched against decoded entry names.
+    /// Whether every percent-escape in the resolved target decoded to valid UTF-8 and none encoded a
+    /// separator (`%2F`, `%5C`), so `target_abs` carries no lossy replacement text or invented path
+    /// segments and may be matched against decoded entry names.
     pub target_lossless: bool,
     pub external: bool,
 }
@@ -1662,7 +1663,7 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
 /// invalid escapes cannot collapse onto the same lossy replacement text, and an entry whose name
 /// encodes a separator (`%2F`, `%5C`) is never one either, since an encoded slash is not a path
 /// separator; likewise a target whose
-/// escapes did not decode to valid UTF-8 is never rewritten to a decoded fallback. When entry discovery is
+/// escapes did not decode to valid UTF-8, or that encoded a separator, is never rewritten to a decoded fallback. When entry discovery is
 /// incomplete no decoded fallback is chosen: the exact spelling may sit beyond the examined prefix.
 fn align_targets_with_entries(entries: &[Entry], rels: &mut [RelsPart], entries_complete: bool) {
     observation_contract! {
@@ -1683,7 +1684,7 @@ fn align_targets_with_entries(entries: &[Entry], rels: &mut [RelsPart], entries_
         exact.insert(e.name.to_ascii_lowercase());
         // An encoded `/` or `\` is a character of a segment, not a path separator, so decoding
         // it would move the entry into another folder; such an entry only matches as stored.
-        if e.name.as_bytes().windows(3).any(|w| w[0] == b'%' && (w[1..].eq_ignore_ascii_case(b"2f") || w[1..].eq_ignore_ascii_case(b"5c"))) {
+        if encodes_separator(&e.name) {
             continue;
         }
         if let Ok(name) = String::from_utf8(percent_decode_bytes(&e.name)) {
@@ -1703,8 +1704,9 @@ fn align_targets_with_entries(entries: &[Entry], rels: &mut [RelsPart], entries_
 /// percent-decode each segment, and root-clamp `..` segments (a leading `/` is
 /// package-absolute). Part-name equivalence itself is ASCII case-insensitive (§6.2.2.3) and is
 /// applied by the caller when it looks the result up. Also reports whether every decoded segment
-/// was valid UTF-8: the bytes are checked before the lossy conversion, so `false` marks a path that
-/// contains replacement text and must not be matched against decoded entry names.
+/// was valid UTF-8 and encoded no separator (`%2F`, `%5C`): the bytes are checked before the lossy
+/// conversion, so `false` marks a path that contains replacement text or a decoded separator that
+/// was not one in the target, and must not be matched against decoded entry names.
 pub(crate) fn resolve(dir: &str, target: &str) -> (String, bool) {
     observation_contract! {
         rules: "-";
@@ -1717,6 +1719,9 @@ pub(crate) fn resolve(dir: &str, target: &str) -> (String, bool) {
 
     let mut lossless = true;
     let mut decode = |seg: &str| {
+        if encodes_separator(seg) {
+            lossless = false;
+        }
         let bytes = percent_decode_bytes(seg);
         match String::from_utf8(bytes) {
             Ok(s) => s,
@@ -1740,6 +1745,11 @@ pub(crate) fn resolve(dir: &str, target: &str) -> (String, bool) {
         }
     }
     (parts.join("/"), lossless)
+}
+
+/// Whether `s` contains a percent-encoded path separator (`%2F` or `%5C`).
+fn encodes_separator(s: &str) -> bool {
+    s.as_bytes().windows(3).any(|w| w[0] == b'%' && (w[1..].eq_ignore_ascii_case(b"2f") || w[1..].eq_ignore_ascii_case(b"5c")))
 }
 
 /// Percent-decode a URI path segment to raw bytes; invalid escapes are left as written.
@@ -2306,5 +2316,14 @@ mod tests {
         // `%FF` is lossily decoded to U+FFFD, which `%EF%BF%BD` encodes validly; they are distinct parts.
         assert_eq!(aligned(&["word/media/a%EF%BF%BD.png"], "media/a%FF.png", true), resolve("word", "media/a%FF.png").0);
         assert_eq!(aligned(&["word/media/a%EF%BF%BD.png"], "media/a%EF%BF%BD.png", true), "word/media/a%EF%BF%BD.png");
+    }
+
+    #[test]
+    fn targets_with_an_encoded_separator_never_take_a_decoded_fallback() {
+        // `a%2Fb%20c.png` names one segment; decoding its `%2F` would invent a folder `a`.
+        assert_eq!(aligned(&["word/media/a/b%20c.png"], "media/a%2Fb%20c.png", true), resolve("word", "media/a%2Fb%20c.png").0);
+        assert_eq!(aligned(&["word/media/a\\b%20c.png"], "media/a%5Cb%20c.png", true), resolve("word", "media/a%5Cb%20c.png").0);
+        // Ordinary escapes still align.
+        assert_eq!(aligned(&["word/media/a/b%20c.png"], "media/a/b%20c.png", true), "word/media/a/b%20c.png");
     }
 }
