@@ -348,12 +348,17 @@ pub(crate) const GRAMMAR_CHILD_NOT_ALLOWED: RuleSpec =
 /// Ships at Warning severity.
 pub(crate) const GRAMMAR_CHILD_TOO_MANY: RuleSpec =
     RuleSpec { id: "GRAMMAR-CHILD-TOO-MANY", severity: Severity::Warning, evidence: Evidence::MsDocumented };
-/// `GRAMMAR-ORDER`: a `w:rPr` child violating the one sequence constraint in
-/// `CT_RPr`: the trailing `Sequence` slot (`w:rPrChange`) placed after the
-/// `EG_RPrBase` choice group. Ordering inside that choice group is legal in
-/// either direction (it is an unbounded `Choice` in both the Strict and
-/// Transitional `wml.xsd`) and is never judged. Fires at most once per
-/// `w:rPr` element. Ships at Warning severity.
+/// `GRAMMAR-ORDER`: a `w:rPr` child violating a sequence constraint of
+/// its selected run-properties type. `CT_RPr` places only the trailing
+/// `Sequence` slot (`w:rPrChange`) after the `EG_RPrBase` choice group;
+/// the paragraph variants (`CT_ParaRPr`, `CT_ParaRPrOriginal`) add the
+/// leading track-change `Sequence` slots (`w:ins`, `w:del`,
+/// `w:moveFrom`, `w:moveTo`) ahead of the same choice group, and
+/// `CT_ParaRPr` also carries the trailing slot (`CT_RPrOriginal`
+/// carries no `Sequence` slot). Ordering inside that choice group is
+/// legal in either direction (it is an unbounded `Choice` in both the
+/// Strict and Transitional `wml.xsd`) and is never judged. Fires at
+/// most once per `w:rPr` element. Ships at Warning severity.
 pub(crate) const GRAMMAR_ORDER: RuleSpec = RuleSpec { id: "GRAMMAR-ORDER", severity: Severity::Warning, evidence: Evidence::MsDocumented };
 /// `GRAMMAR-NUMFMT-VALUE`: a `w:numFmt/@w:val` outside the 63-value
 /// `ST_NumberFormat` enumeration (exact, case-sensitive). Checked in Wml-scope

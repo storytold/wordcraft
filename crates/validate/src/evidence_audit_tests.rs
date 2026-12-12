@@ -3447,7 +3447,7 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         rule: "GRAMMAR-REQUIRED-CHILD",
         variant: "default",
         basis: Basis::Spec {
-            citation: "ECMA-376-1 (WordprocessingML, Office Math, DrawingML and chart) and ECMA-376-4 (Transitional) complex-type content models (minOccurs) across the w, m, c and a vocabularies",
+            citation: "ECMA-376-1 (WordprocessingML, Office Math, Bibliography, DrawingML and chart) and ECMA-376-4 (Transitional) complex-type content models (minOccurs) across the w, m, b, wp, pic, a and c vocabularies",
             tolerated_probes: &[],
         },
     },
@@ -3455,7 +3455,7 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         rule: "GRAMMAR-CHILD-NOT-ALLOWED",
         variant: "default",
         basis: Basis::Spec {
-            citation: "ECMA-376-1 (WordprocessingML, Office Math, DrawingML and chart) and ECMA-376-4 (Transitional) complex-type content models (child membership) across the w, m, c and a vocabularies",
+            citation: "ECMA-376-1 (WordprocessingML, Office Math, Bibliography, DrawingML and chart) and ECMA-376-4 (Transitional) complex-type content models (child membership) across the w, m, b, wp, pic, a and c vocabularies",
             tolerated_probes: &[],
         },
     },
@@ -3463,7 +3463,7 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         rule: "GRAMMAR-CHILD-TOO-MANY",
         variant: "default",
         basis: Basis::Spec {
-            citation: "ECMA-376-1 (WordprocessingML, Office Math, DrawingML and chart) and ECMA-376-4 (Transitional) complex-type content models (maxOccurs) across the w, m, c and a vocabularies",
+            citation: "ECMA-376-1 (WordprocessingML, Office Math, Bibliography, DrawingML and chart) and ECMA-376-4 (Transitional) complex-type content models (maxOccurs) across the w, m, b, wp, pic, a and c vocabularies",
             tolerated_probes: &[],
         },
     },
@@ -3471,7 +3471,7 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         rule: "GRAMMAR-ORDER",
         variant: "default",
         basis: Basis::Spec {
-            citation: "ECMA-376-1 CT_RPr sequence (the w:rPrChange Sequence slot after the EG_RPrBase choice group; EG_RPrBase is an unbounded choice via EG_RPrContent in both Strict and Transitional wml.xsd)",
+            citation: "ECMA-376-1 w:rPr sequence constraints (wml.xsd): CT_RPr places only the trailing w:rPrChange Sequence slot after the EG_RPrBase choice group; CT_ParaRPr adds the leading track-change Sequence slots (w:ins, w:del, w:moveFrom, w:moveTo) ahead of the same choice group plus the trailing w:rPrChange slot; CT_ParaRPrOriginal carries the track-change prefix only, and CT_RPrOriginal carries no Sequence slot; EG_RPrBase is an unbounded choice via EG_RPrContent in both Strict and Transitional wml.xsd",
             tolerated_probes: &[],
         },
     },
