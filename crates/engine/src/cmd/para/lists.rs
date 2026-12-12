@@ -1,38 +1,47 @@
 use super::format::fmt;
 use super::{CmdError, CmdResult, LineSpacing, ListKind, NumRef, ParaProps, Session, Style, StyleKind, Value, json, p, sel_result};
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use wordcraft_doc::{Block, Path, StoryRef};
+
+fn same_kind_for(s: &Session, v: &Value, kind: ListKind, n: &NumRef) -> bool {
+    let want = wordcraft_doc::numbering::levels_for(kind);
+    // Is the list's level `i` (with this list's own overrides) the preset's level `i`?
+    let level_is = |i: u8, with_text: bool| match (s.doc.numbering.level(n.num, i), want.get(usize::from(i))) {
+        (Some(l), Some(w)) => {
+            (w.format == wordcraft_doc::section::NumFormat::Bullet) == (l.format == wordcraft_doc::section::NumFormat::Bullet)
+                // A named preset is the same one only in its number style and text: "1." and "A." are
+                // both `%1.`, so picking one over the other changes the list, not switches it off (#4281).
+                && (!with_text || (w.text == l.text && w.format == l.format))
+        }
+        _ => false,
+    };
+    let named = p::str(v, "kind").is_some();
+    // A named preset is told by its first level as well as the paragraph's own, as deeper levels of
+    // two presets can look alike; unless the list starts with the other kind of marker (a bullet
+    // above numbers, or the reverse), where the paragraph's own level decides.
+    let is_bullet = |i: u8| s.doc.numbering.level(n.num, i).map(|l| l.format == wordcraft_doc::section::NumFormat::Bullet);
+    let one_kind_throughout = is_bullet(0) == is_bullet(n.level);
+    level_is(n.level, named) && (!named || !one_kind_throughout || level_is(0, true))
+}
 
 /// Toggle lists using effective paragraph numbering; an explicit off request removes numbering.
 pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
     let kind = p::str(v, "kind").and_then(ListKind::parse).unwrap_or(default);
     let off = p::bool(v, "off").unwrap_or(false);
-    let a = s.sel.ordered().0;
     // Toggle: if every selected paragraph already has this kind of list, remove it.
-    let current: Vec<Option<NumRef>> = crate::cmd::selected_paths(s)
+    let current: Vec<Option<NumRef>> = crate::cmd::selected_positions(s)
         .iter()
-        .map(|p| s.doc.para(a.story, p).and_then(|x| s.doc.styles.resolve_para(&x.props).numbering).filter(|n| n.num != 0))
+        .map(|at| {
+            s.doc
+                .para(at.story, &at.path)
+                .and_then(|x| s.doc.styles.resolve_para(&x.props).numbering)
+                .filter(|n| n.num != 0)
+        })
         .collect();
-    let same_kind = |n: &NumRef| {
-        let want = wordcraft_doc::numbering::levels_for(kind);
-        // Is the list's level `i` (with this list's own overrides) the preset's level `i`?
-        let level_is = |i: u8, with_text: bool| match (s.doc.numbering.level(n.num, i), want.get(usize::from(i))) {
-            (Some(l), Some(w)) => {
-                (w.format == wordcraft_doc::section::NumFormat::Bullet) == (l.format == wordcraft_doc::section::NumFormat::Bullet)
-                    // A named preset is the same one only in its number style and text: "1." and "A." are
-                    // both `%1.`, so picking one over the other changes the list, not switches it off (#4281).
-                    && (!with_text || (w.text == l.text && w.format == l.format))
-            }
-            _ => false,
-        };
-        let named = p::str(v, "kind").is_some();
-        // A named preset is told by its first level as well as the paragraph's own, as deeper levels of
-        // two presets can look alike; unless the list starts with the other kind of marker (a bullet
-        // above numbers, or the reverse), where the paragraph's own level decides.
-        let is_bullet = |i: u8| s.doc.numbering.level(n.num, i).map(|l| l.format == wordcraft_doc::section::NumFormat::Bullet);
-        let one_kind_throughout = is_bullet(0) == is_bullet(n.level);
-        level_is(n.level, named) && (!named || !one_kind_throughout || level_is(0, true))
-    };
-    let remove = off || (!current.is_empty() && current.iter().all(|n| n.as_ref().is_some_and(same_kind)));
+    let remove = off || (!current.is_empty() && current.iter().all(|n| {
+        n.as_ref().is_some_and(|n| same_kind_for(s, v, kind, n))
+    }));
     if remove {
         let keep_list_style = s.doc.styles.resolve_para(&ParaProps { style: Some("ListParagraph".into()), ..Default::default() }).numbering.is_some();
         return fmt(s, &|p| {
@@ -46,33 +55,58 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
             }
         });
     }
-    // Continue the list of the previous paragraph if it has the same kind; else a new list.
-    let prev_num = s
-        .doc
-        .prev_para(a.story, &a.path)
-        .and_then(|q| s.doc.para(a.story, &q).and_then(|x| x.props.numbering))
-        .filter(|n| n.num != 0 && same_kind(&NumRef { level: 0, ..*n }));
-    let num = match prev_num {
-        Some(n) => n.num,
-        None => match kind {
-            ListKind::Bullet | ListKind::BulletChar(_) => match s.doc.numbering.find_kind(kind) {
+    // Continue the list of the previous paragraph *in the same story* when it has the same
+    // kind. A disjoint selection can span body and header paragraphs; the old focus-story
+    // lookup wrote the body's list id into a header target (#10123 review).
+    let positions = crate::cmd::selected_positions(s);
+    // Build each story's paragraph-path list once. `Document::prev_para` rebuilds the whole
+    // `para_paths(story)` Vec on every call, so calling it per selected paragraph is quadratic
+    // for a large selection in one story. Cache only the paths: numbering is read from the live
+    // document below, so earlier edits in this loop are still observed (#10123 review).
+    let mut paths_by_story: std::collections::HashMap<StoryRef, Vec<Path>> = std::collections::HashMap::new();
+    let mut new_num: Option<u32> = None;
+    for at in positions {
+        let prev_path = {
+            let paths = paths_by_story.entry(at.story).or_insert_with(|| s.doc.para_paths(at.story));
+            paths
+                .binary_search(&at.path)
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .map(|i| paths[i].clone())
+        };
+        let prev_num = prev_path
+            .and_then(|q| s.doc.para(at.story, &q).and_then(|x| x.props.numbering))
+            .filter(|n| n.num != 0 && same_kind_for(s, v, kind, &NumRef { level: 0, ..*n }));
+        let num = match prev_num {
+            Some(n) => n.num,
+            None => match new_num {
                 Some(n) => n,
-                None => Arc::make_mut(&mut s.doc.numbering).try_add_list(kind)?,
+                None => {
+                    let n = match kind {
+                        ListKind::Bullet | ListKind::BulletChar(_) => match s.doc.numbering.find_kind(kind) {
+                            Some(n) => n,
+                            None => Arc::make_mut(&mut s.doc.numbering).try_add_list(kind)?,
+                        },
+                        _ => Arc::make_mut(&mut s.doc.numbering).try_add_list(kind)?,
+                    };
+                    new_num = Some(n);
+                    n
+                }
             },
-            _ => Arc::make_mut(&mut s.doc.numbering).try_add_list(kind)?,
-        },
-    };
-    fmt(s, &|p| {
-        let level = p.numbering.filter(|n| n.num != 0).map(|n| n.level).unwrap_or(0);
-        p.numbering = Some(NumRef { num, level });
-        p.indent_left = None;
-        p.indent_first = None;
-        p.indent_left_chars = None;
-        p.indent_first_chars = None;
-        if p.style.is_none() || p.style.as_deref() == Some("Normal") {
-            p.style = Some("ListParagraph".into());
+        };
+        let para = s.doc.para_mut(at.story, &at.path)?;
+        let level = para.props.numbering.filter(|n| n.num != 0).map(|n| n.level).unwrap_or(0);
+        para.props.numbering = Some(NumRef { num, level });
+        para.props.indent_left = None;
+        para.props.indent_first = None;
+        para.props.indent_left_chars = None;
+        para.props.indent_first_chars = None;
+        if para.props.style.is_none() || para.props.style.as_deref() == Some("Normal") {
+            para.props.style = Some("ListParagraph".into());
         }
-    })
+        para.touch();
+    }
+    sel_result(s)
 }
 
 pub(super) fn restart_numbering(s: &mut Session, _: &Value) -> CmdResult {
@@ -100,27 +134,146 @@ pub(super) fn restart_numbering(s: &mut Session, _: &Value) -> CmdResult {
     sel_result(s)
 }
 
+fn canonical_style_id(sheet: &wordcraft_doc::StyleSheet, id: &str) -> String {
+    // Content can name a style by its id or its display name; count both against the canonical id.
+    let Some(st) = sheet.find(id) else {
+        return id.to_string();
+    };
+    // A linked pair is shown once, as its paragraph half. A run formatted with the character
+    // half therefore has to count towards that half, or a linked style used only as a character
+    // style reports `useCount: 0` and disappears from the Styles pane's "In Use" filter.
+    if st.kind == StyleKind::Character
+        && let Some(para_id) = st.linked.as_deref()
+        && let Some(para) = sheet.get(para_id)
+        && para.kind == StyleKind::Paragraph
+        && para.linked.as_deref() == Some(st.id.as_str())
+    {
+        return para.id.clone();
+    }
+    st.id.clone()
+}
+
+fn add_count_with(
+    counts: &mut BTreeMap<String, usize>,
+    sheet: &wordcraft_doc::StyleSheet,
+    id: &str,
+    fold_linked_character: bool,
+) {
+    // A linked character reference folds into its paragraph half only when it is stored on a
+    // run. `para.set` can also store a character-style id in paragraph properties; that must be
+    // counted as the character style itself, not advertised as a Heading1 paragraph use the
+    // Select All / Reapply actions cannot find (#10123 round-9 review).
+    let canon = if fold_linked_character {
+        canonical_style_id(sheet, id)
+    } else {
+        sheet.find(id).map_or_else(|| id.to_string(), |st| st.id.clone())
+    };
+    *counts.entry(canon).or_insert(0) += 1;
+}
+
+fn add_run_count(counts: &mut BTreeMap<String, usize>, sheet: &wordcraft_doc::StyleSheet, id: &str) {
+    add_count_with(counts, sheet, id, true);
+}
+
+fn add_para_count(counts: &mut BTreeMap<String, usize>, sheet: &wordcraft_doc::StyleSheet, id: &str) {
+    add_count_with(counts, sheet, id, false);
+}
+
+/// How many paragraphs, runs and tables reference each style, keyed by canonical style id.
+/// Paragraphs without an explicit pStyle count towards the sheet's default style (Normal), so
+/// "Styles in use" never hides Normal. Both the Manage Styles dialog and the right-hand Styles
+/// pane read this: the pane's right-click shows the number, and the dialog's recommended sort
+/// uses it so custom styles (which have no `uiPriority`) visibly respond to the sort choice.
+///
+/// The result is cached for the document revision. The Styles pane asks for it on every frame;
+/// without the cache every idle repaint would walk the whole document and its headers/footers.
+pub fn style_use_counts(s: &Session) -> BTreeMap<String, usize> {
+    let stamp = (s.document_id(), s.rev());
+    let mut cache = s.style_counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((made_for, counts)) = cache.as_ref()
+        && *made_for == stamp
+    {
+        return counts.clone();
+    }
+
+    let mut counts = BTreeMap::new();
+
+    fn walk_blocks(blocks: &wordcraft_doc::Blocks, sheet: &wordcraft_doc::StyleSheet, counts: &mut BTreeMap<String, usize>) {
+        for b in blocks {
+            match &**b {
+                Block::Para(p) => {
+                    let id = p.props.style.clone().unwrap_or_else(|| sheet.resolve_para(&p.props).style);
+                    // `para.set` can store a character-style id in paragraph properties. That is a
+                    // raw reference, not an actionable instance: Select All / Reapply for character
+                    // styles only match runs. Counting it here makes Manage Styles report `inUse`
+                    // and `useCount` for a style no action can find (#10123 round-10 review).
+                    if !sheet.find(&id).is_some_and(|st| st.kind == StyleKind::Character) {
+                        add_para_count(counts, sheet, &id);
+                    }
+                    for r in &p.runs {
+                        if let Some(id) = &r.props.style {
+                            add_run_count(counts, sheet, id);
+                        }
+                    }
+                }
+                Block::Table(t) => {
+                    if let Some(id) = &t.props.style {
+                        add_para_count(counts, sheet, id);
+                    }
+                    for row in &t.rows {
+                        for cell in &row.cells {
+                            walk_blocks(&cell.blocks, sheet, counts);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for story in [wordcraft_doc::StoryRef::Body]
+        .into_iter()
+        .chain(s.doc.parts.keys().map(|k| wordcraft_doc::StoryRef::Part(*k)))
+    {
+        if let Some(blocks) = s.doc.story(story) {
+            walk_blocks(blocks, &s.doc.styles, &mut counts);
+        }
+    }
+    *cache = Some((stamp, counts.clone()));
+    counts
+}
+
 /// Manage Styles' list: paragraph, character, linked and table styles (a linked pair once, as
-/// its paragraph half), sorted as recommended (priority, then name) or alphabetically.
+/// its paragraph half), sorted as recommended (most used, then priority, then name) or
+/// alphabetically.
 pub fn manage_list(s: &Session, alphabetical: bool) -> Value {
     let sheet = &s.doc.styles;
+    let counts = style_use_counts(s);
+    let in_use = |st: &Style| counts.contains_key(&st.id);
     let links_back = |a: &Style, b: &str| sheet.get(b).is_some_and(|x| x.linked.as_deref() == Some(a.id.as_str()));
     let mut list: Vec<&Style> = sheet
         .styles
         .iter()
         .filter(|st| match st.kind {
             StyleKind::Numbering => false,
-            // The character half of a linked pair is listed as the linked style.
-            StyleKind::Character => {
-                !st.linked.as_deref().is_some_and(|l| sheet.get(l).is_some_and(|x| x.kind == StyleKind::Paragraph) && links_back(st, l))
-            }
+            // The character half of a linked pair is listed as the linked style. The rule lives
+            // on StyleSheet so the Organizer's list folds the same pair (Word's visible list).
+            StyleKind::Character => !sheet.is_linked_character_twin(st),
             _ => true,
         })
         .collect();
     if alphabetical {
         list.sort_by_cached_key(|st| st.name.to_lowercase());
     } else {
-        list.sort_by_cached_key(|st| (st.priority.unwrap_or(99), st.name.to_lowercase()));
+        // "As Recommended": most used first, then Word's uiPriority, then name. Custom styles
+        // almost always have no uiPriority; without the usage key they all fell back to name and
+        // switching the sort order looked like it did nothing.
+        list.sort_by_cached_key(|st| {
+            (
+                std::cmp::Reverse(counts.get(&st.id).copied().unwrap_or(0)),
+                st.priority.unwrap_or(99),
+                st.name.to_lowercase(),
+            )
+        });
     }
     Value::Array(
         list.into_iter()
@@ -136,11 +289,15 @@ pub fn manage_list(s: &Session, alphabetical: bool) -> Value {
                     StyleKind::Character => "character",
                     _ => "table",
                 };
+                let builtin = st.builtin || (st.kind == StyleKind::Table && crate::cmd::table_style::is_builtin_table_style(st));
                 json!({
                     "id": st.id,
                     "name": st.name,
                     "type": ty,
-                    "builtIn": st.builtin || (st.kind == StyleKind::Table && crate::cmd::table_style::is_builtin_table_style(st)),
+                    "builtIn": builtin,
+                    "inUse": in_use(st),
+                    "useCount": counts.get(&st.id).copied().unwrap_or(0),
+                    "custom": !builtin,
                     "inGallery": st.quick && !st.hidden && st.kind != StyleKind::Table,
                     "hidden": st.hidden,
                     "basedOn": st.based_on.as_deref().and_then(|b| sheet.get(b)).map(|b| b.name.clone()),
@@ -225,4 +382,57 @@ pub fn list_buttons(doc: &wordcraft_doc::Document, numbering: Option<NumRef>) ->
     };
     let multilevel = (0..9u8).any(joined);
     ListButtons { bullets, numbering: !bullets, multilevel }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Session;
+    use wordcraft_doc::{Path, StoryRef, Style, StyleKind};
+
+    #[test]
+    fn a_character_style_in_paragraph_props_is_not_an_actionable_use() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha"));
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.get_mut("Heading1").unwrap().linked = Some("Heading1Char".into());
+            styles.styles.push(Style {
+                id: "Heading1Char".into(),
+                name: "Heading 1 Char".into(),
+                kind: StyleKind::Character,
+                linked: Some("Heading1".into()),
+                ..Default::default()
+            });
+        }
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1Char".into());
+        s.touch();
+
+        let counts = style_use_counts(&s);
+        assert_eq!(counts.get("Heading1"), None, "a paragraph-property character reference is not a paragraph use");
+        assert_eq!(counts.get("Heading1Char"), None, "it is not a selectable character-style instance either");
+        let picked = s.run("styles.selectAll", &serde_json::json!({"style": "Heading1Char"})).unwrap();
+        assert_eq!(picked["count"], serde_json::json!(0), "Manage Styles must not advertise an action that finds nothing");
+    }
+
+    #[test]
+    fn a_multi_paragraph_selection_continues_one_list_without_rescanning_paths() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("A\nB\nC\nD"));
+        s.run("select.all", &serde_json::json!({})).unwrap();
+        s.run("para.numbering", &serde_json::json!({})).unwrap();
+
+        let mut num = None;
+        for block in 0..4 {
+            let n = s
+                .doc
+                .para(StoryRef::Body, &Path::top(block))
+                .and_then(|p| p.props.numbering)
+                .filter(|n| n.num != 0)
+                .unwrap_or_else(|| panic!("paragraph {block} did not join a list"));
+            if let Some(expected) = num {
+                assert_eq!(expected, n.num, "earlier list ids must propagate to later paragraphs");
+            } else {
+                num = Some(n.num);
+            }
+        }
+    }
 }

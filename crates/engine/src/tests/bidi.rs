@@ -95,6 +95,27 @@ fn para_set_on_page_follows_each_paragraphs_own_direction() {
 }
 
 #[test]
+fn align_buttons_resolve_each_targets_own_direction_from_its_style() {
+    // Over a selection spanning an LTR paragraph and one whose RTL comes only from its paragraph
+    // style (no direct `bidi`), "left" must mean each paragraph's own visual left edge (#10123
+    // post-push review). Reusing the caret paragraph's direction aligns the style-RTL paragraph
+    // to its visual right.
+    let mut s = session("Hello\nשלום", false);
+    Arc::make_mut(&mut s.doc.styles).upsert(wordcraft_doc::styles::Style {
+        id: "RtlBody".into(), name: "Rtl Body".into(), kind: wordcraft_doc::styles::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { bidi: Some(true), ..Default::default() },
+        ..Default::default()
+    });
+    s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().props.style = Some("RtlBody".into());
+    assert_eq!(props(&s, 1).bidi, None, "the second paragraph has no direct direction: it is inherited from its style");
+    // Caret stays in the first (LTR) paragraph; select across both and set the page-left edge.
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "para.align", json!({"value": "left"}));
+    assert_eq!(props(&s, 0).align, Some(Align::Left), "LTR paragraph: page-left is logical left");
+    assert_eq!(props(&s, 1).align, Some(Align::Right), "style-RTL paragraph: page-left is logical right");
+}
+
+#[test]
 fn font_commands_reach_persian_text() {
     let mut s = session("کتاب خوب", true);
     run(&mut s, "select.all", json!({}));

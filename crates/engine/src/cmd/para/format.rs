@@ -18,9 +18,8 @@ pub fn cur(s: &Session) -> wordcraft_doc::resolve::ResolvedPara {
 }
 
 pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
-        let para = s.doc.para_mut(story, &path)?;
+    for at in crate::cmd::selected_positions(s) {
+        let para = s.doc.para_mut(at.story, &at.path)?;
         f(&mut para.props);
         para.touch();
     }
@@ -29,22 +28,35 @@ pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
 
 /// `a` is the alignment as seen on the page (the buttons): in a right-to-left paragraph
 /// Align Left is its end edge.
+/// Resolve each target paragraph's own direction before converting a page edge. A paragraph can
+/// inherit RTL from its style without a direct `bidi` value (a header, for instance); reusing the
+/// caret paragraph's direction would align it to the wrong visual side (#10123 post-push review).
+/// This mirrors `set_props`, which resolves direction per paragraph with `resolve_para`.
+fn align_in_each_direction(s: &mut Session, edge: impl Fn(&wordcraft_doc::resolve::ResolvedPara) -> Align) -> CmdResult {
+    for at in crate::cmd::selected_positions(s) {
+        let Some(para) = s.doc.para(at.story, &at.path) else { continue };
+        let resolved = s.doc.styles.resolve_para(&para.props);
+        let logical = edge(&resolved);
+        let para = s.doc.para_mut(at.story, &at.path)?;
+        para.props.align = Some(logical);
+        para.touch();
+    }
+    sel_result(s)
+}
+
 pub(super) fn align(s: &mut Session, a: Align) -> CmdResult {
     let r = cur(s);
-    // Clicking the active alignment again returns to the start edge (Word).
+    // Clicking the active alignment again returns to the start edge (Word). The toggle decision
+    // is made at the caret; each selected paragraph still converts that choice in its own
+    // resolved direction below.
     let logical = a.visual(r.bidi);
     let target = if r.align == logical && logical != Align::Left { None } else { Some(a) };
-    let focus_rtl = r.bidi;
-    fmt(s, &|p| {
-        let rtl = p.bidi.unwrap_or(focus_rtl);
-        p.align = Some(target.map_or(Align::Left, |a| a.visual(rtl)));
-    })
+    align_in_each_direction(s, |p| target.map_or(Align::Left, |a| a.visual(p.bidi)))
 }
 
 /// Set the alignment as seen on the page in every selected paragraph, in its own direction.
 pub(super) fn set_align(s: &mut Session, a: Align) -> CmdResult {
-    let focus_rtl = cur(s).bidi;
-    fmt(s, &|p| p.align = Some(a.visual(p.bidi.unwrap_or(focus_rtl))))
+    align_in_each_direction(s, |p| a.visual(p.bidi))
 }
 
 /// Paragraph reading order (Word's Right-to-Left / Left-to-Right Text Direction buttons). Only
@@ -119,16 +131,16 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
     };
     let indent = |k: &str| p::f32(&page, k).map(|x| x.clamp(-1584.0, 1584.0));
     let (left, right) = (indent("left"), indent("right"));
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
-        let Some(para) = s.doc.para(story, &path) else { continue };
+    for at in crate::cmd::selected_positions(s) {
+        let story = at.story;
+        let Some(para) = s.doc.para(story, &at.path) else { continue };
         let rtl = s.doc.styles.resolve_para(&para.props.clone().overlaid(&props)).bidi;
         let anchor_lock = props
             .frame
             .as_ref()
             .filter(|frame| frame.anchor_lock.is_none())
             .and_then(|_| para.props.frame.as_ref().and_then(|frame| frame.anchor_lock));
-        let para = s.doc.para_mut(story, &path)?;
+        let para = s.doc.para_mut(story, &at.path)?;
         para.props.overlay(&props);
         if let (Some(anchor_lock), Some(frame)) = (anchor_lock, para.props.frame.as_mut()) {
             frame.anchor_lock = Some(anchor_lock);
@@ -153,11 +165,11 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
             points(props.indent_right.is_some() || end.is_some(), props.indent_right_chars),
             points(props.indent_first.is_some(), props.indent_first_chars),
         ];
-        let Some(para) = s.doc.para(story, &path) else { continue };
+        let Some(para) = s.doc.para(story, &at.path) else { continue };
         let chars = s.doc.styles.resolve_para(&para.props).indent_chars;
         let [l, r, f] = [0, 1, 2].map(|i| set[i] && chars[i] != 0.0);
         if l || r || f {
-            s.doc.para_mut(story, &path)?.props.cancel_char_indents(l, r, f);
+            s.doc.para_mut(story, &at.path)?.props.cancel_char_indents(l, r, f);
         }
     }
     sel_result(s)
@@ -174,15 +186,13 @@ pub(in crate::cmd) fn drop_direct_indents(p: &mut ParaProps) {
 }
 
 pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
-    let a = s.sel.ordered().0;
-    let paths = crate::cmd::selected_paths(s);
     let tab = s.doc.settings.default_tab.max(1.0);
-    for path in paths {
+    for at in crate::cmd::selected_positions(s) {
         let (num, left) = {
-            let Some(p) = s.doc.para(a.story, &path) else { continue };
+            let Some(p) = s.doc.para(at.story, &at.path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
         };
-        let para = s.doc.para_mut(a.story, &path)?;
+        let para = s.doc.para_mut(at.story, &at.path)?;
         match num {
             Some(n) => {
                 let level = n.level.saturating_add(1).min(8);
@@ -202,15 +212,13 @@ pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
 }
 
 pub fn outdent(s: &mut Session, _: &Value) -> CmdResult {
-    let a = s.sel.ordered().0;
-    let paths = crate::cmd::selected_paths(s);
     let tab = s.doc.settings.default_tab.max(1.0);
-    for path in paths {
+    for at in crate::cmd::selected_positions(s) {
         let (num, left) = {
-            let Some(p) = s.doc.para(a.story, &path) else { continue };
+            let Some(p) = s.doc.para(at.story, &at.path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
         };
-        let para = s.doc.para_mut(a.story, &path)?;
+        let para = s.doc.para_mut(at.story, &at.path)?;
         match num {
             Some(n) => {
                 let level = n.level.saturating_sub(1);
