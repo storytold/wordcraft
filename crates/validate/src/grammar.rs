@@ -1167,15 +1167,20 @@ impl GrammarWalk {
             }
         }
         // Whether this element is a compatibility wrapper: its qualified
-        // name is named by the in-scope mc:ProcessContent and its
-        // namespace is named by mc:Ignorable, so a consumer that does not
-        // understand it unwraps it and its children take the nearest
-        // non-wrapper ancestor as their effective parent. A named element
-        // whose namespace is not ignorable (or whose MCE state is
-        // unresolved) cannot be resolved to an effective parent.
+        // name matches a process-content name pair declared by the
+        // in-scope mc:ProcessContent (ECMA-376 Part 3 section 7.3: a pair
+        // whose local part is "*" matches every local name in its
+        // namespace) and its namespace is named by mc:Ignorable, so a
+        // consumer that does not understand it unwraps it and its
+        // children take the nearest non-wrapper ancestor as their
+        // effective parent. A named element whose namespace is not
+        // ignorable (or whose MCE state is unresolved) cannot be resolved
+        // to an effective parent.
         let ns_uri = ev.ns.map(|b| String::from_utf8_lossy(b).into_owned());
-        let exact = ns_uri.as_ref().is_some_and(|ns| process.iter().any(|(pns, pl)| pns == ns && pl == ev.local));
-        let local_match = process.iter().any(|(_, pl)| pl == ev.local);
+        let exact = ns_uri
+            .as_ref()
+            .is_some_and(|ns| process.iter().any(|(pns, pl)| pns == ns && (pl == ev.local || pl == "*")));
+        let local_match = process.iter().any(|(_, pl)| pl == ev.local || pl == "*");
         let ignorable_elem = ns_uri.as_ref().is_some_and(|ns| ignorable.contains(ns));
         let wrapper = exact && ignorable_elem;
         let unresolved_candidate = !wrapper && ((exact && !ignorable_elem) || (unresolved && local_match));

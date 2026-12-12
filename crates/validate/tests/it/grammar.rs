@@ -264,6 +264,26 @@ fn grammar_process_content_wrapper_unwraps_for_required_child() {
     let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert!(hits[0].message.contains("m:num"), "{:?}", hits[0]);
+
+    // (d) A wildcard selector (ECMA-376 Part 3 section 7.3): the token
+    // "x:*" declares the pair (urn:other, "*"), which matches every local
+    // name in that namespace, so x:wrap unwraps exactly as in (a).
+    let report = validate(&mc_doc(r#"mc:Ignorable="x" mc:ProcessContent="x:*""#, &format!("<x:wrap>{num}</x:wrap>{den}")));
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{:?}", report.findings);
+    assert!(grammar_findings(&report).is_empty(), "{:?}", report.findings);
+
+    // (e) Wildcard control: a pair declared for a DIFFERENT namespace
+    // ("y:*" with y bound to urn:other2) does not match x:wrap in
+    // urn:other, so nothing unwraps and the numerator is still missing.
+    let report = validate(&mc_doc(
+        r#"xmlns:y="urn:other2" mc:Ignorable="x" mc:ProcessContent="y:*""#,
+        &format!("<x:wrap>{num}</x:wrap>{den}"),
+    ));
+    assert_eq!(report.verdict, Verdict::Pass);
+    let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].message.contains("m:num"), "{:?}", hits[0]);
 }
 
 #[test]
