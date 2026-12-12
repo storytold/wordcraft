@@ -278,11 +278,11 @@ fn case3_form_feed_is_not_a_declaration_separator() {
     };
     for dtd in [
         // Form feed between the entity name and its value.
-        format!("<!DOCTYPE w:document [<!ENTITY n\u{000C}'urn:other'>]>"),
+        "<!DOCTYPE w:document [<!ENTITY n\u{000C}'urn:other'>]>",
         // Form feed between two declarations.
-        format!("<!DOCTYPE w:document [<!ENTITY n \"urn:other\">\u{000C}<!ENTITY m \"urn:unused\">]>"),
+        "<!DOCTYPE w:document [<!ENTITY n \"urn:other\">\u{000C}<!ENTITY m \"urn:unused\">]>",
     ] {
-        let report = build(&dtd);
+        let report = build(dtd);
         assert!(has_mc_note(&report), "{dtd}: {report:?}");
         assert!(!has_rule(&report, "STRUCT-TC-NO-P"), "{dtd}: {report:?}");
         assert!(!has_rule(&report, "REL-REF-MISSING"), "{dtd}: {report:?}");
