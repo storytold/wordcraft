@@ -574,6 +574,10 @@ fn createdate_inserted_into_opened_file_without_creation_date() {
     s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#})).unwrap();
     let results: Vec<String> = fields(&s).into_iter().map(|f| f.1).collect();
     assert_eq!(results, ["2019-05".to_string(), expected.clone(), expected]);
+    s.stamp_save();
+    assert_eq!(s.doc.core.created, "sometime in May");
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(fields(&s).into_iter().map(|f| f.1).collect::<Vec<_>>(), results);
 }
 
 #[test]
