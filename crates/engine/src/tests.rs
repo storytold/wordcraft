@@ -18094,3 +18094,45 @@ fn a_checked_save_writes_only_over_the_file_it_expects() {
     assert_eq!(crate::io::file_stamp(&path), Some(stamp));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #1938: rows copied out of a table arrive without their `<table>` (a CF_HTML fragment, or a
+/// browser's `<tbody>` copy). They paste as a table, the same as a whole `<table>` does.
+#[test]
+fn pasting_table_rows_without_their_table_makes_a_table() {
+    let rows = "<tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr>";
+    let whole = format!("<table>{rows}</table>");
+    let cf = |inner: &str| format!("<html><body><!--StartFragment-->{inner}<!--EndFragment--></body></html>");
+    let tables = |s: &Session| s.doc.body.iter().filter(|b| b.as_table().is_some()).count();
+    let paras_with = |s: &Session, t: &str| s.doc.body.iter().filter(|b| b.as_para().is_some_and(|p| p.text == t)).count();
+    let mut reference = s();
+    run(&mut reference, "edit.paste", json!({"text": "a\tb\nc\td", "html": cf(&whole)}));
+    assert_eq!(tables(&reference), 1, "a whole table pastes as a table");
+    for (name, html) in [
+        ("bare rows", cf(rows)),
+        ("tbody", cf(&format!("<tbody>{rows}</tbody>"))),
+        ("upper case", cf(&rows.to_uppercase())),
+        ("rows, no wrapper", rows.to_string()),
+    ] {
+        for id in ["edit.paste", "edit.pasteSpecial"] {
+            let mut s = s();
+            let before = s.doc.clone();
+            run(&mut s, id, json!({"as": "html", "text": "a\tb\nc\td", "html": html}));
+            assert_eq!(tables(&s), 1, "{name} via {id}: one table");
+            assert_eq!(paras_with(&s, "a"), 0, "{name} via {id}: cells are not loose paragraphs");
+            let t = s.doc.body.iter().find_map(|b| b.as_table()).expect("a table");
+            let shape = |t: &wordcraft_doc::table::Table| (t.rows.len(), t.rows.iter().map(|r| r.cells.len()).collect::<Vec<_>>());
+            let want = reference.doc.body.iter().find_map(|b| b.as_table()).map(shape);
+            assert_eq!(Some(shape(t)), want, "{name} via {id}: the shape of the whole table");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc, before, "{name} via {id}: one undo");
+        }
+    }
+    // A lone cell is not a row: it stays text, as in Word.
+    let mut one = s();
+    run(&mut one, "edit.paste", json!({"text": "a", "html": cf("<td>a</td><td>b</td>")}));
+    assert_eq!(tables(&one), 0);
+    // Keep Text Only never builds a table.
+    let mut plain = s();
+    run(&mut plain, "edit.pasteSpecial", json!({"as": "text", "text": "a\tb", "html": cf(rows)}));
+    assert_eq!(tables(&plain), 0);
+}

@@ -1418,3 +1418,24 @@ fn odt_list_item_later_paragraphs_stay_in_the_item() {
     assert!(one < still && still < two, "{html}");
     assert!(html[one..still].matches("</li>").count() == 0, "later paragraph left item 1: {html}");
 }
+
+/// #1938: rows without their `<table>` (a partial table copy) read as a table; a lone cell and a
+/// page that has its own table are left as they were.
+#[test]
+fn html_rows_without_a_table_read_as_a_table() {
+    let tables = |h: &str| crate::html::import(h).unwrap().body.iter().filter(|b| b.as_table().is_some()).count();
+    let rows = "<tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr>";
+    assert_eq!(tables(rows), 1);
+    assert_eq!(tables(&format!("<p>x</p><TBODY>{rows}</TBODY><p>y</p>")), 1);
+    assert_eq!(tables(&format!("<table>{rows}</table>")), 1);
+    assert_eq!(tables("<td>a</td><td>b</td>"), 0);
+    // A last row left open still belongs to the table.
+    let open = crate::html::import("<tr><td>a</td></tr><tr><td>b</td>").unwrap();
+    assert_eq!(open.body.iter().filter(|b| b.as_table().is_some()).count(), 1);
+    assert!(!open.body.iter().filter_map(|b| b.as_para()).any(|p| p.text.contains('b')), "row b fell out of the table");
+    // A `</track>` after the rows is not a row end: the text after the table stays after it.
+    let doc = crate::html::import(&format!("{rows}<p>x<video><track src=a></track></video>after</p>")).unwrap();
+    let table = doc.body.iter().position(|b| b.as_table().is_some()).unwrap();
+    let after = doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.text.starts_with('x'))).unwrap();
+    assert!(table < after, "text after the rows moved above the table");
+}
