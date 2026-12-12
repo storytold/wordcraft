@@ -5255,3 +5255,95 @@ fn pdf_link_to_bookmark_shadowed_by_hidden_follower_text_goes_to_the_head() {
     assert!(texts[0].contains("Head drawn text") && !texts[0].contains("Hidden follower"), "{texts:?}");
     assert_eq!(dests, vec![0], "#dup goes to the head's drawn bookmark on page 1; #hiddenonly has no destination: {texts:?}");
 }
+
+/// #7286: a text box nested inside a chain follower's hidden own text is never drawn
+/// either, so its bookmarks must not shadow a drawn bookmark in a box nested under the
+/// head, even when the follower (and its nested box) are visited first.
+#[test]
+fn pdf_link_to_bookmark_under_hidden_follower_subtree_goes_to_the_head_nested_box() {
+    use hayro_syntax::object::{Array, Dict};
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+
+    let mut d = Document::new();
+    let shape = |story| InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 220.0,
+        h: 80.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 72.0, y: 180.0, ..Default::default() },
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let nested_shape = |story| InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 144.0,
+        h: 48.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float::default(),
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    // W: nested under the head's drawn text, carrying the visible "dup".
+    let mut w_para = Paragraph::with_text("Nested head box text", CharProps::default());
+    w_para.insert_object(0, InlineObject::BookmarkStart { name: "dup".into() }, &CharProps::default()).unwrap();
+    let w = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(w_para)]);
+    // N: nested under the follower's hidden text, carrying "dup" and a hidden-only name.
+    let mut n_para = Paragraph::with_text("Hidden nested text", CharProps::default());
+    n_para.insert_object(0, InlineObject::BookmarkStart { name: "dup".into() }, &CharProps::default()).unwrap();
+    n_para.insert_object(7, InlineObject::BookmarkStart { name: "hiddenonly".into() }, &CharProps::default()).unwrap();
+    let n = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(n_para)]);
+    // H (chain head) draws "Head drawn text" with W nested in it; F (follower) holds N.
+    let mut h_para = Paragraph::with_text("Head drawn text", CharProps::default());
+    let at = h_para.len();
+    h_para.insert_object(at, nested_shape(w), &CharProps::default()).unwrap();
+    let head = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(h_para)]);
+    let mut f_para = Paragraph::with_text("Hidden follower text", CharProps::default());
+    let at = f_para.len();
+    f_para.insert_object(at, nested_shape(n), &CharProps::default()).unwrap();
+    let follower = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(f_para)]);
+    d.parts.get_mut(&head).unwrap().body.next = Some(follower);
+
+    // Body order visits the follower's shape before the head's shape.
+    let mut follower_anchor = Paragraph::new();
+    follower_anchor.insert_object(0, shape(follower), &CharProps::default()).unwrap();
+    let mut links = Paragraph::new();
+    for (label, target) in [("ToDup", "#dup"), (" ToHidden", "#hiddenonly")] {
+        let at = links.len();
+        links.insert_text(at, label, &CharProps { link: Some(target.into()), ..Default::default() }).unwrap();
+    }
+    let mut head_anchor = Paragraph::new();
+    head_anchor.insert_object(0, shape(head), &CharProps::default()).unwrap();
+    d.body = vec![para_block(follower_anchor), para_block(links), para_block(head_anchor)];
+
+    let bytes = export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap();
+    let texts = extract_text(&bytes);
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let page_ids: Vec<_> = pdf.pages().iter().map(|p| p.raw().obj_id()).collect();
+    let dests: Vec<i64> = pdf.pages()[0]
+        .raw()
+        .get::<Array>(b"Annots")
+        .map(|a| a.iter::<Dict>().collect::<Vec<_>>())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|a| a.get::<Array>(b"Dest"))
+        .map(|dest| {
+            page_ids.iter().position(|&pid| pid == dest.raw_iter().next().and_then(|o| o.as_obj_ref()).map(Into::into)).map_or(-1, |i| i as i64)
+        })
+        .collect();
+    assert!(
+        texts[0].contains("Head drawn text")
+            && texts[0].contains("Nested head box text")
+            && !texts[0].contains("Hidden follower")
+            && !texts[0].contains("Hidden nested"),
+        "{texts:?}"
+    );
+    assert_eq!(dests, vec![0], "#dup goes to the drawn nested box on page 1; #hiddenonly has no destination: {texts:?}");
+}
