@@ -3245,7 +3245,7 @@ fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&
     };
     let mut target: Option<&str> = None;
     for r in &rp.rels {
-        if r.external || r.role.kind() != Some(kind) {
+        if r.is_effective_external() || r.role.kind() != Some(kind) {
             continue;
         }
         if let Some(t) = r.target_abs.as_deref() {
@@ -3284,7 +3284,7 @@ fn competing_owner_rel_spellings(pkg: &Package, owner: &str, kind: &str) -> Opti
     let mut spellings = pkg.rels.iter().filter(|r| r.name.eq_ignore_ascii_case(&want));
     let first = spellings.next()?;
     let mut first_target: Option<&str> = None;
-    for t in first.rels.iter().filter(|r| !r.external && r.role.kind() == Some(kind)).filter_map(|r| r.target_abs.as_deref()) {
+    for t in first.rels.iter().filter(|r| !r.is_effective_external() && r.role.kind() == Some(kind)).filter_map(|r| r.target_abs.as_deref()) {
         if first_target.is_some_and(|prev| !prev.eq_ignore_ascii_case(t)) {
             return None;
         }
@@ -3292,7 +3292,7 @@ fn competing_owner_rel_spellings(pkg: &Package, owner: &str, kind: &str) -> Opti
     }
     for rp in spellings {
         let mut body_target: Option<&str> = None;
-        for t in rp.rels.iter().filter(|r| !r.external && r.role.kind() == Some(kind)).filter_map(|r| r.target_abs.as_deref()) {
+        for t in rp.rels.iter().filter(|r| !r.is_effective_external() && r.role.kind() == Some(kind)).filter_map(|r| r.target_abs.as_deref()) {
             if body_target.is_some_and(|prev| !prev.eq_ignore_ascii_case(t)) {
                 return Some("distinct official targets compete");
             }
@@ -13419,4 +13419,70 @@ mod round8_fallback_contributor_tests {
             assert!(cell.disposition() == DoctypeDisposition::MeasuredTolerated);
         }
     }
+}
+
+/// Fix-round-2 enumeration probes: owner selection, the owner graph, and the target
+/// content-type helper must all treat a DTD-defaulted External relationship as external.
+#[cfg(test)]
+mod cr8303_fix2_tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in entries {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// A package whose main part declares a footnotes link and a customXml link, both carrying
+    /// the given TargetMode attribute text (empty = omitted, under an ATTLIST External default).
+    fn pkg_with_links(mode: &str) -> Package {
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/footnotes.xml" ContentType="{}"/><Override PartName="/word/data.xml" ContentType="text/xml"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::FOOTNOTES_CONTENT_TYPE,
+        );
+        let root = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="main" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let links = format!(
+            r#"<Relationship Id="f" Type="{NS_R}/footnotes" Target="footnotes.xml"{mode}/><Relationship Id="c" Type="{NS_R}/customXml" Target="data.xml"{mode}/>"#
+        );
+        let doc_rels = if mode.is_empty() {
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{links}</Relationships>"#
+            )
+        } else {
+            format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{links}</Relationships>"#)
+        };
+        let doc = format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#);
+        let footnotes = format!(r#"<w:footnotes xmlns:w="{NS_W}"/>"#);
+        let bytes = zip_of(&[
+            ("[Content_Types].xml", ct.as_bytes()),
+            ("_rels/.rels", root.as_bytes()),
+            ("word/document.xml", doc.as_bytes()),
+            ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+            ("word/footnotes.xml", footnotes.as_bytes()),
+            ("word/data.xml", b"<data/>"),
+        ]);
+        let mut acc = Acc::default();
+        package::load(&bytes, &mut acc).unwrap()
+    }
+
+    #[test]
+    fn cr8303_fix2_owner_rel_part_skips_effectively_external_links() {
+        let internal = pkg_with_links(r#" TargetMode="Internal""#);
+        match owner_rel_part(&internal, "word/document.xml", "footnotes") {
+            Resolution::One(entry) => assert_eq!(entry.name, "word/footnotes.xml"),
+            _ => panic!("internal footnotes link must select the part"),
+        }
+        for (label, pkg) in [("explicit-external", pkg_with_links(r#" TargetMode="External""#)), ("dtd-defaulted-external", pkg_with_links(""))] {
+            let selection = owner_rel_part(&pkg, "word/document.xml", "footnotes");
+            assert!(!matches!(selection, Resolution::One(_)), "{label}: effectively external link must not select a local part");
+        }
+    }
+
 }
