@@ -259,6 +259,37 @@ fn case3_unclosed_subset_and_invalid_entity_names_establish_nothing() {
 }
 
 #[test]
+fn case3_form_feed_is_not_a_declaration_separator() {
+    // XML 1.0 productions 3 and 71: the only separators in a declaration are the
+    // four XML whitespace characters. Form feed (U+000C) is ASCII whitespace but
+    // not XML whitespace, so it cannot separate an entity name from its value, nor
+    // two declarations from each other; a subset using it as a separator is not
+    // resolved, and the wrapper keeps the unresolved treatment. (The document
+    // itself still fails for the illegal character -- a separate finding.)
+    let build = |dtd: &str| {
+        let mut doc = Doc::minimal();
+        doc.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0"?>{dtd}<w:document {NS}><w:body><w:tbl><w:tr><w:tc><x:AlternateContent xmlns:x="&n;"><x:Fallback><w:p><w:hyperlink r:id="rAbsent"/></w:p></x:Fallback></x:AlternateContent></w:tc></w:tr></w:tbl></w:body></w:document>"#
+            ),
+        );
+        validate_bytes(&doc.build())
+    };
+    for dtd in [
+        // Form feed between the entity name and its value.
+        format!("<!DOCTYPE w:document [<!ENTITY n\u{000C}'urn:other'>]>"),
+        // Form feed between two declarations.
+        format!("<!DOCTYPE w:document [<!ENTITY n \"urn:other\">\u{000C}<!ENTITY m \"urn:unused\">]>"),
+    ] {
+        let report = build(&dtd);
+        assert!(has_mc_note(&report), "{dtd}: {report:?}");
+        assert!(!has_rule(&report, "STRUCT-TC-NO-P"), "{dtd}: {report:?}");
+        assert!(!has_rule(&report, "REL-REF-MISSING"), "{dtd}: {report:?}");
+    }
+}
+
+#[test]
 fn case3_malformed_prefixes_do_not_borrow_the_default_declaration() {
     // The resolver spells an unresolved default namespace and a malformed explicit
     // prefix with the same empty string. Only a genuinely unprefixed name may borrow

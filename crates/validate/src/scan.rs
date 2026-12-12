@@ -4758,7 +4758,7 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
     let mut unresolved = false;
     let mut pos = 0;
     while let Some(&b) = sb.get(pos) {
-        if b.is_ascii_whitespace() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
             pos += 1;
             continue;
         }
@@ -4789,7 +4789,7 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
             };
             let decl = subset.get(pos + 2..decl_end).unwrap_or_default();
             if let Some(rest) = decl.strip_prefix("ENTITY")
-                && rest.starts_with(|c: char| c.is_ascii_whitespace())
+                && rest.starts_with(xml_space)
             {
                 let Some((name, replacement)) = internal_general_entity(rest) else {
                     unresolved = true;
@@ -5010,12 +5010,13 @@ fn expand_into(
 fn internal_general_entity(tail: &str) -> Option<(&str, &str)> {
     // Separators in a declaration are XML whitespace only: Unicode trimming would also
     // strip legal name-start characters such as U+1680, merging two distinct entity
-    // names into one key. Names here are exact.
+    // names into one key, and ASCII whitespace beyond the four XML separators (form
+    // feed, vertical tab) does not separate a name from its value. Names here are exact.
     let tail = tail.trim_start_matches(xml_space);
     if tail.starts_with('%') {
         return None;
     }
-    let (name, value) = tail.split_once(|c: char| c.is_ascii_whitespace())?;
+    let (name, value) = tail.split_once(xml_space)?;
     let (literal, trailing) = split_quoted_literal(value.trim_start_matches(xml_space))?;
     // The name must be a name: a bracket or other non-name token in the name
     // position is a malformed declaration, not an entity with an exotic name,
