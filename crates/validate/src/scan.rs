@@ -744,6 +744,11 @@ struct State {
     /// The `NOTE_*` collections an attribute or parent of unresolved namespace left unestablished.
     note_loss: u8,
     declared: Vec<Vec<String>>,
+    /// Per-scope namespace declarations as `(prefix, entity)` pairs, pushed and popped in
+    /// lockstep with `declared`: `entity` is `Some(name)` when the declaration's whole raw value
+    /// is spelled `&name;`. An `AlternateContent` candidate refutes the markup-compatibility
+    /// reading from these spellings; the spelling never becomes a binding for any consumer.
+    binding_entities: Vec<Vec<(String, Option<String>)>>,
     /// The pairing families (`FAMILY_*`) an element of unresolved namespace could belong to, by its local name: a
     /// counterpart of that family may hide in it, so that family's completion reports cannot run (`ElemId::unresolved`).
     unresolved_families: u8,
@@ -1086,7 +1091,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.binding_entities*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*2,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1127,6 +1132,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     let mut doctype_seen = false;
     let mut complete_entities = Observed::complete(HashSet::new()).into_complete_set();
     let mut entity_decls = BTreeMap::new();
+    let mut plain_entities: Option<BTreeMap<String, String>> = None;
     let mut entity_status = HashMap::new();
     let mut entity_work = acc.limits.events;
     // A relationships part's entity-wrapped content is examined by the relationship walk, which reads the
@@ -1171,9 +1177,10 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 let was_suppressed = state.alt_depth > 0;
                 let decls = declarations(&attrs);
                 state.declared.push(decls);
+                state.binding_entities.push(entity_declarations(&attrs));
                 note_unresolved_element(&mut state, &mut id, &[]);
                 record_root_profile(&mut state, is_root, &id);
-                let is_alt = enter_alt(&mut state, &id, part, acc);
+                let is_alt = enter_alt(&mut state, &id, part, acc, &[], plain_entities.as_ref());
                 let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &[]);
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
@@ -1222,9 +1229,10 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 scan_attr_refs(part, &attrs, acc);
                 let was_suppressed = state.alt_depth > 0;
                 let decls = declarations(&attrs);
+                let entity_decls_own = entity_declarations(&attrs);
                 note_unresolved_element(&mut state, &mut id, &decls);
                 record_root_profile(&mut state, is_root, &id);
-                let is_alt = enter_alt(&mut state, &id, part, acc);
+                let is_alt = enter_alt(&mut state, &id, part, acc, &entity_decls_own, plain_entities.as_ref());
                 let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &decls);
                 push_unknown_prefix(&mut out, &state.declared, &decls, id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
@@ -1255,6 +1263,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             }
             Ok(Event::End(_)) => {
                 state.declared.pop();
+                state.binding_entities.pop();
                 if let Some(f) = state.frames.pop() {
                     if f.alt {
                         exit_alt(&mut state, part, &mut out, acc);
@@ -1290,6 +1299,9 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 let (declared, decl_texts) = parse_doctype_entities(e.as_ref(), acc.limits.facts);
                 complete_entities = declared.into_complete_set();
                 entity_decls = decl_texts;
+                // A completely resolved subset contributes its plain-text expansions, so an
+                // AlternateContent candidate can refute the markup-compatibility reading.
+                plain_entities = complete_entities.as_ref().map(|_| plain_text_entities(&entity_decls));
             }
             Ok(Event::GeneralRef(e)) => {
                 let outside_err = if state.frames.is_empty() {
@@ -1518,13 +1530,60 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
     Some(attrs)
 }
 
+/// Whether an unresolved `AlternateContent` candidate's namespace is definitely NOT the
+/// markup-compatibility namespace: the nearest declaration of its prefix (the element's own
+/// scope first, then each enclosing scope outward) is spelled as a single general entity
+/// reference whose plain-text expansion in the part's completely resolved internal subset is
+/// a different namespace. The expansion only refutes — it never establishes a binding — and
+/// a definite markup-compatibility expansion, a nearer declaration of any other form, or no
+/// definite expansion at all leaves the unresolved treatment untouched.
+fn alt_entity_refuted(state: &State, id: &ElemId, own: &[(String, Option<String>)], entities: Option<&BTreeMap<String, String>>) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.binding_entities*1,type.BTreeMap*1";
+        scope: "one unresolved AlternateContent candidate and the namespace declarations in scope for it";
+        loss: "no definite plain-text expansion for the candidate's binding";
+        fallback: "the candidate keeps the unresolved treatment (it may be the markup-compatibility element)";
+        package_loss: "independent";
+    }
+
+    let Some(entities) = entities else { return false };
+    let Some(prefix) = id.unknown.as_deref() else { return false };
+    for scope in std::iter::once(own).chain(state.binding_entities.iter().rev().map(|scope| scope.as_slice())) {
+        let mut found: Option<&Option<String>> = None;
+        let mut duplicated = false;
+        for (p, entity) in scope {
+            if p == prefix {
+                if found.is_some() {
+                    duplicated = true;
+                }
+                found = Some(entity);
+            }
+        }
+        let Some(entity) = found else { continue };
+        if duplicated {
+            return false;
+        }
+        let Some(name) = entity else { return false };
+        return entities.get(name).is_some_and(|text| text.as_bytes() != NS_MC.as_bytes());
+    }
+    false
+}
+
 /// Handle an `mc:AlternateContent` opening tag: bump the suppression depth, note it once per part,
 /// and stop the immediately enclosing `w:tc` from being reported empty (its block content is in a
 /// branch we deliberately do not read).
-fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool {
+fn enter_alt(
+    state: &mut State,
+    id: &ElemId,
+    part: &str,
+    acc: &mut Acc,
+    own: &[(String, Option<String>)],
+    entities: Option<&BTreeMap<String, String>>,
+) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.alt_stack*1,field.frames*1,type.Vec*1";
+        collections: "field.alt_stack*1,field.frames*1,type.BTreeMap*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1533,8 +1592,14 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
 
     // An `AlternateContent` of unresolved namespace may be the markup-compatibility one: it is treated as that,
     // so its branches are skipped exactly as the literal spelling's are (nothing in them is established).
+    // The one exception is a refuted candidate: its binding is spelled as a single entity reference
+    // whose definite plain-text expansion is a foreign namespace, so it is not the
+    // markup-compatibility element at all and earns neither the note nor the branch skip.
     let is_mc = id.ns == Some(NS_MC.as_bytes());
-    let is_alt = id.local == "AlternateContent" && (is_mc || id.unresolved);
+    let mut is_alt = id.local == "AlternateContent" && (is_mc || id.unresolved);
+    if is_alt && !is_mc && alt_entity_refuted(state, id, own, entities) {
+        is_alt = false;
+    }
     if is_alt {
         state.alt_depth += 1;
         state.alt_seq += 1;
@@ -4263,6 +4328,41 @@ fn nearest_binding(declared: &[Vec<String>], extra: &[String], pfx: &str) -> Bin
     Binding::Undeclared
 }
 
+/// The namespace declarations in `attrs` as `(prefix, entity)` pairs (the empty prefix is the
+/// default namespace): `entity` is `Some(name)` when the declaration's whole raw value is
+/// spelled `&name;`, and `None` for any other value — a literal, a reference with company, or a
+/// malformed spelling. The pairs record how a binding was spelled, never what it binds.
+fn entity_declarations(attrs: &[Attribute]) -> Vec<(String, Option<String>)> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*2";
+        scope: "the namespace declarations on one element";
+        loss: "a declaration value that is not a single general entity reference";
+        fallback: "record the declaration with no entity spelling; it still scopes its prefix";
+        package_loss: "independent";
+    }
+
+    let mut v = Vec::new();
+    for a in attrs {
+        let prefix = if a.key.as_ref() == b"xmlns" {
+            String::new()
+        } else if let Some(p) = a.key.as_ref().strip_prefix(b"xmlns:") {
+            if p.is_empty() {
+                continue;
+            }
+            lossy(p)
+        } else {
+            continue;
+        };
+        let entity = std::str::from_utf8(a.value.as_ref()).ok().and_then(|raw| {
+            let name = raw.strip_prefix('&')?.strip_suffix(';')?;
+            craft_xml::is_name(name).then(|| name.to_string())
+        });
+        v.push((prefix, entity));
+    }
+    v
+}
+
 /// Extract XML namespace prefixes declared with `xmlns:prefix` in the given attributes.
 fn declarations(attrs: &[Attribute]) -> Vec<String> {
     observation_contract! {
@@ -4603,6 +4703,27 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
     let declared =
         if unresolved { Observed::with_status(set, Completeness::Incomplete("unresolvable DOCTYPE subset")) } else { Observed::complete(set) };
     (declared, decl_texts)
+}
+
+/// The internal-subset entities whose replacement text is plain: no reference, markup, or
+/// parameter marker of its own, and no `]]>` sequence, so a namespace declaration spelled
+/// `&name;` expands to exactly this text. Any other replacement (a chained or recursive
+/// reference, markup, an invalid character) establishes nothing and is left out.
+fn plain_text_entities(decls: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeMap*2";
+        scope: "the declared general entities of one part's completely resolved internal subset";
+        loss: "a replacement text that is not plain (reference, markup, or invalid character)";
+        fallback: "omit the entity; a binding spelled through it stays unresolved";
+        package_loss: "independent";
+    }
+
+    decls
+        .iter()
+        .filter(|(_, value)| value.find(['<', '&', '%']).is_none() && value.find("]]>").is_none() && value.chars().all(craft_xml::is_xml_char))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
 }
 
 /// Expand the internal general entities a part references in element CONTENT, so a part whose declarations are

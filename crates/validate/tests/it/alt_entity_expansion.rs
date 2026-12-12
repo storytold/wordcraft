@@ -44,11 +44,14 @@ fn case3_foreign_entity_alternate_content_does_not_suppress_cell_or_hyperlink_ch
     assert!(has_rule(&ent_link, "REL-REF-MISSING"), "foreign entity wrapper must not suppress REL-REF-MISSING: {ent_link:?}");
 
     // Positive control: genuine MC wrapper (entity-spelled) still suppresses both and emits MC note.
-    let mc_cell = build(r#"<w:tbl><w:tr><w:tc><x:AlternateContent xmlns:x="&mcns;"><x:Choice Requires="w"><w:p/></x:Choice></x:AlternateContent></w:tc></w:tr></w:tbl>"#);
+    let mc_cell = build(
+        r#"<w:tbl><w:tr><w:tc><x:AlternateContent xmlns:x="&mcns;"><x:Choice Requires="w"><w:p/></x:Choice></x:AlternateContent></w:tc></w:tr></w:tbl>"#,
+    );
     assert!(has_mc_note(&mc_cell), "{mc_cell:?}");
     assert!(!has_rule(&mc_cell, "STRUCT-TC-NO-P"), "{mc_cell:?}");
 
-    let mc_link = build(r#"<x:AlternateContent xmlns:x="&mcns;"><x:Fallback><w:p><w:hyperlink r:id="rAbsent"/></w:p></x:Fallback></x:AlternateContent>"#);
+    let mc_link =
+        build(r#"<x:AlternateContent xmlns:x="&mcns;"><x:Fallback><w:p><w:hyperlink r:id="rAbsent"/></w:p></x:Fallback></x:AlternateContent>"#);
     assert!(has_mc_note(&mc_link), "{mc_link:?}");
     assert!(!has_rule(&mc_link, "REL-REF-MISSING"), "{mc_link:?}");
 }
