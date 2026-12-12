@@ -558,9 +558,10 @@ impl WordApp {
         // Drawing leaves the caret where it was: following it would pull the view off the ink.
         // Pointer gestures using `run_keep_view` also keep the view in place. A caret in an empty
         // story (a footer just made) also spans the whole story: it isn't a selection of it, and
-        // the view follows it. Saving, exporting, printing, the document's properties and File ›
-        // Options move neither the caret nor the text, so the view stays where the user is
-        // reading (#3864); AutoSave runs its save on the session and never gets here.
+        // the view follows it. Saving, exporting, printing, the document's properties, File ›
+        // Options and saving an embedded object's file (#8823) move neither the caret nor the
+        // text, so the view stays where the user is reading (#3864); AutoSave runs its save on
+        // the session and never gets here.
         let file_keeps_view = matches!(
             id,
             "file.save"
@@ -581,6 +582,7 @@ impl WordApp {
                 | "file.encrypt"
                 | "file.share"
                 | "file.options"
+                | "object.saveEmbedded"
         );
         if (self.session.selects_whole_story() && !self.session.sel.is_collapsed())
             || id == "select.all"
@@ -659,6 +661,7 @@ impl WordApp {
                 }
                 "exportPdf" => self.export_dialog("pdf"),
                 "exportPng" => self.export_dialog("png"),
+                "saveEmbedded" => self.save_embedded_dialog(),
                 "insertPicture" => self.pick_picture(),
                 "addFont" => self.pick_font(),
                 "loadSystemFonts" => self.load_system_fonts(),

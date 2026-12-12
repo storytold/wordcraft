@@ -2889,3 +2889,84 @@ fn an_ungrouped_member_in_a_turned_section_in_read_mode_keeps_its_size() {
     let page_h = s.doc.last_section.page_h;
     ungroups_keeping_widths(&mut s, RelSize { from: SizeFrom::Page, pct: 2_000_000 }, (page_h * 20.0).min(wordcraft_doc::para::MAX_SHARE_LEN));
 }
+
+/// A document whose only paragraph holds one OLE object drawn as `preview.png`: `rel` is the
+/// object's relationship (type, target, external) and `parts` the package parts besides the
+/// document's own. Built here, as Word and LibreOffice write an embedded object (#8823).
+fn ole_docx(rel: (&str, &str, bool), parts: &[(&str, &[u8])]) -> Vec<u8> {
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let doc = r##"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"><w:body><w:p><w:r><w:object w:dxaOrig="1440" w:dyaOrig="720"><v:shape id="ole_rId2" style="width:72pt;height:36pt" o:ole=""><v:imagedata r:id="rId3" o:title=""/></v:shape><o:OLEObject Type="Embed" ProgID="Excel.Sheet.12" ShapeID="ole_rId2" DrawAspect="Icon" ObjectID="_1000000001" r:id="rId2"/></w:object></w:r></w:p></w:body></w:document>"##;
+    let (kind, target, external) = rel;
+    let mode = if external { r#" TargetMode="External""# } else { "" };
+    let drels = format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="{REL}/{kind}" Target="{target}"{mode}/><Relationship Id="rId3" Type="{REL}/image" Target="media/preview.png"/></Relationships>"#
+    );
+    let rels = format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="word/document.xml"/></Relationships>"#
+    );
+    let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="bin" ContentType="application/vnd.openxmlformats-officedocument.oleObject"/><Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let preview = png(8, 8);
+    let mut zip = craft_zip::Writer::new();
+    let own: [(&str, &[u8]); 5] = [
+        ("[Content_Types].xml", types.as_bytes()),
+        ("_rels/.rels", rels.as_bytes()),
+        ("word/document.xml", doc.as_bytes()),
+        ("word/_rels/document.xml.rels", drels.as_bytes()),
+        ("word/media/preview.png", &preview),
+    ];
+    for (name, bytes) in own.into_iter().chain(parts.iter().copied()) {
+        zip.add(name, bytes, craft_zip::Compression::Deflated).unwrap();
+    }
+    zip.finish().unwrap()
+}
+
+/// A session showing `docx` with its first object selected, as a click on it leaves it.
+fn with_object_selected(docx: &[u8]) -> Session {
+    let mut s = Session::new(wordcraft_docx::read(docx).unwrap());
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, wordcraft_doc::para::OBJ.len_utf8()) };
+    s
+}
+
+/// #8823: the workbook an embedded spreadsheet holds is saved byte for byte, under its own name,
+/// and saving it leaves the document as it was.
+#[test]
+fn an_embedded_workbook_is_saved_as_it_is_stored() {
+    let workbook: &[u8] = b"PK\x03\x04 stand-in workbook bytes";
+    let mut s = with_object_selected(&ole_docx(("package", "embeddings/oleObject1.xlsx", false), &[("word/embeddings/oleObject1.xlsx", workbook)]));
+    assert_eq!(s.why_disabled("object.saveEmbedded"), None);
+    let path = std::env::temp_dir().join(format!("wc-embedded-{}.xlsx", std::process::id()));
+    let r = s.run("object.saveEmbedded", &json!({"path": path.to_string_lossy()})).unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(saved, workbook);
+    assert_eq!(r["name"], "oleObject1.xlsx");
+    assert!(!s.dirty, "saving a copy of the file doesn't change the document");
+}
+
+/// #8823: without a path the app is asked where to save the file, under its own name.
+#[test]
+fn saving_an_embedded_file_without_a_path_asks_where() {
+    let mut s = with_object_selected(&ole_docx(("package", "embeddings/oleObject1.xlsx", false), &[("word/embeddings/oleObject1.xlsx", b"PK")]));
+    let r = s.run("object.saveEmbedded", &json!({})).unwrap();
+    assert_eq!(r["saved"], false);
+    let asked = s.ui_requests.last().unwrap();
+    assert_eq!((&asked["open"], &asked["name"]), (&json!("saveEmbedded"), &json!("oleObject1.xlsx")));
+}
+
+/// #8823: an object kept in OLE storage, a linked object and a plain picture have no file to save,
+/// and say so rather than writing something else.
+#[test]
+fn objects_without_a_stored_file_refuse_to_save_one() {
+    let storage = ole_docx(("oleObject", "embeddings/oleObject1.bin", false), &[("word/embeddings/oleObject1.bin", b"\xd0\xcf opaque OLE storage")]);
+    let linked = ole_docx(("oleObject", "file:///C:/Budget.xlsx", true), &[]);
+    for (docx, why) in [(storage, "older format"), (linked, "linked")] {
+        let mut s = with_object_selected(&docx);
+        assert!(s.why_disabled("object.saveEmbedded").is_some());
+        let err = s.run("object.saveEmbedded", &json!({"path": "unused.xlsx"})).unwrap_err().to_string();
+        assert!(err.contains(why), "{err}");
+    }
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let data = super::super::insert::base64_encode(&png(8, 8));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    assert!(s.why_disabled("object.saveEmbedded").is_some());
+}
