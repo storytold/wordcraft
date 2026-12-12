@@ -13,6 +13,7 @@ use super::{
 use wordcraft_doc::picfx::PicFx;
 
 mod draw;
+use draw::TextClip;
 mod nav;
 mod objects;
 pub(crate) use objects::ObjectLookup;
@@ -34,9 +35,10 @@ pub(crate) struct LinkRect {
     pub(crate) y0: f32,
     pub(crate) x1: f32,
     pub(crate) y1: f32,
+    pub(crate) quad: Option<krilla::geom::Quadrilateral>,
     pub(crate) target: String,
-    /// A picture has its own rectangle even if adjacent linked text uses the same address.
-    pub(crate) picture: bool,
+    /// Adjacent horizontal text can share a rectangle. Pictures and turned runs keep their own.
+    pub(crate) merge_horizontal: bool,
     /// `(para_idx, child_idx)` in `Exporter::tags` for this link's `Tag::Link` group.
     pub(crate) tag: Option<(usize, usize)>,
     /// Reading-order position ([`TagEntry::at`]) where this link was drawn.
@@ -279,30 +281,25 @@ impl Exporter<'_> {
 
     /// One draw of a paragraph's line, tagged for what it is: text as the paragraph's content
     /// (structure entry `idx`), pictures and figures on their own, anything else an artifact.
-    fn line_item(&mut self, s: &mut Surface, d: &Draw, idx: usize, story: StoryRef, path: &DocPath) {
+    fn line_item(&mut self, s: &mut Surface, d: &Draw, idx: usize, story: StoryRef, path: &DocPath, clip: Option<&TextClip<'_>>) {
         match d {
-            Draw::Glyphs { link: Some(_), .. } if self.opts.tagged && self.opts.links => {
-                self.last_link = None;
-                let id = s.start_tagged(ContentTag::Span(SpanTag::empty()));
-                self.draw(s, d);
-                s.end_tagged();
-                self.attach_para_link(idx, id);
-            }
-            Draw::Glyphs { .. } => self.draw_glyphs_item(s, d, Some(idx)),
-            Draw::Turned { .. } => self.tagged(s, Role::Para(idx), None, |me, s| me.draw(s, d)),
+            Draw::Glyphs { .. } => self.draw_line_glyphs(s, d, idx, None),
             // A picture marked decorative: an artifact screen readers skip.
             Draw::Image { decorative: true, .. } => self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| me.draw(s, d)),
             Draw::Image { alt, .. } => self.tagged(s, Role::Figure(Some((story, path))), Some(alt), |me, s| me.draw(s, d)),
             // A rotated inline picture, or a rotated group holding pictures: turned as a
             // whole, each picture tagged on its own (see `rotated_pictures`).
             Draw::Rotated { items, .. } if items.iter().any(holds_picture) => self.rotated_pictures(s, d, Some((story, path))),
+            Draw::Turned { .. } | Draw::Rotated { .. } if self.opts.links && draw::has_turned_link(d) => self.draw_linked_turn(s, d, idx, clip),
+            Draw::Turned { .. } => self.tagged(s, Role::Para(idx), None, |me, s| me.draw(s, d)),
             // A clip (a turned picture cut at its line, an exact-height cell's lines, a canvas's
             // members): each draw in it tagged as it would be outside it.
             Draw::Clip { rect, items } => {
-                let Some(clip) = rect_path(rect) else { return };
-                s.push_clip_path(&clip, &FillRule::NonZero);
+                let Some(path_clip) = rect_path(rect) else { return };
+                s.push_clip_path(&path_clip, &FillRule::NonZero);
+                let clip = TextClip::new(rect, kurbo::Affine::IDENTITY, clip);
                 for it in items {
-                    self.line_item(s, it, idx, story, path);
+                    self.line_item(s, it, idx, story, path, Some(&clip));
                 }
                 s.pop();
             }
@@ -377,7 +374,7 @@ impl Exporter<'_> {
                     let idx = self.entry(*story, path, para, *l0..*l1);
                     for i in visual_text_order(&draws) {
                         if let Some(d) = draws.get(i) {
-                            self.line_item(s, d, idx, *story, path);
+                            self.line_item(s, d, idx, *story, path, None);
                         }
                     }
                 }
