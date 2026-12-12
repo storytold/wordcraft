@@ -93,6 +93,7 @@ struct SegmentInput<'a> {
     rc_cs: Option<&'a Arc<ResolvedChar>>,
     primary: FaceRef,
     primary_cs: Option<FaceRef>,
+    arabic_cs: Option<FaceRef>,
     primary_ea: Option<FaceRef>,
     run_face: Option<FaceRef>,
     ea_face: Option<FaceRef>,
@@ -140,7 +141,8 @@ impl<'a> Builder<'a> {
     }
 
     fn segment_keys(&self, input: SegmentInput<'_>) -> Vec<(usize, usize, SegKey)> {
-        let SegmentInput { text, rc, rc_cs, primary, primary_cs, primary_ea, run_face, ea_face, sym, levels, lbase, use_levels, context } = input;
+        let SegmentInput { text, rc, rc_cs, primary, primary_cs, arabic_cs, primary_ea, run_face, ea_face, sym, levels, lbase, use_levels, context } =
+            input;
         let show = |c: char| sym.map_or(c, |m| m.show(c));
         let mut seg_start = 0;
         let mut cur: Option<SegKey> = None;
@@ -159,6 +161,7 @@ impl<'a> Builder<'a> {
                 _ => rc_cs.is_some() && rc.uses_complex(dc),
             };
             let primary = if complex { primary_cs.unwrap_or(primary) } else { primary };
+            let seg_primary = if complex && draws_something(dc) && wordcraft_fonts::is_arabic(dc) { arabic_cs.unwrap_or(primary) } else { primary };
             let (bold, italic) = if complex { (rc.bold_cs, rc.italic_cs) } else { (rc.bold, rc.italic) };
             // A mark stays in the face of the character it belongs to (Arabic harakat with their
             // letter, so the letters join) while that face draws it. When it doesn't, the
@@ -207,10 +210,12 @@ impl<'a> Builder<'a> {
                 (None, Some(k)) if with_base => k.face,
                 _ if !complex && east_asian(c) && primary_ea.is_some_and(|f| f.covers(c)) => primary_ea,
                 _ if !c.is_control() && c != SOFT_HYPHEN && run_face.is_some_and(|f| f.covers(dc)) => run_face,
-                _ if primary.covers(dc) || c.is_whitespace() || c.is_control() || c == SOFT_HYPHEN => None,
+                _ if seg_primary.covers(dc) || c.is_whitespace() || c.is_control() || c == SOFT_HYPHEN => {
+                    (seg_primary.id() != primary.id()).then_some(seg_primary)
+                }
                 (None, Some(SegKey { face: Some(face), .. })) if face.covers(dc) => Some(face),
                 _ if !complex && ea_face.is_some() && crate::kinsoku::is_east_asian(c) => ea_face,
-                _ => wordcraft_fonts::FontDb::global().fallback_styled(dc, primary.id(), bold, italic).map(|f| FaceRef::of(&f)),
+                _ => wordcraft_fonts::FontDb::global().fallback_styled(dc, seg_primary.id(), bold, italic).map(|f| FaceRef::of(&f)),
             };
             // A mark is set like the character it belongs to, as for `complex`: in small capitals at
             // that character's size, even when the run's font already draws the mark, so the two
@@ -431,14 +436,22 @@ impl<'a> Builder<'a> {
         let sym = SymbolRun::of(&rc.font, &resolved);
         let show = |c: char| sym.map_or(c, |m| m.show(c));
         // A font isn't installed when it was substituted, or looked up as a missing roman font or
-        // its font table alternate (#2702).
+        // its font table alternate (#2702). For Arabic-script segments, a missing non-Arabic font
+        // falls back to Arial (or its substitution chain) rather than generic Latin substitutes
+        // (#6958), while usable installed alternates and Hebrew segments stay untouched.
         let resolved_cs = rc_cs.as_ref().map(|r| {
             let family = lookup_script_family(self.env.doc, &r.font);
             let resolved = wordcraft_fonts::word::resolve(family, r.bold, r.italic);
             let missing = resolved.substituted || !family.eq_ignore_ascii_case(&r.font);
-            (resolved.face, missing, metric_notice(&r.font, family, resolved, missing))
+            let arabic_resolved = (resolved.substituted
+                && !wordcraft_fonts::word::has_named_substitutes(&r.font)
+                && !wordcraft_fonts::word::is_thai_family(&r.font)
+                && !wordcraft_doc::symbol_fonts::is_symbol_font(&r.font))
+            .then(|| wordcraft_fonts::word::resolve("Arial", r.bold, r.italic));
+            (r.font.as_str(), family, resolved, missing, arabic_resolved)
         });
-        let primary_cs = resolved_cs.map(|(face, _, _)| face);
+        let primary_cs = resolved_cs.as_ref().map(|(_, _, r, _, _)| r.face);
+        let arabic_cs = resolved_cs.as_ref().and_then(|(_, _, _, _, ar)| ar.map(|a| a.face));
         // Chinese, Japanese and Korean characters use the run's East Asian font (`w:eastAsiaTheme`
         // over `w:eastAsia`) when it, or the font table alternate it is drawn in (#2702), is
         // installed and has them.
@@ -487,6 +500,7 @@ impl<'a> Builder<'a> {
             rc_cs: rc_cs.as_ref(),
             primary,
             primary_cs,
+            arabic_cs,
             primary_ea,
             run_face,
             ea_face,
@@ -498,13 +512,17 @@ impl<'a> Builder<'a> {
         });
         let missing = MissingFonts {
             latin: requested_missing.then_some(rc.font.as_str()),
-            complex: rc_cs.as_ref().filter(|_| resolved_cs.is_some_and(|(_, missing, _)| missing)).map(|r| r.font.as_str()),
+            complex: rc_cs.as_ref().filter(|_| resolved_cs.as_ref().is_some_and(|(_, _, _, missing, _)| *missing)).map(|r| r.font.as_str()),
             east_asian: wanted_ea.filter(|(_, _, missing, _)| *missing).map(|(f, _, _, _)| f),
             names_east_asian: wanted_ea.is_some(),
         };
+        let cs_notice = resolved_cs.and_then(|(font, family, resolved, missing, ar)| {
+            let chosen = ar.filter(|a| segs.iter().any(|(_, _, k)| k.face == Some(a.face))).unwrap_or(resolved);
+            metric_notice(font, family, chosen, missing)
+        });
         let metric = MetricRun {
             latin: metric_notice(&rc.font, family, resolved, requested_missing),
-            complex: resolved_cs.and_then(|(_, _, notice)| notice),
+            complex: cs_notice,
             east_asian: wanted_ea.and_then(|(_, _, _, notice)| notice),
             names_east_asian: wanted_ea.is_some(),
         }
