@@ -4811,6 +4811,21 @@ fn blip_link_to_external_image_relationship_does_not_fire() {
 }
 
 #[test]
+fn vml_imagedata_id_to_external_image_relationship_does_not_fire() {
+    let mut d = Doc::minimal();
+    d.set_doc_rels(
+        r#"<Relationship Id="rIdX" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://example.com/pic.png" TargetMode="External"/>"#,
+    );
+    let doc = format!(
+        r##"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:r="{R_NS}" xmlns:v="urn:schemas-microsoft-com:vml"><w:body><w:p><w:r><w:pict><v:shape id="_x0000_i1025" type="#_x0000_t75" style="width:100pt;height:50pt"><v:imagedata r:id="rIdX"/></v:shape></w:pict></w:r></w:p></w:body></w:document>"##
+    );
+    d.set("word/document.xml", doc.into_bytes());
+    let report = validate(&d);
+    assert!(!has(&report, "REL-TYPED"), "a linked VML picture is legitimate: {:?}", report.findings);
+    assert_ne!(report.verdict, Verdict::Fail, "findings: {:?}", report.findings);
+}
+
+#[test]
 fn styles_part_named_without_xml_is_decoded_by_content_type() {
     let mut d = Doc::minimal();
     d.set("[Content_Types].xml", content_types_xml(&[], &[("/word/styles.dat", CT_STYLES), ("/word/numbering.xml", CT_NUMBERING)]));
