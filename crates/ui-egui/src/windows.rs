@@ -347,7 +347,11 @@ impl WordApp {
             return;
         }
         let view = self.session.copy_view();
+        // The copy has the caret of this window, which has published it: the new window doesn't
+        // offer it to the primary selection again.
+        let shared = self.shared_selection.clone();
         self.open_window(self.shown_document, Some(view));
+        self.shared_selection = shared;
     }
 
     /// The window that comes forward when the drawn window closes and other windows show its

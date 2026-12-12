@@ -258,6 +258,10 @@ pub(crate) struct SharedSelection {
     /// [`WordApp::primary_published`] when this record was made: once it has moved on, a newer
     /// selection (from any window) holds the primary selection and a failed write isn't retried.
     pub published: u64,
+    /// The text this selection last put on the primary selection, once the write took: a newer
+    /// revision that selects the same text (after making it bold, say) isn't offered again, as
+    /// that would take the primary selection back from another program.
+    pub text: Option<String>,
 }
 
 impl SharedSelection {
@@ -296,6 +300,7 @@ fn share_selection_at(app: &mut WordApp, ctx: &egui::Context, now: f64) {
         failures: 0,
         retry_at: 0.0,
         published: app.primary_published,
+        text: None,
     };
     // Every window draws every frame. An edit made in another window (a new revision, perhaps
     // shifting this range) isn't this window's selection change: an unfocused window takes it
@@ -322,7 +327,17 @@ fn share_selection_at(app: &mut WordApp, ctx: &egui::Context, now: f64) {
         }
         current.failures = last.failures;
     }
-    let text = app.session.selected_text();
+    let text = app.session.selected_clipboard_text();
+    // The same range and text as the last write that took, under another revision (made bold,
+    // say): not a new selection, so the primary selection stays as it is.
+    if let Some(last) = app.shared_selection.as_ref().filter(|l| {
+        (l.doc, &l.range, &l.column) == (current.doc, &current.range, &current.column) && l.failures == 0 && l.text.as_deref() == Some(text.as_str())
+    }) {
+        current.published = last.published;
+        current.text = last.text.clone();
+        app.shared_selection = Some(current);
+        return;
+    }
     // Empty and oversized selections are recorded as skipped, so they aren't read every frame.
     let publish = !text.is_empty() && text.len() <= MAX_PASTE_BYTES;
     if publish && !set(&text) {
@@ -335,6 +350,7 @@ fn share_selection_at(app: &mut WordApp, ctx: &egui::Context, now: f64) {
         if publish {
             app.primary_published += 1;
             current.published = app.primary_published;
+            current.text = Some(text);
         }
     }
     app.shared_selection = Some(current);
@@ -813,6 +829,62 @@ mod tests {
         assert!(a.enter_window(first));
         share_selection(&mut a, &ctx);
         assert_eq!(primary.borrow().len(), 4, "the focused window publishes on a new revision");
+    }
+
+    /// #6473: the primary selection gets the text a copy would give, so symbol-font characters
+    /// (Wingdings) arrive as their Unicode equivalents, not the stored codes.
+    #[test]
+    fn symbol_font_selection_is_published_as_unicode() {
+        let (mut a, primary, _) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "ok J\u{F0FC}"})).unwrap();
+        a.session.doc.format_range(&wordcraft_doc::Pos::body(0, 3), &wordcraft_doc::Pos::body(0, 7), &|c| c.font = Some("Wingdings".into())).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["ok \u{263A}\u{2713}"]);
+        assert_ne!(a.session.selected_text(), primary.borrow()[0], "the stored text differs");
+    }
+
+    /// #6473: a new revision that leaves the selected text as it was (making it bold) doesn't
+    /// take the primary selection back; a different text does publish.
+    #[test]
+    fn same_text_under_a_new_revision_is_not_republished() {
+        let (mut a, primary, _) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy"]);
+        let (rev, published) = (a.session.rev(), a.primary_published);
+
+        a.run("format.bold", json!({})).unwrap();
+        assert_ne!(a.session.rev(), rev, "formatting is a new revision");
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 1, "the same text isn't written again");
+        assert_eq!(a.primary_published, published);
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 1);
+
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 11}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy", "world"]);
+    }
+
+    /// #6473: View > New Window starts with the source window's record, so the copy of an
+    /// already published selection isn't published again.
+    #[test]
+    fn new_window_does_not_republish_the_selection() {
+        let (mut a, primary, _) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy"]);
+        let first = a.windows.shown();
+        a.new_window();
+        assert_ne!(a.windows.shown(), first);
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 1, "the new window didn't publish the copied selection");
     }
 
     /// Which flavours each paste command sends: HTML formatting for Paste and Merge Formatting,
