@@ -192,10 +192,12 @@ fn lookup<'f>(doc: &'f Document, font: &'f str, run_font: bool) -> &'f str {
     }
     let modern = listed(&settings.modern_fonts);
     // Thai, symbol and fonts with substitutes of their own keep their name: those substitutes
-    // draw them, Cambria and Calibri wouldn't.
+    // draw them, Cambria and Calibri wouldn't. An installed metric twin also keeps its requested
+    // family, ahead of any family-class fallback.
     let keeps_name = wordcraft_fonts::word::is_thai_family(font)
         || wordcraft_doc::symbol_fonts::is_symbol_font(font)
-        || wordcraft_fonts::word::has_named_substitutes(font);
+        || wordcraft_fonts::word::has_named_substitutes(font)
+        || wordcraft_fonts::word::has_installed_metric_twin(font);
     if keeps_name {
         font
     } else if let Some(core) = run_font.then(|| core_font_named_by(font)).flatten() {

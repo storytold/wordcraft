@@ -334,6 +334,13 @@ pub fn has_own_substitutes(family: &str) -> bool {
     has_named_substitutes(base) || KNOWN_SERIFS.contains(&base.to_ascii_lowercase().as_str()) || metric_twins(base).next().is_some()
 }
 
+/// Whether `family` has an installed metric twin ([`METRIC_TWINS`]).
+pub fn has_installed_metric_twin(family: &str) -> bool {
+    let base = charset_base_family(family);
+    let db = FontDb::global();
+    metric_twins(base).any(|t| db.has_family(t))
+}
+
 /// Whether `family` has substitutes of its own ([`has_own_substitutes`]) and one of them is
 /// installed, so [`resolve`] draws it in a face chosen for it rather than the generic fallback.
 pub fn has_installed_substitute(family: &str) -> bool {

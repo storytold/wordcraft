@@ -505,6 +505,42 @@ mod tests {
     }
 
     #[test]
+    fn georgia_and_gelasio_keep_name_when_metric_twin_is_installed() {
+        crate::test_fonts();
+        let db = wordcraft_fonts::FontDb::global();
+        let had_georgia = db.has_family("Georgia");
+        let had_gelasio = db.has_family("Gelasio");
+
+        let mut modern = Document::new();
+        modern.settings.modern_fonts = vec!["Georgia".into(), "Gelasio".into()];
+        let without_georgia = lookup_family(&modern, "Georgia");
+        let without_gelasio = lookup_family(&modern, "Gelasio");
+        if !had_georgia && !had_gelasio {
+            assert_eq!(without_georgia, MISSING_SANS_FONT);
+            assert_eq!(without_gelasio, MISSING_SANS_FONT);
+        }
+
+        let source = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
+        let added_georgia = !had_georgia && db.add_document_fonts(vec![(source.clone(), "Georgia".to_owned())]) > 0;
+        let added_gelasio = !had_gelasio && db.add_document_fonts(vec![(source, "Gelasio".to_owned())]) > 0;
+
+        let georgia = lookup_family(&modern, "Georgia");
+        let gelasio = lookup_family(&modern, "Gelasio");
+
+        let mut remove = Vec::new();
+        if added_georgia {
+            remove.push("Georgia");
+        }
+        if added_gelasio {
+            remove.push("Gelasio");
+        }
+        db.remove_document_fonts(&remove);
+
+        assert_eq!(georgia, "Georgia");
+        assert_eq!(gelasio, "Gelasio");
+    }
+
+    #[test]
     fn a_missing_font_not_classed_roman_is_looked_up_as_calibri() {
         // Measured in Word for Windows 16.0.20625: a run font that isn't installed and has no
         // alternate it can draw is drawn in Calibri whether the font table classes it as swiss,

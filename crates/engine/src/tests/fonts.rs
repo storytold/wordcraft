@@ -369,7 +369,12 @@ fn georgia_uses_gelasio_when_available_and_serif_fallback_without_it() {
         let drawn = shown_as(&without);
         assert!(!drawn.is_empty(), "{without}");
         // Georgia takes the serif chain, not a sans substitute, when Gelasio can't draw it.
-        assert!(drawn.iter().any(|f| f.contains("Serif") || f == "Caladea" || f == "Times" || f == "Tinos" || f == "Liberation Serif"), "{without}");
+        assert!(
+            drawn.iter().any(|f| {
+                f.contains("Serif") || f == "Caladea" || f == "Times" || f == "Times New Roman" || f == "Tinos" || f == "Liberation Serif"
+            }),
+            "{without}"
+        );
     }
 
     let source = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
