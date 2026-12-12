@@ -1288,6 +1288,76 @@ fn ctrl_click_on_a_cross_reference_goes_to_its_target() {
     assert_eq!(s.sel.focus.path.last(), caption, "the caret went to the caption: {:?}", s.sel);
 }
 
+/// #10026: Ctrl/Cmd+click on both the entry text and the page number in a Table of Figures or
+/// Table of Tables jumps to the captioned paragraph.
+#[test]
+fn ctrl_click_on_table_of_figures_and_tables_goes_to_caption() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Lists\nPic\nGrid\n")), Default::default());
+    a.run("select.text", json!({"text": "Pic"})).unwrap();
+    a.run("references.caption", json!({"label": "Figure", "text": "Kiln"})).unwrap();
+    a.run("select.text", json!({"text": "Grid"})).unwrap();
+    a.run("references.caption", json!({"label": "Table", "text": "Specs"})).unwrap();
+    a.run("select.text", json!({"text": "Pic"})).unwrap();
+    a.run("caret.home", json!({})).unwrap();
+    a.run("layout.break", json!({"kind": "page"})).unwrap();
+    a.run("select.text", json!({"text": "Lists"})).unwrap();
+    a.run("caret.end", json!({})).unwrap();
+    a.run("text.newParagraph", json!({})).unwrap();
+    a.run("references.tableOfFigures", json!({"label": "Figure"})).unwrap();
+    a.run("text.newParagraph", json!({})).unwrap();
+    a.run("references.tableOfFigures", json!({"label": "Table"})).unwrap();
+
+    let fig_entry_idx = a.session.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text().starts_with("Figure 1: Kiln"))).unwrap();
+    let tbl_entry_idx = a.session.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text().starts_with("Table 1: Specs"))).unwrap();
+    let fig_caption_idx = a.session.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text() == "Figure 1: Kiln")).unwrap();
+    let tbl_caption_idx = a.session.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text() == "Table 1: Specs")).unwrap();
+    let tbl_pageref_off =
+        a.session.doc.body[tbl_entry_idx].as_para().unwrap().object_offsets().into_iter().next().expect("Table entry PAGEREF field");
+
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+
+    // 1. Ctrl+click on the Figure entry's caption text (offset 3).
+    let c1 = h.state_mut().session.layout().caret(&Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(fig_entry_idx), off: 3 }).unwrap();
+    let p1 = screen(&mut h, c1.x, c1.top + c1.height / 2.0);
+    h.event(egui::Event::PointerMoved(p1));
+    h.app_frame();
+    h.event_modifiers(
+        egui::Event::PointerButton { pos: p1, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::COMMAND },
+        egui::Modifiers::COMMAND,
+    );
+    h.event(egui::Event::PointerButton { pos: p1, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    steps(&mut h, 3);
+    assert_eq!(h.state().session.sel.focus.path.last(), fig_caption_idx, "Ctrl+click on Figure entry title jumps to Figure caption");
+
+    // 2. Scroll back to top and Ctrl+click on the Table entry's `PAGEREF` page number.
+    h.state_mut().run("caret.docStart", json!({})).unwrap();
+    steps(&mut h, 4);
+    let obj = wordcraft_doc::para::OBJ.len_utf8();
+    let (b2, a2) = {
+        let l = h.state_mut().session.layout();
+        let pos = |off| Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(tbl_entry_idx), off };
+        (l.caret(&pos(tbl_pageref_off)).unwrap(), l.caret(&pos(tbl_pageref_off + obj)).unwrap())
+    };
+    let p2 = screen(&mut h, (b2.x + a2.x) / 2.0, b2.top + b2.height / 2.0);
+    h.event(egui::Event::PointerMoved(p2));
+    h.app_frame();
+    h.event_modifiers(
+        egui::Event::PointerButton { pos: p2, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::COMMAND },
+        egui::Modifiers::COMMAND,
+    );
+    h.event(egui::Event::PointerButton { pos: p2, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    steps(&mut h, 3);
+    assert_eq!(h.state().session.sel.focus.path.last(), tbl_caption_idx, "Ctrl+click on Table entry page number jumps to Table caption");
+}
+
 /// #3368: right-clicking a link dismisses the hover tooltip. A tooltip draws above the
 /// context menu and covered its first items (Cut, Copy, Paste, Font…), so the menu looked
 /// truncated; the tooltip must stand down while the menu owns the pointer.

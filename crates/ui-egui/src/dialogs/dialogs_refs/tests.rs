@@ -499,6 +499,7 @@ fn table_of_figures_dialog_picks_the_caption_label() {
     assert_eq!(a.run("references.tableOfFigures", json!({})).unwrap(), json!({"pending": "tableOfFigures"}));
     let mut f = form::<FiguresForm>(&a);
     assert_eq!(f.label, "Figure");
+    assert!(f.hyperlinks, "hyperlinks should default on");
     assert_eq!(f.labels, ["Equation", "Figure", "Table", "Specimen"]);
     f.label = "Table".into();
     f.leader = "underscore".into();
@@ -526,11 +527,13 @@ fn table_of_figures_dialog_picks_the_caption_label() {
     h.get_by_role_and_label(Role::CheckBox, "Include page numbers").click();
     h.run_steps(2);
     assert!(!margin(&h));
+    let link_cb = h.get_by_role_and_label(Role::CheckBox, "Link entries to their captions");
+    assert_eq!(link_cb.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
     h.get_all_by_role_and_label(Role::Button, "OK").last().expect("the dialog's OK button").click();
     h.run_steps(3);
     assert!(!is_open::<FiguresForm>(h.state()), "OK closes the dialog");
     let mut a = h.into_state();
-    assert!(instrs(&a).contains(&r#"TOC \c "Table""#.to_string()), "{:?}", instrs(&a));
+    assert!(instrs(&a).contains(&r#"TOC \c "Table" \h"#.to_string()), "{:?}", instrs(&a));
     let entries: Vec<(String, Option<wordcraft_doc::props::TabLeader>)> = a
         .session
         .doc
@@ -548,8 +551,14 @@ fn table_of_figures_dialog_picks_the_caption_label() {
     f.include_label = false;
     f.right_align = false;
     a.run("references.tableOfFigures", f.params()).unwrap();
-    assert!(instrs(&a).contains(&r#"TOC \a "Specimen" \p " ""#.to_string()), "{:?}", instrs(&a));
+    assert!(instrs(&a).contains(&r#"TOC \a "Specimen" \h \p " ""#.to_string()), "{:?}", instrs(&a));
     assert!(a.session.doc.plain_text(StoryRef::Body).contains("Rock 1"));
+    a.run("caret.docEnd", json!({})).unwrap();
+    a.run("ui.dialog", json!({"name": "tableOfFigures"})).unwrap();
+    let mut f2 = form::<FiguresForm>(&a);
+    f2.hyperlinks = false;
+    a.run("references.tableOfFigures", f2.params()).unwrap();
+    assert!(instrs(&a).contains(&r#"TOC \c "Figure""#.to_string()), "{:?}", instrs(&a));
 }
 
 /// #402: Insert Citation without a source opens Create Source; the type picks the fields,

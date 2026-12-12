@@ -377,11 +377,10 @@ pub(crate) fn page_label(s: &mut Session, pos: &Pos) -> String {
     page_at(&l, &formats, pos).map_or_else(|| "1".into(), |(_, n, fmt)| page_text(n, fmt))
 }
 
-/// Where `PAGEREF` reads bookmark `name` (starting at `pos`): a hidden `_Ref` bookmark from the
-/// start of a heading that starts with page breaks reads the page its text is on, as when its
-/// cross-reference was inserted.
+/// Where `PAGEREF` reads bookmark `name` (starting at `pos`): a hidden `_Ref` or `_Toc` bookmark
+/// from the start of a heading/caption that starts with page breaks reads the page its text is on.
 fn bookmark_page_pos(doc: &wordcraft_doc::Document, name: &str, pos: Pos) -> Pos {
-    if pos.off == 0 && name.starts_with("_Ref") {
+    if pos.off == 0 && (name.starts_with("_Ref") || name.starts_with("_Toc")) {
         let off = crate::cmd::citations::leading_breaks(doc, &pos);
         return Pos { off, ..pos };
     }
@@ -561,8 +560,17 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     if !in_body {
         return Ok(());
     }
+    update_lists_in_body(s)
+}
+
+/// Refreshes TOC and generated lists (figures, bibliography, index, authorities) in order so
+/// lists below see the TOC's final length and the TOC reflects any pagination shift from
+/// refreshed citations or generated lists.
+fn update_lists_in_body(s: &mut Session) -> Result<(), CmdError> {
+    update_toc(s)?;
     crate::cmd::citations::update_citations(s)?;
-    update_toc(s)
+    update_toc(s)?;
+    Ok(())
 }
 
 /// Refresh every unlocked `DATE` and `TIME` field to now, as Word does whenever it shows,

@@ -278,7 +278,7 @@ fn table_of_figures_for_each_caption_label() {
     s.run("text.newParagraph", &json!({})).unwrap();
     s.run("references.tableOfFigures", &json!({})).unwrap();
     let instrs: Vec<String> = fields(&s).into_iter().map(|(i, _)| i).filter(|i| i.starts_with("TOC")).collect();
-    assert_eq!(instrs, [r#"TOC \c "Table""#, r#"TOC \c "Photo_Plate""#, r#"TOC \c "Figure""#]);
+    assert_eq!(instrs, [r#"TOC \c "Table" \h"#, r#"TOC \c "Photo_Plate" \h"#, r#"TOC \c "Figure" \h"#]);
     let want = [
         ("Table 1: Press\t1", TabLeader::Hyphen),
         ("Photo Plate 1: Rock\t1", TabLeader::Dot),
@@ -299,11 +299,12 @@ fn table_of_figures_for_each_caption_label() {
 /// `\n` without page numbers, `\p " "` with the page right after the text.
 #[test]
 fn table_of_figures_options() {
-    assert_eq!(figures_instr(&json!({})), r#"TOC \c "Figure""#);
-    assert_eq!(figures_instr(&json!({"label": "Table", "includeLabel": false})), r#"TOC \a "Table""#);
-    assert_eq!(figures_instr(&json!({"pageNumbers": false})), r#"TOC \c "Figure" \n"#);
-    assert_eq!(figures_instr(&json!({"rightAlign": false})), r#"TOC \c "Figure" \p " ""#);
-    assert_eq!(figures_instr(&json!({"label": "\"\\ "})), r#"TOC \c "Figure""#, "an empty label is Figure");
+    assert_eq!(figures_instr(&json!({})), r#"TOC \c "Figure" \h"#);
+    assert_eq!(figures_instr(&json!({"label": "Table", "includeLabel": false})), r#"TOC \a "Table" \h"#);
+    assert_eq!(figures_instr(&json!({"hyperlinks": false})), r#"TOC \c "Figure""#);
+    assert_eq!(figures_instr(&json!({"pageNumbers": false})), r#"TOC \c "Figure" \h \n"#);
+    assert_eq!(figures_instr(&json!({"rightAlign": false})), r#"TOC \c "Figure" \h \p " ""#);
+    assert_eq!(figures_instr(&json!({"label": "\"\\ "})), r#"TOC \c "Figure" \h"#, "an empty label is Figure");
     for (params, entry) in [
         (json!({"includeLabel": false}), "The kiln\t1"),
         (json!({"pageNumbers": false}), "Figure 1: The kiln"),
@@ -981,6 +982,510 @@ fn a_ref_bookmark_before_a_page_break_reads_the_heading_page() {
     assert_eq!(pageref(&s), ("PAGEREF _Ref000000003 \\h".to_string(), "2".to_string()));
     crate::cmd::references::update_fields_in(&mut s, true).unwrap();
     assert_eq!(pageref(&s).1, "2");
+}
+
+/// #10026: Table of Figures and Table of Tables entries link both their text and their `PAGEREF`
+/// page numbers to `_Toc` bookmarks on their captions, survive updates without duplicate
+/// bookmarks (even alongside `_Ref` cross-references), and round-trip through `.docx`.
+#[test]
+fn table_of_figures_and_tables_link_entries_and_pagerefs() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Lists\nPic\nGrid\n"));
+    for (target, label, text) in [("Pic", "Figure", "Kiln"), ("Grid", "Table", "Specs")] {
+        s.run("select.text", &json!({"text": target})).unwrap();
+        s.run("references.caption", &json!({"label": label, "text": text})).unwrap();
+    }
+    // Push the captioned figures/tables onto Page 2 and add a `_Ref` cross-reference bookmark on Figure 1.
+    s.run("select.text", &json!({"text": "Pic"})).unwrap();
+    s.run("caret.home", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "page"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.crossReference", &json!({"to": "figure", "target": "Figure 1", "show": "number"})).unwrap();
+
+    s.run("select.text", &json!({"text": "Lists"})).unwrap();
+    s.run("caret.end", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+    let after_fig = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text().starts_with("Figure 1: Kiln\t"))).unwrap();
+    let len = s.doc.body[after_fig].as_para().unwrap().len();
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(after_fig), off: len });
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Table"})).unwrap();
+
+    let entries: Vec<_> = s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).collect();
+    assert_eq!(entries.len(), 2, "one Figure entry + one Table entry");
+    for (entry, expected_text) in entries.iter().zip(["Figure 1: Kiln", "Table 1: Specs"]) {
+        assert_eq!(entry.plain_text(), format!("{expected_text}\t2"));
+        let link = entry.runs[0].props.link.as_deref().expect("entry text must carry a #_Toc link");
+        let bookmark = link.strip_prefix('#').expect("internal # bookmark link");
+        assert!(bookmark.starts_with("_Toc"), "{link}");
+        assert!(s.doc.bookmarks().iter().any(|(n, _)| n == bookmark), "bookmark {bookmark} missing");
+        let pageref = entry.objects.iter().find_map(|o| match o {
+            InlineObject::Field { instr, result, .. } if instr.starts_with("PAGEREF ") => Some((instr.clone(), result.clone())),
+            _ => None,
+        });
+        assert_eq!(pageref, Some((format!("PAGEREF {bookmark} \\h"), "2".into())));
+    }
+
+    // Re-updating must reuse existing `_Toc` bookmarks rather than creating new ones.
+    let toc_count = s.doc.bookmarks().iter().filter(|(n, _)| n.starts_with("_Toc")).count();
+    assert_eq!(toc_count, 2);
+    s.run("references.updateFigures", &json!({})).unwrap();
+    assert_eq!(s.doc.bookmarks().iter().filter(|(n, _)| n.starts_with("_Toc")).count(), 2);
+
+    // DOCX round-trip keeps the entry hyperlinks, `PAGEREF \h`, and `_Toc` bookmarks.
+    let bytes = wordcraft_docx::write(&s.doc).expect("docx write");
+    let mut reopened = Session::new(wordcraft_docx::read(&bytes).expect("docx read"));
+    for prefix in ["Figure 1: Kiln", "Table 1: Specs"] {
+        let p = reopened.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.plain_text().starts_with(prefix)).unwrap();
+        let link = p.props_of_char(0).link.clone().expect("reopened entry keeps hyperlink");
+        let bm = link.strip_prefix('#').unwrap();
+        assert!(p.objects.iter().any(|o| matches!(o, InlineObject::Field { instr, .. } if instr == &format!("PAGEREF {bm} \\h"))));
+    }
+    reopened.run("references.updateFigures", &json!({})).unwrap();
+    assert_eq!(list_entries(&reopened).iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["Figure 1: Kiln\t2", "Table 1: Specs\t2"]);
+
+    // `hyperlinks: false` emits no `_Toc` bookmarks and no `PAGEREF`, while `pageNumbers: false` still links text.
+    let mut plain = Session::new(wordcraft_doc::Document::from_text("Kiln\n"));
+    plain.run("select.text", &json!({"text": "Kiln"})).unwrap();
+    plain.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+    plain.run("caret.docEnd", &json!({})).unwrap();
+    plain.run("references.tableOfFigures", &json!({"hyperlinks": false})).unwrap();
+    assert!(plain.doc.bookmarks().is_empty(), "no hyperlinks -> no _Toc bookmarks");
+    assert!(fields(&plain).iter().all(|(i, _)| !i.starts_with("PAGEREF")));
+
+    let mut no_pages = Session::new(wordcraft_doc::Document::from_text("Kiln\n"));
+    no_pages.run("select.text", &json!({"text": "Kiln"})).unwrap();
+    no_pages.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+    no_pages.run("caret.docEnd", &json!({})).unwrap();
+    no_pages.run("references.tableOfFigures", &json!({"pageNumbers": false})).unwrap();
+    let entry = no_pages.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).unwrap();
+    assert!(entry.runs[0].props.link.as_deref().is_some_and(|l| l.starts_with("#_Toc")));
+    assert!(entry.objects.is_empty());
+}
+
+/// #10026: inserting a large Table of Figures above captions recomputes page numbers in a second
+/// layout pass so captions pushed onto page 2 report page `2`.
+#[test]
+fn table_of_figures_two_pass_updates_page_after_insertion() {
+    let body: String = (1..=45).map(|k| format!("Fig {k}")).collect::<Vec<_>>().join("\n");
+    let mut s = Session::new(wordcraft_doc::Document::from_text(&format!("Top\n{body}")));
+    for k in 1..=45 {
+        s.run("select.text", &json!({"text": format!("Fig {k}")})).unwrap();
+        s.run("references.caption", &json!({"label": "Figure", "text": format!("Item {k}")})).unwrap();
+    }
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+    let last_entry = s.doc.body.iter().filter_map(|b| b.as_para()).rfind(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).unwrap();
+    let page = last_entry.plain_text().split('\t').nth(1).unwrap().to_string();
+    assert!(page.parse::<usize>().unwrap() >= 2, "pushed captions must report page >= 2, got {page:?}");
+}
+
+#[test]
+fn table_of_figures_places_toc_bookmark_after_leading_page_break_and_ref_bookmark() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Top\nPic\n"));
+    s.run("select.text", &json!({"text": "Pic"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+    let cap_idx = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text().contains("Kiln"))).unwrap();
+    // Leading page break preceded by a `_Ref` bookmark at offset 0.
+    let props = wordcraft_doc::CharProps::default();
+    s.doc.para_mut(StoryRef::Body, &Path::top(cap_idx)).unwrap().insert_text(0, "\u{0C}", &props).unwrap();
+    let end = s.doc.para(StoryRef::Body, &Path::top(cap_idx)).unwrap().len();
+    s.doc
+        .insert_object(
+            &Pos { story: StoryRef::Body, path: Path::top(cap_idx), off: end },
+            InlineObject::BookmarkEnd { name: "_Ref000000001".into() },
+            &props,
+        )
+        .unwrap();
+    s.doc
+        .insert_object(
+            &Pos { story: StoryRef::Body, path: Path::top(cap_idx), off: 0 },
+            InlineObject::BookmarkStart { name: "_Ref000000001".into() },
+            &props,
+        )
+        .unwrap();
+
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+
+    let cap = s
+        .doc
+        .body
+        .iter()
+        .filter_map(|b| b.as_para())
+        .find(|p| p.props.style.as_deref() == Some("Caption") && p.plain_text().contains("Kiln"))
+        .unwrap();
+    let toc_off = cap
+        .objects_with_offsets()
+        .find_map(|(off, o)| matches!(o, InlineObject::BookmarkStart { name } if name.starts_with("_Toc")).then_some(off))
+        .expect("_Toc bookmark start");
+    let brk_off = cap.text.find('\u{0C}').expect("leading page break");
+    assert!(toc_off > brk_off, "_Toc bookmark ({toc_off}) must start after leading page break ({brk_off})");
+    let entry = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).unwrap();
+    let entry_text = entry.plain_text();
+    assert!(!entry_text.contains('\u{000C}'), "entry must strip leading page break: {entry_text:?}");
+    let page: usize = entry_text.split('\t').nth(1).unwrap().parse().unwrap();
+    assert_eq!(page, 2, "caption after leading page break must report page 2, got {page}");
+}
+
+#[test]
+fn update_figures_preserves_caret_in_caption_below_list() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("List\nOne\nTwo\n"));
+    s.run("select.text", &json!({"text": "One"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "First"})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+
+    // Add a second caption below the list and place the caret inside it before updating.
+    s.run("select.text", &json!({"text": "Two"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Second"})).unwrap();
+    let cap2_before = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text().contains("Second"))).unwrap();
+    let off_before = s.doc.para(StoryRef::Body, &Path::top(cap2_before)).unwrap().text.find("Second").unwrap();
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(cap2_before), off: off_before });
+
+    s.run("references.updateFigures", &json!({})).unwrap();
+    let cap2_after = s
+        .doc
+        .body
+        .iter()
+        .position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some("Caption") && p.plain_text().contains("Second")))
+        .unwrap();
+    assert_eq!(cap2_after, cap2_before + 1, "one new entry inserted above the second caption");
+    assert_eq!(s.sel.focus.path, Path::top(cap2_after));
+    let off_after = s.sel.focus.off;
+    assert_eq!(off_after, off_before + wordcraft_doc::para::OBJ.len_utf8());
+    assert!(s.doc.para(StoryRef::Body, &s.sel.focus.path).unwrap().text[off_after..].starts_with("Second"));
+
+    // Re-updating when already bookmarked preserves both path and offset.
+    s.run("references.updateFigures", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, Pos { story: StoryRef::Body, path: Path::top(cap2_after), off: off_after });
+}
+
+#[test]
+fn update_figures_preserves_caret_inside_entry_with_clamped_offset() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("List\nOne\nTwo\n"));
+    s.run("select.text", &json!({"text": "One"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "First"})).unwrap();
+    s.run("select.text", &json!({"text": "Two"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Second caption"})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+
+    let entry2_idx = s
+        .doc
+        .body
+        .iter()
+        .position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some(ENTRY_STYLE) && p.plain_text().contains("Second")))
+        .unwrap();
+    let mid_off = 5;
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(entry2_idx), off: mid_off });
+    s.run("references.updateFigures", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, Pos { story: StoryRef::Body, path: Path::top(entry2_idx), off: mid_off });
+
+    // Place the caret near the end of the entry, shorten the caption, and confirm clamping.
+    let end_off = s.doc.para(StoryRef::Body, &Path::top(entry2_idx)).unwrap().len();
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(entry2_idx), off: end_off });
+    let cap2_idx = s
+        .doc
+        .body
+        .iter()
+        .position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some("Caption") && p.plain_text().contains("Second")))
+        .unwrap();
+    let cap2 = s.doc.para_mut(StoryRef::Body, &Path::top(cap2_idx)).unwrap();
+    let tail = cap2.text.find(" caption").unwrap();
+    cap2.delete(tail, tail + " caption".len()).unwrap();
+
+    s.run("references.updateFigures", &json!({})).unwrap();
+    let rebuilt_len = s.doc.para(StoryRef::Body, &Path::top(entry2_idx)).unwrap().len();
+    assert!(rebuilt_len < end_off);
+    assert_eq!(s.sel.focus, Pos { story: StoryRef::Body, path: Path::top(entry2_idx), off: rebuilt_len });
+}
+
+#[test]
+fn table_of_figures_strips_control_chars_from_entries() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Top\nPic\n"));
+    s.run("select.text", &json!({"text": "Pic"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Part1\tPart2\nPart3"})).unwrap();
+    let cap_idx = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text().contains("Part1"))).unwrap();
+    s.doc.para_mut(StoryRef::Body, &Path::top(cap_idx)).unwrap().insert_text(0, "\u{0C}", &wordcraft_doc::CharProps::default()).unwrap();
+
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+    let entry = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).unwrap();
+    assert_eq!(entry.plain_text(), "Figure 1: Part1 Part2 Part3\t2");
+
+    s.run("caret.docStart", &json!({})).unwrap();
+    let mut bare = Session::new(s.doc.clone());
+    let head_idx = bare.doc.body.iter().position(|b| b.as_para().is_some_and(|p| !p.objects.is_empty())).unwrap();
+    bare.doc.para_mut(StoryRef::Body, &Path::top(head_idx)).unwrap().objects[0] = InlineObject::Field {
+        instr: r#"TOC \a "Figure" \h"#.into(),
+        result: String::new(),
+        locked: false,
+        dirty: false,
+        code: false,
+        form: String::new(),
+    };
+    bare.run("references.updateFigures", &json!({})).unwrap();
+    let bare_entry = bare.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).unwrap();
+    assert_eq!(bare_entry.plain_text(), "Part1 Part2 Part3\t2");
+}
+
+#[test]
+fn table_of_figures_skips_empty_bare_caption() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Top\nPic\n"));
+    s.run("select.text", &json!({"text": "Pic"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": ""})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure", "includeLabel": false})).unwrap();
+    assert!(s.doc.body.iter().filter_map(|b| b.as_para()).all(|p| p.props.style.as_deref() != Some(ENTRY_STYLE)));
+}
+
+#[test]
+fn update_figures_preserves_caret_inside_wrapped_list() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Old 1\nOld 2\nPic\n"));
+    s.run("select.text", &json!({"text": "Pic"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+    let props = wordcraft_doc::CharProps::default();
+    s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().insert_object(5, InlineObject::FieldEnd, &props).unwrap();
+    s.doc
+        .para_mut(StoryRef::Body, &Path::top(0))
+        .unwrap()
+        .insert_object(0, InlineObject::FieldStart { instr: r#"TOC \c "Figure" \h"#.into(), locked: false, dirty: false }, &props)
+        .unwrap();
+
+    // Place caret inside the first wrapped entry ("Old 1", after FieldStart).
+    let start_off = wordcraft_doc::para::OBJ.len_utf8();
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(0), off: start_off + 3 });
+    s.run("references.updateFigures", &json!({})).unwrap();
+    let entry_idx = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some(ENTRY_STYLE))).unwrap();
+    assert_eq!(s.sel.focus, Pos { story: StoryRef::Body, path: Path::top(entry_idx), off: 3 });
+}
+
+#[test]
+fn update_fields_updates_toc_and_tof_in_both_orders() {
+    use crate::cmd::references::{page_at, page_formats};
+
+    let headings: String = (1..=45).map(|k| format!("H{k}")).collect::<Vec<_>>().join("\n");
+    let mut s = Session::new(wordcraft_doc::Document::from_text(&format!("TOC\nTOF\n{headings}\nPic\n")));
+    for k in 1..=45 {
+        s.run("select.text", &json!({"text": format!("H{k}")})).unwrap();
+        s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    }
+    s.run("select.text", &json!({"text": "Pic"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Pushed"})).unwrap();
+
+    // Insert empty TOF field first, then TOC before it (headings on page 1 before TOC grows).
+    s.run("select.text", &json!({"text": "TOF"})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+    s.run("select.text", &json!({"text": "TOC"})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+
+    // Add one more heading so TOC grows on F9 and pushes the caption onto the next page.
+    let last_h = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text() == "H45")).unwrap();
+    s.doc
+        .insert_block(
+            StoryRef::Body,
+            &Path::top(last_h + 1),
+            wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::with_text("H46", Default::default()).styled("Heading1")),
+        )
+        .unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+
+    let formats = page_formats(&s);
+    let layout = s.layout();
+    let cap_idx = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some("Caption"))).unwrap();
+    let cap_page = page_at(&layout, &formats, &Pos { story: StoryRef::Body, path: Path::top(cap_idx), off: 0 }).unwrap().1;
+    let tof_entry = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).unwrap();
+    let tof_page: u32 = tof_entry.plain_text().split('\t').nth(1).unwrap().parse().unwrap();
+    assert_eq!(tof_page, cap_page, "F9 must update TOF after growing TOC precedes it");
+
+    // Also test TOF before TOC: growing TOF pushes a heading onto the next page.
+    let figs: String = (1..=45).map(|k| format!("Fig{k}")).collect::<Vec<_>>().join("\n");
+    let mut s2 = Session::new(wordcraft_doc::Document::from_text(&format!("TOF\nTOC\n{figs}\nHead\n")));
+    for k in 1..=45 {
+        s2.run("select.text", &json!({"text": format!("Fig{k}")})).unwrap();
+        s2.run("references.caption", &json!({"label": "Figure", "text": format!("Item {k}")})).unwrap();
+    }
+    s2.run("select.text", &json!({"text": "Head"})).unwrap();
+    s2.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    s2.run("select.text", &json!({"text": "TOC"})).unwrap();
+    s2.run("references.toc", &json!({})).unwrap();
+    s2.run("select.text", &json!({"text": "TOF"})).unwrap();
+    s2.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+    // Add one more caption so TOF grows on F9.
+    s2.doc
+        .insert_block(
+            StoryRef::Body,
+            &Path::top(s2.doc.body.len() - 2),
+            wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::with_text("Extra", Default::default())),
+        )
+        .unwrap();
+    s2.run("select.text", &json!({"text": "Extra"})).unwrap();
+    s2.run("references.caption", &json!({"label": "Figure", "text": "Item 46"})).unwrap();
+    s2.run("references.updateFields", &json!({})).unwrap();
+
+    let formats2 = page_formats(&s2);
+    let layout2 = s2.layout();
+    let h_idx = s2.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some("Heading1"))).unwrap();
+    let h_page = page_at(&layout2, &formats2, &Pos { story: StoryRef::Body, path: Path::top(h_idx), off: 0 }).unwrap().1;
+    let toc_entry = s2.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some("TOC1")).unwrap();
+    let toc_page: u32 = toc_entry.plain_text().split('\t').nth(1).unwrap().parse().unwrap();
+    assert_eq!(toc_page, h_page, "F9 must refresh TOC when a growing TOF precedes it");
+}
+
+#[test]
+fn update_fields_refreshes_toc_after_citation_expansion_pushes_heading() {
+    use crate::cmd::references::{page_at, page_formats};
+
+    let mut s = Session::new(wordcraft_doc::Document::from_text("TOC\n"));
+    s.doc.sources.push(Source { tag: "Smi20".into(), author: "Smith".into(), year: "2020".into(), ..Default::default() });
+    let mut cite_p = Paragraph::with_text("See ", Default::default());
+    for idx in 0..3 {
+        if idx > 0 {
+            cite_p.insert_text(cite_p.len(), " and ", &CharProps::default()).unwrap();
+        }
+        cite_p
+            .insert_object(
+                cite_p.len(),
+                InlineObject::Field {
+                    instr: "CITATION Smi20".into(),
+                    result: "(Smith, 2020)".into(),
+                    locked: false,
+                    dirty: false,
+                    code: false,
+                    form: String::new(),
+                },
+                &CharProps::default(),
+            )
+            .unwrap();
+    }
+    s.doc.body.push(wordcraft_doc::para_block(cite_p));
+    s.doc.body.push(wordcraft_doc::para_block(Paragraph::with_text("Target Heading", Default::default()).styled("Heading1")));
+
+    s.run("select.text", &json!({"text": "TOC"})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+
+    // Fill page 1 with spacers until adding one more line would push the heading to page 2.
+    let heading_page = |s: &mut Session| {
+        let formats = page_formats(s);
+        let l = s.layout();
+        let idx = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some("Heading1"))).unwrap();
+        page_at(&l, &formats, &Pos { story: StoryRef::Body, path: Path::top(idx), off: 0 }).unwrap().1
+    };
+    let cite_pos = |s: &Session| {
+        s.doc
+            .body
+            .iter()
+            .position(|b| {
+                b.as_para().is_some_and(|p| p.objects.iter().any(|o| matches!(o, InlineObject::Field { instr, .. } if instr.starts_with("CITATION"))))
+            })
+            .unwrap()
+    };
+    for _ in 0..60 {
+        let at = cite_pos(&s);
+        s.doc.insert_block(StoryRef::Body, &Path::top(at), wordcraft_doc::Block::Para(Paragraph::with_text("spacer", Default::default()))).unwrap();
+        s.touch();
+        if heading_page(&mut s) > 1 {
+            s.doc.remove_block(StoryRef::Body, &Path::top(at)).unwrap();
+            s.touch();
+            break;
+        }
+    }
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(heading_page(&mut s), 1);
+    let toc_page = |s: &Session| -> u32 {
+        let e = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some("TOC1")).unwrap();
+        e.plain_text().split('\t').nth(1).unwrap().parse().unwrap()
+    };
+    assert_eq!(toc_page(&s), 1);
+
+    // Grow the citation result on refresh so the citation paragraph wraps and pushes the heading to page 2.
+    s.doc.sources[0].corporate = "International Consortium for Thermal Kiln Research and Advanced Refractory Engineering Studies".into();
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(heading_page(&mut s), 2, "expanded citation must push heading onto page 2");
+    assert_eq!(toc_page(&s), 2, "F9 must refresh TOC after citation expansion pushes heading");
+}
+
+#[test]
+fn update_fields_refreshes_toc_when_growing_tof_below_pushes_heading() {
+    use crate::cmd::references::{page_at, page_formats};
+
+    let figs: String = (1..=4).map(|k| format!("Fig{k}")).collect::<Vec<_>>().join("\n");
+    let mut s = Session::new(wordcraft_doc::Document::from_text(&format!("TOC\nTOF\n{figs}\nHead\n")));
+    for k in 1..=4 {
+        s.run("select.text", &json!({"text": format!("Fig{k}")})).unwrap();
+        s.run("references.caption", &json!({"label": "Figure", "text": format!("Item {k}")})).unwrap();
+    }
+    s.run("select.text", &json!({"text": "Head"})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    s.run("select.text", &json!({"text": "TOF"})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+    s.run("select.text", &json!({"text": "TOC"})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+
+    let head_page = |s: &mut Session| {
+        let formats = page_formats(s);
+        let l = s.layout();
+        let idx = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some("Heading1"))).unwrap();
+        page_at(&l, &formats, &Pos { story: StoryRef::Body, path: Path::top(idx), off: 0 }).unwrap().1
+    };
+    assert_eq!(head_page(&mut s), 1);
+
+    // Add captions below TOF so TOF grows on F9 and pushes Head onto page 2.
+    for extra in 1..=16 {
+        let head_idx = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some("Heading1"))).unwrap();
+        s.doc
+            .insert_block(
+                StoryRef::Body,
+                &Path::top(head_idx),
+                wordcraft_doc::Block::Para(Paragraph::with_text(&format!("NewFig{extra}"), Default::default())),
+            )
+            .unwrap();
+        s.run("select.text", &json!({"text": format!("NewFig{extra}")})).unwrap();
+        s.run("references.caption", &json!({"label": "Figure", "text": format!("Extra {extra}")})).unwrap();
+    }
+    s.run("references.updateFields", &json!({})).unwrap();
+    let expected = head_page(&mut s);
+    assert!(expected >= 2, "growing TOF must push heading onto page >= 2, got {expected}");
+    let toc_entry = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some("TOC1")).unwrap();
+    let toc_page: u32 = toc_entry.plain_text().split('\t').nth(1).unwrap().parse().unwrap();
+    assert_eq!(toc_page, expected, "F9 must refresh TOC when a growing TOF below it pushes a heading");
+}
+
+#[test]
+fn bookmark_heading_reuses_pre_break_toc_bookmark() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Top\nPic\n"));
+    s.run("select.text", &json!({"text": "Pic"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+    let cap_idx = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text().contains("Kiln"))).unwrap();
+    let props = wordcraft_doc::CharProps::default();
+    s.doc.para_mut(StoryRef::Body, &Path::top(cap_idx)).unwrap().insert_text(0, "\u{0C}", &props).unwrap();
+    let end = s.doc.para(StoryRef::Body, &Path::top(cap_idx)).unwrap().len();
+    s.doc
+        .insert_object(
+            &Pos { story: StoryRef::Body, path: Path::top(cap_idx), off: end },
+            InlineObject::BookmarkEnd { name: "_Toc000000007".into() },
+            &props,
+        )
+        .unwrap();
+    s.doc
+        .insert_object(
+            &Pos { story: StoryRef::Body, path: Path::top(cap_idx), off: 0 },
+            InlineObject::BookmarkStart { name: "_Toc000000007".into() },
+            &props,
+        )
+        .unwrap();
+
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+    s.run("references.updateFigures", &json!({})).unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+
+    let tocs: Vec<String> = s.doc.bookmarks().into_iter().map(|b| b.0).filter(|n| n.starts_with("_Toc")).collect();
+    assert_eq!(tocs, ["_Toc000000007"], "pre-break _Toc bookmark must be reused without creating an orphan");
+    let entry = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).unwrap();
+    assert_eq!(entry.plain_text(), "Figure 1: Kiln\t2");
 }
 
 /// Update Field rebuilds the contents table first, which lays the document out; the table of

@@ -12,13 +12,17 @@ use wordcraft_doc::section::NumFormat;
 
 /// The TOC field for `references.tableOfFigures` (ECMA-376 §17.16.5.68): `\c "<label>"` lists the
 /// captions that label's SEQ field numbers, `\a "<label>"` lists them without their label and
-/// number; `\n` leaves page numbers out and `\p " "` puts them right after the text.
+/// number; `\h` turns entries into hyperlinks to their captions; `\n` leaves page numbers out
+/// and `\p " "` puts them right after the text.
 pub fn figures_instr(v: &Value) -> String {
     let label: String = p::str(v, "label").unwrap_or("Figure").chars().filter(|c| !matches!(c, '"' | '\\') && !c.is_control()).take(40).collect();
     let ident = seq_ident(&label);
     let ident = if ident.is_empty() { "Figure".to_string() } else { ident };
     let on = |k: &str| p::bool(v, k).unwrap_or(true);
     let mut s = format!("TOC \\{} \"{ident}\"", if on("includeLabel") { 'c' } else { 'a' });
+    if on("hyperlinks") {
+        s.push_str(" \\h");
+    }
     if !on("pageNumbers") {
         s.push_str(" \\n");
     } else if !on("rightAlign") {
@@ -207,6 +211,7 @@ pub(in crate::cmd) fn is_list_entry(p: &Paragraph) -> bool {
 pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
     let mut i = 0;
     let mut relocated_index_leader = None;
+    let mut relocated_wrapped_sel: Option<(u64, Option<(usize, usize)>, Option<(usize, usize)>)> = None;
     while i < s.doc.body.len() {
         // A list held as a field around its entries (as Word and ODT files hold them): made the
         // field's own paragraph, as WordCraft inserts one, its old entries rebuilt below.
@@ -215,13 +220,19 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
         // (The field it is made: what comes before it in its paragraph may hold other fields.)
         let mut converted = None;
         let mut index_leader = None;
+        let mut wrapped_anchor = None;
+        let mut wrapped_focus = None;
         if let Some((instr, start, last, end)) = wrapped_list(s, i) {
             if instr.starts_with("INDEX") {
                 index_leader = crate::cmd::index::wrapped_entry_leader(s, i, start, last, end);
+            } else {
+                wrapped_anchor = save_wrapped_entry_pos(&s.sel.anchor, i, start, last, end);
+                wrapped_focus = save_wrapped_entry_pos(&s.sel.focus, i, start, last, end);
             }
             // The entries between its first and last paragraphs go.
             for _ in i.saturating_add(1)..last {
                 s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
+                shift_sel_body_block(s, i + 1, -1);
             }
             // Its first paragraph keeps what comes before the field (bookmarks, other fields)
             // and the field; its last (or, ending in its first, the
@@ -232,6 +243,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
                 q.delete(0, end)?;
                 if q.is_empty() && q.section.is_none() {
                     s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
+                    shift_sel_body_block(s, i + 1, -1);
                 }
                 s.doc.para_mut(StoryRef::Body, &Path::top(i))?.len()
             } else {
@@ -251,6 +263,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             if p.len() > field {
                 let rest = p.split_off(field)?;
                 s.doc.insert_block(StoryRef::Body, &Path::top(i + 1), Block::Para(rest))?;
+                shift_sel_body_block(s, i + 1, 1);
             }
             // Another list's field before it would be the paragraph's list on later updates (and
             // have its shown list cleared with this one's): the list gets a paragraph of its own,
@@ -262,7 +275,11 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
                 if let Some(leader) = index_leader.take() {
                     relocated_index_leader = Some((list.rev, leader));
                 }
+                if wrapped_anchor.is_some() || wrapped_focus.is_some() {
+                    relocated_wrapped_sel = Some((list.rev, wrapped_anchor.take(), wrapped_focus.take()));
+                }
                 s.doc.insert_block(StoryRef::Body, &Path::top(i + 1), Block::Para(list))?;
+                shift_sel_body_block(s, i + 1, 1);
                 converted = None;
             }
             s.touch();
@@ -314,25 +331,45 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             .and_then(|p| p.props.tabs.as_ref()?.last().map(|t| t.leader))
             .or(saved_leader)
             .unwrap_or(TabLeader::Dot);
-        while s.doc.body.get(i + 1).and_then(|b| b.as_para()).is_some_and(is_list_entry) {
+        let (relocated_anchor, relocated_focus) = s
+            .doc
+            .body
+            .get(i)
+            .and_then(|b| b.as_para())
+            .and_then(|p| relocated_wrapped_sel.take_if(|(rev, _, _)| *rev == p.rev))
+            .map_or((None, None), |(_, a, f)| (a, f));
+        let old_count = s.doc.body[i + 1..].iter().take_while(|b| b.as_para().is_some_and(is_list_entry)).count();
+        let saved_anchor = wrapped_anchor.or(relocated_anchor).or_else(|| save_entry_pos(&s.sel.anchor, i, old_count));
+        let saved_focus = wrapped_focus.or(relocated_focus).or_else(|| save_entry_pos(&s.sel.focus, i, old_count));
+        for _ in 0..old_count {
             s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
+            shift_sel_body_block(s, i + 1, -1);
         }
         // The pages are read from the layout: one kept from before the entries went (a contents
         // table updated just before leaves one) has every caption that many blocks further on.
         s.touch();
-        let lines = entries_for(s, &kind);
-        let width = crate::cmd::page::sect(s).text_width();
-        for (k, (text, hanging)) in lines.into_iter().enumerate() {
-            let mut para = Paragraph::with_text(&text, CharProps::default()).styled(ENTRY_STYLE);
-            if hanging {
-                para.props.indent_left = Some(36.0);
-                para.props.indent_first = Some(-36.0);
+        let new_count = if figures_label(&kind).is_some() {
+            rebuild_figures(s, i, leader, &kind)?
+        } else {
+            let lines = entries_for(s, &kind);
+            let count = lines.len();
+            let width = crate::cmd::page::sect(s).text_width();
+            for (k, (text, hanging)) in lines.into_iter().enumerate() {
+                let mut para = Paragraph::with_text(&text, CharProps::default()).styled(ENTRY_STYLE);
+                if hanging {
+                    para.props.indent_left = Some(36.0);
+                    para.props.indent_first = Some(-36.0);
+                }
+                if text.contains('\t') {
+                    para.props.tabs = Some(vec![TabStop { pos: width - 0.5, align: TabAlign::Right, leader }]);
+                }
+                s.doc.insert_block(StoryRef::Body, &Path::top(i + 1 + k), Block::Para(para))?;
+                shift_sel_body_block(s, i + 1 + k, 1);
             }
-            if text.contains('\t') {
-                para.props.tabs = Some(vec![TabStop { pos: width - 0.5, align: TabAlign::Right, leader }]);
-            }
-            s.doc.insert_block(StoryRef::Body, &Path::top(i + 1 + k), Block::Para(para))?;
-        }
+            count
+        };
+        restore_entry_pos(&s.doc, &mut s.sel.anchor, saved_anchor, i, new_count);
+        restore_entry_pos(&s.doc, &mut s.sel.focus, saved_focus, i, new_count);
         s.touch();
         i += 1;
     }
@@ -364,6 +401,139 @@ fn page_of(s: &mut Session, formats: &[NumFormat], pos: &Pos) -> (usize, String)
     page_at(&l, formats, pos).map_or_else(|| (0, "1".into()), |(i, n, fmt)| (i, page_text(n, fmt)))
 }
 
+/// Shift `s.sel` when a top-level body block is inserted (`delta = 1`) or removed (`delta = -1`)
+/// at `at`, so carets in paragraphs below keep their block path across list rebuilds.
+fn shift_sel_body_block(s: &mut Session, at: usize, delta: isize) {
+    let shift = |p: &mut Pos| {
+        if p.story == StoryRef::Body
+            && let Some(top) = p.path.0.first_mut()
+        {
+            let idx = *top as usize;
+            if (delta > 0 && idx >= at) || (delta < 0 && idx > at) {
+                *top = u32::try_from(idx.saturating_add_signed(delta)).unwrap_or(u32::MAX);
+            }
+        }
+    };
+    shift(&mut s.sel.anchor);
+    shift(&mut s.sel.focus);
+}
+
+/// If `pos` is inside the wrapped list entries spanning `first..=last` (between `start` and
+/// `end`), returns `(entry_index, off)` so it can be restored after the wrapped list is rebuilt.
+fn save_wrapped_entry_pos(pos: &Pos, first: usize, start: usize, last: usize, end: usize) -> Option<(usize, usize)> {
+    if pos.story != StoryRef::Body {
+        return None;
+    }
+    let idx = *pos.path.0.first()? as usize;
+    let text_start = start + wordcraft_doc::para::OBJ.len_utf8();
+    if idx == first && pos.off >= start && (last > first || pos.off <= end) {
+        return Some((0, pos.off.saturating_sub(text_start)));
+    }
+    if last > first && idx > first && idx < last {
+        return Some((idx - first, pos.off));
+    }
+    if last > first && idx == last && pos.off <= end {
+        return Some((last - first, pos.off));
+    }
+    None
+}
+
+/// If `pos` is inside the contiguous list entries starting at `list_block + 1` (of length
+/// `old_count`), returns `(entry_index, off)` so it can be restored after the rebuild.
+fn save_entry_pos(pos: &Pos, list_block: usize, old_count: usize) -> Option<(usize, usize)> {
+    if pos.story == StoryRef::Body
+        && let Some(&top) = pos.path.0.first()
+    {
+        let idx = top as usize;
+        if idx > list_block && idx <= list_block + old_count {
+            return Some((idx - (list_block + 1), pos.off));
+        }
+    }
+    None
+}
+
+/// Restores a selection endpoint saved by `save_entry_pos` into the rebuilt list entries
+/// (or the list field paragraph if `new_count == 0`), clamping both entry index and offset.
+fn restore_entry_pos(doc: &wordcraft_doc::Document, pos: &mut Pos, saved: Option<(usize, usize)>, list_block: usize, new_count: usize) {
+    let Some((entry_idx, off)) = saved else { return };
+    let target_idx = if new_count > 0 { list_block + 1 + entry_idx.min(new_count - 1) } else { list_block };
+    let path = Path::top(target_idx);
+    let clamped_off = doc.para(StoryRef::Body, &path).map_or(0, |p| p.text.floor_char_boundary(off.min(p.len())));
+    *pos = Pos { story: StoryRef::Body, path, off: clamped_off };
+}
+
+/// Rebuilds a table of figures (`TOC \c` or `TOC \a`) at body block `list_block`.
+/// When `\h` is set, bookmarks each caption with `_Toc…`, links the entry text to it, and writes
+/// a `PAGEREF … \h` page-number field using two layout passes so entries below update accurately.
+fn rebuild_figures(s: &mut Session, list_block: usize, leader: TabLeader, kind: &str) -> Result<usize, CmdError> {
+    let Some(ident) = figures_label(kind) else { return Ok(0) };
+    let f = FieldCode::parse(kind);
+    let bare = f.has('a');
+    let label_text = ident.replace('_', " ");
+    let mut entries: Vec<(Path, String, usize)> = Vec::new();
+    for path in s.doc.para_paths(StoryRef::Body) {
+        let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+        if captioned_as(&s.doc, p, &ident) {
+            let raw = if bare { caption_body(p, &label_text) } else { p.plain_text() };
+            let text = raw.replace(['\u{000C}', '\n', '\t'], " ").trim().to_string();
+            if !text.is_empty() {
+                let lead = super::leading_breaks(&s.doc, &Pos { story: StoryRef::Body, path: path.clone(), off: 0 });
+                entries.push((path, text, lead));
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let bookmarks: Vec<Option<String>> = if f.has('h') {
+        let mut out = Vec::with_capacity(entries.len());
+        for (path, _, lead) in &entries {
+            out.push(Some(crate::cmd::references::bookmark_heading(s, path, *lead)?));
+        }
+        out
+    } else {
+        vec![None; entries.len()]
+    };
+    let show_page = !f.has('n');
+    let sep = f.arg('p').unwrap_or("\t");
+    let width = crate::cmd::page::sect(s).text_width();
+    let formats = page_formats(s);
+    let passes = if show_page { 2 } else { 1 };
+    for pass in 0..passes {
+        s.touch();
+        let l = s.layout();
+        if pass == 1 {
+            for _ in 0..entries.len() {
+                s.doc.remove_block(StoryRef::Body, &Path::top(list_block + 1))?;
+                shift_sel_body_block(s, list_block + 1, -1);
+            }
+        }
+        let shift = if pass == 0 { 0 } else { entries.len() };
+        for (k, (path, text, lead)) in entries.iter().enumerate() {
+            let mut target = path.clone();
+            if let Some(top) = target.0.first_mut()
+                && (*top as usize) > list_block
+            {
+                *top = top.saturating_add(u32::try_from(shift).unwrap_or(u32::MAX));
+            }
+            let page = if show_page {
+                page_at(&l, &formats, &Pos { story: StoryRef::Body, path: target, off: *lead })
+                    .map_or_else(|| "1".into(), |(_, n, fmt)| page_text(n, fmt))
+            } else {
+                String::new()
+            };
+            let mut para = crate::cmd::references::linked_entry_para(text.clone(), sep, &page, show_page, bookmarks[k].as_deref(), ENTRY_STYLE)?;
+            if show_page && sep.contains('\t') {
+                para.props.tabs = Some(vec![TabStop { pos: width - 0.5, align: TabAlign::Right, leader }]);
+            }
+            s.doc.insert_block(StoryRef::Body, &Path::top(list_block + 1 + k), Block::Para(para))?;
+            shift_sel_body_block(s, list_block + 1 + k, 1);
+        }
+    }
+    s.touch();
+    Ok(entries.len())
+}
+
 /// Entry lines (text, hanging indent) for a generated list.
 fn entries_for(s: &mut Session, kind: &str) -> Vec<(String, bool)> {
     if kind.starts_with("BIBLIOGRAPHY") {
@@ -376,17 +546,8 @@ fn entries_for(s: &mut Session, kind: &str) -> Vec<(String, bool)> {
     }
     // Collect marks with positions.
     let mut marks: Vec<(String, Pos)> = Vec::new();
-    let figures = figures_label(kind);
-    let bare = FieldCode::parse(kind).has('a');
     for path in s.doc.para_paths(StoryRef::Body) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
-        if let Some(ident) = &figures {
-            if captioned_as(&s.doc, p, ident) {
-                let text = if bare { caption_body(p, &ident.replace('_', " ")) } else { p.plain_text() };
-                marks.push((text, Pos { story: StoryRef::Body, path: path.clone(), off: 0 }));
-            }
-            continue;
-        }
         for off in p.object_offsets() {
             if let Some(InlineObject::Field { instr, .. }) = p.object_at(off) {
                 let t = instr.trim_start();
@@ -404,12 +565,6 @@ fn entries_for(s: &mut Session, kind: &str) -> Vec<(String, bool)> {
         let mut v = Vec::new();
         for path in s.doc.para_paths(StoryRef::Body) {
             let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
-            if let Some(ident) = &figures {
-                if captioned_as(&s.doc, p, ident) {
-                    v.push(Pos { story: StoryRef::Body, path: path.clone(), off: 0 });
-                }
-                continue;
-            }
             for off in p.object_offsets() {
                 if let Some(InlineObject::Field { instr, .. }) = p.object_at(off) {
                     let want = if kind.starts_with("INDEX") { "XE" } else { "TA" };
@@ -427,12 +582,6 @@ fn entries_for(s: &mut Session, kind: &str) -> Vec<(String, bool)> {
         if let Some(x) = with_pages.get_mut(i) {
             x.1 = pg;
         }
-    }
-    if figures.is_some() {
-        // `\n` without page numbers; `\p` the separator before them (a tab by default).
-        let f = FieldCode::parse(kind);
-        let sep = f.arg('p').unwrap_or("\t");
-        return with_pages.into_iter().map(|(t, p)| (if f.has('n') { t } else { format!("{t}{sep}{}", p.1) }, false)).collect();
     }
     // Index / TOA: group by entry, sort, list pages.
     let lang = crate::cmd::default_lang(s);
