@@ -793,7 +793,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size(wordcraft_ui_egui::window_geometry::MIN_SIZE)
             .with_drag_and_drop(true)
             .with_fullsize_content_view(true)
-            .with_titlebar_shown(false)
+            .with_titlebar_shown(true)
             .with_title_shown(false),
         ..Default::default()
     };
