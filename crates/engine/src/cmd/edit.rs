@@ -606,7 +606,9 @@ fn search_matches(s: &Session, story: StoryRef, with_rep: bool, chain: bool) -> 
         let joins = c.spans_paras
             && i > 0
             && paths.get(i - 1).zip(paths.get(i)).is_some_and(|(x, y)| {
-                x.parent() == y.parent() && x.last() + 1 == y.last() && (!opts.regex || s.doc.para(story, x).is_some_and(|p| p.section.is_none()))
+                x.parent() == y.parent()
+                    && x.last() + 1 == y.last()
+                    && (!opts.regex || s.doc.para(story, x).is_some_and(|p| p.section.is_none() && p.mark.del.is_none()))
             });
         match chunks.last_mut() {
             Some(r) if joins => r.end = i + 1,

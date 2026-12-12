@@ -105,3 +105,42 @@ fn regex_paragraph_matches_do_not_cross_tracked_deleted_text() {
         assert_eq!(run(&mut s, "edit.find", json!({"text": pattern, "regex": true}))["count"], 0, "{pattern}");
     }
 }
+
+#[test]
+fn regex_paragraph_matches_do_not_cross_a_tracked_deleted_mark() {
+    let mut s = s();
+    let original = "end\nnext end\nnext";
+    run(&mut s, "document.setText", json!({"text": original}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+    run(&mut s, "text.delete", json!({}));
+    assert_eq!(s.doc.body.len(), 3);
+    let first = s.doc.body[0].as_para().unwrap();
+    assert!(first.mark.del.is_some());
+    assert_eq!(first.text, "end");
+    assert_eq!(s.doc.body[1].as_para().unwrap().text, "next end");
+    assert!(s.doc.body[1].as_para().unwrap().mark.del.is_none());
+
+    let first_match = json!({"start": Pos::body(0, 0), "end": Pos::body(1, 4)});
+    let live_match = json!({"start": Pos::body(1, 5), "end": Pos::body(2, 4)});
+    let pattern = r"end\nnext";
+    let result = run(&mut s, "edit.find", json!({"text": pattern, "regex": true}));
+    assert_eq!(result["matches"], json!([live_match.clone()]));
+    let plain = run(&mut s, "edit.find", json!({"text": "end^pnext", "regex": false}));
+    assert_eq!(plain["matches"], json!([first_match.clone(), live_match.clone()]));
+
+    let tracked = s.doc.body.clone();
+    let depth = s.undo_depth();
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 4)}));
+    let blocked = json!({"text": r"^end\nnext", "with": "replacement", "regex": true});
+    assert_eq!(run(&mut s, "edit.replace", blocked.clone())["replaced"], 0);
+    assert_eq!(run(&mut s, "edit.replaceAll", blocked)["replaced"], 0);
+    assert_eq!(s.doc.body, tracked);
+    assert_eq!(s.undo_depth(), depth);
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text(&s), original);
+    assert!(s.doc.body[0].as_para().unwrap().mark.del.is_none());
+    let result = run(&mut s, "edit.find", json!({"text": pattern, "regex": true}));
+    assert_eq!(result["matches"], json!([first_match, live_match]));
+}
