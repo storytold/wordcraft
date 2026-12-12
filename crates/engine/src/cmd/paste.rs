@@ -495,22 +495,25 @@ fn stored_field_text(object: &InlineObject) -> Option<&str> {
     }
 }
 
-/// Smart spacing (#6931): words pasted right after a sentence's punctuation get the space the
-/// punctuation is missing, as Word does with its paste spacing option on (File › Options ›
-/// Advanced, `pasteAdjustsSpacing`; on by default). `first` is the first character about to be
-/// pasted. Call it after [`super::controls::prepare_edit`] (a placeholder about to be replaced
-/// is the selection, not the text before the caret) and before the selection is deleted; the
-/// paste then puts the space in front of the pasted text, in the same revision and undo step.
+/// Smart spacing (#6931): words pasted right after the end of a sentence get the space the
+/// full stop, `!` or `?` is missing, as Word does with its paste spacing option on (File ›
+/// Options › Advanced, `pasteAdjustsSpacing`; on by default). `first` is the first character about
+/// to be pasted. Call it after [`super::controls::prepare_edit`] (a placeholder about to be
+/// replaced is the selection, not the text before the caret) and before the selection is deleted;
+/// the paste then puts the space in front of the pasted text, in the same revision and undo step.
 ///
-/// Nothing is added before a digit or symbol (`3.` + `14`), after punctuation that does not
-/// follow a word or a closing bracket or quote (`...`), in front of a letter or digit (inside
-/// `e.g`), or when the selection being replaced starts with a letter or digit (`com` in
-/// `www.example.com`). Tracked deletions and field markers are skipped: the text is read as it
-/// reads with the changes accepted, and a caret just before a field's end marker is read as just
-/// after it, where text goes. A tracked-deleted paragraph mark is skipped too: the paragraph reads
-/// as joined to the next one in its container.
+/// Nothing is added after `,` `;` `:` (the text goes on within the sentence), before a digit or
+/// symbol (`3.` + `14`), before a letter of a script written without spaces between words (Han,
+/// Hiragana, Katakana, Thai: `你好.` + `世界`), after punctuation that does not follow a word or a
+/// closing bracket or quote (`...`), in front of a letter or digit (inside `e.g`), or when the
+/// selection being replaced starts with a letter or digit (`com` in `www.example.com`; for a
+/// column or cell block, see [`block_starts_with_word`]). Tracked deletions and zero-width markers
+/// (fields, comments, bookmarks, permission ranges, content-control edges) are skipped: the text
+/// is read as it reads with the changes accepted, and a caret just before a field's end marker is
+/// read as just after it, where text goes. A tracked-deleted paragraph mark is skipped too: the
+/// paragraph reads as joined to the next one in its container.
 pub(super) fn wants_space(s: &Session, first: Option<char>) -> bool {
-    if !s.prefs.paste_adjusts_spacing || !first.is_some_and(char::is_alphabetic) {
+    if !s.prefs.paste_adjusts_spacing || !first.is_some_and(|c| c.is_alphabetic() && !is_unspaced_script(c)) {
         return false;
     }
     let (mut a, mut b) = s.sel.ordered();
@@ -524,7 +527,7 @@ pub(super) fn wants_space(s: &Session, first: Option<char>) -> bool {
             return false;
         }
         let mut before = read_before(&s.doc, &a, 2).into_iter();
-        if !(matches!(before.next(), Some('.' | ',' | ';' | ':' | '!' | '?'))
+        if !(matches!(before.next(), Some('.' | '!' | '?'))
             && before.next().is_some_and(|c| c.is_alphanumeric() || matches!(c, ')' | ']' | '}' | '"' | '\u{201D}' | '\u{2019}')))
         {
             return false;
@@ -534,6 +537,25 @@ pub(super) fn wants_space(s: &Session, first: Option<char>) -> bool {
     }
     let inside_word = read_after(&s.doc, &b, None, 1).first().is_some_and(|c| c.is_alphanumeric());
     !inside_word
+}
+
+/// Is `c` from a script that doesn't put spaces between words (Han, Hiragana, Katakana, Thai)?
+/// Text starting with one is not spaced from the sentence before it: `你好.` + `世界`.
+fn is_unspaced_script(c: char) -> bool {
+    matches!(u32::from(c),
+        0x0E00..=0x0E7F // Thai
+        | 0x3040..=0x309F // Hiragana
+        | 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D // Katakana, halfwidth katakana
+        | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F) // Han
+}
+
+/// Does the first non-empty piece of a column or cell block start with a letter or digit? A paste
+/// that replaces the block (deleting it first) then adds no space, as for an ordinary selection.
+pub(super) fn block_starts_with_word(s: &Session, segs: &[(Pos, Pos)]) -> bool {
+    segs.iter()
+        .map(|(a, b)| (s.doc.clamp(a), s.doc.clamp(b)))
+        .find(|(a, b)| a != b && a.story == b.story && a.path == b.path)
+        .is_some_and(|(a, b)| read_after(&s.doc, &a, Some(&b), 1).first().is_some_and(|c| c.is_alphanumeric()))
 }
 
 /// The paragraph after the one at `at` in the same container, if there is one.
@@ -583,13 +605,16 @@ fn read_after(doc: &Document, at: &Pos, end: Option<&Pos>, n: usize) -> Vec<char
     out
 }
 
-/// Is object `k` of `p` one a reader doesn't see: a field's start or end marker?
-fn is_field_marker(p: &Paragraph, k: usize) -> bool {
-    p.objects.get(k).is_some_and(|o| matches!(o, InlineObject::FieldStart { .. } | InlineObject::FieldEnd))
+/// Is object `k` of `p` one a reader doesn't see: a zero-width marker (field, comment, bookmark,
+/// permission range or content-control edge)? A control's edges count too: its placeholder is
+/// replaced before the text is read, so what is left of the control is its text, and the edges
+/// around it are no more visible than a field's.
+fn is_hidden_marker(p: &Paragraph, k: usize) -> bool {
+    p.objects.get(k).is_some_and(InlineObject::is_marker)
 }
 
 /// Up to `n` characters of `p` before byte `off`, nearest first, without tracked deletions
-/// (`deleted`, in order) and field markers. It stops once it has them: a long paragraph with many
+/// (`deleted`, in order) and zero-width markers. It stops once it has them: a long paragraph with many
 /// deletions costs no more than the few characters it reads and the deletions it steps over.
 fn shown_before(p: &Paragraph, deleted: &[std::ops::Range<usize>], off: usize, n: usize) -> Vec<char> {
     let mut out = Vec::with_capacity(n);
@@ -603,7 +628,7 @@ fn shown_before(p: &Paragraph, deleted: &[std::ops::Range<usize>], off: usize, n
         }
         let marker = c == OBJ && {
             k -= 1;
-            is_field_marker(p, k)
+            is_hidden_marker(p, k)
         };
         if (j > 0 && deleted[j - 1].end > i) || marker {
             continue;
@@ -617,7 +642,7 @@ fn shown_before(p: &Paragraph, deleted: &[std::ops::Range<usize>], off: usize, n
 }
 
 /// Up to `n` characters of `p` from byte `off` on and before byte `limit`, without tracked
-/// deletions and field markers; the mirror of [`shown_before`].
+/// deletions and zero-width markers; the mirror of [`shown_before`].
 fn shown_after(p: &Paragraph, deleted: &[std::ops::Range<usize>], off: usize, limit: usize, n: usize) -> Vec<char> {
     let mut out = Vec::with_capacity(n);
     let Some(tail) = p.text.get(off..) else { return out };
@@ -634,7 +659,7 @@ fn shown_after(p: &Paragraph, deleted: &[std::ops::Range<usize>], off: usize, li
         }
         let marker = c == OBJ && {
             obj += 1;
-            is_field_marker(p, obj - 1)
+            is_hidden_marker(p, obj - 1)
         };
         if (k < deleted.len() && deleted[k].start <= i) || marker {
             continue;
@@ -648,7 +673,7 @@ fn shown_after(p: &Paragraph, deleted: &[std::ops::Range<usize>], off: usize, li
 }
 
 /// The first character a reader sees of the text a fragment starts with: tracked deletions and
-/// field markers are skipped, so deleted text in front doesn't hide the first word, and a visible
+/// zero-width markers are skipped, so deleted text in front doesn't hide the first word, and a visible
 /// leading space still means no space is added.
 pub(super) fn first_char(frag: &Fragment) -> Option<char> {
     match frag.blocks.first() {

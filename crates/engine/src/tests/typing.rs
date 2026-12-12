@@ -5338,7 +5338,17 @@ fn pasting_words_right_after_punctuation_adds_the_missing_space() {
         assert_eq!(after("word1 word2 word3.", id, v.clone()), "word1 word2 word3. word4", "{id} {v}");
     }
     // No space where one would change what the text means.
-    for (before, pasted) in [("word3. ", "word4"), ("word", "s"), ("3.", "14"), ("(", "word4"), ("...", "word4"), ("word3.", " word4")] {
+    for (before, pasted) in [
+        ("word3. ", "word4"),
+        ("word", "s"),
+        ("3.", "14"),
+        ("(", "word4"),
+        ("...", "word4"),
+        ("word3.", " word4"),
+        ("word3,", "word4"),
+        ("word3;", "word4"),
+        ("word3:", "word4"),
+    ] {
         assert_eq!(after(before, "edit.paste", json!({"text": pasted})), format!("{before}{pasted}"));
     }
     // Inside a word.
@@ -5404,10 +5414,10 @@ fn a_tracked_deleted_period_gets_no_space_and_the_option_turns_it_off() {
 
     // With paste spacing off, the text goes in exactly as copied.
     let mut s = s();
-    run(&mut s, "text.insert", json!({"text": "mailto:", "raw": true}));
+    run(&mut s, "text.insert", json!({"text": "Done!", "raw": true}));
     run(&mut s, "file.options", json!({"pasteAdjustsSpacing": false}));
     run(&mut s, "edit.paste", json!({"text": "user"}));
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "mailto:user");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Done!user");
 }
 
 #[test]
@@ -5443,6 +5453,84 @@ fn replacing_a_selected_word_with_a_word_adds_no_space() {
     run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 8}}));
     run(&mut s, "edit.paste", json!({"text": "word"}));
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello. word");
+}
+
+#[test]
+fn only_sentence_ending_punctuation_gets_the_space() {
+    let after = |before: &str, pasted: &str| {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": before, "raw": true}));
+        run(&mut s, "edit.paste", json!({"text": pasted}));
+        s.doc.plain_text(StoryRef::Body)
+    };
+    for end in ['.', '!', '?'] {
+        assert_eq!(after(&format!("word3{end}"), "word4"), format!("word3{end} word4"));
+    }
+    for mid in [',', ';', ':'] {
+        assert_eq!(after(&format!("word3{mid}"), "word4"), format!("word3{mid}word4"));
+    }
+}
+
+#[test]
+fn text_starting_in_a_script_without_word_spaces_gets_no_space() {
+    let after = |pasted: &str| {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": "你好.", "raw": true}));
+        run(&mut s, "edit.paste", json!({"text": pasted}));
+        s.doc.plain_text(StoryRef::Body)
+    };
+    // Han, Hiragana, Katakana, halfwidth Katakana, Han extension B, Thai.
+    for pasted in ["世界", "ひらがな", "カタカナ", "ｶﾀｶﾅ", "\u{20000}", "สวัสดี"] {
+        assert_eq!(after(pasted), format!("你好.{pasted}"), "{pasted}");
+    }
+    // Other scripts, and Latin text pasted after CJK, still get it.
+    assert_eq!(after("word"), "你好. word");
+    assert_eq!(after("слово"), "你好. слово");
+}
+
+#[test]
+fn replacing_a_column_selection_with_a_word_adds_no_space() {
+    // Review of #6931: Alt+drag over `com` in two lines, paste `org`.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "www.example.com\nwww.example.com"}));
+    run(&mut s, "select.column", json!({"anchor": {"block": 0, "off": 12}, "focus": {"block": 1, "off": 15}}));
+    assert!(s.column_segments().is_some());
+    run(&mut s, "edit.paste", json!({"text": "org"}));
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(text.starts_with("www.example.org"), "{text:?}");
+    assert!(!text.contains(". org"), "{text:?}");
+    // A block that starts with a space still gets the space.
+    run(&mut s, "document.setText", json!({"text": "Hello. x\nHello. y"}));
+    run(&mut s, "select.column", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 1, "off": 8}}));
+    run(&mut s, "edit.paste", json!({"text": "word"}));
+    assert!(s.doc.plain_text(StoryRef::Body).starts_with("Hello. word"));
+}
+
+#[test]
+fn comment_and_bookmark_markers_are_not_read_as_characters() {
+    for (marker, what) in [("review.newComment", json!({"text": "note"})), ("insert.bookmark", json!({"name": "Spot"}))] {
+        // The marker ends the paragraph after `word3.`.
+        let mut end_case = s();
+        run(&mut end_case, "document.setText", json!({"text": "word1 word2 word3."}));
+        run(&mut end_case, "select.text", json!({"text": "word3."}));
+        run(&mut end_case, marker, what.clone());
+        run(&mut end_case, "caret.docEnd", json!({}));
+        run(&mut end_case, "edit.paste", json!({"text": "word4"}));
+        let text = end_case.doc.plain_text(StoryRef::Body);
+        assert!(text.ends_with("word3. word4"), "{marker}: {text:?}");
+        // The marker starts at the replaced `com`: a selection beginning before it still starts with a word.
+        let mut start_case = s();
+        run(&mut start_case, "document.setText", json!({"text": "www.example.com"}));
+        run(&mut start_case, "select.text", json!({"text": "com"}));
+        run(&mut start_case, marker, what.clone());
+        let para = start_case.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let start = para.text.find(wordcraft_doc::para::OBJ).expect("a marker in the text");
+        let end = para.text.len();
+        run(&mut start_case, "select.range", json!({"anchor": {"block": 0, "off": start}, "focus": {"block": 0, "off": end}}));
+        run(&mut start_case, "edit.paste", json!({"text": "org"}));
+        let text = start_case.doc.plain_text(StoryRef::Body);
+        assert!(text.contains("example.org") && !text.contains(". org"), "{marker}: {text:?}");
+    }
 }
 
 #[test]
