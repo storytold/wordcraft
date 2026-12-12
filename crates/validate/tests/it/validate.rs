@@ -176,13 +176,47 @@ fn compound_file(streams: &[&str]) -> Vec<u8> {
     cf.into_inner().into_inner()
 }
 
-/// A password-protected package is a compound file, not damage: the verdict is Incomplete with a note.
+/// An encrypted package whose `EncryptedPackage` is `package_len` bytes, past the mini-stream cutoff so
+/// it fills regular sectors, with a small `EncryptionInfo`.
+fn large_encrypted_package(package_len: usize) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut cf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    cf.create_stream("/EncryptionInfo").unwrap().write_all(b"opaque bytes").unwrap();
+    let data: Vec<u8> = (0..package_len).map(|i| (i % 251) as u8).collect();
+    cf.create_stream("/EncryptedPackage").unwrap().write_all(&data).unwrap();
+    cf.flush().unwrap();
+    cf.into_inner().into_inner()
+}
+
+/// An encrypted package is a compound file, not damage: the verdict is Incomplete with a note.
 #[test]
 fn encrypted_package_is_incomplete_not_corrupt() {
     let report = validate_bytes(&compound_file(&["EncryptionInfo", "EncryptedPackage"]));
     assert_eq!(report.verdict, Verdict::Incomplete);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
-    assert!(report.coverage_notes.iter().any(|n| n.contains("password-protected") && n.contains("not examined")), "{:?}", report.coverage_notes);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("encrypted") && n.contains("not examined")), "{:?}", report.coverage_notes);
+}
+
+/// A large encrypted package is Incomplete; one cut inside its `EncryptedPackage` data still opens as a
+/// compound file (the directory survived) but is damage: `PKG-NOT-ZIP`, not "encrypted" (#10723).
+#[test]
+fn truncated_large_encrypted_package_is_not_zip() {
+    let whole = large_encrypted_package(64 * 1024);
+    let report = validate_bytes(&whole);
+    assert_eq!(report.verdict, Verdict::Incomplete);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("encrypted")), "{:?}", report.coverage_notes);
+
+    // Cut partway through the data sectors (the directory sectors precede them in this writer's
+    // layout when they survive); the cut file must still open, proving the directory survived.
+    let cut = &whole[..whole.len() * 3 / 4];
+    assert!(
+        craft_cfb::CompoundFile::open(cut).is_ok_and(|cf| cf.has_stream("EncryptedPackage")),
+        "the cut file should still open with its directory"
+    );
+    let report = validate_bytes(cut);
+    assert_eq!(report.verdict, Verdict::Fail);
+    assert_finding(&report, "PKG-NOT-ZIP", None);
 }
 
 /// A compound file without `EncryptedPackage` (a legacy `.doc`, say) and a truncated header stay `PKG-NOT-ZIP`.
@@ -197,7 +231,7 @@ fn compound_file_without_encrypted_package_is_not_zip() {
     }
 }
 
-/// Only an `EncryptedPackage` stream marks a password-protected package: a root storage of that name stays `PKG-NOT-ZIP`.
+/// Only an `EncryptedPackage` stream marks an encrypted package: a root storage of that name stays `PKG-NOT-ZIP`.
 #[test]
 fn encrypted_package_storage_is_not_zip() {
     use std::io::Cursor;

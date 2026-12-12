@@ -258,8 +258,13 @@ pub(crate) struct Package {
     pub directory_truncated: bool,
 }
 
-/// Is the input a compound file holding an `EncryptedPackage` stream (a password-protected
-/// package)? A storage of that name does not count. Any open error means "not known to be encrypted". `craft_cfb` bounds its allocations.
+/// Is the input a compound file holding complete `EncryptionInfo` and `EncryptedPackage` streams
+/// (an encrypted package: password-protected or rights-managed)? A storage of that name does not
+/// count, and neither does a stream whose sector chain is cut short: a file truncated after its
+/// directory still opens as a compound file, but it is damage, not an encrypted package. Any open
+/// or read error means "not known to be encrypted". The streams are walked into a sink, never
+/// allocated, so a large encrypted package costs only its sector chain, which `craft_cfb` bounds by
+/// the input's length, and no stream-size limit can turn it into damage.
 fn is_encrypted_package(bytes: &[u8]) -> bool {
     observation_contract! {
         rules: "-";
@@ -272,10 +277,24 @@ fn is_encrypted_package(bytes: &[u8]) -> bool {
     let Ok(cf) = craft_cfb::CompoundFile::open(bytes) else {
         return false;
     };
-    cf.has_stream("EncryptedPackage")
+    ["EncryptionInfo", "EncryptedPackage"].into_iter().all(|name| stream_is_complete(&cf, name))
 }
 
-/// Report an input that is not a readable zip: a password-protected package is only unexamined
+/// Is `name` a root stream whose whole declared length is present in the file?
+fn stream_is_complete(cf: &craft_cfb::CompoundFile<'_>, name: &str) -> bool {
+    if !cf.has_stream(name) {
+        return false;
+    }
+    let Ok(id) = cf.find(name) else {
+        return false;
+    };
+    let Some(size) = cf.entry(id).map(|e| e.size) else {
+        return false;
+    };
+    cf.copy_stream_range(id, 0, size, std::io::sink()).is_ok()
+}
+
+/// Report an input that is not a readable zip: an encrypted package is only unexamined
 /// (Incomplete), anything else is `PKG-NOT-ZIP`.
 fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
     observation_contract! {
@@ -287,7 +306,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
         package_loss: "independent";
     }
     if is_encrypted_package(bytes) {
-        acc.note("the file is password-protected (an encrypted package); its contents were not examined".to_string());
+        acc.note("the file is encrypted (an encrypted package); its contents were not examined".to_string());
         acc.set_incomplete();
         return;
     }
@@ -295,7 +314,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 }
 
 /// Load a zip into the package model. Returns `None` only when the input is not a readable zip
-/// (after a `PKG-NOT-ZIP` finding, or a coverage note for a password-protected package): every
+/// (after a `PKG-NOT-ZIP` finding, or a coverage note for an encrypted package): every
 /// other problem becomes a finding or a coverage note.
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
