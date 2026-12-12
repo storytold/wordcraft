@@ -597,6 +597,11 @@ impl Document {
     /// The size (width, height) of the shapes showing text boxes `ids`, in any story (a group
     /// member's as the group stretches it).
     pub fn text_box_sizes(&self, ids: &std::collections::BTreeSet<u32>) -> BTreeMap<u32, (f32, f32)> {
+        self.map_text_box_sizes(ids, |_, w, h| (w, h))
+    }
+
+    /// Measure each text box at its effective shape size (including group scaling).
+    pub fn map_text_box_sizes<T>(&self, ids: &std::collections::BTreeSet<u32>, measure: impl Fn(&InlineObject, f32, f32) -> T) -> BTreeMap<u32, T> {
         let mut out = BTreeMap::new();
         let stories = std::iter::once(&self.body).chain(self.parts.values().map(|p| &p.blocks));
         for blocks in stories {
@@ -605,12 +610,12 @@ impl Document {
                     for o in &p.objects {
                         match o {
                             InlineObject::Shape { story: Some(id), w, h, .. } if ids.contains(id) => {
-                                out.entry(*id).or_insert((*w, *h));
+                                out.entry(*id).or_insert_with(|| measure(o, *w, *h));
                             }
                             InlineObject::Group { w, h, .. } => {
                                 for (r, c) in o.group_rects(0.0, 0.0, *w, *h) {
                                     if let Some(id) = c.text_box().filter(|id| ids.contains(id)) {
-                                        out.entry(id).or_insert((r[2], r[3]));
+                                        out.entry(id).or_insert_with(|| measure(c, r[2], r[3]));
                                     }
                                 }
                             }

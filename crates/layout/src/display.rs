@@ -98,7 +98,7 @@ pub enum Draw {
         rect: Rect,
         kind: ShapeKind,
         fill: Option<Paint>,
-        stroke: Option<Rgb>,
+        stroke: Option<Paint>,
         stroke_width: f32,
         /// Alternating dash/space lengths in page points; empty means solid.
         dash: Vec<f32>,

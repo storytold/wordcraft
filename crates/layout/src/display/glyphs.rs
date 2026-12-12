@@ -50,7 +50,7 @@ pub fn check_box(frame: Rect, checked: bool, color: Rgb, alpha: f32, out: &mut V
         rect: sq,
         kind: ShapeKind::Rectangle,
         fill: None,
-        stroke: Some(color),
+        stroke: Some(super::Paint::solid(color)),
         stroke_width: 0.72,
         effects: Default::default(),
         corner: None,

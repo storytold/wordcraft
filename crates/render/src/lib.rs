@@ -1264,27 +1264,31 @@ fn draw_ink(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
 }
 
 /// A shape's outline and how it is painted, for its shadow, glow and soft edges.
-struct ShapeGeom {
+struct ShapeGeom<'a> {
     r: kurbo::Rect,
     kind: ShapeKind,
     corner: Option<u32>,
     can_fill: bool,
-    stroked: bool,
+    stroke: Option<&'a Paint>,
 }
 
 /// A shape's shadow and glow, behind it: bands of its silhouette grown by `g` points and moved
 /// by `d`, in the current paint. `sw` is the outline's width.
-fn shape_shadow_and_glow(ctx: &mut RenderContext, fr: &Frame, (geom, sw): (&ShapeGeom, f64), fx: &wordcraft_doc::effects::ShapeEffects) {
+fn shape_shadow_and_glow(ctx: &mut RenderContext, fr: &Frame, (geom, sw): (&ShapeGeom<'_>, f64), fx: &wordcraft_doc::effects::ShapeEffects) {
     let r = geom.r;
-    let silhouette = |ctx: &mut RenderContext, g: f32, d: kurbo::Vec2| {
+    let silhouette = |ctx: &mut RenderContext, c: Rgb, a: f32, g: f32, d: kurbo::Vec2| {
         let g = g as f64;
         if geom.can_fill {
-            let grow = g + if geom.stroked { sw / 2.0 } else { 0.0 };
+            ctx.set_paint(color(fr.opts.ink(c), a));
+            let grow = g + if geom.stroke.is_some() { sw / 2.0 } else { 0.0 };
             let rr = r.inflate(grow, grow) + d;
             if rr.width() > 0.0 && rr.height() > 0.0 {
                 ctx.fill_path(&shape_path(geom.kind, rr, geom.corner));
             }
-        } else if sw + 2.0 * g > 0.05 {
+        } else if let Some(stroke) = geom.stroke
+            && sw + 2.0 * g > 0.05
+        {
+            set_paint(ctx, &stroke.silhouette(c, a, d.x as f32, d.y as f32), fr.opts);
             ctx.set_stroke(kurbo::Stroke::new(sw + 2.0 * g));
             ctx.stroke_path(&shape_path(geom.kind, r + d, geom.corner));
         }
@@ -1292,20 +1296,18 @@ fn shape_shadow_and_glow(ctx: &mut RenderContext, fr: &Frame, (geom, sw): (&Shap
     if let Some(sh) = fx.shadow {
         let (dx, dy) = sh.offset();
         for (g, a) in wordcraft_doc::effects::bands(-sh.blur / 2.0, sh.blur / 2.0, sh.opacity()) {
-            ctx.set_paint(color(fr.opts.ink(sh.color), a));
-            silhouette(ctx, g, kurbo::Vec2::new(dx as f64, dy as f64));
+            silhouette(ctx, sh.color, a, g, kurbo::Vec2::new(dx as f64, dy as f64));
         }
     }
     if let Some(gl) = fx.glow {
         for (g, a) in wordcraft_doc::effects::bands(0.0, gl.size, gl.opacity()) {
-            ctx.set_paint(color(fr.opts.ink(gl.color), a));
-            silhouette(ctx, g, kurbo::Vec2::ZERO);
+            silhouette(ctx, gl.color, a, g, kurbo::Vec2::ZERO);
         }
     }
 }
 
 /// Soft edges: the fill fades out toward the outline (which fades with it).
-fn shape_soft_edges(ctx: &mut RenderContext, fr: &Frame, geom: &ShapeGeom, (rad, f): (f32, &Paint)) {
+fn shape_soft_edges(ctx: &mut RenderContext, fr: &Frame, geom: &ShapeGeom<'_>, (rad, f): (f32, &Paint)) {
     for (g, paint) in f.soft_bands(rad) {
         let rr = geom.r.inflate(g as f64, g as f64);
         if rr.width() > 0.0 && rr.height() > 0.0 {
@@ -1321,8 +1323,8 @@ fn draw_shape(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     let path = shape_path(*kind, r, *corner);
     ctx.set_transform(fr.view);
     let fx = effects.sanitized();
-    let geom = ShapeGeom { r, kind: *kind, corner: *corner, can_fill: *kind != ShapeKind::Line && fill.is_some(), stroked: stroke.is_some() };
-    if !fx.is_empty() && (geom.can_fill || geom.stroked) {
+    let geom = ShapeGeom { r, kind: *kind, corner: *corner, can_fill: *kind != ShapeKind::Line && fill.is_some(), stroke: stroke.as_ref() };
+    if !fx.is_empty() && (geom.can_fill || geom.stroke.is_some()) {
         let sw = if stroke_width.is_finite() { stroke_width.clamp(0.25, 200.0) as f64 } else { 0.75 };
         shape_shadow_and_glow(ctx, fr, (&geom, sw), &fx);
     }
@@ -1335,7 +1337,7 @@ fn draw_shape(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
         ctx.fill_path(&path);
     }
     if let Some(s) = stroke {
-        ctx.set_paint(color(fr.opts.ink(*s), 1.0));
+        set_paint(ctx, s, fr.opts);
         ctx.set_stroke(
             // As the PDF exporter strokes it, and as `LineDash::pattern_with_cap` sizes the caps:
             // 0.25 to 200 pt, a non-finite width 0.75 pt.
@@ -1409,6 +1411,10 @@ pub fn shape_path(kind: ShapeKind, r: kurbo::Rect, corner: Option<u32>) -> BezPa
             p.move_to((cx, r.y0));
             p.line_to((cx, r.y1));
             p
+        }
+        ShapeKind::Snip1Rect => {
+            let cut = f64::from(wordcraft_doc::connector::corner_radius(corner, r.width() as f32, r.height() as f32));
+            poly(&[(r.x0, r.y0), (r.x1 - cut, r.y0), (r.x1, r.y0 + cut), (r.x1, r.y1), (r.x0, r.y1)])
         }
         ShapeKind::Triangle => poly(&[(cx, r.y0), (r.x1, r.y1), (r.x0, r.y1)]),
         ShapeKind::RightTriangle => poly(&[(r.x0, r.y0), (r.x1, r.y1), (r.x0, r.y1)]),

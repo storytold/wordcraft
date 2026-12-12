@@ -6,6 +6,8 @@ pub enum ShapeKind {
     #[default]
     Rectangle,
     RoundedRectangle,
+    /// A rectangle with its top-right corner cut off (DrawingML `snip1Rect`).
+    Snip1Rect,
     Ellipse,
     /// Flowchart OR preset: an ellipse with horizontal and vertical spokes.
     FlowchartOr,
