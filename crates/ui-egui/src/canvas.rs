@@ -274,6 +274,8 @@ pub struct CanvasState {
     /// Snapshot of `session.doc` for `(document_id, rev)`, shared via `Arc::clone` across
     /// unchanged frames instead of cloning the full `Document` every pass.
     doc_snapshot: Option<((u64, u64), Arc<wordcraft_doc::Document>)>,
+    /// The page view's last accessibility description, reused while the pages it describes are unchanged.
+    described: crate::a11y::DescribedCache,
     /// On the web, Mod+Shift+V pasted formatting from its key press: the browser's paste event
     /// that follows is the same keystroke and pastes nothing (#5616). Any other key press, pointer
     /// press, focus change, or wait past `PASTE_WAIT` clears it.
@@ -508,6 +510,7 @@ impl Default for CanvasState {
             preview_scroll: None,
             table_preview_layout: None,
             doc_snapshot: None,
+            described: Default::default(),
             ignore_next_paste: false,
             paste_wait_since: None,
             paste_event_follows_chord: cfg!(target_arch = "wasm32"),
@@ -882,7 +885,8 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let source = source::WordPages::new(app, layout, dim_body, hidden, Some(scale as f32), caret.as_ref().map(|c| c.page));
     // The describer owns its snapshot, as the source does, so the page view can hold it while the body edits the app.
     let described = preview_sel(app).unwrap_or(app.session.sel_ends()).clone();
-    let describer = crate::a11y::DocumentDescriber::new(source.doc(), layout.clone(), (described.anchor.clone(), described.focus.clone()));
+    let describer = crate::a11y::DocumentDescriber::new(source.doc(), layout.clone(), (described.anchor.clone(), described.focus.clone()))
+        .cached(&app.canvas.described);
     let regions = crate::table_pen::regions(app, layout);
 
     let mut tool_response: Option<ToolHostResponse> = None;
