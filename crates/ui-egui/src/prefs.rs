@@ -115,6 +115,10 @@ pub struct Prefs {
     /// value that is not a mode reads as the default.
     #[serde(deserialize_with = "crate::lenient_numerals")]
     pub numerals: wordcraft_layout::NumeralMode,
+    /// File › Options › Save › AutoSave documents you have saved in WordCraft, kept between
+    /// runs (#6238); on in settings written before this field. The app and session own it while
+    /// running (see [`crate::WordApp::prefs`]); a document's own AutoSave opt-out is not kept.
+    pub autosave: bool,
     /// File › Options › Proofing › Check spelling as you type, kept between runs (#1792).
     pub check_spelling: bool,
     /// File › Options › Advanced › Animation: the caret glides to its new place and its blink
@@ -234,6 +238,7 @@ impl Default for Prefs {
             keytips_enabled: true,
             dark_page: false,
             numerals: wordcraft_layout::NumeralMode::default(),
+            autosave: true,
             check_spelling: true,
             caret_animation: true,
             keyboard: Shortcuts::default(),

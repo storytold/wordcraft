@@ -274,6 +274,7 @@ impl WordApp {
             keytips_enabled: _,
             dark_page: _,
             numerals: _,
+            autosave: _,
             check_spelling: _,
             caret_animation: _,
             keyboard: _,
