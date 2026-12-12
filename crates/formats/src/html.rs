@@ -29,33 +29,128 @@ pub fn import_on(html: &str, images: ImageLoader<'_>, page: &SectionProps) -> Re
 
 /// Rows copied out of a table come without it (a browser's or Excel's partial copy, the CF_HTML
 /// "fragment of a table" case): `<tr>` rows, maybe in a `<tbody>`, and no `<table>`. The reader
-/// would drop each cell into its own paragraph, so a `<table>` opens at the first row and closes
-/// after the last (at the end of the input when the last row is left open). HTML that has any
-/// `<table>` of its own, or no row, is returned as it is, and a cell without a row stays text.
+/// would drop each cell into its own paragraph, so each run of bare rows (outside any real
+/// `<table>`) gets a `<table>` of its own. A run starts at a `<tr>` or a row group holding one,
+/// and ends at the first thing that is not a row, a row group, a comment or whitespace; a row left
+/// open ends at the next row or row-group tag, or the end of the input. Tags inside comments,
+/// `<script>`/`<style>` and quoted attribute values are not tags, and a cell without a row stays text.
 fn wrap_bare_rows(html: &str) -> Cow<'_, str> {
-    let lower = html.to_ascii_lowercase();
-    let tag = |name: &str, from: usize| {
-        let mut at = from;
-        while let Some(i) = lower.get(at..).and_then(|r| r.find(name)) {
-            let end = at + i + name.len();
-            if lower.as_bytes().get(end).is_none_or(|c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/')) {
-                return Some(at + i);
+    let (mut out, mut copied, mut at, mut depth) = (String::new(), 0, 0, 0usize);
+    while let Some((end, tok)) = lex(html, at) {
+        match &tok {
+            Tok::Open(n) if n == "table" => depth += 1,
+            Tok::Close(n) if n == "table" => depth = depth.saturating_sub(1),
+            Tok::Open(n) if depth == 0 && (n == "tr" || (is_group(n) && next_is_row(html, end))) => {
+                let stop = run_end(html, at);
+                out.extend([&html[copied..at], "<table>", &html[at..stop], "</table>"]);
+                (copied, at) = (stop, stop);
+                continue;
             }
-            at = end;
+            _ => {}
         }
-        None
-    };
-    if tag("<table", 0).is_some() {
+        at = end;
+    }
+    if copied == 0 {
         return Cow::Borrowed(html);
     }
-    let Some(first) = tag("<tr", 0) else { return Cow::Borrowed(html) };
-    let start = ["<tbody", "<thead", "<tfoot"].iter().filter_map(|g| tag(g, 0)).filter(|&g| g < first).min().unwrap_or(first);
-    let last_close = std::iter::successors(tag("</tr", first), |&i| tag("</tr", i + 1)).last();
-    let unclosed = tag("<tr", last_close.unwrap_or(first) + 1).is_some();
-    let end = last_close.filter(|_| !unclosed).and_then(|i| lower.get(i..).and_then(|r| r.find('>')).map(|j| i + j + 1)).unwrap_or(html.len());
-    let (head, rest) = html.split_at(start);
-    let (rows, tail) = rest.split_at(end.saturating_sub(start).min(rest.len()));
-    Cow::Owned(format!("{head}<table>{rows}</table>{tail}"))
+    out.push_str(&html[copied..]);
+    Cow::Owned(out)
+}
+
+enum Tok {
+    Ws,
+    Text,
+    Comment,
+    Open(String),
+    Close(String),
+}
+
+fn is_group(name: &str) -> bool {
+    matches!(name, "tbody" | "thead" | "tfoot")
+}
+
+/// The token at `at` and where it ends. `<script>`/`<style>` run to their close tag.
+fn lex(h: &str, at: usize) -> Option<(usize, Tok)> {
+    let b = h.as_bytes();
+    let first = *b.get(at)?;
+    let text = |end: usize| (end, if b[at..end].iter().all(u8::is_ascii_whitespace) { Tok::Ws } else { Tok::Text });
+    if first != b'<' {
+        return Some(text(h[at..].find('<').map_or(h.len(), |i| at + i)));
+    }
+    if h[at..].starts_with("<!--") {
+        return Some((h[at + 4..].find("-->").map_or(h.len(), |i| at + 4 + i + 3), Tok::Comment));
+    }
+    let close = b.get(at + 1) == Some(&b'/');
+    let start = at + 1 + usize::from(close);
+    match b.get(start) {
+        Some(b'!' | b'?') => return Some((tag_end(b, start), Tok::Comment)),
+        Some(c) if c.is_ascii_alphabetic() => {}
+        _ => return Some(text(at + 1)),
+    }
+    let len = b[start..].iter().take_while(|c| !c.is_ascii_whitespace() && !matches!(c, b'>' | b'/')).count();
+    let name = h[start..start + len].to_ascii_lowercase();
+    let mut end = tag_end(b, start + len);
+    if !close && matches!(name.as_str(), "script" | "style") {
+        let pat = format!("</{name}");
+        let at_close = b.get(end..).and_then(|r| r.windows(pat.len()).position(|w| w.eq_ignore_ascii_case(pat.as_bytes())));
+        end = at_close.map_or(b.len(), |i| tag_end(b, end + i));
+    }
+    Some((end, if close { Tok::Close(name) } else { Tok::Open(name) }))
+}
+
+/// The end just after the `>` that closes a tag, skipping `>` inside quoted attribute values (a
+/// quote opens a value only right after its `=`, so `title=don't` is not one).
+fn tag_end(b: &[u8], from: usize) -> usize {
+    let (mut quote, mut after_eq) = (None, false);
+    for (i, &c) in b.iter().enumerate().skip(from) {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') if after_eq => quote = Some(c),
+            (None, b'>') => return i + 1,
+            _ => {}
+        }
+        if quote.is_none() && !c.is_ascii_whitespace() {
+            after_eq = c == b'=';
+        }
+    }
+    b.len()
+}
+
+/// Whether the next token that is not whitespace or a comment is a `<tr>`.
+fn next_is_row(h: &str, mut at: usize) -> bool {
+    while let Some((end, tok)) = lex(h, at) {
+        match tok {
+            Tok::Ws | Tok::Comment => at = end,
+            Tok::Open(n) => return n == "tr",
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Where the run of bare rows that starts at `start` ends.
+fn run_end(h: &str, start: usize) -> usize {
+    let (mut at, mut stop, mut open, mut nest) = (start, start, false, 0usize);
+    while let Some((end, tok)) = lex(h, at) {
+        let row_tag = matches!(&tok, Tok::Open(n) | Tok::Close(n) if n == "tr" || is_group(n));
+        if open && (nest > 0 || !row_tag) {
+            match &tok {
+                Tok::Open(n) if n == "table" => nest += 1,
+                Tok::Close(n) if n == "table" => nest = nest.saturating_sub(1),
+                _ => {}
+            }
+        } else if row_tag {
+            open = matches!(&tok, Tok::Open(n) if n == "tr");
+        } else if !matches!(tok, Tok::Ws | Tok::Comment) {
+            break;
+        }
+        if open || row_tag {
+            stop = end;
+        }
+        at = end;
+    }
+    stop
 }
 
 pub fn export(doc: &Document) -> Result<String, String> {

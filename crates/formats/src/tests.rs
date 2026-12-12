@@ -1438,4 +1438,33 @@ fn html_rows_without_a_table_read_as_a_table() {
     let table = doc.body.iter().position(|b| b.as_table().is_some()).unwrap();
     let after = doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.text.starts_with('x'))).unwrap();
     assert!(table < after, "text after the rows moved above the table");
+    // Tags in comments and quoted attribute values are not rows.
+    assert_eq!(tables(&format!("<!-- <tr> --><p title=\"<tr>\">x</p>{rows}")), 1);
+    // A quote inside an unquoted value opens nothing.
+    assert_eq!(tables(&format!("<p title=don't>x</p>{rows}")), 1);
+    assert_eq!(tables("<!-- <tr><td>c</td></tr> --><script>var s = '<tr>';</script><p>x</p>"), 0);
+    // A real table does not stop bare rows elsewhere from being wrapped.
+    assert_eq!(tables(&format!("<table><tr><td>x</td></tr></table><p>p</p>{rows}")), 2);
+    // Order of blocks: kinds of "p" (paragraph) and "T" (table), with text of the paragraph.
+    let shape = |h: &str| -> Vec<String> {
+        crate::html::import(h)
+            .unwrap()
+            .body
+            .iter()
+            .filter_map(|b| {
+                if b.as_table().is_some() { Some("T".to_string()) } else { b.as_para().map(|p| p.text.to_string()).filter(|t| !t.is_empty()) }
+            })
+            .collect()
+    };
+    // An empty row group before other content does not pull the content into the table.
+    assert_eq!(shape(&format!("<tbody></tbody><p>mid</p>{rows}")), ["mid", "T"]);
+    // Two groups of rows around a paragraph are two tables.
+    assert_eq!(shape(&format!("{rows}<p>mid</p>{rows}")), ["T", "mid", "T"]);
+    // A stray `<tr` in trailing content does not extend the table over what lies between.
+    assert_eq!(shape(&format!("{rows}<p>mid</p><tr><td>z</td></tr>")), ["T", "mid", "T"]);
+    // A closing row group ends an open last row and the table.
+    assert_eq!(shape("<tbody><tr><td>a</td><tr><td>b</td></tbody><p>after</p>"), ["T", "after"]);
+    // A table nested in an open row stays inside it.
+    assert_eq!(shape("<tr><td><table><tr><td>n</td></tr></table></td><td>m</td></tr><p>after</p>"), ["T", "after"]);
+    assert_eq!(tables("<tr><td><table><tr><td>n</td></tr></table></td></tr>"), 1);
 }
