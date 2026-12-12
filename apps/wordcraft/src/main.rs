@@ -46,6 +46,8 @@ use craft::settings::SharedSettings;
 use craft::ui::InstallSpec;
 use craft::ui::runtime::windows::{WindowAction, WindowHost};
 use craft::ui::shell::embed;
+use craft::window::Prefix;
+use craft::window::policy::{TitleBarPref, apply, decide_for};
 use craft::window::restore::{self, Store};
 use craft::window::system::SystemWindows;
 use wordcraft_engine::Session;
@@ -791,10 +793,7 @@ fn main() -> eframe::Result {
             .with_app_id(app_id)
             .with_inner_size([1440.0, 920.0])
             .with_min_inner_size(wordcraft_ui_egui::window_geometry::MIN_SIZE)
-            .with_drag_and_drop(true)
-            .with_fullsize_content_view(true)
-            .with_titlebar_shown(false)
-            .with_title_shown(false),
+            .with_drag_and_drop(true),
         ..Default::default()
     };
     if let Some(icon) = app_icon() {
@@ -832,6 +831,13 @@ fn main() -> eframe::Result {
     };
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     let x11 = false;
+    let backend = if x11 { Backend::X11 } else { Backend::from_env() };
+    // Who draws the title bar (#4311): WordCraft's own bar with the desktop's caption buttons on Windows and floating
+    // Linux desktops, the traffic lights over it on macOS, the window manager's on tiling ones.
+    // `WORDCRAFT_TITLEBAR=system` (or `CRAFT_TITLEBAR`) keeps the system's.
+    let frame = decide_for(Prefix::new("WORDCRAFT"), backend, TitleBarPref::default());
+    log::info!("title bar: {:?}", frame.frame);
+    options.viewport = apply(options.viewport, &frame.frame);
     // What the OS asks of a running app arrives here; its wake repaints once the window exists.
     let repaint: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
     let (intake, sender) = FileIntake::new(Wake::new({
@@ -904,8 +910,11 @@ fn main() -> eframe::Result {
                 .lang(lang.craft_lang())
                 .build(),
         );
-        let shell = ShellInfo::current().backend(if x11 { Backend::X11 } else { Backend::from_env() });
+        // A double click on WordCraft's own bar does what the desktop's setting says (GNOME's
+        // `action-double-click-titlebar`; zoom elsewhere).
+        let shell = ShellInfo::current().backend(backend).double_click(craft::window::desktop::double_click());
         let mut spec = InstallSpec::new(shell, Arc::new(SystemWindows))
+            .frame(frame)
             .app_id(wordcraft_ui_egui::os_window::app_id())
             .system(SystemReader::start(wake))
             .clipboard(Clipboard::new(SystemClipboard::new().decoder(decode_png)))
