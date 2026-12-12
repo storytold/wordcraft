@@ -100,6 +100,13 @@ pub struct Session {
     /// RTF for the system clipboard beside [`Self::clipboard_html`], for programs that read RTF
     /// rather than HTML; empty when nothing was copied.
     pub clipboard_rtf: String,
+    /// The WordCraft Fragment payload Copy last offered the system clipboard, as
+    /// `cmd::native_clip::id` (0: none), so a paste tells this window's copy from another's.
+    pub clipboard_native_id: u64,
+    /// The copy in [`Self::clipboard`] runs from a paragraph's start to the end of a paragraph:
+    /// whole paragraphs, whose paragraph formatting a paste brings along (Word's smart paragraph
+    /// selection takes their marks too).
+    pub clipboard_whole: bool,
     /// Items collected by Copy and Cut this session, for the Clipboard pane.
     pub clip_history: crate::cmd::edit::ClipHistory,
     pub find: FindState,

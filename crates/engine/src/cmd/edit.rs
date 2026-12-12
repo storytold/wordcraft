@@ -91,14 +91,14 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         CommandSpec::new("edit.paste", "Paste", LINKED_CLIPBOARD_LOCATION, paste)
             .key("Mod+V / Shift+Insert")
-            .params(r#"{"text"?: string, "html"?: string, "rtf"?: string, "privateClipboard"?: bool}"#),
+            .params(r#"{"text"?: string, "html"?: string, "rtf"?: string, "wordcraft"?: string (WordCraft Fragment), "privateClipboard"?: bool}"#),
         CommandSpec::new("edit.pasteNestedTable", "Paste as Nested Table", "Home › Clipboard › Paste", paste_nested)
-            .params(r#"{"text"?: string, "html"?: string, "rtf"?: string, "privateClipboard"?: bool} (a copied table with the caret in a table cell nests in that cell; Paste instead inserts its rows or overwrites the cells from the caret's)"#),
+            .params(r#"{"text"?: string, "html"?: string, "rtf"?: string, "wordcraft"?: string (WordCraft Fragment), "privateClipboard"?: bool} (a copied table with the caret in a table cell nests in that cell; Paste instead inserts its rows or overwrites the cells from the caret's)"#),
         CommandSpec::new("edit.pasteText", "Paste: Keep Text Only", "Home › Clipboard › Paste", paste_text)
             .params(r#"{"text"?: string}"#)
             .key("Mod+Shift+Alt+V"),
         CommandSpec::new("edit.pasteMerge", "Paste: Merge Formatting", "Home › Clipboard › Paste", paste_merge)
-            .params(r#"{"text"?: string, "html"?: string, "rtf"?: string, "privateClipboard"?: bool}"#),
+            .params(r#"{"text"?: string, "html"?: string, "rtf"?: string, "wordcraft"?: string (WordCraft Fragment), "privateClipboard"?: bool}"#),
         CommandSpec::new("edit.clipboardPane", "Clipboard Pane", "Home › Clipboard", |s, v| {
             let on = p::bool(v, "value").unwrap_or(!s.view.clipboard_pane);
             s.view.clipboard_pane = on;
@@ -212,7 +212,8 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
         None => s.doc.copy_range(&a, &b),
     };
     let text = f.clipboard_text();
-    let r = copy_result(s, f, text)?;
+    let whole = a.off == 0 && s.doc.para_at(&b).is_some_and(|p| b.off >= p.text.len());
+    let r = copy_result_whole(s, f, text, whole)?;
     if let Some(f) = &s.clipboard {
         s.clip_history.push(f, &s.clipboard_text);
     }
@@ -226,11 +227,15 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
 /// The copy goes on the clipboard whole or not at all: a copy whose HTML or RTF cannot be made
 /// is refused, and the clipboard keeps what it held.
 pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResult {
-    let mut d = f.to_document();
-    d.styles = s.doc.styles.clone();
-    if d.media.is_empty() {
-        d.media = s.doc.media.clone();
-    }
+    copy_result_whole(s, f, text, false)
+}
+
+/// [`copy_result`], `whole` saying the copy runs from a paragraph's start to the end of a
+/// paragraph (see `Session::clipboard_whole`). The copy is also offered as a WordCraft Fragment
+/// (`wordcraft`: the copy with its document's styles, lists and pictures), so another WordCraft
+/// window pastes it as it looks here; none when it is over [`super::native_clip::MAX_NATIVE_BYTES`].
+fn copy_result_whole(s: &mut Session, f: Fragment, text: String, whole: bool) -> CmdResult {
+    let d = super::native_clip::copy_document(s, &f);
     let html = wordcraft_formats::html::export_fragment(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as HTML: {e}")))?;
     let rtf = wordcraft_formats::rtf::export(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as RTF: {e}")))?;
     let mut r = json!({"text": text});
@@ -238,6 +243,10 @@ pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResu
         if !v.is_empty() {
             r[k] = json!(v);
         }
+    }
+    let native = super::native_clip::encode(&d, &text, whole);
+    if let Some(n) = &native {
+        r["wordcraft"] = json!(n);
     }
     // A copy of one equation alone, as MathML for the clipboard formats equation editors read
     // ("MathML" on Windows, `public.mathml.presentation` on macOS; #1297). Word looks for them
@@ -253,6 +262,8 @@ pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResu
     s.clipboard_styles = Some(d.styles);
     s.clipboard_html = html;
     s.clipboard_rtf = rtf;
+    s.clipboard_whole = whole;
+    s.clipboard_native_id = native.as_deref().map_or(0, super::native_clip::id);
     Ok(r)
 }
 
@@ -317,15 +328,20 @@ fn insert_spike(s: &mut Session, _: &Value) -> CmdResult {
 /// else another program's HTML or RTF (#687). The system clipboard's text has none, so it pastes
 /// as Keep Text Only does.
 fn paste(s: &mut Session, v: &Value) -> CmdResult {
+    let own = super::paste::is_own_copy(s, v).then_some(s.clipboard_whole);
     let pasted = super::paste::paste_content(s, v)?;
-    if let super::paste::Pasted::Fragment(frag) = &pasted
+    if let super::paste::Pasted::Fragment(frag) | super::paste::Pasted::Own(frag, _) = &pasted
         && super::paste_cells::paste_over_selection(s, frag)?
     {
         return sel_result(s);
     }
     super::column::delete_cell_segments(s)?;
     match pasted {
-        super::paste::Pasted::Fragment(frag) => super::paste::insert(s, frag)?,
+        super::paste::Pasted::Own(frag, whole) => super::paste::insert_own(s, frag, whole)?,
+        super::paste::Pasted::Fragment(frag) => match own {
+            Some(whole) => super::paste::insert_own(s, frag, whole)?,
+            None => super::paste::insert(s, frag)?,
+        },
         super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
     }
     sel_result(s)
@@ -334,8 +350,10 @@ fn paste(s: &mut Session, v: &Value) -> CmdResult {
 /// Paste as Nested Table: like Paste, but a copied table goes inside the cell the caret is in
 /// instead of laying its rows or cells over the table (#6739).
 fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
+    let own = super::paste::is_own_copy(s, v).then_some(s.clipboard_whole);
     match super::paste::paste_content(s, v)? {
-        super::paste::Pasted::Fragment(frag) => super::paste::insert_as_is(s, frag)?,
+        super::paste::Pasted::Own(frag, whole) => super::paste::insert_as_is_with(s, frag, Some(whole))?,
+        super::paste::Pasted::Fragment(frag) => super::paste::insert_as_is_with(s, frag, own)?,
         super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
     }
     sel_result(s)
@@ -464,8 +482,11 @@ fn clip_index(s: &Session, v: &Value) -> Result<usize, CmdError> {
 /// Paste a collected item through the normal paste path. The clipboard itself stays as it was.
 fn paste_clip(s: &mut Session, f: Fragment) -> CmdResult {
     let saved = s.clipboard.replace(f);
+    // Whether the item is whole paragraphs isn't kept, so it pastes as a piece of one would.
+    let whole = std::mem::replace(&mut s.clipboard_whole, false);
     let r = paste(s, &json!({}));
     s.clipboard = saved;
+    s.clipboard_whole = whole;
     r
 }
 

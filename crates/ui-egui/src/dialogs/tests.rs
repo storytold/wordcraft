@@ -190,6 +190,20 @@ fn paste_special_dialog_keeps_the_clipboard_ownership_result() {
     assert_eq!(form["payload"].get("text").and_then(Value::as_str), Some("Bold"));
 }
 
+/// The WordCraft Fragment of another window's copy survives into Paste Special's payload, so its
+/// Formatted Text pastes that copy.
+#[test]
+fn paste_special_dialog_keeps_the_wordcraft_fragment() {
+    let a = WordApp::new(Session::new(wordcraft_doc::Document::from_text("")), crate::Services::default());
+    // A fragment this window can read: it decodes, has content, and its text is the clipboard's.
+    let fragment = wordcraft_engine::cmd::native_clip::encode(&wordcraft_doc::Document::from_text("Bold"), "Bold", false).expect("the fragment fits");
+    let fragment = fragment.as_str();
+    let form = super::paste_special::PasteSpecialForm::read(&a, &json!({"text": "Bold", "wordcraft": fragment, "privateClipboard": false}));
+    let form = serde_json::to_value(&form).unwrap();
+    assert_eq!(form["formats"].get(0), Some(&json!("formatted")));
+    assert_eq!(form["payload"].get("wordcraft").and_then(Value::as_str), Some(fragment));
+}
+
 /// #3931: hovering Insert › Table's grid asks the page for a preview of that table (rows by
 /// columns) and changes nothing; leaving the grid drops it; a click inserts the table with no
 /// preview left over for the page to show on top of it.

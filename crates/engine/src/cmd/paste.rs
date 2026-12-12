@@ -5,7 +5,9 @@
 //! a rich fragment; the system clipboard gives text, and callers (agents, the CLI, a front end
 //! with a richer clipboard) may pass `html`, `rtf` or a `picture` too. Text that is itself RTF or
 //! HTML source can also be pasted as that format. Paste keeps the source formatting of another
-//! program's HTML or RTF; Merge Formatting keeps only its emphasis (#687).
+//! program's HTML or RTF; Merge Formatting keeps only its emphasis (#687). Another WordCraft
+//! window's copy comes as a WordCraft Fragment (`wordcraft`, see `native_clip`): Paste and Paste
+//! Special's Formatted Text keep its formatting as it was there.
 //! Plain text has no formatting to keep, so Paste inserts it as Keep Text Only does.
 
 use std::sync::Arc;
@@ -40,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("edit.pasteSpecial", "Paste Special", "Home › Clipboard › Paste", paste_special)
             .key("Mod+Alt+V")
-            .params(r#"{"as"?: "formatted"|"rtf"|"html"|"picture"|"text", "text"?: string, "html"?: string, "rtf"?: string, "picture"?: base64, "privateClipboard"?: bool}"#),
+            .params(r#"{"as"?: "formatted"|"rtf"|"html"|"picture"|"text", "text"?: string, "html"?: string, "rtf"?: string, "picture"?: base64, "wordcraft"?: string (WordCraft Fragment), "privateClipboard"?: bool}"#),
     ]
 }
 
@@ -93,9 +95,29 @@ fn html_matches_clipboard(h: &str, clip: &str) -> bool {
     extract_body(h).is_some_and(|body| body == clip || body.trim() == clip.trim())
 }
 
+/// The WordCraft Fragment the system clipboard holds, if the params carry one that looks like it.
+fn native_param(v: &Value) -> Option<&str> {
+    p::str(v, "wordcraft").filter(|n| super::native_clip::looks_native(n))
+}
+
+/// Another window's WordCraft Fragment, when the params carry one this window can paste: it
+/// decodes, its text is the system clipboard's (else another program copied since: it is stale)
+/// and it has content. The one test both Paste Special's list and the paste go by.
+fn readable_native(v: &Value) -> Option<super::native_clip::Decoded> {
+    let copied = super::native_clip::decode(native_param(v)?)?;
+    if p::str(v, "text").is_some_and(|t| t.replace("\r\n", "\n") != copied.text.replace("\r\n", "\n")) {
+        return None;
+    }
+    (!copied.doc.body.is_empty()).then_some(copied)
+}
+
 /// Whether the clipboard payload matches WordCraft's session clipboard copy, so the session's
 /// formatted fragment can be used.
 pub(crate) fn matches_session_clipboard(s: &Session, v: &Value) -> bool {
+    // A WordCraft Fragment names the copy: this window's own when it is the one Copy made here.
+    if let Some(native) = native_param(v) {
+        return s.clipboard.is_some() && s.clipboard_native_id != 0 && super::native_clip::id(native) == s.clipboard_native_id;
+    }
     let text = p::str(v, "text").map(|t| t.replace("\r\n", "\n"));
     let html = p::str(v, "html");
     let rtf = p::str(v, "rtf");
@@ -116,7 +138,7 @@ pub(crate) fn matches_session_clipboard(s: &Session, v: &Value) -> bool {
 fn source(s: &Session, v: &Value, fmt: &str) -> Option<String> {
     let non_empty = |t: String| if t.is_empty() { None } else { Some(t) };
     match fmt {
-        "formatted" if matches_session_clipboard(s, v) => Some(String::new()),
+        "formatted" if matches_session_clipboard(s, v) || readable_native(v).is_some() => Some(String::new()),
         "formatted" => None,
         "rtf" => p::str(v, "rtf").map(str::to_string).or_else(|| clip_text(s, v).filter(|t| looks_like_rtf(t))).and_then(non_empty),
         "html" => p::str(v, "html").map(str::to_string).or_else(|| clip_text(s, v).filter(|t| looks_like_html(t))).and_then(non_empty),
@@ -136,6 +158,9 @@ fn formats_json(ids: &[&str]) -> Value {
 }
 
 fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
+    if p::str(v, "wordcraft").is_some_and(|t| t.len() > super::native_clip::MAX_NATIVE_BYTES) {
+        return Err(CmdError::Params(format!("`wordcraft` is larger than {} MB", super::native_clip::MAX_NATIVE_BYTES >> 20)));
+    }
     for k in ["text", "html", "rtf"] {
         if p::str(v, k).is_some_and(|t| t.len() > MAX_PASTE_BYTES) {
             return Err(CmdError::Params(format!("`{k}` is larger than {} MB", MAX_PASTE_BYTES >> 20)));
@@ -148,7 +173,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
     let Some(fmt) = p::str(v, "as") else {
         // No format chosen: list them and ask a front end (if any) to show the dialog.
         let mut req = json!({"open": "pasteSpecial", "formats": ids});
-        for k in ["text", "html", "rtf", "picture"] {
+        for k in ["text", "html", "rtf", "picture", "wordcraft"] {
             if let Some(t) = p::str(v, k) {
                 req[k] = json!(t);
             }
@@ -189,7 +214,13 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             r["pastedAs"] = json!(fmt);
             return Ok(r);
         }
-        "formatted" => s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?,
+        "formatted" => {
+            let (frag, _, whole, _) = own_fragment(s, v).ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?;
+            insert_own(s, frag, whole)?;
+            let mut r = sel_result(s)?;
+            r["pastedAs"] = json!(fmt);
+            return Ok(r);
+        }
         "html" => adopt(s, import_html(&src).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?),
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
@@ -314,6 +345,10 @@ fn rich_document(v: &Value) -> Option<Document> {
 
 /// What a Paste brings in.
 pub enum Pasted {
+    /// Another WordCraft window's copy, from its WordCraft Fragment: its paragraphs keep their
+    /// formatting as copied (see [`insert_own`]); `true` when it is whole paragraphs. This
+    /// window's own copy is a [`Pasted::Fragment`], see [`is_own_copy`].
+    Own(Fragment, bool),
     /// WordCraft's own copy, or another program's HTML or RTF: it keeps the formatting it carries.
     Fragment(Fragment),
     /// The system clipboard's text, lines separated by `\n`.
@@ -323,7 +358,7 @@ pub enum Pasted {
 impl Pasted {
     fn into_fragment(self) -> Fragment {
         match self {
-            Self::Fragment(f) => f,
+            Self::Own(f, _) | Self::Fragment(f) => f,
             Self::Text(t) => Fragment::from_text(&t),
         }
     }
@@ -342,11 +377,9 @@ pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
 }
 
 fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>), CmdError> {
-    if matches_session_clipboard(s, v)
-        && let Some(f) = &s.clipboard
-    {
-        let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
-        return Ok((Pasted::Fragment(f.clone()), styles));
+    if let Some((frag, styles, whole, this_window)) = own_fragment(s, v) {
+        let pasted = if this_window { Pasted::Fragment(frag) } else { Pasted::Own(frag, whole) };
+        return Ok((pasted, styles));
     }
     if let Some(doc) = rich_document(v) {
         let styles = doc.styles.clone();
@@ -357,6 +390,30 @@ fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleShe
         Some(t) if !t.is_empty() => Ok((Pasted::Text(t), s.doc.styles.clone())),
         _ => Err(CmdError::ClipboardEmpty),
     }
+}
+
+/// Whether Paste with `v` brings this window's own copy (a [`Pasted::Fragment`] then), which
+/// keeps its paragraph formatting as [`insert_own`] says.
+pub(crate) fn is_own_copy(s: &Session, v: &Value) -> bool {
+    s.clipboard.is_some() && matches_session_clipboard(s, v)
+}
+
+/// WordCraft's own copy, if the clipboard holds one: this window's, while the system clipboard
+/// still holds it; else another WordCraft window's, from its WordCraft Fragment, keeping the look
+/// it had there (see `native_clip`). A fragment whose text isn't the system clipboard's is stale:
+/// another program copied since. With it, the styles it was copied in and whether it is whole
+/// paragraphs, and whether it is this window's own.
+fn own_fragment(s: &mut Session, v: &Value) -> Option<(Fragment, Arc<StyleSheet>, bool, bool)> {
+    if matches_session_clipboard(s, v)
+        && let Some(f) = &s.clipboard
+    {
+        let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
+        return Some((f.clone(), styles, s.clipboard_whole, true));
+    }
+    let copied = readable_native(v)?;
+    let styles = copied.doc.styles.clone();
+    let frag = super::native_clip::adopt(s, copied.doc);
+    (!frag.blocks.is_empty()).then_some((frag, styles, copied.whole, false))
 }
 
 /// [`paste_content`] as a fragment. Text becomes paragraphs with no formatting of their own.
@@ -505,9 +562,26 @@ pub fn insert(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
     insert_as_is(s, frag)
 }
 
+/// [`insert`] for WordCraft's own copy (this window's or another's), keeping its paragraph
+/// formatting as Word's Keep Source Formatting does: a pasted paragraph whose mark came with the
+/// copy is formatted as it was, and so is a whole paragraph (`whole`: copied from its start to its
+/// end; Word's smart paragraph selection takes its mark) pasted into an empty one. A piece of a
+/// paragraph pasted into text takes that paragraph's, as in Word.
+pub fn insert_own(s: &mut Session, frag: Fragment, whole: bool) -> Result<(), CmdError> {
+    if super::paste_cells::paste_cells(s, &frag)? {
+        return Ok(());
+    }
+    insert_as_is_with(s, frag, Some(whole))
+}
+
 /// Replace the selection with `frag`, marking it as an insertion under Track Changes. A table pasted
 /// with the caret in a cell nests in that cell (Word's Paste as Nested Table).
-pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError> {
+pub fn insert_as_is(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+    insert_as_is_with(s, frag, None)
+}
+
+/// [`insert_as_is`]; `own` is `Some(whole)` for WordCraft's own copy (see [`insert_own`]).
+pub fn insert_as_is_with(s: &mut Session, mut frag: Fragment, own: Option<bool>) -> Result<(), CmdError> {
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
     s.forget_carried();
     super::controls::prepare_edit(s)?;
@@ -534,13 +608,18 @@ pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError>
         }
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
+    let into_empty = s.doc.para_at(&at).is_some_and(|p| p.text.is_empty());
     let end = s.doc.insert_fragment(&at, &frag)?;
-    // The first of several pasted paragraphs brings its paragraph mark and formatting.
-    if frag.blocks.len() > 1
+    // The first of several pasted paragraphs brings its paragraph mark and formatting, and so
+    // does a whole paragraph of WordCraft's own copy pasted into an empty one.
+    if (frag.blocks.len() > 1 || (own == Some(true) && into_empty))
         && let Some(Block::Para(first)) = frag.blocks.first()
     {
         let p = s.doc.para_mut(at.story, &at.path)?;
         p.props = first.props.clone();
+        if own.is_some() {
+            p.mark = first.mark.clone();
+        }
         if let Some(before) = &before_props {
             // Tracked: the destination's own revisions stay, and the change below records the rest.
             p.props.fmt_change = before.fmt_change.clone();
@@ -605,7 +684,7 @@ pub(crate) fn unlink_sections(blocks: &mut [Block]) {
 
 /// Turn an imported document into a fragment of the session's document: bring over the media,
 /// lists and styles it refers to (renumbered so they can't collide with ours).
-fn adopt(s: &mut Session, src: Document) -> Fragment {
+pub(crate) fn adopt(s: &mut Session, src: Document) -> Fragment {
     let mut frag = s.doc.adopt(src);
     // Pasted pictures fit the room where they go, like Insert › Pictures: the table cell, the
     // column, its own section (#5428; layout keeps their size). Measured (a layout) only when
