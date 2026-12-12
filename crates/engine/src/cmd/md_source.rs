@@ -908,4 +908,29 @@ mod tests {
         let spec = s.registry.get(TEXT).unwrap();
         assert!(spec.mutates, "view.markdownSourceText mutates session and dirty state");
     }
+
+    /// Verifies entering and applying Markdown Source keep the document intact and report errors
+    /// when Markdown conversion fails.
+    #[test]
+    fn failed_markdown_conversion_keeps_document_and_reports_error() {
+        let mut s = session(SAMPLE);
+        s.md_file = FileText::default();
+        let err = wordcraft_formats::with_shared_conversion_error("bridge failed", || s.run(TOGGLE, &json!({}))).unwrap_err();
+        assert!(err.to_string().contains("bridge failed"), "{err}");
+        assert!(s.md_source.is_none());
+
+        for skip in [1, 2] {
+            let err = wordcraft_formats::with_shared_conversion_error_after(skip, "bridge failed", || s.run(TOGGLE, &json!({}))).unwrap_err();
+            assert!(err.to_string().contains("bridge failed"), "skip={skip}: {err}");
+            assert!(s.md_source.is_none());
+        }
+
+        let mut s = session(SAMPLE);
+        s.run(TOGGLE, &json!({})).unwrap();
+        let before = body_text(&s);
+        set_text(&mut s, "# Replaced\n");
+        wordcraft_formats::with_shared_conversion_error("bridge failed", || apply(&mut s));
+        assert_eq!(body_text(&s), before, "failed apply leaves the document intact");
+        assert!(s.status.contains("bridge failed"), "{}", s.status);
+    }
 }

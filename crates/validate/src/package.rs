@@ -272,7 +272,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
 
     acc.ran("PKG-NOT-ZIP");
     let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else {
-        acc.add("PKG-NOT-ZIP", None, "the input is not a readable zip archive".to_string());
+        acc.add(&crate::PKG_NOT_ZIP, None, "the input is not a readable zip archive".to_string());
         return None;
     };
     let limits = acc.limits;
@@ -393,7 +393,11 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let content_types_present = ct_at.is_some();
     // The archive suffix may hold the manifest; a prefix cannot establish its absence.
     if !content_types_present && !entries_truncated {
-        acc.add("PKG-NO-CONTENT-TYPES", None, "the package has no [Content_Types].xml part, so part content types cannot be resolved".to_string());
+        acc.add(
+            &crate::PKG_NO_CONTENT_TYPES,
+            None,
+            "the package has no [Content_Types].xml part, so part content types cannot be resolved".to_string(),
+        );
     }
     let mut content_types = ContentTypes { incomplete: !content_types_present && entries_truncated, ..ContentTypes::default() };
     let mut ct_guard = ParseGuard::new(limits.events, limits.depth);
@@ -457,7 +461,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let discovery_complete = !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
     let main = main_selection(main, package_rels_collapsed, main_ambiguous, discovery_complete);
     if matches!(main, Resolution::Absent) {
-        acc.add("PKG-NO-MAIN", None, no_main_message(package_rels));
+        acc.add(&crate::PKG_NO_MAIN, None, no_main_message(package_rels));
     }
     let main_name = match &main {
         Resolution::One(name) => Some(name.as_str()),
@@ -786,7 +790,7 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
     dups.sort_unstable();
     let mut collapsed_names = HashSet::new();
     for n in dups {
-        acc.add("PKG-DUP-ENTRY", None, format!("the entry {n} appears more than once in the archive"));
+        acc.add(&crate::PKG_DUP_ENTRY, None, format!("the entry {n} appears more than once in the archive"));
         acc.note(format!("duplicate records for {n}: the other record's content was not examined; dependent absence checks were skipped"));
         collapsed_names.insert(n.to_string());
     }
@@ -1452,7 +1456,7 @@ fn check_case_collisions(dir: Option<&CentralDirectory>, entries: &[Entry], acc:
     };
     collisions.sort();
     for v in collisions {
-        acc.add("PKG-CASE-COLLISION", None, format!("part names differ only by ASCII case: {}", v.join(", ")));
+        acc.add(&crate::PKG_CASE_COLLISION, None, format!("part names differ only by ASCII case: {}", v.join(", ")));
     }
 }
 

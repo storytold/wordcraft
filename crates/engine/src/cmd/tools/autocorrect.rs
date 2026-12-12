@@ -268,6 +268,16 @@ fn plain_word(w: &str) -> bool {
     !w.trim().is_empty() && w.chars().count() <= MAX_FROM && !w.contains(|c: char| c.is_whitespace() || c == '\u{FFFC}')
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct PronounCap {
+    depth: u64,
+    story: wordcraft_doc::StoryRef,
+    path: wordcraft_doc::Path,
+    start: usize,
+    caret: usize,
+    backspaced: bool,
+}
+
 /// The newest automatic capitalisation (a sentence capital, a TWo INitial CApitals fix), kept so
 /// that undoing it, or backspacing it and typing the word again, makes an exception (#1857).
 #[derive(Clone, Debug)]
@@ -283,11 +293,78 @@ pub struct AutoCap {
     pub(super) prev: String,
     /// The TWo INitial CApitals word as typed ("TWo").
     pub(super) two_caps: Option<String>,
+    /// The English replacement of lowercase i with uppercase I, kept alongside an earlier sentence
+    /// capital so an automatic `I` does not wipe the pending first-letter exception.
+    pub(super) pronoun: Option<PronounCap>,
     /// The user backspaced into the word after the change.
     pub(super) backspaced: bool,
 }
 
 impl AutoCap {
+    pub(crate) fn commit_depth(&mut self, depth: u64) {
+        if self.depth == u64::MAX {
+            self.depth = depth;
+        }
+        if let Some(p) = self.pronoun.as_mut().filter(|p| p.depth == u64::MAX) {
+            p.depth = depth;
+        }
+    }
+
+    pub(crate) fn clear_uncommitted(slot: &mut Option<Self>) {
+        if let Some(c) = slot.as_mut() {
+            if c.pronoun.as_ref().is_some_and(|p| p.depth == u64::MAX) {
+                c.pronoun = None;
+            }
+            if c.depth == u64::MAX {
+                *slot = None;
+            }
+        }
+    }
+
+    pub(super) fn record_pronoun(slot: &mut Option<Self>, story: wordcraft_doc::StoryRef, path: wordcraft_doc::Path, start: usize, caret: usize) {
+        let pronoun = PronounCap { depth: u64::MAX, story, path: path.clone(), start, caret, backspaced: false };
+        if let Some(c) = slot.as_mut().filter(|c| !c.prev.is_empty() || c.two_caps.is_some()) {
+            c.pronoun = Some(pronoun);
+        } else {
+            *slot =
+                Some(Self { depth: u64::MAX, story, path, start, prev: String::new(), two_caps: None, pronoun: Some(pronoun), backspaced: false });
+        }
+    }
+
+    pub(super) fn take_backspaced_pronoun(slot: &mut Option<Self>, english: bool, word: &str, f: &Pos, start: usize) -> bool {
+        let Some(c) = slot.as_mut() else { return false };
+        let Some(p) = c.pronoun.take() else { return false };
+        if c.prev.is_empty() && c.two_caps.is_none() {
+            *slot = None;
+        }
+        english && word == "i" && p.backspaced && p.story == f.story && p.path == f.path && p.start == start
+    }
+
+    /// The start of a just-corrected I when Backspace removes the separator after it.
+    pub(crate) fn pronoun_before_separator(&self, a: &Pos, f: &Pos, undo_steps: u64) -> Option<Pos> {
+        let p = self.pronoun.as_ref()?;
+        (!p.backspaced
+            && p.story == f.story
+            && p.path == f.path
+            && p.start.checked_add(1) == Some(a.off)
+            && p.depth.checked_add(1) == Some(undo_steps))
+        .then(|| Pos { off: p.start, ..f.clone() })
+    }
+
+    /// Drop the pending pronoun restore once the caret moves away or a selection is made (#9392).
+    pub(crate) fn drop_stale_pronoun(&mut self, sel: &crate::Selection) {
+        if let Some(p) = &self.pronoun
+            && !p.backspaced
+            && (!sel.is_collapsed() || sel.focus.story != p.story || sel.focus.path != p.path || sel.focus.off != p.caret)
+        {
+            self.pronoun = None;
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.prev.is_empty() && self.two_caps.is_none() && self.pronoun.is_none()
+    }
+
     pub(crate) fn add_exceptions(self, ac: &mut AutoCorrectPrefs) {
         if ac.auto_add_first_letter && !self.prev.is_empty() {
             ac.add_exception(self.prev);
@@ -303,6 +380,14 @@ impl AutoCap {
     pub(crate) fn note_backspace(&mut self, a: &Pos, f: &Pos) {
         if f.story == self.story && f.path == self.path && a.off <= self.start && f.off > self.start {
             self.backspaced = true;
+        }
+        if let Some(p) = &mut self.pronoun
+            && f.story == p.story
+            && f.path == p.path
+            && a.off <= p.start
+            && f.off > p.start
+        {
+            p.backspaced = true;
         }
     }
 }

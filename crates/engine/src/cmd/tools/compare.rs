@@ -97,7 +97,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let mut media_map = BTreeMap::new();
     let notes = prepare_notes(&mut s.doc, &mut revised, &mut raw_media, &mut media_map, &opts, compare_notes);
     let old: Vec<Arc<Block>> = s.doc.body.clone();
-    let new: Vec<Arc<Block>> = if revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
+    let mut new: Vec<Arc<Block>> = if revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
         let mut frag = revised.body_fragment();
         for b in &mut frag.blocks {
             remap_block_media(b, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
@@ -116,6 +116,9 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         }
         std::mem::take(&mut revised.body)
     };
+    // Its paragraphs name the revised document's lists: they name the result's (the original's
+    // where the definitions match), so a copied paragraph keeps its list and its number (#6900).
+    s.doc.adopt_lists(&revised.numbering, &mut new);
     s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Insert, author.clone(), date.clone()));
     let ins = (s.doc.revisions.len() - 1) as u32;
     s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, author.clone(), date.clone()));
@@ -260,12 +263,12 @@ fn diff_notes(
     }
     for &new_id in &notes.inserted {
         if let Some(part) = doc.parts.get_mut(&new_id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.ins = Some(ctx.ins)))).collect();
+            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.ins = Some(ctx.ins), &|_| {}))).collect();
         }
     }
     for &orig_id in &notes.deleted {
         if let Some(part) = doc.parts.get_mut(&orig_id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(ctx.del)))).collect();
+            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(ctx.del), &|_| {}))).collect();
         }
     }
 }
@@ -311,6 +314,7 @@ fn strip_block_revisions(b: &mut Block) {
                     }
                     for cell in &mut row.cells {
                         cell.props.fmt_change = None;
+                        cell.props.merge_change = None;
                         stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                     }
                 }
@@ -386,7 +390,7 @@ fn adopt_revised_blocks(
     if parts.is_empty() {
         return frag_blocks.into_iter().map(Arc::new).collect();
     }
-    let frag = wordcraft_doc::edit::Fragment { parts, media: BTreeMap::new(), blocks: frag_blocks };
+    let frag = wordcraft_doc::edit::Fragment::new(frag_blocks, parts, BTreeMap::new());
     doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
 }
 
@@ -443,14 +447,18 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
                         _ => {
                             if let Some(x) = a {
-                                out.push(Arc::new(mark_block(x, &|c| {
-                                    // An existing deletion is another author's: keep their revision
-                                    // stamp instead of re-attributing the paragraph to this compare.
-                                    c.del.get_or_insert(ctx.del);
-                                })));
+                                out.push(Arc::new(mark_block(
+                                    x,
+                                    &|c| {
+                                        // An existing deletion is another author's: keep their revision
+                                        // stamp instead of re-attributing the paragraph to this compare.
+                                        c.del.get_or_insert(ctx.del);
+                                    },
+                                    &|_| {},
+                                )));
                             }
                             if let Some(x) = b {
-                                out.push(Arc::new(mark_block(x, &|c| c.ins = Some(ctx.ins))));
+                                out.push(Arc::new(mark_block(x, &|c| c.ins = Some(ctx.ins), &|c| c.del = None)));
                             }
                         }
                     }
@@ -1627,7 +1635,13 @@ fn block_text(b: &Block, depth: usize) -> String {
 /// where the paragraph carries a section break or is the container's only paragraph. A
 /// non-terminal section-carrying paragraph is removed whole too: `resolve_para` removes the
 /// section break first (#5734, issue #5667), so the following paragraph keeps its own properties.
-fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
+///
+/// `mark` additionally updates each paragraph mark. A whole inserted block keeps only the
+/// compare's insertion on its mark: a `del` the revised document's mark already carried (a pending
+/// deletion by another author) must not survive next to the compare's `ins` — on accept the
+/// deletion branch would resolve the inserted paragraph away (#6899). Run-level revisions of the
+/// source block are left alone.
+fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps), mark: &dyn Fn(&mut CharProps)) -> Block {
     let mut out = b.clone();
     let mut todo = vec![&mut out];
     while let Some(blk) = todo.pop() {
@@ -1636,6 +1650,7 @@ fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
                 let len = p.len();
                 let _ = p.format(0, len, f);
                 f(&mut p.mark);
+                mark(&mut p.mark);
                 p.touch();
             }
             Block::Table(t) => {
@@ -2019,10 +2034,16 @@ fn para_exceeds_char_limit(p: &Paragraph, limit: usize) -> bool {
     }
 }
 
+/// Returns `true` if paragraph `p` contains any CJK character.
+fn para_has_cjk(p: &Paragraph) -> bool {
+    if p.objects.is_empty() { p.text.chars().any(wordcraft_fonts::is_cjk) } else { p.plain_text().chars().any(wordcraft_fonts::is_cjk) }
+}
+
 /// Diffs two matched paragraphs either at word granularity or at character granularity according
 /// to `ctx.opts.characters`. When character-level diff is requested but either paragraph exceeds
 /// [`MAX_CHAR_DIFF`] characters, falls back to word-level diff and increments `ctx.char_fallbacks`
-/// so callers can discover the fallback.
+/// so callers can discover the fallback. Paired CJK paragraphs also use character-level diffing when
+/// within [`MAX_CHAR_DIFF`].
 fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> Paragraph {
     let chars = if ctx.opts.characters {
         if para_exceeds_char_limit(a, MAX_CHAR_DIFF) || para_exceeds_char_limit(b, MAX_CHAR_DIFF) {
@@ -2031,6 +2052,8 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         } else {
             true
         }
+    } else if para_has_cjk(a) || para_has_cjk(b) {
+        !para_exceeds_char_limit(a, MAX_CHAR_DIFF) && !para_exceeds_char_limit(b, MAX_CHAR_DIFF)
     } else {
         false
     };

@@ -1,5 +1,7 @@
 use std::ops::RangeInclusive;
 
+use craft::behavior::cursor::{Cursor, CursorPriority, PaintedCursor};
+use craft::host::target::{Os, Runtime};
 use craft::keymap::CommandRef;
 use craft::menu::ribbon::{RibbonGroup, RibbonRow};
 use craft::ui::buttons::{Arrangement, Button};
@@ -7,11 +9,12 @@ use craft::ui::contract::{Bind, BodyCx, Gap, Props as _, Show as _, ShowContaine
 use craft::ui::controls::disclosure::DisclosureGlyph;
 use craft::ui::display::Divider;
 use craft::ui::form::Field;
+use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::{Menu, MenuItem, MenuOutput};
 use craft::ui::primitives::{FacePaint, IconSpec};
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Env, Label};
 use craft::ui::text::NumberField;
 
 use serde_json::Value;
@@ -68,16 +71,39 @@ pub(crate) fn labelled<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     )
 }
 
+/// On Windows the system I-beam is the legacy white XOR cursor over the GPU surface; the page
+/// replaces it with the framework's painted beam. Do the same over a ribbon or mini-toolbar text
+/// field on hover.
+pub(crate) fn painted_ibeam_over(ui: &Ui, response: &egui::Response) {
+    let env = Env::of(ui);
+    let shell = env.view().shell();
+    if shell.os == Os::Windows && shell.runtime == Runtime::Native && response.hovered() {
+        craft::ui::runtime::cursor::request(ui.ctx(), Cursor::Painted(PaintedCursor::IBeam), CursorPriority::Hover);
+    }
+}
+
 /// Two rows of small controls spread over the ribbon's body, `row(ui, 0)` above `row(ui, 1)`, with as much room above
 /// the first, between them and under the second, so a two-row group fills the height of the three rows beside it and
 /// leaves no empty band over its title.
-pub(super) fn two_rows(ui: &mut Ui, mut row: impl FnMut(&mut Ui, usize)) {
+pub(super) fn two_rows(ui: &mut Ui, row: impl FnMut(&mut Ui, usize)) {
+    two_rows_aligned(ui, false, row);
+}
+
+/// The same vertical row grid, with each row's controls centred across the widest row's width.
+/// The controls keep their natural sizes and gap; only the shorter row's edge space is shared.
+pub(super) fn centred_two_rows(ui: &mut Ui, row: impl FnMut(&mut Ui, usize)) {
+    two_rows_aligned(ui, true, row);
+}
+
+fn two_rows_aligned(ui: &mut Ui, centred: bool, mut row: impl FnMut(&mut Ui, usize)) {
     // The third row's height and the two gaps of three rows, shared out three ways.
     let air = (f32::from(super::RIBBON_LOOK.row) + 2.0 * Gap::Tight.points(ui)) / 3.0;
     Stack::new().gap(Gap::None).show(ui, |ui, _| {
         for at in 0..2 {
             ui.add_space(air);
-            Row::new().gap(Gap::None).show(ui, |ui, _| row(ui, at));
+            let line = Row::new().gap(Gap::None);
+            let line = if centred { line.fill_width().align(RowAlign::Center) } else { line };
+            line.show(ui, |ui, _| row(ui, at));
         }
         ui.add_space(air);
     });

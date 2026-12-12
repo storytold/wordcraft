@@ -7,6 +7,17 @@ pub(super) fn has_picture(s: &Session) -> Option<&'static str> {
     }
 }
 
+/// Whether commands that already format multiple pictures have a target. A secondary
+/// picture can be in the text range or among explicitly picked objects.
+pub fn has_picture_format_target(s: &Session) -> bool {
+    has_picture(s).is_none()
+        || ((!s.sel.is_collapsed() || !s.also_selected.is_empty()) && !target_objects(s, |o| matches!(o, InlineObject::Image { .. })).is_empty())
+}
+
+pub(super) fn has_any_picture(s: &Session) -> Option<&'static str> {
+    (!has_picture_format_target(s)).then_some("select a picture first")
+}
+
 /// Guard returning `None` when a picture, shape, or active text box is selected.
 pub(super) fn has_object(s: &Session) -> Option<&'static str> {
     if selected_or_text_box(s).is_some() { None } else { Some("select a picture or shape first") }

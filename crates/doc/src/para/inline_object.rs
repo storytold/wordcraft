@@ -258,8 +258,19 @@ impl InlineObject {
             _ => None,
         }
     }
-    /// Resize a drawing (a group's members scale with it; a canvas's keep their size and place).
+    /// Resize a drawing (a group's members scale with it; a canvas's keep their size and place). A
+    /// side whose size changes loses a share of the page or a margin it had (`Float::rel_w`,
+    /// `Float::rel_h`), which would otherwise size it instead.
     pub fn set_size(&mut self, nw: f32, nh: f32) {
+        let old = self.frame().map(|(w, h, _)| (w, h));
+        if let (Some((ow, oh)), Some(f)) = (old, self.float_mut()) {
+            if ow != nw {
+                f.rel_w = None;
+            }
+            if oh != nh {
+                f.rel_h = None;
+            }
+        }
         if let InlineObject::Image { w, h, .. }
         | InlineObject::Graphic { w, h, .. }
         | InlineObject::Shape { w, h, .. }
@@ -352,7 +363,12 @@ impl InlineObject {
             .enumerate()
             .filter_map(|(i, c)| {
                 let (cw, chh, _) = c.obj.frame()?;
-                let r = [x + fin(c.x) * sx, y + fin(c.y) * sy, (fin(cw) * sx).clamp(0.0, 4000.0), (fin(chh) * sy).clamp(0.0, 4000.0)];
+                let r = [
+                    x + fin(c.x) * sx,
+                    y + fin(c.y) * sy,
+                    (fin(cw) * sx).clamp(0.0, super::MAX_SHARE_LEN),
+                    (fin(chh) * sy).clamp(0.0, super::MAX_SHARE_LEN),
+                ];
                 (!matches!(c.obj, InlineObject::Group { .. })).then_some((i, r))
             })
             .collect()

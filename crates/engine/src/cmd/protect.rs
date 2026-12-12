@@ -695,6 +695,27 @@ pub(crate) fn typing_pos(s: &Session, p: &Pos) -> Pos {
     Pos { off, ..p.clone() }
 }
 
+/// The ranges, in any story, that a document protected as read only, comments only or forms
+/// lets this author edit; `None` when the protection doesn't limit where edits may land. A command
+/// that searches the whole document keeps only its matches inside them, so a match in protected
+/// content (a header repeating a placeholder) is left alone instead of failing the command.
+pub(crate) fn editable_ranges(s: &Session) -> Option<Vec<(Pos, Pos)>> {
+    match s.doc.settings.protection.as_deref()? {
+        "forms" => {
+            let stories = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k)));
+            Some(
+                stories
+                    .flat_map(|story| s.doc.control_ranges(story))
+                    .filter(|r| r.control.lock.can_edit())
+                    .map(|r| (r.content_start(), r.end))
+                    .collect(),
+            )
+        }
+        "readOnly" | "comments" => Some(s.doc.perm_ranges().into_iter().filter(|r| editable_by(r, &s.author)).map(|r| (r.start, r.end)).collect()),
+        _ => None,
+    }
+}
+
 /// The first position in an editable range after `from` (wrapping round), for Find Next Region
 /// I Can Edit; with it, the range's end. Filling in forms: the next fillable control's content.
 pub fn next_region(s: &Session, from: &Pos) -> Option<(Pos, Pos)> {

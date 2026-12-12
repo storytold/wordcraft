@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 // PLAN(app-hub): the `craft` facade dependency of ui-egui (`craft::platform` = craft-platform), as in system_clipboard.rs
 use craft::platform::clipboard::ClipboardError;
+use craft::ui::runtime::commands::ClipboardHandle;
 use serde_json::{Value, json};
 
 use crate::{WordApp, system_clipboard};
@@ -77,27 +78,16 @@ fn paste_files(app: &mut WordApp, files: Vec<PathBuf>) -> Option<Result<Value, S
     Some(r)
 }
 
-/// Paste the picture on the system clipboard: copied picture files, else its bitmap. `None` when
-/// there is none (or no clipboard): the caller pastes as usual.
-pub(crate) fn paste(app: &mut WordApp) -> Option<Result<Value, String>> {
+/// Paste copied picture files, or the bitmap if allowed and there are no copied files.
+pub(crate) fn paste(app: &mut WordApp, allow_bitmap: bool) -> Option<Result<Value, String>> {
     let clip = system_clipboard::handle(app)?;
     let r = match clip.read_files().ok().flatten().filter(|f| !f.is_empty()) {
         Some(files) => paste_files(app, files)?,
-        None => match clip.read_image() {
+        None if !allow_bitmap => return None,
+        None => match bitmap_png(&clip) {
+            Ok(Some(png)) => return Some(insert_bitmap(app, &png)),
             Ok(None) => return None,
-            Ok(Some(image)) => match png_from_rgba(image.width as usize, image.height as usize, image.rgba) {
-                Ok(png) => app.execute("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png)})),
-                Err(e) => {
-                    log::warn!("clipboard picture: {e}");
-                    app.status(e.clone());
-                    Err(e)
-                }
-            },
             Err(e) => {
-                let e = match e {
-                    ClipboardError::TooLarge { .. } => "the clipboard picture is too large to paste".to_string(),
-                    e => crate::i18n::fmt(tl!("The picture on the clipboard couldn't be read: {error}"), &[("error", &e.to_string())]),
-                };
                 log::warn!("clipboard picture: {e}");
                 app.status(e.clone());
                 Err(e)
@@ -107,6 +97,21 @@ pub(crate) fn paste(app: &mut WordApp) -> Option<Result<Value, String>> {
     // Selected once, after the last picture: a selected picture is replaced by the next insert.
     app.select_inserted_picture(&r);
     Some(r)
+}
+
+/// Encode the bounded native bitmap through the same path for ordinary and mixed clipboard pastes.
+pub(crate) fn bitmap_png(clip: &ClipboardHandle) -> Result<Option<Vec<u8>>, String> {
+    let image = clip.read_image().map_err(|e| match e {
+        ClipboardError::TooLarge { .. } => "the clipboard picture is too large to paste".to_string(),
+        e => crate::i18n::fmt(tl!("The picture on the clipboard couldn't be read: {error}"), &[("error", &e.to_string())]),
+    })?;
+    image.map(|image| png_from_rgba(image.width as usize, image.height as usize, image.rgba)).transpose()
+}
+
+pub(crate) fn insert_bitmap(app: &mut WordApp, png: &[u8]) -> Result<Value, String> {
+    let r = app.execute("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(png)}));
+    app.select_inserted_picture(&r);
+    r
 }
 
 /// The picture on the system clipboard as PNG (or the first copied picture file's bytes), for
@@ -127,16 +132,10 @@ fn read_picture_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
     wordcraft_engine::io::read_regular_file_within(path, limit)
 }
 
-/// Paste text naming copied picture files: insert the pictures when the clipboard holds those
-/// files. False leaves the text to the usual paste.
-pub(crate) fn paste_named_files(app: &mut WordApp, text: &str) -> bool {
-    names_picture_files(text) && paste(app).is_some()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system_clipboard::testing::{app_holding, rgba8};
+    use crate::system_clipboard::testing::{app_holding, app_holding_with_image_error, rgba8};
     use craft::platform::clipboard::{Flavor, RGBA8, URI_LIST};
 
     fn pictures(a: &mut WordApp) -> usize {
@@ -189,6 +188,16 @@ mod tests {
         assert!(!names_picture_files("see /tmp/b.png") && !names_picture_files("notes.txt") && !names_picture_files(""));
     }
 
+    #[test]
+    fn bitmap_only_paste_inserts_a_picture_during_equation_editing() {
+        let mut app = app_holding(&[rgba8(4, 4, 200)]);
+        app.run("insert.equation", json!({"linear": "abc"})).unwrap();
+        assert!(app.session.math.is_some());
+        app.run("edit.paste", json!({})).unwrap();
+        let objects = app.session.run("arrange.selectionPane", &json!({})).unwrap();
+        assert!(objects.as_array().is_some_and(|objects| objects.iter().any(|object| object["kind"] == "picture")));
+    }
+
     /// Text on the clipboard wins over a picture beside it (#584).
     #[test]
     fn paste_without_text_reads_the_system_clipboard() {
@@ -201,6 +210,169 @@ mod tests {
         assert_eq!(a.session.doc.para_at(&focus).map(|p| p.text.clone()), Some("outside".repeat(3)));
         let r = a.run("edit.pasteSpecial", json!({})).unwrap();
         assert!(r["formats"].as_array().is_some_and(|f| f.iter().any(|x| x["id"] == "text")), "{r}");
+    }
+
+    #[test]
+    fn ordinary_paste_prefers_pixels_for_a_single_image_offer() {
+        use craft::platform::clipboard::HTML;
+
+        let url = "https://example.test/picture.png";
+        let html = format!(r#"<meta http-equiv="content-type" content="text/html; charset=utf-8"><img src="{url}" alt="A &amp; B">"#);
+        let url_and_alt = format!("{url}\r\nA & B");
+        let title = "Picture title";
+        let first_srcset_url = "https://example.test/picture-1x.png";
+        let srcset_url = "https://example.test/picture-2x.png";
+        let comma_srcset_url = "https://example.test/a,b.png";
+        // A srcset URL with a space that is not ASCII whitespace is read whole (#8940).
+        let nbsp_srcset_url = "https://example.test/a\u{a0}b.png";
+        let offers = [
+            (url, html.clone()),
+            ("A & B", html.clone()),
+            (&url_and_alt, html.clone()),
+            (title, format!(r#"<img src="{url}" title="{title}">"#)),
+            (srcset_url, format!(r#"<img src="{url}" srcset="{srcset_url} 2x">"#)),
+            (srcset_url, format!(r#"<img src="{url}" srcset="{first_srcset_url} 1x, {srcset_url} 2x">"#)),
+            (srcset_url, format!(r#"<img src="{url}" srcset="{first_srcset_url}, {srcset_url} 2x">"#)),
+            (srcset_url, format!(r#"<img src="{url}" srcset="{comma_srcset_url} 1x, {srcset_url} 2x">"#)),
+            (comma_srcset_url, format!(r#"<img src="{url}" srcset="{comma_srcset_url} 1x, {srcset_url} 2x">"#)),
+            (nbsp_srcset_url, format!(r#"<img src="{url}" srcset="https://example.test/a&nbsp;b.png">"#)),
+            // A srcset URL that ends with a non-breaking space, like the clipboard text beside it.
+            ("https://example.test/a\u{a0}", format!(r#"<img src="{url}" srcset="https://example.test/a&nbsp; 2x">"#)),
+        ];
+        for (text, html) in offers {
+            let mut app = app_holding(&[Flavor::text(text), Flavor::new(HTML, html.as_bytes().to_vec()), rgba8(4, 4, 200)]);
+            app.run("edit.paste", json!({})).unwrap();
+            assert_eq!(pictures(&mut app), 1, "clipboard text {text:?}");
+            assert!(!app.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains(text));
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(pictures(&mut app), 0);
+        }
+
+        let false_matches = [
+            ("b.png", format!(r#"<img src="{url}" srcset="{comma_srcset_url} 2x">"#)),
+            ("1x", format!(r#"<img src="{url}" srcset="{first_srcset_url} 1x, {srcset_url} 2x">"#)),
+            ("2x", format!(r#"<img src="{url}" srcset="{first_srcset_url} 1x, {srcset_url} 2x">"#)),
+        ];
+        for (false_match, html) in false_matches {
+            let mut app = app_holding(&[Flavor::text(false_match), Flavor::new(HTML, html.into_bytes()), rgba8(4, 4, 200)]);
+            app.run("edit.paste", json!({})).unwrap();
+            assert_eq!(pictures(&mut app), 0, "clipboard text {false_match:?}");
+            assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), false_match);
+        }
+    }
+
+    #[test]
+    fn single_image_offer_with_rtf_prefers_readable_pixels() {
+        use craft::platform::clipboard::{HTML, RGBA8, RTF};
+
+        let url = "https://example.test/picture.png";
+        let html = Flavor::new(HTML, format!(r#"<img src="{url}">"#).into_bytes());
+        let rtf = Flavor::new(RTF, br"{\rtf1\ansi Image fallback}".to_vec());
+        let malformed = Flavor::new(RGBA8, vec![1, 0, 0, 0, 1, 0, 0, 0]);
+        let paste = |bitmap| {
+            let mut app = app_holding(&[Flavor::text(url), html.clone(), rtf.clone(), bitmap]);
+            app.run("edit.paste", json!({})).unwrap();
+            app
+        };
+
+        assert_eq!(pictures(&mut paste(rgba8(4, 4, 200))), 1);
+
+        let mut app = paste(malformed);
+        assert_eq!(pictures(&mut app), 0);
+        assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Image fallback");
+    }
+
+    #[test]
+    fn ordinary_paste_falls_back_to_pixels_when_rich_formats_have_no_content() {
+        use craft::platform::clipboard::{HTML, RTF};
+
+        let linked_image = br#"<a href="https://example.test/"><img src="https://example.test/picture.png"></a>"#;
+        for markup in [Flavor::new(HTML, linked_image.to_vec()), Flavor::new(RTF, br"{\rtf1\ansi}".to_vec())] {
+            let mut app = app_holding(&[rgba8(4, 4, 200), markup]);
+            let before = app.session.undo_depth();
+            app.run("edit.paste", json!({})).unwrap();
+            assert_eq!(pictures(&mut app), 1);
+            assert_eq!(wordcraft_render::image_size(app.session.doc.media.values().next().unwrap()), Some((4, 4)));
+            assert_eq!(app.session.undo_depth(), before + 1);
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(pictures(&mut app), 0);
+            assert_eq!(app.session.undo_depth(), before);
+        }
+    }
+
+    #[test]
+    fn empty_rich_paste_distinguishes_unreadable_and_absent_bitmaps() {
+        use craft::platform::clipboard::RTF;
+        use wordcraft_doc::StoryRef;
+
+        let empty_rtf = Flavor::new(RTF, br"{\rtf1\ansi}".to_vec());
+        let malformed = Flavor::new(RGBA8, vec![1, 0, 0, 0, 1, 0, 0, 0]);
+        let mut absent = app_holding(std::slice::from_ref(&empty_rtf));
+        let before = absent.session.undo_depth();
+        let nothing = system_clipboard::nothing_to_paste(&absent);
+        assert_eq!(absent.run("edit.paste", json!({})).unwrap_err(), nothing);
+        assert_eq!(absent.session.undo_depth(), before);
+
+        let mut unreadable = app_holding_with_image_error(&[empty_rtf.clone(), malformed.clone()], Some("malformed bitmap"));
+        let before = unreadable.session.undo_depth();
+        let error = unreadable.run("edit.paste", json!({})).unwrap_err();
+        assert!(error.contains("malformed bitmap"), "{error}");
+        assert_eq!(unreadable.status_message().unwrap().text.as_str(), error);
+        assert_eq!(unreadable.session.undo_depth(), before);
+        assert_eq!(pictures(&mut unreadable), 0);
+
+        let mut with_text = app_holding_with_image_error(&[empty_rtf, malformed, Flavor::text("usable text")], Some("malformed bitmap"));
+        with_text.run("edit.paste", json!({})).unwrap();
+        assert_eq!(with_text.session.doc.plain_text(StoryRef::Body), "usable text");
+        assert_eq!(pictures(&mut with_text), 0);
+    }
+
+    #[test]
+    fn fallback_pixels_do_not_override_rich_content_or_a_refused_paste() {
+        use craft::platform::clipboard::{HTML, RTF};
+        use wordcraft_doc::StoryRef;
+
+        let empty_rtf = Flavor::new(RTF, br"{\rtf1\ansi}".to_vec());
+        let rich_html = Flavor::new(HTML, b"<p><strong>Rich content</strong></p>".to_vec());
+        let mut app = app_holding(&[rgba8(4, 4, 200), rich_html]);
+        app.run("edit.paste", json!({})).unwrap();
+        assert_eq!(app.session.doc.plain_text(StoryRef::Body), "Rich content");
+        assert_eq!(pictures(&mut app), 0);
+
+        let mut app = app_holding(&[rgba8(4, 4, 200), empty_rtf.clone()]);
+        app.session.doc.settings.protection = Some("readOnly".into());
+        let err = app.run("edit.paste", json!({})).unwrap_err();
+        assert!(err.contains("edit.paste:") && err.contains("read only"), "{err}");
+        assert_eq!(pictures(&mut app), 0);
+
+        let mut app = app_holding(&[rgba8(4, 4, 200), empty_rtf]);
+        app.run("insert.equation", json!({"linear": "abc"})).unwrap();
+        assert!(app.session.math.is_some());
+        assert!(app.run("edit.paste", json!({})).is_err());
+        assert_eq!(pictures(&mut app), 0);
+    }
+
+    #[test]
+    fn ordinary_paste_preserves_urls_rich_selections_and_unreadable_images() {
+        use craft::platform::clipboard::{HTML, RGBA8};
+
+        let url = "https://example.test/picture.png";
+        let img = format!(r#"<img src="{url}">"#);
+        let rich = format!("<p><strong>Caption</strong>{img}</p>");
+        let good = rgba8(4, 4, 200);
+        let bad = Flavor::new(RGBA8, vec![1, 0, 0, 0, 1, 0, 0, 0]);
+        for (markup, bitmap, text, expected) in
+            [(None, good.clone(), url, url), (Some(rich.as_str()), good, "Caption", "Caption"), (Some(img.as_str()), bad, url, url)]
+        {
+            let mut flavors = vec![Flavor::text(text), bitmap];
+            if let Some(markup) = markup {
+                flavors.push(Flavor::new(HTML, markup.as_bytes().to_vec()));
+            }
+            let mut app = app_holding(&flavors);
+            app.run("edit.paste", json!({})).unwrap();
+            assert_eq!(pictures(&mut app), 0);
+            assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), expected);
+        }
     }
 
     /// Copied picture files insert as pictures, not as their paths; a folder entry and a

@@ -730,7 +730,9 @@ impl ObjectGesture {
         let o = grab_at(app, layout, body, at)?;
         let (pp, x, y) = page_at(body, layout, at)?;
         let in_member_text = o.member.is_some() && in_text(&o, x, y, edge_of(pp));
-        let icon = if in_member_text && !fixed(app, &o) {
+        let icon = if mods.cmd && !mods.shift && object_link(app, &o).is_some() {
+            CursorIcon::PointingHand
+        } else if in_member_text && !fixed(app, &o) {
             CursorIcon::Text
         } else if fixed(app, &o) || size_only(app, &o) {
             CursorIcon::Default
