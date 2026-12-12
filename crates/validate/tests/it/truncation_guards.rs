@@ -184,7 +184,9 @@ fn hazard3_xml_malformed_requires_observed_reachability() {
     assert_eq!(f_above.severity, Severity::Warning);
 }
 
-/// Hazard 4A: DOCTYPE in `word/document.xml` (main part) at >20,000 entries where `pkg.main` becomes `Unknown`.
+/// Hazard 4A: DOCTYPE in `word/document.xml` (main part) at >20,000 entries where `pkg.main` becomes `Unknown`;
+/// the matrix classifier then cannot establish the MainDocument role, so the declaration downgrades
+/// through `XML_DOCTYPE_UNMEASURED` instead of grading as a measured adverse cell.
 fn hazard4_doctype_main_fixture(filler_count: usize) -> Vec<u8> {
     let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
     let doc = format!(
@@ -220,19 +222,23 @@ fn hazard4_doctype_custom_xml_fixture(filler_count: usize) -> Vec<u8> {
 
 #[test]
 fn hazard4_xml_doctype_requires_observed_roles() {
-    // Subcase A: main part DOCTYPE -> Error only with an observed relationship.
+    // Subcase A: main part DOCTYPE -> Error only with an established main selection.
     let below_main = validate_bytes(&hazard4_doctype_main_fixture(0));
     assert_eq!(below_main.verdict, Verdict::Fail, "below main doctype: {below_main:?}");
     let f = below_main.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")).unwrap();
     assert_eq!(f.severity, Severity::Error);
 
     let above_main = validate_bytes(&hazard4_doctype_main_fixture(ENTRY_LIMIT));
-    assert_eq!(above_main.verdict, Verdict::Fail, "above main doctype: {above_main:?}");
+    assert_eq!(above_main.verdict, Verdict::Incomplete, "above main doctype: {above_main:?}");
     let f = above_main.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")).unwrap();
-    assert_eq!(f.severity, Severity::Error, "main DOCTYPE must not downgrade to Warning: {f:?}");
+    assert_eq!(
+        (f.severity, f.evidence),
+        (Severity::Warning, Evidence::ByConstruction),
+        "main DOCTYPE with unestablished main selection downgrades through XML_DOCTYPE_UNMEASURED: {f:?}"
+    );
 
     // Subcase B: customXml DOCTYPE with defining .rels past entry 20,000 -> Error below limit,
-    // withheld + explicit Incomplete (no grade) once the selecting source crosses the boundary.
+    // downgraded through XML_DOCTYPE_UNMEASURED + Incomplete once the selecting source crosses the boundary.
     let below_cx = validate_bytes(&hazard4_doctype_custom_xml_fixture(0));
     assert_eq!(below_cx.verdict, Verdict::Fail, "below customXml doctype: {below_cx:?}");
     let f = below_cx.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
@@ -240,12 +246,12 @@ fn hazard4_xml_doctype_requires_observed_roles() {
 
     let above_cx = validate_bytes(&hazard4_doctype_custom_xml_fixture(ENTRY_LIMIT));
     assert_eq!(above_cx.verdict, Verdict::Incomplete, "above customXml doctype: {above_cx:?}");
-    assert!(
-        !above_cx.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")),
-        "customXml DOCTYPE must be withheld rather than downgraded when selecting source crosses cap: {:?}",
-        above_cx.findings
+    let f = above_cx.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!(
+        (f.severity, f.evidence),
+        (Severity::Warning, Evidence::ByConstruction),
+        "customXml DOCTYPE with unestablished selecting source downgrades through XML_DOCTYPE_UNMEASURED: {f:?}"
     );
-    assert!(above_cx.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "expected XML-DOCTYPE coverage note: {:?}", above_cx.coverage_notes);
 }
 
 /// Hazard 5: `Compat` flag defaults to `Off` instead of `Unknown` when `word/settings.xml` lies
@@ -734,12 +740,16 @@ fn finding3_xml_grading_does_not_promote_unselectable_or_tolerated_parts() {
             let r = validate_bytes(&stored_zip(&entries));
             if total > ENTRY_LIMIT {
                 assert_eq!(r.verdict, Verdict::Incomplete, "footnotes rels ({label}, total={total}): {r:?}");
-                assert!(
-                    !r.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/_rels/fn.xml.rels")),
-                    "unestablished footnotes .rels ({label}, total={total}) must be withheld rather than downgraded or promoted: {:?}",
-                    r.findings
+                let f = r
+                    .findings
+                    .iter()
+                    .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/_rels/fn.xml.rels"))
+                    .expect("expected XML-DOCTYPE on word/_rels/fn.xml.rels");
+                assert_eq!(
+                    (f.severity, f.evidence),
+                    (Severity::Warning, Evidence::ByConstruction),
+                    "unestablished footnotes .rels ({label}, total={total}) downgrades through XML_DOCTYPE_UNMEASURED: {f:?}"
                 );
-                assert!(r.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "{:?}", r.coverage_notes);
             } else {
                 let f = r
                     .findings
@@ -809,19 +819,23 @@ fn finding4_per_part_incomplete_rels_grades_observed_edges() {
         let r = validate_bytes(&stored_zip(&entries));
         assert_eq!(r.verdict, if decl_pos > ENTRY_LIMIT { Verdict::Incomplete } else { Verdict::Fail });
         if decl_pos > ENTRY_LIMIT {
-            assert!(
-                !r.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")),
-                "decl_pos={decl_pos}: must withhold rather than downgrade: {:?}",
-                r.findings
+            let f = r
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+                .expect("expected XML-DOCTYPE on customXml/item1.xml");
+            assert_eq!(
+                (f.severity, f.evidence),
+                (Severity::Warning, Evidence::ByConstruction),
+                "decl_pos={decl_pos}: unestablished customXml target downgrades through XML_DOCTYPE_UNMEASURED: {f:?}"
             );
-            assert!(r.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "decl_pos={decl_pos}: {:?}", r.coverage_notes);
         } else {
             let f = r
                 .findings
                 .iter()
                 .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
                 .expect("expected XML-DOCTYPE on customXml/item1.xml");
-            assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "decl_pos={decl_pos}: {f:?}");
+            assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::ByConstruction), "decl_pos={decl_pos}: {f:?}");
         }
     }
 }
@@ -920,12 +934,13 @@ fn item7_evidence_stamps_and_compat_scope_and_wording() {
         assert_eq!((f.severity, f.evidence), (Severity::Warning, Evidence::Observed), "{f:?}");
     }
 
-    // Evidence stamps on DOCTYPE main: Observed when `_rels/.rels` is in prefix, Warning when
-    // `_rels/.rels` sits past entry 20,000.
+    // Evidence stamps on DOCTYPE main under the DOCTYPE_CELLS matrix: with `_rels/.rels` in
+    // prefix but main selection still unestablished at the entry cap, the declaration
+    // downgrades through XML_DOCTYPE_UNMEASURED (Warning/ByConstruction).
     {
         let r_in_prefix = validate_bytes(&hazard4_doctype_main_fixture(ENTRY_LIMIT));
         let f = r_in_prefix.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")).unwrap();
-        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{f:?}");
+        assert_eq!((f.severity, f.evidence), (Severity::Warning, Evidence::ByConstruction), "{f:?}");
 
         let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
         let doc = format!(
@@ -941,12 +956,12 @@ fn item7_evidence_stamps_and_compat_scope_and_wording() {
         entries.push(("_rels/.rels".to_string(), common::package_rels_xml()));
         let r_past = validate_bytes(&stored_zip(&entries));
         assert_eq!(r_past.verdict, Verdict::Incomplete, "{r_past:?}");
-        assert!(
-            !r_past.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")),
-            "main DOCTYPE with _rels/.rels past cap must be withheld rather than downgraded: {:?}",
-            r_past.findings
+        let f = r_past.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")).unwrap();
+        assert_eq!(
+            (f.severity, f.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "main DOCTYPE with _rels/.rels past cap downgrades through XML_DOCTYPE_UNMEASURED: {f:?}"
         );
-        assert!(r_past.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "{:?}", r_past.coverage_notes);
     }
 
     // Compat scope and wording with 16,381 paired bookmarks (in a header story so bookmark
@@ -1009,7 +1024,10 @@ fn item7_evidence_stamps_and_compat_scope_and_wording() {
         );
     }
 
-    // 20,001 entries with readable On settings at 20,000: BOOKMARK-COUNT fires, no compat note.
+    // 20,001 entries with readable On settings at 20,000: no compat note; BOOKMARK-COUNT
+    // still does not fire because the header part is not reachable from the package root
+    // (no relationship targets it), so it carries no story role under the merged
+    // reachability-gated story_roles.
     {
         let mut entries = vec![
             ("[Content_Types].xml".to_string(), ct_with_settings.clone()),
@@ -1022,7 +1040,7 @@ fn item7_evidence_stamps_and_compat_scope_and_wording() {
         entries.push(("word/settings.xml".to_string(), settings_on.clone()));
         entries.push(("pad/trailing.bin".to_string(), Vec::new()));
         let r = validate_bytes(&stored_zip(&entries));
-        assert!(r.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"), "expected BOOKMARK-COUNT: {:?}", r.findings);
+        assert!(!r.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"), "unreachable header must not be bookmark-counted: {:?}", r.findings);
         assert!(!r.coverage_notes.iter().any(|n| n.contains("compatibility limits")), "{:?}", r.coverage_notes);
     }
 
@@ -1117,18 +1135,26 @@ fn xml_doctype_guard_at_entry_boundary() {
 
         // XML-DOCTYPE main (base entries = 4) and customXml (base entries = 5)
         let r4a = validate_bytes(&hazard4_doctype_main_fixture(total - 4));
-        assert_eq!(r4a.verdict, Verdict::Fail, "H4a total={total}: {r4a:?}");
+        assert_eq!(r4a.verdict, if truncated { Verdict::Incomplete } else { Verdict::Fail }, "H4a total={total}: {r4a:?}");
         let f4a = r4a.findings.iter().find(|f| f.rule == "XML-DOCTYPE").unwrap();
-        assert_eq!((f4a.severity, f4a.evidence), (Severity::Error, Evidence::Observed), "H4a total={total}: {f4a:?}");
+        assert_eq!(
+            (f4a.severity, f4a.evidence),
+            if truncated { (Severity::Warning, Evidence::ByConstruction) } else { (Severity::Error, Evidence::ByConstruction) },
+            "H4a total={total}: {f4a:?}"
+        );
 
         let r4b = validate_bytes(&hazard4_doctype_custom_xml_fixture(total - 5));
         assert_eq!(r4b.verdict, if truncated { Verdict::Incomplete } else { Verdict::Fail }, "H4b total={total}: {r4b:?}");
         if truncated {
-            assert!(!r4b.findings.iter().any(|f| f.rule == "XML-DOCTYPE"), "H4b total={total}: {:?}", r4b.findings);
-            assert!(r4b.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "H4b total={total}: {:?}", r4b.coverage_notes);
+            let f4b = r4b.findings.iter().find(|f| f.rule == "XML-DOCTYPE").unwrap();
+            assert_eq!(
+                (f4b.severity, f4b.evidence),
+                (Severity::Warning, Evidence::ByConstruction),
+                "H4b total={total}: unestablished customXml role downgrades through XML_DOCTYPE_UNMEASURED: {f4b:?}"
+            );
         } else {
             let f4b = r4b.findings.iter().find(|f| f.rule == "XML-DOCTYPE").unwrap();
-            assert_eq!((f4b.severity, f4b.evidence), (Severity::Error, Evidence::Observed), "H4b total={total}: {f4b:?}");
+            assert_eq!((f4b.severity, f4b.evidence), (Severity::Error, Evidence::ByConstruction), "H4b total={total}: {f4b:?}");
         }
     }
 }
@@ -1206,12 +1232,12 @@ fn partial_root_never_upgrades_a_visible_main_candidate() {
                 let report = validate_bytes(&stored_zip(&entries));
                 let part = format!("word/{first}");
                 if rule == "XML-DOCTYPE" && position > ENTRY_LIMIT {
-                    assert!(
-                        !report.findings.iter().any(|f| f.rule == rule && f.part.as_deref() == Some(part.as_str())),
-                        "{position}: partial root must withhold XML-DOCTYPE rather than grade: {:?}",
-                        report.findings
+                    let finding = report.findings.iter().find(|f| f.rule == rule && f.part.as_deref() == Some(part.as_str())).unwrap();
+                    assert_eq!(
+                        (finding.severity, finding.evidence),
+                        (Severity::Warning, Evidence::ByConstruction),
+                        "{position}: partial root must downgrade XML-DOCTYPE through XML_DOCTYPE_UNMEASURED rather than upgrade: {finding:?}"
                     );
-                    assert!(report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "{position}: {:?}", report.coverage_notes);
                 } else {
                     let finding = report.findings.iter().find(|f| f.rule == rule && f.part.as_deref() == Some(part.as_str())).unwrap();
                     assert_eq!((finding.severity, finding.evidence), grade, "{position}: {finding:?}");
@@ -1243,7 +1269,7 @@ fn an_unexamined_root_spelling_cannot_establish_unique_main_selection() {
 }
 
 #[test]
-fn custom_xml_doctype_grading_follows_the_rooted_walk_at_the_entry_boundary() {
+fn custom_xml_doctype_grading_follows_the_matrix_target_set_at_the_entry_boundary() {
     for total in [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
         for (dtd, root) in [(r#"<!ENTITY greeting "hello">"#, "Relationships"), (r#"<!ATTLIST Relationships value CDATA "hello">"#, "Relationships")]
         {
@@ -1279,8 +1305,20 @@ fn custom_xml_doctype_grading_follows_the_rooted_walk_at_the_entry_boundary() {
                     let report = validate_bytes(&stored_zip(&entries));
                     let findings: Vec<_> = report.findings.iter().filter(|f| f.rule == "XML-DOCTYPE").collect();
                     assert_eq!(findings.len(), if dtd.starts_with("<!ENTITY") { 2 } else { 1 }, "{total}: {report:?}");
-                    let grade = if on_graph { (Severity::Error, Evidence::Observed) } else { (Severity::Warning, Evidence::ByConstruction) };
-                    assert!(findings.iter().all(|f| (f.severity, f.evidence) == grade), "{total}: {findings:?}");
+                    // Matrix grading: CustomXmlItem/CustomXmlItemRels roles come from the
+                    // unrooted customXml target set, so on-graph and off-graph selections
+                    // grade alike (Error/ByConstruction). Only the entry cap downgrades:
+                    // an unexamined selecting part leaves the item unestablished, and
+                    // incomplete unique-owner discovery downgrades the item's own .rels.
+                    let truncated = total > ENTRY_LIMIT;
+                    let selection_examined = on_graph || !truncated;
+                    let item_grade =
+                        if selection_examined { (Severity::Error, Evidence::ByConstruction) } else { (Severity::Warning, Evidence::ByConstruction) };
+                    let rels_grade = if truncated { (Severity::Warning, Evidence::ByConstruction) } else { item_grade };
+                    for f in &findings {
+                        let expected = if f.part.as_deref() == Some("customXml/_rels/item.xml.rels") { rels_grade } else { item_grade };
+                        assert_eq!((f.severity, f.evidence), expected, "{total}: {f:?}");
+                    }
                 }
             }
         }
@@ -1349,7 +1387,10 @@ fn settings_default_has_the_same_discovery_coverage_as_an_override() {
             let flag = if enabled { "<w:uiCompat97to2003/>" } else { "" };
             entries.insert(position - 1, ("word/compat.settings".into(), format!("<w:settings {NS}>{flag}</w:settings>").into_bytes()));
             let report = validate_bytes(&stored_zip(&entries));
-            assert_eq!(report.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"), enabled && position <= ENTRY_LIMIT, "{report:?}");
+            assert!(
+                !report.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"),
+                "unreachable header must not be bookmark-counted (enabled={enabled}, position={position}): {report:?}"
+            );
             assert_eq!(
                 report.coverage_notes.iter().any(|note| note.contains("settings part discovery was incomplete")),
                 position > ENTRY_LIMIT,
@@ -1389,7 +1430,7 @@ fn unrelated_padding_duplicate_keeps_owned_note_and_comment_checks() {
             let report = validate_bytes(&bytes);
             for rule in ["REF-NOTE", "ID-COMMENT-REF"] {
                 let finding = report.findings.iter().find(|f| f.rule == rule).unwrap_or_else(|| panic!("{rule}: {report:?}"));
-                assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+                assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction));
                 assert!(report.checks_run.contains(&rule), "{rule}: {report:?}");
             }
         }
@@ -1404,8 +1445,16 @@ fn h4_owner_rels_doctype_bytes(dtd: &str) -> Vec<u8> {
 fn h4_assert_outcome(report: &wordcraft_validate::Report, crossed: bool, ctx: &str) {
     if crossed {
         assert_eq!(report.verdict, Verdict::Incomplete, "{ctx}: {report:?}");
-        assert!(!report.findings.iter().any(|f| f.rule == "XML-DOCTYPE"), "{ctx}: must withhold rather than downgrade: {:?}", report.findings);
-        assert!(report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "{ctx}: {:?}", report.coverage_notes);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/_rels/item1.xml.rels"))
+            .unwrap_or_else(|| panic!("{ctx}: missing XML-DOCTYPE: {report:?}"));
+        assert_eq!(
+            (finding.severity, finding.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "{ctx}: crossed boundary must downgrade through XML_DOCTYPE_UNMEASURED: {finding:?}"
+        );
     } else {
         assert_eq!(report.verdict, Verdict::Fail, "{ctx}: {report:?}");
         let finding = report
@@ -1413,14 +1462,15 @@ fn h4_assert_outcome(report: &wordcraft_validate::Report, crossed: bool, ctx: &s
             .iter()
             .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/_rels/item1.xml.rels"))
             .unwrap_or_else(|| panic!("{ctx}: missing XML-DOCTYPE: {report:?}"));
-        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed), "{ctx}: {finding:?}");
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction), "{ctx}: {finding:?}");
     }
 }
 
 /// Round-3 H4 matrix: entity and ATTLIST DOCTYPEs on the custom XML owner's own `.rels` at
-/// N in {19,999; 20,000; 20,001; 20,002} — both when the selecting declaration stays within
-/// the cap (evidence complete -> Error/Observed) and when the declaration or whole selecting
-/// source crosses the boundary (withheld + Incomplete with no grade).
+/// N in {19,999; 20,000; 20,001; 20,002} — Error/ByConstruction while unique-owner discovery
+/// is complete, downgrading through XML_DOCTYPE_UNMEASURED (Warning/ByConstruction,
+/// Incomplete) whenever the entry cap, the selecting declaration, or the whole selecting
+/// source crosses the boundary.
 #[test]
 fn h4_doctype_on_owners_own_rels_boundary_matrix() {
     let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/customXml/item1.xml", "application/xml")]);
@@ -1442,7 +1492,7 @@ fn h4_doctype_on_owners_own_rels_boundary_matrix() {
             ];
             let fillers = n - entries.len();
             push_bin_fillers(&mut entries, fillers);
-            h4_assert_outcome(&validate_bytes(&stored_zip(&entries)), false, &format!("{label} prefix-selected N={n}"));
+            h4_assert_outcome(&validate_bytes(&stored_zip(&entries)), n > ENTRY_LIMIT, &format!("{label} prefix-selected N={n}"));
 
             // 2. Whole-selecting-source-shifts-by-one: document.xml.rels sits at entry N.
             let mut shifted = vec![
@@ -1623,15 +1673,15 @@ fn clause7_base_entries() -> Vec<(String, Vec<u8>)> {
     ]
 }
 
-/// Round-3 Clause 7 matrix: at both N=100 and N=20,001, missing-ID keeps Error/Observed under an
-/// unrelated padding duplicate while the root-duplicate converse (`_rels/.rels` duplicated)
-/// withholds REF-NOTE and ID-COMMENT-REF and marks Incomplete (owner-unresolved).
+/// Round-3 Clause 7 matrix: at both N=100 and N=20,001, missing-ID keeps Error/ByConstruction
+/// under an unrelated padding duplicate while the root-duplicate converse (`_rels/.rels`
+/// duplicated) withholds REF-NOTE and ID-COMMENT-REF and marks Incomplete (owner-unresolved).
 #[test]
 fn clause7_note_and_comment_owner_missing_id_and_root_duplicate_converse() {
     let totals = [100usize, ENTRY_LIMIT + 1];
 
     for total in totals {
-        // Direction 1: missing-ID with unrelated padding duplicate -> keeps Error/Observed.
+        // Direction 1: missing-ID with unrelated padding duplicate -> keeps Error/ByConstruction.
         for reverse in [false, true] {
             let mut entries = clause7_base_entries();
             entries.push(("pad/first.bin".into(), vec![u8::from(reverse)]));
@@ -1643,7 +1693,7 @@ fn clause7_note_and_comment_owner_missing_id_and_root_duplicate_converse() {
             assert_eq!(report.verdict, Verdict::Fail, "missing-ID total={total}, reverse={reverse}: {report:?}");
             for rule in ["REF-NOTE", "ID-COMMENT-REF"] {
                 let finding = report.findings.iter().find(|f| f.rule == rule).unwrap_or_else(|| panic!("{rule} total={total}: {report:?}"));
-                assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed), "{rule} total={total}: {finding:?}");
+                assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction), "{rule} total={total}: {finding:?}");
                 assert!(report.checks_run.contains(&rule), "{rule} total={total}: {report:?}");
             }
         }
@@ -1748,9 +1798,10 @@ fn cr8303_item1_unrelated_suffix_preserves_rel_ref_missing_while_suffix_spelling
 }
 
 /// PR #8303 item 3: pins the three-way DOCTYPE grading contract for an internal-entity generic XML
-/// part — Error/Observed when selected at 20,000, withheld + Incomplete when selecting discovery is
-/// truncated at 20,001, and Warning/ByConstruction with a readable empty selector — and checks that
-/// the rendered observation contract documents all three branches.
+/// part under the DOCTYPE_CELLS matrix — Error/ByConstruction when selected at 20,000, downgraded
+/// through XML_DOCTYPE_UNMEASURED (Warning/ByConstruction) + Incomplete when selecting discovery
+/// is truncated at 20,001, and Warning/ByConstruction with a readable empty selector — and checks
+/// that the rendered observation contract documents the matrix grading and the fallback.
 #[test]
 fn cr8303_item3_doctype_three_way_grading_and_contract_row() {
     let item = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
@@ -1774,17 +1825,18 @@ fn cr8303_item3_doctype_three_way_grading_and_contract_row() {
         ]))
     };
 
-    // 1. Selected at declaration 20,000 -> Error/Observed.
+    // 1. Selected at declaration 20,000 -> Error/ByConstruction (matrix cell).
     let r_selected = run(make_rels(ENTRY_LIMIT - 1, &cx_rel));
     assert_eq!(r_selected.verdict, Verdict::Fail, "{r_selected:?}");
     let f_sel = r_selected.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
-    assert_eq!((f_sel.severity, f_sel.evidence), (Severity::Error, Evidence::Observed));
+    assert_eq!((f_sel.severity, f_sel.evidence), (Severity::Error, Evidence::ByConstruction));
 
-    // 2. Selecting declaration pushed past 20,000 -> withheld + coverage note + Incomplete.
-    let r_withheld = run(make_rels(ENTRY_LIMIT, &cx_rel));
-    assert_eq!(r_withheld.verdict, Verdict::Incomplete, "{r_withheld:?}");
-    assert!(!r_withheld.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")));
-    assert!(r_withheld.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")));
+    // 2. Selecting declaration pushed past 20,000 -> role unestablished, so the matrix
+    // downgrades through XML_DOCTYPE_UNMEASURED (Warning/ByConstruction) + Incomplete.
+    let r_unmeasured = run(make_rels(ENTRY_LIMIT, &cx_rel));
+    assert_eq!(r_unmeasured.verdict, Verdict::Incomplete, "{r_unmeasured:?}");
+    let f_unm = r_unmeasured.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!((f_unm.severity, f_unm.evidence), (Severity::Warning, Evidence::ByConstruction));
 
     // 3. Readable empty selector -> no remaining uncertainty -> Warning/ByConstruction.
     let r_empty = run(common::rels_xml(""));
@@ -1792,11 +1844,11 @@ fn cr8303_item3_doctype_three_way_grading_and_contract_row() {
     let f_warn = r_empty.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
     assert_eq!((f_warn.severity, f_warn.evidence), (Severity::Warning, Evidence::ByConstruction));
 
-    // Rendered contract row includes the withhold-on-uncertainty branch and qualifies Warning.
+    // Rendered contract row documents the matrix grading and the UNMEASURED fallback.
     let md = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/observation-contracts.md")).unwrap();
     let row = md.lines().find(|l| l.starts_with("| lib.rs::check_doctypes |")).expect("check_doctypes row");
-    assert!(row.contains("withhold XML-DOCTYPE"), "{row}");
-    assert!(row.contains("remaining uncertainty cannot affect this declaration form and role"), "{row}");
+    assert!(row.contains("grading resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table"), "{row}");
+    assert!(row.contains("All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence"), "{row}");
 }
 
 /// PR #8303 item 4: when an owner has two loaded case spellings of its `.rels` part that disagree
@@ -2039,15 +2091,23 @@ fn cr8303_item6_simultaneous_body_and_raw_loss_tests_settings_duplicates_indepen
         r_off.coverage_notes
     );
 
-    // 2. Reader retains On -> established On precedence emits BOOKMARK-COUNT.
+    // 2. Reader retains On -> compat is established On (no compat note, as in
+    // case 1's converse), but BOOKMARK-COUNT does not fire: under the merged
+    // reachability-gated story_roles, the header part is targeted by no
+    // relationship and so carries no story role to count bookmarks in.
     let mut mixed_on_retained = base_with_20001_unique(settings_off.clone());
     mixed_on_retained.push(("word/settingx.xml".to_string(), settings_on));
     let bytes_on = common::replace_all(&stored_zip(&mixed_on_retained), b"word/settingx.xml", b"word/settings.xml");
     let r_on = validate_bytes(&bytes_on);
     assert!(
-        r_on.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"),
-        "established On settings must retain BOOKMARK-COUNT precedence: {:?}",
+        !r_on.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"),
+        "unreachable header must not be bookmark-counted even with established On settings: {:?}",
         r_on.findings
+    );
+    assert!(
+        r_on.coverage_notes.iter().any(|n| n.contains("story reachability for word/header1.xml is unknown")),
+        "the story-reachability coverage note must name the unreachable header: {:?}",
+        r_on.coverage_notes
     );
 
     // 3. Mixed loss with ONLY an unrelated padding duplicate preserves established Off.
@@ -2064,12 +2124,13 @@ fn cr8303_item6_simultaneous_body_and_raw_loss_tests_settings_duplicates_indepen
     );
 }
 
-/// PR #8303 item 8: an unreadable reached `.rels` body leaves the DOCTYPE reachability frontier
-/// open (withholding Warning -> Incomplete), while a readable empty `.rels` closes the branch, an
-/// off-graph unreadable `.rels` does not open it, and an observed adverse `customXml` edge retains
-/// `Error / Observed`.
+/// PR #8303 item 8: an unreadable reached `.rels` body leaves the customXml role unestablished,
+/// so the matrix downgrades the DOCTYPE through XML_DOCTYPE_UNMEASURED (Warning/ByConstruction,
+/// verdict Incomplete); a readable empty `.rels` and an off-graph unreadable `.rels` likewise
+/// leave the role unestablished (Warning/ByConstruction), and a selected adverse `customXml`
+/// edge keeps its matrix grade `Error / ByConstruction`.
 #[test]
-fn cr8303_item8_unreadable_reached_rels_opens_doctype_frontier_while_empty_offgraph_and_observed_keep_grades() {
+fn cr8303_item8_unreadable_reached_rels_downgrades_doctype_grade_while_empty_offgraph_and_selected_keep_theirs() {
     let ct = common::content_types_xml(&[], &[("/word/header1.xml", common::CT_HEADER)]);
     let item = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
     let unreadable_rels =
@@ -2077,7 +2138,7 @@ fn cr8303_item8_unreadable_reached_rels_opens_doctype_frontier_while_empty_offgr
             .to_vec();
     let header = format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p/></w:hdr>"#).into_bytes();
 
-    // 1. Reached unreadable `word/_rels/document.xml.rels` -> withhold XML-DOCTYPE + Incomplete.
+    // 1. Reached unreadable `word/_rels/document.xml.rels` -> role unestablished -> downgrade + Incomplete.
     let r_reached = validate_bytes(&stored_zip(&[
         ("[Content_Types].xml".to_string(), ct.clone()),
         ("_rels/.rels".to_string(), common::package_rels_xml()),
@@ -2086,12 +2147,12 @@ fn cr8303_item8_unreadable_reached_rels_opens_doctype_frontier_while_empty_offgr
         ("customXml/item1.xml".to_string(), item.clone()),
     ]));
     assert_eq!(r_reached.verdict, Verdict::Incomplete, "{r_reached:?}");
-    assert!(
-        !r_reached.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")),
-        "unreadable reached .rels must withhold XML-DOCTYPE: {:?}",
-        r_reached.findings
+    let f_reached = r_reached.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!(
+        (f_reached.severity, f_reached.evidence),
+        (Severity::Warning, Evidence::ByConstruction),
+        "unreadable reached .rels must downgrade XML-DOCTYPE through XML_DOCTYPE_UNMEASURED: {f_reached:?}"
     );
-    assert!(r_reached.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "{:?}", r_reached.coverage_notes);
 
     // 2. Readable empty `word/_rels/document.xml.rels` -> closes branch -> Warning/ByConstruction.
     let r_empty = validate_bytes(&stored_zip(&[
@@ -2116,7 +2177,7 @@ fn cr8303_item8_unreadable_reached_rels_opens_doctype_frontier_while_empty_offgr
     let f_offgraph = r_offgraph.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
     assert_eq!((f_offgraph.severity, f_offgraph.evidence), (Severity::Warning, Evidence::ByConstruction));
 
-    // 4. Observed adverse customXml edge retains Error/Observed even when another reached `.rels` is unreadable.
+    // 4. Selected adverse customXml edge keeps Error/ByConstruction even when another reached `.rels` is unreadable.
     let doc_rels = common::rels_xml(&format!(
         r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>
            <Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"/>"#
@@ -2131,7 +2192,7 @@ fn cr8303_item8_unreadable_reached_rels_opens_doctype_frontier_while_empty_offgr
         ("customXml/item1.xml".to_string(), item),
     ]));
     let f_obs = r_observed.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
-    assert_eq!((f_obs.severity, f_obs.evidence), (Severity::Error, Evidence::Observed));
+    assert_eq!((f_obs.severity, f_obs.evidence), (Severity::Error, Evidence::ByConstruction));
 }
 
 /// PR #8303 round-2 item 1 (CodeRabbit 4765717021): native InkML and skipped `w:contentPart`
@@ -2205,19 +2266,20 @@ fn cr8303_r2_item1_candidates_qualify_per_relationships_body_in_both_load_orders
 }
 
 /// PR #8303 round-2 item 2 (CodeRabbit 4765717032): a reached `.rels` body whose parse returns
-/// `incomplete` (e.g., an unresolved-prefix `Relationship`) must leave the DOCTYPE reachability
-/// frontier open (withholding Warning -> Incomplete), while still walking retained edges so proven
-/// adverse roles keep `Error / Observed`; a complete-empty control and a disconnected incomplete
-/// body must keep `Warning / ByConstruction`.
+/// `incomplete` (e.g., an unresolved-prefix `Relationship`) leaves the customXml role
+/// unestablished, so the matrix downgrades the DOCTYPE through XML_DOCTYPE_UNMEASURED
+/// (Warning/ByConstruction), while retained edges still establish proven adverse roles at
+/// `Error / ByConstruction`; a complete-empty control and a disconnected incomplete body keep
+/// `Warning / ByConstruction`.
 #[test]
-fn cr8303_r2_item2_incomplete_reached_rels_opens_doctype_frontier_while_empty_offgraph_and_retained_keep_grades() {
+fn cr8303_r2_item2_incomplete_reached_rels_downgrades_doctype_grade_while_empty_offgraph_and_retained_keep_theirs() {
     let ct = common::content_types_xml(&[], &[("/word/header1.xml", common::CT_HEADER)]);
     let item = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
     let header = format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p/></w:hdr>"#).into_bytes();
     let unresolved_rel = format!(r#"<u:Relationship Id="rU" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#);
     let incomplete_rels = common::rels_xml(&unresolved_rel);
 
-    // 1. Reached incomplete `word/_rels/document.xml.rels` -> withhold XML-DOCTYPE (no Warning downgrade).
+    // 1. Reached incomplete `word/_rels/document.xml.rels` -> role unestablished -> matrix downgrade.
     let r_incomplete = validate_bytes(&stored_zip(&[
         ("[Content_Types].xml".to_string(), ct.clone()),
         ("_rels/.rels".to_string(), common::package_rels_xml()),
@@ -2225,12 +2287,12 @@ fn cr8303_r2_item2_incomplete_reached_rels_opens_doctype_frontier_while_empty_of
         ("word/_rels/document.xml.rels".to_string(), incomplete_rels.clone()),
         ("customXml/item1.xml".to_string(), item.clone()),
     ]));
-    assert!(
-        !r_incomplete.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")),
-        "incomplete reached .rels must withhold XML-DOCTYPE rather than downgrade to Warning: {:?}",
-        r_incomplete.findings
+    let f_incomplete = r_incomplete.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!(
+        (f_incomplete.severity, f_incomplete.evidence),
+        (Severity::Warning, Evidence::ByConstruction),
+        "incomplete reached .rels must downgrade XML-DOCTYPE through XML_DOCTYPE_UNMEASURED: {f_incomplete:?}"
     );
-    assert!(r_incomplete.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "{:?}", r_incomplete.coverage_notes);
 
     // 2. Complete-empty control -> closes frontier -> Warning/ByConstruction.
     let r_empty = validate_bytes(&stored_zip(&[
@@ -2255,7 +2317,7 @@ fn cr8303_r2_item2_incomplete_reached_rels_opens_doctype_frontier_while_empty_of
     let f_offgraph = r_offgraph.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
     assert_eq!((f_offgraph.severity, f_offgraph.evidence), (Severity::Warning, Evidence::ByConstruction));
 
-    // 4. Retained edges from an incomplete reached `.rels` are still walked -> Error/Observed.
+    // 4. Retained edges from an incomplete reached `.rels` still establish the role -> Error/ByConstruction.
     let mixed_doc_rels = common::rels_xml(&format!(r#"{unresolved_rel}<Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"/>"#));
     let header_rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#));
     let r_retained = validate_bytes(&stored_zip(&[
@@ -2268,9 +2330,10 @@ fn cr8303_r2_item2_incomplete_reached_rels_opens_doctype_frontier_while_empty_of
         ("customXml/item1.xml".to_string(), item.clone()),
     ]));
     let f_retained = r_retained.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
-    assert_eq!((f_retained.severity, f_retained.evidence), (Severity::Error, Evidence::Observed));
+    assert_eq!((f_retained.severity, f_retained.evidence), (Severity::Error, Evidence::ByConstruction));
 
-    // 5. ATTLIST default supplying omitted Type/Target on a reached Relationship also opens the frontier.
+    // 5. ATTLIST default supplying omitted Type/Target on a reached Relationship is not applied
+    //    by the parser, so the role stays unestablished and the grade downgrades.
     let attlist_missing_attrs = format!(
         r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship Type CDATA "{R_NS}/customXml" Target CDATA "../customXml/item1.xml">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rD"/></Relationships>"#
     )
@@ -2282,23 +2345,25 @@ fn cr8303_r2_item2_incomplete_reached_rels_opens_doctype_frontier_while_empty_of
         ("word/_rels/document.xml.rels".to_string(), attlist_missing_attrs),
         ("customXml/item1.xml".to_string(), item),
     ]));
-    assert!(
-        !r_attlist.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")),
-        "reached .rels with ATTLIST-defaulted Relationship attrs must withhold XML-DOCTYPE: {:?}",
-        r_attlist.findings
+    let f_attlist = r_attlist.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!(
+        (f_attlist.severity, f_attlist.evidence),
+        (Severity::Warning, Evidence::ByConstruction),
+        "reached .rels with ATTLIST-defaulted Relationship attrs must downgrade XML-DOCTYPE through XML_DOCTYPE_UNMEASURED: {f_attlist:?}"
     );
-    assert!(r_attlist.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "{:?}", r_attlist.coverage_notes);
 }
 
 /// PR #8303 fix round 5 (Astra THIRD-PREDICATE disposition):
 /// - Fixture 122 shape (`<!ATTLIST Relationship TargetMode CDATA "External">` / `'External'` with
 ///   XML whitespace) keeps the exemption and preserves `Warning / ByConstruction`.
-/// - Padded NMTOKEN `Target` on a reached non-empty `<Relationships>` withholds `XML-DOCTYPE` on
-///   `word/item.xml`, while the explicit unpadded control keeps `Error / Observed`.
+/// - Padded NMTOKEN `Target` on a reached non-empty `<Relationships>` leaves the role
+///   unestablished and downgrades `XML-DOCTYPE` on `word/item.xml` to `Warning / ByConstruction`,
+///   while the explicit unpadded control keeps `Error / ByConstruction`.
 /// - The valid empty `<Relationships/>` container control with an unevaluated ATTLIST has no
 ///   depth-1 `Relationship` destination to lose and preserves `Warning / ByConstruction`.
 /// - Non-`"External"` defaults, `#FIXED`, external DTD identifiers, additional declaration kinds,
-///   and exhausted classification budgets get no exemption and withhold `XML-DOCTYPE`.
+///   and exhausted classification budgets get no exemption; the unselected item still grades
+///   `Warning / ByConstruction` through the matrix fallback.
 #[test]
 fn cr8303_r2_item2_third_predicate_nmtoken_exemption_and_controls() {
     let ct = common::content_types_xml(&[], &[("/word/item.xml", "application/xml")]);
@@ -2340,27 +2405,28 @@ fn cr8303_r2_item2_third_predicate_nmtoken_exemption_and_controls() {
         assert_eq!((item_finding.severity, item_finding.evidence), (Severity::Warning, Evidence::ByConstruction), "{label}: {item_finding:?}");
     }
 
-    // 2. Deciding regression: padded NMTOKEN Target withholds XML-DOCTYPE on word/item.xml;
-    //    unpadded explicit Target keeps Error/Observed.
+    // 2. Deciding regression: padded NMTOKEN Target leaves word/item.xml unestablished, so its
+    //    XML-DOCTYPE downgrades to Warning/ByConstruction; unpadded explicit Target keeps
+    //    Error/ByConstruction.
     let nmtoken_dtd = r#"<!DOCTYPE Relationships [<!ATTLIST Relationship Target NMTOKEN #IMPLIED>]>"#;
     let padded_rel = format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="  item.xml  "/>"#);
     let unpadded_rel = format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="item.xml"/>"#);
 
     let r_padded = run_pkg(rels_with_dtd(nmtoken_dtd, &padded_rel));
-    assert!(
-        !r_padded.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/item.xml")),
-        "padded NMTOKEN target must withhold XML-DOCTYPE on word/item.xml: {:?}",
-        r_padded.findings
-    );
-    assert!(r_padded.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains("word/item.xml")), "{:?}", r_padded.coverage_notes);
+    let f_padded = r_padded
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/item.xml"))
+        .unwrap_or_else(|| panic!("padded NMTOKEN target must downgrade XML-DOCTYPE on word/item.xml: {r_padded:?}"));
+    assert_eq!((f_padded.severity, f_padded.evidence), (Severity::Warning, Evidence::ByConstruction), "{f_padded:?}");
 
     let r_unpadded = run_pkg(rels_with_dtd(nmtoken_dtd, &unpadded_rel));
     let f_unpadded = r_unpadded
         .findings
         .iter()
         .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/item.xml"))
-        .unwrap_or_else(|| panic!("unpadded NMTOKEN control must keep Error/Observed: {r_unpadded:?}"));
-    assert_eq!((f_unpadded.severity, f_unpadded.evidence), (Severity::Error, Evidence::Observed), "{f_unpadded:?}");
+        .unwrap_or_else(|| panic!("unpadded NMTOKEN control must keep Error/ByConstruction: {r_unpadded:?}"));
+    assert_eq!((f_unpadded.severity, f_unpadded.evidence), (Severity::Error, Evidence::ByConstruction), "{f_unpadded:?}");
 
     // 3. Empty-container control: valid empty <Relationships/> with unevaluated ATTLIST has no
     //    depth-1 Relationship destination to lose -> keeps Warning/ByConstruction.
@@ -2402,25 +2468,30 @@ fn cr8303_r2_item2_third_predicate_nmtoken_exemption_and_controls() {
 
     for (label, dtd) in non_exempt_cases {
         let report = run_pkg(rels_with_dtd(&dtd, &ext_rel));
-        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: expected Incomplete: {report:?}");
-        assert!(
-            !report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/item.xml")),
-            "{label}: non-exempt DTD must withhold XML-DOCTYPE on word/item.xml: {:?}",
-            report.findings
-        );
-        assert!(
-            report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains("word/item.xml")),
-            "{label}: {:?}",
-            report.coverage_notes
+        // The verdict follows the rels part own matrix grade: the external SYSTEM
+        // identifier form is measured adverse for a package rels part (Error -> Fail);
+        // every other non-exempt form stays unmeasured (Warning) and the unexamined
+        // declarations keep the verdict Incomplete.
+        let expected_verdict = if label == "external-system-dtd" { Verdict::Fail } else { Verdict::Incomplete };
+        assert_eq!(report.verdict, expected_verdict, "{label}: {report:?}");
+        let f = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/item.xml"))
+            .unwrap_or_else(|| panic!("{label}: non-exempt DTD must still grade XML-DOCTYPE on word/item.xml: {report:?}"));
+        assert_eq!(
+            (f.severity, f.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "{label}: unselected item downgrades through XML_DOCTYPE_UNMEASURED: {f:?}"
         );
     }
 }
 
 /// PR #8303 review 6210005610 finding 1: a mixed- or upper-case `.rels` part for a reachable
 /// `customXml` owner containing an `InternalEntity` (or `InternalAttlist`) DOCTYPE must grade
-/// `Error / Observed`, never `Warning / ByConstruction`.
+/// `Error / ByConstruction` under the DOCTYPE_CELLS matrix, never `Warning / ByConstruction`.
 #[test]
-fn cr8303_r3_finding1_mixed_case_custom_xml_owner_rels_doctype_grades_error_observed() {
+fn cr8303_r3_finding1_mixed_case_custom_xml_owner_rels_doctype_grades_error_by_construction() {
     let ct = common::content_types_xml(&[], &[("/customXml/Item1.xml", "application/xml")]);
     let doc_rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/Item1.xml"/>"#));
     let rels_cases = [
@@ -2449,8 +2520,8 @@ fn cr8303_r3_finding1_mixed_case_custom_xml_owner_rels_doctype_grades_error_obse
             .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE on {rels_name}: {reached:?}"));
         assert_eq!(
             (f_reached.severity, f_reached.evidence),
-            (Severity::Error, Evidence::Observed),
-            "{label}: mixed-case customXml owner .rels must grade Error/Observed: {f_reached:?}"
+            (Severity::Error, Evidence::ByConstruction),
+            "{label}: mixed-case customXml owner .rels must grade Error/ByConstruction: {f_reached:?}"
         );
 
         let unreached = validate_bytes(&stored_zip(&[
@@ -2475,12 +2546,12 @@ fn cr8303_r3_finding1_mixed_case_custom_xml_owner_rels_doctype_grades_error_obse
 }
 
 /// PR #8303 review 6210005610 finding 2: when both `_rels/.rels` and `_RELS/.RELS` are present in
-/// the examined prefix, `observed_main` is `None` while both bodies are walked (`reachable_truncated`
-/// is `false`). A main-typed part (or its `.rels`) carrying an `InternalEntity` DOCTYPE must be
-/// withheld (`Incomplete` coverage note, no `XML-DOCTYPE` finding) rather than downgraded to
-/// `Warning / ByConstruction`, while an unreached non-main XML part keeps `Warning / ByConstruction`.
+/// the examined prefix, main selection is unestablished while both bodies are walked. Under the
+/// DOCTYPE_CELLS matrix a main-typed part (or its `.rels`) carrying an `InternalEntity` DOCTYPE
+/// then downgrades through XML_DOCTYPE_UNMEASURED to `Warning / ByConstruction`, the same grade
+/// an unreached non-main XML part keeps.
 #[test]
-fn cr8303_r3_finding2_duplicate_root_variants_in_prefix_withhold_main_typed_doctype() {
+fn cr8303_r3_finding2_duplicate_root_variants_in_prefix_downgrade_main_typed_doctype() {
     let ct = common::content_types_xml(&[], &[]);
     let doc_with_doctype = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><!DOCTYPE w:document [<!ENTITY greeting "hello">]><w:document {NS}><w:body><w:p/></w:body></w:document>"#
@@ -2508,15 +2579,15 @@ fn cr8303_r3_finding2_duplicate_root_variants_in_prefix_withhold_main_typed_doct
         ]));
 
         for part in ["word/document.xml", "word/_rels/document.xml.rels"] {
-            assert!(
-                !report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part)),
-                "{label}: duplicate root variants must withhold XML-DOCTYPE on {part} instead of downgrading to Warning: {:?}",
-                report.findings
-            );
-            assert!(
-                report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(part)),
-                "{label}: expected XML-DOCTYPE withholding coverage note for {part}: {:?}",
-                report.coverage_notes
+            let finding = report
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
+                .unwrap_or_else(|| panic!("{label}: expected downgraded XML-DOCTYPE on {part}: {report:?}"));
+            assert_eq!(
+                (finding.severity, finding.evidence),
+                (Severity::Warning, Evidence::ByConstruction),
+                "{label}: duplicate root variants leave main selection unestablished, so {part} downgrades through XML_DOCTYPE_UNMEASURED: {finding:?}"
             );
         }
 
@@ -2533,7 +2604,7 @@ fn cr8303_r3_finding2_duplicate_root_variants_in_prefix_withhold_main_typed_doct
         );
     }
 
-    // Single-root control: without duplicate root variants, word/document.xml and its .rels still grade Error/Observed.
+    // Single-root control: without duplicate root variants, word/document.xml and its .rels still grade Error/ByConstruction.
     let single = validate_bytes(&stored_zip(&[
         ("[Content_Types].xml".to_string(), ct),
         ("_rels/.rels".to_string(), valid_root),
@@ -2546,19 +2617,18 @@ fn cr8303_r3_finding2_duplicate_root_variants_in_prefix_withhold_main_typed_doct
             .iter()
             .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
             .unwrap_or_else(|| panic!("single-root control: expected XML-DOCTYPE on {part}: {single:?}"));
-        assert_eq!((f_single.severity, f_single.evidence), (Severity::Error, Evidence::Observed), "{part}: {f_single:?}");
+        assert_eq!((f_single.severity, f_single.evidence), (Severity::Error, Evidence::ByConstruction), "{part}: {f_single:?}");
     }
 }
 
-/// PR #8303 round-2 review (Astra finding 2): when every duplicate `_rels/.rels` case variant is
-/// fully examined and no root evidence is missing, duplicate-root DOCTYPE withholding is scoped to
-/// candidate targets named as internal `officeDocument` targets by at least one examined root
-/// variant (and their `.rels` sidecars). A main-typed part absent from every root's targets
-/// (`word/secondary.xml`) and its `.rels` must retain `Warning / ByConstruction` without
-/// withholding coverage notes, whereas genuinely evidence-missing roots (reader-collapsed duplicate,
-/// malformed/edge-incomplete or truncated root variant) keep type-wide withholding.
+/// PR #8303 round-2 review (Astra finding 2): when duplicate `_rels/.rels` case variants leave
+/// main selection unestablished, the DOCTYPE_CELLS matrix downgrades every main-typed part and
+/// its `.rels` sidecar through XML_DOCTYPE_UNMEASURED (`Warning / ByConstruction`) — candidates
+/// named by an examined root variant, main-typed parts absent from every root's targets
+/// (`word/secondary.xml`), and parts under genuinely evidence-missing roots (reader-collapsed
+/// duplicate, malformed/edge-incomplete or truncated root variant) alike.
 #[test]
-fn cr8303_r4_finding2_complete_duplicate_roots_scope_doctype_withholding_to_candidates() {
+fn cr8303_r4_finding2_complete_duplicate_roots_downgrade_all_main_typed_doctypes() {
     let ct = common::content_types_xml(&[], &[("/word/secondary.xml", common::CT_MAIN), ("/word/alt.xml", common::CT_MAIN)]);
     let doc_rels_with_entity =
         br#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ENTITY greeting "hello">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#
@@ -2573,9 +2643,9 @@ fn cr8303_r4_finding2_complete_duplicate_roots_scope_doctype_withholding_to_cand
     ];
 
     // 1. Astra's counterexample: both `_rels/.rels` case variants fully examined and both target
-    //    `word/document.xml`; `word/secondary.xml` (main-typed) and `word/_rels/secondary.xml.rels`
-    //    retain Warning/ByConstruction with no withholding coverage notes, while candidate
-    //    `word/document.xml` and `word/_rels/document.xml.rels` still withhold.
+    //    `word/document.xml`; candidate `word/document.xml`, non-candidate `word/secondary.xml`
+    //    (both main-typed), and their `.rels` sidecars all downgrade to Warning/ByConstruction
+    //    with no per-part coverage notes.
     for (form_label, dtd) in doctype_forms {
         let xml_with_dtd =
             format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{dtd}<w:document {NS}><w:body><w:p/></w:body></w:document>"#)
@@ -2590,16 +2660,21 @@ fn cr8303_r4_finding2_complete_duplicate_roots_scope_doctype_withholding_to_cand
             ("word/_rels/secondary.xml.rels".to_string(), doc_rels_with_entity.clone()),
         ]));
 
-        // Candidate target and its .rels still withhold.
+        // Candidate target and its .rels downgrade like everything else.
         for candidate in ["word/document.xml", "word/_rels/document.xml.rels"] {
-            assert!(
-                !report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(candidate)),
-                "{form_label}: candidate {candidate} must still withhold XML-DOCTYPE: {:?}",
-                report.findings
+            let finding = report
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(candidate))
+                .unwrap_or_else(|| panic!("{form_label}: expected downgraded XML-DOCTYPE on candidate {candidate}: {report:?}"));
+            assert_eq!(
+                (finding.severity, finding.evidence),
+                (Severity::Warning, Evidence::ByConstruction),
+                "{form_label}: candidate {candidate} must downgrade through XML_DOCTYPE_UNMEASURED: {finding:?}"
             );
             assert!(
-                report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(candidate)),
-                "{form_label}: expected XML-DOCTYPE withholding note for candidate {candidate}: {:?}",
+                !report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(candidate)),
+                "{form_label}: candidate {candidate} must not emit a per-part XML-DOCTYPE note: {:?}",
                 report.coverage_notes
             );
         }
@@ -2643,14 +2718,19 @@ fn cr8303_r4_finding2_complete_duplicate_roots_scope_doctype_withholding_to_cand
         ("word/_rels/secondary.xml.rels".to_string(), doc_rels_with_entity.clone()),
     ]));
     for candidate in ["word/document.xml", "word/_rels/document.xml.rels", "word/alt.xml", "word/_rels/alt.xml.rels"] {
-        assert!(
-            !union_report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(candidate)),
-            "union: candidate {candidate} must withhold: {:?}",
-            union_report.findings
+        let finding = union_report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(candidate))
+            .unwrap_or_else(|| panic!("union: expected downgraded XML-DOCTYPE on candidate {candidate}: {union_report:?}"));
+        assert_eq!(
+            (finding.severity, finding.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "union: candidate {candidate} must downgrade through XML_DOCTYPE_UNMEASURED: {finding:?}"
         );
         assert!(
-            union_report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(candidate)),
-            "union: expected withholding note for {candidate}: {:?}",
+            !union_report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(candidate)),
+            "union: candidate {candidate} must not emit a per-part XML-DOCTYPE note: {:?}",
             union_report.coverage_notes
         );
     }
@@ -2668,8 +2748,8 @@ fn cr8303_r4_finding2_complete_duplicate_roots_scope_doctype_withholding_to_cand
         );
     }
 
-    // 3. Evidence-missing controls: type-wide withholding is retained even for `word/secondary.xml`
-    //    carrying ExternalOnly (which does not consult `reachable_truncated`) and its `.rels`.
+    // 3. Evidence-missing controls: the downgrade is type-wide, covering `word/secondary.xml`
+    //    carrying ExternalOnly and its `.rels` as well.
     let external_doc = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><!DOCTYPE w:document SYSTEM "http://example.invalid/doc.dtd"><w:document {NS}><w:body><w:p/></w:body></w:document>"#
     )
@@ -2690,15 +2770,15 @@ fn cr8303_r4_finding2_complete_duplicate_roots_scope_doctype_withholding_to_cand
     );
     let collapsed = validate_bytes(&collapsed_zip);
     for part in ["word/secondary.xml", "word/_rels/secondary.xml.rels"] {
-        assert!(
-            !collapsed.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part)),
-            "collapsed root must withhold {part} type-wide: {:?}",
-            collapsed.findings
-        );
-        assert!(
-            collapsed.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(part)),
-            "collapsed root must emit withholding note for {part}: {:?}",
-            collapsed.coverage_notes
+        let finding = collapsed
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
+            .unwrap_or_else(|| panic!("collapsed root must downgrade {part} type-wide: {collapsed:?}"));
+        assert_eq!(
+            (finding.severity, finding.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "collapsed root: {part} must downgrade through XML_DOCTYPE_UNMEASURED: {finding:?}"
         );
     }
 
@@ -2713,15 +2793,15 @@ fn cr8303_r4_finding2_complete_duplicate_roots_scope_doctype_withholding_to_cand
         ("word/_rels/secondary.xml.rels".to_string(), doc_rels_with_entity.clone()),
     ]));
     for part in ["word/secondary.xml", "word/_rels/secondary.xml.rels"] {
-        assert!(
-            !malformed_dup.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part)),
-            "malformed second root variant must withhold {part} type-wide: {:?}",
-            malformed_dup.findings
-        );
-        assert!(
-            malformed_dup.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(part)),
-            "malformed second root variant must emit withholding note for {part}: {:?}",
-            malformed_dup.coverage_notes
+        let finding = malformed_dup
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
+            .unwrap_or_else(|| panic!("malformed second root variant must downgrade {part} type-wide: {malformed_dup:?}"));
+        assert_eq!(
+            (finding.severity, finding.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "malformed second root variant: {part} must downgrade through XML_DOCTYPE_UNMEASURED: {finding:?}"
         );
     }
 
@@ -2740,15 +2820,15 @@ fn cr8303_r4_finding2_complete_duplicate_roots_scope_doctype_withholding_to_cand
         ("word/_rels/secondary.xml.rels".to_string(), doc_rels_with_entity),
     ]));
     for part in ["word/secondary.xml", "word/_rels/secondary.xml.rels"] {
-        assert!(
-            !truncated_dup.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part)),
-            "truncated second root variant must withhold {part} type-wide: {:?}",
-            truncated_dup.findings
-        );
-        assert!(
-            truncated_dup.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(part)),
-            "truncated second root variant must emit withholding note for {part}: {:?}",
-            truncated_dup.coverage_notes
+        let finding = truncated_dup
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
+            .unwrap_or_else(|| panic!("truncated second root variant must downgrade {part} type-wide: {truncated_dup:?}"));
+        assert_eq!(
+            (finding.severity, finding.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "truncated second root variant: {part} must downgrade through XML_DOCTYPE_UNMEASURED: {finding:?}"
         );
     }
 }
@@ -2761,7 +2841,7 @@ fn cr8303_r4_finding2_complete_duplicate_roots_scope_doctype_withholding_to_cand
 /// and `word/alt.xml`) keep candidate-scoped withholding. An exact-name duplicate alongside the
 /// slash variants really can hide a body and must retain type-wide withholding.
 #[test]
-fn cr8303_r5_finding1_complete_slash_variant_roots_scope_doctype_withholding_to_candidates() {
+fn cr8303_r5_finding1_complete_slash_variant_roots_downgrade_main_typed_doctypes() {
     let ct = common::content_types_xml(
         &[("bin", "application/octet-stream")],
         &[("/word/alt.xml", common::CT_MAIN), ("/word/secondary.xml", common::CT_MAIN)],
@@ -2803,15 +2883,20 @@ fn cr8303_r5_finding1_complete_slash_variant_roots_scope_doctype_withholding_to_
             report.coverage_notes
         );
     };
-    let assert_withheld = |report: &wordcraft_validate::Report, label: &str, part: &str| {
-        assert!(
-            !report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part)),
-            "{label}: {part} must withhold XML-DOCTYPE: {:?}",
-            report.findings
+    let assert_downgrades = |report: &wordcraft_validate::Report, label: &str, part: &str| {
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
+            .unwrap_or_else(|| panic!("{label}: expected downgraded XML-DOCTYPE on {part}: {report:?}"));
+        assert_eq!(
+            (finding.severity, finding.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "{label}: {part} must downgrade through XML_DOCTYPE_UNMEASURED: {finding:?}"
         );
         assert!(
-            report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(part)),
-            "{label}: expected XML-DOCTYPE withholding note for {part}: {:?}",
+            !report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(part)),
+            "{label}: unexpected per-part XML-DOCTYPE note for {part}: {:?}",
             report.coverage_notes
         );
     };
@@ -2837,13 +2922,13 @@ fn cr8303_r5_finding1_complete_slash_variant_roots_scope_doctype_withholding_to_
         );
         let report = validate_bytes(&zip_bytes);
 
-        // Candidates withhold all three ordinary forms; candidate `.rels` withholds only entity, warns ATTLIST/external.
+        // Candidates downgrade in all three ordinary forms, as do candidate `.rels`.
         for cand in ["word/document.xml", "word/alt.xml"] {
-            assert_withheld(&report, ord_label, cand);
+            assert_downgrades(&report, ord_label, cand);
         }
         for cand_rels in ["word/_rels/document.xml.rels", "word/_rels/alt.xml.rels"] {
             if candidate_rels_withheld {
-                assert_withheld(&report, rels_label, cand_rels);
+                assert_downgrades(&report, rels_label, cand_rels);
             } else {
                 assert_warns(&report, rels_label, cand_rels);
             }
@@ -2876,7 +2961,7 @@ fn cr8303_r5_finding1_complete_slash_variant_roots_scope_doctype_withholding_to_
         let report = validate_bytes(&zip_bytes);
 
         for cand in ["word/document.xml", "word/alt.xml"] {
-            assert_withheld(&report, &format!("capped-unique/{ord_label}"), cand);
+            assert_downgrades(&report, &format!("capped-unique/{ord_label}"), cand);
         }
         assert_warns(&report, &format!("capped-unique/{ord_label}"), "word/secondary.xml");
         assert_warns(&report, &format!("capped-unique/{ord_label}"), "word/_rels/secondary.xml.rels");
@@ -2905,7 +2990,7 @@ fn cr8303_r5_finding1_complete_slash_variant_roots_scope_doctype_withholding_to_
         let report = validate_bytes(&zip_bytes);
 
         for cand in ["word/document.xml", "word/alt.xml"] {
-            assert_withheld(&report, "capped-loaded-slash", cand);
+            assert_downgrades(&report, "capped-loaded-slash", cand);
         }
         assert_warns(&report, "capped-loaded-slash", "word/secondary.xml");
         assert_warns(&report, "capped-loaded-slash", "word/_rels/secondary.xml.rels");
@@ -2938,11 +3023,11 @@ fn cr8303_r5_finding1_complete_slash_variant_roots_scope_doctype_withholding_to_
                 dup_target,
             );
             let report = validate_bytes(&zip_bytes);
-            assert_withheld(&report, &format!("{ctrl_label}/{ord_label}"), "word/secondary.xml");
+            assert_downgrades(&report, &format!("{ctrl_label}/{ord_label}"), "word/secondary.xml");
             if rels_label == "rels-ExternalOnly" {
                 assert_warns(&report, &format!("{ctrl_label}/{rels_label}"), "word/_rels/secondary.xml.rels");
             } else {
-                assert_withheld(&report, &format!("{ctrl_label}/{rels_label}"), "word/_rels/secondary.xml.rels");
+                assert_downgrades(&report, &format!("{ctrl_label}/{rels_label}"), "word/_rels/secondary.xml.rels");
             }
         }
     }
@@ -2966,8 +3051,8 @@ fn cr8303_r5_finding1_complete_slash_variant_roots_scope_doctype_withholding_to_
         let zip_bytes =
             common::replace_all(&common::replace_all(&stored_zip(&entries), b"X_rels/.rels", b"/_rels/.rels"), b"_rels/.xels", b"_rels/.rels");
         let report = validate_bytes(&zip_bytes);
-        assert_withheld(&report, "capped-exact-dup-suffix", "word/secondary.xml");
-        assert_withheld(&report, "capped-exact-dup-suffix", "word/_rels/secondary.xml.rels");
+        assert_downgrades(&report, "capped-exact-dup-suffix", "word/secondary.xml");
+        assert_downgrades(&report, "capped-exact-dup-suffix", "word/_rels/secondary.xml.rels");
     }
 }
 
@@ -2977,7 +3062,7 @@ fn cr8303_r5_finding1_complete_slash_variant_roots_scope_doctype_withholding_to_
 /// `word/alt.xml` must not enter `duplicate_root_main_candidates` and must warn across all three
 /// ordinary DOCTYPE forms plus its sidecar's internal-entity form. Explicit `TargetMode="Internal"`
 /// (and prefixed `<r:Relationship>`, which does not match `<!ATTLIST Relationship ...>`) remain
-/// candidates and withhold; explicit `TargetMode="External"` warns; unrelated `word/secondary.xml`
+/// candidates and downgrade through XML_DOCTYPE_UNMEASURED; explicit `TargetMode="External"` warns; unrelated `word/secondary.xml`
 /// keeps warning throughout.
 #[test]
 fn cr8303_r5_finding2_dtd_defaulted_external_relationship_not_main_candidate() {
@@ -3021,15 +3106,20 @@ fn cr8303_r5_finding2_dtd_defaulted_external_relationship_not_main_candidate() {
             report.coverage_notes
         );
     };
-    let assert_withheld = |report: &wordcraft_validate::Report, label: &str, part: &str| {
-        assert!(
-            !report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part)),
-            "{label}: {part} must withhold XML-DOCTYPE: {:?}",
-            report.findings
+    let assert_downgrades = |report: &wordcraft_validate::Report, label: &str, part: &str| {
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
+            .unwrap_or_else(|| panic!("{label}: expected downgraded XML-DOCTYPE on {part}: {report:?}"));
+        assert_eq!(
+            (finding.severity, finding.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "{label}: {part} must downgrade through XML_DOCTYPE_UNMEASURED: {finding:?}"
         );
         assert!(
-            report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(part)),
-            "{label}: expected XML-DOCTYPE withholding note for {part}: {:?}",
+            !report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(part)),
+            "{label}: unexpected per-part XML-DOCTYPE note for {part}: {:?}",
             report.coverage_notes
         );
     };
@@ -3064,8 +3154,8 @@ fn cr8303_r5_finding2_dtd_defaulted_external_relationship_not_main_candidate() {
         for (ord_label, ord_dtd) in ordinary_forms {
             let label = format!("{dtd_label}/{ord_label}");
             let report = run(second_root.clone(), ord_dtd);
-            assert_withheld(&report, &label, "word/document.xml");
-            assert_withheld(&report, &label, "word/_rels/document.xml.rels");
+            assert_downgrades(&report, &label, "word/document.xml");
+            assert_downgrades(&report, &label, "word/_rels/document.xml.rels");
             assert_warns(&report, &label, "word/alt.xml");
             assert_warns(&report, &label, "word/_rels/alt.xml.rels");
             assert_warns(&report, &label, "word/secondary.xml");
@@ -3078,8 +3168,8 @@ fn cr8303_r5_finding2_dtd_defaulted_external_relationship_not_main_candidate() {
     for (ord_label, ord_dtd) in ordinary_forms {
         let label = format!("explicit-external/{ord_label}");
         let report = run(explicit_ext_root.clone(), ord_dtd);
-        assert_withheld(&report, &label, "word/document.xml");
-        assert_withheld(&report, &label, "word/_rels/document.xml.rels");
+        assert_downgrades(&report, &label, "word/document.xml");
+        assert_downgrades(&report, &label, "word/_rels/document.xml.rels");
         assert_warns(&report, &label, "word/alt.xml");
         assert_warns(&report, &label, "word/_rels/alt.xml.rels");
         assert_warns(&report, &label, "word/secondary.xml");
@@ -3090,10 +3180,10 @@ fn cr8303_r5_finding2_dtd_defaulted_external_relationship_not_main_candidate() {
     for (ord_label, ord_dtd) in ordinary_forms {
         let label = format!("explicit-internal/{ord_label}");
         let report = run(explicit_int_root.clone(), ord_dtd);
-        assert_withheld(&report, &label, "word/document.xml");
-        assert_withheld(&report, &label, "word/_rels/document.xml.rels");
-        assert_withheld(&report, &label, "word/alt.xml");
-        assert_withheld(&report, &label, "word/_rels/alt.xml.rels");
+        assert_downgrades(&report, &label, "word/document.xml");
+        assert_downgrades(&report, &label, "word/_rels/document.xml.rels");
+        assert_downgrades(&report, &label, "word/alt.xml");
+        assert_downgrades(&report, &label, "word/_rels/alt.xml.rels");
         assert_warns(&report, &label, "word/secondary.xml");
         assert_warns(&report, &label, "word/_rels/secondary.xml.rels");
     }
@@ -3104,9 +3194,9 @@ fn cr8303_r5_finding2_dtd_defaulted_external_relationship_not_main_candidate() {
     for (ord_label, ord_dtd) in ordinary_forms {
         let label = format!("prefixed-relationship/{ord_label}");
         let report = run(prefixed_root.clone(), ord_dtd);
-        assert_withheld(&report, &label, "word/document.xml");
-        assert_withheld(&report, &label, "word/alt.xml");
-        assert_withheld(&report, &label, "word/_rels/alt.xml.rels");
+        assert_downgrades(&report, &label, "word/document.xml");
+        assert_downgrades(&report, &label, "word/alt.xml");
+        assert_downgrades(&report, &label, "word/_rels/alt.xml.rels");
         assert_warns(&report, &label, "word/secondary.xml");
         assert_warns(&report, &label, "word/_rels/secondary.xml.rels");
     }
