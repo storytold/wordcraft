@@ -195,7 +195,9 @@ fn paste_special_dialog_keeps_the_clipboard_ownership_result() {
 #[test]
 fn paste_special_dialog_keeps_the_wordcraft_fragment() {
     let a = WordApp::new(Session::new(wordcraft_doc::Document::from_text("")), crate::Services::default());
-    let fragment = r#"{"format":"wordcraft-fragment","version":1}"#;
+    // A fragment this window can read: it decodes, has content, and its text is the clipboard's.
+    let fragment = wordcraft_engine::cmd::native_clip::encode(&wordcraft_doc::Document::from_text("Bold"), "Bold", false).expect("the fragment fits");
+    let fragment = fragment.as_str();
     let form = super::paste_special::PasteSpecialForm::read(&a, &json!({"text": "Bold", "wordcraft": fragment, "privateClipboard": false}));
     let form = serde_json::to_value(&form).unwrap();
     assert_eq!(form["formats"].get(0), Some(&json!("formatted")));
