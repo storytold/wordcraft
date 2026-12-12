@@ -1,3 +1,5 @@
+use wordcraft_doc::para::Anchor;
+
 use super::boxes::{BoxInput, Joint, box_rules, layout_box};
 use super::ctx::{Ctx, with_pin};
 use super::floats::{EarlyFloats, WrapArea};
@@ -616,25 +618,26 @@ pub(crate) fn foot_top_for(ctx: &mut Ctx, sect: &SectionProps, footer: Option<u3
         with_pin(ctx, id, sect, 1, None, |ctx| layout_box(ctx, BoxInput::other(StoryRef::Part(id), &blocks, sect.text_width(), 0, None)));
     ctx.track_totals = track;
     let top = sect.page_h - sect.footer - laid.height;
-    // Flow-table strokes extend above their cell boxes. Floating decorations keep their wrap rules.
-    let flow_cells: Vec<_> = laid
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Placed::Cell { rect, table, story: own, .. }
-                if *own == StoryRef::Part(id)
-                    && table.0.len() == 1
-                    && table
-                        .0
-                        .first()
-                        .and_then(|i| blocks.get(*i as usize))
-                        .is_some_and(|b| matches!(&**b, Block::Table(t) if t.props.float.is_none())) =>
-            {
-                Some(rect)
+    let mut body_limit = top;
+    let mut flow_cells = Vec::new();
+    for item in &laid.items {
+        let Placed::Cell { rect, table, story: own, .. } = item else { continue };
+        let [block] = table.0.as_slice() else { continue };
+        if *own != StoryRef::Part(id) {
+            continue;
+        }
+        let Some(Block::Table(table)) = blocks.get(*block as usize).map(|b| &**b) else { continue };
+        match table.props.float {
+            None => flow_cells.push(rect),
+            // Word footer title blocks can use bottom alignment with the default text anchor.
+            // Keep the body above the table's top-from-text clearance (#8275).
+            Some(float) if float.v_rel == Anchor::Paragraph && float.v_align == Some(FloatAlign::End) => {
+                body_limit = body_limit.min(top + rect.y - float.dist_from_text()[1]);
             }
-            _ => None,
-        })
-        .collect();
+            _ => {}
+        }
+    }
+    // Flow-table strokes extend above their cell boxes.
     laid.items
         .iter()
         .filter_map(|item| match item {
@@ -647,7 +650,7 @@ pub(crate) fn foot_top_for(ctx: &mut Ctx, sect: &SectionProps, footer: Option<u3
             }
             _ => None,
         })
-        .fold(top, f32::min)
+        .fold(body_limit, f32::min)
 }
 
 /// Where a box of laid-out items sits on its page, for floating objects positioned relative to

@@ -19062,6 +19062,55 @@ fn footer_absolute_height() {
 }
 
 #[test]
+fn bottom_aligned_footer_table_reserves_body_space() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, FloatAlign};
+    use wordcraft_doc::props::LineSpacing;
+
+    let mut doc = absolute_footer("Title block", 85.15);
+    doc.last_section.margin_bottom = 21.25;
+    doc.last_section.footer = 7.35;
+    let id = doc.last_section.footers.default.unwrap();
+    let blocks = &mut doc.parts.get_mut(&id).unwrap().blocks;
+    blocks.remove(2);
+    blocks.remove(0);
+    let Block::Table(table) = Arc::make_mut(&mut blocks[0]) else { panic!("table") };
+    // An omitted vertAnchor imports as Paragraph.
+    let float = table.props.float.as_mut().unwrap();
+    float.v_rel = Anchor::Paragraph;
+    float.v_align = Some(FloatAlign::End);
+    float.dist[1] = 14.2;
+    doc.body = (0..33)
+        .map(|_| {
+            let mut p = wordcraft_doc::Paragraph::with_text("Engineering report body.", Default::default());
+            p.props =
+                ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(20.0)), ..Default::default() };
+            wordcraft_doc::para_block(p)
+        })
+        .collect();
+
+    let layout = lay(&doc);
+    for page in &layout.pages {
+        let table_top = page
+            .footer
+            .iter()
+            .find_map(|item| match item {
+                Placed::Cell { rect, .. } => Some(rect.y),
+                _ => None,
+            })
+            .expect("footer table");
+        let limit = table_top - 14.2 + 0.01;
+        assert!(page.body.bottom() <= limit, "body reaches into the footer table's clearance");
+        for item in &page.items {
+            if let Placed::Lines { story: StoryRef::Body, y, para, l0, l1, .. } = item {
+                assert!(super::page::item_bottom(*y, para, *l0, *l1).is_some_and(|bottom| bottom <= limit));
+            }
+        }
+    }
+    assert!(layout.pages.len() > 1);
+}
+
+#[test]
 fn footer_float_wraps_body() {
     crate::test_fonts();
     use wordcraft_doc::props::LineSpacing;
