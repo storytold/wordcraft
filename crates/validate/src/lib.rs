@@ -1090,14 +1090,15 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
         if role.is_settings() {
             if scanned.malformed.is_some() {
-                compat_unknown = true;
                 *note_incomplete_parts.entry(l.clone()).or_default() |= scan::NOTE_ALL;
             }
-            // Only a settings part that scanned clean establishes On: a flag
-            // seen before a malformation proves nothing about the document.
-            if scanned.compat_97_2003 && scanned.malformed.is_none() {
-                compat_on = true;
-            }
+            // A scan stopped early (malformation or reader limit) cannot prove
+            // `w:uiCompat97to2003` is absent, so the mode is unknown. A flag
+            // already seen before a reader-limit stop still decides On, since
+            // later content cannot clear it; On wins over unknown. A malformed
+            // part never decides the mode.
+            compat_unknown |= !scanned.syntax_complete;
+            compat_on |= scanned.malformed.is_none() && scanned.compat_97_2003;
         }
         if let Some(err) = &scanned.malformed {
             report_malformed(pkg, &e.name, err, acc);
@@ -3902,6 +3903,224 @@ fn report_missing_note(acc: &mut Acc, refs: &[(DecimalId, String)], defs: &Compl
     }
 }
 
+/// Whether `data` carry a plausible header for a format the validator cannot assess. A magic number
+/// alone is not enough: the structure after it must parse, so text that merely starts like a header
+/// keeps the signature Error. Formats without a check here are never plausible.
+fn plausible_unassessed_header(format: Format, data: &[u8]) -> bool {
+    match format {
+        Format::Pnm => plausible_pnm_header(data),
+        Format::Qoi => plausible_qoi_header(data),
+        Format::Jxl => plausible_jxl_header(data),
+        Format::Ico => plausible_ico_header(data),
+        Format::Tga => plausible_tga_header(data),
+        Format::Jp2 => plausible_jp2_header(data),
+        _ => false,
+    }
+}
+
+/// How far into a Netpbm file the header scan reads.
+const PNM_SCAN_LIMIT: usize = 4096;
+
+/// The next Netpbm header token: whitespace and `#` comments skipped, then a run of non-whitespace
+/// data that must end at a whitespace byte. Only the first [`PNM_SCAN_LIMIT`] bytes are read.
+fn pnm_token<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let data = &data[..data.len().min(PNM_SCAN_LIMIT)];
+    loop {
+        match data.get(*pos)? {
+            b'#' => {
+                while *data.get(*pos)? != b'\n' {
+                    *pos += 1;
+                }
+            }
+            b if b.is_ascii_whitespace() => *pos += 1,
+            _ => break,
+        }
+    }
+    let start = *pos;
+    while !data.get(*pos)?.is_ascii_whitespace() {
+        *pos += 1;
+    }
+    Some(&data[start..*pos])
+}
+
+/// An ASCII decimal of at most 10 digits with no sign.
+fn ascii_decimal(token: &[u8]) -> Option<u32> {
+    if token.is_empty() || token.len() > 10 || !token.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    token.iter().try_fold(0u64, |n, d| Some(n * 10 + u64::from(d - b'0'))).and_then(|n| u32::try_from(n).ok())
+}
+
+/// A Netpbm header: P1-P6 with positive dimensions (and a maxval for P2, P3, P5 and P6), PF/Pf with
+/// dimensions and a nonzero scale, or a P7 header with every required field up to ENDHDR. A header
+/// the scan limit cuts off before it could be judged is unassessed, so it counts as plausible.
+fn plausible_pnm_header(data: &[u8]) -> bool {
+    let mut pos = 2;
+    pnm_header_parses(data, &mut pos) || (pos >= PNM_SCAN_LIMIT && data.len() > PNM_SCAN_LIMIT)
+}
+
+/// Whether the Netpbm header parses within the scan limit; `pos` ends where parsing stopped.
+fn pnm_header_parses(data: &[u8], pos: &mut usize) -> bool {
+    let positive = |token: Option<&[u8]>| token.and_then(ascii_decimal).is_some_and(|n| n > 0);
+    match data.get(1) {
+        Some(b'1' | b'4') => positive(pnm_token(data, pos)) && positive(pnm_token(data, pos)),
+        Some(b'2' | b'3' | b'5' | b'6') => {
+            positive(pnm_token(data, pos))
+                && positive(pnm_token(data, pos))
+                && pnm_token(data, pos).and_then(ascii_decimal).is_some_and(|max| (1..=65535).contains(&max))
+        }
+        Some(b'F' | b'f') => {
+            positive(pnm_token(data, pos))
+                && positive(pnm_token(data, pos))
+                && pnm_token(data, pos)
+                    .and_then(|t| std::str::from_utf8(t).ok())
+                    .and_then(|t| t.parse::<f32>().ok())
+                    .is_some_and(|scale| scale.is_finite() && scale != 0.0)
+        }
+        Some(b'7') => {
+            let mut seen = [false; 4];
+            // The header is a short list of keyword lines, so a bounded token count is ample.
+            for _ in 0..64 {
+                let Some(keyword) = pnm_token(data, pos) else { return false };
+                let slot = match keyword {
+                    b"ENDHDR" => return seen == [true; 4],
+                    b"WIDTH" => 0,
+                    b"HEIGHT" => 1,
+                    b"DEPTH" => 2,
+                    b"MAXVAL" => 3,
+                    b"TUPLTYPE" => {
+                        while data.get(*pos).is_some_and(|&b| b != b'\n') {
+                            *pos += 1;
+                        }
+                        continue;
+                    }
+                    _ => return false,
+                };
+                let Some(value) = pnm_token(data, pos).and_then(ascii_decimal) else { return false };
+                if value == 0 || (slot == 3 && value > 65535) {
+                    return false;
+                }
+                seen[slot] = true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// The 14-byte QOI header: nonzero dimensions, 3 or 4 channels and a known colorspace.
+fn plausible_qoi_header(data: &[u8]) -> bool {
+    let Some(header) = data.first_chunk::<14>() else { return false };
+    let width = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    let height = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    // The format reference caps an image at 400 million pixels.
+    header.starts_with(b"qoif")
+        && width > 0
+        && height > 0
+        && u64::from(width) * u64::from(height) <= 400_000_000
+        && matches!(header[12], 3 | 4)
+        && matches!(header[13], 0 | 1)
+}
+
+/// A JPEG XL ISO BMFF container (signature box then an `ftyp` box with the `jxl ` brand), or a bare
+/// codestream whose SizeHeader (read least significant bit first) parses inside the data given.
+fn plausible_jxl_header(data: &[u8]) -> bool {
+    if data.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n") {
+        // The whole `ftyp` box (major brand and minor version at least) must be present.
+        return data.get(12..24).is_some_and(|b| {
+            let length = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+            length >= 16 && length <= data.len() - 12 && &b[4..8] == b"ftyp" && &b[8..] == b"jxl "
+        });
+    }
+    let Some(body) = data.strip_prefix(&[0xFF, 0x0A]) else { return false };
+    let read = |bit: &mut usize, count: usize| -> Option<u32> {
+        let mut value = 0u32;
+        for i in 0..count {
+            let byte = *body.get(*bit / 8)?;
+            value |= u32::from((byte >> (*bit % 8)) & 1) << i;
+            *bit += 1;
+        }
+        Some(value)
+    };
+    // Each dimension is a div8 field in the small form, else a 2-bit selector over four widths.
+    let dimension = |bit: &mut usize, small: bool| -> Option<()> {
+        if small {
+            read(bit, 5).map(drop)
+        } else {
+            let width = [9, 13, 18, 30][read(bit, 2)? as usize];
+            read(bit, width).map(drop)
+        }
+    };
+    let mut bit = 0usize;
+    let Some(small) = read(&mut bit, 1).map(|b| b == 1) else { return false };
+    if dimension(&mut bit, small).is_none() {
+        return false;
+    }
+    // A zero ratio means the width is coded explicitly.
+    match read(&mut bit, 3) {
+        Some(0) => dimension(&mut bit, small).is_some(),
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// An ICO or CUR directory: reserved zero, type 1 or 2, at least one entry, the whole directory
+/// present, and each entry's image inside the data and after the directory.
+fn plausible_ico_header(data: &[u8]) -> bool {
+    let Some(header) = data.first_chunk::<6>() else { return false };
+    let count = usize::from(u16::from_le_bytes([header[4], header[5]]));
+    let directory_end = 6 + 16 * count;
+    if header[..2] != [0, 0] || !matches!(header[2..4], [1 | 2, 0]) || count == 0 || data.len() < directory_end {
+        return false;
+    }
+    data[6..directory_end].as_chunks::<16>().0.iter().all(|entry| {
+        let size = u64::from(u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]));
+        let offset = u64::from(u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]));
+        entry[3] == 0 && size > 0 && offset >= directory_end as u64 && offset + size <= data.len() as u64
+    })
+}
+
+/// A TGA header: a color map type of 0 or 1, a known image type, nonzero dimensions and a pixel depth
+/// the image type allows. TGA has no magic number, so this is the whole identification.
+fn plausible_tga_header(data: &[u8]) -> bool {
+    let Some(header) = data.first_chunk::<18>() else { return false };
+    let (cmap_type, image_type, depth) = (header[1], header[2], header[16]);
+    let width = u16::from_le_bytes([header[12], header[13]]);
+    let height = u16::from_le_bytes([header[14], header[15]]);
+    let depth_ok = match image_type {
+        1 | 9 => depth == 8,
+        3 | 11 => matches!(depth, 8 | 16),
+        2 | 10 => matches!(depth, 15 | 16 | 24 | 32),
+        _ => false,
+    };
+    matches!(cmap_type, 0 | 1) && depth_ok && width > 0 && height > 0
+}
+
+/// A JPEG 2000 file: the 12-byte signature box followed by an `ftyp` box, or a raw codestream whose
+/// SIZ marker segment is consistent.
+fn plausible_jp2_header(data: &[u8]) -> bool {
+    if data.starts_with(b"\0\0\0\x0cjP  \r\n\x87\n") {
+        // The `ftyp` box must fit inside the data it declares.
+        return data.get(12..24).is_some_and(|b| {
+            let length = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+            length >= 16 && length <= data.len() - 12 && &b[4..8] == b"ftyp"
+        });
+    }
+    let Some(siz) = data.first_chunk::<42>() else { return false };
+    let be32 = |at: usize| u32::from_be_bytes([siz[at], siz[at + 1], siz[at + 2], siz[at + 3]]);
+    let length = usize::from(u16::from_be_bytes([siz[4], siz[5]]));
+    let components = usize::from(u16::from_be_bytes([siz[40], siz[41]]));
+    siz.starts_with(&[0xFF, 0x4F, 0xFF, 0x51])
+        && (1..=16384).contains(&components)
+        && length == 38 + 3 * components
+        // SOC and the SIZ marker precede the segment `length` counts, which must be wholly present.
+        && 4 + length <= data.len()
+        && be32(8) > be32(16)
+        && be32(12) > be32(20)
+        && be32(24) > 0
+        && be32(28) > 0
+}
+
 /// Compare the expected media signature and grade mismatches by observed use or decodability.
 fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
@@ -3909,7 +4128,7 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         collections: "access.missing*1,field.bytes*1,field.content_types*1,field.entries*1,type.Vec*6";
         scope: "existing media candidates and signatures; prove non-consumption from drawing-reference coverage or verify alternate raster bytes with the shared bounded decoder";
         loss: "incomplete relationship or reference discovery, unsupported alternate encoding, or decode budget";
-        fallback: "retain the signature Error when neither basis for a Warning is established and explain decoder budget loss, incomplete TIFF directories, or skipped assessment of a recognized encoding";
+        fallback: "retain the signature Error when neither basis for a Warning is established; a decode budget stop, or a recognized encoding with a plausible header that the validator cannot decode, is a lost assessment that grades nothing, explains the loss and marks the run incomplete; an implausible header keeps the Error; explain incomplete TIFF directories";
         package_loss: "independent";
     }
 
@@ -3940,7 +4159,18 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             false
         } else {
             match detected {
+                // A missing decoder is a lost assessment, like a budget stop, but only for a plausible header.
+                // Anything else keeps the signature Error.
                 Some(format) if !format.caps().read => {
+                    if plausible_unassessed_header(format, bytes) {
+                        acc.note(format!(
+                            "MEDIA-MAGIC: {} encoding in {} was not assessed because its decoder is unavailable, so the signature mismatch was not graded",
+                            format.name(),
+                            e.name
+                        ));
+                        acc.set_incomplete();
+                        continue;
+                    }
                     acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed because its decoder is unavailable", format.name(), e.name));
                     false
                 }
@@ -3948,6 +4178,15 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                     Ok(AlternateStep::Done(AlternateAssessment::Usable)) => true,
                     Ok(AlternateStep::Done(AlternateAssessment::Unusable)) => false,
                     Ok(AlternateStep::Done(AlternateAssessment::Unassessed)) => {
+                        if plausible_unassessed_header(format, bytes) {
+                            acc.note(format!(
+                                "MEDIA-MAGIC: {} encoding in {} was not assessed by the validator, so the signature mismatch was not graded",
+                                format.name(),
+                                e.name
+                            ));
+                            acc.set_incomplete();
+                            continue;
+                        }
                         acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed by the validator", format.name(), e.name));
                         false
                     }
@@ -6519,33 +6758,111 @@ mod budget_tests {
     fn media_magic_distinguishes_decoded_failed_and_unassessed_encodings() {
         let image = codecs::Image::from_u8(10, 10, codecs::ChannelLayout::Rgb, vec![80; 300]).unwrap();
         let tiff = codecs::encode(&image, Format::Tiff, &codecs::EncodeOptions::default()).unwrap();
-        for (bytes, verdict, severity, unassessed) in [
-            (tiff.as_slice(), Verdict::Pass, Severity::Warning, false),
-            (&tiff[..tiff.len() / 2], Verdict::Fail, Severity::Error, false),
-            (b"\xff\x0a".as_slice(), Verdict::Fail, Severity::Error, true),
+        // A decoded or provably failed encoding is graded; an encoding with no decoder is a lost assessment.
+        for (bytes, verdict, severity) in [
+            (tiff.as_slice(), Verdict::Pass, Some(Severity::Warning)),
+            (&tiff[..tiff.len() / 2], Verdict::Fail, Some(Severity::Error)),
+            (b"\xff\x0a\x41\x00".as_slice(), Verdict::Incomplete, None),
+            (b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".as_slice(), Verdict::Incomplete, None),
         ] {
             let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
             assert_eq!(report.verdict, verdict, "{report:?}");
-            assert_eq!(report.findings.len(), 1, "{report:?}");
-            assert_eq!((report.findings[0].rule, report.findings[0].severity), ("MEDIA-MAGIC", severity));
-            assert_eq!(report.coverage_notes.len(), usize::from(unassessed), "{report:?}");
-            if unassessed {
-                assert!(report.coverage_notes[0].contains("JPEG XL") && report.coverage_notes[0].contains("was not assessed"));
+            match severity {
+                Some(severity) => {
+                    assert_eq!(report.findings.len(), 1, "{report:?}");
+                    assert_eq!((report.findings[0].rule, report.findings[0].severity), ("MEDIA-MAGIC", severity));
+                    assert!(report.coverage_notes.is_empty(), "{report:?}");
+                }
+                None => {
+                    assert!(report.findings.iter().all(|f| f.rule != "MEDIA-MAGIC"), "{report:?}");
+                    assert_eq!(report.coverage_notes.len(), 1, "{report:?}");
+                    let note = &report.coverage_notes[0];
+                    assert!(note.contains("JPEG XL") && note.contains("not assessed") && note.contains("not graded"), "{report:?}");
+                }
             }
         }
     }
 
     #[test]
     fn media_magic_explains_formats_skipped_by_the_validator() {
-        for (bytes, format) in [(b"P6\n1 1\n255\n\xc8((".as_slice(), Format::Pnm), (b"qoif".as_slice(), Format::Qoi)] {
+        let qoi = b"qoif\0\0\0\x01\0\0\0\x01\x04\0\xff".as_slice();
+        let ico = b"\0\0\x01\0\x01\0\x01\x01\0\0\x01\0\x20\0\x04\0\0\0\x16\0\0\0abcd".as_slice();
+        let tga = b"\0\0\x02\0\0\0\0\0\0\0\0\0\x01\0\x01\0\x18\0abc".as_slice();
+        let jp2 = b"\0\0\0\x0cjP  \r\n\x87\n\0\0\0\x14ftypjp2 \0\0\0\0jp2 ".as_slice();
+        let j2k = test_j2k_codestream();
+        // Whitespace pushes the header past the scan limit, so it can't be judged either way.
+        let mut pnm_long = b"P6".to_vec();
+        pnm_long.resize(PNM_SCAN_LIMIT + 16, b' ');
+        pnm_long.extend_from_slice(b"1 1\n255\n\xc8((");
+        for (bytes, format) in [
+            (pnm_long.as_slice(), Format::Pnm),
+            (j2k.as_slice(), Format::Jp2),
+            (b"P6\n1 1\n255\n\xc8((".as_slice(), Format::Pnm),
+            (b"P1 # comment\n2 2\n0110".as_slice(), Format::Pnm),
+            (b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nTUPLTYPE GRAYSCALE\nENDHDR\n\x80".as_slice(), Format::Pnm),
+            (qoi, Format::Qoi),
+            (ico, Format::Ico),
+            (tga, Format::Tga),
+            (jp2, Format::Jp2),
+        ] {
             assert_eq!(codecs::detect(bytes), Some(format));
             assert!(format.caps().read);
             let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
-            assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
-            assert_eq!(report.findings.len(), 1);
-            assert_eq!((report.findings[0].rule, report.findings[0].severity), ("MEDIA-MAGIC", Severity::Error));
+            assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+            assert!(report.findings.iter().all(|f| f.rule != "MEDIA-MAGIC"), "{report:?}");
             assert_eq!(report.coverage_notes.len(), 1, "{report:?}");
-            assert!(report.coverage_notes[0].contains(format.name()) && report.coverage_notes[0].contains("was not assessed"));
+            let note = &report.coverage_notes[0];
+            assert!(note.contains(format.name()) && note.contains("not assessed") && note.contains("not graded"), "{report:?}");
+        }
+    }
+
+    /// A raw JPEG 2000 codestream: SOC, then a one-component 1x1 SIZ segment.
+    fn test_j2k_codestream() -> Vec<u8> {
+        let mut j2k = vec![0xFF, 0x4F, 0xFF, 0x51, 0, 41, 0, 0];
+        for value in [1u32, 1, 0, 0, 1, 1, 0, 0] {
+            j2k.extend_from_slice(&value.to_be_bytes());
+        }
+        j2k.extend_from_slice(&[0, 1, 7, 1, 1]);
+        j2k
+    }
+
+    #[test]
+    fn media_magic_keeps_the_error_for_implausible_headers_of_skipped_formats() {
+        let j2k = test_j2k_codestream();
+        let mut tga_by_footer = vec![0xAA; 8];
+        tga_by_footer.extend_from_slice(b"TRUEVISION-XFILE.\0");
+        // More than 256 directory entries, all valid but the last.
+        let mut ico_bad_tail = vec![0, 0, 1, 0, 0x01, 0x01];
+        let directory_end = 6 + 16 * 257u32;
+        for i in 0..257 {
+            ico_bad_tail.extend_from_slice(&[1, 1, 0, u8::from(i == 256), 1, 0, 32, 0]);
+            ico_bad_tail.extend_from_slice(&1u32.to_le_bytes());
+            ico_bad_tail.extend_from_slice(&directory_end.to_le_bytes());
+        }
+        ico_bad_tail.push(0);
+        for (bytes, format) in [
+            (b"P1 this is just text".as_slice(), Format::Pnm),
+            (b"P6\n0 1\n255\n".as_slice(), Format::Pnm),
+            (b"P7\nWIDTH 1\nENDHDR\n".as_slice(), Format::Pnm),
+            (b"qoif".as_slice(), Format::Qoi),
+            (b"qoif\0\0\0\x01\0\0\0\x01\x05\0".as_slice(), Format::Qoi),
+            (b"\xff\x0a".as_slice(), Format::Jxl),
+            (b"\0\0\0\x0cJXL \r\n\x87\n".as_slice(), Format::Jxl),
+            (b"\0\0\x01\0\x01\0".as_slice(), Format::Ico),
+            (b"\0\0\x01\0\x01\0\x01\x01\0\0\x01\0\x20\0\x04\0\0\0\x16\0\0\0".as_slice(), Format::Ico),
+            (ico_bad_tail.as_slice(), Format::Ico),
+            (tga_by_footer.as_slice(), Format::Tga),
+            (b"\0\0\0\x0cjP  \r\n\x87\n".as_slice(), Format::Jp2),
+            (b"\0\0\0\x0cjP  \r\n\x87\n\0\0\0\x14ftypjp2 ".as_slice(), Format::Jp2),
+            (b"\xff\x4f\xff\x51".as_slice(), Format::Jp2),
+            (b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl ".as_slice(), Format::Jxl),
+            (&j2k[..j2k.len() - 1], Format::Jp2),
+        ] {
+            assert_eq!(codecs::detect(bytes), Some(format));
+            let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
+            assert_eq!(report.verdict, Verdict::Fail, "{format:?}: {report:?}");
+            assert_eq!(report.findings.len(), 1, "{format:?}: {report:?}");
+            assert_eq!((report.findings[0].rule, report.findings[0].severity), ("MEDIA-MAGIC", Severity::Error));
         }
     }
 
@@ -7291,7 +7608,7 @@ mod budget_tests {
                     declarations.push_str(&format!(r#"<Relationship Id="{id}" Type="{NS_R}/{kind}" Target="{target}"/>"#));
                     entries.push((*part, fill(template).into_bytes()));
                 }
-                let document = format!(r#"<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body>{}</w:body></w:document>"#, fill(body));
+                let document = fill(&format!(r#"@DTD@<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body>{body}</w:body></w:document>"#));
                 let types = format!(
                     r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/>{types}</Types>"#,
                     package::MAIN_CONTENT_TYPE
@@ -7696,7 +8013,7 @@ mod budget_tests {
                 (rels(r#"<vendor xmlns:a="urn:test" xmlns:b="urn:tes&#116;" a:y="1" b:y="2"/>"#), false),
                 (format!(r#"<Relationships xmlns="{rel_ns}" xmlns:a="urn:x" xmlns:b="urn:x" a:y="1" b:y="2"/>"#).into_bytes(), false),
                 (rels(&format!(r#"<vendor><Relationship Id="nested" Type="urn:test" Target="{target}"/></vendor>"#)), false),
-                (rels(r#"<vendor xmlns:a="urn:x"><other a:y="&undefined;"/></vendor>"#), false),
+                (rels(r#"<vendor xmlns:a="urn:x"><other a:y="&undefined;"/></vendor>"#), true),
                 (rels(r#"<vendor xmlns:a="urn:x"><other b:y="1"/></vendor>"#), false),
                 (rels("<vendor><!-- bad--comment --></vendor>"), false),
                 (rels(r#"<vendor xmlns="http://www.w3.org/XML/1998/namespace"/>"#), false),
@@ -8325,6 +8642,67 @@ mod budget_tests {
             stopped.findings
         );
         assert_eq!(stopped.verdict, Verdict::Fail, "an established Error outranks the stop's INCOMPLETE: {:?}", stopped.findings);
+    }
+
+    /// An element with more declarations than the reader's per-element cap is well-formed XML: the
+    /// reader's limit must end the scan as INCOMPLETE, not as `XML-MALFORMED` (#10683).
+    #[test]
+    fn too_many_namespace_declarations_is_incomplete_not_malformed() {
+        let decls: String = (0..300).map(|i| format!(r#" xmlns:p{i}="urn:x:{i}""#)).collect();
+        let doc = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"{decls}><w:body><w:p/></w:body></w:document>"#).into_bytes();
+        let zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", doc),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let report = validate_bytes(&zip);
+        assert!(!report.findings.iter().any(|f| f.rule == "XML-MALFORMED"), "findings: {:?}", report.findings);
+        assert_ne!(report.verdict, Verdict::Fail, "findings: {:?}", report.findings);
+        assert_eq!(report.verdict, Verdict::Incomplete, "notes: {:?}", report.coverage_notes);
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("namespace declarations")),
+            "the INCOMPLETE must be explained by the declaration limit in the affected part: {:?}",
+            report.coverage_notes
+        );
+    }
+
+    /// A settings part whose scan the declaration limit stopped before `w:uiCompat97to2003` leaves
+    /// the compatibility mode undecided: the 97-2003 count limits are reported as skipped, not as
+    /// checked against the default mode. A fully scanned settings part decides it, and so does a
+    /// flag read before the stop (later content cannot clear it): the mode is On, the skipped note
+    /// is absent, and the 97-2003 move-range limit is enforced.
+    #[test]
+    fn settings_stopped_by_namespace_declaration_limit_compat_mode() {
+        let compat_note = |report: &Report| report.coverage_notes.iter().any(|n| n.contains("Word 97-2003 compatibility limits"));
+        let run = |settings: String, body: String| {
+            validate_bytes(&tiny_zip(&[
+                (
+                    "[Content_Types].xml",
+                    content_types_with_override("word/settings.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"),
+                ),
+                ("_rels/.rels", package_rels()),
+                (
+                    "word/document.xml",
+                    format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p>{body}</w:p></w:body></w:document>"#).into_bytes(),
+                ),
+                ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="rS" Type="{NS_R}/settings" Target="settings.xml"/>"#))),
+                ("word/settings.xml", settings.into_bytes()),
+            ]))
+        };
+        let decls: String = (0..300).map(|i| format!(r#" xmlns:p{i}="urn:x:{i}""#)).collect();
+        let stopped =
+            run(format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"><w:x{decls}/><w:uiCompat97to2003/></w:settings>"#), String::new());
+        assert!(compat_note(&stopped), "a stopped settings scan must not decide the compatibility mode: {:?}", stopped.coverage_notes);
+        let complete = run(format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"><w:x/><w:uiCompat97to2003/></w:settings>"#), String::new());
+        assert!(!compat_note(&complete), "a fully scanned settings part decides the mode: {:?}", complete.coverage_notes);
+        // The flag precedes the stop: the mode is On, and a document over the 97-2003 move-range
+        // limit (32,751) is reported.
+        let moves: String =
+            (0..32_752).map(|i| format!(r#"<w:moveFromRangeStart w:id="{i}" w:name="f{i}"/><w:moveFromRangeEnd w:id="{i}"/>"#)).collect();
+        let flagged = run(format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"><w:uiCompat97to2003/><w:x{decls}/></w:settings>"#), moves);
+        assert!(!compat_note(&flagged), "a flag read before the stop decides the mode: {:?}", flagged.coverage_notes);
+        assert!(flagged.findings.iter().any(|f| f.rule == "MOVE-RANGE-COUNT"), "findings: {:?}", flagged.findings);
     }
 
     /// §3 canary (b): a malformed part whose scanned prefix leaves a `fldChar begin` unclosed marks
