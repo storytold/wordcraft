@@ -4394,6 +4394,25 @@ fn reference_before_root_is_malformed() {
 }
 
 #[test]
+fn bare_ampersand_in_attribute_value_is_malformed() {
+    for value in ["R&D", "a & b", "R&D;x", "&#;", "&#xZ;", "&1a;"] {
+        let mut d = Doc::minimal();
+        d.set_document(&format!(r#"<w:p><w:pPr><w:pStyle w:val="{value}"/></w:pPr></w:p>"#));
+        let report = validate(&d);
+        assert_ne!(report.verdict, Verdict::Pass, "{value}: {:?}", report.findings);
+        assert_finding(&report, "XML-MALFORMED", Some("word/document.xml"));
+    }
+}
+
+#[test]
+fn valid_references_in_attribute_values_are_not_malformed() {
+    let mut d = Doc::minimal();
+    d.set_document(r#"<w:p><w:pPr><w:pStyle w:val="R&amp;D &#38; &#x26; &lt;&gt;&quot;&apos;"/></w:pPr></w:p>"#);
+    let report = validate(&d);
+    assert!(!has(&report, "XML-MALFORMED"), "{:?}", report.findings);
+}
+
+#[test]
 fn normal_character_reference_is_not_malformed() {
     let mut d = Doc::minimal();
     d.set_document(r#"<w:p><w:r><w:t>&#65;</w:t></w:r></w:p>"#);
