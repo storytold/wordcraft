@@ -116,7 +116,7 @@ impl WordApp {
 /// dialog or the File tab to close rather than replace them.
 pub(crate) fn tick(app: &mut WordApp) {
     let id = app.session.document_id();
-    if !app.font_notices || app.font_notice_seen.contains(&id) || !app.dialog_host.is_empty() || app.ui.backstage {
+    if !app.font_notices || app.font_notice_seen.contains(&id) || !app.dialog_host.is_empty() || app.ui.backstage || !app.catalog_layout_ready() {
         return;
     }
     remember(app, id);

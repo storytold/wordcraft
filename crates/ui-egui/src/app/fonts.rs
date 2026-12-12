@@ -97,18 +97,98 @@ pub fn install_ui_fonts(ctx: &egui::Context, lang: Lang) -> Stack {
 }
 
 impl WordApp {
-    /// Fonts were added or removed (a command, the web shell loading stored fonts): lay out
-    /// again and refresh the font lists and their previews.
+    /// Whether the initial system font catalog scan has finished and this app's cached document
+    /// layouts reflect the completed catalog (no provisional layout remains waiting for refresh).
+    pub(crate) fn catalog_layout_ready(&self) -> bool {
+        let db = wordcraft_fonts::FontDb::global();
+        let ready = db.is_cataloged() && self.catalog_generation == db.catalog_generation();
+        #[cfg(not(target_arch = "wasm32"))]
+        let ready = ready && self.catalog_layout_pending.is_none();
+        ready
+    }
+
+    /// Fonts were added or removed (a command, the web shell loading stored fonts), or the
+    /// background system font scan completed: apply any off-thread layout or lay out again, and
+    /// refresh the font lists and their previews.
     pub(crate) fn watch_fonts(&mut self, ctx: &egui::Context) {
         let db = wordcraft_fonts::FontDb::global();
-        let generation = db.generation();
-        if generation == self.font_generation {
-            return;
+        let mut changed = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(rx) = &self.catalog_layout_pending {
+            match rx.try_recv() {
+                Ok(done) => {
+                    self.catalog_layout_pending = None;
+                    let done_catalog_gen = done.catalog_generation();
+                    if self.session.apply_background_layout(done) {
+                        self.catalog_generation = done_catalog_gen;
+                    } else {
+                        self.catalog_generation = db.catalog_generation();
+                        self.session.relayout();
+                    }
+                    changed = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.catalog_layout_pending = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
-        self.font_generation = generation;
-        self.session.relayout();
-        self.previews.fonts_changed();
-        ctx.request_repaint();
+        let generation = db.generation();
+        let cataloged = db.is_cataloged();
+        let catalog_generation = if cataloged { db.catalog_generation() } else { 0 };
+        let catalog_finished = cataloged && catalog_generation != self.catalog_generation && {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.catalog_layout_pending.is_none()
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                true
+            }
+        };
+        if generation != self.font_generation || catalog_finished {
+            self.font_generation = generation;
+            if catalog_finished {
+                self.catalog_generation = catalog_generation;
+            }
+            self.session.relayout();
+            changed = true;
+        }
+        if changed {
+            self.previews.fonts_changed();
+            ctx.request_repaint();
+        }
+        self.schedule_catalog_layout(ctx);
+    }
+
+    /// When a document is open while the initial system font scan is still running, compute the
+    /// catalog-dependent layout off the UI thread and request a repaint when it completes so the
+    /// UI thread never stalls waiting on the catalog lock and final font resolution is preserved.
+    pub(crate) fn schedule_catalog_layout(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let db = wordcraft_fonts::FontDb::global();
+            if !self.has_document() || db.is_cataloged() || self.catalog_layout_pending.is_some() {
+                return;
+            }
+            db.scan_in_background();
+            let job = self.session.background_layout_task();
+            let wake = ctx.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            if std::thread::Builder::new()
+                .name("font-layout".into())
+                .spawn(move || {
+                    let done = job.run();
+                    let _ = tx.send(done);
+                    wake.request_repaint();
+                })
+                .is_ok()
+            {
+                self.catalog_layout_pending = Some(rx);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
     }
 }
 

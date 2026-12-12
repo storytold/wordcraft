@@ -292,6 +292,9 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
     {
         log::warn!("updating fields before printing: {error}");
     }
+    // Never generate final print PDF bytes with provisional fonts while the initial catalog scan
+    // is unfinished (even when triggered from a UI frame under `without_blocking_catalog`).
+    wordcraft_fonts::FontDb::global().ensure_catalog_ready();
     let colour = if app.ui.print_backgrounds { None } else { app.session.doc.settings.page_color.take() };
     let picture = if app.ui.print_backgrounds { None } else { app.session.doc.settings.page_picture.take() };
     let pdf = app.session.print_job_pdf(&pdf_params).map_err(|error| error.to_string());

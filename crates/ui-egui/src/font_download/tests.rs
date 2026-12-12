@@ -321,3 +321,24 @@ fn a_long_unbroken_name_stays_inside_its_card() {
     assert!(button.max.x < dialog.max.x, "button reaches the dialog's edge: {button:?} {dialog:?}");
     assert!(name.min.x >= shown.min.x - 1.0 && name.width() > 0.0, "{name:?} {shown:?}");
 }
+
+#[test]
+fn notice_waits_until_app_layout_reflects_completed_catalog() {
+    if aptos_installed() {
+        return;
+    }
+    let mut a = app(true);
+    // Simulate catalog completion before `watch_fonts` has updated the app's layout.
+    a.catalog_generation = wordcraft_fonts::FontDb::global().catalog_generation().wrapping_sub(1);
+    let id = a.session.document_id();
+    tick(&mut a);
+    assert!(!a.font_notice_seen.contains(&id), "document must not be considered while catalog layout is stale");
+    assert!(a.dialog_host.is_empty(), "notice must not open from a stale provisional layout");
+
+    // Once `watch_fonts` syncs catalog generation and invalidates provisional layouts, `tick` proceeds.
+    let ctx = egui::Context::default();
+    a.watch_fonts(&ctx);
+    tick(&mut a);
+    assert!(a.font_notice_seen.contains(&id), "document is considered once catalog layout is ready");
+    assert_eq!(a.dialog_host.open_dialogs().last().and_then(|d| d.key.as_deref()), Some(KEY));
+}

@@ -57,6 +57,22 @@ impl Session {
     }
     /// [`Session::layout`] with `typing` as the word being typed.
     fn layout_with(&mut self, typing: Option<wordcraft_layout::TypingWord>) -> Arc<DocLayout> {
+        let key = self.layout_key(typing);
+        if !key.matches_entry(&self.layout[0]) && key.matches_entry(&self.layout[1]) {
+            self.layout.swap(0, 1);
+        }
+        if key.matches_entry(&self.layout[0])
+            && let Some(e) = &self.layout[0]
+        {
+            return e.5.clone();
+        }
+        let opts = self.layout_options(&key);
+        let l = Arc::new(wordcraft_layout::layout(&self.doc, &mut self.cache, &opts));
+        self.store_layout(key, l.clone());
+        l
+    }
+
+    fn layout_key(&self, typing: Option<wordcraft_layout::TypingWord>) -> LayoutKey {
         let LayoutOptions { view: mode, web_width: width, read_height: height, .. } = self.view_layout_options();
         let spacing = if self.view.read_mode { self.view.read_line_spacing.map(f32::to_bits) } else { None };
         // Deletions in balloons depend on the view (the Comments pane, Read Mode, side by side), so
@@ -68,61 +84,75 @@ impl Session {
         // A dictionary or Language pack installed, removed or edited (in this document's window or
         // any other) proofs it again, open or parked.
         let rev = (self.rev, wordcraft_proof::dictionary_generation());
-        let (proofing, numeral) = (self.view.proofing, self.view.numeral);
-        let fits = |e: &Option<LayoutEntry>| {
-            e.as_ref().is_some_and(|(r, w, h, m, sp, _, pf, o, hd, n, t, sh)| {
-                *r == rev
-                    && (*w == width || mode == ViewMode::Print)
-                    && *h == height
-                    && *m == mode
-                    && *sp == spacing
-                    && *pf == proofing
-                    && *n == numeral
-                    && *hd == deleted
-                    && *o == outline
-                    && *t == typing
-                    && *sh == shown
-            })
-        };
-        if !fits(&self.layout[0]) && fits(&self.layout[1]) {
-            self.layout.swap(0, 1);
-        }
-        if fits(&self.layout[0])
-            && let Some(e) = &self.layout[0]
-        {
-            return e.5.clone();
-        }
+        LayoutKey { rev, width, height, mode, spacing, proofing: self.view.proofing, outline, deleted, numeral: self.view.numeral, typing, shown }
+    }
+
+    fn layout_options(&self, key: &LayoutKey) -> LayoutOptions {
         let (fn_name, fn_path) = self.resolved_filenames();
-        let (filename, filepath): (Option<Arc<str>>, Option<Arc<str>>) = (Some(Arc::from(fn_name.as_str())), Some(Arc::from(fn_path.as_str())));
-        let opts = LayoutOptions {
-            view: mode,
-            web_width: width,
-            read_height: height,
-            read_line_spacing: spacing.map(f32::from_bits),
-            show_hidden: shown.0,
-            proofing: self.view.proofing,
-            numeral: self.view.numeral.resolve(SYSTEM_LOCALE.get().map(String::as_str)),
+        let revisions = self.revision_layout_options();
+        LayoutOptions {
+            view: key.mode,
+            web_width: key.width,
+            read_height: key.height,
+            read_line_spacing: key.spacing.map(f32::from_bits),
+            show_hidden: key.shown.0,
+            proofing: key.proofing,
+            numeral: key.numeral.resolve(SYSTEM_LOCALE.get().map(String::as_str)),
             comment_balloons: false,
-            field_codes: shown.1,
-            outline: outline.clone(),
+            field_codes: key.shown.1,
+            outline: key.outline.clone(),
             proof: wordcraft_layout::ProofOptions { grammar: self.prefs.mark_grammar, spelling: self.prefs.spelling() },
-            typing_word: typing,
-            filename: filename.clone(),
-            filepath: filepath.clone(),
+            typing_word: key.typing,
+            filename: Some(Arc::from(fn_name.as_str())),
+            filepath: Some(Arc::from(fn_path.as_str())),
             // The editor shows a body page reference as stored until fields are updated.
             output_page_refs: false,
             bookmark_error: None,
             ..revisions
-        };
-        let l = Arc::new(wordcraft_layout::layout(&self.doc, &mut self.cache, &opts));
+        }
+    }
+
+    fn store_layout(&mut self, key: LayoutKey, layout: Arc<DocLayout>) {
+        let rev = key.rev;
         let [newest, _] = std::mem::take(&mut self.layout);
         // Only preserve the alternate layout slot for the current document revision (e.g. Print vs
         // Web/Draft toggling); a superseded revision can never hit `fits()` again and would keep an
         // obsolete DocLayout live in memory.
         let prev = newest.filter(|e| e.0 == rev);
-        self.layout =
-            [Some((rev, width, height, mode, spacing, l.clone(), self.view.proofing, outline, deleted, self.view.numeral, typing, shown)), prev];
-        l
+        self.layout = [Some(key.into_entry(layout)), prev];
+    }
+
+    /// Snapshot the active document and its layout inputs so catalog-dependent layout can run off
+    /// the UI thread while system font scanning completes.
+    pub fn background_layout_task(&mut self) -> PendingLayoutJob {
+        let typing = self.typing_word();
+        let key = self.layout_key(typing);
+        let filenames = self.resolved_filenames();
+        let opts = self.layout_options(&key);
+        PendingLayoutJob { doc_id: self.document_id, layout_epoch: self.layout_epoch, filenames, doc: self.doc.clone(), key, opts }
+    }
+
+    /// Install a layout computed off-thread by [`PendingLayoutJob::run`] when the document and
+    /// view inputs still match. Returns `false` if the document, view, filenames, or layout epoch
+    /// changed meanwhile. On success, parked documents' layouts are invalidated so they cannot
+    /// retain provisional layouts from before the catalog scan finished.
+    pub fn apply_background_layout(&mut self, done: CompletedLayout) -> bool {
+        let typing = self.typing_word();
+        let current = self.layout_key(typing);
+        if self.document_id != done.doc_id
+            || self.layout_epoch != done.layout_epoch
+            || !current.matches_key(&done.key)
+            || self.resolved_filenames() != done.filenames
+        {
+            return false;
+        }
+        self.cache = done.cache;
+        self.layout = [Some(done.key.into_entry(done.layout)), None];
+        for other in &mut self.others {
+            other.layout = Default::default();
+            other.cache.clear();
+        }
+        true
     }
 
     /// The recorded word while the caret and the word are as typing left them; else drops it.
@@ -283,10 +313,15 @@ impl Session {
         if room.is_finite() && room >= 1.0 { room } else { first }
     }
 
-    /// Invalidate the cached layout (fonts changed etc.).
+    /// Invalidate the cached layout (fonts changed etc.), including any parked open documents.
     pub fn relayout(&mut self) {
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
         self.layout = Default::default();
         self.cache.clear();
+        for other in &mut self.others {
+            other.layout = Default::default();
+            other.cache.clear();
+        }
     }
 
     /// Set the language new documents are written in ([`Session::editing_lang`]; `None` or a
@@ -318,6 +353,119 @@ impl Session {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct LayoutKey {
+    rev: (u64, u64),
+    width: f32,
+    height: f32,
+    mode: ViewMode,
+    spacing: Option<u32>,
+    proofing: bool,
+    outline: Option<wordcraft_layout::outline::OutlineView>,
+    deleted: (bool, wordcraft_layout::HideDeleted, bool),
+    numeral: wordcraft_layout::NumeralMode,
+    typing: Option<wordcraft_layout::TypingWord>,
+    shown: (bool, bool),
+}
+
+impl LayoutKey {
+    fn matches_entry(&self, entry: &Option<LayoutEntry>) -> bool {
+        entry.as_ref().is_some_and(|(r, w, h, m, sp, _, pf, o, hd, n, t, sh)| {
+            *r == self.rev
+                && (*w == self.width || self.mode == ViewMode::Print)
+                && *h == self.height
+                && *m == self.mode
+                && *sp == self.spacing
+                && *pf == self.proofing
+                && *n == self.numeral
+                && *hd == self.deleted
+                && *o == self.outline
+                && *t == self.typing
+                && *sh == self.shown
+        })
+    }
+
+    fn matches_key(&self, other: &LayoutKey) -> bool {
+        self.rev == other.rev
+            && (self.width == other.width || self.mode == ViewMode::Print)
+            && self.height == other.height
+            && self.mode == other.mode
+            && self.spacing == other.spacing
+            && self.proofing == other.proofing
+            && self.outline == other.outline
+            && self.deleted == other.deleted
+            && self.numeral == other.numeral
+            && self.typing == other.typing
+            && self.shown == other.shown
+    }
+
+    fn into_entry(self, layout: Arc<DocLayout>) -> LayoutEntry {
+        (
+            self.rev,
+            self.width,
+            self.height,
+            self.mode,
+            self.spacing,
+            layout,
+            self.proofing,
+            self.outline,
+            self.deleted,
+            self.numeral,
+            self.typing,
+            self.shown,
+        )
+    }
+}
+
+/// Snapshot of the active document and its layout options so catalog-dependent layout can run off
+/// the UI thread while system font scanning finishes.
+pub struct PendingLayoutJob {
+    doc_id: u64,
+    layout_epoch: u64,
+    filenames: (String, String),
+    doc: Document,
+    key: LayoutKey,
+    opts: LayoutOptions,
+}
+
+impl PendingLayoutJob {
+    /// Ensure the system font catalog is ready and lay out the document snapshot off-thread.
+    pub fn run(self) -> CompletedLayout {
+        let db = wordcraft_fonts::FontDb::global();
+        db.ensure_catalog_ready();
+        let catalog_generation = db.catalog_generation();
+        let mut cache = LayoutCache::new();
+        let layout = Arc::new(wordcraft_layout::layout(&self.doc, &mut cache, &self.opts));
+        CompletedLayout {
+            doc_id: self.doc_id,
+            layout_epoch: self.layout_epoch,
+            filenames: self.filenames,
+            catalog_generation,
+            key: self.key,
+            layout,
+            cache,
+        }
+    }
+}
+
+/// A finished off-thread document layout ready to install back onto [`Session`].
+pub struct CompletedLayout {
+    doc_id: u64,
+    layout_epoch: u64,
+    filenames: (String, String),
+    catalog_generation: u32,
+    key: LayoutKey,
+    layout: Arc<DocLayout>,
+    cache: LayoutCache,
+}
+
+impl CompletedLayout {
+    /// The font catalog generation observed when this off-thread layout began.
+    pub fn catalog_generation(&self) -> u32 {
+        self.catalog_generation
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +492,55 @@ mod tests {
         assert!(draft_weak.upgrade().is_none(), "superseded revision layout must be dropped");
         assert!(first_weak.upgrade().is_none(), "older revision layout must not remain live");
         drop(after_edit);
+    }
+
+    #[test]
+    fn background_layout_task_applies_until_revision_changes() {
+        let _dict_guard = crate::custom_dict::dict_test_lock();
+        let mut session = Session::new(Document::new());
+        let done = session.background_layout_task().run();
+        assert!(session.apply_background_layout(done));
+        assert!(!session.layout().pages.is_empty());
+
+        let stale = session.background_layout_task().run();
+        session.run("text.insert", &serde_json::json!({"text": "typed"})).expect("insert");
+        assert!(!session.apply_background_layout(stale));
+    }
+
+    #[test]
+    fn background_layout_rejects_relayout_and_filename_changes_and_invalidates_parked_docs() {
+        let _dict_guard = crate::custom_dict::dict_test_lock();
+        let mut session = Session::new(Document::new());
+
+        // `relayout()` (e.g. `file.options` changing `markGrammar` or font change) rejects pending jobs.
+        let job_before_options = session.background_layout_task().run();
+        session.run("file.options", &serde_json::json!({"markGrammar": !session.prefs.mark_grammar})).expect("options");
+        assert!(!session.apply_background_layout(job_before_options), "relayout() from file.options must reject stale job");
+
+        // `file.rename` clears layouts without bumping `rev` and must reject pending jobs.
+        let job_before_rename = session.background_layout_task().run();
+        session.run("file.rename", &serde_json::json!({"name": "RenamedDoc"})).expect("rename");
+        assert!(!session.apply_background_layout(job_before_rename), "file.rename must reject stale job");
+
+        // Direct path update (as async Save As does) without `relayout()` also rejects stale jobs.
+        let job_before_path = session.background_layout_task().run();
+        session.path = Some(std::path::PathBuf::from("saved_elsewhere.docx"));
+        assert!(!session.apply_background_layout(job_before_path), "resolved filename change must reject stale job");
+
+        // Switching to document B, caching a layout for B, switching back to A, and applying A's
+        // background job preserves A's completed layout while invalidating B's parked layout.
+        let doc_a = session.document_id();
+        let job_a = session.background_layout_task().run();
+        let doc_b = session.add_document(Document::from_text("Doc B"));
+        assert_ne!(doc_a, doc_b);
+        let b_provisional = session.layout();
+        let b_weak = Arc::downgrade(&b_provisional);
+        drop(b_provisional);
+
+        session.activate(doc_a).unwrap();
+        assert!(session.apply_background_layout(job_a), "unchanged A still accepts its background layout");
+        assert!(b_weak.upgrade().is_none(), "applying A's catalog layout must invalidate B's parked layout");
+        let a_installed = session.layout();
+        assert!(!a_installed.pages.is_empty());
     }
 }

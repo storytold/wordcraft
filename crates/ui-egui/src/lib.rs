@@ -333,6 +333,13 @@ pub fn recent_fonts_from<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<St
     out
 }
 
+/// Start cataloging system font families on background threads so first document layout and font
+/// pickers find cached metadata ready without stalling startup.
+pub fn warm_font_catalog() {
+    wordcraft_fonts::FontDb::global().scan_in_background();
+    craft::font_manager::Catalog::global().scan_in_background();
+}
+
 /// An unknown saved position reads as the default.
 pub(crate) fn lenient_styles_pane_dock<'de, D: serde::Deserializer<'de>>(d: D) -> Result<wordcraft_engine::StylesPaneDock, D::Error> {
     let v = Value::deserialize(d)?;
@@ -446,6 +453,13 @@ pub struct WordApp {
     /// The font database's [`generation`](wordcraft_fonts::FontDb::generation) last seen: when
     /// fonts are added or removed (by any route) the font lists and the layout are refreshed.
     font_generation: u64,
+    /// The font catalog's [`catalog_generation`](wordcraft_fonts::FontDb::catalog_generation) last
+    /// seen: when the background system font scan completes, layout and font lists are refreshed.
+    catalog_generation: u32,
+    /// Off-thread layout waiting for the background font catalog scan so the UI thread never blocks
+    /// on `has_family` while creating or drawing a new document.
+    #[cfg(not(target_arch = "wasm32"))]
+    catalog_layout_pending: Option<std::sync::mpsc::Receiver<wordcraft_engine::CompletedLayout>>,
     /// Test-only catalog override so UI tests list only fixed `assets/fonts/` without scanning
     /// the host's system fonts.
     #[cfg(test)]

@@ -335,10 +335,11 @@ fn math_cache() -> &'static Mutex<MathMemo> {
 /// installed substitute that has one, else `family` (or its text substitute) without one.
 /// Remembered until user fonts are added or removed ([`FontDb::generation`]).
 pub fn resolve_math(family: &str) -> (FaceRef, Option<Arc<MathTable>>) {
-    let cache = math_cache();
     let db = FontDb::global();
+    let pending = db.catalog_pending();
+    let cache = math_cache();
     let generation = db.generation();
-    {
+    if !pending {
         let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
         if c.0 != generation {
             *c = (generation, HashMap::new());
@@ -361,7 +362,7 @@ pub fn resolve_math(family: &str) -> (FaceRef, Option<Arc<MathTable>>) {
         }
     }
     let v = found.unwrap_or_else(|| (crate::word::resolve(family, false, false).face, None));
-    if family.len() <= MATH_KEY_MAX {
+    if !pending && family.len() <= MATH_KEY_MAX {
         let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
         if c.0 == generation {
             if c.1.len() >= MATH_CACHE_MAX {

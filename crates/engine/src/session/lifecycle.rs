@@ -31,7 +31,9 @@ impl Session {
     /// Start an editing session at the document beginning with empty history and
     /// default view, preferences and a yellow highlighter independent of document undo.
     pub fn new(doc: Document) -> Self {
-        Self::with_registry(doc, Arc::new(crate::cmd::registry()))
+        static SHARED_REGISTRY: std::sync::OnceLock<Arc<Registry>> = std::sync::OnceLock::new();
+        let registry = Arc::clone(SHARED_REGISTRY.get_or_init(|| Arc::new(crate::cmd::registry())));
+        Self::with_registry(doc, registry)
     }
 
     /// Initialise session defaults while sharing the immutable command registry with previews.
@@ -150,6 +152,7 @@ impl Session {
             ime_origin: false,
             cache,
             layout,
+            layout_epoch: 0,
             typing,
             originals,
             md_source,

@@ -308,6 +308,8 @@ impl Session {
             ime_origin: _,
             // A picked Drawing Canvas member is cleared by a switch, not kept per document.
             member: _,
+            // Session-wide layout invalidation epoch (advanced by `relayout()`).
+            layout_epoch: _,
             others: _,
             order: _,
             untitled_count: _,

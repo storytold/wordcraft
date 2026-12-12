@@ -1249,3 +1249,138 @@ fn diagram_fallback_skips_stale_cache_publish_when_add_font_arrives_between_sele
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn parallel_scan_catalogs_large_multi_directory_font_tree() {
+    let dir = font_dir("parallel-scan");
+    let _ = std::fs::remove_file(dir.join("Sysfont-Regular.ttf"));
+    let _ = std::fs::remove_file(dir.join("Sub/Sysfont-Bold.TTF"));
+    let regular = "SourceSans3-Regular.ttf";
+    let expected: Vec<String> = (0..24)
+        .map(|i| {
+            let family = format!("Parallel F {i:02}");
+            let sub = dir.join(format!("group-{}", i % 4));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(format!("Font{i:02}.ttf")), mapping(regular, &family, 0xF_0100 + i, 0xF_0100 + i)).unwrap();
+            family
+        })
+        .collect();
+    std::fs::write(dir.join("ignored.txt"), b"not a font").unwrap();
+
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    assert_eq!(db.load_system_fonts(), expected.len());
+    let listed = db.families();
+    for family in &expected {
+        assert!(has(&listed, family), "missing {family} in {listed:?}");
+        assert_eq!(db.face(family, "Regular").family, *family);
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn without_blocking_catalog_skips_wait_and_preserves_post_scan_resolution() {
+    let dir = font_dir("defer-catalog");
+    let _ = std::fs::remove_file(dir.join("Sysfont-Regular.ttf"));
+    let _ = std::fs::remove_file(dir.join("Sub/Sysfont-Bold.TTF"));
+    let regular = "SourceSans3-Regular.ttf";
+    let family = "Deferred Sans";
+    std::fs::write(dir.join("Deferred.ttf"), mapping(regular, family, 0xF_0200, 0xF_0200)).unwrap();
+
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    assert!(!db.is_cataloged());
+    let gen0 = db.catalog_generation();
+
+    crate::without_blocking_catalog(|| {
+        assert!(!db.has_family(family), "deferred lookup must not trigger or wait on catalog scan");
+        assert!(!db.is_cataloged(), "deferred lookup leaves catalog uninitialized");
+        assert!(!has(&db.families(), family));
+        assert_ne!(db.face(family, "Regular").family, family);
+    });
+
+    db.ensure_catalog_ready();
+    assert!(db.is_cataloged());
+    assert!(db.catalog_generation() > gen0);
+    assert!(db.has_family(family));
+    assert_eq!(db.face(family, "Regular").family, family);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn deferred_fallback_never_caches_provisional_miss_even_if_catalog_finishes_mid_search() {
+    let dir = font_dir("defer-fallback-race");
+    let _ = std::fs::remove_file(dir.join("Sysfont-Regular.ttf"));
+    let _ = std::fs::remove_file(dir.join("Sub/Sysfont-Bold.TTF"));
+    let regular = "SourceSans3-Regular.ttf";
+    let family = "Deferred Glyp";
+    std::fs::write(dir.join("DeferredGlyph.ttf"), mapping(regular, family, 0xF_0200, 0xF_0201)).unwrap();
+
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    let primary = db.face("Source Sans 3", "Regular");
+    assert!(!db.is_cataloged());
+
+    // Provisional character and run misses under `without_blocking_catalog` must not enter caches.
+    crate::without_blocking_catalog(|| {
+        assert!(db.fallback_for('\u{F0200}', primary.id()).is_none());
+        assert!(db.fallback_for_run(&['\u{F0200}', '\u{F0201}'], primary.id(), false, false).is_none());
+    });
+    assert!(db.fallbacks.read().unwrap().map.is_empty());
+    assert!(db.run_fallbacks.read().unwrap().map.is_empty());
+
+    // Simulate the catalog finishing mid-search in `fallback_for_diagram`: `catalog_pending()` was
+    // true before selection and becomes false before publication, while face count and `generation`
+    // stay unchanged. The provisional miss must still be rejected from the cache.
+    *db.diagram_search_hook.lock().unwrap() = Some(Box::new(|db| {
+        db.ensure_catalog_ready();
+    }));
+    let gen_before = db.generation();
+    let faces_before = db.read_faces().len();
+    crate::without_blocking_catalog(|| {
+        assert!(db.fallback_for_diagram(&['\u{F0200}', '\u{F0201}'], primary.id(), false).is_none());
+    });
+    assert!(db.is_cataloged(), "hook completed the catalog mid-search");
+    assert_eq!(db.generation(), gen_before);
+    assert_eq!(db.read_faces().len(), faces_before);
+    assert!(db.diagram_fallbacks.read().unwrap().map.is_empty(), "provisional diagram miss must not enter cache when catalog finishes mid-search");
+
+    // Subsequent lookups after catalog completion find and cache the installed system font.
+    assert_eq!(db.fallback_for('\u{F0200}', primary.id()).unwrap().family, family);
+    assert_eq!(db.fallback_for_run(&['\u{F0200}', '\u{F0201}'], primary.id(), false, false).unwrap().family, family);
+    assert_eq!(db.fallback_for_diagram(&['\u{F0200}', '\u{F0201}'], primary.id(), false).unwrap().family, family);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn deferred_fallback_skips_searching_mutex_while_catalog_is_pending() {
+    let dir = font_dir("defer-searching-mutex");
+    let _ = std::fs::remove_file(dir.join("Sysfont-Regular.ttf"));
+    let _ = std::fs::remove_file(dir.join("Sub/Sysfont-Bold.TTF"));
+
+    let db = &FontDb::with_font_dirs(vec![dir.clone()]);
+    let primary = db.face("Source Sans 3", "Regular");
+    assert!(!db.is_cataloged());
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let _guard = db.searching.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        s.spawn(move || {
+            let res = crate::without_blocking_catalog(|| db.fallback_for('\u{F0200}', primary.id()));
+            let _ = done_tx.send(res);
+        });
+        let res = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+        let _ = release_tx.send(());
+        let res = res.expect("deferred fallback must not block on searching mutex while catalog is pending");
+        assert!(res.is_none());
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
