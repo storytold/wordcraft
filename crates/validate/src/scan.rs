@@ -1528,7 +1528,7 @@ fn open_checked_attributes<'a>(
 ) -> Option<Vec<Attribute<'a>>> {
     observation_contract! {
         rules: "-";
-        collections: "type.Vec*2";
+        collections: "field.declared*3,field.entities*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
