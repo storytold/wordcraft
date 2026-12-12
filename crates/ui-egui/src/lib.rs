@@ -339,6 +339,12 @@ pub(crate) fn lenient_styles_pane_dock<'de, D: serde::Deserializer<'de>>(d: D) -
     Ok(v.as_str().and_then(wordcraft_engine::StylesPaneDock::parse).unwrap_or_default())
 }
 
+/// Junk in the saved Numerals choice reads as the default, so the rest of the file still loads.
+pub(crate) fn lenient_numerals<'de, D: serde::Deserializer<'de>>(d: D) -> Result<wordcraft_layout::NumeralMode, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(v.as_str().and_then(wordcraft_layout::NumeralMode::parse).unwrap_or_default())
+}
+
 /// Anything but four finite numbers reads as no saved rect; `craft_ui::panes` brings a saved one
 /// back inside the window.
 pub(crate) fn lenient_float_rect<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<[f32; 4]>, D::Error> {
@@ -540,6 +546,8 @@ pub struct WordApp {
     pub(crate) closing: Option<app::Closing>,
     /// The file dialog the host is showing, and what its answer is for ([`file_dialogs`]).
     file_dialog: Option<file_dialogs::PendingDialog>,
+    /// Desktop hosts that parent native panels by window submit one pick at a time.
+    file_panel_queue: Option<file_dialogs::FilePanelQueue>,
     /// Whether the in-app file chooser is forced in place of the system one.
     pub(crate) fallback_chooser: bool,
     /// File › Info: the property field being typed in and the document revision after its last

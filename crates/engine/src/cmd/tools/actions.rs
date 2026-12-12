@@ -261,28 +261,41 @@ pub(super) fn hf_nav(s: &mut Session, dir: i32) -> CmdResult {
     sel_result(s)
 }
 
+/// The most ranges `select.similar` returns; `runs` still counts every match.
+const MAX_SIMILAR_RANGES: usize = 500;
+
+/// Until separate selections are supported, select only the first match. Return the first
+/// [`MAX_SIMILAR_RANGES`] ranges so a caller can act on the matches without selecting the
+/// differently formatted text between; `truncated` says when more matches were left out.
 pub(super) fn select_similar(s: &mut Session, _: &Value) -> CmdResult {
     let f = s.sel.ordered().0;
     let target = s.doc.para_at(&f).map(|p| p.props_of_char(f.off).clone()).unwrap_or_default();
-    let mut first: Option<Pos> = None;
-    let mut last: Option<Pos> = None;
-    let mut count = 0;
+    let mut ranges = Vec::new();
     for path in s.doc.para_paths(f.story) {
         let Some(p) = s.doc.para(f.story, &path) else { continue };
         for (r, c) in p.run_ranges() {
             if *c == target {
-                count += 1;
-                if first.is_none() {
-                    first = Some(Pos { story: f.story, path: path.clone(), off: r.start });
-                }
-                last = Some(Pos { story: f.story, path: path.clone(), off: r.end });
+                ranges.push(Selection {
+                    anchor: Pos { story: f.story, path: path.clone(), off: r.start },
+                    focus: Pos { story: f.story, path: path.clone(), off: r.end },
+                });
             }
         }
     }
-    if let (Some(a), Some(b)) = (first, last) {
-        s.sel = Selection { anchor: a, focus: b };
+    let runs = ranges.len();
+    if let Some(first) = ranges.first() {
+        s.sel = first.clone();
+        // The same corners can belong to an old column or table-cell selection.
+        s.column = None;
+        s.column_mode = false;
+        s.pending = None;
     }
-    Ok(json!({"runs": count}))
+    if runs > 1 {
+        s.status = format!("Selected the first of {runs} runs with similar formatting; the others are not selected.");
+    }
+    let truncated = runs > MAX_SIMILAR_RANGES;
+    ranges.truncate(MAX_SIMILAR_RANGES);
+    Ok(json!({"runs": runs, "ranges": ranges, "truncated": truncated}))
 }
 
 /// Tools › Customize Keyboard: read and change the custom keyboard shortcuts (the session's
