@@ -3,7 +3,7 @@
 //! honour the user's (and system's) configured family aliases without spawning a subprocess per
 //! lookup.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use quick_xml::Reader;
@@ -15,10 +15,8 @@ const MAX_INCLUDE_DEPTH: usize = 8;
 const MAX_FILES: usize = 256;
 /// Maximum size of a single `.conf` file read (1 MiB).
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
-/// Maximum alias-chaining hops when resolving one family name.
-const MAX_ALIAS_HOPS: usize = 4;
-/// Maximum families visited while resolving one alias chain.
-const MAX_VISITED_FAMILIES: usize = 32;
+/// Maximum number of family entries retained while evaluating rules for one query.
+const MAX_CANDIDATE_FAMILIES: usize = 64;
 
 /// Generic CSS / fontconfig family names that classify a family rather than naming a concrete
 /// replacement font.
@@ -40,13 +38,24 @@ const GENERIC_FAMILIES: &[&str] = &[
     "mono",
 ];
 
-/// Concrete family aliases parsed from fontconfig XML files, split by source so explicit user
-/// rules (`~/.config/fontconfig/`, `~/.fonts.conf*`) take precedence over distro rules
-/// (`/etc/fonts/conf.d/`).
+/// Concrete family substitution rules parsed from fontconfig XML files in document + `<include>`
+/// order, tagged by source so explicit user rules (`~/.config/fontconfig/`, `~/.fonts.conf*`)
+/// take precedence over distro rules (`/etc/fonts/conf.d/`).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FontconfigAliases {
-    user: HashMap<String, Vec<String>>,
-    system: HashMap<String, Vec<String>>,
+    rules: Vec<FamilyRule>,
+    /// Lowercased source family names referenced by any user rule (O(1) fast-reject).
+    user_sources: HashSet<String>,
+    /// Lowercased source family names referenced by any system rule (O(1) fast-reject).
+    system_sources: HashSet<String>,
+}
+
+/// One `<alias>` or unconditional `<match target="pattern">` rule on `family`.
+#[derive(Clone, Debug)]
+struct FamilyRule {
+    sources: Vec<String>,
+    edits: Vec<(EditMode, Vec<String>)>,
+    is_user: bool,
 }
 
 /// One `<include>` directive encountered in a fontconfig XML file.
@@ -54,6 +63,13 @@ pub(crate) struct FontconfigAliases {
 struct IncludeDirective {
     path: String,
     prefix: Option<String>,
+}
+
+/// Ordered items produced while parsing one fontconfig XML file so `<include>` directives are
+/// processed strictly in place at their document position.
+enum ConfigItem {
+    Rule(FamilyRule),
+    Include(IncludeDirective),
 }
 
 /// Environment locations used to resolve fontconfig roots and `<include>` directives.
@@ -66,11 +82,21 @@ pub(crate) struct FontconfigEnv {
     pub(crate) default_system_dirs: Vec<PathBuf>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Fontconfig `<edit name="family" mode="...">` semantics (`fonts-conf(5)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EditMode {
+    /// Replaces the matched family entry in place.
     Assign,
+    /// Replaces the entire family list.
+    AssignReplace,
+    /// Inserts immediately before the matched family entry (`<alias><prefer>`).
     Prepend,
+    /// Inserts at index 0 (front of the family list).
+    PrependFirst,
+    /// Inserts immediately after the matched family entry (`<alias><accept>`).
     Append,
+    /// Appends at the end of the family list (`<alias><default>`).
+    AppendLast,
 }
 
 #[derive(Default)]
@@ -92,11 +118,13 @@ impl FontconfigAliases {
         let mut aliases = Self::default();
         let mut state = LoadState::default();
         if let Some(file) = &env.fontconfig_file {
-            let is_user = !is_system_config_path(file);
-            aliases.load_path(file, is_user, env, 0, &mut state);
+            if let Some(resolved) = resolve_fontconfig_file(file, env) {
+                let is_user = env.is_under_user_dir(&resolved) || !is_system_config_path(&resolved);
+                aliases.load_path(&resolved, is_user, env, 0, &mut state);
+            }
             return aliases;
         }
-        let system_dirs = if env.fontconfig_path.is_empty() { &env.default_system_dirs } else { &env.fontconfig_path };
+        let system_dirs = env.search_dirs();
         for dir in system_dirs {
             let conf = dir.join("fonts.conf");
             if conf.is_file() {
@@ -115,96 +143,87 @@ impl FontconfigAliases {
     #[cfg(test)]
     pub(crate) fn from_xml(xml: &str, is_user: bool) -> Self {
         let mut fc = Self::default();
-        fc.parse_xml(xml, is_user);
+        for item in parse_xml_items(xml, is_user) {
+            if let ConfigItem::Rule(rule) = item {
+                fc.push_rule(rule);
+            }
+        }
         fc
     }
 
-    /// Resolve a user-configured alias for `family` to the first installed family found via
-    /// bounded breadth-first chaining (user rules first, then system rules for subsequent hops).
+    /// Resolve a user-configured alias for `family` to the first installed family found by
+    /// evaluating user rules in document order (then chaining newly introduced candidates through
+    /// system rules if none of the direct user candidates is installed).
     pub(crate) fn resolve_user(&self, family: &str, has_family: impl Fn(&str) -> bool) -> Option<String> {
-        let key = normalize_key(family);
-        let initial = self.user.get(&key)?;
-        self.resolve_chain(&key, initial, has_family)
+        self.reachable_targets(family, true).into_iter().find(|cand| has_family(cand))
     }
 
     /// Resolve a system-configured alias for `family` to the first installed family.
     pub(crate) fn resolve_system(&self, family: &str, has_family: impl Fn(&str) -> bool) -> Option<String> {
-        let key = normalize_key(family);
-        let initial = self.system.get(&key)?;
-        self.resolve_chain(&key, initial, has_family)
+        self.reachable_targets(family, false).into_iter().find(|cand| has_family(cand))
     }
 
-    /// All concrete alias targets reachable from `family` starting from user rules (or system
-    /// rules when `user_only` is false), in breadth-first order.
+    /// Concrete alias targets produced for `family` by evaluating user rules (with optional system
+    /// rule chaining for targets they introduce) or system rules alone, in Fontconfig order.
     pub(crate) fn reachable_targets(&self, family: &str, user_only: bool) -> Vec<String> {
         let key = normalize_key(family);
-        let Some(initial) = (if user_only { self.user.get(&key) } else { self.system.get(&key) }) else {
+        if key.is_empty() || is_generic_family(&key) {
             return Vec::new();
-        };
-        self.collect_chain(&key, initial)
-    }
-
-    fn resolve_chain(&self, start_key: &str, initial: &[String], has_family: impl Fn(&str) -> bool) -> Option<String> {
-        self.collect_chain(start_key, initial).into_iter().find(|cand| has_family(cand))
-    }
-
-    fn collect_chain(&self, start_key: &str, initial: &[String]) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        seen.insert(start_key.to_string());
-        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-        for target in initial {
-            let k = normalize_key(target);
-            if seen.insert(k) {
-                out.push(target.clone());
-                queue.push_back((target.clone(), 1));
-            }
         }
-        while let Some((current, depth)) = queue.pop_front() {
-            if depth >= MAX_ALIAS_HOPS || seen.len() >= MAX_VISITED_FAMILIES {
-                continue;
+        if user_only {
+            if !self.user_sources.contains(&key) {
+                return Vec::new();
             }
-            let k = normalize_key(&current);
-            let next_lists = self.user.get(&k).into_iter().chain(self.system.get(&k));
-            for list in next_lists {
-                for next in list {
-                    if seen.len() >= MAX_VISITED_FAMILIES {
-                        return out;
-                    }
-                    let nk = normalize_key(next);
-                    if seen.insert(nk) {
-                        out.push(next.clone());
-                        queue.push_back((next.clone(), depth + 1));
+            let direct = self.evaluate_rules(family.trim(), true);
+            if direct.is_empty() {
+                return Vec::new();
+            }
+            let mut out = direct.clone();
+            // Allow a user alias (e.g. `Corp Cond -> Arial Narrow`) to chain through system rules
+            // (`Arial Narrow -> Liberation Sans Narrow`) after direct user targets.
+            for cand in &direct {
+                if self.system_sources.contains(&normalize_key(cand)) {
+                    for chained in self.evaluate_rules(cand, false) {
+                        if !chained.eq_ignore_ascii_case(family.trim()) {
+                            push_unique(&mut out, chained);
+                        }
                     }
                 }
+            }
+            return out;
+        }
+        if !self.system_sources.contains(&key) {
+            return Vec::new();
+        }
+        self.evaluate_rules(family.trim(), false)
+    }
+
+    fn evaluate_rules(&self, family: &str, is_user: bool) -> Vec<String> {
+        let mut families = vec![family.to_string()];
+        let mut matched_any = false;
+        for rule in self.rules.iter().filter(|r| r.is_user == is_user) {
+            if apply_rule(&mut families, rule) {
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for cand in families {
+            if !cand.eq_ignore_ascii_case(family) && !is_generic_family(&cand) {
+                push_unique(&mut out, cand);
             }
         }
         out
     }
 
-    /// Parse one fontconfig XML document into `self` and return any `<include>` directives it
-    /// contained, in document order.
-    fn parse_xml(&mut self, xml: &str, is_user: bool) -> Vec<IncludeDirective> {
-        let mut reader = Reader::from_str(xml);
-        reader.config_mut().trim_text(true);
-        let mut includes = Vec::new();
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                    b"alias" => self.parse_alias(&mut reader, is_user),
-                    b"match" => self.parse_match(&mut reader, &e, is_user),
-                    b"include" => {
-                        if let Some(inc) = parse_include(&mut reader, &e) {
-                            includes.push(inc);
-                        }
-                    }
-                    _ => {}
-                },
-                Ok(Event::Eof) | Err(_) => break,
-                _ => {}
-            }
+    fn push_rule(&mut self, rule: FamilyRule) {
+        let index = if rule.is_user { &mut self.user_sources } else { &mut self.system_sources };
+        for s in &rule.sources {
+            index.insert(s.clone());
         }
-        includes
+        self.rules.push(rule);
     }
 
     fn load_path(&mut self, path: &Path, is_user: bool, env: &FontconfigEnv, depth: usize, state: &mut LoadState) {
@@ -225,11 +244,15 @@ impl FontconfigAliases {
         }
         state.files_read += 1;
         let Ok(xml) = std::fs::read_to_string(path) else { return };
-        let includes = self.parse_xml(&xml, is_user);
         let base_dir = path.parent();
-        for inc in includes {
-            if let Some((target, child_is_user)) = resolve_include(&inc, base_dir, env, is_user) {
-                self.load_path(&target, child_is_user, env, depth + 1, state);
+        for item in parse_xml_items(&xml, is_user) {
+            match item {
+                ConfigItem::Rule(rule) => self.push_rule(rule),
+                ConfigItem::Include(inc) => {
+                    if let Some((target, child_is_user)) = resolve_include(&inc, base_dir, env, is_user) {
+                        self.load_path(&target, child_is_user, env, depth + 1, state);
+                    }
+                }
             }
         }
     }
@@ -251,163 +274,248 @@ impl FontconfigAliases {
             self.load_path(&path, is_user, env, depth + 1, state);
         }
     }
+}
 
-    fn parse_alias(&mut self, reader: &mut Reader<&[u8]>, is_user: bool) {
-        let mut sources = Vec::new();
-        let mut prefer = Vec::new();
-        let mut accept = Vec::new();
-        let mut default = Vec::new();
-        let mut section: Option<u8> = None; // b'p', b'a', b'd'
-        let mut depth = 1usize;
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(e)) => {
-                    let name = e.local_name();
-                    if depth == 1 {
-                        match name.as_ref() {
-                            b"family" => {
-                                if let Some(text) = read_element_text(reader) {
-                                    sources.push(text);
-                                }
-                                continue;
-                            }
-                            b"prefer" => section = Some(b'p'),
-                            b"accept" => section = Some(b'a'),
-                            b"default" => section = Some(b'd'),
-                            _ => {}
-                        }
-                    } else if depth == 2 && name.as_ref() == b"family" {
-                        if let Some(text) = read_element_text(reader) {
-                            match section {
-                                Some(b'p') => prefer.push(text),
-                                Some(b'a') => accept.push(text),
-                                Some(b'd') => default.push(text),
-                                _ => {}
-                            }
-                        }
-                        continue;
-                    }
-                    depth += 1;
-                }
-                Ok(Event::End(_)) => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 1 {
-                        section = None;
-                    } else if depth == 0 {
-                        break;
-                    }
-                }
-                Ok(Event::Eof) | Err(_) => break,
-                _ => {}
-            }
-        }
-        for source in &sources {
-            self.apply_edit(is_user, source, &prefer, EditMode::Prepend);
-            self.apply_edit(is_user, source, &accept, EditMode::Append);
-            self.apply_edit(is_user, source, &default, EditMode::Append);
-        }
-    }
-
-    fn parse_match(&mut self, reader: &mut Reader<&[u8]>, start: &BytesStart<'_>, is_user: bool) {
-        let target = attr_value(start, b"target");
-        let is_pattern = target.as_deref().is_none_or(|t| t.eq_ignore_ascii_case("pattern"));
-        let mut eligible = is_pattern;
-        let mut family_tests = 0usize;
-        let mut sources: Vec<String> = Vec::new();
-        let mut edits: Vec<(EditMode, Vec<String>)> = Vec::new();
-        let mut depth = 1usize;
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(e)) => {
-                    if depth == 1 && eligible {
-                        match e.local_name().as_ref() {
-                            b"test" => {
-                                if let Some(found) = parse_family_test(reader, &e) {
-                                    family_tests += 1;
-                                    if family_tests == 1 {
-                                        sources = found;
-                                    } else {
-                                        eligible = false;
-                                    }
-                                } else {
-                                    eligible = false;
-                                }
-                                continue;
-                            }
-                            b"edit" => {
-                                if let Some(edit) = parse_family_edit(reader, &e) {
-                                    edits.push(edit);
-                                }
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-                    depth += 1;
-                }
-                Ok(Event::Empty(e)) if depth == 1 && e.local_name().as_ref() == b"test" => {
-                    eligible = false;
-                }
-                Ok(Event::End(_)) => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                Ok(Event::Eof) | Err(_) => break,
-                _ => {}
-            }
-        }
-        if !eligible || family_tests != 1 {
-            return;
-        }
-        for source in &sources {
-            for (mode, targets) in &edits {
-                self.apply_edit(is_user, source, targets, *mode);
-            }
-        }
-    }
-
-    fn apply_edit(&mut self, is_user: bool, source: &str, raw_targets: &[String], mode: EditMode) {
-        let source_key = normalize_key(source);
-        if source_key.is_empty() || is_generic_family(&source_key) {
-            return;
-        }
-        let targets: Vec<String> = raw_targets
-            .iter()
-            .map(|t| t.trim())
-            .filter(|t| !t.is_empty() && !is_generic_family(t) && !t.eq_ignore_ascii_case(source.trim()))
-            .map(str::to_string)
-            .collect();
-        if targets.is_empty() {
-            return;
-        }
-        let map = if is_user { &mut self.user } else { &mut self.system };
-        let entry = map.entry(source_key).or_default();
+/// Apply one rule to `families` using Fontconfig's `FcConfigSubstituteWithPat` edit semantics.
+/// Returns whether the rule matched the current `families` list.
+fn apply_rule(families: &mut Vec<String>, rule: &FamilyRule) -> bool {
+    let Some(mut idx) = families.iter().position(|f| rule.sources.iter().any(|s| s.eq_ignore_ascii_case(f))) else {
+        return false;
+    };
+    let matched_name = families[idx].clone();
+    for (mode, raw_targets) in &rule.edits {
         match mode {
             EditMode::Assign => {
-                entry.clear();
-                for t in targets {
-                    push_unique(entry, t);
+                let targets = dedup_targets(raw_targets);
+                if !targets.is_empty() && idx < families.len() {
+                    families.splice(idx..=idx, targets);
+                }
+            }
+            EditMode::AssignReplace => {
+                let targets = dedup_targets(raw_targets);
+                if !targets.is_empty() {
+                    *families = targets;
+                    idx = 0;
                 }
             }
             EditMode::Prepend => {
-                let mut combined = Vec::with_capacity(targets.len() + entry.len());
-                for t in targets {
-                    push_unique(&mut combined, t);
+                let targets = non_self_targets(raw_targets, &matched_name);
+                if !targets.is_empty() && idx <= families.len() {
+                    let added = targets.len();
+                    families.splice(idx..idx, targets);
+                    idx = idx.saturating_add(added);
                 }
-                for existing in entry.drain(..) {
-                    push_unique(&mut combined, existing);
+            }
+            EditMode::PrependFirst => {
+                let targets = non_self_targets(raw_targets, &matched_name);
+                if !targets.is_empty() {
+                    let added = targets.len();
+                    families.splice(0..0, targets);
+                    idx = idx.saturating_add(added);
                 }
-                *entry = combined;
             }
             EditMode::Append => {
-                for t in targets {
-                    push_unique(entry, t);
+                let targets = non_self_targets(raw_targets, &matched_name);
+                if !targets.is_empty() && idx < families.len() {
+                    let at = idx + 1;
+                    families.splice(at..at, targets);
                 }
             }
+            EditMode::AppendLast => {
+                let targets = non_self_targets(raw_targets, &matched_name);
+                families.extend(targets);
+            }
+        }
+        if families.len() > MAX_CANDIDATE_FAMILIES {
+            families.truncate(MAX_CANDIDATE_FAMILIES);
         }
     }
+    true
+}
+
+fn dedup_targets(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for t in raw {
+        push_unique(&mut out, t.clone());
+    }
+    out
+}
+
+fn non_self_targets(raw: &[String], matched_name: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for t in raw {
+        if !t.eq_ignore_ascii_case(matched_name) {
+            push_unique(&mut out, t.clone());
+        }
+    }
+    out
+}
+
+/// Parse one fontconfig XML document into an ordered list of rules and `<include>` directives.
+fn parse_xml_items(xml: &str, is_user: bool) -> Vec<ConfigItem> {
+    let mut reader = Reader::from_str(xml);
+    // Keep text untrimmed across entity/CDATA boundaries (`A &amp; B` splits into separate events);
+    // `read_element_text` trims the assembled value once at the end.
+    let mut items = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                b"alias" => {
+                    if let Some(rule) = parse_alias(&mut reader, is_user) {
+                        items.push(ConfigItem::Rule(rule));
+                    }
+                }
+                b"match" => {
+                    if let Some(rule) = parse_match(&mut reader, &e, is_user) {
+                        items.push(ConfigItem::Rule(rule));
+                    }
+                }
+                b"include" => {
+                    if let Some(inc) = parse_include(&mut reader, &e) {
+                        items.push(ConfigItem::Include(inc));
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    items
+}
+
+fn parse_alias(reader: &mut Reader<&[u8]>, is_user: bool) -> Option<FamilyRule> {
+    let mut sources = Vec::new();
+    let mut prefer = Vec::new();
+    let mut accept = Vec::new();
+    let mut default = Vec::new();
+    let mut section: Option<u8> = None; // b'p', b'a', b'd'
+    let mut depth = 1usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let name = e.local_name();
+                if depth == 1 {
+                    match name.as_ref() {
+                        b"family" => {
+                            if let Some(text) = read_element_text(reader) {
+                                sources.push(text);
+                            }
+                            continue;
+                        }
+                        b"prefer" => section = Some(b'p'),
+                        b"accept" => section = Some(b'a'),
+                        b"default" => section = Some(b'd'),
+                        _ => {}
+                    }
+                } else if depth == 2 && name.as_ref() == b"family" {
+                    if let Some(text) = read_element_text(reader) {
+                        match section {
+                            Some(b'p') => prefer.push(text),
+                            Some(b'a') => accept.push(text),
+                            Some(b'd') => default.push(text),
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                depth += 1;
+            }
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+                if depth == 1 {
+                    section = None;
+                } else if depth == 0 {
+                    break;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    let edits = [(EditMode::Prepend, prefer), (EditMode::Append, accept), (EditMode::AppendLast, default)];
+    build_rule(sources, edits, is_user)
+}
+
+fn parse_match(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>, is_user: bool) -> Option<FamilyRule> {
+    let target = attr_value(start, b"target");
+    let is_pattern = target.as_deref().is_none_or(|t| t.eq_ignore_ascii_case("pattern"));
+    let mut eligible = is_pattern;
+    let mut family_tests = 0usize;
+    let mut sources: Vec<String> = Vec::new();
+    let mut edits: Vec<(EditMode, Vec<String>)> = Vec::new();
+    let mut depth = 1usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                if depth == 1 && eligible {
+                    match e.local_name().as_ref() {
+                        b"test" => {
+                            if let Some(found) = parse_family_test(reader, &e) {
+                                family_tests += 1;
+                                if family_tests == 1 {
+                                    sources = found;
+                                } else {
+                                    eligible = false;
+                                }
+                            } else {
+                                eligible = false;
+                            }
+                            continue;
+                        }
+                        b"edit" => {
+                            if let Some(edit) = parse_family_edit(reader, &e) {
+                                edits.push(edit);
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(e)) if depth == 1 && e.local_name().as_ref() == b"test" => {
+                eligible = false;
+            }
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    if !eligible || family_tests != 1 {
+        return None;
+    }
+    build_rule(sources, edits, is_user)
+}
+
+fn build_rule(raw_sources: Vec<String>, raw_edits: impl IntoIterator<Item = (EditMode, Vec<String>)>, is_user: bool) -> Option<FamilyRule> {
+    let mut sources = Vec::new();
+    for s in raw_sources {
+        let k = normalize_key(&s);
+        if !k.is_empty() && !is_generic_family(&k) && !sources.contains(&k) {
+            sources.push(k);
+        }
+    }
+    if sources.is_empty() {
+        return None;
+    }
+    let edits: Vec<(EditMode, Vec<String>)> = raw_edits
+        .into_iter()
+        .filter_map(|(mode, targets)| {
+            let filtered: Vec<String> =
+                targets.into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty() && !is_generic_family(t)).collect();
+            (!filtered.is_empty()).then_some((mode, filtered))
+        })
+        .collect();
+    if edits.is_empty() {
+        return None;
+    }
+    Some(FamilyRule { sources, edits, is_user })
 }
 
 impl FontconfigEnv {
@@ -426,6 +534,10 @@ impl FontconfigEnv {
             fontconfig_path,
             default_system_dirs: vec![PathBuf::from("/etc/fonts"), PathBuf::from("/usr/local/etc/fonts")],
         }
+    }
+
+    fn search_dirs(&self) -> &[PathBuf] {
+        if self.fontconfig_path.is_empty() { &self.default_system_dirs } else { &self.fontconfig_path }
     }
 
     fn xdg_dir(&self) -> Option<PathBuf> {
@@ -453,6 +565,33 @@ impl FontconfigEnv {
     }
 }
 
+/// Resolve `FONTCONFIG_FILE` per Fontconfig's `FcConfigFilename`: expand `~/...`, keep absolute
+/// paths as-is, and search `FONTCONFIG_PATH` (or the default system config directories) for
+/// relative names before falling back to the path as given.
+fn resolve_fontconfig_file(file: &Path, env: &FontconfigEnv) -> Option<PathBuf> {
+    if file.as_os_str().is_empty() {
+        return None;
+    }
+    if let Some(s) = file.to_str() {
+        if let Some(rest) = s.strip_prefix("~/") {
+            return Some(env.home.as_ref()?.join(rest));
+        }
+        if s == "~" {
+            return env.home.clone();
+        }
+    }
+    if file.is_absolute() {
+        return Some(file.to_path_buf());
+    }
+    for dir in env.search_dirs() {
+        let candidate = dir.join(file);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    Some(file.to_path_buf())
+}
+
 fn is_system_config_path(path: &Path) -> bool {
     path.starts_with("/etc/") || path.starts_with("/usr/") || path.starts_with("/nix/") || path.starts_with("/run/host/")
 }
@@ -475,7 +614,7 @@ fn resolve_include(inc: &IncludeDirective, base_dir: Option<&Path>, env: &Fontco
     let resolved = if path.is_absolute() {
         path.to_path_buf()
     } else if inc.prefix.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("default")) {
-        env.fontconfig_path.first().or_else(|| env.default_system_dirs.first()).map(|d| d.join(path)).or_else(|| base_dir.map(|b| b.join(path)))?
+        env.search_dirs().first().map(|d| d.join(path)).or_else(|| base_dir.map(|b| b.join(path)))?
     } else {
         base_dir?.join(path)
     };
@@ -506,9 +645,12 @@ fn parse_family_test(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>) -> Opti
 fn parse_family_edit(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>) -> Option<(EditMode, Vec<String>)> {
     let name_ok = attr_value(start, b"name").is_some_and(|n| n.eq_ignore_ascii_case("family"));
     let mode = match attr_value(start, b"mode").as_deref() {
-        None | Some("assign") | Some("assign_replace") => Some(EditMode::Assign),
-        Some("prepend") | Some("prepend_first") => Some(EditMode::Prepend),
-        Some("append") | Some("append_last") => Some(EditMode::Append),
+        None | Some("assign") => Some(EditMode::Assign),
+        Some("assign_replace") => Some(EditMode::AssignReplace),
+        Some("prepend") => Some(EditMode::Prepend),
+        Some("prepend_first") => Some(EditMode::PrependFirst),
+        Some("append") => Some(EditMode::Append),
+        Some("append_last") => Some(EditMode::AppendLast),
         _ => None,
     };
     let strings = collect_direct_strings(reader);
@@ -622,6 +764,11 @@ fn push_unique(list: &mut Vec<String>, value: String) {
 mod tests {
     use super::*;
 
+    fn temp_root(tag: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        std::env::temp_dir().join(format!("wc-fc-{tag}-{}-{unique}", std::process::id()))
+    }
+
     #[test]
     fn parses_alias_accept_prefer_and_ignores_generic_defaults() {
         let xml = r#"
@@ -649,8 +796,7 @@ mod tests {
           </alias>
         </fontconfig>
         "#;
-        let mut fc = FontconfigAliases::default();
-        fc.parse_xml(xml, true);
+        let fc = FontconfigAliases::from_xml(xml, true);
         assert_eq!(fc.resolve_user("Arial Nova Cond", |f| f == "Liberation Sans Narrow").as_deref(), Some("Liberation Sans Narrow"));
         assert_eq!(fc.resolve_user("arial nova cond", |f| f == "Liberation Sans Narrow").as_deref(), Some("Liberation Sans Narrow"));
         // `<prefer>` comes before `<accept>`.
@@ -659,6 +805,21 @@ mod tests {
         // Generic `<default><family>serif</family></default>` and `<family>sans-serif</family>` do not create aliases.
         assert_eq!(fc.resolve_user("Georgia", |_| true), None);
         assert_eq!(fc.resolve_user("sans-serif", |_| true), None);
+    }
+
+    #[test]
+    fn preserves_spaces_around_entities_and_cdata_in_family_names() {
+        let xml = r#"
+        <fontconfig>
+          <alias>
+            <family>  A &amp; B  </family>
+            <accept><family>  C <![CDATA[&]]> D  </family></accept>
+          </alias>
+        </fontconfig>
+        "#;
+        let fc = FontconfigAliases::from_xml(xml, true);
+        assert_eq!(fc.resolve_user("A & B", |f| f == "C & D").as_deref(), Some("C & D"));
+        assert_eq!(fc.resolve_user("A&B", |_| true), None);
     }
 
     #[test]
@@ -684,11 +845,40 @@ mod tests {
           </match>
         </fontconfig>
         "#;
-        let mut fc = FontconfigAliases::default();
-        fc.parse_xml(xml, true);
+        let fc = FontconfigAliases::from_xml(xml, true);
         assert_eq!(fc.resolve_user("Corp Cond", |f| f == "Liberation Sans Narrow").as_deref(), Some("Liberation Sans Narrow"));
         assert_eq!(fc.resolve_user("MyLatin", |_| true), None, "lang-conditional match is skipped");
         assert_eq!(fc.resolve_user("HintedFace", |_| true), None, "target=font match is skipped");
+    }
+
+    #[test]
+    fn sequential_assign_matches_evaluate_against_updated_family_state() {
+        // First assign removes `Brand Sans` from the pattern, so a later match on `Brand Sans`
+        // does not fire, while a later match on `Inter` does.
+        let xml = r#"
+        <fontconfig>
+          <match target="pattern">
+            <test name="family"><string>Brand Sans</string></test>
+            <edit name="family" mode="assign"><string>Inter</string></edit>
+          </match>
+          <match target="pattern">
+            <test name="family"><string>Brand Sans</string></test>
+            <edit name="family" mode="assign"><string>Source Serif 4</string></edit>
+          </match>
+          <match target="pattern">
+            <test name="family"><string>Chain Start</string></test>
+            <edit name="family" mode="assign"><string>Chain Mid</string></edit>
+          </match>
+          <match target="pattern">
+            <test name="family"><string>Chain Mid</string></test>
+            <edit name="family" mode="assign"><string>Liberation Sans Narrow</string></edit>
+          </match>
+        </fontconfig>
+        "#;
+        let fc = FontconfigAliases::from_xml(xml, true);
+        assert_eq!(fc.resolve_user("Brand Sans", |f| f == "Inter" || f == "Source Serif 4").as_deref(), Some("Inter"));
+        assert_eq!(fc.reachable_targets("Brand Sans", true), vec!["Inter"]);
+        assert_eq!(fc.resolve_user("Chain Start", |f| f == "Liberation Sans Narrow").as_deref(), Some("Liberation Sans Narrow"));
     }
 
     #[test]
@@ -701,16 +891,85 @@ mod tests {
           <alias><family>Cycle2</family><accept><family>Cycle1</family></accept></alias>
         </fontconfig>
         "#;
-        let mut fc = FontconfigAliases::default();
-        fc.parse_xml(xml, true);
+        let fc = FontconfigAliases::from_xml(xml, true);
         assert_eq!(fc.resolve_user("A", |f| f == "C").as_deref(), Some("C"));
         assert_eq!(fc.resolve_user("Cycle1", |f| f == "Installed").as_deref(), None);
     }
 
     #[test]
+    fn processes_includes_in_place_at_document_position() {
+        let root = temp_root("include-order");
+        let conf_d = root.join("conf.d");
+        std::fs::create_dir_all(&conf_d).unwrap();
+
+        // Included rule prefers `Source Serif 4` and accepts `Source Sans 3`.
+        std::fs::write(
+            conf_d.join("10-inc.conf"),
+            r#"<fontconfig>
+              <alias><family>Brand Prefer</family><prefer><family>Source Serif 4</family></prefer></alias>
+              <alias><family>Brand Accept</family><accept><family>Source Sans 3</family></accept></alias>
+              <match target="pattern">
+                <test name="family"><string>Brand PrependFirst</string></test>
+                <edit name="family" mode="prepend_first"><string>Source Serif 4</string></edit>
+              </match>
+            </fontconfig>"#,
+        )
+        .unwrap();
+
+        // Parent has `<include>` FIRST, then its own rules AFTER `<include>`:
+        // - For `Brand Prefer` (`mode="prepend"`, before matched element): included rule ran first
+        //   (`["Source Serif 4", "Brand Prefer"]`), then parent inserts `Inter` before `Brand Prefer`
+        //   (`["Source Serif 4", "Inter", "Brand Prefer"]`).
+        // - For `Brand Accept` (`mode="append"`, right after matched element): included rule ran first
+        //   (`["Brand Accept", "Source Sans 3"]`), then parent inserts `Inter` right after `Brand Accept`
+        //   (`["Brand Accept", "Inter", "Source Sans 3"]`), so `Inter` wins.
+        // - For `Brand PrependFirst` (`mode="prepend_first"`, at index 0): parent ran after include, so `Inter` wins.
+        std::fs::write(
+            root.join("fonts.conf"),
+            r#"<fontconfig>
+              <include>conf.d</include>
+              <alias><family>Brand Prefer</family><prefer><family>Inter</family></prefer></alias>
+              <alias><family>Brand Accept</family><accept><family>Inter</family></accept></alias>
+              <match target="pattern">
+                <test name="family"><string>Brand PrependFirst</string></test>
+                <edit name="family" mode="prepend_first"><string>Inter</string></edit>
+              </match>
+            </fontconfig>"#,
+        )
+        .unwrap();
+
+        let env = FontconfigEnv { fontconfig_file: Some(root.join("fonts.conf")), ..Default::default() };
+        let fc = FontconfigAliases::load_with_env(&env);
+        assert_eq!(fc.reachable_targets("Brand Prefer", true), vec!["Source Serif 4", "Inter"]);
+        assert_eq!(fc.reachable_targets("Brand Accept", true), vec!["Inter", "Source Sans 3"]);
+        assert_eq!(fc.reachable_targets("Brand PrependFirst", true), vec!["Inter", "Source Serif 4"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolves_relative_fontconfig_file_via_fontconfig_path() {
+        let root = temp_root("rel-file");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("custom.conf"),
+            r#"<fontconfig>
+              <alias binding="same">
+                <family>Relative Root Font</family>
+                <accept><family>Liberation Sans Narrow</family></accept>
+              </alias>
+            </fontconfig>"#,
+        )
+        .unwrap();
+
+        let env = FontconfigEnv { fontconfig_file: Some(PathBuf::from("custom.conf")), fontconfig_path: vec![root.clone()], ..Default::default() };
+        let fc = FontconfigAliases::load_with_env(&env);
+        assert_eq!(fc.resolve_user("Relative Root Font", |f| f == "Liberation Sans Narrow").as_deref(), Some("Liberation Sans Narrow"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn loads_system_and_user_conf_dirs_in_order() {
-        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("wc-fc-test-{}-{unique}", std::process::id()));
+        let root = temp_root("dirs");
         let sys_conf_d = root.join("etc/fonts/conf.d");
         let user_conf_d = root.join("home/.config/fontconfig/conf.d");
         std::fs::create_dir_all(&sys_conf_d).unwrap();

@@ -283,26 +283,48 @@ impl FontDb {
     }
 
     /// Lazily loaded fontconfig aliases for this database (empty for isolated test databases and
-    /// non-Unix/macOS platforms unless injected in tests). Never held across `has_family` lookups.
+    /// non-Unix/macOS platforms unless injected in tests). Never held across `has_family` lookups,
+    /// and retries if a concurrent rescan bumps `generation` while loading.
     #[cfg(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos")))))]
     fn fontconfig_aliases(&self) -> Arc<crate::fontconfig::FontconfigAliases> {
-        if let Some(aliases) = self.fontconfig.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
-            return aliases;
-        }
-        let loaded = if self.font_dirs.is_empty() {
-            crate::fontconfig::FontconfigAliases::default()
-        } else {
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                crate::fontconfig::FontconfigAliases::load_from_env()
-            }
-            #[cfg(not(all(unix, not(target_os = "macos"))))]
-            {
+        self.get_or_load_fontconfig(|| {
+            if self.font_dirs.is_empty() {
                 crate::fontconfig::FontconfigAliases::default()
+            } else {
+                #[cfg(all(unix, not(target_os = "macos")))]
+                {
+                    crate::fontconfig::FontconfigAliases::load_from_env()
+                }
+                #[cfg(not(all(unix, not(target_os = "macos"))))]
+                {
+                    crate::fontconfig::FontconfigAliases::default()
+                }
             }
-        };
-        let mut slot = self.fontconfig.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.get_or_insert_with(|| Arc::new(loaded)).clone()
+        })
+    }
+
+    /// Return the cached fontconfig aliases, or compute them via `loader` and cache only if no
+    /// concurrent rescan invalidated `generation` during the load.
+    #[cfg(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos")))))]
+    pub(crate) fn get_or_load_fontconfig(
+        &self,
+        loader: impl Fn() -> crate::fontconfig::FontconfigAliases,
+    ) -> Arc<crate::fontconfig::FontconfigAliases> {
+        const MAX_LOAD_RETRIES: usize = 4;
+        for _ in 0..MAX_LOAD_RETRIES {
+            if let Some(aliases) = self.fontconfig.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+                return aliases;
+            }
+            let generation = self.generation.load(Ordering::Acquire);
+            let loaded = Arc::new(loader());
+            let mut slot = self.fontconfig.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.generation.load(Ordering::Acquire) != generation {
+                continue;
+            }
+            return slot.get_or_insert(loaded).clone();
+        }
+        // Concurrent rescans outpaced retries: return a fresh snapshot without caching a stale one.
+        Arc::new(loader())
     }
 
     /// Resolve a user-configured fontconfig alias for `family` to an installed family.
@@ -349,7 +371,8 @@ impl FontDb {
     /// Inject parsed fontconfig aliases into an isolated test database.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn set_fontconfig_aliases(&self, aliases: crate::fontconfig::FontconfigAliases) {
-        *self.fontconfig.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(aliases));
+        let mut slot = self.fontconfig.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(Arc::new(aliases));
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 }
