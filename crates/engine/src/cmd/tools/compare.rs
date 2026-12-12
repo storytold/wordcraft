@@ -399,7 +399,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
     let key = |b: &Arc<Block>| match &**b {
         Block::Para(p) => ctx.opts.key(&p.plain_text()),
         // Tables match as a whole, by their text.
-        Block::Table(_) => format!("\u{0}table\u{0}{}", ctx.opts.key(&block_text(b, depth))),
+        Block::Table(_) => format!("\u{0}table\u{0}{}", ctx.opts.key(&block_text(b, depth, &mut Paragraph::plain_text))),
     };
     let ops = lcs_ops(&old.iter().map(key).collect::<Vec<_>>(), &new.iter().map(key).collect::<Vec<_>>(), ctx.budget);
     let mut out: Vec<Arc<Block>> = Vec::new();
@@ -615,7 +615,7 @@ fn collect_note_info(doc: &Document, ids: &[u32], kind: wordcraft_doc::PartKind,
     let mut ref_map = note_reference_map(doc, kind, opts);
     ids.iter()
         .map(|&id| {
-            let text = doc.parts.get(&id).map(part_text).unwrap_or_default();
+            let text = doc.parts.get(&id).map(|p| part_text(p, &mut Paragraph::plain_text)).unwrap_or_default();
             let key = opts.key(&text);
             let tokens: Vec<String> = if opts.characters {
                 key.chars().filter(|c| !c.is_whitespace()).take(MAX_SIMILARITY_TOKENS).map(|c| c.to_string()).collect()
@@ -1550,9 +1550,36 @@ fn remap_block_media(b: &mut Block, map: &mut dyn FnMut(&str) -> Option<String>)
     }
 }
 
-/// Returns the plain text of a part's blocks.
-fn part_text(p: &wordcraft_doc::Part) -> String {
-    p.blocks.iter().map(|b| block_text(b, 0)).collect::<Vec<_>>().join("\n")
+/// A text box's visible text and the guides that format its base characters. Record their
+/// positions so changing the first of two identical base strings counts as a distinct change.
+#[derive(Default, PartialEq)]
+struct TextBoxKey {
+    text: String,
+    guides: Vec<(usize, usize, InlineObject)>,
+}
+
+fn text_box_key(part: &wordcraft_doc::Part, formatting: bool) -> TextBoxKey {
+    let mut guides = Vec::new();
+    let mut paragraph = 0usize;
+    let mut read = |p: &Paragraph| {
+        if formatting && p.objects.iter().any(|o| matches!(o, InlineObject::Ruby { .. })) {
+            for (off, obj) in p.objects_with_offsets().filter(|(_, o)| matches!(o, InlineObject::Ruby { .. })) {
+                let mut guide = obj.clone();
+                if let InlineObject::Ruby { props, .. } = &mut guide {
+                    **props = props.formatting();
+                }
+                guides.push((paragraph, off, guide));
+            }
+        }
+        paragraph = paragraph.saturating_add(1);
+        p.plain_text()
+    };
+    let text = part_text(part, &mut read);
+    TextBoxKey { text, guides }
+}
+
+fn part_text(part: &wordcraft_doc::Part, para_text: &mut impl FnMut(&Paragraph) -> String) -> String {
+    part.blocks.iter().map(|b| block_text(b, 0, para_text)).collect::<Vec<_>>().join("\n")
 }
 
 /// Collects media keys referenced by `root` and any nested graphic/group children iteratively.
@@ -1615,12 +1642,17 @@ fn table_media_keys(table: &wordcraft_doc::table::Table) -> Vec<&str> {
 }
 
 /// A block's text (a table's cells in order), for matching blocks.
-fn block_text(b: &Block, depth: usize) -> String {
+fn block_text(b: &Block, depth: usize, para_text: &mut impl FnMut(&Paragraph) -> String) -> String {
     match b {
-        Block::Para(p) => p.plain_text(),
-        Block::Table(t) if depth < wordcraft_doc::table::MAX_TABLE_DEPTH => {
-            t.rows.iter().flat_map(|r| r.cells.iter()).flat_map(|c| c.blocks.iter()).map(|x| block_text(x, depth + 1)).collect::<Vec<_>>().join("\t")
-        }
+        Block::Para(p) => para_text(p),
+        Block::Table(t) if depth < wordcraft_doc::table::MAX_TABLE_DEPTH => t
+            .rows
+            .iter()
+            .flat_map(|r| r.cells.iter())
+            .flat_map(|c| c.blocks.iter())
+            .map(|x| block_text(x, depth + 1, para_text))
+            .collect::<Vec<_>>()
+            .join("\t"),
         Block::Table(_) => String::new(),
     }
 }
@@ -1844,17 +1876,17 @@ enum Tok<'a> {
 #[derive(PartialEq)]
 enum Key {
     Text(String),
-    Obj(Box<InlineObject>, Vec<String>),
+    Obj(Box<InlineObject>, Vec<TextBoxKey>),
 }
 
 /// Computes a comparison key for an inline object, taking text box content from `parts` into account.
-fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> Key {
-    let texts = o.text_boxes().into_iter().map(|id| parts.get(&id).map(part_text).unwrap_or_default()).collect();
+fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject, formatting: bool) -> Key {
+    let stories = o.text_boxes().into_iter().map(|id| parts.get(&id).map(|p| text_box_key(p, formatting)).unwrap_or_default()).collect();
     let mut o = o.clone();
     for story in o.text_box_slots() {
         *story = None;
     }
-    Key::Obj(Box::new(o), texts)
+    Key::Obj(Box::new(o), stories)
 }
 
 /// Normalized plain-text prefixes immediately preceding each `NoteRef` in `p`.
@@ -1881,7 +1913,9 @@ fn note_ref_positions(p: &Paragraph, opts: &CompareOptions) -> Vec<String> {
 /// Whether two paragraphs hold the same objects, as compared, with note references at the same
 /// normalized text positions.
 fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions, a: &Paragraph, b: &Paragraph) -> bool {
-    if a.objects.len() != b.objects.len() || !a.objects.iter().zip(&b.objects).all(|(x, y)| x == y || obj_key(parts, x) == obj_key(parts, y)) {
+    if a.objects.len() != b.objects.len()
+        || !a.objects.iter().zip(&b.objects).all(|(x, y)| x == y || obj_key(parts, x, opts.formatting) == obj_key(parts, y, opts.formatting))
+    {
         return false;
     }
     if a.text != b.text && a.objects.iter().any(|o| matches!(o, InlineObject::NoteRef { .. })) {
@@ -2063,7 +2097,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let (ka, kb): (Vec<_>, Vec<_>) = {
         let key = |t: &Tok<'_>| match t {
             Tok::Text(t, _) => Key::Text(ctx.opts.key(t)),
-            Tok::Obj(o, _) => obj_key(&doc.parts, o),
+            Tok::Obj(o, _) => obj_key(&doc.parts, o, ctx.opts.formatting),
         };
         (ta.iter().map(&key).collect(), tb.iter().map(&key).collect())
     };
