@@ -1,4 +1,6 @@
 use super::*;
+use crate::connector::{ConnEnd, ShapeExtra};
+use crate::para::ShapeKind;
 use crate::{StoryRef, Table};
 
 fn doc(lines: &[&str]) -> Document {
@@ -381,6 +383,36 @@ fn box_shape(story: Option<u32>) -> InlineObject {
         effects: Default::default(),
         extra: Default::default(),
     }
+}
+
+fn drawn_shape(kind: ShapeKind, extra: ShapeExtra, story: Option<u32>) -> InlineObject {
+    InlineObject::Shape {
+        kind,
+        w: 10.0,
+        h: 10.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float: Default::default(),
+        story,
+        freeform: None,
+        effects: Default::default(),
+        extra,
+    }
+}
+
+/// Every shape's `(id, glued start id)` in a paragraph, groups included, in document order.
+fn shape_pairs(p: &Paragraph) -> Vec<(u32, Option<u32>)> {
+    let mut out = Vec::new();
+    let mut stack: Vec<&InlineObject> = p.objects.iter().rev().collect();
+    while let Some(o) = stack.pop() {
+        match o {
+            InlineObject::Shape { extra, .. } => out.push((extra.id, extra.start.map(|e| e.id))),
+            InlineObject::Group { children, .. } => stack.extend(children.iter().rev().map(|c| &c.obj)),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Story ids of the boxes in a body paragraph, in order.
@@ -856,6 +888,55 @@ fn fan_out(story: Vec<Arc<Block>>, refs: usize) -> Fragment {
     let mut parts = BTreeMap::new();
     parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: story, body: Default::default() });
     Fragment { blocks: vec![Block::Para(p)], parts, ..Default::default() }
+}
+
+/// #8168: two boxes showing one fragment story each get their own shape ids and connectors.
+#[test]
+fn insert_fragment_remaps_drawing_ids_per_shared_text_box() {
+    let mut d = doc(&["destination"]);
+    let dest = drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, dest, &CharProps::default()).unwrap();
+
+    let mut story = Paragraph::new();
+    story
+        .insert_object(0, drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None), &CharProps::default())
+        .unwrap();
+    story
+        .insert_object(
+            story.len(),
+            drawn_shape(ShapeKind::StraightConnector, ShapeExtra { start: Some(ConnEnd { id: 1, site: 0 }), ..Default::default() }, None),
+            &CharProps::default(),
+        )
+        .unwrap();
+    let mut body = Paragraph::new();
+    body.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    body.insert_object(body.len(), box_shape(Some(1)), &CharProps::default()).unwrap();
+    let frag = Fragment {
+        blocks: vec![Block::Para(body)],
+        parts: BTreeMap::from([(1, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(story)], body: Default::default() })]),
+        ..Default::default()
+    };
+
+    d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+
+    let stories: Vec<u32> = boxes_in(&d, &Path::top(0)).into_iter().flatten().collect();
+    assert_eq!(stories.len(), 2, "two adopted stories");
+    let mut all = Vec::new();
+    for id in stories {
+        let part = d.parts.get(&id).expect("an adopted story");
+        let mut pairs = Vec::new();
+        for b in &part.blocks {
+            each_para(b, 0, &mut |p| pairs.extend(shape_pairs(p)));
+        }
+        let shape = pairs.first().expect("the story shape").0;
+        let glued = pairs.get(1).and_then(|p| p.1).expect("the story connector");
+        assert_ne!(shape, 1, "each story shape gets a fresh id");
+        assert_eq!(glued, shape, "each connector points into its own story");
+        all.push(shape);
+    }
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), 2, "the two stories do not share an id");
 }
 
 #[test]
