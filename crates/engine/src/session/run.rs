@@ -31,6 +31,12 @@ struct ElsewhereContext {
     move_before: Option<crate::cmd::moves::PendingMove>,
 }
 
+/// Whether Repeat (F4) can run `id` again. A drop lands at one place in the text: Repeat has
+/// nothing to do after it.
+fn repeatable(id: &str) -> bool {
+    id != "edit.moveText"
+}
+
 impl Session {
     fn leave_math_for_command(&mut self, id: &str) {
         self.math_left = false;
@@ -377,7 +383,7 @@ impl Session {
             steps.push((id.to_string(), kept()));
         }
         if mutates && !template_command && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
-            self.last_command = Some((id.to_string(), kept()));
+            self.last_command = repeatable(id).then(|| (id.to_string(), kept()));
         }
     }
 

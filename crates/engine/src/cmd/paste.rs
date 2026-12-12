@@ -507,7 +507,12 @@ pub fn insert(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
 
 /// Replace the selection with `frag`, marking it as an insertion under Track Changes. A table pasted
 /// with the caret in a cell nests in that cell (Word's Paste as Nested Table).
-pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError> {
+pub fn insert_as_is(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+    insert_at(s, frag).map(|_| ())
+}
+
+/// [`insert_as_is`], returning where the inserted content starts; the caret is left after it.
+pub fn insert_at(s: &mut Session, mut frag: Fragment) -> Result<wordcraft_doc::Pos, CmdError> {
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
     s.forget_carried();
     super::controls::prepare_edit(s)?;
@@ -566,7 +571,7 @@ pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError>
         }
     }
     s.sel = Selection::caret(end);
-    Ok(())
+    Ok(at)
 }
 
 /// Every paragraph in a block, tables included (bounded depth).

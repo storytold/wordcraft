@@ -52,6 +52,7 @@ mod revision_tip;
 pub(crate) mod rulers;
 mod source;
 mod story;
+mod text_drop;
 
 pub use balloons::{deselect_balloon, select_balloon};
 use context_menu::ContextAsk;
@@ -190,6 +191,8 @@ pub struct CanvasState {
     /// A drag after a double-click, triple-click or Ctrl/⌘+click: the unit it extends by, the
     /// unit first selected, and the last position the pointer hit.
     unit_drag: Option<UnitDrag>,
+    /// A press held on the selected text: dragging it moves or copies the text (#2449).
+    pub(crate) text_drop: Option<text_drop::TextDrop>,
     pub last_highlight: String,
     pub last_font_color: String,
     pub last_shading: String,
@@ -333,6 +336,7 @@ impl CanvasState {
         self.dragging = false;
         self.column_drag = None;
         self.unit_drag = None;
+        self.text_drop = None;
     }
 
     /// Asks for the page's keyboard focus. A request the framework could not take (no page shown yet, or a measuring
@@ -472,6 +476,7 @@ impl Default for CanvasState {
             column_drag: None,
             hf_press_switched: false,
             unit_drag: None,
+            text_drop: None,
             last_highlight: "yellow".into(),
             last_font_color: "C00000".into(),
             last_shading: "FFF2CC".into(),
