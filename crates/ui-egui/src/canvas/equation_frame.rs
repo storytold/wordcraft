@@ -31,17 +31,17 @@ pub struct EquationFrame {
 }
 
 /// A press on the equation frame's grip: whether the pointer moved off it (a drag, not a click)
-/// and the text position the equation would be dropped at.
+/// and the page and text position the equation would be dropped at.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GripDrag {
     pub(crate) moved: bool,
-    pub(crate) drop: Option<wordcraft_doc::Pos>,
+    pub(crate) drop: Option<(usize, wordcraft_doc::Pos)>,
 }
 
 enum GripEvent {
     Down,
     Move(Pos2),
-    Release { click: bool, copy: bool },
+    Release { pos: Pos2, click: bool, alt: bool, ctrl: bool },
     Cancel,
 }
 /// The frame's measures in screen points, which stay the same at every zoom.
@@ -185,9 +185,8 @@ impl Component for EquationFrameControl<'_> {
             self.grip = match press.phase {
                 PressPhase::Down { start, .. } if start.button == PointerButton::Primary => Some(GripEvent::Down),
                 PressPhase::DragStart { pos, .. } | PressPhase::Drag { pos, .. } => Some(GripEvent::Move(pos)),
-                PressPhase::Release { start, click, .. } if start.button == PointerButton::Primary => {
-                    let copy = if cfg!(target_os = "macos") { press.mods.alt } else { press.mods.ctrl };
-                    Some(GripEvent::Release { click, copy })
+                PressPhase::Release { start, pos, click, .. } if start.button == PointerButton::Primary => {
+                    Some(GripEvent::Release { pos, click, alt: press.mods.alt, ctrl: press.mods.ctrl })
                 }
                 PressPhase::Cancel { .. } => Some(GripEvent::Cancel),
                 _ => None,
@@ -241,8 +240,8 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
             Rect::from_two_pos(at(bx.x + x0, bx.base - up), at(bx.x + x1, bx.base + down))
         })
     };
-    let drop_preview = app.canvas.eq_grip.as_ref().and_then(|g| g.drop.as_ref()).and_then(|to| {
-        let c = layout.caret_on(to, app.session.page_hint)?;
+    let drop_preview = app.canvas.eq_grip.as_ref().and_then(|g| g.drop.as_ref()).and_then(|(page, to)| {
+        let c = layout.caret_on(to, *page)?;
         let dp = body.pages.iter().find(|p| p.page == c.page)?;
         let x = dp.to_screen(Point::new(f64::from(c.x), f64::from(c.top))).x.round() + 0.5;
         let y0 = dp.to_screen(Point::new(f64::from(c.x), f64::from(c.top))).y;
@@ -255,13 +254,19 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
         Some(GripEvent::Move(pos)) => {
             if let Some(g) = app.canvas.eq_grip.as_mut() {
                 g.moved = true;
-                g.drop = super::input::page_of(body.pages, pos).and_then(|(p, x, y)| layout.hit(p, x, y, m.at.story));
+                g.drop = super::input::page_of(body.pages, pos).and_then(|(p, x, y)| layout.hit(p, x, y, m.at.story).map(|to| (p, to)));
             }
         }
-        Some(GripEvent::Release { click, copy }) => {
+        Some(GripEvent::Release { pos, click, alt, ctrl }) => {
+            // Option copies on a Mac, Ctrl elsewhere; the window knows the platform even in a browser.
+            let mac =
+                app.ctx.as_ref().map_or(cfg!(target_os = "macos"), |ctx| craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac);
+            let copy = if mac { alt } else { ctrl };
             if let Some(g) = app.canvas.eq_grip.take() {
                 if g.moved {
-                    if let Some(to) = g.drop {
+                    // The drop is where the pointer let go, which may be later than the last move.
+                    let to = super::input::page_of(body.pages, pos).and_then(|(p, x, y)| layout.hit(p, x, y, m.at.story));
+                    if let Some(to) = to {
                         let _ = app.run("equation.moveTo", json!({"to": to, "copy": copy}));
                     }
                 } else if click {

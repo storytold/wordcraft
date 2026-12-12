@@ -1116,3 +1116,109 @@ fn a_refused_move_keeps_the_equation_in_editing() {
     assert_eq!(s.doc, before);
     assert_eq!(s.math, editing);
 }
+
+/// A paragraph "[placeholder control] [equation] tail": the control's content start, the
+/// equation's position and the text.
+fn placeholder_then_equation() -> Session {
+    let mut s = session();
+    s.run("developer.plainText", &json!({"tag": "name"})).unwrap();
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    assert!(r.control.showing_placeholder);
+    let end = s.doc.para_at(&Pos::body(0, 0)).unwrap().len();
+    s.sel = Selection::caret(Pos::body(0, end));
+    s.run("text.insert", &json!({"text": "x"})).unwrap();
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "tail"})).unwrap();
+    s
+}
+
+fn equation_offsets(s: &Session) -> Vec<usize> {
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    p.object_offsets().into_iter().filter(|o| matches!(p.object_at(*o), Some(InlineObject::Equation { .. }))).collect()
+}
+
+/// Dropping into a control's placeholder removes the placeholder before the equation lands: the
+/// landing is where the equation really is, and the text after the original stays whole.
+#[test]
+fn a_move_into_a_placeholder_lands_where_the_placeholder_was() {
+    for inside in [false, true] {
+        let mut s = placeholder_then_equation();
+        let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+        let eq = equation_offsets(&s);
+        assert_eq!(eq.len(), 1);
+        s.sel = Selection::caret(Pos::body(0, eq[0]));
+        s.run("equation.edit", &json!({})).unwrap();
+        let cs = r.content_start();
+        let to = if inside { Pos { off: cs.off + 1, ..cs.clone() } } else { cs };
+        s.run("equation.moveTo", &json!({"to": to})).unwrap();
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        assert!(p.text.ends_with("xtail"), "{:?}", p.text);
+        assert!(p.text.contains("tail"), "{:?}", p.text);
+        let eq = equation_offsets(&s);
+        assert_eq!(eq.len(), 1, "{:?}", p.text);
+        let m = s.math.as_ref().unwrap();
+        assert_eq!(m.at.off, eq[0]);
+        // The equation is inside the control now, before the "x" typed after it.
+        let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+        assert!(r.content_start().off <= eq[0] && eq[0] < r.end.off, "{:?}", p.text);
+    }
+}
+
+/// Moving the only equation out of a control leaves the control showing its placeholder.
+#[test]
+fn moving_the_only_equation_out_of_a_control_restores_its_placeholder() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "Tail"})).unwrap();
+    s.sel = Selection::caret(Pos::body(0, 0));
+    s.run("developer.plainText", &json!({"tag": "name"})).unwrap();
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    // Typing replaces the placeholder; the equation then replaces what was typed.
+    s.sel = Selection::caret(r.content_start());
+    s.run("text.insert", &json!({"text": "ab"})).unwrap();
+    s.run("select.text", &json!({"text": "ab"})).unwrap();
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    let eq = equation_offsets(&s);
+    assert_eq!(eq.len(), 1);
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    assert!(!r.control.showing_placeholder, "{:?}", s.doc.para_at(&Pos::body(0, 0)).unwrap().text);
+    s.sel = Selection::caret(Pos::body(0, eq[0]));
+    s.run("equation.edit", &json!({})).unwrap();
+    let end = s.doc.para_at(&Pos::body(0, 0)).unwrap().len();
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, end)})).unwrap();
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    assert!(r.control.showing_placeholder, "the emptied control shows its placeholder");
+    let m = s.math.as_ref().unwrap();
+    assert!(m.at.off >= r.end.off, "the equation landed after the control: {:?}", m.at);
+    assert!(matches!(s.doc.para_at(&m.at).and_then(|p| p.object_at(m.at.off)), Some(InlineObject::Equation { .. })));
+    assert_eq!(equation_offsets(&s).len(), 1);
+}
+
+/// An equation that fits the body but not a deeply nested table cell is refused there, and the
+/// document stays as it was.
+#[test]
+fn a_move_deeper_than_the_destination_allows_is_refused() {
+    let mut s = session();
+    for _ in 0..31 {
+        s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).unwrap();
+    }
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "\r"})).unwrap();
+    for _ in 0..14 {
+        s.run("table.quick", &json!({"rows": 1, "cols": 1})).unwrap();
+    }
+    let to = s.sel.focus.clone();
+    assert_eq!(to.path.depth(), 14);
+    s.sel = Selection::caret(Pos::body(0, 0));
+    s.run("equation.edit", &json!({})).unwrap();
+    let (before, editing) = (s.doc.clone(), s.math.clone());
+    assert!(editing.is_some());
+    for copy in [false, true] {
+        assert!(s.run("equation.moveTo", &json!({"to": to, "copy": copy})).is_err());
+        assert_eq!(s.doc, before);
+        assert_eq!(s.math, editing);
+    }
+    // Within the body the same equation moves fine.
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, 0), "copy": true})).unwrap();
+}

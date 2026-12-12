@@ -386,21 +386,36 @@ fn move_equation(s: &mut Session, v: &Value) -> CmdResult {
         None => crate::next_math_session().ok_or_else(|| CmdError::Failed("no equation editing session available".into()))?,
     };
     let frag = s.doc.copy_range(&at, &Pos { off: at.off + n, ..at.clone() });
+    // Pasting doesn't check nesting: refuse, before anything changes, a drop where the
+    // equation would be deeper than the destination allows (a deep table cell).
+    if let Some(nodes) = nodes_of(s, &at) {
+        check_nesting(&[], &nodes, &to)?;
+    }
+    let len_at = |s: &Session, p: &Pos| s.doc.para_at(p).map_or(0, |p| p.len());
+    let source_before = len_at(s, &at);
     // The copy goes in first (tracked, as a paste would), then the original comes out.
     s.math = None;
     s.sel = Selection::caret(to.clone());
     super::paste::insert(s, frag)?;
-    let mut new_at = to;
+    // The insert may have removed a placeholder or moved the caret off `to`: the equation sits
+    // right before the caret it leaves, and the original moved by what its paragraph changed by.
+    let caret = s.sel.focus.clone();
+    let mut new_at = Pos { off: caret.off.saturating_sub(n), ..caret };
     if !p::bool(v, "copy").unwrap_or(false) {
-        let from = if same_para && new_at.off <= at.off { Pos { off: at.off + n, ..at.clone() } } else { at.clone() };
+        let mut from = at.clone();
+        if same_para && to.off < at.off {
+            from.off = (at.off + len_at(s, &at)).saturating_sub(source_before);
+        }
         s.sel = Selection { anchor: from.clone(), focus: Pos { off: from.off + n, ..from.clone() } };
-        let len = |s: &Session| s.doc.para_at(&from).map(|p| p.len());
-        let before = len(s);
+        let before = len_at(s, &from);
         delete_selection(s)?;
-        // The original leaves the text before the drop point, unless it stays there as a tracked
-        // deletion (tracked, the author's own insertion still goes).
-        if same_para && from.off < new_at.off && len(s) < before {
-            new_at.off -= n;
+        // A control the original leaves empty shows its placeholder again, as after a cut.
+        super::controls::restore_placeholder(s)?;
+        // What the paragraph lost (or gained back) before the landing shifts it; the original
+        // stays there as a tracked deletion, unless it was the author's own insertion.
+        let after = len_at(s, &from);
+        if new_at.story == from.story && new_at.path == from.path && from.off < new_at.off {
+            new_at.off = (new_at.off + after).saturating_sub(before);
         }
     }
     let nodes = nodes_of(s, &new_at).ok_or_else(|| CmdError::Failed("the equation didn't land".into()))?;
