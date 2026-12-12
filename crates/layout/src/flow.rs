@@ -1,4 +1,4 @@
-use super::boxes::{BoxInput, BoxLayout, Edges, Joint, frame_float, joined, layout_box, push_para};
+use super::boxes::{BoxInput, BoxLayout, Edges, Joint, frame_float, joined, layout_box, natural_width, push_para};
 use super::cache::has_page_number_fields;
 use super::ctx::{Ctx, Joining};
 use super::floats::{
@@ -114,13 +114,18 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     if fr.y.abs() < 0.01 && float.v_align.is_none() {
         return false;
     }
-    let width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
+    let initial_width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
     let label = ctx.next_label(p);
     let page = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
     let height = |text: f32| fr.h.map_or(text, |h| if fr.h_exact { h } else { h.max(text) });
     // Each layout after the first counts its automatic equation numbers from where the first did.
     let eq_start = ctx.eq_count;
-    let mut pl = ctx.para_labelled(p, width, None, &[], 0.0, label.clone());
+    let mut pl = ctx.para_labelled(p, initial_width, None, &[], 0.0, label.clone());
+    // With no explicit width, fit the text before positioning an aligned frame on the page.
+    let width = fr.w.map_or_else(|| natural_width(&pl).clamp(1.0, 1584.0), |_| initial_width);
+    if (width - initial_width).abs() > 0.01 {
+        pl = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &[], 0.0, label.clone()));
+    }
     let mut rect = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height), &float);
     let plain_top = pl.lines.first().map_or(0.0, |l| l.top);
     // Its floating objects, placed from the frame: its own text goes around them as their
