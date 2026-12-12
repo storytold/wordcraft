@@ -582,13 +582,20 @@ fn cap_pronoun_i_off_keeps_mid_sentence_i_lowercase() {
 }
 
 /// #8082: the pref gates only the built-in "i" replacement, not sentence capitalization —
-/// a paragraph-initial "i" still capitalizes via Cap Sentences when it is off.
+/// a paragraph-initial "i" still capitalizes via Cap Sentences when it is off. With Cap
+/// Sentences also off it stays lowercase, so the capital above is Cap Sentences' doing,
+/// not the (gated) replacement's: were the gate removed, the replacement would capitalise
+/// it regardless of Cap Sentences and the second assertion would fail.
 #[test]
 fn cap_pronoun_i_off_still_capitalizes_sentence_initial_i() {
     let mut s = s();
     run(&mut s, "tools.autocorrect", json!({"capPronounI": false}));
     typ(&mut s, "i think ");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "I think ");
+    let mut s = self::s();
+    run(&mut s, "tools.autocorrect", json!({"capPronounI": false, "capSentences": false}));
+    typ(&mut s, "i think ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "i think ");
 }
 
 #[test]

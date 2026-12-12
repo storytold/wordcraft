@@ -762,6 +762,37 @@ mod tests {
         assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Hello. world");
     }
 
+    /// #8082 through the real dialog: untick "Capitalize standalone English i to I" on the
+    /// AutoCorrect tab, press OK, and the pref is off.
+    #[test]
+    fn cap_pronoun_i_off_is_set_in_the_dialog() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = app("");
+        app.run("tools.autocorrect", json!({})).unwrap();
+        assert!(app.session.prefs.autocorrect.cap_pronoun_i, "on by default");
+        let mut h = crate::test_harness::builder().allow_missing_glyphs().with_size(vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        for _ in 0..4 {
+            h.step();
+        }
+        h.get_by_label("Capitalize standalone English i to I").click();
+        for _ in 0..3 {
+            h.step();
+        }
+        h.get_by_label("OK").click();
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(h.state().dialog_host.stack().is_empty(), "OK closes the dialog");
+        assert!(!h.state().session.prefs.autocorrect.cap_pronoun_i, "the option is off");
+    }
+
     /// #3036: the Replace list says so when the filter matches nothing instead of going blank.
     #[test]
     fn the_autocorrect_list_says_when_the_filter_matches_nothing() {
