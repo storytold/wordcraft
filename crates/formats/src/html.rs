@@ -71,7 +71,7 @@ fn is_group(name: &str) -> bool {
 }
 
 /// The token at `at` and where it ends. Elements the reader skips whole (`<script>`, `<style>`,
-/// `<noscript>`, `<template>`, `<textarea>`) run to their close tag.
+/// `<noscript>`, `<template>`, `<textarea>`) run to their close tag, unless self-closing (`<textarea/>`).
 fn lex(h: &str, at: usize) -> Option<(usize, Tok)> {
     let b = h.as_bytes();
     let first = *b.get(at)?;
@@ -92,7 +92,8 @@ fn lex(h: &str, at: usize) -> Option<(usize, Tok)> {
     let len = b[start..].iter().take_while(|c| !c.is_ascii_whitespace() && !matches!(c, b'>' | b'/')).count();
     let name = h[start..start + len].to_ascii_lowercase();
     let mut end = tag_end(b, start + len);
-    if !close && matches!(name.as_str(), "script" | "style" | "noscript" | "template" | "textarea") {
+    let self_close = b[..end].ends_with(b"/>");
+    if !close && !self_close && matches!(name.as_str(), "script" | "style" | "noscript" | "template" | "textarea") {
         let pat = format!("</{name}");
         let named = |i: usize| {
             b[i..].get(..pat.len()).is_some_and(|w| w.eq_ignore_ascii_case(pat.as_bytes()))

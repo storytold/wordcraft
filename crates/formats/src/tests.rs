@@ -1471,4 +1471,6 @@ fn html_rows_without_a_table_read_as_a_table() {
     assert_eq!(shape(&format!("<table><tr><td><script>x</scriptx></table></SCRIPT ></td></tr>{rows}</table><p>after</p>")), ["T", "after"]);
     // A `</table>` inside a textarea does not close the real table around it.
     assert_eq!(shape(&format!("<table><tr><td><textarea></table></textarea></td></tr>{rows}</table><p>after</p>")), ["T", "after"]);
+    // A self-closing textarea has no content to skip: the rows after it still get a table.
+    assert_eq!(shape(&format!("<p>x</p><textarea/>{rows}<p>after</p>")), ["x", "T", "after"]);
 }
