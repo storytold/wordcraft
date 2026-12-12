@@ -1456,6 +1456,22 @@ fn ct_dup_main_unreferenced_extra_part() {
     assert!(!has(&report, "CT-MISMATCH"), "no relationship reaches the extra part, so the pairing check cannot flag it: {:?}", report.findings);
 }
 
+/// A whole `.docx` embedded through `w:altChunk` carries the main content type but is not a second
+/// main document and is not an XML part, whatever its `+xml` type says.
+#[test]
+fn ct_dup_main_and_xml_malformed_ignore_embedded_docx_altchunk() {
+    let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut d = Doc::minimal();
+    let embedded = Doc::minimal().build();
+    d.set("word/document.xml", document_xml(&format!(r#"<w:altChunk xmlns:r="{rel_ns}" r:id="rChunk"/><w:p/>"#)));
+    d.set_doc_rels(&format!(r#"<Relationship Id="rChunk" Type="{rel_ns}/aFChunk" Target="afchunk.docx"/>"#));
+    d.add_with_override("word/afchunk.docx", CT_MAIN, embedded);
+    let report = validate(&d);
+    assert!(!has(&report, "CT-DUP-MAIN") && !has(&report, "XML-MALFORMED"), "{report:?}");
+    assert_ne!(report.verdict, Verdict::Fail, "{report:?}");
+    assert!(report.coverage_notes.iter().any(|n| n.contains("word/afchunk.docx") && n.contains("not examined")), "{report:?}");
+}
+
 #[test]
 fn ct_dup_main_default_counts_parts_but_excludes_the_manifest() {
     let mut d = Doc::minimal();
