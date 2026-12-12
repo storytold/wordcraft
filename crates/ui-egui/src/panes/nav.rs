@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
 
 use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Selection, SelectionChange, keyed};
 use craft::ui::contract::overlay::Anchor;
@@ -151,11 +152,27 @@ fn heading_menu(
     ui: &mut Ui,
     label: &str,
     list: &egui::Response,
-    asked: Option<(usize, Pos2, bool)>,
+    asked: Option<(Path, Pos2, bool)>,
     id: egui::Id,
-) -> Option<(usize, &'static str)> {
-    let (row, at, from_pointer) = asked.or_else(|| ui.data(|d| d.get_temp::<(usize, Pos2, bool)>(id)))?;
-    let entries = |_: usize| {
+    outline_key: u64,
+) -> Option<(Path, &'static str)> {
+    // Keep the heading's path, not its row number, and dismiss the menu if the outline changes
+    // while it is open. Either guard keeps a destructive action from landing on the heading that
+    // slid into the old row (#10132 review).
+    type MenuState = (Path, Pos2, bool, u64);
+    let stored = ui.data(|d| d.get_temp::<MenuState>(id));
+    // A stale menu closes, but a fresh context request in the same frame wins: otherwise an
+    // outline edit followed immediately by a right click would swallow the new menu.
+    if asked.is_none()
+        && stored.as_ref().is_some_and(|(_, _, _, key)| *key != outline_key)
+    {
+        ui.data_mut(|d| d.remove::<MenuState>(id));
+        return None;
+    }
+    let (path, at, from_pointer, key) = asked
+        .map(|(path, at, from_pointer)| (path, at, from_pointer, outline_key))
+        .or(stored)?;
+    let entries = || {
         vec![
             Entry::new("nav.select", tl!("Select Section").to_owned()),
             Entry::new("nav.copy", tl!("Copy Section").to_owned()),
@@ -178,13 +195,13 @@ fn heading_menu(
         let at_layer = ui.ctx().layer_transform_to_global(opener.layer_id).map_or(at, |xf| xf.inverse() * at);
         Anchor::Point(at_layer)
     };
-    let menu = Menu::context(label.to_owned(), &opener).id(id).anchor(anchor).pick(ui, &entries(row));
+    let menu = Menu::context(label.to_owned(), &opener).id(id).anchor(anchor).pick(ui, &entries());
     if menu.closed.is_some() {
-        ui.data_mut(|d| d.remove::<(usize, Pos2, bool)>(id));
+        ui.data_mut(|d| d.remove::<MenuState>(id));
     } else {
-        ui.data_mut(|d| d.insert_temp(id, (row, at, from_pointer)));
+        ui.data_mut(|d| d.insert_temp(id, (path.clone(), at, from_pointer, key)));
     }
-    menu.picked.map(|picked| (row, picked))
+    menu.picked.map(|picked| (path, picked))
 }
 
 fn pages(app: &mut WordApp, ui: &mut Ui) {
@@ -354,7 +371,7 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     let groups: Vec<usize> = (0..items.len()).filter(|i| outline.has_children.get(*i).copied().unwrap_or(false)).collect();
     let mut go = None;
     let secondary = secondary_release_at(ctx);
-    let mut asked: Option<(usize, Pos2, bool)> = None;
+    let mut asked: Option<(Path, Pos2, bool)> = None;
     let mut moved = None;
     for event in &out.events {
         match event {
@@ -375,7 +392,9 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
                 // otherwise the 1x1 opener sits at the row corner and a later right click cannot
                 // re-fire it, leaving the menu at the first pointer.
                 let (at, from_pointer) = secondary.map_or((request.at, false), |at| (at, true));
-                asked = Some((request.key, at, from_pointer));
+                if let Some((path, ..)) = items.get(request.key) {
+                    asked = Some((path.clone(), at, from_pointer));
+                }
             }
             CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) if !after.copy => moved = Some(after.clone()),
             _ => {
@@ -393,8 +412,9 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         && let Some(at) = secondary
         && !app.row_menu_body_contains(ui.ctx(), at)
         && let Some(shown) = out.shown.iter().find(|shown| shown.rect.contains(at))
+        && let Some((path, ..)) = items.get(shown.key)
     {
-        asked = Some((shown.key, at, true));
+        asked = Some((path.clone(), at, true));
     }
     if let Some(after) = moved
         && let Some((path, ..)) = items.get(after.key)
@@ -404,11 +424,17 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         app.canvas.focus_page(ctx);
     }
     let menu_id = app.window_id("nav_row_menu");
-    if let Some((row, picked)) = heading_menu(ui, tl!("Section"), &out.response, asked, menu_id)
-        && let Some((path, ..)) = items.get(row)
+    let outline_key = {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        items.hash(&mut hasher);
+        hasher.finish()
+    };
+    if let Some((path, picked)) = heading_menu(ui, tl!("Section"), &out.response, asked, menu_id, outline_key)
+        && items.iter().any(|(item, ..)| item == &path)
     {
         // The menu takes focus away from the canvas; give it back so Command+C copies a section
-        // selected by the menu (the V1.12 fix).
+        // selected by the menu (the V1.12 fix). Resolve by path, so an outline edit while the
+        // menu was open cannot redirect a destructive action to another heading (#10132 review).
         let _ = app.run(picked, json!({"path": path.0}));
         app.canvas.focus_page(ctx);
     }
@@ -729,5 +755,26 @@ mod tests {
             second,
             first
         );
+    }
+
+    /// A menu opened on one outline must not survive an edit that renumbers or removes headings:
+    /// its saved row/path would otherwise resolve against a different section (#10132 review).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn an_outline_edit_while_a_section_menu_is_open_dismisses_it() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
+        app.ui.nav_tab = "headings".into();
+        let mut h = nav_harness(app);
+        h.get_by_label("Leaf heading").click_secondary();
+        h.run_steps(3);
+        assert!(h.query_by_label("Select Section").is_some(), "right-clicking opens the menu");
+
+        let mut shifted = outline_doc();
+        shifted.body.remove(0);
+        h.state_mut().session = wordcraft_engine::Session::new(shifted);
+        h.run_steps(3);
+        assert!(h.query_by_label("Select Section").is_none(), "an outline change dismisses the stale section menu");
     }
 }
