@@ -3790,3 +3790,93 @@ fn compare_matched_table_tall_vmerge_preserves_matching_and_guards_mismatched_ex
         assert_eq!(acc_tbl.rows[r].cells[1].blocks[0].as_para().unwrap().props_of_char(0).bold, Some(true));
     }
 }
+
+#[test]
+fn compare_coalesced_deleted_mark_chain_preserves_sections_props_and_content() {
+    // 1. Multi-paragraph chain mixing leading empty paragraph + non-empty paragraphs + multiple
+    //    section breaks: nearest-before header/footer absorption must match Accept All, the first
+    //    non-empty paragraph keeps its paragraph style, and the tail's mark insertion survives.
+    let mut doc = Document::new();
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior", "2026-10-15T09:30:00Z"));
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Author", "2026-10-16T09:30:00Z"));
+    let hdr_first = doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("H0", CharProps::default()))]);
+    let hdr_mid = doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("H1", CharProps::default()))]);
+    let ftr_first = doc.add_part(wordcraft_doc::PartKind::Footer, vec![para_block(Paragraph::with_text("F0", CharProps::default()))]);
+
+    let mut p0 = Paragraph::new();
+    p0.mark.del = Some(0);
+    let mut s0 = wordcraft_doc::section::SectionProps::default();
+    s0.headers.default = Some(hdr_first);
+    s0.footers.default = Some(ftr_first);
+    p0.section = Some(Box::new(s0));
+
+    let mut p1 = Paragraph::with_text("Alpha ", CharProps::default());
+    p1.props.align = Some(wordcraft_doc::props::Align::Center);
+    p1.mark.del = Some(0);
+    let mut s1 = wordcraft_doc::section::SectionProps::default();
+    s1.headers.default = Some(hdr_mid);
+    p1.section = Some(Box::new(s1));
+
+    let mut p2 = Paragraph::with_text("Beta ", CharProps::default());
+    p2.props.align = Some(wordcraft_doc::props::Align::Right);
+    p2.mark.del = Some(0);
+
+    let mut p3 = Paragraph::with_text("Gamma", CharProps::default());
+    p3.mark.ins = Some(1);
+    p3.section = Some(Box::new(wordcraft_doc::section::SectionProps::default()));
+
+    doc.body = vec![para_block(p0), para_block(p1), para_block(p2), para_block(p3), para_block(Paragraph::with_text("After", CharProps::default()))];
+
+    let mut acc = Session::new(doc.clone());
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    // Compare against the Accept All copy saved as `.wcraft.json` so header/footer part IDs are
+    // not renumbered by DOCX export.
+    let tmp_acc = std::env::temp_dir().join(format!("wc-coalesced-chain-sections-{}.wcraft.json", std::process::id()));
+    crate::io::save_path(&tmp_acc, &acc.doc).unwrap();
+    let mut cmp = Session::new(doc.clone());
+    let res = cmp.run("review.compare", &json!({"path": tmp_acc.to_string_lossy(), "author": "Compare Study", "showIn": "new"})).unwrap();
+    let _ = std::fs::remove_file(&tmp_acc);
+    assert_eq!(res["changes"], 0, "coalesced chain must match Accept All: {res}");
+    assert_eq!(cmp.doc.body.len(), 2);
+    let joined = cmp.doc.body[0].as_para().unwrap();
+    assert_eq!(joined.plain_text(), "Alpha Beta Gamma");
+    assert_eq!(joined.props.align, Some(wordcraft_doc::props::Align::Center));
+    let sec = joined.section.as_ref().expect("tail section survives");
+    assert_eq!(sec.headers.default, Some(hdr_mid), "nearest-before header must win absorption");
+    assert_eq!(sec.footers.default, Some(ftr_first), "earlier footer fills remaining slot");
+
+    // 1b. Same chain when the tail paragraph carries no section break: absorbed headers/footers
+    //     must land in `doc.last_section` in nearest-before order, matching Accept All.
+    let mut doc_last = doc.clone();
+    if let Block::Para(p) = Arc::make_mut(&mut doc_last.body[3]) {
+        p.section = None;
+    }
+    let mut acc_last = Session::new(doc_last.clone());
+    acc_last.run("review.acceptAll", &json!({})).unwrap();
+    let (cmp_last, res_last) = compare_docs(&doc_last, &acc_last.doc, "coalesced-chain-last-section");
+    assert_eq!(res_last["changes"], 0);
+    assert_eq!(cmp_last.doc.last_section, acc_last.doc.last_section);
+    assert_eq!(cmp_last.doc.last_section.headers.default, Some(hdr_mid));
+    assert_eq!(cmp_last.doc.last_section.footers.default, Some(ftr_first));
+
+    // 2. Long consecutive chain of 2,000 paragraphs with deleted marks joins into one paragraph
+    //    preserving exact text length and zero spurious diff against the joined document.
+    let mut long_src = Document::new();
+    long_src.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior", "2026-10-15T09:30:00Z"));
+    let chunk = "abcdefghij".repeat(8); // 80 bytes
+    let n = 2_000usize;
+    long_src.body = (0..n)
+        .map(|i| {
+            let mut p = Paragraph::with_text(&chunk, CharProps::default());
+            if i + 1 < n {
+                p.mark.del = Some(0);
+            }
+            para_block(p)
+        })
+        .collect();
+    let expected = Document::from_text(&chunk.repeat(n));
+    let (cmp_long, res_long) = compare_docs(&long_src, &expected, "coalesced-chain-long");
+    assert_eq!(res_long["changes"], 0, "2,000-paragraph coalesced join matches single joined paragraph: {res_long}");
+    assert_eq!(cmp_long.doc.body.len(), 1);
+    assert_eq!(cmp_long.doc.body[0].as_para().unwrap().len(), chunk.len() * n);
+}

@@ -205,47 +205,6 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
     }))
 }
 
-/// Whether the block immediately following `path` in the same container is a paragraph.
-fn has_next_para_in_doc(doc: &Document, story: StoryRef, path: &wordcraft_doc::Path) -> bool {
-    matches!(doc.block(story, &path.with_last(path.last().saturating_add(1))), Some(Block::Para(_)))
-}
-
-/// Returns paths of every paragraph in `story` in document order, walking nested tables
-/// iteratively to full depth (without `Document::para_paths`'s 16-level cap).
-fn story_para_paths(doc: &Document, story: StoryRef) -> Vec<wordcraft_doc::Path> {
-    let Some(root) = doc.story(story) else { return Vec::new() };
-    let mut out = Vec::new();
-    let mut stack: Vec<(Vec<u32>, &[Arc<Block>], usize)> = vec![(Vec::new(), root, 0)];
-    while let Some((prefix, blocks, idx)) = stack.last_mut() {
-        let Some(blk) = blocks.get(*idx) else {
-            stack.pop();
-            continue;
-        };
-        let cur = *idx as u32;
-        *idx += 1;
-        match &**blk {
-            Block::Para(_) => {
-                let mut path = prefix.clone();
-                path.push(cur);
-                out.push(wordcraft_doc::Path(path));
-            }
-            Block::Table(t) => {
-                let base = prefix.clone();
-                for (r, row) in t.rows.iter().enumerate().rev() {
-                    for (c, cell) in row.cells.iter().enumerate().rev() {
-                        let mut cell_prefix = base.clone();
-                        cell_prefix.push(cur);
-                        cell_prefix.push(r as u32);
-                        cell_prefix.push(c as u32);
-                        stack.push((cell_prefix, &cell.blocks, 0));
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Calls `f` on every paragraph inside `blocks` (walking nested tables iteratively to full depth).
 fn for_each_para(blocks: &[Arc<Block>], mut f: impl FnMut(&Paragraph)) {
     let mut stack: Vec<&Block> = blocks.iter().rev().map(|b| &**b).collect();
@@ -375,73 +334,208 @@ fn compact_deleted_runs(
     true
 }
 
-/// Accepts pre-existing tracked deletions in a single paragraph: compacts deleted runs in one pass
-/// (recording any deleted `NoteRef` or `TextBox` story IDs) and collapses a deleted paragraph mark
-/// with the same semantics as `review.acceptAll`.
-fn accept_para_deletions(
-    doc: &mut Document,
-    story: StoryRef,
-    path: &wordcraft_doc::Path,
+/// Absorbs a removed top-level body section break into the nearest surviving section after the
+/// current position in document order (stored in `out_rev[next_sect_idx]`, or `last_section`).
+fn absorb_into_following_section(
+    out_rev: &mut [Arc<Block>],
+    next_sect_idx: Option<usize>,
+    last_section: &mut Option<&mut wordcraft_doc::section::SectionProps>,
+    before: &wordcraft_doc::section::SectionProps,
+) {
+    if let Some(idx) = next_sect_idx
+        && let Some(blk) = out_rev.get_mut(idx)
+        && let Block::Para(p) = Arc::make_mut(blk)
+        && let Some(sec) = p.section.as_deref_mut()
+    {
+        sec.absorb(before);
+        return;
+    }
+    if let Some(last) = last_section.as_deref_mut() {
+        last.absorb(before);
+    }
+}
+
+/// Coalesces a maximal chain of consecutive paragraphs `chain[0..n]` where every paragraph before
+/// `n - 1` has `mark.del.is_some()` and `chain[n - 1]` is the surviving target paragraph. Each
+/// surviving paragraph's text, runs, and objects are copied once rather than repeatedly re-cloned.
+fn merge_deleted_mark_chain(
+    chain: Vec<Arc<Block>>,
+    out_rev: &mut [Arc<Block>],
+    next_sect_idx: Option<usize>,
+    last_section: &mut Option<&mut wordcraft_doc::section::SectionProps>,
+) -> Arc<Block> {
+    let tail_idx = chain.len().saturating_sub(1);
+    let prefix = chain.get(..tail_idx).unwrap_or_default();
+    let removed_sections: Vec<wordcraft_doc::section::SectionProps> = if last_section.is_some() {
+        prefix.iter().rev().filter_map(|b| b.as_para().and_then(|p| p.section.as_deref()).cloned()).collect()
+    } else {
+        Vec::new()
+    };
+    let first_nonempty = prefix.iter().position(|b| b.as_para().is_some_and(|p| !p.is_empty()));
+
+    let Some(first_idx) = first_nonempty else {
+        let mut tail = chain.into_iter().last().unwrap_or_else(|| para_block(Paragraph::new()));
+        for sec in &removed_sections {
+            if tail.as_para().is_some_and(|p| p.section.is_some()) {
+                if let Block::Para(p) = Arc::make_mut(&mut tail)
+                    && let Some(dst) = p.section.as_deref_mut()
+                {
+                    dst.absorb(sec);
+                }
+            } else {
+                absorb_into_following_section(out_rev, next_sect_idx, last_section, sec);
+            }
+        }
+        return tail;
+    };
+
+    let (tail_revs, tail_section) =
+        chain.get(tail_idx).and_then(|b| b.as_para()).map(|p| ((p.mark.ins, p.mark.del), p.section.clone())).unwrap_or_default();
+    let slice = chain.get(first_idx..).unwrap_or_default();
+    let total_text: usize = slice.iter().filter_map(|b| b.as_para()).map(|p| p.text.len()).sum();
+    let total_runs: usize = slice.iter().filter_map(|b| b.as_para()).map(|p| p.runs.len()).sum();
+    let total_objs: usize = slice.iter().filter_map(|b| b.as_para()).map(|p| p.objects.len()).sum();
+
+    let mut iter = chain.into_iter().skip(first_idx);
+    let Some(first_blk) = iter.next() else {
+        return para_block(Paragraph::new());
+    };
+    let mut merged = match Arc::try_unwrap(first_blk).unwrap_or_else(|a| (*a).clone()) {
+        Block::Para(p) => p,
+        other => return Arc::new(other),
+    };
+    merged.text.reserve(total_text.saturating_sub(merged.text.len()));
+    merged.runs.reserve(total_runs.saturating_sub(merged.runs.len()));
+    merged.objects.reserve(total_objs.saturating_sub(merged.objects.len()));
+    for blk in iter {
+        if let Block::Para(p) = Arc::try_unwrap(blk).unwrap_or_else(|a| (*a).clone()) {
+            merged.text.push_str(&p.text);
+            merged.runs.extend(p.runs);
+            merged.objects.extend(p.objects);
+        }
+    }
+    (merged.mark.ins, merged.mark.del) = tail_revs;
+    merged.section = tail_section;
+    for sec in &removed_sections {
+        if let Some(dst) = merged.section.as_deref_mut() {
+            dst.absorb(sec);
+        } else {
+            absorb_into_following_section(out_rev, next_sect_idx, last_section, sec);
+        }
+    }
+    merged.normalize();
+    merged.touch();
+    para_block(merged)
+}
+
+/// Resolves deleted paragraph marks across a single container `blocks` in one linear backward pass,
+/// preserving exact trailing-removal, two-table-separator, section-break, and coalesced-join
+/// semantics.
+fn resolve_container_mark_deletions(blocks: &mut wordcraft_doc::Blocks, mut last_section: Option<&mut wordcraft_doc::section::SectionProps>) {
+    let mut old_blocks = std::mem::take(blocks);
+    let mut total_paras = old_blocks.iter().filter(|b| b.as_para().is_some()).count();
+    let mut out_rev: Vec<Arc<Block>> = Vec::with_capacity(old_blocks.len());
+    let mut next_sect_idx: Option<usize> = None;
+
+    while let Some(last) = old_blocks.last() {
+        if last.as_table().is_some() {
+            if let Some(tbl) = old_blocks.pop() {
+                out_rev.push(tbl);
+            }
+            continue;
+        }
+        let run_start = old_blocks.iter().rposition(|b| b.as_table().is_some()).map_or(0, |i| i + 1);
+        let prev_is_table_before_run = run_start > 0;
+        let next_is_table = out_rev.last().is_some_and(|b| b.as_table().is_some());
+        let mut run = old_blocks.split_off(run_start);
+
+        // Trailing deleted marks at the end of a paragraph run (before a table or container end).
+        while let Some(tail) = run.last() {
+            let Some(p) = tail.as_para() else { break };
+            if p.mark.del.is_none() {
+                break;
+            }
+            let prev_is_table = run.len() == 1 && prev_is_table_before_run;
+            if p.is_empty() && p.section.is_none() && !(prev_is_table && next_is_table) && total_paras > 1 {
+                run.pop();
+                total_paras -= 1;
+                continue;
+            }
+            if let Some(blk) = run.last_mut()
+                && let Block::Para(pm) = Arc::make_mut(blk)
+            {
+                pm.mark.del = None;
+                pm.touch();
+            }
+            break;
+        }
+
+        // Remaining paragraphs in `run` end with a surviving paragraph (`mark.del.is_none()`).
+        // Walk backward in maximal deleted-mark chains and coalesce each chain in one pass.
+        while !run.is_empty() {
+            let tail_idx = run.len() - 1;
+            let mut chain_start = tail_idx;
+            while chain_start > 0 && run.get(chain_start - 1).and_then(|b| b.as_para()).is_some_and(|p| p.mark.del.is_some()) {
+                chain_start -= 1;
+            }
+            let surviving = if chain_start == tail_idx {
+                run.pop().unwrap_or_else(|| para_block(Paragraph::new()))
+            } else {
+                total_paras -= tail_idx - chain_start;
+                let chain = run.split_off(chain_start);
+                merge_deleted_mark_chain(chain, &mut out_rev, next_sect_idx, &mut last_section)
+            };
+            if last_section.is_some() && surviving.as_para().is_some_and(|p| p.section.is_some()) {
+                next_sect_idx = Some(out_rev.len());
+            }
+            out_rev.push(surviving);
+        }
+    }
+
+    out_rev.reverse();
+    *blocks = out_rev;
+}
+
+/// Accepts pre-existing tracked deletions across `root` and all nested table cells iteratively
+/// (without recursion depth caps): compacts deleted runs in one pass per paragraph and coalesces
+/// consecutive deleted-mark joins linearly.
+fn accept_container_deletions(
+    root: &mut wordcraft_doc::Blocks,
+    own_part: Option<u32>,
+    last_section: Option<&mut wordcraft_doc::section::SectionProps>,
     deleted_notes: &mut std::collections::HashSet<u32>,
     deleted_boxes: &mut std::collections::HashSet<u32>,
 ) {
-    let own_part = match story {
-        StoryRef::Part(id) => Some(id),
-        StoryRef::Body => None,
-    };
-    let (has_del_runs, mark_del) = {
-        let Some(p) = doc.para(story, path) else { return };
-        (p.runs.iter().any(|r| r.props.del.is_some()), p.mark.del.is_some())
-    };
-    if !has_del_runs && !mark_del {
-        return;
-    }
-    if has_del_runs && let Ok(para) = doc.para_mut(story, path) {
-        compact_deleted_runs(para, own_part, deleted_notes, deleted_boxes);
-    }
-    if !mark_del {
-        return;
-    }
-    let has_next = has_next_para_in_doc(doc, story, path);
-    let (is_empty, has_section) = doc.para(story, path).map(|p| (p.is_empty(), p.section.is_some())).unwrap_or((false, false));
-    if has_next {
-        if story == StoryRef::Body && path.0.len() == 1 && is_empty && has_section {
-            doc.remove_section_break(path.last());
-        }
-        let removable_empty = doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none());
-        if removable_empty {
-            if doc.remove_block(story, path).is_ok() {
-                return;
-            }
-        } else {
-            let next = path.with_last(path.last().saturating_add(1));
-            let len = doc.para(story, path).map(|p| p.len()).unwrap_or(0);
-            let next_revs = doc.para(story, &next).map(|p| (p.mark.ins, p.mark.del)).unwrap_or_default();
-            if doc
-                .delete_range(&wordcraft_doc::Pos { story, path: path.clone(), off: len }, &wordcraft_doc::Pos { story, path: next, off: 0 })
-                .is_ok()
-            {
-                if let Ok(p) = doc.para_mut(story, path) {
-                    (p.mark.ins, p.mark.del) = next_revs;
-                    p.touch();
+    let mut stack: Vec<(&mut wordcraft_doc::Blocks, Option<&mut wordcraft_doc::section::SectionProps>)> = vec![(root, last_section)];
+    while let Some((blocks, last_sect)) = stack.pop() {
+        let mut any_mark_del = false;
+        for b in blocks.iter_mut() {
+            if let Block::Para(p) = &**b {
+                if p.runs.iter().any(|r| r.props.del.is_some())
+                    && let Block::Para(pm) = Arc::make_mut(b)
+                {
+                    compact_deleted_runs(pm, own_part, deleted_notes, deleted_boxes);
                 }
-                return;
+                if b.as_para().is_some_and(|p| p.mark.del.is_some()) {
+                    any_mark_del = true;
+                }
             }
         }
-    } else if is_empty && !has_section {
-        let next_is_table = matches!(doc.block(story, &path.with_last(path.last().saturating_add(1))), Some(Block::Table(_)));
-        let prev_is_table =
-            path.last().checked_sub(1).and_then(|prev| doc.block(story, &path.with_last(prev))).is_some_and(|b| matches!(b, Block::Table(_)));
-        if !(prev_is_table && next_is_table)
-            && doc.container(story, path).is_some_and(|c| c.iter().filter(|b| b.as_para().is_some()).count() > 1)
-            && doc.remove_block(story, path).is_ok()
-        {
-            return;
+        if any_mark_del {
+            resolve_container_mark_deletions(blocks, last_sect);
         }
-    }
-    if let Ok(para) = doc.para_mut(story, path) {
-        para.mark.del = None;
-        para.touch();
+        for b in blocks.iter_mut() {
+            if b.as_table().is_some()
+                && block_has_deletions(b)
+                && let Block::Table(t) = Arc::make_mut(b)
+            {
+                for row in &mut t.rows {
+                    for cell in &mut row.cells {
+                        stack.push((&mut cell.blocks, None));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -644,11 +738,9 @@ fn prune_deleted_story_parts(doc: &mut Document, deleted_notes: std::collections
 fn accept_tracked_deletions(doc: &mut Document) {
     let mut deleted_notes = std::collections::HashSet::new();
     let mut deleted_boxes = std::collections::HashSet::new();
-    let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
-    for story in stories {
-        for path in story_para_paths(doc, story).into_iter().rev() {
-            accept_para_deletions(doc, story, &path, &mut deleted_notes, &mut deleted_boxes);
-        }
+    accept_container_deletions(&mut doc.body, None, Some(&mut doc.last_section), &mut deleted_notes, &mut deleted_boxes);
+    for (&part_id, part) in &mut doc.parts {
+        accept_container_deletions(&mut part.blocks, Some(part_id), None, &mut deleted_notes, &mut deleted_boxes);
     }
     for sep in [&mut doc.footnote_separators, &mut doc.endnote_separators] {
         for blocks in [&mut sep.separator, &mut sep.continuation_separator, &mut sep.continuation_notice].into_iter().flatten() {
