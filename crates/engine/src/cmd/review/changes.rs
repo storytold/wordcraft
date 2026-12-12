@@ -1166,8 +1166,8 @@ fn changes(s: &Session) -> Vec<Change> {
                 });
             }
         }
-        if let Some(ch) = &p.props.fmt_change {
-            out.push(Change::format(mk(&path, 0), mk(&path, p.len()), ch.rev, fmt_revisions::para_diff(&p.props)));
+        if let Some(rev) = p.props.fmt_change.as_ref().map(|ch| ch.rev).or_else(|| p.props.num_change.as_ref().map(|nc| nc.rev)) {
+            out.push(Change::format(mk(&path, 0), mk(&path, p.len()), rev, fmt_revisions::para_diff(&p.props)));
         }
         for (r, c) in p.run_ranges() {
             let kind = run_kind(&s.doc, c.ins, c.del);
@@ -1234,6 +1234,7 @@ pub fn has_format_changes(doc: &wordcraft_doc::Document) -> bool {
     doc.para_paths(StoryRef::Body).iter().any(|path| {
         doc.para(StoryRef::Body, path).is_some_and(|p| {
             p.props.fmt_change.is_some()
+                || p.props.num_change.is_some()
                 || p.mark.fmt_change.is_some()
                 || p.runs.iter().any(|r| r.props.fmt_change.is_some())
                 || p.section.as_ref().is_some_and(|x| x.fmt_change.is_some())
@@ -1319,6 +1320,62 @@ fn push_deletion(out: &mut Vec<(DeletionBalloon, Pos, usize)>, at: Pos, end: Pos
 /// with a move name).
 fn plain_deletion(doc: &wordcraft_doc::Document, del: Option<u32>) -> Option<u32> {
     del.filter(|_| doc.move_name(del).is_none())
+}
+
+/// Whether the body has any tracked change at all: what Next Change and Previous Change
+/// navigate to.
+pub fn has_changes(s: &Session) -> bool {
+    !changes(s).is_empty()
+}
+
+fn para_has_change(p: &Paragraph) -> bool {
+    p.props.fmt_change.is_some()
+        || p.props.num_change.is_some()
+        || p.mark.ins.is_some()
+        || p.mark.del.is_some()
+        || p.mark.fmt_change.is_some()
+        || p.section.as_ref().is_some_and(|sec| sec.fmt_change.is_some())
+        || p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some() || r.props.fmt_change.is_some())
+}
+
+/// Whether `blocks` has any tracked change resolved by `resolve_all` (`nested_paras` is `false`
+/// for note separators, matching `resolve_loose_blocks`).
+fn blocks_have_change(blocks: &wordcraft_doc::Blocks, nested_paras: bool, depth: usize) -> bool {
+    if depth > fmt_revisions::MAX_DEPTH {
+        return false;
+    }
+    blocks.iter().any(|b| match &**b {
+        wordcraft_doc::Block::Para(p) => {
+            if depth == 0 || nested_paras {
+                para_has_change(p)
+            } else {
+                p.section.as_ref().is_some_and(|sec| sec.fmt_change.is_some())
+            }
+        }
+        wordcraft_doc::Block::Table(t) => {
+            t.props.fmt_change.is_some()
+                || t.rows.iter().any(|r| {
+                    r.props.fmt_change.is_some()
+                        || r.cells.iter().any(|c| {
+                            c.props.fmt_change.is_some() || c.props.merge_change.is_some() || blocks_have_change(&c.blocks, nested_paras, depth + 1)
+                        })
+                })
+        }
+    })
+}
+
+/// Whether the document has any tracked change that Accept/Reject (or Accept/Reject All) can
+/// resolve, including headers, footers, footnotes, endnotes, text boxes, and note separators.
+pub fn has_resolvable_changes(s: &Session) -> bool {
+    let doc = &s.doc;
+    doc.last_section.fmt_change.is_some()
+        || doc.styles.styles.iter().any(|st| st.para_change.is_some() || st.chr_change.is_some())
+        || blocks_have_change(&doc.body, true, 0)
+        || doc.parts.values().any(|part| blocks_have_change(&part.blocks, true, 0))
+        || [&doc.footnote_separators, &doc.endnote_separators]
+            .into_iter()
+            .flat_map(|sep| [&sep.separator, &sep.continuation_separator, &sep.continuation_notice].into_iter().flatten())
+            .any(|blocks| blocks_have_change(blocks, false, 0))
 }
 
 /// Whether the body has any tracked deletion other than a move's source (cheap: stops at the

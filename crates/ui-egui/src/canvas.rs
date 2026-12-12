@@ -163,6 +163,9 @@ pub struct CanvasState {
     /// Whether the document has tracked formatting changes, moves and deletions, by document
     /// revision: finding out walks every paragraph, too slow for every frame (#811).
     markup_facts: Cell<Option<((u64, u64), [bool; 3])>>,
+    /// Cached `(has_changes, has_resolvable_changes)` by document revision: finding out walks
+    /// the document, too slow for every frame (#10663).
+    has_changes: Cell<Option<((u64, u64), (bool, bool))>>,
     pub scroll_to_caret: bool,
     /// Set while a pointer-triggered command runs through `WordApp::run_keep_view`
     /// to suppress automatic scrolling to the caret.
@@ -290,6 +293,21 @@ pub struct CanvasState {
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
 
 impl CanvasState {
+    /// Cached `(has_changes, has_resolvable_changes)` per `(document_id, rev)`.
+    pub(crate) fn changes_state(&self, s: &wordcraft_engine::Session) -> (bool, bool) {
+        let key = (s.document_id(), s.rev());
+        if let Some((rev, state)) = self.has_changes.get()
+            && rev == key
+        {
+            return state;
+        }
+        let body = wordcraft_engine::cmd::review::has_changes(s);
+        let resolvable = body || wordcraft_engine::cmd::review::has_resolvable_changes(s);
+        let state = (body, resolvable);
+        self.has_changes.set(Some((key, state)));
+        state
+    }
+
     /// Returns cached `(body.y, body.bottom)` pairs for `layout`, rebuilding only when the layout changes.
     pub(crate) fn cached_page_bodies(&mut self, layout: &Arc<DocLayout>) -> std::rc::Rc<Vec<(f64, f64)>> {
         if let Some((weak, bodies)) = &self.page_bodies
@@ -460,6 +478,7 @@ impl Default for CanvasState {
             page_bodies: None,
             caret_bg: None,
             markup_facts: Cell::new(None),
+            has_changes: Cell::new(None),
             scroll_to_caret: true,
             keep_view: false,
             nav_to_caret: false,

@@ -2459,3 +2459,174 @@ fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
     inline.run("review.newComment", &json!({})).unwrap();
     assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
 }
+
+/// #10663: `review::has_changes` mirrors `changes()` across insertions, deletions, formatting,
+/// moves, and cell merges/splits, and clears after resolution even when `doc.revisions` keeps
+/// stale entries.
+#[test]
+fn has_changes_covers_every_change_kind_and_ignores_stale_revisions() {
+    use super::has_changes;
+    use std::sync::Arc;
+    use wordcraft_doc::props::{CellMergeChange, MergeMark};
+    use wordcraft_doc::table::Table;
+    use wordcraft_doc::{Block, Revision, RevisionKind};
+
+    let mut s = Session::new(Document::new());
+    s.view.proofing = false;
+    s.author = "Ana".into();
+    s.run("document.setText", &json!({"text": "Alpha beta.\nGamma delta."})).unwrap();
+    assert!(!has_changes(&s), "clean document has no tracked changes");
+
+    // Enabling Track Changes alone creates no tracked change.
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    assert!(!has_changes(&s), "turning on Track Changes without editing adds no change");
+
+    // 1. Tracked insertion + individual resolution (leaves stale doc.revisions) + undo.
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "New "})).unwrap();
+    assert!(has_changes(&s), "tracked insertion is reported");
+    s.run("review.accept", &json!({})).unwrap();
+    assert!(!s.doc.revisions.is_empty(), "single Accept leaves doc.revisions unpruned");
+    assert!(!has_changes(&s), "stale doc.revisions entry does not keep has_changes true");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(has_changes(&s), "Undo restores the tracked insertion");
+    s.run("review.reject", &json!({})).unwrap();
+    assert!(!has_changes(&s), "rejecting the only insertion clears has_changes");
+
+    // 2. Tracked deletion.
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+    s.run("text.delete", &json!({})).unwrap();
+    assert!(has_changes(&s), "tracked deletion is reported");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(!has_changes(&s), "Accept All clears tracked deletion");
+
+    // 3. Tracked formatting change.
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 4}})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    assert!(has_changes(&s), "tracked formatting change is reported");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert!(!has_changes(&s), "Reject All clears tracked formatting change");
+
+    // 4. Tracked move.
+    s.run("select.range", &json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 5}})).unwrap();
+    s.run("edit.cut", &json!({})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    assert!(has_changes(&s), "tracked move is reported");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(!has_changes(&s), "Accept All clears tracked move");
+
+    // 5. Tracked cell merge and cell split.
+    for (label, merge) in [
+        ("cellMerge", CellMergeChange { rev: 0, v_merge: Some(MergeMark::Continue), v_merge_orig: None }),
+        ("cellSplit", CellMergeChange { rev: 0, v_merge: None, v_merge_orig: Some(MergeMark::Continue) }),
+    ] {
+        let mut d = Document::from_text("before");
+        d.revisions.push(Revision::new(RevisionKind::Format, "Ana", ""));
+        let mut t = Table::new(1, 1, 144.0);
+        t.rows[0].cells[0].props.merge_change = Some(merge);
+        d.body.push(Arc::new(Block::Table(t)));
+        let mut ts = Session::new(d);
+        assert!(has_changes(&ts), "{label} is reported");
+        ts.run("review.acceptAll", &json!({})).unwrap();
+        assert!(!has_changes(&ts), "{label} clears after Accept All");
+    }
+}
+
+/// Standalone `props.num_change` (without `props.fmt_change`) is reported by `changes()` and
+/// `has_changes`, does not duplicate when paired with `fmt_change`, and clears on Accept/Reject.
+#[test]
+fn has_changes_reports_standalone_num_change_and_avoids_duplication() {
+    use super::{has_changes, has_format_changes, has_resolvable_changes};
+    use wordcraft_doc::props::{NumChange, PropChange};
+    use wordcraft_doc::{Path, Revision, RevisionKind, StoryRef};
+
+    let make_doc = |with_fmt: bool| {
+        let mut d = Document::from_text("List item");
+        d.revisions.push(Revision::new(RevisionKind::Format, "Ana", ""));
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.num_change = Some(Box::new(NumChange { rev: 0, original: "1.".into() }));
+        if with_fmt {
+            let old = p.props.formatting();
+            p.props.indent_left = Some(36.0);
+            p.props.fmt_change = PropChange::boxed(0, old);
+        }
+        p.touch();
+        d
+    };
+
+    for cmd in ["review.accept", "review.reject"] {
+        let mut s = Session::new(make_doc(false));
+        s.view.proofing = false;
+        assert_eq!(s.run("review.changes", &json!({})).unwrap().as_array().unwrap().len(), 1, "{cmd}: standalone num_change listed");
+        assert!(has_changes(&s), "{cmd}: standalone num_change sets has_changes");
+        assert!(has_resolvable_changes(&s), "{cmd}: standalone num_change sets has_resolvable_changes");
+        assert!(has_format_changes(&s.doc), "{cmd}: standalone num_change sets has_format_changes");
+
+        s.run("caret.docStart", &json!({})).unwrap();
+        s.run(cmd, &json!({})).unwrap();
+        assert!(s.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty(), "{cmd}: clears standalone num_change");
+        assert!(!has_changes(&s), "{cmd}: has_changes clears");
+        assert!(!has_resolvable_changes(&s), "{cmd}: has_resolvable_changes clears");
+        assert!(!has_format_changes(&s.doc), "{cmd}: has_format_changes clears");
+    }
+
+    // Pairing `fmt_change` and `num_change` on the same paragraph reports one change, not two.
+    let mut s = Session::new(make_doc(true));
+    assert_eq!(s.run("review.changes", &json!({})).unwrap().as_array().unwrap().len(), 1);
+}
+
+/// Non-body tracked revisions (headers, footers, note separators) keep `has_resolvable_changes`
+/// true while body-only `has_changes` stays false, and clear once resolved.
+#[test]
+fn has_resolvable_changes_covers_non_body_stories_and_note_separators() {
+    use super::{has_changes, has_resolvable_changes};
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, Paragraph, Path, Pos, Revision, RevisionKind, StoryRef};
+
+    let mut s = Session::new(Document::from_text("Clean body"));
+    s.view.proofing = false;
+    s.author = "Ana".into();
+    let hdr = s.run("insert.header", &json!({"text": "Header"})).unwrap()["story"].as_u64().unwrap() as u32;
+    assert!(!has_changes(&s));
+    assert!(!has_resolvable_changes(&s));
+
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("caret.set", &json!({"pos": Pos::new(StoryRef::Part(hdr), Path::top(0), 0)})).unwrap();
+    s.run("text.insert", &json!({"text": "New "})).unwrap();
+
+    assert!(!has_changes(&s), "body has no tracked changes");
+    assert!(has_resolvable_changes(&s), "header insertion is resolvable");
+
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(!has_resolvable_changes(&s), "Accept All clears header revision");
+
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(!has_changes(&s));
+    assert!(has_resolvable_changes(&s), "Undo restores header revision");
+
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert!(!has_resolvable_changes(&s), "Reject All clears header revision");
+
+    // Footer-only revision resolved individually at the caret.
+    let ftr = s.run("insert.footer", &json!({"text": "Footer"})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("caret.set", &json!({"pos": Pos::new(StoryRef::Part(ftr), Path::top(0), 0)})).unwrap();
+    s.run("text.insert", &json!({"text": "Ed "})).unwrap();
+    assert!(!has_changes(&s));
+    assert!(has_resolvable_changes(&s), "footer insertion is resolvable");
+    s.run("caret.set", &json!({"pos": Pos::new(StoryRef::Part(ftr), Path::top(0), 1)})).unwrap();
+    s.run("review.accept", &json!({})).unwrap();
+    assert!(!has_resolvable_changes(&s), "individual Accept clears footer revision");
+
+    // Note separator revision resolved by Accept All.
+    let mut d = Document::from_text("Clean body");
+    d.revisions.push(Revision::new(RevisionKind::Insert, "Ana", ""));
+    let mut sep_p = Paragraph::with_text("---", wordcraft_doc::CharProps { ins: Some(0), ..Default::default() });
+    sep_p.touch();
+    d.footnote_separators.separator = Some(vec![Arc::new(Block::Para(sep_p))]);
+    let mut ns = Session::new(d);
+    assert!(!has_changes(&ns));
+    assert!(has_resolvable_changes(&ns), "note separator revision is resolvable");
+    ns.run("review.acceptAll", &json!({})).unwrap();
+    assert!(!has_resolvable_changes(&ns), "Accept All clears note separator revision");
+}
