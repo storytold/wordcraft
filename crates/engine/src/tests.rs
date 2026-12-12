@@ -3096,9 +3096,9 @@ fn rtf_paste_special_dark_destinations_and_internal_copy_contrast() {
         .collect();
     assert_eq!(box_colors, vec![wordcraft_doc::Rgb::BLACK]);
 
-    // Pasting a dark HTML table into an unshaded WordCraft table replaces cell shading with the
-    // destination cell's unshaded background and clears white text; Paste as Nested Table keeps both.
-    for (cmd, want_color) in [("edit.paste", None), ("edit.pasteNestedTable", Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)))] {
+    // Pasting a dark HTML table into an unshaded WordCraft table keeps the copied cell's dark shading
+    // (#10266), so its white text stays readable on the fill it lands on; Paste as Nested Table keeps both too.
+    for cmd in ["edit.paste", "edit.pasteNestedTable"] {
         let mut s = self::s();
         run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
         run(
@@ -3110,11 +3110,15 @@ fn rtf_paste_special_dark_destinations_and_internal_copy_contrast() {
             }),
         );
         let t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
-        let cell_para = match cmd {
-            "edit.paste" => t.rows[0].cells[0].blocks[0].as_para().unwrap(),
-            _ => t.rows[0].cells[0].blocks.iter().find_map(|b| b.as_table()).unwrap().rows[0].cells[0].blocks[0].as_para().unwrap(),
+        let (cell, cell_para) = match cmd {
+            "edit.paste" => (&t.rows[0].cells[0], t.rows[0].cells[0].blocks[0].as_para().unwrap()),
+            _ => {
+                let inner = t.rows[0].cells[0].blocks.iter().find_map(|b| b.as_table()).unwrap();
+                (&inner.rows[0].cells[0], inner.rows[0].cells[0].blocks[0].as_para().unwrap())
+            }
         };
-        assert_eq!(cell_para.props_of_char(0).color, want_color, "{cmd}");
+        assert_eq!(cell.props.shading, Some(wordcraft_doc::Rgb(0x11, 0x11, 0x11)), "{cmd}");
+        assert_eq!(cell_para.props_of_char(0).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)), "{cmd}");
     }
 
     // WordCraft's own internal copy preserves intentionally white text.
@@ -3229,7 +3233,25 @@ fn paste_contrast_edge_cases_match_layout_and_selection_deletion() {
     let hdr_p = t.rows[0].cells[0].blocks[0].as_para().unwrap();
     assert_eq!(hdr_p.props_of_char(0).color, Some(TextColor::Auto), "post-overwrite must override FirstRow white style with Auto");
 
-    // 5. White text in a white HTML cell pasted into a black WordCraft cell keeps white text.
+    // 5a/5b. A pasted cell keeps the copied cell's shading (#10266), so contrast is judged against that fill,
+    // not against the destination cell's old shading.
+    // 5a. White text in a black HTML cell pasted into a white WordCraft cell: the cell turns black and the text stays.
+    let mut s = self::s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    s.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().rows[0].cells[0].props.shading = Some(Rgb::WHITE);
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "Cell",
+            "html": r#"<table><tr><td style="background-color:#000000;color:#ffffff">Cell</td></tr></table>"#,
+        }),
+    );
+    let t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(t.rows[0].cells[0].props.shading, Some(Rgb::BLACK), "pasted cell keeps the copied cell's shading");
+    assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+
+    // 5b. White text in a white HTML cell pasted into a black WordCraft cell: the cell turns white, so the text is cleared.
     let mut s = self::s();
     run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
     s.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().rows[0].cells[0].props.shading = Some(Rgb::BLACK);
@@ -3242,7 +3264,8 @@ fn paste_contrast_edge_cases_match_layout_and_selection_deletion() {
         }),
     );
     let t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
-    assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+    assert_eq!(t.rows[0].cells[0].props.shading, Some(Rgb::WHITE), "pasted cell keeps the copied cell's shading");
+    assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color, None, "white on the white fill it lands on is unreadable");
 
     // 6. Table-wide `t.props.shading` is not drawn by layout, so dark text in an unshaded cell stays intact.
     let mut s = self::s();
