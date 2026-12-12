@@ -716,6 +716,48 @@ fn browse_in_wordcraft_keeps_a_pending_exports_format() {
     assert!(again.filters.iter().any(|f| f.extensions.iter().any(|e| e == "rtf")));
 }
 
+/// The save picker chooses a destination. A separate affirmative answer authorizes radio loss.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn word_radio_export_requires_confirmation_for_the_picked_document() {
+    use wordcraft_doc::{StoryRef, control::RadioState};
+
+    let dir = scratch("radio-export-dialog");
+    let output = dir.join("copy.docx");
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    a.run("developer.checkBox", json!({"title": "Direction"})).unwrap();
+    let start = a.session.doc.control_ranges(StoryRef::Body)[0].start.clone();
+    a.session.doc.control_mut(&start).unwrap().radio = Some(RadioState { form: 1, group: "Direction".into(), default_selected: false });
+
+    let ask = |app: &mut WordApp| {
+        let result = app.finish_pick(AfterPick::Export { ext: "docx".into() }, Some(output.to_string_lossy().into_owned())).unwrap();
+        assert_eq!(result["pending"], "exportRadioChoices");
+        assert!(!output.exists());
+        app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("exportRadioChoices")).unwrap().id
+    };
+    let ctx = egui::Context::default();
+    let cancelled = ask(&mut a);
+    assert!(a.dialog_host.cancel_by_id(&ctx, cancelled));
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert!(!output.exists());
+
+    let stale = ask(&mut a);
+    let revision = a.session.rev();
+    a.run("text.insert", json!({"text": "Changed after the question opened"})).unwrap();
+    assert_ne!(a.session.rev(), revision);
+    assert!(a.dialog_host.confirm_by_id(&ctx, stale));
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert!(!output.exists(), "approval for an earlier document revision writes nothing");
+
+    let approved = ask(&mut a);
+    assert!(a.dialog_host.confirm_by_id(&ctx, approved));
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert!(output.is_file());
+    assert!(a.session.path.is_none(), "the lossy copy must not become the current document");
+    assert!(a.session.doc.has_radio_controls());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Word XML chosen as the export type wins over a Word 2003 XML file already at that path,
 /// whose format a save by path alone would keep.
 #[test]

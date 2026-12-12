@@ -82,7 +82,9 @@ pub(crate) fn draw_charts(doc: &mut Document, odf: bool) {
 pub fn save(ext: &str, doc: &Document, opts: &crate::io::ExportOptions) -> Option<Result<Vec<u8>, String>> {
     // .docx/.docm/.dotx/.dotm: the extension picks the package flavour Word expects.
     if let Some(flavor) = wordcraft_docx::Flavor::from_ext(ext) {
-        return Some(wordcraft_docx::write_as(doc, flavor).map_err(|e| e.to_string()));
+        let bytes =
+            if opts.flatten_radio_controls { wordcraft_docx::write_as_flattening_radios(doc, flavor) } else { wordcraft_docx::write_as(doc, flavor) };
+        return Some(bytes.map_err(|e| e.to_string()));
     }
     match ext {
         "xml" if opts.word2003 => Some(wordcraft_docx::write_wordml2003(doc).map_err(|e| e.to_string())),

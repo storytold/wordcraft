@@ -91,6 +91,13 @@ pub fn write_as(doc: &wordcraft_doc::Document, flavor: Flavor) -> Result<Vec<u8>
     craft_docx::write_as(&shared, flavor)
 }
 
+/// Write a Word package with the already-confirmed loss of radio interactivity.
+pub fn write_as_flattening_radios(doc: &wordcraft_doc::Document, flavor: Flavor) -> Result<Vec<u8>, DocxError> {
+    let shared = to_shared_model(doc)?;
+    let options = craft_docx::WriteOptions { flatten_radio_controls: true, ..Default::default() };
+    craft_docx::write_as_with_options(&shared, flavor, options)
+}
+
 /// Write a document as a Flat OPC XML file.
 pub fn write_flat(doc: &wordcraft_doc::Document) -> Result<Vec<u8>, DocxError> {
     let shared = to_shared_model(doc)?;

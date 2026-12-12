@@ -668,26 +668,66 @@ fn properties(s: &mut Session, v: &Value) -> CmdResult {
 
 fn toggle_check_box(s: &mut Session, v: &Value) -> CmdResult {
     let r = target(s, v)?;
-    let ControlKind::CheckBox { checked, checked_char, checked_font, unchecked_char, unchecked_font } = &r.control.kind else {
+    let ControlKind::CheckBox { checked, .. } = r.control.kind else {
+        return Err(CmdError::Disabled("the selection isn't in a check box".into()));
+    };
+    if let Some(radio) = r.control.radio_state() {
+        if !r.control.lock.can_edit() {
+            return Err(locked(s, CANT_EDIT));
+        }
+        if p::bool(v, "value") == Some(false) {
+            return Err(CmdError::Params("Select a different radio choice to change the group.".into()));
+        }
+        let mut changes: Vec<_> = s
+            .doc
+            .control_ranges(r.start.story)
+            .into_iter()
+            .filter(|peer| {
+                peer.start != r.start
+                    && peer.control.radio_state().is_some_and(|state| state.form == radio.form && state.group == radio.group)
+                    && matches!(peer.control.kind, ControlKind::CheckBox { checked: true, .. })
+            })
+            .map(|peer| (peer, false))
+            .collect();
+        if !checked {
+            changes.push((r, true));
+        }
+        // Replacing a mark can change its UTF-8 width. Apply later ranges first so earlier
+        // positions remain valid. Imported radio choices occupy an ordinary inline range.
+        changes.sort_unstable_by(|(a, _), (b, _)| b.start.cmp(&a.start));
+        if changes.iter().any(|(range, _)| range.start.path != range.end.path) || changes.windows(2).any(|pair| pair[1].0.end > pair[0].0.start) {
+            return Err(CmdError::Disabled("The radio choices overlap or span multiple paragraphs.".into()));
+        }
+        for (range, value) in changes {
+            set_checkbox_state(s, &range, value)?;
+        }
+        return Ok(json!({"checked": true}));
+    }
+    let now = p::bool(v, "value").unwrap_or(!checked);
+    set_checkbox_state(s, &r, now)?;
+    Ok(json!({"checked": now}))
+}
+
+fn set_checkbox_state(s: &mut Session, r: &ControlRange, now: bool) -> Result<(), CmdError> {
+    let ControlKind::CheckBox { checked_char, checked_font, unchecked_char, unchecked_font, .. } = &r.control.kind else {
         return Err(CmdError::Disabled("the selection isn't in a check box".into()));
     };
     if !r.control.lock.can_edit() {
         return Err(locked(s, CANT_EDIT));
     }
-    let now = p::bool(v, "value").unwrap_or(!checked);
     let (ch, font) = if now { (*checked_char, checked_font) } else { (*unchecked_char, unchecked_font) };
-    let mut props = replacement_props(s, &r);
+    let mut props = replacement_props(s, r);
     if !font.is_empty() {
         props.font = Some(font.clone());
     }
-    set_content(s, &r, &ch.to_string(), &props)?;
+    set_content(s, r, &ch.to_string(), &props)?;
     if let Some(c) = s.doc.control_mut(&r.start) {
         if let ControlKind::CheckBox { checked, .. } = &mut c.kind {
             *checked = now;
         }
         c.showing_placeholder = false;
     }
-    Ok(json!({"checked": now}))
+    Ok(())
 }
 
 fn choose_item(s: &mut Session, v: &Value) -> CmdResult {

@@ -2,7 +2,7 @@
 //! paragraphs and tables, apply character/paragraph formatting, copy a range to a fragment and
 //! paste a fragment.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -25,12 +25,72 @@ pub struct Fragment {
     pub media: BTreeMap<String, Arc<Vec<u8>>>,
     #[serde(skip)]
     box_alloc: DeferredBoxAlloc,
+    /// A form ID in these blocks and the document and original ID it came from.
+    #[serde(skip)]
+    radio_origins: BTreeMap<u32, (u64, u32)>,
 }
 
 impl Fragment {
     /// A fragment from its blocks and the stories and media they reference.
     pub fn new(blocks: Vec<Block>, parts: BTreeMap<u32, Part>, media: BTreeMap<String, Arc<Vec<u8>>>) -> Self {
-        Self { blocks, parts, media, box_alloc: DeferredBoxAlloc::default() }
+        Self { blocks, parts, media, box_alloc: DeferredBoxAlloc::default(), radio_origins: BTreeMap::new() }
+    }
+
+    fn radio_forms(&self) -> BTreeSet<u32> {
+        radio_form_ids(self.blocks.iter().chain(self.parts.values().flat_map(|part| part.blocks.iter().map(Arc::as_ref))))
+    }
+
+    /// Remember which document supplied copied radios. Other clipboard items keep their old
+    /// equality and deduplication behavior, and the session id is never serialized.
+    pub fn record_radio_origin(&mut self, document: u64) {
+        self.radio_origins = self.radio_forms().into_iter().map(|form| (form, (document, form))).collect();
+    }
+
+    pub fn is_foreign_radio_copy(&self, document: u64) -> bool {
+        self.radio_origins.values().any(|&(source, _)| source != document)
+    }
+
+    pub fn needs_radio_form_remap(&self, document_id: u64) -> bool {
+        self.radio_origins.iter().any(|(&id, &(source, form))| source != document_id || id != form)
+    }
+
+    /// The original form IDs in this fragment are reserved only in their own document.
+    pub fn reserve_local_radio_forms(&self, document_id: u64, used: &mut BTreeSet<u32>) {
+        used.extend(self.radio_origins.values().filter_map(|&(source, form)| (source == document_id).then_some(form)));
+    }
+
+    /// Restore local identities and give each foreign form a fresh one.
+    pub fn remap_pasted_radio_forms(&mut self, document_id: u64, mut used: BTreeSet<u32>) -> Result<()> {
+        self.reserve_local_radio_forms(document_id, &mut used);
+        used.extend(self.radio_forms().into_iter().filter(|id| !self.radio_origins.contains_key(id)));
+        let mut mapping = BTreeMap::new();
+        for (&id, &(source, form)) in &self.radio_origins {
+            let target = if source == document_id { form } else { allocate_radio_form_id(&mut used)? };
+            mapping.insert(id, target);
+        }
+        self.apply_radio_form_mapping(&mapping);
+        Ok(())
+    }
+
+    fn apply_radio_form_mapping(&mut self, mapping: &BTreeMap<u32, u32>) {
+        for b in self.blocks.iter_mut().chain(self.parts.values_mut().flat_map(|part| part.blocks.iter_mut().map(Arc::make_mut))) {
+            each_para_mut(b, 0, &mut |p| {
+                let mut changed = false;
+                for object in &mut p.objects {
+                    if let InlineObject::ControlStart { control } = object
+                        && let Some(radio) = &mut control.radio
+                        && let Some(&id) = mapping.get(&radio.form)
+                        && id != radio.form
+                    {
+                        radio.form = id;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    p.touch();
+                }
+            });
+        }
     }
 
     /// Text box story IDs referenced by the fragment's objects in document order, falling
@@ -122,6 +182,31 @@ impl Fragment {
         }
         text
     }
+    /// Collect a cut for the Spike. Two pieces from the same form reuse one identity in the
+    /// aggregate; a different source may have the same original number and needs its own.
+    pub fn append_spike_piece(&mut self, mut piece: Fragment, document_id: u64) -> Result<()> {
+        let forms = piece.radio_forms();
+        if !forms.is_empty() {
+            let mut known: BTreeMap<_, _> = self.radio_origins.iter().map(|(&id, &origin)| (origin, id)).collect();
+            let mut used = self.radio_forms();
+            let mut mapping = BTreeMap::new();
+            for form in forms {
+                let origin = (document_id, form);
+                let id = match known.get(&origin) {
+                    Some(&id) => id,
+                    None if used.insert(form) => form,
+                    None => allocate_radio_form_id(&mut used)?,
+                };
+                known.insert(origin, id);
+                mapping.insert(form, id);
+            }
+            piece.apply_radio_form_mapping(&mapping);
+            self.radio_origins = known.into_iter().map(|(origin, id)| (id, origin)).collect();
+        }
+        self.append_piece(piece);
+        Ok(())
+    }
+
     /// Add `piece` at the end, followed by a paragraph mark unless it already ends with one: how
     /// Word's Spike collects what it cuts. The piece's text box stories get ids after this
     /// fragment's, so pieces copied from different documents (or after an id was freed and reused)
@@ -424,6 +509,39 @@ fn serialized_len<T: Serialize>(v: &T) -> usize {
     let mut n = Count(0);
     let _ = serde_json::to_writer(&mut n, v);
     n.0
+}
+
+/// Radio identities in a document and its recoverable snapshots. An unchanged block can
+/// be shared across many undo records and needs to be walked only once.
+pub fn document_radio_form_ids<'a>(documents: impl Iterator<Item = &'a Document>) -> BTreeSet<u32> {
+    let mut seen = HashSet::new();
+    let stories = documents.flat_map(|doc| std::iter::once(&doc.body).chain(doc.parts.values().map(|part| &part.blocks)));
+    let blocks = stories.flatten().filter(|block| seen.insert(Arc::as_ptr(block)));
+    radio_form_ids(blocks.map(Arc::as_ref))
+}
+
+fn allocate_radio_form_id(used: &mut BTreeSet<u32>) -> Result<u32> {
+    let id =
+        crate::free_id(used.last().copied(), used.iter().copied(), 1).ok_or_else(|| DocError::Invalid("No free radio form identities".into()))?;
+    used.insert(id);
+    Ok(id)
+}
+
+/// The ODF radio identities on inline controls in these blocks.
+fn radio_form_ids<'a>(blocks: impl Iterator<Item = &'a Block>) -> BTreeSet<u32> {
+    let mut ids = BTreeSet::new();
+    for b in blocks {
+        each_para(b, 0, &mut |p| {
+            for object in &p.objects {
+                if let InlineObject::ControlStart { control } = object
+                    && let Some(radio) = control.radio_state()
+                {
+                    ids.insert(radio.form);
+                }
+            }
+        });
+    }
+    ids
 }
 
 /// Call `f` on every paragraph of a block, in document order, however deep its tables nest. The

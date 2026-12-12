@@ -218,6 +218,15 @@ impl ControlKind {
     }
 }
 
+/// The ODT form and group of a radio choice. Its current state is the checkbox's `checked`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RadioState {
+    pub form: u32,
+    pub group: String,
+    pub default_selected: bool,
+}
+
 /// A content control's properties (`w:sdtPr`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -237,6 +246,8 @@ pub struct ContentControl {
     /// The control goes away once its content is edited (`w:temporary`).
     pub temporary: bool,
     pub kind: ControlKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radio: Option<RadioState>,
     /// The text shown while the control is empty.
     pub placeholder_text: String,
     /// Around whole paragraphs rather than inside one.
@@ -269,6 +280,11 @@ pub struct ContentControl {
 }
 
 impl ContentControl {
+    /// Radio semantics only apply to a checkbox state with an ODT radio group.
+    pub fn radio_state(&self) -> Option<&RadioState> {
+        if matches!(self.kind, ControlKind::CheckBox { .. }) { self.radio.as_ref() } else { None }
+    }
+
     pub fn new(kind: ControlKind) -> ContentControl {
         let placeholder_text = kind.default_placeholder().to_string();
         ContentControl { kind, placeholder_text, ..Default::default() }
@@ -510,6 +526,15 @@ fn balance_list(bl: &mut Blocks) -> usize {
 impl Document {
     fn control_stories(&self) -> Vec<StoryRef> {
         std::iter::once(StoryRef::Body).chain(self.parts.keys().map(|k| StoryRef::Part(*k))).collect()
+    }
+
+    /// Whether saving as a Word package would lose editable radio controls.
+    pub fn has_radio_controls(&self) -> bool {
+        self.control_stories().into_iter().filter_map(|story| self.story(story)).any(|blocks| {
+            let mut found = false;
+            walk_controls(blocks, &mut |control| found |= control.radio_state().is_some());
+            found
+        })
     }
 
     /// The whole content controls of a story (around paragraph content), in the order they close.
