@@ -141,7 +141,7 @@ fn workspace_lookup_never_leaves_the_picked_root() {
         let link = root.0.join("Link");
         std::os::unix::fs::symlink(&outside.0, &link).unwrap();
         assert!(checked_entry(&root.0, &canonical, &link.join("Outside.txt")).is_err());
-        assert!(read_folder(&root.0, &root.0, Some(&canonical)).unwrap().entries.is_empty());
+        assert!(read_folder(&root.0, &root.0, Some(&canonical), None).unwrap().entries.is_empty());
     }
 }
 
@@ -182,25 +182,72 @@ fn supported_entries_have_a_separate_limit_from_scanned_entries() {
     for id in 0..=MAX_ENTRIES_PER_FOLDER {
         fs::write(temp.0.join(format!("Cover{id}.png")), []).unwrap();
     }
-    let listing = read_folder(&temp.0, &temp.0, None).unwrap();
+    let listing = read_folder(&temp.0, &temp.0, None, None).unwrap();
     assert_eq!(listing.entries.iter().map(|e| e.path.as_path()).collect::<Vec<_>>(), [child.as_path(), doc.as_path()]);
-    assert_eq!(listing.limit, None);
+    assert!(listing.next.is_none());
 
-    let eligible = || Ok(Some(Entry { path: doc.clone(), label: "Chapter.TXT".into(), folder: false }));
-    let skipped = || Ok(None);
-    let mixed = std::iter::repeat_with(skipped).take(MAX_ENTRIES_PER_FOLDER + 1).chain(std::iter::once_with(eligible));
-    let (rows, limit) = collect_entries(mixed).unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(limit, None);
+    let classify = |id: usize| Some(Entry { path: doc.clone(), label: id.to_string(), folder: false });
+    let mut rows = (0..=MAX_ENTRIES_PER_FOLDER).map(Ok);
+    assert_eq!(collect_entries(&mut rows, classify).unwrap().len(), MAX_ENTRIES_PER_FOLDER);
+    let next = collect_entries(&mut rows, classify).unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].label, MAX_ENTRIES_PER_FOLDER.to_string());
 
-    let (rows, limit) = collect_entries(std::iter::repeat_with(eligible).take(MAX_ENTRIES_PER_FOLDER + 1)).unwrap();
-    assert_eq!(rows.len(), MAX_ENTRIES_PER_FOLDER);
-    assert_eq!(limit, Some(ListingLimit::Rows));
+    let mut scanned = (0..=MAX_SCANNED_PER_FOLDER).map(Ok);
+    let after_unrelated = |id: usize| {
+        if id == MAX_SCANNED_PER_FOLDER { classify(id) } else { None }
+    };
+    assert!(collect_entries(&mut scanned, after_unrelated).unwrap().is_empty());
+    let next = collect_entries(&mut scanned, after_unrelated).unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].label, MAX_SCANNED_PER_FOLDER.to_string());
+}
 
-    let beyond_scan = std::iter::repeat_with(skipped).take(MAX_SCANNED_PER_FOLDER).chain(std::iter::once_with(eligible));
-    let (rows, limit) = collect_entries(beyond_scan).unwrap();
-    assert!(rows.is_empty());
-    assert_eq!(limit, Some(ListingLimit::Scan));
+#[test]
+fn documents_pane_can_show_the_next_page_and_return_to_the_start() {
+    let temp = Scratch::new();
+    for id in 0..=MAX_ENTRIES_PER_FOLDER {
+        fs::write(temp.0.join(format!("Chapter{id}.txt")), []).unwrap();
+    }
+    let files = Arc::new(ScriptedFiles::held());
+    let jobs = Arc::new(ManualJobs::new());
+    let mut a = app(&files, &jobs);
+    a.set_documents_folder(temp.0.clone()).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1240.0, 800.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            crate::test_harness::logic(&ctx, app);
+            app.ui(ui);
+        },
+        a,
+    );
+    let settle = |h: &mut crate::table_resize::tests::H| {
+        jobs.run_all();
+        crate::test_harness::frames(h, 2);
+    };
+    let labels = |a: &WordApp| {
+        let root = a.folder_documents.root.as_ref().unwrap();
+        let Some(ListingState::Ready(Ok(listing))) = root.folders.get(&temp.0) else {
+            panic!("expected a folder page");
+        };
+        listing.entries.iter().map(|e| e.label.clone()).collect::<Vec<_>>()
+    };
+    settle(&mut h);
+    let first = labels(h.state());
+    assert_eq!(first.len(), MAX_ENTRIES_PER_FOLDER);
+    h.get_by_role_and_label(Role::Button, "Show next folder entries").click();
+    crate::test_harness::frames(&mut h, 1);
+    settle(&mut h);
+    let last = labels(h.state());
+    assert_eq!(last.len(), 1);
+    assert!(!first.contains(&last[0]));
+    assert!(h.query_by_role_and_label(Role::Button, "Show next folder entries").is_none());
+
+    h.get_by_role_and_label(Role::Button, "Back to first entries").click();
+    crate::test_harness::frames(&mut h, 1);
+    settle(&mut h);
+    assert_eq!(labels(h.state()).len(), MAX_ENTRIES_PER_FOLDER);
+    assert!(h.query_by_role_and_label(Role::Button, "Back to first entries").is_none());
 }
 
 #[test]
@@ -278,5 +325,5 @@ fn a_picked_link_reports_the_link_without_listing_its_target() {
     let outside = Scratch::new();
     let link = temp.0.join("Link");
     std::os::unix::fs::symlink(&outside.0, &link).unwrap();
-    assert!(matches!(read_folder(&link, &link, None), Err(ReadError::LinkedRoot)));
+    assert!(matches!(read_folder(&link, &link, None, None), Err(ReadError::LinkedRoot)));
 }

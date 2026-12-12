@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, Metadata};
 use std::io;
+use std::iter::Peekable;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -63,13 +64,9 @@ impl Drop for ScanSlot {
 struct Listing {
     canonical_root: PathBuf,
     entries: Vec<Entry>,
-    limit: Option<ListingLimit>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ListingLimit {
-    Rows,
-    Scan,
+    // Retain the directory position without caching earlier pages or rescanning them.
+    next: Option<Peekable<fs::ReadDir>>,
+    later_page: bool,
 }
 
 struct Entry {
@@ -81,6 +78,15 @@ struct Entry {
 enum Action {
     Toggle(PathBuf),
     Open(PathBuf),
+    NextPage(PathBuf),
+    FirstPage(PathBuf),
+}
+
+impl FolderDocuments {
+    fn reserve_scan(&self) -> Option<ScanSlot> {
+        self.pending.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| (count < MAX_OPEN_FOLDERS).then_some(count + 1)).ok()?;
+        Some(ScanSlot(Arc::clone(&self.pending)))
+    }
 }
 
 impl Root {
@@ -116,8 +122,21 @@ impl Root {
             }
             ListingState::Ready(Ok(listing)) => listing,
         };
-        if listing.entries.is_empty() && listing.limit.is_none() {
-            Text::new(tl!("No documents or folders.")).show(ui);
+        if listing.later_page && Button::new(tl!("Back to first entries")).show(ui).clicked() {
+            *action = Some(Action::FirstPage(path.to_path_buf()));
+        }
+        if listing.next.is_some() && Button::new(tl!("Show next folder entries")).show(ui).clicked() {
+            *action = Some(Action::NextPage(path.to_path_buf()));
+        }
+        if listing.entries.is_empty() {
+            let message = if listing.next.is_some() {
+                tl!("No matching entries in this part of the folder.")
+            } else if listing.later_page {
+                tl!("No more documents or folders.")
+            } else {
+                tl!("No documents or folders.")
+            };
+            Text::new(message).show(ui);
         }
         for entry in &listing.entries {
             ui.push_id(&entry.path, |ui| {
@@ -135,12 +154,6 @@ impl Root {
                 }
             });
         }
-        let notice = match listing.limit {
-            Some(ListingLimit::Rows) => tl!("This folder has more entries than can be shown."),
-            Some(ListingLimit::Scan) => tl!("Only part of this folder was scanned. There may be more documents or folders."),
-            None => return,
-        };
-        Text::new(notice).show(ui);
     }
 }
 
@@ -163,7 +176,7 @@ impl WordApp {
             self.backstage_state.open_error = Some(error.clone());
             return Err(error);
         }
-        let Some(listing) = self.scan_documents_folder(path.clone(), path.clone(), None) else {
+        let Some(slot) = self.folder_documents.reserve_scan() else {
             let error = tl!("Wait for the current folder scans to finish, then try again.").to_string();
             self.backstage_state.open_error = Some(error.clone());
             return Err(error);
@@ -171,22 +184,27 @@ impl WordApp {
         if !self.has_document() {
             self.run("file.new", json!({}))?;
         }
+        let listing = self.scan_documents_folder(path.clone(), path.clone(), None, None, slot);
         self.folder_documents.root = Some(Root { canonical: None, folders: BTreeMap::from([(path.clone(), listing)]), path });
         self.documents_pane_open = true;
         self.ui.backstage = false;
         Ok(json!({"open": true}))
     }
 
-    fn scan_documents_folder(&self, root: PathBuf, path: PathBuf, canonical: Option<PathBuf>) -> Option<ListingState> {
-        let pending = &self.folder_documents.pending;
-        pending.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| (count < MAX_OPEN_FOLDERS).then_some(count + 1)).ok()?;
-        let slot = ScanSlot(Arc::clone(pending));
+    fn scan_documents_folder(
+        &self,
+        root: PathBuf,
+        path: PathBuf,
+        canonical: Option<PathBuf>,
+        next: Option<Peekable<fs::ReadDir>>,
+        slot: ScanSlot,
+    ) -> ListingState {
         let (send, receive) = mpsc::channel();
         let wake = self.ctx.clone();
         self.host.jobs().spawn(
             "wordcraft-documents-folder",
             Box::new(move || {
-                let result = read_folder(&root, &path, canonical.as_deref());
+                let result = read_folder(&root, &path, canonical.as_deref(), next);
                 drop(slot);
                 if send.send(result).is_ok()
                     && let Some(ctx) = wake
@@ -195,7 +213,7 @@ impl WordApp {
                 }
             }),
         );
-        Some(ListingState::Pending(receive))
+        ListingState::Pending(receive)
     }
 
     fn toggle_documents_folder(&mut self, path: PathBuf) {
@@ -213,10 +231,38 @@ impl WordApp {
             return;
         }
         let base = root.path.clone();
-        let Some(listing) = self.scan_documents_folder(base, path.clone(), Some(canonical)) else {
+        let Some(slot) = self.folder_documents.reserve_scan() else {
             self.status(tl!("Wait for the current folder scans to finish, then try again."));
             return;
         };
+        let listing = self.scan_documents_folder(base, path.clone(), Some(canonical), None, slot);
+        if let Some(root) = self.folder_documents.root.as_mut() {
+            root.folders.insert(path, listing);
+        }
+    }
+
+    fn show_documents_page(&mut self, path: PathBuf, later: bool) {
+        if wordcraft_engine::file_access::current().is_some() {
+            return;
+        }
+        // Reserve first so the current page and its cursor can stay put when the queue is full.
+        let Some(slot) = self.folder_documents.reserve_scan() else {
+            self.status(tl!("Wait for the current folder scans to finish, then try again."));
+            return;
+        };
+        let Some(root) = self.folder_documents.root.as_mut() else { return };
+        let Some(canonical) = root.canonical.clone() else { return };
+        let Some(ListingState::Ready(Ok(listing))) = root.folders.get_mut(&path) else { return };
+        let next = if later {
+            let Some(next) = listing.next.take() else { return };
+            Some(next)
+        } else {
+            None
+        };
+        let base = root.path.clone();
+        // Expanded children from the previous page no longer have visible rows.
+        root.folders.retain(|entry, _| entry == &path || !entry.starts_with(&path));
+        let listing = self.scan_documents_folder(base, path.clone(), Some(canonical), next, slot);
         if let Some(root) = self.folder_documents.root.as_mut() {
             root.folders.insert(path, listing);
         }
@@ -245,6 +291,8 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
     egui::ScrollArea::vertical().show(ui, |ui| root.draw_folder(ui, &root.path, &mut action));
     match action {
         Some(Action::Toggle(path)) => app.toggle_documents_folder(path),
+        Some(Action::NextPage(path)) => app.show_documents_page(path, true),
+        Some(Action::FirstPage(path)) => app.show_documents_page(path, false),
         Some(Action::Open(path)) => {
             if let Err(error) = app.open_workspace_document(&path) {
                 app.status(error);
@@ -307,7 +355,7 @@ fn supported_document(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| DOCUMENTS.iter().any(|known| known.eq_ignore_ascii_case(ext)))
 }
 
-fn read_folder(root: &Path, path: &Path, canonical: Option<&Path>) -> Result<Listing, ReadError> {
+fn read_folder(root: &Path, path: &Path, canonical: Option<&Path>, next: Option<Peekable<fs::ReadDir>>) -> Result<Listing, ReadError> {
     if !local_absolute(root) {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
     }
@@ -325,9 +373,14 @@ fn read_folder(root: &Path, path: &Path, canonical: Option<&Path>) -> Result<Lis
     if !local_absolute(&canonical_root) || !checked_entry(root, &canonical_root, path)?.is_dir() {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
     }
-    let items = fs::read_dir(path)?.map(|item| item.map(listing_entry));
-    let (entries, limit) = collect_entries(items)?;
-    Ok(Listing { canonical_root, entries, limit })
+    let later_page = next.is_some();
+    let mut items = match next {
+        Some(cursor) => cursor,
+        None => fs::read_dir(path)?.peekable(),
+    };
+    let entries = collect_entries(&mut items, listing_entry)?;
+    let next = items.peek().is_some().then_some(items);
+    Ok(Listing { canonical_root, entries, next, later_page })
 }
 
 fn listing_entry(item: fs::DirEntry) -> Option<Entry> {
@@ -341,22 +394,17 @@ fn listing_entry(item: fs::DirEntry) -> Option<Entry> {
     Some(Entry { path, label, folder })
 }
 
-fn collect_entries(mut items: impl Iterator<Item = io::Result<Option<Entry>>>) -> io::Result<(Vec<Entry>, Option<ListingLimit>)> {
+fn collect_entries<T>(items: &mut impl Iterator<Item = io::Result<T>>, mut classify: impl FnMut(T) -> Option<Entry>) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
-    let mut limit = None;
-    for item in items.by_ref().take(MAX_SCANNED_PER_FOLDER) {
-        let Some(entry) = item? else { continue };
+    for item in items.take(MAX_SCANNED_PER_FOLDER) {
+        let Some(entry) = classify(item?) else { continue };
+        entries.push(entry);
         if entries.len() == MAX_ENTRIES_PER_FOLDER {
-            limit = Some(ListingLimit::Rows);
             break;
         }
-        entries.push(entry);
-    }
-    if limit.is_none() && items.next().is_some() {
-        limit = Some(ListingLimit::Scan);
     }
     entries.sort_unstable_by(|a, b| b.folder.cmp(&a.folder).then_with(|| a.label.cmp(&b.label)));
-    Ok((entries, limit))
+    Ok(entries)
 }
 
 #[cfg(test)]
