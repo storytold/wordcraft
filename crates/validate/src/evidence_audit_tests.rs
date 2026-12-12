@@ -3461,7 +3461,10 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "GRAMMAR-ORDER",
         variant: "default",
-        basis: Basis::Spec { citation: "ECMA-376-1 EG_RPrBase sequence declaration order (CT_RPrBase)", tolerated_probes: &[] },
+        basis: Basis::Spec {
+            citation: "ECMA-376-1 CT_RPr sequence (the w:rPrChange Sequence slot after the EG_RPrBase choice group; EG_RPrBase is an unbounded choice via EG_RPrContent in both Strict and Transitional wml.xsd)",
+            tolerated_probes: &[],
+        },
     },
     ProvenanceEntry {
         rule: "GRAMMAR-NUMFMT-VALUE",

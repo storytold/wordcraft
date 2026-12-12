@@ -348,9 +348,12 @@ pub(crate) const GRAMMAR_CHILD_NOT_ALLOWED: RuleSpec =
 /// Ships at Warning severity.
 pub(crate) const GRAMMAR_CHILD_TOO_MANY: RuleSpec =
     RuleSpec { id: "GRAMMAR-CHILD-TOO-MANY", severity: Severity::Warning, evidence: Evidence::MsDocumented };
-/// `GRAMMAR-ORDER`: a `w:rPr` child appearing after a sibling that follows it
-/// in `EG_RPrBase` schema declaration order. Fires at most once per `w:rPr`
-/// element. Ships at Warning severity.
+/// `GRAMMAR-ORDER`: a `w:rPr` child violating the one sequence constraint in
+/// `CT_RPr`: the trailing `Sequence` slot (`w:rPrChange`) placed after the
+/// `EG_RPrBase` choice group. Ordering inside that choice group is legal in
+/// either direction (it is an unbounded `Choice` in both the Strict and
+/// Transitional `wml.xsd`) and is never judged. Fires at most once per
+/// `w:rPr` element. Ships at Warning severity.
 pub(crate) const GRAMMAR_ORDER: RuleSpec = RuleSpec { id: "GRAMMAR-ORDER", severity: Severity::Warning, evidence: Evidence::MsDocumented };
 /// `GRAMMAR-NUMFMT-VALUE`: a `w:numFmt/@w:val` outside the 63-value
 /// `ST_NumberFormat` enumeration (exact, case-sensitive). Checked in Wml-scope
