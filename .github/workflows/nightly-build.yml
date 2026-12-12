@@ -35,7 +35,7 @@ jobs:
       CARGO_INCREMENTAL: 0
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@v2.22.4
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -48,7 +48,7 @@ jobs:
         with:
           ref: b076417b5880bd4154bd22f00695b1d28c6bea83
       - uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
-      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+      - uses: step-security/dtolnay-rust-toolchain@v1.0.0
         with:
           toolchain: stable
       - name: Prepare a Nightly identity for this commit
@@ -97,7 +97,7 @@ jobs:
           [ "$(head -c 2 "$work/wordcraft")" = '#!' ]
           echo "==> verified (unsigned): $out"
       - name: Keep the unsigned archive
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: wordcraft-nightly-linux-x86_64-unsigned
           path: ${{ runner.temp }}/nightly-dist/wordcraft-${{ env.WORDCRAFT_VERSION }}-linux-x86_64-nightly.tar.gz
@@ -121,7 +121,7 @@ jobs:
         shell: pwsh
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@v2.22.4
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -132,7 +132,7 @@ jobs:
         with:
           ref: b076417b5880bd4154bd22f00695b1d28c6bea83
       - uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
-      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+      - uses: step-security/dtolnay-rust-toolchain@v1.0.0
         with:
           toolchain: stable
           targets: x86_64-pc-windows-msvc
@@ -160,7 +160,7 @@ jobs:
       - name: Run the signing contracts (dummy keys, no signing)
         run: ./packaging/windows/nightly-signing-tests.ps1 -FixtureRoot $env:RUNNER_TEMP
       - name: Keep the unsigned intermediate
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: wordcraft-nightly-windows-x86_64-unsigned
           path: ${{ runner.temp }}/nightly-dist/wordcraft-${{ env.WORDCRAFT_VERSION }}-windows-x86_64-nightly.unsigned.zip
@@ -181,7 +181,7 @@ jobs:
       CARGO_INCREMENTAL: 0
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@v2.22.4
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -192,7 +192,7 @@ jobs:
         with:
           ref: b076417b5880bd4154bd22f00695b1d28c6bea83
       - uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
-      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+      - uses: step-security/dtolnay-rust-toolchain@v1.0.0
         with:
           toolchain: stable
           targets: aarch64-apple-darwin
@@ -218,7 +218,7 @@ jobs:
       - name: Check the archive and the bundle version
         run: bash packaging/macos/nightly-verify.sh --expect unsigned --input "$DIST/wordcraft-$WORDCRAFT_VERSION-macos-aarch64-nightly.zip"
       - name: Keep the unsigned archive
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: wordcraft-nightly-macos-aarch64-unsigned
           path: ${{ runner.temp }}/nightly-dist/wordcraft-${{ env.WORDCRAFT_VERSION }}-macos-aarch64-nightly.zip
