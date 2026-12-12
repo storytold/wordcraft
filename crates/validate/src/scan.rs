@@ -741,6 +741,9 @@ struct State {
     note_capped: bool,
     /// A `footnote` / `endnote` element of unresolved namespace was met (folded by role into `note_loss`).
     unresolved_note: (bool, bool),
+    /// Content was skipped under an `AlternateContent` wrapper whose namespace stayed unresolved and no
+    /// markup-compatibility wrapper was open: what the wrapper held was never examined.
+    unresolved_alt_content: bool,
     /// The `NOTE_*` collections an attribute or parent of unresolved namespace left unestablished.
     note_loss: u8,
     declared: Vec<Vec<String>>,
@@ -1169,6 +1172,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 };
                 scan_attr_refs(part, &attrs, acc);
                 let was_suppressed = state.alt_depth > 0;
+                state.unresolved_alt_content |= in_unresolved_alt(&state);
                 let decls = declarations(&attrs);
                 state.declared.push(decls);
                 note_unresolved_element(&mut state, &mut id, &[]);
@@ -1221,6 +1225,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 };
                 scan_attr_refs(part, &attrs, acc);
                 let was_suppressed = state.alt_depth > 0;
+                state.unresolved_alt_content |= in_unresolved_alt(&state);
                 let decls = declarations(&attrs);
                 note_unresolved_element(&mut state, &mut id, &decls);
                 record_root_profile(&mut state, is_root, &id);
@@ -1521,6 +1526,21 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
 /// Handle an `mc:AlternateContent` opening tag: bump the suppression depth, note it once per part,
 /// and stop the immediately enclosing `w:tc` from being reported empty (its block content is in a
 /// branch we deliberately do not read).
+/// Whether an `AlternateContent` wrapper whose namespace stayed unresolved is open and no
+/// markup-compatibility wrapper is: content under it is skipped without being examined.
+fn in_unresolved_alt(state: &State) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.alt_stack*2";
+        scope: "the open AlternateContent wrappers of one part scan";
+        loss: "none; the open wrappers are fully held";
+        fallback: "not applicable";
+        package_loss: "independent";
+    }
+
+    state.alt_stack.iter().any(|c| !c.is_mc) && !state.alt_stack.iter().any(|c| c.is_mc)
+}
+
 fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "-";
@@ -3894,6 +3914,12 @@ fn note_loss(state: &State, role: PartRole) -> u8 {
     let (footnote, endnote) = state.unresolved_note;
     let any = role.conflicting();
     let mut loss = state.note_loss | if state.note_capped { NOTE_ALL } else { 0 };
+    // A settings listing may sit inside an AlternateContent subtree skipped
+    // for an unresolved wrapper: its entries were never examined, so both
+    // listings of a settings part are unestablished.
+    if state.unresolved_alt_content && (role.is_settings() || any) {
+        loss |= NOTE_LIST_F | NOTE_LIST_E;
+    }
     if role.is_settings() || any {
         loss |= if footnote { NOTE_LIST_F } else { 0 } | if endnote { NOTE_LIST_E } else { 0 };
     }

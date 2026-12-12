@@ -3096,6 +3096,33 @@ fn note_pr_listing_missing() {
     assert_finding(&report, "NOTE-PR-LISTING", Some("word/footnotes.xml"));
 }
 
+/// The only footnotePr listing sits inside an AlternateContent wrapper of
+/// unresolved namespace in settings, so it is never examined: the settings
+/// listing is unestablished and the absence direction must be withheld
+/// (the join reports Incomplete) instead of flagging the special note.
+#[test]
+fn note_pr_listing_inside_unresolved_wrapper_is_withheld() {
+    let mut d = Doc::minimal();
+    d.add_with_override(
+        "word/footnotes.xml",
+        CT_FOOTNOTES,
+        format!(r#"<?xml version="1.0"?><w:footnotes xmlns:w="{W_NS}"><w:footnote w:type="separator" w:id="0"><w:p/></w:footnote></w:footnotes>"#),
+    );
+    d.add_with_override(
+        "word/settings.xml",
+        CT_SETTINGS,
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:settings SYSTEM "ext.dtd"><w:settings xmlns:w="{W_NS}"><x:AlternateContent xmlns:x="&ext;"><w:footnotePr><w:footnote w:id="0"/></w:footnotePr></x:AlternateContent></w:settings>"#
+        ),
+    );
+    d.set_doc_rels(
+        r#"<Relationship Id="rfootnotes" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/><Relationship Id="rsettings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>"#,
+    );
+    let report = validate(&d);
+    assert!(!has(&report, "NOTE-PR-LISTING"), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("could not be fully joined")), "notes: {:?}", report.coverage_notes);
+}
+
 /// A listing inside a section's sectPr does NOT count: the listing
 /// child exists only in the document-wide form (CT_FtnDocProps); the
 /// section-wide footnotePr (CT_FtnProps) admits only numbering and
