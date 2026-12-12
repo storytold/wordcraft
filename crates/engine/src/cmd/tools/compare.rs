@@ -841,13 +841,16 @@ fn notes_with_reject_surviving_refs(doc: &Document) -> std::collections::HashSet
             if p.objects.is_empty() {
                 return;
             }
+            let mut runs = p.run_ranges().peekable();
+            let mut found_boxes = std::collections::HashSet::new();
             for ((off, _), obj) in p.text.match_indices(OBJ).zip(p.objects.iter()) {
-                if p.props_of_char(off).ins.is_some() {
+                while runs.next_if(|(r, _)| r.end <= off).is_some() {}
+                let props = runs.peek().filter(|(r, _)| r.contains(&off)).map_or(&p.mark, |(_, c)| *c);
+                if props.ins.is_some() {
                     continue;
                 }
-                let mut found_boxes = std::collections::HashSet::new();
                 collect_object_story_refs(obj, own_part, &mut surviving_notes, &mut found_boxes);
-                for bid in found_boxes {
+                for bid in found_boxes.drain() {
                     if doc.parts.get(&bid).is_some_and(|part| part.kind == wordcraft_doc::PartKind::TextBox) && seen_boxes.insert(bid) {
                         queue.push(Some(bid));
                     }
