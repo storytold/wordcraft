@@ -928,6 +928,34 @@ fn selection_bar_of_a_right_to_left_paragraph_is_in_the_right_margin() {
 }
 
 #[test]
+fn body_line_at_includes_in_flow_table_cells_and_skips_floating_tables() {
+    crate::test_fonts();
+    let mut d = Document::from_text("Above\nBelow");
+    d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(Table::new(2, 2, 468.0))).unwrap();
+    let l = lay(&d);
+    let cell_pos = Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 };
+    let cell = l.caret(&cell_pos).unwrap();
+    let y = cell.top + cell.height / 2.0;
+    assert_eq!(l.selection_bar_at(0, 30.0, y), None, "beside a table belongs to TableMouse");
+    assert_eq!(l.body_line_at(0, y), Some(cell_pos), "drag in the selection bar reaches table rows");
+
+    let mut d = Document::from_text(&"Words that wrap round the floating table beside them. ".repeat(30));
+    let mut t = Table::new(2, 1, 150.0);
+    t.props.float = Some(wordcraft_doc::props::TableFloat {
+        h_rel: wordcraft_doc::para::Anchor::Margin,
+        v_rel: wordcraft_doc::para::Anchor::Paragraph,
+        x: 300.0,
+        overlap: false,
+        ..Default::default()
+    });
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let float_cell = l.caret(&Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 }).unwrap();
+    let line = l.body_line_at(0, float_cell.top + float_cell.height / 2.0).unwrap();
+    assert_eq!(line.path, Path::top(1), "floating table is skipped in favor of body text");
+}
+
+#[test]
 fn deletions_leave_the_final_text_layout() {
     crate::test_fonts();
     // "Keep " + deleted "DELETEDTEXT " (5..17) + inserted "INSERTED".

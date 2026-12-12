@@ -319,3 +319,305 @@ fn dropping_the_move_handle_keeps_the_view_where_it_is() {
     assert_eq!(h.state().session.undo_depth(), depth + 1, "the table moved");
     assert!(!h.state().canvas.scroll_to_caret, "the move scrolled to the caret");
 }
+
+fn eframe_with_clipboard(build: impl FnOnce() -> WordApp + 'static) -> H {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_eframe(|_| build());
+    for _ in 0..6 {
+        h.step();
+    }
+    h
+}
+
+fn copied_text(h: &H) -> Option<String> {
+    craft::ui::runtime::commands::ClipboardHandle::of(&h.ctx).read_text().ok().flatten().filter(|s| !s.is_empty())
+}
+
+fn focus_page_in(h: &mut H) {
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    for _ in 0..4 {
+        h.step();
+        if h.state().canvas.focused(&ctx) {
+            break;
+        }
+    }
+    assert!(h.state().canvas.focused(&ctx), "page takes focus");
+}
+
+fn cell_of(h: &mut H, tp: &wordcraft_doc::Path, row: usize, cell: usize) -> wordcraft_geom::Rect {
+    h.state_mut().session.layout().pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            wordcraft_layout::Placed::Cell { rect, table, row: r, cell: c, .. } if table == tp && *r == row && *c == cell => Some(*rect),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn table_count_in(h: &H) -> usize {
+    h.state().session.doc.body.iter().filter(|b| b.as_table().is_some()).count()
+}
+
+/// Clicking or dragging `TableMouse` spots and `TableBorders` keeps keyboard focus on `PageView`
+/// (and restores it when unfocused) so `Ctrl+X` (`Event::Cut`) and `Shift+Delete` cut tables and
+/// rows immediately; `Insert › Table` grid picks also leave focus on the page (#10118).
+#[test]
+fn table_mouse_and_borders_keep_focus_so_ctrl_x_cuts_tables() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut h = eframe_with_clipboard(|| {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
+        a.run("text.insert", json!({"text": "Product"})).unwrap();
+        a.run("view.commentsPane", json!({"value": false})).unwrap();
+        a
+    });
+    let ctx = h.ctx.clone();
+    focus_page_in(&mut h);
+
+    // 1. Focused page: click move handle -> focus stays -> Event::Cut removes table.
+    let a = cell(&mut h, 0, 0);
+    let handle_pt = screen(&mut h, a.x - 6.0, a.y - 6.0);
+    h.event(egui::Event::PointerMoved(handle_pt));
+    h.step();
+    button(&h, handle_pt, true);
+    h.step();
+    button(&h, handle_pt, false);
+    h.run_steps(3);
+    assert!(h.state().session.cell_range().is_some(), "move handle click selected the table");
+    assert!(h.state().canvas.focused(&ctx), "move handle click keeps page focus");
+    h.event(egui::Event::Cut);
+    h.run_steps(2);
+    assert_eq!(table_count_in(&h), 0, "Ctrl+X after move handle cuts the table");
+    assert!(copied_text(&h).is_some_and(|t| t.contains("Product")));
+
+    // 2. Undo, click row margin -> focus stays -> Event::Cut clears row and copies text.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    let row0 = screen(&mut h, 20.0, a.y + a.h / 2.0);
+    h.event(egui::Event::PointerMoved(row0));
+    h.step();
+    button(&h, row0, true);
+    h.step();
+    button(&h, row0, false);
+    h.run_steps(2);
+    assert_eq!(h.state().session.cell_range().map(|r| r.rows), Some((0, 0)));
+    assert!(h.state().canvas.focused(&ctx), "row margin click keeps page focus");
+    h.event(egui::Event::Cut);
+    h.run_steps(2);
+    assert!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).trim().is_empty(), "Ctrl+X cuts row text");
+
+    // 3. Undo, surrender focus so page is unfocused, click move handle -> restores focus -> Event::Cut cuts table.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    if let Some(focused) = ctx.memory(|m| m.focused()) {
+        ctx.memory_mut(|m| m.surrender_focus(focused));
+    }
+    h.step();
+    assert!(!h.state().canvas.focused(&ctx), "page starts unfocused");
+    h.event(egui::Event::PointerMoved(handle_pt));
+    h.step();
+    button(&h, handle_pt, true);
+    h.step();
+    button(&h, handle_pt, false);
+    h.run_steps(2);
+    assert!(h.state().canvas.focused(&ctx), "TableMouse press restores page focus");
+    h.event(egui::Event::Cut);
+    h.run_steps(2);
+    assert_eq!(table_count_in(&h), 0, "Ctrl+X cuts table after restoring focus");
+
+    // 4. Undo, drag a column border (TableBorders) -> page focus stays true.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    let a = cell(&mut h, 0, 0);
+    let border = screen(&mut h, a.right(), a.y + a.h / 2.0);
+    let moved_border = screen(&mut h, a.right() + 20.0, a.y + a.h / 2.0);
+    h.event(egui::Event::PointerMoved(border));
+    h.step();
+    button(&h, border, true);
+    h.step();
+    h.event(egui::Event::PointerMoved(moved_border));
+    h.step();
+    assert!(h.state().canvas.focused(&ctx), "border resize keeps page focus while dragging");
+    button(&h, moved_border, false);
+    h.run_steps(2);
+    assert!(h.state().canvas.focused(&ctx), "border resize keeps page focus after release");
+
+    // 5. Empty 1x1 table selected via move handle + Shift+Delete cuts the empty table.
+    let mut empty_h = eframe_with_clipboard(|| {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("insert.table", json!({"rows": 1, "cols": 1})).unwrap();
+        a.run("view.commentsPane", json!({"value": false})).unwrap();
+        a
+    });
+    focus_page_in(&mut empty_h);
+    let c0 = cell(&mut empty_h, 0, 0);
+    let h0 = screen(&mut empty_h, c0.x - 6.0, c0.y - 6.0);
+    empty_h.event(egui::Event::PointerMoved(h0));
+    empty_h.step();
+    button(&empty_h, h0, true);
+    empty_h.step();
+    button(&empty_h, h0, false);
+    empty_h.run_steps(2);
+    assert!(empty_h.state().session.cell_range().is_some());
+    let shift = egui::Modifiers { shift: true, ..Default::default() };
+    empty_h.event(egui::Event::ModifiersChanged(shift));
+    empty_h.event(egui::Event::Key { key: egui::Key::Delete, physical_key: Some(egui::Key::Delete), pressed: true, repeat: false, modifiers: shift });
+    empty_h.event(egui::Event::Key {
+        key: egui::Key::Delete,
+        physical_key: Some(egui::Key::Delete),
+        pressed: false,
+        repeat: false,
+        modifiers: shift,
+    });
+    empty_h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    empty_h.run_steps(2);
+    assert_eq!(table_count_in(&empty_h), 0, "Shift+Delete cuts an empty whole-table CellRange");
+
+    // 6. Insert › Table grid picker closes and leaves keyboard focus on the page.
+    let mut pick_h = eframe_with_clipboard(|| {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("ui.tab", json!({"tab": "Insert"})).unwrap();
+        a.run("view.commentsPane", json!({"value": false})).unwrap();
+        a
+    });
+    pick_h.get_by_role_and_label(egui::accesskit::Role::Button, "Table").click();
+    pick_h.run_steps(3);
+    let sq = pick_h
+        .query_all(egui_kittest::kittest::By::new().label_contains("2x2 Table"))
+        .min_by(|a, b| (a.rect().width() * a.rect().height()).total_cmp(&(b.rect().width() * b.rect().height())))
+        .expect("2x2 grid square")
+        .rect()
+        .center();
+    pick_h.event(egui::Event::PointerMoved(sq));
+    pick_h.run_steps(2);
+    pick_h.event(egui::Event::PointerButton { pos: sq, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    pick_h.step();
+    pick_h.event(egui::Event::PointerButton { pos: sq, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    pick_h.run_steps(4);
+    assert_eq!(table_count_in(&pick_h), 1, "TableSizePicker inserted the table");
+    let pick_ctx = pick_h.ctx.clone();
+    assert!(pick_h.state().canvas.focused(&pick_ctx), "Insert › Table leaves focus on the page");
+}
+
+/// Multiple tables in one document can be selected by dragging across rows in the margin,
+/// Shift+clicking move handles (forward or backward), or dragging down the selection bar from a
+/// paragraph above, and `Ctrl+X` (`Event::Cut`) cuts all selected tables (#10118).
+#[test]
+fn multi_table_mouse_selection_and_ctrl_x_in_ui() {
+    let mut h = eframe_with_clipboard(|| {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("text.insert", json!({"text": "Intro"})).unwrap();
+        a.run("text.newParagraph", json!({})).unwrap();
+        a.run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
+        a.run("text.insert", json!({"text": "t1"})).unwrap();
+        a.run("caret.docEnd", json!({})).unwrap();
+        a.run("text.newParagraph", json!({})).unwrap();
+        a.run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
+        a.run("text.insert", json!({"text": "t2"})).unwrap();
+        a.run("view.commentsPane", json!({"value": false})).unwrap();
+        a
+    });
+    focus_page_in(&mut h);
+    let tables: Vec<wordcraft_doc::Path> =
+        h.state().session.doc.body.iter().enumerate().filter_map(|(i, b)| b.as_table().map(|_| wordcraft_doc::Path::top(i))).collect();
+    assert_eq!(tables.len(), 2);
+    let (t1, t2) = (tables[0].clone(), tables[1].clone());
+
+    let t1_r0 = cell_of(&mut h, &t1, 0, 0);
+    let t2_r1 = cell_of(&mut h, &t2, 1, 0);
+    let t2_r0 = cell_of(&mut h, &t2, 0, 0);
+
+    // 1. Left-margin drag from Table 1 row 0 into Table 2 row 1 -> Event::Cut removes both tables.
+    let start = screen(&mut h, 20.0, t1_r0.y + t1_r0.h / 2.0);
+    let end = screen(&mut h, 20.0, t2_r1.y + t2_r1.h / 2.0);
+    h.event(egui::Event::PointerMoved(start));
+    h.step();
+    button(&h, start, true);
+    h.step();
+    h.event(egui::Event::PointerMoved(end));
+    h.step();
+    button(&h, end, false);
+    h.run_steps(2);
+    h.event(egui::Event::Cut);
+    h.run_steps(2);
+    assert_eq!(table_count_in(&h), 0, "left-margin drag across tables + Ctrl+X removes both");
+    assert!(copied_text(&h).is_some_and(|t| t.contains("t1") && t.contains("t2")));
+
+    // Undo restores both tables.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(table_count_in(&h), 2);
+
+    // 2. Click Table 1 move handle, Shift+click Table 2 move handle -> Event::Cut removes both.
+    let h1 = screen(&mut h, t1_r0.x - 6.0, t1_r0.y - 6.0);
+    let h2 = screen(&mut h, t2_r0.x - 6.0, t2_r0.y - 6.0);
+    h.event(egui::Event::PointerMoved(h1));
+    h.step();
+    button(&h, h1, true);
+    h.step();
+    button(&h, h1, false);
+    h.run_steps(2);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+    h.step();
+    h.event(egui::Event::PointerMoved(h2));
+    h.step();
+    button(&h, h2, true);
+    h.step();
+    button(&h, h2, false);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.run_steps(2);
+    h.event(egui::Event::Cut);
+    h.run_steps(2);
+    assert_eq!(table_count_in(&h), 0, "Shift+click move handles T1 -> T2 + Ctrl+X removes both");
+
+    // 3. Undo and reverse order: click Table 2 move handle, Shift+click Table 1 move handle -> Event::Cut removes both.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    h.event(egui::Event::PointerMoved(h2));
+    h.step();
+    button(&h, h2, true);
+    h.step();
+    button(&h, h2, false);
+    h.run_steps(2);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+    h.step();
+    h.event(egui::Event::PointerMoved(h1));
+    h.step();
+    button(&h, h1, true);
+    h.step();
+    button(&h, h1, false);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.run_steps(2);
+    h.event(egui::Event::Cut);
+    h.run_steps(2);
+    assert_eq!(table_count_in(&h), 0, "Shift+click move handles T2 -> T1 + Ctrl+X removes both");
+
+    // 4. Undo and drag from body selection bar ("Intro") through Table 1 and Table 2 -> Event::Cut removes Intro + both tables.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    assert!(!crate::mini_toolbar::visible(h.state()), "no mini toolbar over a multi-table selection");
+    let intro_c = h.state_mut().session.layout().caret(&wordcraft_doc::Pos::body(0, 0)).unwrap();
+    let t2_r1_now = cell_of(&mut h, &t2, 1, 0);
+    let above = screen(&mut h, 20.0, intro_c.top + intro_c.height / 2.0);
+    let end = screen(&mut h, 20.0, t2_r1_now.y + t2_r1_now.h / 2.0);
+    h.event(egui::Event::PointerMoved(above));
+    h.step();
+    button(&h, above, true);
+    h.step();
+    assert!(h.state().canvas.drag_selecting(), "dragging started in selection bar at {above:?}: sel={:?}", h.state().session.sel);
+    for k in 1..=4 {
+        h.event(egui::Event::PointerMoved(above + (end - above) * (k as f32 / 4.0)));
+        h.step();
+    }
+    let sel_before_cut = h.state().session.sel.clone();
+    button(&h, end, false);
+    h.run_steps(2);
+    assert!(h.state().session.sel.focus.path >= t2, "drag reached t2 ({t2:?}): before_release={sel_before_cut:?}, after={:?}", h.state().session.sel);
+    h.event(egui::Event::Cut);
+    h.run_steps(2);
+    assert_eq!(table_count_in(&h), 0, "selection bar drag from above through both tables cuts both");
+    assert!(!h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Intro"));
+}

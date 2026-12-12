@@ -300,7 +300,11 @@ impl<'a> TableBorders<'a> {
 
     /// A press went down at `origin` on `target`, the border of part `index` on `page`: the drag starts there.
     fn press(&mut self, cx: &mut Cx<'_, Self>, origin: Pos2, page: usize, index: u64, mut target: ResizeTarget) {
+        let ctx = cx.response.ctx.clone();
         let Some(placed) = self.pages.iter().find(|placed| placed.page == page).cloned() else { return };
+        if !self.app.canvas.focused(&ctx) {
+            self.app.canvas.focus_page(&ctx);
+        }
         let from = page_point(&placed, origin);
         target.limit_to_selection(&self.app.session, from.1);
         self.app.canvas.table_resize = Some(ResizeDrag { page, from, to: from, target, ruler: false });
@@ -391,7 +395,7 @@ impl Component for TableBorders<'_> {
             let Some(d) = &self.app.canvas.table_resize else { return };
             let (key, edge) = (key_of(d.target.edge), d.target.edge);
             cx.part(key.at(grab.index), rect)
-                .sense(Sense::DRAG)
+                .sense(Sense::DRAG | Sense::KEEP_FOCUS)
                 .priority(priority)
                 .cursor(resize_cursor(edge))
                 .drag_cursor(resize_cursor(edge))
@@ -411,7 +415,7 @@ impl Component for TableBorders<'_> {
                 let Some(shape) = screen_area(placed, &area) else { continue };
                 let (key, edge) = (key_of(target.edge), target.edge);
                 cx.part(key.at(at), shape)
-                    .sense(Sense::DRAG)
+                    .sense(Sense::DRAG | Sense::KEEP_FOCUS)
                     .priority(priority)
                     .cursor(resize_cursor(edge))
                     .drag_cursor(resize_cursor(edge))

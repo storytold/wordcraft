@@ -676,13 +676,15 @@ fn drag_unit(s: &mut Session, v: &Value) -> CmdResult {
         return sel_result(s);
     }
     let (us, ue) = unit_range(s, &at, unit);
-    s.sel = if unit == Unit::Document {
-        Selection { anchor: us, focus: ue }
-    } else if at >= start {
-        Selection { focus: ue.max(end.clone()), anchor: start }
+    if unit == Unit::Document {
+        s.sel = Selection { anchor: us, focus: ue };
+        s.column = None;
+        s.widened = None;
     } else {
-        Selection { focus: us.min(start), anchor: end }
-    };
+        let (anchor, focus) = if at >= start { (start, ue.max(end)) } else { (end, us.min(start)) };
+        s.sel = Selection::caret(anchor);
+        super::table::extend_selection(s, focus);
+    }
     s.goal_x = None;
     s.pending = None;
     sel_result(s)

@@ -765,3 +765,188 @@ fn a_click_below_a_floating_table_goes_to_the_text_not_its_cells() {
     s.run("caret.docEnd", &json!({})).unwrap();
     assert_eq!(s.sel.focus.path, after, "Ctrl+End");
 }
+
+fn nth_cell_rect(s: &mut Session, page: usize, tp: &Path, row: usize, cell: usize) -> Rect {
+    s.layout().pages[page]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row: r, cell: c, .. } if table == tp && *r == row && *c == cell => Some(*rect),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn fill_table(s: &mut Session, tp: &Path, tag: &str) {
+    let t = s.doc.table(StoryRef::Body, tp).unwrap().clone();
+    for (r, row) in t.rows.iter().enumerate() {
+        for c in 0..row.cells.len() {
+            let mut p = tp.0.clone();
+            p.extend([r as u32, c as u32, 0]);
+            s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path(p), off: 0 });
+            s.run("text.insert", &json!({"text": format!("{tag}r{r}c{c}")})).unwrap();
+        }
+    }
+}
+
+fn table_count(s: &Session) -> usize {
+    s.doc.body.iter().filter(|b| b.as_table().is_some()).count()
+}
+
+/// Dragging from a row margin or cell left edge vertically outside one table extends into
+/// neighbouring tables (in both directions), shades all cells of both tables, and returns to a
+/// single-table `CellRange` when dragged back (#10118).
+#[test]
+fn dragging_across_multiple_tables_selects_and_cuts_both() {
+    for gap in ["empty", "text", "adjacent"] {
+        let mut s = Session::new(Document::new());
+        s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+        match gap {
+            "empty" => {
+                s.run("caret.docEnd", &json!({})).unwrap();
+                s.run("text.newParagraph", &json!({})).unwrap();
+            }
+            "text" => {
+                s.run("caret.docEnd", &json!({})).unwrap();
+                s.run("text.insert", &json!({"text": "Middle paragraph"})).unwrap();
+                s.run("text.newParagraph", &json!({})).unwrap();
+            }
+            _ => {
+                s.run("caret.docEnd", &json!({})).unwrap();
+            }
+        }
+        s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+        let tables: Vec<Path> = s.doc.body.iter().enumerate().filter_map(|(i, b)| b.as_table().map(|_| Path::top(i))).collect();
+        assert_eq!(tables.len(), 2, "gap={gap}");
+        let (t1, t2) = (&tables[0], &tables[1]);
+        fill_table(&mut s, t1, "a");
+        fill_table(&mut s, t2, "b");
+
+        let t1_r0 = nth_cell_rect(&mut s, 0, t1, 0, 0);
+        let t1_r1 = nth_cell_rect(&mut s, 0, t1, 1, 0);
+        let t2_r1 = nth_cell_rect(&mut s, 0, t2, 1, 0);
+        let t2_r0 = nth_cell_rect(&mut s, 0, t2, 0, 0);
+
+        // Dragging down from Table 1 row 0 into Table 2 row 1 selects both tables and shades all cells.
+        s.run("table.selectAt", &json!({"page": 0, "x": t1_r0.x - 10.0, "y": mid_y(t1_r0), "toX": t1_r0.x - 10.0, "toY": mid_y(t2_r1)})).unwrap();
+        assert!(s.cell_range().is_none(), "cross-table drag becomes stream selection (gap={gap})");
+        assert_eq!(s.sel.anchor, table::row_ends(&s.doc, StoryRef::Body, t1, 0).unwrap().0);
+        assert_eq!(s.sel.focus, table::row_ends(&s.doc, StoryRef::Body, t2, 1).unwrap().1);
+        let (a, b) = s.sel.ordered();
+        let shaded = selection_rects(&s.layout(), &s.doc, &a, &b, 0);
+        for tp in [t1, t2] {
+            for r in 0..2 {
+                for c in 0..2 {
+                    let rect = nth_cell_rect(&mut s, 0, tp, r, c);
+                    assert!(shaded.iter().any(|(_, sr)| *sr == rect), "gap={gap} {tp:?} ({r},{c}) shaded");
+                }
+            }
+        }
+        s.run("edit.cut", &json!({})).unwrap();
+        assert_eq!(table_count(&s), 0, "edit.cut deletes both selected tables (gap={gap})");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(table_count(&s), 2, "undo restores both tables (gap={gap})");
+
+        // Dragging back into Table 1 restores Table 1's CellRange.
+        s.run("table.selectAt", &json!({"page": 0, "x": t1_r0.x - 10.0, "y": mid_y(t1_r0), "toX": t1_r0.x - 10.0, "toY": mid_y(t2_r1)})).unwrap();
+        s.run("table.selectAt", &json!({"page": 0, "x": t1_r0.x - 10.0, "y": mid_y(t1_r0), "toX": t1_r0.x - 10.0, "toY": mid_y(t1_r1)})).unwrap();
+        assert_eq!(s.cell_range().map(|r| (&r.table, r.rows)), Some((t1, (0, 1))), "dragging back inside restores CellRange");
+
+        // Dragging upward from Table 2 row 1 into Table 1 row 0 also selects and cuts both tables.
+        s.run("table.selectAt", &json!({"page": 0, "x": t2_r1.x - 10.0, "y": mid_y(t2_r1), "toX": t2_r1.x - 10.0, "toY": mid_y(t1_r0)})).unwrap();
+        assert!(s.cell_range().is_none());
+        assert_eq!(s.sel.anchor, table::row_ends(&s.doc, StoryRef::Body, t2, 1).unwrap().1);
+        assert_eq!(s.sel.focus, table::row_ends(&s.doc, StoryRef::Body, t1, 0).unwrap().0);
+        s.run("edit.cut", &json!({})).unwrap();
+        assert_eq!(table_count(&s), 0, "upward multi-table drag + cut deletes both tables (gap={gap})");
+        s.run("edit.undo", &json!({})).unwrap();
+
+        // Dragging from a cell's left edge out into Table 2 also extends across both tables.
+        s.run("table.selectAt", &json!({"page": 0, "x": t1_r0.x + 2.0, "y": mid_y(t1_r0), "toX": t2_r0.x + 2.0, "toY": mid_y(t2_r1)})).unwrap();
+        assert!(s.cell_range().is_none());
+        s.run("edit.cut", &json!({})).unwrap();
+        assert_eq!(table_count(&s), 0, "cell-edge drag across tables + cut deletes both (gap={gap})");
+    }
+}
+
+/// `table.selectAt` with `toPage` works both across pages of one multi-page table and across
+/// two tables on different pages (#10118).
+#[test]
+fn cross_page_table_mouse_drag_works_within_and_across_tables() {
+    // Part A: single multi-page table.
+    let mut s = table_session(60, 2);
+    let tp = table_path(&s);
+    assert!(s.layout().pages.len() >= 2, "table splits onto page 2");
+    let r0 = nth_cell_rect(&mut s, 0, &tp, 0, 0);
+    let page1_cell = s.layout().pages[1]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, table, row, cell: 0, .. } if table == &tp => Some((*row, *rect)),
+            _ => None,
+        })
+        .unwrap();
+    s.run(
+        "table.selectAt",
+        &json!({"page": 0, "x": r0.x - 10.0, "y": mid_y(r0), "toPage": 1, "toX": page1_cell.1.x - 10.0, "toY": mid_y(page1_cell.1)}),
+    )
+    .unwrap();
+    assert_eq!(s.cell_range().map(|r| r.rows), Some((0, page1_cell.0)), "cross-page drag within one table selects its rows");
+
+    // Part B: two tables separated across pages 0 and 1.
+    let mut s = Session::new(Document::new());
+    s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.pageBreak", &json!({})).unwrap();
+    s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+    assert!(s.layout().pages.len() >= 2);
+    let tables: Vec<Path> = s.doc.body.iter().enumerate().filter_map(|(i, b)| b.as_table().map(|_| Path::top(i))).collect();
+    assert_eq!(tables.len(), 2);
+    let t1_r0 = nth_cell_rect(&mut s, 0, &tables[0], 0, 0);
+    let t2_r1 = nth_cell_rect(&mut s, 1, &tables[1], 1, 0);
+    s.run("table.selectAt", &json!({"page": 0, "x": t1_r0.x - 10.0, "y": mid_y(t1_r0), "toPage": 1, "toX": t2_r1.x - 10.0, "toY": mid_y(t2_r1)}))
+        .unwrap();
+    assert!(s.cell_range().is_none());
+    s.run("edit.cut", &json!({})).unwrap();
+    assert_eq!(table_count(&s), 0, "cross-page drag across two tables cuts both");
+}
+
+/// Dragging in the selection bar (`select.dragUnit`) across two tables widens table endpoints
+/// so both tables cut cleanly, and upward `Shift` extension from a whole-table `CellRange`
+/// preserves the bottom table's rows (#10118).
+#[test]
+fn selection_bar_drag_and_upward_extend_cover_whole_tables() {
+    let mut s = Session::new(Document::new());
+    s.run("text.insert", &json!({"text": "Above"})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+    let tables: Vec<Path> = s.doc.body.iter().enumerate().filter_map(|(i, b)| b.as_table().map(|_| Path::top(i))).collect();
+    let (t1, t2) = (&tables[0], &tables[1]);
+    fill_table(&mut s, t1, "a");
+    fill_table(&mut s, t2, "b");
+
+    // Drag line-by-line from "Above" down into Table 2's last row.
+    let mut t2_r1_c0 = t2.0.clone();
+    t2_r1_c0.extend([1, 0, 0]);
+    let target = Pos { story: StoryRef::Body, path: Path(t2_r1_c0), off: 0 };
+    s.run("select.dragUnit", &json!({"unit": "line", "start": Pos::body(0, 0), "end": Pos::body(1, 0), "pos": target})).unwrap();
+    assert_eq!(s.sel.focus, table::row_ends(&s.doc, StoryRef::Body, t2, 1).unwrap().1, "widened to end of Table 2 row 1");
+    s.run("edit.cut", &json!({})).unwrap();
+    assert_eq!(table_count(&s), 0, "selection bar drag across two tables cuts both");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(table_count(&s), 2);
+
+    // Click Table 2's move handle, then extend upward into Table 1 row 0.
+    let h2 = handle(&table_resize::tables_on(&s.layout(), &s.doc, 0).into_iter().find(|g| &g.table == t2).unwrap());
+    s.run("table.selectAt", &json!({"page": 0, "x": h2.x + h2.w / 2.0, "y": h2.y + h2.h / 2.0})).unwrap();
+    assert_eq!(s.cell_range().map(|r| &r.table), Some(t2));
+    let mut t1_r0_c1 = t1.0.clone();
+    t1_r0_c1.extend([0, 1, 0]);
+    s.run("caret.set", &json!({"pos": Pos { story: StoryRef::Body, path: Path(t1_r0_c1), off: 0 }, "extend": true})).unwrap();
+    assert_eq!(s.sel.anchor, table::row_ends(&s.doc, StoryRef::Body, t2, 1).unwrap().1, "anchor flipped to bottom row of Table 2");
+    assert_eq!(s.sel.focus, table::row_ends(&s.doc, StoryRef::Body, t1, 0).unwrap().0);
+    s.run("edit.cut", &json!({})).unwrap();
+    assert_eq!(table_count(&s), 0, "upward extend from Table 2 into Table 1 cuts both");
+}

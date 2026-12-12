@@ -561,9 +561,9 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
         }
         EditorInput::Move(mv, m) => move_input(app, *mv, *m),
         // Shift+Delete alone cuts the selection and does nothing without one, as in Word for Windows
-        // (#1669); Shift+Backspace erases (#707).
+        // (#1669); Shift+Backspace erases (#707). Empty whole-table cell ranges also cut (#10118).
         EditorInput::Delete { forward: true, by: Granularity::Unit, shift: true, .. } => {
-            if !app.session.sel.is_collapsed()
+            if crate::app::command_board::command_enabled(app, "edit.cut")
                 && let Ok(r) = app.run("edit.cut", json!({}))
             {
                 crate::system_clipboard::put_result(app, ctx, &r);
