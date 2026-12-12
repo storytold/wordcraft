@@ -6344,3 +6344,102 @@ fn compare_gate_preserves_original_revisions_and_revised_section_symmetry() {
         }
     }
 }
+
+/// #8204 / #10670: A stationary intermediate break carrying a pending `w:sectPrChange` preserves
+/// its pending revision and reports `"sections"` in `notHonoured`, without suppressing
+/// `compare_last_section` from tracking an independent clean trailing-section margin change.
+/// Conversely, when the trailing section also carries its own pending `w:sectPrChange`,
+/// `compare_last_section`'s own guard still preserves it intact.
+#[test]
+fn compare_stationary_pending_intermediate_still_tracks_clean_trailing_section() {
+    use section_compare_harness::{assert_endpoints, run_compare_docs};
+    use wordcraft_doc::props::PropChange;
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::{Revision, RevisionKind};
+
+    let make_sec = make_reloc_test_sec;
+
+    // 1. Combined fixture: stationary intermediate break with pending formatting change (38 -> 54)
+    //    vs revised 90 (kept intact, `"sections"` reported) + clean trailing margin change (72 ->
+    //    108, tracked as a change).
+    {
+        let mut orig = Document::new();
+        orig.revisions.push(Revision::new(RevisionKind::Format, "Prior", "2026-01-01T00:00:00Z"));
+        let mut a_orig = Paragraph::with_text("A", CharProps::default());
+        a_orig.section = Some(Box::new(SectionProps {
+            margin_left: 54.0,
+            fmt_change: PropChange::boxed(0, SectionProps { margin_left: 38.0, ..SectionProps::default() }),
+            ..SectionProps::default()
+        }));
+        orig.body = vec![para_block(a_orig), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = make_sec(72.0);
+
+        let mut rev = Document::new();
+        let mut a_rev = Paragraph::with_text("A", CharProps::default());
+        a_rev.section = Some(Box::new(make_sec(90.0)));
+        rev.body = vec![para_block(a_rev), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = make_sec(108.0);
+
+        let (res, marked, orig_rt, rev_rt) = run_compare_docs(&orig, &rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "stationary pending intermediate conflict must still report `sections` (got {nh:?})");
+        assert_eq!(res["changes"], 1, "clean trailing margin change must be tracked as a change");
+
+        let a_sec = marked.body[0].as_para().unwrap().section.as_deref().expect("intermediate break preserved");
+        assert_eq!(a_sec.margin_left, 54.0, "intermediate current margin preserved");
+        let a_fc = a_sec.fmt_change.as_deref().expect("pending intermediate fmt_change kept intact");
+        assert_eq!(a_fc.old.margin_left, 38.0, "pending intermediate previous margin preserved");
+        assert_eq!(marked.revisions[a_fc.rev as usize].author, "Prior", "pending intermediate revision author preserved");
+
+        assert_eq!(marked.last_section.margin_left, 108.0, "trailing section adopts revised margin");
+        let tail_fc = marked.last_section.fmt_change.as_deref().expect("trailing margin change tracked via fmt_change");
+        assert_eq!(tail_fc.old.margin_left, 72.0, "trailing fmt_change records original 72 pt margin");
+
+        let mut expect_acc = Session::new(orig_rt.clone());
+        expect_acc.run("review.acceptAll", &json!({})).unwrap();
+        expect_acc.doc.last_section = rev_rt.last_section.clone();
+
+        let mut expect_rej = Session::new(orig_rt);
+        expect_rej.run("review.rejectAll", &json!({})).unwrap();
+
+        assert_endpoints("stationary pending intermediate + clean trailing margin", &marked, &expect_acc.doc, &expect_rej.doc);
+    }
+
+    // 2. Trailing guard retained: when both the stationary intermediate break and `last_section`
+    //    carry pending formatting changes, both pending revisions remain intact and `"sections"`
+    //    is reported.
+    {
+        let mut orig = Document::new();
+        orig.revisions.push(Revision::new(RevisionKind::Format, "Prior", "2026-01-01T00:00:00Z"));
+        let mut a_orig = Paragraph::with_text("A", CharProps::default());
+        a_orig.section = Some(Box::new(SectionProps {
+            margin_left: 54.0,
+            fmt_change: PropChange::boxed(0, SectionProps { margin_left: 38.0, ..SectionProps::default() }),
+            ..SectionProps::default()
+        }));
+        orig.body = vec![para_block(a_orig), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = SectionProps {
+            margin_left: 72.0,
+            fmt_change: PropChange::boxed(0, SectionProps { margin_left: 42.0, ..SectionProps::default() }),
+            ..SectionProps::default()
+        };
+
+        let mut rev = Document::new();
+        let mut a_rev = Paragraph::with_text("A", CharProps::default());
+        a_rev.section = Some(Box::new(make_sec(90.0)));
+        rev.body = vec![para_block(a_rev), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = make_sec(108.0);
+
+        let (res, marked, orig_rt, _) = run_compare_docs(&orig, &rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "dual pending section conflicts must report `sections` (got {nh:?})");
+        assert_eq!(res["changes"], 0, "neither pending section may be overwritten");
+
+        let mut expect_acc = Session::new(orig_rt.clone());
+        expect_acc.run("review.acceptAll", &json!({})).unwrap();
+        let mut expect_rej = Session::new(orig_rt);
+        expect_rej.run("review.rejectAll", &json!({})).unwrap();
+
+        assert_endpoints("stationary pending intermediate + pending trailing section", &marked, &expect_acc.doc, &expect_rej.doc);
+    }
+}
