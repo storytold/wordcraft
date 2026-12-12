@@ -414,6 +414,20 @@ fn start_section_page<'p>(ctx: &mut Ctx, pb: &mut PageBuilder<'p>, hf: &HfLinks<
     pb.new_page(block, sec.tops.first);
 }
 
+/// How section `si` starts. A continuous section break between sections of different paper
+/// size or orientation starts a new page (Word 16.0 for Windows: the next section cannot
+/// share the page); only sections on the same paper continue on it.
+fn effective_start(start: SectionStart, sections: &[(usize, &SectionProps)], si: usize) -> SectionStart {
+    if start != SectionStart::Continuous {
+        return start;
+    }
+    let (Some((_, prev)), Some((_, this))) = (si.checked_sub(1).and_then(|p| sections.get(p)), sections.get(si)) else {
+        return start;
+    };
+    let differs = (this.page_w - prev.page_w).abs() > 0.5 || (this.page_h - prev.page_h).abs() > 0.5 || this.landscape != prev.landscape;
+    if differs { SectionStart::NextPage } else { start }
+}
+
 /// Continuous: new column layout below the current text (its tallest column).
 fn continue_page(pb: &mut PageBuilder, sect: &SectionProps, block: usize) {
     // Its objects are placed with its own section frame from here down.
@@ -434,8 +448,8 @@ fn continue_page(pb: &mut PageBuilder, sect: &SectionProps, block: usize) {
 /// the builder needs to know about the sections after it. Newspaper columns are balanced when the
 /// next section starts on the same page (a continuous break), as in Word. That page is laid out
 /// again from the start of the block that reaches it, with shorter columns.
-fn prepare_section_end(pb: &mut PageBuilder, sections: &[(usize, &SectionProps)], (si, web): (usize, bool)) -> bool {
-    let next = sections.get(si + 1).map(|(_, s)| s.start);
+fn prepare_section_end(pb: &mut PageBuilder, sections: &[(usize, &SectionProps)], (si, web, reflow): (usize, bool, bool)) -> bool {
+    let next = sections.get(si + 1).map(|(_, s)| if reflow { s.start } else { effective_start(s.start, sections, si + 1) });
     // An ODF section may ask for balanced columns at the end of the document too, or for none.
     let follows = match pb.sect.balance_columns {
         None => next == Some(SectionStart::Continuous),
@@ -660,7 +674,15 @@ pub(crate) fn layout_pass(
             _ if mode.reflow => sect_ref,
             _ => sect,
         };
-        let start = if si == 0 { SectionStart::NextPage } else { sect.start };
+        // Read view reflows every section onto the same viewport paper, so a paper change
+        // there never starts a new page; only Print promotes it.
+        let start = if si == 0 {
+            SectionStart::NextPage
+        } else if mode.reflow {
+            sect.start
+        } else {
+            effective_start(sect.start, sections, si)
+        };
         if !mode.web && !pb.pages.is_empty() && (start != SectionStart::Continuous || turn != prev_turn) {
             // The page the section before ends on is finished with its own margins and footnote
             // separators, before this section's replace them: the footnotes pending on it
@@ -686,7 +708,7 @@ pub(crate) fn layout_pass(
         prev_turn = turn;
         pb.foot_top = sec.tops.foot;
         let last = (*end).min(doc.body.len().saturating_sub(1));
-        let balance = prepare_section_end(&mut pb, sections, (si, mode.web));
+        let balance = prepare_section_end(&mut pb, sections, (si, mode.web, mode.reflow));
         let (next, discarded) = place_section_blocks(&mut ctx, &mut pb, &outline, (block, last), (balance, sec.tops.body));
         (block, boxes_discarded) = (next, boxes_discarded + discarded);
         section_endnotes(&mut ctx, &mut pb, &mut endnotes, (sect, si, block));
