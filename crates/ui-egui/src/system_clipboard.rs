@@ -226,11 +226,19 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
         let html = s("html");
         (!html.is_empty() && html.len() <= MAX_PASTE_BYTES).then(|| ClipItem::Html(Arc::from(html)))
     };
-    let items: Vec<ClipItem> = match copied_image(app) {
+    // Shrink the bitmap only when the HTML (with the original picture) goes along with it, so
+    // another program or WordCraft process still gets full resolution from one of them.
+    let items: Vec<ClipItem> = match copied_image(app, html_item().is_some()) {
         Some(Ok(image)) => [Some(ClipItem::Image(Arc::new(image))), html_item(), item(ClipItem::Text, s("text"))].into_iter().flatten().collect(),
         Some(Err(e)) => {
             app.status(format!("Couldn't copy the picture to the system clipboard: {e}"));
-            [html_item(), item(ClipItem::Text, s("text"))].into_iter().flatten().collect()
+            let items: Vec<ClipItem> = [html_item(), item(ClipItem::Text, s("text"))].into_iter().flatten().collect();
+            if items.is_empty() {
+                // An empty offer would clear the system clipboard; leave it alone instead.
+                app.clipboard_published = false;
+                return;
+            }
+            items
         }
         None => {
             [item(ClipItem::Text, s("text")), item(ClipItem::Html, s("html")), item(ClipItem::Rtf, s("rtf")), item(ClipItem::MathMl, s("mathml"))]
@@ -251,7 +259,8 @@ fn color_image(width: usize, height: usize, rgba: &[u8]) -> Result<egui::ColorIm
 }
 
 /// Extract the single copied image from the clipboard fragment, if that is all that was copied.
-fn copied_image(app: &WordApp) -> Option<Result<egui::ColorImage, String>> {
+/// With `shrink`, an oversized raster bitmap is downscaled (see [`fit_bitmap_size`]).
+fn copied_image(app: &WordApp, shrink: bool) -> Option<Result<egui::ColorImage, String>> {
     use wordcraft_doc::{Block, para::InlineObject};
     let fragment = app.session.clipboard.as_ref()?;
     let [Block::Para(para)] = fragment.blocks.as_slice() else { return None };
@@ -277,7 +286,7 @@ fn copied_image(app: &WordApp) -> Option<Result<egui::ColorImage, String>> {
             let image = wordcraft_render::render_items(&doc, &items, rect, 96.0 / 72.0, &Default::default());
             color_image(image.width as usize, image.height as usize, &image.to_straight())
         }
-        None => decode_image(bytes),
+        None => decode_image(bytes, shrink),
     })
 }
 
@@ -300,8 +309,8 @@ fn fit_bitmap_size(w: u32, h: u32) -> Option<(u32, u32)> {
 }
 
 /// Decode raster image bytes into an unpremultiplied RGBA8 image under bounded size limits,
-/// downscaling oversized bitmaps for the system clipboard.
-fn decode_image(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+/// downscaling oversized bitmaps for the system clipboard when `shrink` is set.
+fn decode_image(bytes: &[u8], shrink: bool) -> Result<egui::ColorImage, String> {
     if bytes.len() as u64 > paste_picture::MAX_FILE_BYTES {
         return Err("the picture file is larger than 200 MB".into());
     }
@@ -313,7 +322,7 @@ fn decode_image(bytes: &[u8]) -> Result<egui::ColorImage, String> {
     let budget = (MAX_PIXELS as u64).saturating_mul(8);
     let img = wordcraft_geom::picture::decode_for_drawing(bytes, budget, MAX_SIDE as u32).map_err(|e| e.to_string())?;
     let rgba = img.into_rgba8();
-    let rgba = if let Some((nw, nh)) = fit_bitmap_size(rgba.width(), rgba.height()) {
+    let rgba = if let Some((nw, nh)) = fit_bitmap_size(rgba.width(), rgba.height()).filter(|_| shrink) {
         image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::Triangle)
     } else {
         rgba
@@ -630,6 +639,48 @@ mod tests {
         assert_eq!(a.session.doc.media.len(), 1);
         let pasted_bytes = a.session.doc.media.values().next().unwrap();
         assert_eq!(pasted_bytes.as_slice(), jpg.as_slice());
+    }
+
+    /// Without the HTML (over the paste limit) the bitmap is the only full copy, so it is not shrunk.
+    #[test]
+    fn copying_large_jpeg_without_html_keeps_full_resolution_bitmap() {
+        let mut a = app_holding(&[]);
+        let rgb = vec![120u8; 3000 * 2000 * 3];
+        let jpg = wordcraft_geom::picture::encode_jpeg(&rgb, 3000, 2000, 80).unwrap();
+        let data = wordcraft_engine::cmd::insert::base64_encode(&jpg);
+        a.run("insert.picture", json!({"data": data})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        let ctx = a.ctx.clone().unwrap();
+        let mut r = a.run("edit.copy", json!({})).unwrap();
+        r["html"] = Value::String("x".repeat(MAX_PASTE_BYTES + 1));
+        put_result(&mut a, &ctx, &r);
+        assert!(a.clipboard_published);
+        let clip = handle(&a).unwrap();
+        let image = clip.read_image().unwrap().unwrap();
+        assert_eq!((image.width, image.height), (3000, 2000));
+        assert!(clip.read(&[HTML]).unwrap().is_none());
+    }
+
+    /// A refused picture with oversized HTML and no text leaves the system clipboard alone.
+    #[test]
+    fn refused_picture_with_nothing_to_offer_leaves_clipboard_alone() {
+        let mut a = app_holding(&[]);
+        let png = paste_picture::png_from_rgba(MAX_SIDE + 1, 1, vec![255; (MAX_SIDE + 1) * 4]).unwrap();
+        let data = wordcraft_engine::cmd::insert::base64_encode(&png);
+        a.run("insert.picture", json!({"data": data})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        let ctx = a.ctx.clone().unwrap();
+        let mut r = a.run("edit.copy", json!({})).unwrap();
+        r["html"] = Value::String("x".repeat(MAX_PASTE_BYTES + 1));
+        r["text"] = Value::String(String::new());
+        // `edit.copy` already published; put something else there before the copy under test.
+        let _ = handle(&a).unwrap().offer(&[ClipItem::Text(Arc::from("before"))]).unwrap();
+        a.clipboard_published = true;
+        put_result(&mut a, &ctx, &r);
+        assert!(!a.clipboard_published);
+        let clip = handle(&a).unwrap();
+        let text = clip.read(&[TEXT]).unwrap().unwrap();
+        assert_eq!(text.data, b"before");
     }
 
     #[test]
