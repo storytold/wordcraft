@@ -21,7 +21,7 @@ fn app_over(files: &Arc<ScriptedFiles>, document: wordcraft_doc::Document) -> Wo
 #[cfg(not(target_arch = "wasm32"))]
 fn drop_file(a: &mut WordApp, path: &std::path::Path) {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    drop_files(a, vec![craft::platform::open::DroppedFile { path: Some(path.to_path_buf()), name, bytes: None }]);
+    drop_files(a, vec![craft::platform::open::DroppedFile { path: Some(path.to_path_buf()), name, bytes: None, handle: None }]);
 }
 
 /// The key of the dialog the host has open, if any.
@@ -509,6 +509,55 @@ fn nav_pane_tabs_switch_on_click() {
     }
 }
 
+/// #5884: Table Properties dialog text wrapping options (None and Around).
+#[test]
+fn table_properties_text_wrapping() {
+    let mut a = app();
+    a.run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
+    a.run("table.properties", json!({})).unwrap();
+    let ctx = crate::test_harness::context();
+    pump(&mut a, &ctx);
+    let host = a.dialog_host.get::<FormHost<dialogs::TableProperties>>().unwrap();
+    let basis = host.form().form.clone();
+    assert!(basis.can_wrap, "top-level body table can wrap text");
+    assert_eq!(basis.wrapping, "none");
+    let mut w = basis.clone();
+    w.wrapping = "around".into();
+    assert_eq!(w.changes(&basis), json!({"wrapping": "around"}));
+
+    a.run("table.properties", json!({"wrapping": "around"})).unwrap();
+    let (tp, _, _) = a.session.sel.focus.path.cell().unwrap();
+    let t = a.session.doc.table(a.session.sel.focus.story, &tp).unwrap();
+    assert!(t.props.float.is_some(), "around wrapping floats the table");
+    assert_eq!(dialogs::TableForm::read(&a).unwrap().wrapping, "around");
+
+    a.run("table.properties", json!({"wrapping": "none"})).unwrap();
+    let t = a.session.doc.table(a.session.sel.focus.story, &tp).unwrap();
+    assert!(t.props.float.is_none(), "none wrapping places the table inline");
+    assert_eq!(dialogs::TableForm::read(&a).unwrap().wrapping, "none");
+
+    // Nested table cannot wrap around.
+    a.run("insert.table", json!({"rows": 1, "cols": 1})).unwrap();
+    let f_nested = dialogs::TableForm::read(&a).unwrap();
+    assert!(!f_nested.can_wrap, "nested table cannot wrap text");
+    assert_eq!(f_nested.wrapping, "none");
+    let mut w_nested = f_nested.clone();
+    w_nested.wrapping = "around".into();
+    assert_eq!(w_nested.changes(&f_nested), json!({}), "disabled wrapping produces no command parameter");
+
+    // Nested floating table can send "none" to unfloat.
+    let mut f_nested_float = f_nested.clone();
+    f_nested_float.wrapping = "around".into();
+    let mut f_nested_unfloat = f_nested_float.clone();
+    f_nested_unfloat.wrapping = "none".into();
+    assert_eq!(f_nested_unfloat.changes(&f_nested_float), json!({"wrapping": "none"}));
+
+    // When wrapping is around, indent is not emitted by TableForm changes.
+    let mut w_indent = w.clone();
+    w_indent.indent = 2.0;
+    assert_eq!(w_indent.changes(&w), json!({}));
+}
+
 /// #9229: switching Navigation pane tabs keeps the active search highlights in the document.
 #[test]
 fn nav_pane_switching_tabs_keeps_search_highlights() {
@@ -580,4 +629,98 @@ fn find_next_from_dialog_does_not_paint_nav_pane_highlights_when_pane_query_diff
     h.step();
     assert_eq!(found_count(&mut h), 0, "Find Next with a different query must not paint nav pane highlights");
     assert!(h.query_by_label("0 results").is_some(), "Results tab must not list matches from a different query");
+}
+
+#[test]
+fn advanced_find_with_same_text_but_different_scope_or_options_does_not_repaint_nav_pane_highlights() {
+    let cases = [
+        ("in: selection", true, json!({"text": "Kilns", "in": "selection"})),
+        ("matchCase", false, json!({"text": "Kilns", "matchCase": true})),
+        ("wholeWord", false, json!({"text": "Kilns", "wholeWord": true})),
+    ];
+    for (label, select_first, params) in cases {
+        let mut app =
+            WordApp::new(Session::new(wordcraft_doc::Document::from_text("Kilns fire clay. kilns cool. Kilnstones warm.")), Services::default());
+        app.session.view.nav_pane = true;
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+        h.run_steps(2);
+        let found_count = |h: &mut egui_kittest::Harness<WordApp>| {
+            let lay = h.state_mut().session.layout();
+            crate::canvas::mark_areas(h.state_mut(), &lay, &[]).iter().filter(|m| m.kind == craft::pages::ui::MarkKind::Found).count()
+        };
+
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+        h.step();
+        h.event(egui::Event::Text("Kilns".into()));
+        h.run_steps(2);
+        assert_eq!(found_count(&mut h), 3, "{label}: nav pane search highlights all three matches");
+        assert!(h.query_by_label("3 results").is_some(), "{label}: Results tab lists all three matches");
+
+        if select_first {
+            let start = wordcraft_doc::Pos::body(0, 0);
+            let end = wordcraft_doc::Pos::body(0, 10);
+            h.state_mut().run("select.range", json!({"anchor": start, "focus": end})).unwrap();
+        }
+        h.state_mut().run("edit.advancedFind", params).unwrap();
+        h.run_steps(2);
+        assert_eq!(h.state().session.find.query, "Kilns", "{label}: dialog searched the same text");
+        assert!(!h.state().session.find.results.is_empty(), "{label}: dialog produced its own filtered results");
+        assert_eq!(found_count(&mut h), 0, "{label}: dialog results must not replace nav pane highlights");
+        assert!(h.query_by_label("0 results").is_some(), "{label}: Results tab must not show dialog-filtered results");
+    }
+}
+
+#[test]
+fn find_next_after_nav_pane_search_keeps_nav_pane_highlights() {
+    for command in ["edit.findNext", "edit.findPrevious"] {
+        let mut app =
+            WordApp::new(Session::new(wordcraft_doc::Document::from_text("Kilns fire clay. kilns cool. Kilnstones warm.")), Services::default());
+        app.session.view.nav_pane = true;
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+        h.run_steps(2);
+        let found_count = |h: &mut egui_kittest::Harness<WordApp>| {
+            let lay = h.state_mut().session.layout();
+            crate::canvas::mark_areas(h.state_mut(), &lay, &[]).iter().filter(|m| m.kind == craft::pages::ui::MarkKind::Found).count()
+        };
+
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+        h.step();
+        h.event(egui::Event::Text("Kilns".into()));
+        h.run_steps(2);
+        assert_eq!(found_count(&mut h), 3, "{command}: nav pane search highlights all three matches");
+
+        h.state_mut().run(command, json!({})).unwrap();
+        h.run_steps(2);
+        assert_eq!(found_count(&mut h), 3, "{command}: stepping through the pane's hits keeps the highlights");
+        assert!(h.query_by_label("3 results").is_some(), "{command}: Results tab still lists the matches");
+    }
+}
+
+/// #9929: Find Next runs the pane's search again. After an edit has moved the matches, they are
+/// still the pane's: the highlights and the Results list show them where they now are.
+#[test]
+fn find_next_after_an_edit_keeps_the_nav_pane_highlights_and_results() {
+    let mut app =
+        WordApp::new(Session::new(wordcraft_doc::Document::from_text("Kilns fire clay. kilns cool. Kilnstones warm.")), Services::default());
+    app.session.view.nav_pane = true;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+    h.run_steps(2);
+    let found_count = |h: &mut egui_kittest::Harness<WordApp>| {
+        let lay = h.state_mut().session.layout();
+        crate::canvas::mark_areas(h.state_mut(), &lay, &[]).iter().filter(|m| m.kind == craft::pages::ui::MarkKind::Found).count()
+    };
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+    h.step();
+    h.event(egui::Event::Text("Kilns".into()));
+    h.run_steps(2);
+    assert_eq!(found_count(&mut h), 3);
+    let before = h.state().session.find.results.clone();
+
+    h.state_mut().run("caret.docStart", json!({})).unwrap();
+    h.state_mut().run("text.insert", json!({"text": "Two "})).unwrap();
+    h.state_mut().run("edit.findNext", json!({})).unwrap();
+    h.run_steps(2);
+    assert_ne!(h.state().session.find.results, before, "the edit moved the matches");
+    assert_eq!(found_count(&mut h), 3, "the refreshed matches are still the pane's");
+    assert!(h.query_by_label("3 results").is_some(), "the Results tab lists them");
 }

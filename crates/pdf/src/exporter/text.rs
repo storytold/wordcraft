@@ -131,7 +131,8 @@ impl Exporter<'_> {
             }
         }
         let upem = face.upem.max(1.0) as f32;
-        let needs_reorder = is_rtl && !left_to_right(glyphs);
+        // Spaces and punctuation alone between right-to-left words come in reading order too.
+        let needs_reorder = (is_rtl || !txt.chars().any(char::is_alphanumeric)) && !left_to_right(glyphs);
         let has_thai_or_lao_clusters = is_thai_or_lao && ranges.windows(2).any(|w| w[0] == w[1]);
         let can_write_actual = para_tag.is_some() && self.opts.tagged;
         let (order, ranges, txt, actual_spans) = if !needs_reorder && !has_thai_or_lao_clusters {
@@ -239,6 +240,7 @@ impl Exporter<'_> {
         }
         let continues = self.links.last().is_some_and(|prev| prev.at == self.at && self.link_run_continues(prev.tag));
         if let Some(prev) = self.links.last_mut()
+            && !prev.picture
             && prev.target == link
             && (prev.y0 - y0).abs() < 0.5
             && x0 - prev.x1 < size
@@ -250,7 +252,7 @@ impl Exporter<'_> {
             return;
         }
         if self.links.len() < 10_000 {
-            self.links.push(super::LinkRect { x0, y0, x1, y1, target: link.to_string(), tag: None, at: self.at });
+            self.links.push(super::LinkRect { x0, y0, x1, y1, target: link.to_string(), picture: false, tag: None, at: self.at });
             self.last_link = Some(self.links.len() - 1);
         }
     }
@@ -258,11 +260,10 @@ impl Exporter<'_> {
     /// Draws a metafile text run as PDF text (outlines when the font cannot be embedded). `tf` maps
     /// its text space (`craft_metafile::Text::transform`) to the page.
     pub(crate) fn vector_text(&mut self, s: &mut Surface, t: &craft_metafile::Text, tf: kurbo::Affine) {
-        let (face, shaped) = wordcraft_layout::metafile_text_run(t);
-        let glyphs: Vec<_> = shaped.iter().map(|g| (g.cluster, f64::from(g.x_advance), f64::from(g.x_offset), f64::from(g.y_offset))).collect();
-        let Some(lay) = wordcraft_layout::layout_metafile_text(t, face.upem, face.ascent, face.descent, &glyphs) else { return };
-        let font = self.font(&face);
-        if font.is_none() && !self.outlined.contains(&face.id()) {
+        let run = wordcraft_layout::metafile_text_run(t);
+        let Some(lay) = run.layout(t) else { return };
+        let fonts: Vec<_> = run.spans.iter().map(|span| self.font(&span.face)).collect();
+        if run.spans.iter().zip(&fonts).all(|(span, font)| font.is_none() && !self.outlined.contains(&span.face.id())) {
             return;
         }
         let em = lay.em as f32;
@@ -273,7 +274,7 @@ impl Exporter<'_> {
         let (paint, opacity) = paint_of(t.color);
         s.push_transform(&Transform::from_row(c[0], c[1], c[2], c[3], c[4], c[5]));
         s.set_stroke(None);
-        // An opaque background mode fills the character cells first.
+        // An opaque background mode fills the character cells once for the whole record.
         if let Some(bg) = t.background {
             let [x0, y0, x1, y1] = lay.cell.map(|v| v as f32);
             if let Some(cell) = rect_path(&Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }) {
@@ -283,33 +284,45 @@ impl Exporter<'_> {
             }
         }
         s.set_fill(Some(Fill { paint: paint.into(), opacity, rule: FillRule::NonZero }));
-        match font {
-            Some(font) => {
-                let upem = face.upem.max(1.0) as f32;
-                let ends = cluster_ends(&shaped.iter().map(|g| g.cluster).collect::<Vec<_>>(), t.text.len());
-                let kg: Vec<KrillaGlyph> = shaped
-                    .iter()
-                    .enumerate()
-                    .map(|(i, g)| {
-                        let end = ends.get(i).copied().unwrap_or(t.text.len());
-                        let start = g.cluster.min(end);
-                        let x = lay.glyphs.get(i).map_or(0.0, |p| p.0);
-                        let adv = match lay.glyphs.get(i + 1) {
-                            Some(n) => ((n.0 - x) / lay.em) as f32,
-                            None => g.x_advance as f32 / upem,
-                        };
-                        let dy = lay.glyphs.get(i).map_or(0.0, |p| ((lay.baseline - p.1) / lay.em) as f32);
-                        KrillaGlyph::new(glyph_id(g.gid), adv, 0.0, dy, 0.0, start..end, None)
-                    })
-                    .collect();
-                let x0 = lay.glyphs.first().map_or(0.0, |p| p.0) as f32;
-                s.draw_glyphs(Point::from_xy(x0, lay.baseline as f32), &kg, font, &t.text, em, false);
-            }
-            None => {
-                let pen: Vec<(u32, f32, f32)> = shaped.iter().zip(&lay.glyphs).map(|(g, (x, y))| (g.gid, *x as f32, *y as f32)).collect();
-                if let Some(path) = glyph_outlines(&face, em, &pen) {
-                    s.draw_path(&path);
+        // Cluster ends and positions remain record-wide across font changes.
+        let ends = cluster_ends(&run.glyphs().map(|(_, g)| g.cluster).collect::<Vec<_>>(), t.text.len());
+        let mut offset = 0usize;
+        for (span, font) in run.spans.iter().zip(fonts) {
+            let end = offset.saturating_add(span.glyphs.len());
+            let start = offset;
+            offset = end;
+            let Some(positions) = lay.glyphs.get(start..end) else { continue };
+            let face = span.face;
+            match font {
+                Some(font) => {
+                    let upem = face.upem.max(1.0) as f32;
+                    let kg: Vec<KrillaGlyph> = span
+                        .glyphs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, g)| {
+                            let i = start + i;
+                            let end = ends.get(i).copied().unwrap_or(t.text.len());
+                            let from = g.cluster.min(end);
+                            let x = lay.glyphs.get(i).map_or(0.0, |p| p.0);
+                            let adv = match lay.glyphs.get(i + 1) {
+                                Some(n) => ((n.0 - x) / lay.em) as f32,
+                                None => g.x_advance as f32 / upem,
+                            };
+                            let dy = lay.glyphs.get(i).map_or(0.0, |p| ((lay.baseline - p.1) / lay.em) as f32);
+                            KrillaGlyph::new(glyph_id(g.gid), adv, 0.0, dy, 0.0, from..end, None)
+                        })
+                        .collect();
+                    let x0 = positions.first().map_or(0.0, |p| p.0) as f32;
+                    s.draw_glyphs(Point::from_xy(x0, lay.baseline as f32), &kg, font, &t.text, em, false);
                 }
+                None if self.outlined.contains(&face.id()) => {
+                    let pen: Vec<_> = span.glyphs.iter().zip(positions).map(|(g, (x, y))| (g.gid, *x as f32, *y as f32)).collect();
+                    if let Some(path) = glyph_outlines(&face, em, &pen) {
+                        s.draw_path(&path);
+                    }
+                }
+                None => {}
             }
         }
         s.set_fill(None);

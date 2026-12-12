@@ -62,6 +62,10 @@ impl WordApp {
             self.ui.backstage = true;
             self.ui.backstage_page = "recover".into();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if id == "insert.object" && !has_value(&params, "path") && command_enabled(self, id) {
+            return self.pick_object();
+        }
         // A button whose command needs input the user hasn't given yet opens its dialog (#240).
         if let Some(name) = input_dialog(id, &params)
             && command_enabled(self, id)
@@ -82,10 +86,17 @@ impl WordApp {
             system_clipboard::PasteFill::BitmapIfEmpty => true,
             system_clipboard::PasteFill::Handled(result) => return result,
         };
+        let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
         let applied = applied_font(id, &params);
         let previous = std::mem::replace(&mut self.user_origin, true);
         let r = if bitmap_if_empty { self.execute_command(id, params, true) } else { self.execute_user(id, params) };
         self.user_origin = previous;
+        if empty_comment
+            && let Ok(v) = &r
+            && let Some(comment_id) = v.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
+        {
+            self.focus_new_comment(comment_id);
+        }
         // A save error already on the status line is the reason to see; the refusal shows otherwise.
         if let (Some(e), true) = (refused, r.is_ok()) {
             self.status(e);
@@ -113,6 +124,39 @@ impl WordApp {
             let _ = dialogs::merge_dialogs::report(self, id, v);
         }
         r
+    }
+
+    /// Reveals and focuses a newly created empty comment so immediate typing enters the comment box
+    /// rather than overwriting the selected document text (#10027).
+    fn focus_new_comment(&mut self, id: u32) {
+        self.canvas.cancel_focus_page();
+        if let Some(ctx) = self.ctx.clone()
+            && let Some(page) = self.canvas.shown.canvas
+        {
+            ctx.memory_mut(|m| m.surrender_focus(page));
+        }
+        if self.session.view.comments_pane {
+            self.canvas.pending_comment_focus = Some((self.session.document_id(), id));
+            return;
+        }
+        if !command_enabled(self, "review.editComment") || panes::resolved_comment_draft(self).is_some() {
+            return;
+        }
+        if let Some(prev) = self.canvas.comment_draft_id.filter(|&prev| prev != id)
+            && panes::commit_comment(self, prev).is_err()
+        {
+            return;
+        }
+        // Revealing changes the lead thread, which clears the reply draft: post what was typed in the
+        // selected balloon first, and keep the draft (with its reason on the status line) if refused.
+        if let Some(selected) = self.canvas.selected_balloon()
+            && selected != id
+            && panes::commit_reply(self, selected).is_err()
+        {
+            return;
+        }
+        self.canvas.comments.reveal(craft::review::ThreadId(u64::from(id)));
+        panes::set_comment_draft(self, id, String::new());
     }
 
     /// File › Export's `copy` (#6131) writes a copy and never the document's own file. A host
@@ -157,13 +201,14 @@ impl WordApp {
         self.execute_command(id, params, false)
     }
 
-    /// Resolving a comment saves the text typed in its open edit first and flushes any reply
-    /// draft, but only after checking that the resolve target is valid (#9389). If saving the
-    /// open edit is refused, the comment stays unresolved and the draft is kept.
+    /// Resolving a comment saves the text typed in an open edit of its thread first and flushes
+    /// the thread's reply draft, but only after checking that the resolve target is valid (#9389).
+    /// Drafts in other threads stay drafts (#9390). If saving the open edit is refused, the
+    /// comment stays unresolved and the draft is kept.
     fn save_comment_drafts_before_resolve(&mut self, params: &Value) -> Result<(), String> {
-        if wordcraft_engine::cmd::review::resolve_comment_target(&self.session, params).is_ok() {
-            panes::commit_open_comment_edit(self)?;
-            let _ = panes::flush_reply_draft(self);
+        if let Ok(target) = wordcraft_engine::cmd::review::resolve_comment_target(&self.session, params) {
+            panes::commit_open_comment_edit(self, target)?;
+            let _ = panes::flush_resolved_reply_draft(self, target);
         }
         Ok(())
     }
@@ -248,6 +293,14 @@ impl WordApp {
                 }
                 self.session.run("file.encrypt", &json!({"password": pw})).map_err(|e| e.to_string())?;
             }
+            // Said in the status bar too: this branch returns before the one below that does.
+            if matches!(id, "file.save" | "file.saveAs")
+                && !as_copy
+                && let Err(e) = wordcraft_engine::cmd::file::check_keeps_password(&self.session, &name)
+            {
+                self.status(e.clone());
+                return Err(e);
+            }
             // Like a failed native save, a failed serialization or delivery keeps the save stamps.
             let dirty_before = self.session.dirty;
             let before_stamp = (
@@ -325,6 +378,7 @@ impl WordApp {
         let math_session = self.session.math.as_ref().map(|m| m.session);
         let composing_before = !self.canvas.ime_preedit.is_empty();
         let old_path = self.session.path.clone();
+        let stroke_history_keeps_view = self.stroke_history_keeps_view(id, &params);
         let r = if self.ime_origin { self.session.run_ime(id, &params) } else { self.session.run(id, &params) };
         // Only the engine's no-content result can fall back. Protection and insertion failures
         // still report their own error, and the empty paste did not create an undo step.
@@ -382,12 +436,21 @@ impl WordApp {
         if let Ok(v) = &r {
             self.keep_web_font(id, &params, v);
         }
-        self.after_command(id);
+        self.after_command(id, r.is_ok() && stroke_history_keeps_view);
         panes::after_comment_command(self, id, r.is_ok());
         if let Err(e) = &r {
             self.status(e.clone());
         }
         r
+    }
+
+    fn stroke_history_keeps_view(&self, id: &str, params: &Value) -> bool {
+        match id {
+            "edit.undo" => self.session.stroke_undo_keeps_selection(),
+            "edit.undoTo" if wordcraft_engine::p::u64(params, "count") == Some(1) => self.session.stroke_undo_keeps_selection(),
+            "edit.redo" => self.session.stroke_redo_keeps_selection(),
+            _ => false,
+        }
     }
 
     /// Web: store a font added from bytes, or forget the removed ones ([`Services::store_font`]).
@@ -481,7 +544,7 @@ impl WordApp {
         }
     }
 
-    fn after_command(&mut self, id: &str) {
+    fn after_command(&mut self, id: &str, history_keeps_view: bool) {
         self.canvas.glide.restart(craft::platform::clock::monotonic_ms());
         if id == "view.outline" {
             self.ui.nav_tab = "headings".into();
@@ -519,7 +582,11 @@ impl WordApp {
                 | "file.share"
                 | "file.options"
         );
-        if (self.session.selects_whole_story() && !self.session.sel.is_collapsed()) || id == "select.all" || self.canvas.keep_view {
+        if (self.session.selects_whole_story() && !self.session.sel.is_collapsed())
+            || id == "select.all"
+            || self.canvas.keep_view
+            || history_keeps_view
+        {
             self.canvas.scroll_to_caret = false;
         } else if !file_keeps_view && !["ui.", "view.", "document.", "format.state", "draw."].iter().any(|p| id.starts_with(p)) {
             self.canvas.scroll_to_caret = true;
@@ -916,8 +983,8 @@ impl WordApp {
                 json!({"dir": dir})
             }
             // The built-in file browser (#576), for when the system's file dialog doesn't show up
-            // (desktop only): `purpose` is document (default), picture, recipients, save or export. A system
-            // dialog still waiting for an answer is given up as cancelled.
+            // (desktop only). The default document request can recover a pending insertion.
+            // Use open to open a document explicitly, or object to continue that insertion.
             #[cfg(not(target_arch = "wasm32"))]
             "ui.fileBrowser" => {
                 return Some(self.ask_file_browser(s("purpose").unwrap_or("document"), s("folder")));
@@ -1104,11 +1171,19 @@ impl WordApp {
         let _ = self.ask_file(Self::recipients_request(), file_dialogs::AfterPick::Recipients);
     }
 
-    /// `ui.fileBrowser`: the in-app chooser for `purpose` (document, picture, recipients, save,
-    /// export), even when a system dialog was asked for and never showed up (it is given up as
-    /// cancelled). `folder` is where it starts, when it lies inside the automation folder.
+    /// `ui.fileBrowser`: document, open, object, picture, recipients, save or export.
+    /// An explicit open gives up a pending system dialog as cancelled. An object request
+    /// continues only a pending insertion. A starting folder must lie inside the automation root.
     #[cfg(not(target_arch = "wasm32"))]
     fn ask_file_browser(&mut self, purpose: &str, folder: Option<&str>) -> Result<Value, String> {
+        if matches!(purpose, "document" | "object")
+            && let Some(result) = self.recover_object_picker(folder)
+        {
+            return result;
+        }
+        if purpose == "object" {
+            return Ok(json!({"open": false}));
+        }
         // An export that was waiting on the system dialog keeps its format.
         let pending = self.give_up_file_dialog();
         let document = self.session.document_id();
