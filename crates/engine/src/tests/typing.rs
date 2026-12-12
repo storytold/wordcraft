@@ -524,6 +524,42 @@ fn double_hyphen_arrow_respects_autocorrect_preferences() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Go custom here");
 }
 
+/// #10630: a user rule "==>" -> "➜" wins; the built-in "=>" -> "⇒" must not fire inside it.
+#[test]
+fn user_autocorrect_rule_for_triple_equals_arrow() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"add": {"from": "==>", "to": "\u{279C}"}}));
+    typ(&mut s, "a ==> b");
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(text.contains('\u{279C}'), "got {text:?}");
+    assert!(!text.contains('\u{21D2}'), "got {text:?}");
+    assert_eq!(text.to_lowercase(), "a \u{279C} b");
+}
+
+/// #10630: a user rule replaces the built-in "-->" -> "→".
+#[test]
+fn user_autocorrect_rule_overrides_builtin_arrow() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"add": {"from": "-->", "to": "\u{279C}"}}));
+    typ(&mut s, "a --> b");
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert_eq!(text.to_lowercase(), "a \u{279C} b");
+    assert!(!text.contains('\u{2192}'), "got {text:?}");
+}
+
+/// #10630: the inserted arrow keeps the surrounding character formatting.
+#[test]
+fn user_autocorrect_arrow_keeps_surrounding_char_props() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"add": {"from": "==>", "to": "\u{279C}"}}));
+    typ(&mut s, "a ==> b");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    let chars: Vec<char> = p.text.chars().collect();
+    let arrow = chars.iter().position(|&c| c == '\u{279C}').expect("arrow inserted");
+    assert_eq!(p.props_of_char(arrow), p.props_of_char(0));
+    assert_eq!(p.props_of_char(arrow), p.props_of_char(chars.len() - 1));
+}
+
 /// #835: the English replacement list applies only to English text. Polish "i" ("and") stays
 /// lowercase; symbols still change; English and untagged text still get "I".
 #[test]
