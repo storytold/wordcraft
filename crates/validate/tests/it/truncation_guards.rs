@@ -3700,7 +3700,9 @@ fn cr8303_fix2_entry_point_profile_ignores_dtd_defaulted_external_links() {
     let ct = common::content_types_xml(&[], &[]);
     let malformed_main = format!(r#"<?xml version="1.0"?><w:document {NS}><w:body></w:document>"#).into_bytes();
     let transitional = format!(r#"<Relationship Id="t" Type="{R_NS}/officeDocument" Target="word/document.xml" TargetMode="Internal"/>"#);
-    let strict_defaulted = r#"<Relationship Id="s" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/>"#.to_string();
+    let strict_defaulted =
+        r#"<Relationship Id="s" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/>"#
+            .to_string();
     let root_rels = |body: &str| {
         format!(
             r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{body}</Relationships>"#
@@ -3818,7 +3820,8 @@ fn cr8303_fix2_contentpart_type_skips_dtd_defaulted_external_links() {
 #[test]
 fn cr8303_fix2_typed_image_refs_treat_dtd_defaulted_external_as_external() {
     let ct = common::content_types_xml(&[("png", "image/png")], &[]);
-    let doc = common::document_xml(r#"<w:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:r><a:blip r:embed="rId9"/></w:r></w:p>"#);
+    let doc =
+        common::document_xml(r#"<w:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:r><a:blip r:embed="rId9"/></w:r></w:p>"#);
     let png: &[u8] = b"\x89PNG\r\n\x1a\n";
     let template = format!(r#"<Relationship Id="rId9" Type="{R_NS}/image" Target="media/image1.png"{{mode}}/>"#);
     for (label, doc_rels, expect_external) in fix2_cases(&template, [false, true, true]) {
@@ -3829,10 +3832,8 @@ fn cr8303_fix2_typed_image_refs_treat_dtd_defaulted_external_as_external() {
             ("word/_rels/document.xml.rels".to_string(), doc_rels),
             ("word/media/image1.png".to_string(), png.to_vec()),
         ]));
-        let external_finding = report
-            .findings
-            .iter()
-            .any(|f| f.rule == "REL-TYPED" && f.message.contains("external relationship with no internal image target"));
+        let external_finding =
+            report.findings.iter().any(|f| f.rule == "REL-TYPED" && f.message.contains("external relationship with no internal image target"));
         assert_eq!(external_finding, expect_external, "{label}: {report:?}");
         if label == "explicit-internal" {
             assert!(!fix2_has_rule(&report, "REL-TYPED"), "{label}: internal image link to an image part must be clean: {report:?}");
@@ -3901,13 +3902,14 @@ fn cr8303_fix2_header_refs_withheld_for_dtd_defaulted_external_links() {
             ("word/_rels/document.xml.rels".to_string(), doc_rels),
             ("word/header1.xml".to_string(), header.clone()),
         ]));
-        let external_finding = report
-            .findings
-            .iter()
-            .any(|f| f.rule == "REF-HEADER" && f.message.contains("external relationship with no internal target"));
+        let external_finding =
+            report.findings.iter().any(|f| f.rule == "REF-HEADER" && f.message.contains("external relationship with no internal target"));
         assert_eq!(external_finding, expect_external, "{label}: {report:?}");
         if label == "dtd-defaulted-external" {
-            assert!(!fix2_has_rule(&report, "REF-HEADER"), "{label}: the incomplete-relationships gate must withhold REF-HEADER entirely: {report:?}");
+            assert!(
+                !fix2_has_rule(&report, "REF-HEADER"),
+                "{label}: the incomplete-relationships gate must withhold REF-HEADER entirely: {report:?}"
+            );
             assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
         }
         if label == "explicit-internal" {
