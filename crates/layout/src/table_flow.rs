@@ -8,6 +8,13 @@ use super::page::{PageBuilder, PageFrame, page_frame};
 use super::placed::Placed;
 use super::{Anchor, Arc, HeightRule, Path, Rect, StoryRef, TableFloat, ViewMode, WrapText, table};
 
+/// Read the distribution's opt-in once. Without an explicit `1`, use Word's header sequence.
+pub(super) fn legacy_row_headers() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(feature = "legacy-row-headers")
+        && *LEGACY.get_or_init(|| std::env::var_os("WORDCRAFT_LEGACY_ROW_HEADERS").as_deref() == Some(std::ffi::OsStr::new("1")))
+}
+
 /// Footer page tables wrap only the intersecting body lines, which resume below them.
 pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapArea> {
     if pb.web || ctx.opts.view == ViewMode::Read {
@@ -381,6 +388,14 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             && t.rows
                 .get(ri)
                 .is_some_and(|r| r.props.cant_split && !(r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0)));
+        // Word for Mac 16.114.3 places the original header on its own page before an oversized
+        // first body row. Only the final fragment repeats it, and only if the header fits there.
+        let separate_headers = ri == first
+            && !pb.web
+            && !header_rows.is_empty()
+            && splits_when_too_tall
+            && row.height + row.edge > pb.sect.text_height() + 0.01
+            && !legacy_row_headers();
         let mut rest: Option<table::RowLayout> = None;
         // The row laid out again for where it lands, when a merge starting in it runs past the
         // end of that page (its text is drawn with this row, so it can't be aligned below it).
@@ -426,7 +441,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let first_part = rest.is_none() && !pb.at_top() && !fresh && !under_top_headers;
             let moves_on = first_part && short_of_min(ri, room);
             // A row that fits the room but for the border below it is still placed whole.
-            let too_tall_to_keep = splits_when_too_tall && !first_part && cur.height > room + 0.01;
+            let too_tall_to_keep =
+                splits_when_too_tall && !first_part && cur.height > room + 0.01 && (!under_top_headers || !separate_headers || fresh);
             let split = match ((splittable || too_tall_to_keep) && !moves_on && !defer_kept, first_part) {
                 (false, _) => None,
                 (true, true) => split_keeping_nested(ctx.doc, cur, room),
@@ -447,7 +463,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             close_merges(pb);
             pb.advance(block, body_top);
             // Repeat header rows, up to the layout's cap.
-            if ri >= header_rows.len() && ctx.header_repeats.saturating_add(header_cost) <= header_cap {
+            let remaining = rest.as_ref().unwrap_or(row);
+            let repeat = !separate_headers || remaining.height + remaining.edge + repeated_height <= pb.bottom - pb.y + 0.01;
+            if ri >= header_rows.len() && repeat && ctx.header_repeats.saturating_add(header_cost) <= header_cap {
                 ctx.header_repeats = ctx.header_repeats.saturating_add(header_cost);
                 for h in header_rows.iter().filter_map(|hr| tl.rows.get(*hr)) {
                     place(pb, h, false);
