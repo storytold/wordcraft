@@ -334,8 +334,10 @@ fn shift_tab_and_tab_change_list_levels() {
 }
 
 #[test]
-fn tab_anywhere_in_bullet_item_indents_to_nested_levels() {
-    let mut s = typed("* One\nTwo\t");
+fn tab_at_the_start_of_a_bullet_item_indents_to_nested_levels() {
+    let mut s = typed("* One\nTwo");
+    s.sel = crate::Selection::caret(Pos::body(1, 0));
+    typ(&mut s, "\t");
     assert_eq!(paras(&s), vec![para("One", Some(0)), para("Two", Some(1))]);
     typ(&mut s, "\t");
     assert_eq!(paras(&s), vec![para("One", Some(0)), para("Two", Some(2))]);
@@ -345,7 +347,7 @@ fn tab_anywhere_in_bullet_item_indents_to_nested_levels() {
     run(&mut s, "text.backTab", json!({}));
     assert_eq!(paras(&s), vec![para("One", Some(0)), para("Two", Some(0))]);
 
-    // Bullets whose numbering comes from a paragraph style also demote from any caret offset.
+    // Bullets whose numbering comes from a paragraph style also demote at the start of the item.
     let mut s = style_inherited_list(wordcraft_doc::numbering::ListKind::Bullet, false);
     let levels = |s: &Session| -> Vec<Option<u8>> {
         s.doc
@@ -355,7 +357,7 @@ fn tab_anywhere_in_bullet_item_indents_to_nested_levels() {
             .map(|p| s.doc.styles.resolve_para(&p.props).numbering.filter(|n| n.num != 0).map(|n| n.level))
             .collect()
     };
-    s.sel = crate::Selection::caret(Pos::body(1, 2));
+    s.sel = crate::Selection::caret(Pos::body(1, 0));
     typ(&mut s, "\t");
     assert_eq!(levels(&s), [Some(0), Some(1)]);
     assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().text, "Beta");
@@ -378,15 +380,11 @@ fn tab_anywhere_in_bullet_item_indents_to_nested_levels() {
     // while Tab at offset 0 of a directly numbered/bulleted item still demotes its level.
     let mut s = style_inherited_list(wordcraft_doc::numbering::ListKind::Bullet, false);
     run(&mut s, "review.restrict", json!({"mode": "none", "formatting": true}));
-    s.sel = crate::Selection::caret(Pos::body(1, 2));
-    typ(&mut s, "\t");
     s.sel = crate::Selection::caret(Pos::body(0, 0));
     typ(&mut s, "\t");
     assert_eq!(levels(&s), [Some(0), Some(0)]);
     assert!(s.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.is_none());
-    assert!(s.doc.para_at(&Pos::body(1, 0)).unwrap().props.numbering.is_none());
     assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "\tAlpha");
-    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().text, "Be\tta");
 
     let mut s_num = typed("1. One\nTwo");
     run(&mut s_num, "review.restrict", json!({"mode": "none", "formatting": true}));
@@ -399,6 +397,34 @@ fn tab_anywhere_in_bullet_item_indents_to_nested_levels() {
     s_bul.sel = crate::Selection::caret(Pos::body(1, 0));
     typ(&mut s_bul, "\t");
     assert_eq!(paras(&s_bul), vec![para("One", Some(0)), para("Two", Some(1))]);
+}
+
+#[test]
+fn tab_inside_a_bullet_item_types_a_tab() {
+    // At the end of the item: a tab character, and the item keeps its level.
+    let s = typed("* Acme Corp\t2019");
+    assert_eq!(paras(&s), vec![para("Acme Corp\t2019", Some(0))]);
+
+    // In the middle of the item.
+    let mut s = typed("* Acme Corp");
+    s.sel = crate::Selection::caret(Pos::body(0, 4));
+    typ(&mut s, "\t");
+    assert_eq!(paras(&s), vec![para("Acme\t Corp", Some(0))]);
+
+    // At the last level the tab is still typed.
+    let mut s = typed("* Acme");
+    let n = s.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.unwrap();
+    s.doc.para_mut(StoryRef::Body, &Pos::body(0, 0).path).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num: n.num, level: 8 });
+    s.sel = crate::Selection::caret(Pos::body(0, 4));
+    typ(&mut s, "\t");
+    assert_eq!(paras(&s), vec![para("Acme\t", Some(8))]);
+
+    // A bullet whose numbering comes from its paragraph style.
+    let mut s = style_inherited_list(wordcraft_doc::numbering::ListKind::Bullet, false);
+    s.sel = crate::Selection::caret(Pos::body(1, 2));
+    typ(&mut s, "\t");
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().text, "Be\tta");
+    assert!(s.doc.para_at(&Pos::body(1, 0)).unwrap().props.numbering.is_none());
 }
 
 #[test]
