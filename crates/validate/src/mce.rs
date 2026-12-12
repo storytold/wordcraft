@@ -476,16 +476,25 @@ impl<'a> MceProjector<'a> {
 
     /// Construct a projector wrapping an existing [`XmlReader`] with explicit raw-event and depth bounds.
     ///
-    /// Fails closed with [`std::io::ErrorKind::InvalidInput`] if `reader` is positioned inside an
-    /// open element (after flushing any deferred scope pop from an already-closed element). Only
-    /// at element depth 0 is the active ancestor MCE scope (`mc:Ignorable`, `mc:ProcessContent`,
+    /// Fails closed with [`std::io::ErrorKind::InvalidInput`] if `reader` is not proven to be
+    /// synchronized with its cursor (for example after `read_raw_event`, manual resolver/scope
+    /// mutations, or a failed read) or if `reader` is positioned inside an open element (after
+    /// flushing any deferred scope pop from an already-closed element). Only at a synchronized
+    /// element depth 0 is the active ancestor MCE scope (`mc:Ignorable`, `mc:ProcessContent`,
     /// `mc:AlternateContent` branch state, and skipped-subtree nesting) provably empty; adopting
-    /// inside an open ancestor would discard that ancestor's MCE state and make projection depend
-    /// on the adoption point.
+    /// inside an open ancestor or on a desynchronized reader would discard ancestor MCE state
+    /// and make projection depend on the adoption point.
     pub(crate) fn from_reader(mut reader: XmlReader<'a>, max_events: usize, max_depth: usize) -> quick_xml::Result<Self> {
+        if !reader.is_synchronized() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot adopt unsynchronized XmlReader: resolver state is not proven to match cursor",
+            )
+            .into());
+        }
         // Flush any deferred scope pop from an already-closed Event::Empty / Event::End read
         // before adoption so resolver_level() equals the true count of open ancestor elements.
-        let _ = reader.apply_event(&Event::Eof);
+        reader.flush_pending_pop();
         if reader.resolver_level() > 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -733,7 +742,7 @@ impl<'a> MceProjector<'a> {
     }
 
     fn flush_pending_pop_level(&mut self) -> u16 {
-        let _ = self.reader.apply_event(&Event::Eof);
+        self.reader.flush_pending_pop();
         self.reader.resolver_level()
     }
 

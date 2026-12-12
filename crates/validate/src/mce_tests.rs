@@ -2400,6 +2400,48 @@ fn projector_from_reader_rejects_nested_adoption_under_mce_scope() {
 }
 
 #[test]
+fn projector_from_reader_rejects_unsynchronized_raw_advance() {
+    // Astra reproducer: reading only the root start via read_raw_event() advances the cursor
+    // past an ancestor declaring mc:Ignorable="z" while leaving resolver_level() at 0.
+    // Full projection strips <z:ext/>; adoption MUST fail closed with InvalidInput rather
+    // than emitting <z:ext/> unstripped with no unresolved notice.
+    let xml = format!(r#"<r xmlns:mc="{NS_MC}" xmlns:z="urn:strip" mc:Ignorable="z"><z:ext xmlns:z="urn:strip"/></r>"#);
+    assert_eq!(
+        project(&xml).expect("full projection baseline must strip z:ext"),
+        vec![Step::Start(String::new(), "r".to_string()), Step::End(String::new(), "r".to_string())]
+    );
+
+    // 1. Raw start read without apply_event -> must reject with InvalidInput.
+    let mut raw_reader = XmlReader::new(&xml);
+    assert!(matches!(raw_reader.read_raw_event().expect("raw root start"), Event::Start(_)));
+    assert_from_reader_rejects_open_ancestor(raw_reader, 64, "unapplied read_raw_event on root start");
+
+    // 2. Raw start read followed by synthetic apply_event(&Event::Eof) -> must still reject.
+    let mut synthetic_apply = XmlReader::new(&xml);
+    assert!(matches!(synthetic_apply.read_raw_event().expect("raw root start"), Event::Start(_)));
+    synthetic_apply.apply_event(&Event::Eof).expect("synthetic eof apply");
+    assert_from_reader_rejects_open_ancestor(synthetic_apply, 64, "read_raw_event followed by synthetic apply_event(Eof)");
+
+    // 3. Synchronized open read followed by manual pop_resolver_to(0) -> must still reject.
+    let mut manual_pop = XmlReader::new(&xml);
+    assert!(matches!(manual_pop.read_event().expect("root start"), Event::Start(_)));
+    manual_pop.pop_resolver_to(0);
+    assert_from_reader_rejects_open_ancestor(manual_pop, 64, "read_event followed by manual pop_resolver_to(0)");
+
+    // 4. Raw prolog read -> must still reject (raw lookahead reader is ineligible for adoption).
+    let prolog_xml = format!(r#"<?xml version="1.0" encoding="UTF-8"?>{xml}"#);
+    let mut raw_prolog = XmlReader::new(&prolog_xml);
+    assert!(matches!(raw_prolog.read_raw_event().expect("raw decl"), Event::Decl(_)));
+    assert_from_reader_rejects_open_ancestor(raw_prolog, 64, "read_raw_event on prolog decl");
+
+    // 5. Failed read_event (invalid xmlns:xml) -> must still reject.
+    let bad_xml = r#"<r xmlns:xml="urn:wrong"><z/></r>"#;
+    let mut failed_reader = XmlReader::new(bad_xml);
+    assert!(failed_reader.read_event().is_err());
+    assert_from_reader_rejects_open_ancestor(failed_reader, 64, "reader after failed read_event");
+}
+
+#[test]
 fn projector_rejects_literal_lt_in_skipped_attribute_values() {
     // 1. Skipped element carrying a literal `<` in an attribute value must fail with InvalidData,
     //    without leaking local xmlns bindings, and fuse to EOF.
