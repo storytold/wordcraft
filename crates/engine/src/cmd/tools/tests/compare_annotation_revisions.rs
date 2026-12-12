@@ -3389,3 +3389,95 @@ fn compare_ruby_adjacent_matched_guides_append_is_linear() {
         "8x Ruby count must not scale quadratically: N=500 took {small_steps} steps, N=4000 took {big_steps} steps"
     );
 }
+
+/// #8137: when `coalesce_ws_before_ruby` merges trailing whitespace from a separate run or
+/// flattened field (e.g. plain `"new "` + bold `Field("\t")` before `Ruby(" A")`), emitting the
+/// kept trailing slice (`InsKeepTrailWs` / `KeepIns`) must use each contributing source span's
+/// formatting so bold formatting is preserved through Compare and Accept All.
+#[test]
+fn compare_ruby_coalesced_trailing_ws_slice_preserves_per_span_formatting() {
+    let field = |result: &str| InlineObject::Field {
+        instr: "MERGEFIELD probe".into(),
+        result: result.into(),
+        locked: false,
+        dirty: false,
+        code: false,
+        form: String::new(),
+    };
+    let bold = CharProps { bold: Some(true), ..CharProps::default() };
+    let plain = CharProps::default();
+    let ruby = ruby_with_text(" A", "read", false);
+
+    // 1. InsKeepTrailWs with flattened bold Field("\t"): "old" + Ruby(" A") vs "new " + bold Field("\t") + Ruby(" A").
+    let mut orig1 = Paragraph::with_text("old", plain.clone());
+    let at = orig1.len();
+    orig1.insert_object(at, ruby.clone(), &plain).unwrap();
+
+    let mut rev1 = Paragraph::with_text("new ", plain.clone());
+    let at = rev1.len();
+    rev1.insert_object(at, field("\t"), &bold).unwrap();
+    let at = rev1.len();
+    rev1.insert_object(at, ruby.clone(), &plain).unwrap();
+
+    let (_, doc1) = compare_ruby_docs("ruby-trail-ws-bold-field", orig1, rev1, json!({"whiteSpace": false, "level": "word"}));
+    let p1 = doc1.body[0].as_para().unwrap();
+    assert_eq!(p1.objects.len(), 1, "Ruby must remain matched");
+    let sp_off = p1.text.find(' ').expect("kept space must appear");
+    let tab_off = p1.text.find('\t').expect("kept tab must appear");
+    assert_eq!(p1.props_of_char(sp_off).bold, None, "plain space must remain unbolded");
+    assert_eq!(p1.props_of_char(tab_off).bold, Some(true), "bold field tab must keep bold formatting");
+    assert!(p1.props_of_char(tab_off).ins.is_none() && p1.props_of_char(tab_off).del.is_none(), "kept tab must be untracked");
+
+    let mut acc1 = Session::new(doc1);
+    acc1.run("review.acceptAll", &json!({})).unwrap();
+    let acc_p1 = acc1.doc.body[0].as_para().unwrap();
+    assert_eq!(acc_p1.plain_text(), "new \t A");
+    let acc_sp = acc_p1.text.find(' ').unwrap();
+    let acc_tab = acc_p1.text.find('\t').unwrap();
+    assert_eq!(acc_p1.props_of_char(acc_sp).bold, None, "Accept All must keep space unbolded");
+    assert_eq!(acc_p1.props_of_char(acc_tab).bold, Some(true), "Accept All must preserve bold on tab");
+
+    // 2. InsKeepTrailWs with plain-text multi-run trailing whitespace ("new " plain + " " bold).
+    let mut orig2 = Paragraph::with_text("old", plain.clone());
+    let at = orig2.len();
+    orig2.insert_object(at, ruby.clone(), &plain).unwrap();
+
+    let mut rev2 = Paragraph::with_text("new ", plain.clone());
+    let at = rev2.len();
+    rev2.insert_text(at, " ", &bold).unwrap();
+    let at = rev2.len();
+    rev2.insert_object(at, ruby.clone(), &plain).unwrap();
+
+    let (_, doc2) = compare_ruby_docs("ruby-trail-ws-bold-space", orig2, rev2, json!({"whiteSpace": false, "level": "word"}));
+    let mut acc2 = Session::new(doc2);
+    acc2.run("review.acceptAll", &json!({})).unwrap();
+    let acc_p2 = acc2.doc.body[0].as_para().unwrap();
+    assert_eq!(acc_p2.plain_text(), "new   A");
+    let sp1 = acc_p2.text.find(' ').unwrap();
+    assert_eq!(acc_p2.props_of_char(sp1).bold, None, "first space must stay plain");
+    assert_eq!(acc_p2.props_of_char(sp1 + 1).bold, Some(true), "second bold space must keep bold");
+
+    // 3. KeepIns standalone coalesced whitespace: plain " " + bold Field("\t") before Ruby(" A").
+    let mut orig3 = Paragraph::new();
+    orig3.insert_object(0, ruby.clone(), &plain).unwrap();
+    let at = orig3.len();
+    orig3.insert_text(at, " old", &plain).unwrap();
+
+    let mut rev3 = Paragraph::with_text(" ", plain.clone());
+    let at = rev3.len();
+    rev3.insert_object(at, field("\t"), &bold).unwrap();
+    let at = rev3.len();
+    rev3.insert_object(at, ruby, &plain).unwrap();
+    let at = rev3.len();
+    rev3.insert_text(at, " new", &plain).unwrap();
+
+    let (_, doc3) = compare_ruby_docs("ruby-keepins-bold-field", orig3, rev3, json!({"whiteSpace": false, "level": "word"}));
+    let mut acc3 = Session::new(doc3);
+    acc3.run("review.acceptAll", &json!({})).unwrap();
+    let acc_p3 = acc3.doc.body[0].as_para().unwrap();
+    assert_eq!(acc_p3.plain_text(), " \t A new");
+    let sp3 = acc_p3.text.find(' ').unwrap();
+    let tab3 = acc_p3.text.find('\t').unwrap();
+    assert_eq!(acc_p3.props_of_char(sp3).bold, None, "KeepIns plain space must stay plain");
+    assert_eq!(acc_p3.props_of_char(tab3).bold, Some(true), "KeepIns bold field tab must keep bold");
+}

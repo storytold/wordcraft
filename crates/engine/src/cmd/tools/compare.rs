@@ -2094,12 +2094,19 @@ fn flatten_diff_region(out: &mut Vec<DiffOp>, ops: &[DiffOp], region: &[(usize, 
     out.extend(std::iter::repeat_n(DiffOp::Ins, inss));
 }
 
+/// One source span inside a coalesced [`Tok::Text`]: `text` is the byte range within the token's
+/// string and `src` is the byte range in the source paragraph that produced it.
+struct TokSpan {
+    text: std::ops::Range<usize>,
+    src: std::ops::Range<usize>,
+}
+
 /// A token of a changed paragraph: a word (or character), or an inline object without text
 /// of its own (a text box anchor, a picture, a bookmark…), which is compared and kept whole.
 /// Each token also carries the byte range it came from in its source paragraph, so the output
 /// segment can take the formatting of the run it came from instead of the paragraph's first run.
 enum Tok<'a> {
-    Text(String, std::ops::Range<usize>),
+    Text(String, std::ops::Range<usize>, Vec<TokSpan>),
     Obj(&'a InlineObject, std::ops::Range<usize>),
 }
 
@@ -2349,7 +2356,7 @@ fn tokens(p: &Paragraph, characters: bool, ruby_boundary: bool) -> Vec<Tok<'_>> 
     impl<'a> State<'a> {
         fn flush(&mut self) {
             if !self.cur.is_empty() {
-                self.v.push(Tok::Text(std::mem::take(&mut self.cur), self.cur_start..self.cur_end));
+                self.v.push(Tok::Text(std::mem::take(&mut self.cur), self.cur_start..self.cur_end, Vec::new()));
             }
         }
 
@@ -2420,18 +2427,18 @@ fn is_transparent_obj_tok(t: &Tok<'_>) -> bool {
 }
 
 fn is_ws_only_tok(t: &Tok<'_>) -> bool {
-    matches!(t, Tok::Text(s, _) if !s.is_empty() && s.chars().all(char::is_whitespace))
+    matches!(t, Tok::Text(s, _, _) if !s.is_empty() && s.chars().all(char::is_whitespace))
 }
 
 fn text_trail_ws_split(t: &Tok<'_>) -> Option<usize> {
-    let Tok::Text(s, _) = t else { return None };
+    let Tok::Text(s, _, _) = t else { return None };
     let split = s.trim_end_matches(char::is_whitespace).len();
     (split > 0 && split < s.len()).then_some(split)
 }
 
 fn tok_plain<'a>(t: &'a Tok<'a>) -> &'a str {
     match t {
-        Tok::Text(s, _) => s.as_str(),
+        Tok::Text(s, _, _) => s.as_str(),
         Tok::Obj(o, _) => o.plain_text(),
     }
 }
@@ -2451,23 +2458,31 @@ fn coalesce_ws_before_ruby(out: &mut Vec<Tok<'_>>) {
     let absorb_into_prev = ws_start > 0
         && matches!(
             out.get(ws_start - 1),
-            Some(Tok::Text(prev, _)) if prev.chars().next_back().is_some_and(char::is_whitespace)
+            Some(Tok::Text(prev, _, _)) if prev.chars().next_back().is_some_and(char::is_whitespace)
         );
     let (target_idx, merge_from) = if absorb_into_prev { (ws_start - 1, ws_start) } else { (ws_start, ws_start + 1) };
     if merge_from >= transparent_start {
         return;
     }
-    let mut extra = String::new();
-    let mut end = 0usize;
-    for tok in out.drain(merge_from..transparent_start) {
-        if let Tok::Text(s, r) = tok {
-            extra.push_str(&s);
-            end = end.max(r.end);
+    let drained: Vec<Tok<'_>> = out.drain(merge_from..transparent_start).collect();
+    if let Some(Tok::Text(target, target_range, target_spans)) = out.get_mut(target_idx) {
+        if target_spans.is_empty() {
+            target_spans.push(TokSpan { text: 0..target.len(), src: target_range.clone() });
         }
-    }
-    if let Some(Tok::Text(target, target_range)) = out.get_mut(target_idx) {
-        target.push_str(&extra);
-        target_range.end = target_range.end.max(end);
+        for tok in drained {
+            if let Tok::Text(s, r, s_spans) = tok {
+                let base = target.len();
+                if s_spans.is_empty() {
+                    target_spans.push(TokSpan { text: base..base + s.len(), src: r.clone() });
+                } else {
+                    for sp in s_spans {
+                        target_spans.push(TokSpan { text: base + sp.text.start..base + sp.text.end, src: sp.src });
+                    }
+                }
+                target.push_str(&s);
+                target_range.end = target_range.end.max(r.end);
+            }
+        }
     }
 }
 
@@ -2816,7 +2831,7 @@ fn word_diff_keys(
     toks.iter()
         .enumerate()
         .map(|(i, t)| match t {
-            Tok::Text(text, _) => {
+            Tok::Text(text, _, _) => {
                 let core = opts.key(text);
                 let ws = if ruby_boundary {
                     let b = bounds.get(i).copied().unwrap_or_default();
@@ -2887,7 +2902,7 @@ impl<'a> SideProps<'a> {
     /// from the token's first byte, so a token that starts unlinked can lose a mid-token link).
     fn props_of(&mut self, t: &Tok<'_>) -> CharProps {
         let off = match t {
-            Tok::Text(_, range) | Tok::Obj(_, range) => range.start,
+            Tok::Text(_, range, _) | Tok::Obj(_, range) => range.start,
         };
         let c = self.run_props(off);
         CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
@@ -2911,7 +2926,7 @@ fn output_props(side: &mut SideProps<'_>, t: Option<&Tok<'_>>, fallback: &CharPr
 fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
     let at = p.len();
     match t {
-        Some(Tok::Text(t, _)) => {
+        Some(Tok::Text(t, _, _)) => {
             let _ = p.insert_text(at, t, props);
         }
         Some(Tok::Obj(o, _)) => {
@@ -2926,6 +2941,40 @@ fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
             p.touch();
         }
         None => {}
+    }
+}
+
+/// Emits `tok`'s text slice starting at byte offset `from` at the end of `p` with untracked
+/// formatting from `side` (or `plain_fallback` when the revised side is plain text). When `tok`
+/// carries coalesced source spans, each contributing span takes its own source run's properties.
+fn emit_kept_text_slice(p: &mut Paragraph, tok: &Tok<'_>, from: usize, side: &mut SideProps<'_>, plain_fallback: Option<&CharProps>) {
+    let Tok::Text(text, range, spans) = tok else { return };
+    let Some(slice) = text.get(from..).filter(|s| !s.is_empty()) else { return };
+    if let Some(fallback) = plain_fallback {
+        let at = p.len();
+        let _ = p.insert_text(at, slice, fallback);
+        return;
+    }
+    if spans.is_empty() {
+        let off = if range.len() == text.len() { range.start + from } else { range.start };
+        let c = side.run_props(off);
+        let props = CharProps { ins: None, del: None, fmt_change: None, ..c.clone() };
+        let at = p.len();
+        let _ = p.insert_text(at, slice, &props);
+        return;
+    }
+    for sp in spans {
+        let lo = sp.text.start.max(from);
+        let hi = sp.text.end;
+        if lo < hi
+            && let Some(seg) = text.get(lo..hi)
+        {
+            let off = if sp.src.len() == sp.text.len() { sp.src.start + (lo - sp.text.start) } else { sp.src.start };
+            let c = side.run_props(off);
+            let props = CharProps { ins: None, del: None, fmt_change: None, ..c.clone() };
+            let at = p.len();
+            let _ = p.insert_text(at, seg, &props);
+        }
     }
 }
 
@@ -3034,15 +3083,21 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 i += 1;
             }
             DiffOp::KeepIns => {
-                let props = if plain_revised { fallback.clone() } else { output_props(&mut b_props, tb.get(j), &fallback_b) };
-                put(&mut p, tb.get(j), &props);
+                if let Some(tok @ Tok::Text(_, _, spans)) = tb.get(j)
+                    && !spans.is_empty()
+                {
+                    emit_kept_text_slice(&mut p, tok, 0, &mut b_props, plain_revised.then_some(&fallback));
+                } else {
+                    let props = if plain_revised { fallback.clone() } else { output_props(&mut b_props, tb.get(j), &fallback_b) };
+                    put(&mut p, tb.get(j), &props);
+                }
                 j += 1;
             }
             DiffOp::DelTrimTrailWs => {
                 let props = output_props(&mut a_props, ta.get(i), &fallback);
                 let del_props = CharProps { del: Some(ctx.del), ..props };
                 if let Some(tok) = ta.get(i)
-                    && let Tok::Text(text, _) = tok
+                    && let Tok::Text(text, _, _) = tok
                     && let Some(split) = text_trail_ws_split(tok)
                 {
                     let at = p.len();
@@ -3056,20 +3111,12 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
                 let ins_props = CharProps { ins: Some(ctx.ins), ..props };
                 if let Some(tok) = tb.get(j)
-                    && let Tok::Text(text, range) = tok
+                    && let Tok::Text(text, _, _) = tok
                     && let Some(split) = text_trail_ws_split(tok)
                 {
                     let at = p.len();
                     let _ = p.insert_text(at, &text[..split], &ins_props);
-                    let trail_props = if plain_revised {
-                        fallback.clone()
-                    } else {
-                        let trail_off = if range.len() == text.len() { range.start + split } else { range.start };
-                        let c = b_props.run_props(trail_off);
-                        CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
-                    };
-                    let at = p.len();
-                    let _ = p.insert_text(at, &text[split..], &trail_props);
+                    emit_kept_text_slice(&mut p, tok, split, &mut b_props, plain_revised.then_some(&fallback));
                 } else {
                     put(&mut p, tb.get(j), &ins_props);
                 }
