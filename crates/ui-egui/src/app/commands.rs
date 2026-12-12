@@ -494,6 +494,19 @@ impl WordApp {
                 file_dialogs::Asked::Busy => Ok(json!({"saved": false})),
             };
         }
+        // Insert › Text › Object › Text from File asks for a document when the
+        // menu calls it without a path (#8843): the engine needs `path`, so a
+        // user launch opens the picker here instead of erroring on it. Scripts
+        // and agents use [`WordApp::execute`], which never reaches this
+        // intercept and keeps the engine's missing-path error.
+        if id == "insert.textFromFile" && params.get("path").and_then(Value::as_str).is_none_or(str::is_empty) && self.has_document() {
+            return match self.pick_text_from_file() {
+                file_dialogs::Asked::Done(r) => r,
+                file_dialogs::Asked::Pending => Ok(json!({"pending": "textFromFile"})),
+                // A dialog is already open, so nothing was asked and nothing is pending.
+                file_dialogs::Asked::Busy => Ok(json!({"pending": false})),
+            };
+        }
         // Opening a file, or a new document from a template, reads a file that may be protected.
         let retry = matches!(id, "file.open" | "file.newFromTemplate").then(|| params.clone());
         let retry_path = retry.clone();
@@ -660,6 +673,9 @@ impl WordApp {
                 "exportPdf" => self.export_dialog("pdf"),
                 "exportPng" => self.export_dialog("png"),
                 "insertPicture" => self.pick_picture(),
+                "insertTextFromFile" => {
+                    let _ = self.pick_text_from_file();
+                }
                 "addFont" => self.pick_font(),
                 "loadSystemFonts" => self.load_system_fonts(),
                 "print" => {

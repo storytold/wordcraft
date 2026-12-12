@@ -265,13 +265,24 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             for (key, tip, id, params) in [
                 ("signature", "Signature Line", "insert.signatureLine", json!({})),
                 ("dateTime", "Date & Time", "ui.dialog", json!({"name": "dateTime"})),
-                ("object", "Object", "insert.object", json!({})),
             ] {
                 IconButton::command(crate::icons::spec(key), CommandRef::with_params(id, params))
                     .label(crate::tl!(tip))
                     .tooltip(crate::tl!(tip))
                     .show(ui);
             }
+            // Object is a menu now: its only entry is Text from File, which asks for a
+            // document and inserts it at the caret (the old direct `insert.object` call
+            // errored on its missing `path`).
+            menu_button(
+                ui,
+                Button::new("").icon(crate::icons::spec("object")).tooltip(crate::tl!("Object")),
+                crate::tl!("Object"),
+                Some("insert.object"),
+                |ui, _| {
+                    MenuItem::command(CommandRef::with_params("insert.textFromFile", json!({}))).label(crate::tl!("Text from File")).show(ui);
+                },
+            );
         });
     });
     row.group(RibbonGroup::new("Symbols", crate::tl!("Symbols"), crate::icons::spec("symbol")), |ui| {
