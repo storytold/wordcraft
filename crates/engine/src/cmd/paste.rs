@@ -15,7 +15,7 @@ use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::para::OBJ;
 use wordcraft_doc::resolve::ResolvedChar;
 use wordcraft_doc::styles::{StyleKind, StyleSheet};
-use wordcraft_doc::{Block, CharProps, Document, InlineObject, Paragraph};
+use wordcraft_doc::{Block, CharProps, Document, InlineObject, Paragraph, Pos};
 
 use super::{delete_selection, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -507,7 +507,8 @@ fn stored_field_text(object: &InlineObject) -> Option<&str> {
 /// `e.g`), or when the selection being replaced starts with a letter or digit (`com` in
 /// `www.example.com`). Tracked deletions and field markers are skipped: the text is read as it
 /// reads with the changes accepted, and a caret just before a field's end marker is read as just
-/// after it, where text goes.
+/// after it, where text goes. A tracked-deleted paragraph mark is skipped too: the paragraph reads
+/// as joined to the next one in its container.
 pub(super) fn wants_space(s: &Session, first: Option<char>) -> bool {
     if !s.prefs.paste_adjusts_spacing || !first.is_some_and(char::is_alphabetic) {
         return false;
@@ -517,16 +518,12 @@ pub(super) fn wants_space(s: &Session, first: Option<char>) -> bool {
         a = s.doc.past_field_ends(&a);
         b = a.clone();
     }
-    if let Some(p) = s.doc.para_at(&a) {
-        let ranges = p.deleted_ranges();
-        if a != b {
-            // The selection is replaced: a word replaced by a word keeps what is around it.
-            let limit = if b.path == a.path && b.story == a.story { b.off } else { usize::MAX };
-            if shown_after(p, &ranges, a.off, limit, 1).first().is_some_and(|c| c.is_alphanumeric()) {
-                return false;
-            }
+    if s.doc.para_at(&a).is_some() {
+        // The selection is replaced: a word replaced by a word keeps what is around it.
+        if a != b && read_after(&s.doc, &a, Some(&b), 1).first().is_some_and(|c| c.is_alphanumeric()) {
+            return false;
         }
-        let mut before = shown_before(p, &ranges, a.off, 2).into_iter();
+        let mut before = read_before(&s.doc, &a, 2).into_iter();
         if !(matches!(before.next(), Some('.' | ',' | ';' | ':' | '!' | '?'))
             && before.next().is_some_and(|c| c.is_alphanumeric() || matches!(c, ')' | ']' | '}' | '"' | '\u{201D}' | '\u{2019}')))
         {
@@ -535,9 +532,55 @@ pub(super) fn wants_space(s: &Session, first: Option<char>) -> bool {
     } else {
         return false;
     }
-    let inside_word =
-        s.doc.para_at(&b).is_some_and(|p| shown_after(p, &p.deleted_ranges(), b.off, usize::MAX, 1).first().is_some_and(|c| c.is_alphanumeric()));
+    let inside_word = read_after(&s.doc, &b, None, 1).first().is_some_and(|c| c.is_alphanumeric());
     !inside_word
+}
+
+/// The paragraph after the one at `at` in the same container, if there is one.
+fn next_sibling(doc: &Document, at: &Pos) -> Option<Pos> {
+    let path = at.path.with_last(at.path.last().saturating_add(1));
+    match doc.block(at.story, &path) {
+        Some(Block::Para(_)) => Some(Pos { story: at.story, path, off: 0 }),
+        _ => None,
+    }
+}
+
+/// Up to `n` shown characters before `at`, nearest first ([`shown_before`]), continuing at the end
+/// of the previous paragraph of the container while that paragraph's mark is tracked-deleted
+/// (accepted, it joins this one). A surviving mark or the container's start ends the walk.
+fn read_before(doc: &Document, at: &Pos, n: usize) -> Vec<char> {
+    let mut at = at.clone();
+    let mut out = Vec::new();
+    while let Some(p) = doc.para_at(&at) {
+        out.extend(shown_before(p, &p.deleted_ranges(), at.off, n - out.len()));
+        if out.len() >= n || at.path.last() == 0 {
+            break;
+        }
+        let path = at.path.with_last(at.path.last() - 1);
+        match doc.block(at.story, &path) {
+            Some(Block::Para(q)) if q.mark.del.is_some() => at = Pos { story: at.story, off: q.text.len(), path },
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Up to `n` shown characters from `at` on ([`shown_after`]), continuing into the next paragraph
+/// of the container while the paragraph's mark is tracked-deleted. With `end` (the end of a
+/// replaced selection) nothing at or past it is read.
+fn read_after(doc: &Document, at: &Pos, end: Option<&Pos>, n: usize) -> Vec<char> {
+    let mut at = at.clone();
+    let mut out = Vec::new();
+    while let Some(p) = doc.para_at(&at) {
+        let limit = end.filter(|e| e.story == at.story && e.path == at.path).map_or(usize::MAX, |e| e.off);
+        out.extend(shown_after(p, &p.deleted_ranges(), at.off, limit, n - out.len()));
+        if out.len() >= n || limit != usize::MAX || p.mark.del.is_none() {
+            break;
+        }
+        let Some(next) = next_sibling(doc, &at) else { break };
+        at = next;
+    }
+    out
 }
 
 /// Is object `k` of `p` one a reader doesn't see: a field's start or end marker?

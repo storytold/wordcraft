@@ -5525,3 +5525,42 @@ fn a_caret_after_a_field_result_checks_what_follows_the_field() {
     run(&mut t, "edit.paste", json!({"html": "<p>two</p>"}));
     assert!(t.doc.plain_text(StoryRef::Body).contains("One. two x"), "{:?}", t.doc.plain_text(StoryRef::Body));
 }
+
+#[test]
+fn a_deleted_paragraph_mark_is_read_through_when_spacing_a_paste() {
+    // `One.` + deleted break + `X`: accepted it reads `One.X`, so the caret is inside a word.
+    let build = |deleted: bool| {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": "One.\nX"}));
+        if deleted {
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+            run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 4}, "focus": {"block": 1, "off": 0}}));
+            run(&mut s, "text.delete", json!({}));
+        }
+        run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 4}}));
+        s
+    };
+    let mut t = build(true);
+    assert!(t.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().mark.del.is_some());
+    run(&mut t, "edit.paste", json!({"text": "two"}));
+    run(&mut t, "review.acceptAll", json!({}));
+    assert_eq!(t.doc.plain_text(StoryRef::Body), "One.twoX");
+    // A surviving mark stops the read: the space is added.
+    let mut t = build(false);
+    run(&mut t, "edit.paste", json!({"text": "two"}));
+    assert_eq!(t.doc.plain_text(StoryRef::Body), "One. two\nX");
+}
+
+#[test]
+fn a_deleted_paragraph_mark_before_the_caret_is_read_through_when_spacing_a_paste() {
+    // `One.` + deleted break + empty paragraph: the caret reads as just after `One.`.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "One.\n"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 4}, "focus": {"block": 1, "off": 0}}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 1, "off": 0}}));
+    run(&mut s, "edit.paste", json!({"text": "two"}));
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "One. two");
+}
