@@ -439,21 +439,33 @@ fn directory_stamp(root: &Path, path: &Path, canonical_root: &Path) -> io::Resul
     Ok(DirectoryStamp::of(&meta))
 }
 
-fn listing_entry(item: fs::DirEntry) -> Option<Entry> {
+fn listing_entry(item: fs::DirEntry) -> io::Result<Option<Entry>> {
     let path = item.path();
-    let meta = plain_metadata(&path).ok()?;
-    let folder = meta.is_dir();
-    if !(folder || meta.is_file() && supported_document(&path)) {
-        return None;
-    }
-    let label = item.file_name().into_string().ok()?;
-    Some(Entry { path, label, folder })
+    let metadata = fs::symlink_metadata(&path);
+    entry_from_metadata(path, item.file_name(), metadata)
 }
 
-fn collect_entries<T>(items: &mut impl Iterator<Item = io::Result<T>>, mut classify: impl FnMut(T) -> Option<Entry>) -> io::Result<Vec<Entry>> {
+fn entry_from_metadata(path: PathBuf, label: std::ffi::OsString, metadata: io::Result<Metadata>) -> io::Result<Option<Entry>> {
+    let meta = match metadata {
+        Ok(meta) => meta,
+        // A file can disappear between enumeration and the metadata lookup.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let folder = meta.is_dir();
+    if is_link(&meta) || !(folder || meta.is_file() && supported_document(&path)) {
+        return Ok(None);
+    }
+    Ok(label.into_string().ok().map(|label| Entry { path, label, folder }))
+}
+
+fn collect_entries<T>(
+    items: &mut impl Iterator<Item = io::Result<T>>,
+    mut classify: impl FnMut(T) -> io::Result<Option<Entry>>,
+) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in items.take(MAX_SCANNED_PER_FOLDER) {
-        let Some(entry) = classify(item?) else { continue };
+        let Some(entry) = classify(item?)? else { continue };
         entries.push(entry);
         if entries.len() == MAX_ENTRIES_PER_FOLDER {
             break;
