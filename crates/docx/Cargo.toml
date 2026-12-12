@@ -15,13 +15,13 @@ wordcraft-doc = { workspace = true }
 craft-xml = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+log = { workspace = true }
 
 [dev-dependencies]
 wordcraft-doc = { workspace = true, features = ["test-support"] }
 wordcraft-geom = { workspace = true, features = ["image"] }
 base64 = { workspace = true }
 cfb = { workspace = true }
-log = { workspace = true }
 proptest = { workspace = true }
 image = { workspace = true }
 craft-zip = { workspace = true }

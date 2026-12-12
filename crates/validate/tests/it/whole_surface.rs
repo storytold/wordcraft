@@ -175,6 +175,9 @@ fn unowned_header(reached: bool) -> Doc {
     d.add_with_override("word/orphan.xml", CT_HEADER, format!(r#"<w:hdr {NS}><w:p><w:pPr><w:pStyle w:val="absent"/><w:numPr><w:numId w:val="9"/></w:numPr></w:pPr><w:r><w:footnoteReference w:id="9"/><w:commentReference w:id="9"/></w:r></w:p></w:hdr>"#));
     if reached {
         d.set_doc_rels(&rel("header", "orphan.xml"));
+    } else {
+        // Reachable from the package root, yet in no document owner's scope.
+        d.link_package("header", "word/orphan.xml");
     }
     d
 }

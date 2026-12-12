@@ -18,9 +18,11 @@ use super::{list_index, word};
 use crate::WordApp;
 use crate::dialogs::host::{Asks, Filed, WordForm};
 
+const DAY_FIRST_DATE: &str = "dd/MM/yyyy";
+
 /// Predefined Portuguese (Brazil) date and time format pictures.
 const PT_DATE_FORMATS: &[&str] = &[
-    "dd/MM/yyyy",
+    DAY_FIRST_DATE,
     "dddd, d 'de' MMMM 'de' yyyy",
     "d 'de' MMMM 'de' yyyy",
     "dd/MM/yy",
@@ -35,16 +37,22 @@ const PT_DATE_FORMATS: &[&str] = &[
     "HH:mm:ss",
 ];
 
+/// Offer the day-first numeric picture in the English picker as well.
+fn date_formats(language: &str) -> impl Iterator<Item = &'static str> + Clone + use<> {
+    let (pictures, extra) = if language == "pt-BR" { (PT_DATE_FORMATS, None) } else { (DATE_FORMATS, Some(DAY_FIRST_DATE)) };
+    let (default, other) = pictures.split_at(1);
+    default.iter().copied().chain(extra).chain(other.iter().copied())
+}
+
 /// What the Date and Time preview list shows at the instant `unix`: document values, not
 /// interface strings. The i18n audit recognizes these instead of treating month names, dates and
 /// times as labels.
 #[cfg(test)]
 pub(crate) fn date_time_previews_at(unix: u64) -> impl Iterator<Item = String> {
     let offset = wordcraft_engine::cmd::local_offset_secs(unix);
-    PT_DATE_FORMATS
-        .iter()
-        .chain(DATE_FORMATS.iter())
-        .flat_map(move |picture| ["pt-BR", "en-US"].map(|lang| wordcraft_engine::cmd::insert::format_date_at_in(picture, Some(lang), unix, offset)))
+    ["pt-BR", "en-US"].into_iter().flat_map(move |lang| {
+        date_formats(lang).map(move |picture| wordcraft_engine::cmd::insert::format_date_at_in(picture, Some(lang), unix, offset))
+    })
 }
 
 /// State of the Word-like Insert > Date & Time dialog.
@@ -68,13 +76,9 @@ impl DateTimeForm {
         } else {
             "en-US".to_string()
         };
-        let list = if language == "pt-BR" { PT_DATE_FORMATS } else { DATE_FORMATS };
-        let format = if list.contains(&app.ui.date_time_format.as_str()) { app.ui.date_time_format.clone() } else { list[0].to_string() };
+        let mut formats = date_formats(&language);
+        let format = formats.clone().find(|picture| *picture == app.ui.date_time_format).or_else(|| formats.next()).unwrap_or_default().to_string();
         Self { format, language, update: app.ui.date_time_update }
-    }
-    /// Pictures available in the chosen language.
-    fn formats(&self) -> &'static [&'static str] {
-        if self.language == "pt-BR" { PT_DATE_FORMATS } else { DATE_FORMATS }
     }
     /// Engine command parameters corresponding to the current controls.
     pub fn params(&self) -> Value {
@@ -95,13 +99,13 @@ impl WordForm for DateTimeForm {
         Row::new().show(ui, |ui, _| {
             Stack::new().show(ui, |ui, _| {
                 Text::new(word("Date formats:")).show(ui);
-                let formats = self.formats();
-                let samples: Vec<String> = formats.iter().map(|p| wordcraft_engine::cmd::insert::format_date_in(p, Some(&self.language))).collect();
-                let current = formats.iter().position(|p| *p == self.format);
+                let mut formats = date_formats(&self.language);
+                let samples: Vec<String> = formats.clone().map(|p| wordcraft_engine::cmd::insert::format_date_in(p, Some(&self.language))).collect();
+                let current = formats.clone().position(|p| p == self.format);
                 if let Some(at) = list_index(ui, &word("Date formats:"), &samples, current).selected
-                    && let Some(picture) = formats.get(at)
+                    && let Some(picture) = formats.nth(at)
                 {
-                    self.format = (*picture).to_string();
+                    self.format = picture.to_string();
                 }
             });
             Stack::new().show(ui, |ui, _| {
@@ -144,5 +148,29 @@ impl WordForm for DateTimeForm {
             app.ui.date_time_update = self.update;
             app.status(tl!("Default format saved."));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn date_time_offers_day_first_date_in_english_without_changing_the_default() {
+        let english: Vec<_> = date_formats("en-US").collect();
+        let portuguese: Vec<_> = date_formats("pt-BR").collect();
+        assert_eq!(english.first(), Some(&"M/d/yyyy"));
+        assert_eq!(portuguese.first(), Some(&"dd/MM/yyyy"));
+        assert_eq!(english.get(1), Some(&"dd/MM/yyyy"));
+        assert_eq!(&english[2..], &DATE_FORMATS[1..]);
+        assert_eq!(portuguese.iter().filter(|picture| **picture == "dd/MM/yyyy").count(), 1);
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        app.ui.date_time_language = "en-US".into();
+        assert_eq!(DateTimeForm::new(&app).format, "M/d/yyyy");
+
+        app.ui.date_time_format = "dd/MM/yyyy".into();
+        app.ui.date_time_update = true;
+        assert_eq!(DateTimeForm::new(&app).params(), json!({"format": "dd/MM/yyyy", "language": "en-US", "update": true}));
     }
 }

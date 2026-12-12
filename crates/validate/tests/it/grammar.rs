@@ -92,7 +92,7 @@ fn grammar_required_child_fires_as_warning_with_location_and_valid_twin_clean() 
     let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0].severity, Severity::Warning);
-    assert_eq!(hits[0].evidence, Evidence::Observed);
+    assert_eq!(hits[0].evidence, Evidence::MsDocumented);
     assert_eq!(hits[0].part.as_deref(), Some("word/document.xml"));
     assert!(hits[0].message.contains("w:tblPr") && hits[0].message.contains("at w:document/w:body[1]/w:tbl[1]"), "{:?}", hits[0]);
     d.set_document("<w:tbl><w:tblPr/><w:tblGrid/><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>");
@@ -319,7 +319,7 @@ fn grammar_order_fires_once_per_rpr_as_warning_and_ignores_ppr() {
     let hits = rule_findings(&report, "GRAMMAR-ORDER");
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0].severity, Severity::Warning);
-    assert_eq!(hits[0].evidence, Evidence::Observed);
+    assert_eq!(hits[0].evidence, Evidence::MsDocumented);
     assert!(hits[0].message.contains("w:rFonts") && hits[0].message.contains("w:rPr[1]/w:rFonts[1]"), "{:?}", hits[0]);
 
     // Multiple inversions in one w:rPr still fire only once, at the first inversion.
@@ -1224,7 +1224,7 @@ fn grammar_attlist_suppresses_absence_structural_and_numfmt_claims_while_entity_
         r#"<Relationship Id="rF" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>"#,
     );
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
     assert!(grammar_findings(&report).is_empty(), "{:?}", report.findings);
     assert!(
         report.coverage_notes.iter().any(|n| n == "DTD present in word/footer1.xml (with ATTLIST); grammar checks are incomplete here"),
@@ -1420,7 +1420,7 @@ fn ordinary_output_stays_byte_identical_on_astras_two_differential_packages() {
     assert_eq!(
         ord_findings_1,
         vec![
-            r#"{"rule":"XML-DOCTYPE","severity":"Error","evidence":"Observed","part":"word/document.xml","message":"word/document.xml contains a DOCTYPE declaration; see corpus/EVIDENCE.md for measured outcomes"}"#,
+            r#"{"rule":"XML-DOCTYPE","severity":"Error","evidence":"ByConstruction","part":"word/document.xml","message":"word/document.xml contains a DOCTYPE declaration; see corpus/EVIDENCE.md for measured outcomes"}"#,
             r#"{"rule":"XML-UNDECLARED-PREFIX","severity":"Corrupt","evidence":"ByConstruction","part":"word/document.xml","message":"the namespace prefix `lostprefix` used in word/document.xml is not declared"}"#,
         ]
     );
@@ -1460,9 +1460,9 @@ fn ordinary_output_stays_byte_identical_on_astras_two_differential_packages() {
     assert_eq!(
         ord_findings_2,
         vec![
-            r#"{"rule":"FLD-UNBALANCED","severity":"Error","evidence":"Observed","part":"word/footer1.xml","message":"word/footer1.xml has 1 w:fldChar end(s) with no open begin"}"#,
+            r#"{"rule":"FLD-UNBALANCED","severity":"Error","evidence":"ByConstruction","part":"word/footer1.xml","message":"word/footer1.xml has 1 w:fldChar end(s) with no open begin"}"#,
             r#"{"rule":"REL-REF-MISSING","severity":"Error","evidence":"Inferred","part":"word/footer1.xml","message":"the r:embed value rIdMissing in word/footer1.xml does not resolve to a relationship in that part's .rels"}"#,
-            r#"{"rule":"XML-DOCTYPE","severity":"Error","evidence":"Observed","part":"word/footer1.xml","message":"word/footer1.xml contains a DOCTYPE declaration; see corpus/EVIDENCE.md for measured outcomes"}"#,
+            r#"{"rule":"XML-DOCTYPE","severity":"Error","evidence":"ByConstruction","part":"word/footer1.xml","message":"word/footer1.xml contains a DOCTYPE declaration; see corpus/EVIDENCE.md for measured outcomes"}"#,
             r#"{"rule":"XML-UNDECLARED-PREFIX","severity":"Corrupt","evidence":"ByConstruction","part":"word/footer1.xml","message":"the namespace prefix `nope` used in word/footer1.xml is not declared"}"#,
         ]
     );

@@ -1310,7 +1310,8 @@ mod tests {
         let mut acc = Acc::default();
         frame.observe(child);
         judge_child(frame, child, "word/document.xml", || "w:document/w:body[1]/child[1]".to_string(), &mut acc);
-        acc.findings.iter().map(|f| f.rule.to_string()).collect()
+        let acc_report = acc.finish();
+        acc_report.findings.iter().map(|f| f.rule.to_string()).collect()
     }
 
     #[test]
@@ -1334,8 +1335,9 @@ mod tests {
             frame.observe("w:tblPr");
             judge_child(frame, "w:tblPr", "word/document.xml", || format!("w:document/w:body[1]/w:tbl[1]/w:tblPr[{i}]"), &mut acc);
         }
-        let hits: Vec<_> = acc.findings.iter().filter(|f| f.rule == "GRAMMAR-CHILD-TOO-MANY").collect();
-        assert_eq!(hits.len(), 1, "{:?}", acc.findings);
+        let acc_report = acc.finish();
+        let hits: Vec<_> = acc_report.findings.iter().filter(|f| f.rule == "GRAMMAR-CHILD-TOO-MANY").collect();
+        assert_eq!(hits.len(), 1, "{:?}", acc_report.findings);
         assert_eq!(hits[0].severity, Severity::Warning);
         assert!(hits[0].message.contains("w:tblPr[2]") && hits[0].message.contains("has at least 2 w:tblPr elements"), "{:?}", hits[0]);
         assert!(!hits[0].message.contains("has 2 w:tblPr"), "{:?}", hits[0]);
@@ -1348,8 +1350,9 @@ mod tests {
             frame_lb.observe("w:tblPr");
             judge_child(frame_lb, "w:tblPr", "word/document.xml", || format!("w:document/w:body[1]/w:tbl[1]/w:tblPr[>={i}]"), &mut acc_lb);
         }
-        let hits_lb: Vec<_> = acc_lb.findings.iter().filter(|f| f.rule == "GRAMMAR-CHILD-TOO-MANY").collect();
-        assert_eq!(hits_lb.len(), 1, "{:?}", acc_lb.findings);
+        let acc_lb_report = acc_lb.finish();
+        let hits_lb: Vec<_> = acc_lb_report.findings.iter().filter(|f| f.rule == "GRAMMAR-CHILD-TOO-MANY").collect();
+        assert_eq!(hits_lb.len(), 1, "{:?}", acc_lb_report.findings);
         assert!(hits_lb[0].message.contains("w:tblPr[>=2]") && hits_lb[0].message.contains("has at least 2 w:tblPr elements"), "{:?}", hits_lb[0]);
     }
 
@@ -1394,7 +1397,9 @@ mod tests {
             ),
             Some(NumFmtSkip::IdentityUnresolved)
         ));
-        assert!(acc.findings.is_empty(), "{:?}", acc.findings);
+        let acc_report = acc.finish();
+        assert!(acc_report.findings.is_empty(), "{:?}", acc_report.findings);
+        let mut acc = Acc::default();
         assert!(
             judge_num_fmt(
                 &GrammarAttrValue::Present("Decimal".to_string()),
@@ -1413,8 +1418,9 @@ mod tests {
             )
             .is_none()
         );
-        let hits: Vec<_> = acc.findings.iter().filter(|f| f.rule == "GRAMMAR-NUMFMT-VALUE").collect();
-        assert_eq!(hits.len(), 2, "{:?}", acc.findings);
+        let acc_report = acc.finish();
+        let hits: Vec<_> = acc_report.findings.iter().filter(|f| f.rule == "GRAMMAR-NUMFMT-VALUE").collect();
+        assert_eq!(hits.len(), 2, "{:?}", acc_report.findings);
         assert!(hits.iter().all(|f| f.severity == Severity::Warning));
     }
 
@@ -1429,8 +1435,9 @@ mod tests {
         judge_child(frame, "w:rFonts", "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:rFonts[1]".to_string(), &mut acc);
         frame.observe("w:b");
         judge_child(frame, "w:b", "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:b[1]".to_string(), &mut acc);
-        let hits: Vec<_> = acc.findings.iter().filter(|f| f.rule == "GRAMMAR-ORDER").collect();
-        assert_eq!(hits.len(), 1, "{:?}", acc.findings);
+        let acc_report = acc.finish();
+        let hits: Vec<_> = acc_report.findings.iter().filter(|f| f.rule == "GRAMMAR-ORDER").collect();
+        assert_eq!(hits.len(), 1, "{:?}", acc_report.findings);
         assert_eq!(hits[0].severity, Severity::Warning);
         assert!(hits[0].message.contains("w:rFonts") && hits[0].message.contains("w:rPr[1]/w:rFonts[1]"), "{:?}", hits[0]);
         let mut opened = select("w:rPr", Some("w:CT_R"), GrammarScope::Wml);
@@ -1440,7 +1447,8 @@ mod tests {
         judge_child(frame, "w:rFonts", "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:rFonts[1]".to_string(), &mut acc);
         frame.observe("w:sz");
         judge_child(frame, "w:sz", "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:sz[1]".to_string(), &mut acc);
-        assert!(acc.findings.is_empty(), "{:?}", acc.findings);
+        let acc_report = acc.finish();
+        assert!(acc_report.findings.is_empty(), "{:?}", acc_report.findings);
     }
 
     #[test]
@@ -1454,11 +1462,14 @@ mod tests {
         for _ in 0..3 {
             judge_child(&mut frame, "w:p", "word/document.xml", || "w:document/w:body[1]/w:sdtContent[1]/w:p[2]".to_string(), &mut acc);
         }
-        assert!(acc.findings.is_empty(), "{:?}", acc.findings);
+        let acc_report = acc.finish();
+        assert!(acc_report.findings.is_empty(), "{:?}", acc_report.findings);
+        let mut acc = Acc::default();
         judge_child(&mut frame, "w:sectPr", "word/document.xml", || "w:document/w:body[1]/w:sdtContent[1]/w:sectPr[1]".to_string(), &mut acc);
-        assert_eq!(acc.findings.len(), 1, "{:?}", acc.findings);
-        assert_eq!(acc.findings[0].rule, "GRAMMAR-CHILD-NOT-ALLOWED");
-        assert_eq!(acc.findings[0].severity, Severity::Warning);
+        let acc_report = acc.finish();
+        assert_eq!(acc_report.findings.len(), 1, "{:?}", acc_report.findings);
+        assert_eq!(acc_report.findings[0].rule, "GRAMMAR-CHILD-NOT-ALLOWED");
+        assert_eq!(acc_report.findings[0].severity, Severity::Warning);
     }
 
     #[test]
@@ -1618,19 +1629,35 @@ mod tests {
         static ANY_MODEL: TypeModel = TypeModel { key: "x:CT_Any", children: SHORTFALL_ANY_CHILDREN };
         let mut acc0 = Acc::default();
         close(&make_frame("x:any", &ANY_MODEL, &[]), "p.xml", || "x:any".to_string(), &mut acc0);
-        assert!(acc0.findings[0].message.contains("has no child elements; x:CT_Any requires at least 2"), "{:?}", acc0.findings);
+        let acc0_report = acc0.finish();
+        assert!(acc0_report.findings[0].message.contains("has no child elements; x:CT_Any requires at least 2"), "{:?}", acc0_report.findings);
         let mut acc1 = Acc::default();
         close(&make_frame("x:any", &ANY_MODEL, &["x:one"]), "p.xml", || "x:any".to_string(), &mut acc1);
-        assert!(acc1.findings[0].message.contains("has 1 child element (short by 1); x:CT_Any requires at least 2"), "{:?}", acc1.findings);
+        let acc1_report = acc1.finish();
+        assert!(
+            acc1_report.findings[0].message.contains("has 1 child element (short by 1); x:CT_Any requires at least 2"),
+            "{:?}",
+            acc1_report.findings
+        );
 
         // Named child: 0, 1, 2 of 3
         static NAMED_MODEL: TypeModel = TypeModel { key: "x:CT_Named", children: SHORTFALL_NAMED_CHILDREN };
         let mut acc_n1 = Acc::default();
         close(&make_frame("x:box", &NAMED_MODEL, &["x:item"]), "p.xml", || "x:box".to_string(), &mut acc_n1);
-        assert!(acc_n1.findings[0].message.contains("has 1 x:item element (short by 2); x:CT_Named requires at least 3"), "{:?}", acc_n1.findings);
+        let acc_n1_report = acc_n1.finish();
+        assert!(
+            acc_n1_report.findings[0].message.contains("has 1 x:item element (short by 2); x:CT_Named requires at least 3"),
+            "{:?}",
+            acc_n1_report.findings
+        );
         let mut acc_n2 = Acc::default();
         close(&make_frame("x:box", &NAMED_MODEL, &["x:item", "x:item"]), "p.xml", || "x:box".to_string(), &mut acc_n2);
-        assert!(acc_n2.findings[0].message.contains("has 2 x:item elements (short by 1); x:CT_Named requires at least 3"), "{:?}", acc_n2.findings);
+        let acc_n2_report = acc_n2.finish();
+        assert!(
+            acc_n2_report.findings[0].message.contains("has 2 x:item elements (short by 1); x:CT_Named requires at least 3"),
+            "{:?}",
+            acc_n2_report.findings
+        );
 
         // Choice group with Transitional widening: observed count reflects the Transitional union.
         let strict = TypeModel { key: "x:CT_ChoiceShort", children: SHORTFALL_STRICT_CHOICE };

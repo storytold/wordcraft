@@ -23,6 +23,7 @@ pub(crate) enum Pass {
 /// Walk state while paginating.
 pub(crate) struct Ctx<'a> {
     pub(crate) doc: &'a Document,
+    pub(crate) numbering: wordcraft_doc::numbering::NumberingIndex<'a>,
     pub(crate) cache: &'a mut LayoutCache,
     pub(crate) opts: &'a LayoutOptions,
     pub(crate) counters: Counters,
@@ -112,10 +113,19 @@ struct ParaEnvInput<'a> {
     label: Option<(String, Level)>,
     table: Option<&'a para::CellText>,
     exclusions: &'a [para::Exclusion],
+    space_before: f32,
     eq_number: u32,
     typing_word: Option<(usize, usize)>,
     fitted: &'a [(usize, f32)],
     joined: bool,
+}
+
+/// The flow's wrap context for a paragraph's layout, as its cache key needs it: the areas text
+/// flows around (relative to its first line) and the space before it the flow laid out, which
+/// reaches up to them (see [`para::ParaEnv::space_before`]).
+struct WrapAreas<'a> {
+    exclusions: &'a [para::Exclusion],
+    space_before: f32,
 }
 
 /// A header or footer (`story`) laid out for page `number` of a section (`sect`, `mirror`): its
@@ -126,8 +136,8 @@ struct ParaEnvInput<'a> {
 pub(crate) struct Pin {
     pub(crate) story: StoryRef,
     pub(crate) sect: SectionProps,
-    /// Rendered header Margin boundary; absent in footers and height probes.
-    pub(crate) margin_top: Option<f32>,
+    /// Rendered body top and bottom for header Margin anchors; absent in footers and height probes.
+    pub(crate) margin_area: Option<(f32, f32)>,
     pub(crate) number: u32,
     pub(crate) mirror: bool,
     pub(crate) behind: Vec<Placed>,
@@ -152,7 +162,7 @@ pub(crate) fn with_pin<T>(
     id: u32,
     sect: &SectionProps,
     number: u32,
-    margin_top: Option<f32>,
+    margin_area: Option<(f32, f32)>,
     f: impl FnOnce(&mut Ctx) -> T,
 ) -> (T, Vec<Placed>, Vec<Placed>) {
     let tables = ctx.doc.parts.get(&id).is_some_and(|p| p.blocks.iter().any(|b| matches!(**b, Block::Table(_))));
@@ -162,7 +172,7 @@ pub(crate) fn with_pin<T>(
     let pin = Pin {
         story: StoryRef::Part(id),
         sect: sect.clone(),
-        margin_top,
+        margin_area,
         number,
         mirror: ctx.mirror,
         behind: Vec::new(),
@@ -211,11 +221,11 @@ pub(crate) fn picture_outline(
 }
 
 impl Ctx<'_> {
-    /// The outline Tight and Through wrapping follow around `o` (see [`contour::wrap_outline`]);
-    /// pictures' are worked out once per picture and crop.
-    pub(crate) fn wrap_outline(&mut self, o: &InlineObject) -> Option<Arc<Vec<(f32, f32)>>> {
+    /// The outline Tight and Through wrapping follow around `o` drawn in a frame of `size` (see
+    /// [`contour::wrap_outline`]); pictures' are worked out once per picture and crop.
+    pub(crate) fn wrap_outline(&mut self, o: &InlineObject, size: (f32, f32)) -> Option<Arc<Vec<(f32, f32)>>> {
         let (doc, cache, alphas) = (self.doc, &mut *self.cache, &mut self.alphas);
-        contour::wrap_outline(o, |media, crop| {
+        contour::wrap_outline(o, size, |media, crop| {
             let bytes = doc.media.get(media)?;
             let key = (media.to_string(), Arc::as_ptr(bytes) as usize, bytes.len(), crop.map(f32::to_bits));
             picture_outline(&mut cache.outlines, alphas, key, bytes, crop)
@@ -251,6 +261,7 @@ impl Ctx<'_> {
             typing_word: None,
             numeral: self.opts.numeral,
             exclusions: &[],
+            space_before: 0.0,
             eq_number: 0,
             read_line_spacing: None,
             grid: para::Grid::default(),
@@ -289,25 +300,27 @@ impl Ctx<'_> {
             .numbering
             .or_else(|| self.doc.styles.resolve_para(&p.props).numbering)
             .filter(|n| n.num != 0)
-            .is_some_and(|n| self.doc.numbering.shows_label(n.num, n.level))
+            .is_some_and(|n| self.numbering.shows_label(n.num, n.level))
     }
     pub(crate) fn next_label(&mut self, p: &Paragraph) -> Option<(String, Level)> {
         let n = p.props.numbering.or_else(|| self.doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0)?;
-        self.counters.next_label(&self.doc.numbering, n.num, n.level)
+        self.counters.next_label_indexed(&self.numbering, n.num, n.level)
     }
 
     /// Lay out `p` with its already counted `label`, so laying a paragraph out again (around
     /// floating objects, or after it moved) doesn't advance the list counters twice.
+    /// `space_before` is the space before `p` that the flow laid out above it ([`para::ParaEnv`]).
     pub(crate) fn para_labelled(
         &mut self,
         p: &Paragraph,
         width: f32,
         table: Option<&para::CellText>,
         exclusions: &[para::Exclusion],
+        space_before: f32,
         label: Option<(String, Level)>,
     ) -> Arc<ParaLayout> {
         let fitted = self.fitted_boxes(p);
-        let (key, eq_number) = self.para_key(p, width, table, exclusions, label.as_ref(), &fitted);
+        let (key, eq_number) = self.para_key(p, width, table, WrapAreas { exclusions, space_before }, label.as_ref(), &fitted);
         self.cache.used.insert(key.clone());
         if let Some(pl) = self.cache.paras.get(&key) {
             self.cache.hits += 1;
@@ -322,6 +335,7 @@ impl Ctx<'_> {
                 label,
                 table,
                 exclusions,
+                space_before,
                 eq_number,
                 typing_word: typing,
                 fitted: &fitted,
@@ -346,7 +360,7 @@ impl Ctx<'_> {
             return None;
         }
         let kept = (self.eq_count, self.uses_totals);
-        let (key, eq_number) = self.para_key(p, width, None, &[], label.as_ref(), &[]);
+        let (key, eq_number) = self.para_key(p, width, None, WrapAreas { exclusions: &[], space_before: 0.0 }, label.as_ref(), &[]);
         (self.eq_count, self.uses_totals) = kept;
         if key.typing.is_some() {
             return None;
@@ -364,6 +378,7 @@ impl Ctx<'_> {
                 label,
                 table: None,
                 exclusions: &[],
+                space_before: 0.0,
                 eq_number,
                 typing_word: None,
                 fitted: &[],
@@ -386,7 +401,7 @@ impl Ctx<'_> {
         measure: impl FnOnce(&ParaLayout) -> (f32, f32),
     ) -> (f32, f32) {
         let fitted = self.fitted_boxes(p);
-        let (key, eq_number) = self.para_key(p, width, table, &[], label.as_ref(), &fitted);
+        let (key, eq_number) = self.para_key(p, width, table, WrapAreas { exclusions: &[], space_before: 0.0 }, label.as_ref(), &fitted);
         self.cache.used.insert(key.clone());
         if let Some(m) = self.cache.measures.get(&key) {
             self.cache.hits += 1;
@@ -401,6 +416,7 @@ impl Ctx<'_> {
                 label,
                 table,
                 exclusions: &[],
+                space_before: 0.0,
                 eq_number,
                 typing_word: typing,
                 fitted: &fitted,
@@ -454,10 +470,11 @@ impl Ctx<'_> {
         p: &Paragraph,
         width: f32,
         table: Option<&para::CellText>,
-        exclusions: &[para::Exclusion],
+        wrap: WrapAreas<'_>,
         label: Option<&(String, Level)>,
         fitted: &[(usize, f32)],
     ) -> (Key, u32) {
+        let WrapAreas { exclusions, space_before } = wrap;
         let page = if has_page_fields(p) { Some(self.fields.page_key()) } else { None };
         if self.track_totals && !self.uses_totals && has_total_fields(p) {
             self.uses_totals = true;
@@ -482,12 +499,14 @@ impl Ctx<'_> {
             table: table.map(|t| self.table_key(t)).unwrap_or(0),
             notes: if p.objects.iter().any(|o| matches!(o, InlineObject::NoteRef { .. })) { self.notes_hash } else { 0 },
             excl: if exclusions.is_empty() { 0 } else { hash_of(&format!("{exclusions:?}")) },
+            space_before: space_before.to_bits(),
             eq: if eq_here > 0 { eq_number } else { 0 },
             read_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing.map(f32::to_bits) } else { None },
             grid: self.grid.key(),
             fit: self.boxes.inside(),
             fitted: if fitted.is_empty() { 0 } else { hash_of(&format!("{fitted:?}")) },
             hide_deleted: self.hide_deleted,
+            section_end: p.section.is_some(),
             sref: if self.fields.styleref.is_some() && styleref::has_styleref(p) { self.fields.styleref_key(p) } else { 0 },
             typing: self.opts.typing_word.filter(|t| t.rev == p.rev).map(|t| (t.start, t.end)),
             joined: self.joined.filter(|j| j.rev == p.rev).map(Joining::key),
@@ -511,7 +530,7 @@ impl Ctx<'_> {
     }
 
     fn para_env<'b>(&'b self, input: ParaEnvInput<'b>) -> para::ParaEnv<'b> {
-        let ParaEnvInput { width, label, table, exclusions, eq_number, typing_word, fitted, joined } = input;
+        let ParaEnvInput { width, label, table, exclusions, space_before, eq_number, typing_word, fitted, joined } = input;
         para::ParaEnv {
             doc: self.doc,
             width,
@@ -525,6 +544,7 @@ impl Ctx<'_> {
             typing_word,
             numeral: self.opts.numeral,
             exclusions,
+            space_before,
             eq_number,
             read_line_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing } else { None },
             grid: self.grid,
@@ -587,6 +607,7 @@ mod tests {
         let mut cache = LayoutCache::new();
         let mut ctx = Ctx {
             doc: &doc,
+            numbering: wordcraft_doc::numbering::NumberingIndex::new(&doc.numbering),
             cache: &mut cache,
             opts: &opts,
             counters: Default::default(),
