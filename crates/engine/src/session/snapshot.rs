@@ -93,6 +93,7 @@ impl Session {
             dirty,
             clipboard: _,
             clipboard_styles: _,
+            clipboard_numbering: _,
             // Like the clipboard: what the next paste can make a move of.
             pending_move: _,
             clipboard_text: _,
@@ -126,6 +127,7 @@ impl Session {
             rev: _,
             protect_facts: _,
             format_state: _,
+            style_counts: _,
             cache: _,
             layout: _,
             // The word being typed, like `column`: valid only while `sel` is where typing left it.
@@ -318,6 +320,10 @@ impl Session {
         let format_state = self.format_state.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
         if format_state.as_ref().is_some_and(|c| c.rev() != rev) {
             *format_state = None;
+        }
+        let style_counts = self.style_counts.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if style_counts.as_ref().is_some_and(|((_, r), _)| *r != rev) {
+            *style_counts = None;
         }
     }
 

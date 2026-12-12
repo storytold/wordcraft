@@ -8,14 +8,17 @@
 //! program's HTML or RTF; Merge Formatting keeps only its emphasis (#687).
 //! Plain text has no formatting to keep, so Paste inserts it as Keep Text Only does.
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
+use wordcraft_doc::numbering::{AbstractNum, Num};
 use wordcraft_doc::para::OBJ;
+use wordcraft_doc::props::{NumRef, ParaProps};
 use wordcraft_doc::resolve::ResolvedChar;
 use wordcraft_doc::styles::{StyleKind, StyleSheet};
-use wordcraft_doc::{Block, CharProps, Document, InlineObject, Paragraph};
+use wordcraft_doc::{Block, CharProps, Document, InlineObject, Numbering, Paragraph};
 
 use super::{delete_selection, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -177,7 +180,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             format!("the clipboard has no {fmt} content (available: {})", ids.join(", "))
         }));
     };
-    let frag = match fmt {
+    let mut frag = match fmt {
         "text" => {
             super::paste_text(s, &src.replace("\r\n", "\r").replace('\n', "\r"))?;
             let mut r = sel_result(s)?;
@@ -193,6 +196,16 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         "html" => adopt(s, import_html(&src).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?),
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
+    // Our own clipboard fragment carries style/list *ids* but not their definitions. `copy`
+    // snapshots those definitions onto the session at copy time; after a switch to another
+    // document the destination may not know them. Import what the fragment uses and remap its
+    // numbering exactly as the `html`/`rtf` and regular paste paths already do. A no-op when
+    // the clipboard definitions are the destination's own (same-document paste).
+    if fmt == "formatted" {
+        let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
+        let numbering = s.clipboard_numbering.as_ref().unwrap_or(&s.doc.numbering).clone();
+        adopt_fragment_styles(s, &mut frag, &styles, &numbering);
+    }
     insert(s, frag)?;
     let mut r = sel_result(s)?;
     r["pastedAs"] = json!(fmt);
@@ -334,38 +347,293 @@ impl Pasted {
 /// that knows another program owns the clipboard passes `privateClipboard: false`, which keeps
 /// the fragment out even when the text matches.
 pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
-    let (pasted, _) = clipboard_content(s, v)?;
-    // Formatting Backspace carried over is for typing, not for what is pasted (#6518). An empty
-    // clipboard pastes nothing, so it stays.
-    s.forget_carried();
+    let (pasted, _, _) = paste_content_with_styles(s, v)?;
     Ok(pasted)
 }
 
-fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>), CmdError> {
+/// [`paste_content`] with the source document's styles and list definitions at Copy time. The
+/// actual inserting commands use these to import styles the destination lacks and to remap their
+/// numbering references; callers that only ask what Paste would insert can keep using
+/// `paste_content`.
+pub(crate) fn paste_content_with_styles(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>, Arc<Numbering>), CmdError> {
+    let (pasted, styles, numbering) = clipboard_content(s, v)?;
+    // Formatting Backspace carried over is for typing, not for what is pasted (#6518). An empty
+    // clipboard pastes nothing, so it stays.
+    s.forget_carried();
+    Ok((pasted, styles, numbering))
+}
+
+/// A WordCraft-to-WordCraft paste carries style *ids* in its fragment but not the definitions.
+/// When the destination is another document it may not know them: `insert_fragment()` then
+/// resolves them to Normal and even loses the heading structure. Import the definitions the
+/// pasted blocks actually use, together with their style chains, before insertion. Numbering
+/// definitions referenced by those styles (or directly by the fragment) are imported with fresh
+/// ids and every reference is remapped, so a source list `1` cannot silently become an unrelated
+/// destination list `1`. Existing definitions in the destination win, so pasting inside the
+/// copied document is unchanged.
+pub(crate) fn adopt_fragment_styles(s: &mut Session, frag: &mut Fragment, source_styles: &Arc<StyleSheet>, source_numbering: &Arc<Numbering>) {
+    if Arc::ptr_eq(source_styles, &s.doc.styles) && Arc::ptr_eq(source_numbering, &s.doc.numbering) {
+        return;
+    }
+    let mut used = Vec::new();
+    let mut has_numbers = false;
+    for b in &mut frag.blocks {
+        scan_para_styles(b, &mut used, &mut has_numbers);
+        collect_table_styles(b, &mut used);
+    }
+    for part in frag.parts.values_mut() {
+        for b in &mut part.blocks {
+            let b = Arc::make_mut(b);
+            scan_para_styles(b, &mut used, &mut has_numbers);
+            collect_table_styles(b, &mut used);
+        }
+    }
+    // A list label can take its colour/font from a character style on a numbering level. That
+    // reference is not on any run, so a run-only scan would import the list definition but leave
+    // the label style behind (#10122 review).
+    if !Arc::ptr_eq(source_numbering, &s.doc.numbering) {
+        collect_numbering_char_styles(source_numbering, &mut used);
+    }
+    let missing = used.iter().any(|id| s.doc.styles.get(id).is_none() && source_styles.get(id).is_some());
+    if !missing && !has_numbers {
+        return;
+    }
+    let num_map = import_numbering(s, source_numbering);
+    if !num_map.is_empty() {
+        for b in &mut frag.blocks {
+            each_para(b, 0, &mut |p| remap_para_props(&mut p.props, &num_map));
+        }
+        for part in frag.parts.values_mut() {
+            for b in &mut part.blocks {
+                each_para(Arc::make_mut(b), 0, &mut |p| remap_para_props(&mut p.props, &num_map));
+            }
+        }
+    }
+    if missing {
+        let mut visited = HashSet::new();
+        for id in used {
+            import_style_chain(s, source_styles, &id, &num_map, &mut visited);
+        }
+    }
+}
+
+fn scan_para_styles(b: &mut wordcraft_doc::Block, used: &mut Vec<String>, has_numbers: &mut bool) {
+    each_para(b, 0, &mut |p| {
+        push_style(used, p.props.style.as_deref());
+        push_style(used, p.mark.style.as_deref());
+        for r in &p.runs {
+            push_style(used, r.props.style.as_deref());
+        }
+        *has_numbers |= para_has_number(p);
+    });
+}
+
+/// Character styles referenced by list levels, both abstract definitions and per-list overrides.
+fn collect_numbering_char_styles(numbering: &Numbering, used: &mut Vec<String>) {
+    for a in &numbering.abstracts {
+        for level in &a.levels {
+            push_style(used, level.chr.style.as_deref());
+        }
+    }
+    for n in &numbering.nums {
+        for (_, level) in &n.level_overrides {
+            push_style(used, level.chr.style.as_deref());
+        }
+    }
+}
+
+fn para_has_number(p: &Paragraph) -> bool {
+    let numbered = |n: Option<NumRef>| n.is_some_and(|n| n.num != 0);
+    numbered(p.props.numbering) || p.props.fmt_change.as_ref().is_some_and(|c| numbered(c.old.numbering))
+}
+
+fn remap_num(n: &mut Option<NumRef>, map: &BTreeMap<u32, u32>) {
+    if let Some(n) = n.as_mut()
+        && n.num != 0
+    {
+        n.num = map.get(&n.num).copied().unwrap_or(0);
+    }
+}
+
+fn remap_para_props(p: &mut ParaProps, map: &BTreeMap<u32, u32>) {
+    remap_num(&mut p.numbering, map);
+    if let Some(c) = &mut p.fmt_change {
+        remap_num(&mut c.old.numbering, map);
+    }
+}
+
+/// Copy the source list definitions into the destination, reusing definitions that are already
+/// there, and return the old→new map. An empty map means the two sides already share the same
+/// numbering. Arc identity is not a reliable same-document test: an unrelated edit calls
+/// `Arc::make_mut` and separates a snapshot from the live document even though the pasted list
+/// definition is still present and unchanged. Compare definitions (ignoring ids) instead, so a
+/// same-document paste keeps its list and only genuinely conflicting cross-document definitions
+/// get fresh ids.
+fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u32> {
+    if Arc::ptr_eq(source, &s.doc.numbering) {
+        return BTreeMap::new();
+    }
+    // Snapshot before the loop: an abstract pushed for an earlier source list must not be
+    // matched by a later equal-definition source abstract. Counters are keyed by abstract id,
+    // so folding two distinct source abstracts onto one destination abstract makes their
+    // rendered lists share a counter (#10122 review).
+    let existing_abstracts: Vec<AbstractNum> = s.doc.numbering.abstracts.iter().cloned().collect();
+    let mut reused_dest_abs_ids = HashSet::new();
+    let mut abstracts = BTreeMap::new();
+    for a in &source.abstracts {
+        let probe = AbstractNum { id: 0, ..a.clone() };
+        let reused = existing_abstracts.iter().find(|d| {
+            !reused_dest_abs_ids.contains(&d.id) && {
+                let mut d = (*d).clone();
+                d.id = 0;
+                d == probe
+            }
+        });
+        if let Some(existing) = reused {
+            reused_dest_abs_ids.insert(existing.id);
+            abstracts.insert(a.id, existing.id);
+            continue;
+        }
+        // Allocate against the live destination: each abstract pushed above is already in it.
+        // Saturating at max+1 would reuse an existing u32::MAX id and shadow its definition.
+        let id = wordcraft_doc::free_id(
+            s.doc.numbering.abstracts.iter().map(|a| a.id).max(),
+            s.doc.numbering.abstracts.iter().map(|a| a.id),
+            0,
+        ).unwrap_or(a.id);
+        abstracts.insert(a.id, id);
+        Arc::make_mut(&mut s.doc.numbering).abstracts.push(AbstractNum { id, ..a.clone() });
+    }
+    // Deduplicate only against the destination definitions that existed *before* this loop.
+    // A `Num` pushed on an earlier iteration is a distinct source list (e.g. one restarted via
+    // `Numbering::restart`), and a later source `Num` with the same definition must keep its own
+    // id instead of being folded onto it. Comparing against the live `s.doc.numbering.nums`
+    // would also match our own just-pushed entry and collapse both onto one counter key.
+    let existing_nums: Vec<Num> = s.doc.numbering.nums.iter().cloned().collect();
+    // One destination Num may be reused by at most one source Num. Distinct source lists
+    // with equal definitions (a restarted list, for example) need distinct counter keys;
+    // otherwise a later pasted list continues the first one's numbering.
+    let mut reused_dest_ids = HashSet::new();
+    let mut nums = BTreeMap::new();
+    for n in &source.nums {
+        let abstract_id = abstracts.get(&n.abstract_id).copied().unwrap_or(n.abstract_id);
+        let probe = Num { id: 0, abstract_id, ..n.clone() };
+        let reused = existing_nums.iter().find(|d| {
+            !reused_dest_ids.contains(&d.id) && {
+                let mut d = (*d).clone();
+                d.id = 0;
+                d == probe
+            }
+        });
+        if let Some(existing) = reused {
+            reused_dest_ids.insert(existing.id);
+            nums.insert(n.id, existing.id);
+            continue;
+        }
+        // Same allocation rule as `Numbering::free_num_id`: num 0 means "no list".
+        let id = wordcraft_doc::free_id(
+            s.doc.numbering.nums.iter().map(|n| n.id).max(),
+            s.doc.numbering.nums.iter().map(|n| n.id),
+            1,
+        ).unwrap_or(n.id);
+        nums.insert(n.id, id);
+        Arc::make_mut(&mut s.doc.numbering).nums.push(Num { id, abstract_id, ..n.clone() });
+    }
+    nums
+}
+
+fn push_style(out: &mut Vec<String>, id: Option<&str>) {
+    if let Some(id) = id
+        && !id.is_empty()
+    {
+        out.push(id.to_string());
+    }
+}
+
+fn collect_table_styles(b: &Block, out: &mut Vec<String>) {
+    if let Block::Table(t) = b {
+        push_style(out, t.props.style.as_deref());
+        for row in &t.rows {
+            for cell in &row.cells {
+                for cb in &cell.blocks {
+                    collect_table_styles(cb, out);
+                }
+            }
+        }
+    }
+}
+
+fn import_style_chain(s: &mut Session, source: &StyleSheet, id: &str, num_map: &BTreeMap<u32, u32>, visited: &mut HashSet<String>) {
+    // Import dependencies iteratively: a long acyclic `next`/`based_on`/`linked` chain is
+    // common in copied stylesheets, and recursive descent can exhaust the thread stack. The
+    // two-phase stack preserves the original dependency-first insertion order.
+    let mut queued: HashSet<String> = HashSet::new();
+    let mut stack: Vec<(String, bool)> = vec![(id.to_string(), false)];
+    while let Some((current, deps_done)) = stack.pop() {
+        if deps_done {
+            if s.doc.styles.get(&current).is_some() {
+                continue;
+            }
+            let Some(mut st) = source.get(&current).cloned() else { continue };
+            remap_para_props(&mut st.para, num_map);
+            if let Some(c) = &mut st.para_change {
+                remap_para_props(&mut c.old, num_map);
+            }
+            Arc::make_mut(&mut s.doc.styles).upsert(st);
+            visited.insert(current);
+            continue;
+        }
+        if visited.contains(&current) || !queued.insert(current.clone()) || s.doc.styles.get(&current).is_some() {
+            continue;
+        }
+        let Some(st) = source.get(&current).cloned() else { continue };
+        stack.push((current, true));
+        for dep in [st.linked.as_deref(), st.next.as_deref(), st.based_on.as_deref()]
+            .into_iter()
+            .flatten()
+            .rev()
+        {
+            stack.push((dep.to_string(), false));
+        }
+    }
+}
+
+fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>, Arc<Numbering>), CmdError> {
     if matches_session_clipboard(s, v)
         && let Some(f) = &s.clipboard
     {
         let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
-        return Ok((Pasted::Fragment(f.clone()), styles));
+        let numbering = s.clipboard_numbering.as_ref().unwrap_or(&s.doc.numbering).clone();
+        return Ok((Pasted::Fragment(f.clone()), styles, numbering));
     }
     if let Some(doc) = rich_document(v) {
-        let styles = doc.styles.clone();
-        return Ok((Pasted::Fragment(adopt(s, doc)), styles));
+        // `adopt` already imports the source definitions into the destination and remaps the
+        // fragment's style/list ids. Returning the *original* definitions here makes the caller
+        // adopt them a second time: a list that became 2 gets remapped 1→3 and loses its number.
+        // Hand back the destination-aligned definitions so the second adoption is a no-op for
+        // rich input; native clipboard fragments still carry their original definitions.
+        let fragment = adopt(s, doc);
+        let styles = s.doc.styles.clone();
+        let numbering = s.doc.numbering.clone();
+        return Ok((Pasted::Fragment(fragment), styles, numbering));
     }
     let text = p::str(v, "text").map(|t| t.replace("\r\n", "\n"));
     match text {
-        Some(t) if !t.is_empty() => Ok((Pasted::Text(t), s.doc.styles.clone())),
+        Some(t) if !t.is_empty() => Ok((Pasted::Text(t), s.doc.styles.clone(), s.doc.numbering.clone())),
         _ => Err(CmdError::ClipboardEmpty),
     }
 }
 
 /// [`paste_content`] as a fragment. Text becomes paragraphs with no formatting of their own.
 pub fn paste_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> {
-    Ok(paste_content(s, v)?.into_fragment())
+    let (pasted, styles, numbering) = paste_content_with_styles(s, v)?;
+    let mut frag = pasted.into_fragment();
+    adopt_fragment_styles(s, &mut frag, &styles, &numbering);
+    Ok(frag)
 }
 
 pub(super) fn merge_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> {
-    let (pasted, source_styles) = clipboard_content(s, v)?;
+    let (pasted, source_styles, _) = clipboard_content(s, v)?;
     s.forget_carried();
     let mut fragment = pasted.into_fragment();
     merge_formatting_from(s, &mut fragment, &source_styles);
@@ -534,7 +802,7 @@ pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError>
         }
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
-    let end = s.doc.insert_fragment(&at, &frag)?;
+    let (end, structural_breaks) = s.doc.insert_fragment_with_breaks(&at, &frag)?;
     // The first of several pasted paragraphs brings its paragraph mark and formatting.
     if frag.blocks.len() > 1
         && let Some(Block::Para(first)) = frag.blocks.first()
@@ -552,12 +820,15 @@ pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError>
         crate::cmd::fmt_revisions::record_para_props(s, at.story, &at.path, &before)?;
     }
     // The paragraph marks the paste added are inserted too, so rejecting it joins the
-    // paragraphs again. The last paragraph ends with the original mark and keeps it.
+    // paragraphs again. Structural heading pastes report the exact new-break bounds: at a
+    // paragraph boundary those differ from the caret-to-end range (and at the end the caret
+    // still points at the original paragraph).
     if let Some(r) = rid
         && at.story == end.story
         && at.path.parent() == end.path.parent()
     {
-        for i in at.path.last()..end.path.last() {
+        let (from, to) = structural_breaks.unwrap_or((at.path.last(), end.path.last()));
+        for i in from..to {
             if let Ok(p) = s.doc.para_mut(at.story, &at.path.with_last(i)) {
                 p.mark.ins = Some(r);
                 p.mark.del = None;
@@ -627,4 +898,189 @@ fn adopt(s: &mut Session, src: Document) -> Fragment {
     }
     unlink_sections(&mut frag.blocks);
     frag
+}
+
+#[cfg(test)]
+mod numbering_tests {
+    use super::*;
+
+    #[test]
+    fn same_document_list_is_reused_after_an_unrelated_arc_make_mut() {
+        let mut doc = Document::from_text("One");
+        Arc::make_mut(&mut doc.numbering).abstracts.push(AbstractNum { id: 1, ..Default::default() });
+        Arc::make_mut(&mut doc.numbering).nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
+        let source = doc.numbering.clone();
+        let mut s = Session::new(doc);
+
+        // An unrelated edit separates the snapshot from the live document; the pasted list
+        // definition itself is unchanged and must keep its id instead of getting a new one.
+        Arc::make_mut(&mut s.doc.numbering).nums.push(Num { id: 9, abstract_id: 1, ..Default::default() });
+        let map = import_numbering(&mut s, &source);
+        assert_eq!(map.get(&1).copied(), Some(1), "the original list id is reused");
+        assert_eq!(s.doc.numbering.nums.len(), 2, "no duplicate list was imported");
+    }
+
+    #[test]
+    fn equal_definition_source_lists_keep_distinct_ids_after_import() {
+        // Two source lists with the same definition (e.g. a list restarted via
+        // `Numbering::restart`) must keep distinct ids after import. The old loop deduped
+        // against `nums` it had just pushed, folding both onto one counter key.
+        let mut source_doc = Document::from_text("Body");
+        Arc::make_mut(&mut source_doc.numbering).abstracts.push(AbstractNum { id: 1, ..Default::default() });
+        {
+            let nums = &mut Arc::make_mut(&mut source_doc.numbering).nums;
+            nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
+            nums.push(Num { id: 2, abstract_id: 1, ..Default::default() });
+        }
+        let source = source_doc.numbering.clone();
+        let mut s = Session::new(Document::from_text("Destination"));
+
+        let map = import_numbering(&mut s, &source);
+
+        let first = map.get(&1).copied().expect("source list 1 imported");
+        let second = map.get(&2).copied().expect("source list 2 imported");
+        assert_ne!(first, second, "equal-definition source lists must not collapse onto one Num id");
+        assert_eq!(s.doc.numbering.nums.iter().filter(|n| n.id == first).count(), 1);
+        assert_eq!(s.doc.numbering.nums.iter().filter(|n| n.id == second).count(), 1);
+    }
+
+    #[test]
+    fn equal_definition_sources_do_not_share_a_matching_destination_num() {
+        // Two distinct source list instances must stay distinct even when the destination
+        // already contains a Num with the same definition. Reusing that one destination id
+        // for both sources makes a restarted second list continue the first list's counter.
+        let mut source_doc = Document::from_text("Body");
+        Arc::make_mut(&mut source_doc.numbering).abstracts.push(AbstractNum { id: 1, ..Default::default() });
+        {
+            let nums = &mut Arc::make_mut(&mut source_doc.numbering).nums;
+            nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
+            nums.push(Num { id: 2, abstract_id: 1, ..Default::default() });
+        }
+        let source = source_doc.numbering.clone();
+        let mut s = Session::new(Document::from_text("Destination"));
+        Arc::make_mut(&mut s.doc.numbering).abstracts.push(AbstractNum { id: 1, ..Default::default() });
+        Arc::make_mut(&mut s.doc.numbering).nums.push(Num { id: 7, abstract_id: 1, ..Default::default() });
+
+        let map = import_numbering(&mut s, &source);
+        let first = map.get(&1).copied().expect("source list 1 imported");
+        let second = map.get(&2).copied().expect("source list 2 imported");
+        assert_ne!(first, second, "equal-definition source lists must not share one destination Num id");
+        assert!(first == 7 || second == 7, "the matching destination Num should still be reused once");
+        assert_eq!(s.doc.numbering.nums.len(), 2, "only one additional Num should be imported");
+    }
+
+    #[test]
+    fn equal_definition_abstracts_keep_independent_rendered_counters() {
+        // Counters are keyed by abstract id, so keeping Num ids distinct is not enough: two
+        // source abstracts with identical definitions must also map to distinct destination
+        // abstracts, or the second pasted list continues the first one's numbering.
+        let mut source_numbering = Numbering::default();
+        source_numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        source_numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let source = Arc::new(source_numbering);
+        let mut destination_numbering = Numbering::default();
+        destination_numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let mut s = Session::new(Document::from_text("Destination"));
+        s.doc.numbering = destination_numbering.into();
+
+        let map = import_numbering(&mut s, &source);
+        let first = map.get(&1).copied().expect("source list 1 imported");
+        let second = map.get(&2).copied().expect("source list 2 imported");
+        let numbering = &s.doc.numbering;
+        let a1 = numbering.num(first).expect("first list has an abstract").abstract_id;
+        let a2 = numbering.num(second).expect("second list has an abstract").abstract_id;
+        assert_ne!(a1, a2, "equal-definition source abstracts must not share one counter key");
+
+        let mut counters = wordcraft_doc::numbering::Counters::default();
+        let first_labels: Vec<String> = (0..3)
+            .map(|_| counters.next_label(numbering, first, 0).expect("label").0)
+            .collect();
+        let second_label = counters.next_label(numbering, second, 0).expect("label").0;
+        assert_eq!(first_labels, ["1.", "2.", "3."]);
+        assert_eq!(second_label, "1.", "the second list restarts at 1, not 4");
+    }
+
+    #[test]
+    fn paste_special_formatted_imports_styles_from_the_copy_snapshot() {
+        // Across documents, "formatted" must import styles captured at copy time just like
+        // the html/rtf and regular paste paths; otherwise the pasted paragraph loses its style.
+        let mut s = Session::new(Document::from_text("Styled"));
+        Arc::make_mut(&mut s.doc.styles).styles.push(wordcraft_doc::Style {
+            id: "CustomPaste".into(),
+            name: "CustomPaste".into(),
+            kind: StyleKind::Paragraph,
+            ..Default::default()
+        });
+        s.run("select.all", &json!({})).unwrap();
+        s.run("para.style", &json!({"style": "CustomPaste"})).unwrap();
+        s.run("edit.copy", &json!({})).unwrap();
+        // Switching documents keeps the clipboard styles snapshot from the copy.
+        s.set_document(Document::from_text("Dest"));
+        assert!(!s.doc.styles.styles.iter().any(|st| st.id == "CustomPaste"));
+        s.run("caret.docEnd", &json!({})).unwrap();
+        let r = s.run("edit.pasteSpecial", &json!({"as": "formatted"})).unwrap();
+        assert_eq!(r["pastedAs"], "formatted");
+        assert!(s.doc.styles.styles.iter().any(|st| st.id == "CustomPaste"), "formatted paste across documents must import the source style");
+    }
+
+    #[test]
+    fn pasted_list_imports_its_label_character_style() {
+        // A label can get its colour from `Level.chr.style`, which is not on any run. The
+        // fragment scan must import that style too or the pasted list loses its label colour
+        // (#10122 review).
+        let mut src = Document::from_text("Item");
+        Arc::make_mut(&mut src.styles).styles.push(wordcraft_doc::Style {
+            id: "LabelRed".into(),
+            name: "LabelRed".into(),
+            kind: StyleKind::Character,
+            ..Default::default()
+        });
+        let mut numbering = Numbering::default();
+        let num = numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let aid = numbering.num(num).unwrap().abstract_id;
+        numbering.abstracts.iter_mut().find(|a| a.id == aid).unwrap().levels[0].chr.style = Some("LabelRed".into());
+        src.numbering = Arc::new(numbering);
+        src.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0))
+            .unwrap()
+            .props
+            .numbering = Some(NumRef { num, level: 0 });
+
+        let mut s = Session::new(src);
+        s.run("select.all", &json!({})).unwrap();
+        s.run("edit.copy", &json!({})).unwrap();
+        s.set_document(Document::from_text("Dest"));
+        assert!(s.doc.styles.get("LabelRed").is_none());
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        assert!(s.doc.styles.get("LabelRed").is_some(), "the list label style must travel with the list");
+    }
+
+    #[test]
+    fn imported_ids_do_not_collide_with_an_existing_maximum_id() {
+        // `max + 1` saturates at u32::MAX and would silently reuse the destination's own list.
+        let mut src = Document::from_text("Body");
+        Arc::make_mut(&mut src.numbering).abstracts.push(AbstractNum { id: 1, ..Default::default() });
+        Arc::make_mut(&mut src.numbering).nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
+        let source = src.numbering.clone();
+        let mut s = Session::new(Document::from_text("Dest"));
+        {
+            let numbering = Arc::make_mut(&mut s.doc.numbering);
+            // Give the existing max-id list a distinct definition: an identical one would be
+            // legitimately reused, which is not the collision this test is about.
+            numbering.abstracts.push(AbstractNum { id: u32::MAX, name: Some("Other".into()), ..Default::default() });
+            numbering.nums.push(Num {
+                id: u32::MAX,
+                abstract_id: u32::MAX,
+                start_overrides: vec![(0, 9)],
+                ..Default::default()
+            });
+        }
+
+        let map = import_numbering(&mut s, &source);
+        let new_num = map.get(&1).copied().expect("list imported");
+        let new_abs = s.doc.numbering.num(new_num).unwrap().abstract_id;
+        assert_ne!(new_num, u32::MAX, "a new Num must not shadow the existing maximum id");
+        assert_ne!(new_abs, u32::MAX, "a new abstract must not shadow the existing maximum id");
+        assert_eq!(s.doc.numbering.num(u32::MAX).unwrap().abstract_id, u32::MAX, "the original list stays intact");
+    }
 }

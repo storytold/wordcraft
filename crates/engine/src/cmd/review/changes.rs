@@ -364,7 +364,21 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
             }
             end.path = dest;
         } else if &end.path == path {
-            *offset = (*offset).min(prefix_len);
+            // A whole paragraph removed by the tracked change no longer exists. Endpoints that
+            // were on it belong to the end of the preceding paragraph, not to the table (or
+            // other follower) that shifts into its old path. A joined paragraph still exists, so
+            // its surviving prefix keeps the old clamping behavior.
+            if s.doc.para(story, path).is_none() && path.last() > 0 {
+                let prev = path.with_last(path.last() - 1);
+                if let Some(prev_para) = s.doc.para(story, &prev) {
+                    end.path = prev;
+                    *offset = prev_para.len();
+                } else {
+                    *offset = (*offset).min(prefix_len);
+                }
+            } else {
+                *offset = (*offset).min(prefix_len);
+            }
         } else {
             continue;
         }
