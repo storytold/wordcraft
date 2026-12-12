@@ -237,6 +237,9 @@ pub(super) fn delete_comment(s: &mut Session, v: &Value) -> CmdResult {
         s.doc.comments.keys().copied().collect()
     } else {
         let id = p::u64(v, "id").map(|x| x as u32).or_else(|| comment_at_caret(s)).ok_or_else(|| CmdError::Params("no comment here".into()))?;
+        if !s.doc.comments.contains_key(&id) {
+            return Err(CmdError::Params("no such comment".into()));
+        }
         threads_of(s, [id])
     };
     remove_anchors(s, &ids.iter().copied().collect())?;

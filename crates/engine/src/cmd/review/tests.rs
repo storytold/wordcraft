@@ -1043,6 +1043,17 @@ fn deleting_a_header_comment_removes_its_anchors() {
     assert!(s.doc.comments.contains_key(&id));
 }
 
+#[test]
+fn deleting_a_missing_parent_preserves_orphan_replies() {
+    let mut s = Session::new(Document::from_text("Review"));
+    let id = s.run("review.newComment", &json!({"text": "Keep me"})).unwrap()["id"].as_u64().unwrap() as u32;
+    let missing = id + 1;
+    s.doc.comments.get_mut(&id).unwrap().parent = Some(missing);
+    assert!(matches!(s.run("review.deleteComment", &json!({"id": missing})), Err(crate::CmdError::Params(_))));
+    assert!(s.doc.comments.contains_key(&id));
+    assert_eq!(s.run("review.deleteComment", &json!({"id": id})).unwrap()["deleted"], json!([id]));
+}
+
 /// #1345: deleting a comment deletes the whole thread below it, replies to replies included,
 /// with their text parts; Undo restores all of them.
 #[test]
