@@ -30,6 +30,7 @@
 use craft::ui::contract::{BodyCx, Props as _, ShowContainer as _, SizeLimits};
 // PLAN: assumed `craft::ui::runtime::env::WindowKey` is the facade path of ui-contract's `runtime/env/shell.rs` `WindowKey`.
 use craft::ui::runtime::env::WindowKey;
+use craft::ui::runtime::focus;
 use craft::ui::runtime::memory::SaveKey;
 use craft::ui::runtime::windows::{WindowAction, WindowHost, windowless_root};
 use craft::ui::shell::DocumentWindow;
@@ -89,12 +90,18 @@ pub(crate) struct Window {
     raise: bool,
     /// Its OS window opens cascaded from the window before it; used once, when it first shows.
     place: bool,
+    /// Its canvas asks for the keyboard focus back in the next pass of its own after the OS
+    /// focus returned to the window (or it moved into the root viewport): a page takes the
+    /// keyboard on its first pass, and nothing else re-arms it, so a window that regained the
+    /// focus did not respond to typing (#5263). Used in the first pass where the keyboard
+    /// focus is free or already the canvas's.
+    refocus: bool,
 }
 
 impl Window {
     /// A window on `doc`; `place` cascades its OS window from the others when it first shows.
     fn new(doc: u64, ui: Option<Box<WindowUi>>, view: Option<WindowView>, place: bool) -> Window {
-        Window { doc, ui, requests: Vec::new(), view, raise: false, place }
+        Window { doc, ui, requests: Vec::new(), view, raise: false, place, refocus: false }
     }
 }
 
@@ -397,12 +404,16 @@ impl WordApp {
     }
 
     /// The root OS window shows an entry that is open: when its own closed, the active one moves
-    /// in. Each window's page state is its own, so the page keeps its place.
+    /// in. Each window's page state is its own, so the page keeps its place, and the adopted
+    /// window's canvas asks for the keyboard focus back, as a new window's does (#5263).
     fn settle_windows(&mut self) {
         if !self.windows.list.contains(self.windows.root)
             && let Some(next) = self.windows.list.active()
         {
             self.windows.root = next;
+            if let Some(w) = self.windows.list.get_mut(next) {
+                w.refocus = true;
+            }
         }
     }
 
@@ -597,6 +608,12 @@ impl WordApp {
             let root_focused = WindowHost::of(&ctx).facts(ViewportId::ROOT).is_some_and(|facts| facts.focused);
             if root_focused && !std::mem::replace(&mut self.windows.root_focused, root_focused) {
                 self.windows.list.focus(root);
+                // Its canvas asks for the keyboard focus back, decided in the root's own pass
+                // ([`WordApp::draw_entry`]); a repaint makes that pass (#5263).
+                if let Some(w) = self.windows.list.get_mut(root) {
+                    w.refocus = true;
+                }
+                ctx.request_repaint();
             }
             self.windows.root_focused = root_focused;
         }
@@ -639,6 +656,12 @@ impl WordApp {
                 .output;
             if out.focus_gained {
                 self.windows.list.focus(id);
+                // Its canvas asks for the keyboard focus back, decided in its own pass
+                // ([`WordApp::draw_entry`]); a repaint makes that pass (#5263).
+                if let Some(w) = self.windows.list.get_mut(id) {
+                    w.refocus = true;
+                }
+                ctx.request_repaint();
             }
             if out.close_requested.is_some() {
                 // Asked to close without ever drawing: the window could not be opened.
@@ -702,6 +725,18 @@ impl WordApp {
         self.window_work(&ctx);
         if self.windows.shown() != key {
             return;
+        }
+        // The OS focus returned to this window since it last held it (or it moved into the root
+        // viewport): its canvas asks for the keyboard focus back, as a new window's does — but
+        // only in a pass of its own where the keyboard focus is free or already the canvas's,
+        // so a search box or a dialog field keeps it (#5263). A closed window's canvas keeps
+        // egui's focus until that pass's end, so after an adoption the ask waits a pass. The
+        // pass's page takes the ask at its end, as it takes a new window's.
+        if self.windows.get_mut(key).is_some_and(|w| w.refocus) && (self.canvas.focused(&ctx) || !focus::has_any(&ctx)) {
+            if let Some(w) = self.windows.get_mut(key) {
+                w.refocus = false;
+            }
+            self.canvas.focus_pending = true;
         }
         self.window_ui(ui);
         arrange::forward_scroll(self, &ctx);
