@@ -3880,3 +3880,38 @@ fn cr8303_fix2_ct_mismatch_skips_dtd_defaulted_external_links() {
     }
 }
 
+/// Enumeration outcome (check_header_footer_refs): NOT a leak. The check returns early
+/// whenever the main part's relationships are incomplete, and a `.rels` part carrying the
+/// recognized ATTLIST is incomplete by construction, so a DTD-defaulted External header
+/// relationship can never reach the reference arms: the external-relationship finding is
+/// withheld and coverage is Incomplete, rather than the local target being judged. This test
+/// pins that gate: internal is clean, explicit External reports the external relationship,
+/// and the defaulted mode reports nothing under REF-HEADER with an Incomplete verdict.
+#[test]
+fn cr8303_fix2_header_refs_withheld_for_dtd_defaulted_external_links() {
+    let ct = common::content_types_xml(&[], &[("/word/header1.xml", common::CT_HEADER)]);
+    let doc = common::document_xml(r#"<w:p/><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>"#);
+    let header = format!(r#"<?xml version="1.0"?><w:hdr {NS}/>"#).into_bytes();
+    let template = format!(r#"<Relationship Id="rIdH" Type="{R_NS}/header" Target="header1.xml"{{mode}}/>"#);
+    for (label, doc_rels, expect_external) in fix2_cases(&template, [false, true, false]) {
+        let report = validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), doc.clone()),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels),
+            ("word/header1.xml".to_string(), header.clone()),
+        ]));
+        let external_finding = report
+            .findings
+            .iter()
+            .any(|f| f.rule == "REF-HEADER" && f.message.contains("external relationship with no internal target"));
+        assert_eq!(external_finding, expect_external, "{label}: {report:?}");
+        if label == "dtd-defaulted-external" {
+            assert!(!fix2_has_rule(&report, "REF-HEADER"), "{label}: the incomplete-relationships gate must withhold REF-HEADER entirely: {report:?}");
+            assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+        }
+        if label == "explicit-internal" {
+            assert!(!fix2_has_rule(&report, "REF-HEADER"), "{label}: internal header link to a header part must be clean: {report:?}");
+        }
+    }
+}
