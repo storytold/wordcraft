@@ -122,7 +122,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn switching_to_simplified_chinese_replaces_the_hong_kong_ui_face() {
+    fn switching_to_and_from_simplified_chinese_refreshes_the_ui_face() {
         use craft::font_manager::craft_font_catalog::{Source, read_faces};
         use craft::i18n::Han;
         use craft::ui::fonts::{FontCandidates, on_demand_registered};
@@ -132,19 +132,18 @@ mod tests {
             // This regression exercises the system fallback in the native build.
             return;
         }
-        let pingfang = SystemCandidates.files("Hani", Some(Han::Simplified)).into_iter().find(|path| {
-            let faces = read_faces(path, Source::System);
-            ["PingFangHK-Regular", "PingFangSC-Regular"]
-                .into_iter()
-                .all(|name| faces.iter().any(|face| face.postscript_name.as_deref() == Some(name)))
-        });
-        let Some(pingfang) = pingfang else { return };
-        let faces = read_faces(&pingfang, Source::System);
+        let has_pingfang_sc = SystemCandidates
+            .files("Hani", Some(Han::Simplified))
+            .iter()
+            .any(|path| read_faces(path, Source::System).iter().any(|face| face.postscript_name.as_deref() == Some("PingFangSC-Regular")));
+        if !has_pingfang_sc {
+            return;
+        }
 
         let ctx = egui::Context::default();
-        let fonts = ui_fonts_with_optional_faces(Lang::EN, &[]).os_locale("zh-HK");
-        craft::ui::shell::embed::install(&ctx, crate::test_harness::install_spec(), &fonts).unwrap();
         let mut app = WordApp::new(crate::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let fonts = ui_fonts(Lang::EN);
+        craft::ui::shell::embed::install(&ctx, crate::test_harness::install_spec(), &fonts).unwrap();
         app.run("ui.language", serde_json::json!({ "value": "en" })).unwrap();
         crate::test_harness::pass(&ctx, &mut app, egui::RawInput::default());
 
@@ -156,16 +155,21 @@ mod tests {
                 .drop_without_applying_deltas();
             }
             let list = on_demand_registered(&ctx);
-            let name = ctx.fonts_mut(|fonts| fonts.characters(&egui::FontFamily::Proportional)[&'文'][0].clone());
-            let (_, path, index) = list.iter().find(|(registered, ..)| registered == &name).expect("the label uses a system face");
-            assert_eq!(path, &pingfang);
-            faces.iter().find(|face| face.index == *index).and_then(|face| face.postscript_name.as_deref())
+            let name = ctx.fonts_mut(|fonts| fonts.characters(&egui::FontFamily::Proportional).get(&'文')?.first().cloned())?;
+            let (_, path, index) = list.iter().find(|(registered, ..)| registered == &name)?;
+            read_faces(path, Source::System).into_iter().find(|face| face.index == *index)?.postscript_name
         };
 
-        assert_eq!(painted_face(), Some("PingFangHK-Regular"));
+        let original_face = painted_face().expect("the English UI loads a system fallback for Han text");
         app.run("ui.language", serde_json::json!({ "value": "zh-hans" })).unwrap();
         crate::test_harness::pass(&ctx, &mut app, egui::RawInput::default());
-        assert_eq!(painted_face(), Some("PingFangSC-Regular"));
+        assert_eq!(painted_face().as_deref(), Some("PingFangSC-Regular"));
+
+        app.run("ui.language", serde_json::json!({ "value": "en" })).unwrap();
+        craft::ui::shell::embed::before_input(&ctx, |out| app.frame_input(out));
+        // Even if the OS locale also prefers SC, English must resolve its own fallback again.
+        assert!(on_demand_registered(&ctx).is_empty(), "the Simplified Chinese fallback was retained across the switch");
+        assert_eq!(painted_face().as_deref(), Some(original_face.as_str()));
     }
 
     /// A name in every script the app ships must draw in the window caption, comments and the
