@@ -228,29 +228,30 @@ fn recent_paths_inside_home_contract_and_expand() {
     use std::path::Path;
 
     let home = Path::new("/home/alice");
+    let homes = [home.to_path_buf()];
     let inside = home.join("Docs").join("test.docx");
-    let contracted = super::contract_recent_path_with(&inside.to_string_lossy(), Some(home));
+    let contracted = super::contract_recent_path_with(&inside.to_string_lossy(), &homes);
     assert_eq!(contracted, "~/Docs/test.docx");
-    assert_eq!(super::expand_recent_path_with(&contracted, Some(home)), inside.to_string_lossy());
+    assert_eq!(super::expand_recent_path_with(&contracted, &homes), inside.to_string_lossy());
 
     // Paths outside home, with `..`, and the home directory itself stay unchanged.
-    assert_eq!(super::contract_recent_path_with("/tmp/outside.docx", Some(home)), "/tmp/outside.docx");
-    assert_eq!(super::contract_recent_path_with("/home/alice/../etc/passwd", Some(home)), "/home/alice/../etc/passwd");
-    assert_eq!(super::contract_recent_path_with(&home.to_string_lossy(), Some(home)), home.to_string_lossy());
+    assert_eq!(super::contract_recent_path_with("/tmp/outside.docx", &homes), "/tmp/outside.docx");
+    assert_eq!(super::contract_recent_path_with("/home/alice/../etc/passwd", &homes), "/home/alice/../etc/passwd");
+    assert_eq!(super::contract_recent_path_with(&home.to_string_lossy(), &homes), home.to_string_lossy());
     if cfg!(not(windows)) {
         let literal_backslash = "/home/alice/Docs/a\\b.docx";
-        assert_eq!(super::contract_recent_path_with(literal_backslash, Some(home)), literal_backslash);
-        assert_eq!(super::expand_recent_path_with("~/Docs/a\\b.docx", Some(home)), literal_backslash);
+        assert_eq!(super::contract_recent_path_with(literal_backslash, &homes), literal_backslash);
+        assert_eq!(super::expand_recent_path_with("~/Docs/a\\b.docx", &homes), literal_backslash);
         // Case-sensitive on Unix.
-        assert_eq!(super::contract_recent_path_with("/home/Alice/Docs/test.docx", Some(home)), "/home/Alice/Docs/test.docx");
+        assert_eq!(super::contract_recent_path_with("/home/Alice/Docs/test.docx", &homes), "/home/Alice/Docs/test.docx");
     } else {
-        let win_home = Path::new(r"C:\Users\Alice");
-        assert_eq!(super::contract_recent_path_with(r"c:\users\alice\Docs\test.docx", Some(win_home)), "~/Docs/test.docx");
-        assert_eq!(super::expand_recent_path_with("~/Docs/C:notes.docx", Some(win_home)), "~/Docs/C:notes.docx");
+        let win_homes = [Path::new(r"C:\Users\Alice").to_path_buf()];
+        assert_eq!(super::contract_recent_path_with(r"c:\users\alice\Docs\test.docx", &win_homes), "~/Docs/test.docx");
+        assert_eq!(super::expand_recent_path_with("~/Docs/C:notes.docx", &win_homes), "~/Docs/C:notes.docx");
     }
-    assert_eq!(super::expand_recent_path_with("~/Docs/../outside.docx", Some(home)), "~/Docs/../outside.docx");
-    assert_eq!(super::expand_recent_path_with("/tmp/outside.docx", Some(home)), "/tmp/outside.docx");
-    assert_eq!(super::expand_recent_path_with("~/Docs/test.docx", None), "~/Docs/test.docx");
+    assert_eq!(super::expand_recent_path_with("~/Docs/../outside.docx", &homes), "~/Docs/../outside.docx");
+    assert_eq!(super::expand_recent_path_with("/tmp/outside.docx", &homes), "/tmp/outside.docx");
+    assert_eq!(super::expand_recent_path_with("~/Docs/test.docx", &[]), "~/Docs/test.docx");
 
     // Round-trip through WordApp::prefs / apply_prefs using the process home directory.
     let real_home = super::home_dir();
@@ -269,4 +270,422 @@ fn recent_paths_inside_home_contract_and_expand() {
         assert!(a.run("ui.recentRemove", json!({"path": "~/WordCraftSyncTest/notes.docx"})).is_ok());
         assert_eq!(a.ui.recent, vec!["/tmp/outside.docx".to_string()]);
     }
+}
+
+/// #8954: the home candidates put the platform's home first (`USERPROFILE` on Windows,
+/// `HOME` elsewhere, as the engine's `home_from` does), skip empties, and drop duplicates;
+/// `home_dir` is the first candidate, as every single-home reader had it.
+#[test]
+fn home_candidates_put_the_platform_home_first_and_drop_dupes_and_empties() {
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    let os = |s: &str| Some(OsString::from(s));
+    let both = super::home_candidates_from(os("/home/u"), os("/profile/u"));
+    let expected = if cfg!(windows) {
+        vec![PathBuf::from("/profile/u"), PathBuf::from("/home/u")]
+    } else {
+        vec![PathBuf::from("/home/u"), PathBuf::from("/profile/u")]
+    };
+    assert_eq!(both, expected);
+    assert_eq!(super::home_candidates_from(os("/same"), os("/same")), [PathBuf::from("/same")]);
+    assert_eq!(super::home_candidates_from(None, os("/only")), [PathBuf::from("/only")]);
+    assert_eq!(super::home_candidates_from(os("/only"), None), [PathBuf::from("/only")]);
+    assert_eq!(super::home_candidates_from(Some(OsString::new()), None), Vec::<PathBuf>::new());
+    assert_eq!(super::home_candidates_from(None, None), Vec::<PathBuf>::new());
+    assert_eq!(super::home_dir(), super::home_candidates().into_iter().next());
+    // The network-home guard mirrors the engine's lexical rules: doubled-separator and
+    // UNC/device forms count as network, verbatim local-drive forms do not.
+    for network in [r"\\server\share", "//server/share", r"\\?\UNC\server\share", r"\??\UNC\server\share"] {
+        assert!(super::is_network_home(Path::new(network)), "{network}");
+    }
+    for local in ["/home/u", r"C:\Users\u", r"\\?\C:\Users\u", r"\??\C:\Users\u"] {
+        assert!(!super::is_network_home(Path::new(local)), "{local}");
+    }
+    // Stat classification: NotFound and known non-files fall through; any other stat
+    // error is present (pinned here without needing permission tricks; see also the
+    // chmod-based test below where the platform allows it).
+    assert!(matches!(super::candidate_outcome(std::fs::metadata("/definitely/missing-wc8954/a.docx")), super::CandidateOutcome::NotFileOrMissing));
+    assert!(matches!(super::candidate_outcome(Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))), super::CandidateOutcome::Present));
+    assert!(matches!(
+        super::candidate_outcome(Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))),
+        super::CandidateOutcome::NotFileOrMissing
+    ));
+}
+
+/// #8954: a `~/...` entry minted under the legacy home (the HOME-first resolution from
+/// before #8865) resolves to the file that exists when the current home has none, and
+/// contracting that absolute path gives the same `~/...` entry back, so it stays stable
+/// and syncable (#8189) instead of silently pointing at the current home forever.
+#[test]
+fn recent_entries_fall_back_to_the_legacy_home_when_missing_under_the_current_one() {
+    let base = store_dir("recent8954");
+    let legacy = base.join("legacy-home");
+    let current = base.join("current-home");
+    std::fs::create_dir_all(legacy.join("Docs")).unwrap();
+    std::fs::create_dir_all(&current).unwrap();
+    std::fs::write(legacy.join("Docs").join("a.docx"), "legacy").unwrap();
+    // Preferred (current) home first, legacy second, as `home_candidates` orders them.
+    let homes = vec![current.clone(), legacy.clone()];
+    let legacy_doc = legacy.join("Docs").join("a.docx");
+    let current_doc = current.join("Docs").join("a.docx");
+
+    // Case A: minted under the legacy home, missing under the current one.
+    let minted = super::contract_recent_path_with(&legacy_doc.to_string_lossy(), &homes);
+    assert_eq!(minted, "~/Docs/a.docx", "a legacy absolute path contracts to ~/...");
+    let expanded = super::expand_recent_path_with(&minted, &homes);
+    assert_eq!(expanded, legacy_doc.to_string_lossy(), "case A: the file that exists wins");
+    assert_eq!(std::fs::read_to_string(std::path::Path::new(&expanded)).unwrap(), "legacy");
+    assert_eq!(super::contract_recent_path_with(&expanded, &homes), "~/Docs/a.docx", "case A: contracting stays stable");
+
+    // A network legacy candidate is never statted and a preferred network home returns
+    // its join unstated even though the legacy file exists. On Linux these are candidate
+    // strings only (no such host is contacted), which is exactly the point.
+    let network_home = std::path::PathBuf::from("//server/share");
+    assert_eq!(
+        super::expand_recent_path_with("~/Docs/a.docx", &[current.clone(), network_home.clone()]),
+        current_doc.to_string_lossy(),
+        "network legacy candidate skipped, preferred kept"
+    );
+    assert_eq!(
+        super::expand_recent_path_with("~/Docs/a.docx", &[network_home.clone(), legacy.clone()]),
+        network_home.join("Docs").join("a.docx").to_string_lossy(),
+        "preferred network home returned unstated"
+    );
+    // A single candidate has nothing to fall back to: its join is returned unstated.
+    assert_eq!(super::expand_recent_path_with("~/Docs/a.docx", std::slice::from_ref(&current)), current_doc.to_string_lossy());
+    // Contraction is lexical, so a network home contracts where the platform path syntax
+    // can express it; on Unix that is the //host/share spelling (the Windows UNC spellings
+    // are exercised by native Windows builds, not here).
+    if cfg!(not(windows)) {
+        assert_eq!(super::contract_recent_path_with("//server/share/Docs/a.docx", &[network_home]), "~/Docs/a.docx");
+    }
+
+    // Neither home holds the file: the preferred home is kept, as before the fallback.
+    let missing = current.join("Docs").join("missing.docx");
+    assert_eq!(super::expand_recent_path_with("~/Docs/missing.docx", &homes), missing.to_string_lossy());
+    assert_eq!(super::contract_recent_path_with(&missing.to_string_lossy(), &homes), "~/Docs/missing.docx");
+
+    // A synced entry resolving under the current home only is unchanged.
+    std::fs::create_dir_all(current.join("Docs")).unwrap();
+    let only_current = current.join("Docs").join("only-current.docx");
+    std::fs::write(&only_current, "current").unwrap();
+    assert_eq!(super::expand_recent_path_with("~/Docs/only-current.docx", &homes), only_current.to_string_lossy());
+
+    // A directory at the preferred home is not the document: the legacy regular file wins.
+    std::fs::create_dir_all(&current_doc).unwrap();
+    assert_eq!(super::expand_recent_path_with("~/Docs/a.docx", &homes), legacy_doc.to_string_lossy(), "a directory does not win");
+    std::fs::remove_dir(&current_doc).unwrap();
+
+    // Case B: both homes hold a file of that name. The stored entry cannot say which home
+    // minted it, so the preferred home wins: pinned here as the documented ambiguity.
+    std::fs::create_dir_all(current.join("Docs")).unwrap();
+    std::fs::write(&current_doc, "different").unwrap();
+    let expanded_both = super::expand_recent_path_with("~/Docs/a.docx", &homes);
+    assert_eq!(expanded_both, current_doc.to_string_lossy(), "case B: preferred home wins");
+    assert_eq!(std::fs::read_to_string(std::path::Path::new(&expanded_both)).unwrap(), "different");
+    assert_eq!(super::contract_recent_path_with(&current_doc.to_string_lossy(), &homes), "~/Docs/a.docx");
+
+    // Absolute and malformed entries are unchanged with candidates present.
+    assert_eq!(super::expand_recent_path_with("/tmp/outside.docx", &homes), "/tmp/outside.docx");
+    assert_eq!(super::expand_recent_path_with(&legacy_doc.to_string_lossy(), &homes), legacy_doc.to_string_lossy());
+    assert_eq!(super::expand_recent_path_with("~/Docs/../outside.docx", &homes), "~/Docs/../outside.docx");
+    assert_eq!(super::contract_recent_path_with("/tmp/outside.docx", &homes), "/tmp/outside.docx");
+
+    // Nested homes (the only way a path is under both): contraction follows candidate order.
+    let outer = base.join("outer");
+    let inner = outer.join("inner");
+    let nested = inner.join("Docs").join("x.docx");
+    assert_eq!(super::contract_recent_path_with(&nested.to_string_lossy(), &[inner.clone(), outer.clone()]), "~/Docs/x.docx");
+    assert_eq!(super::contract_recent_path_with(&nested.to_string_lossy(), &[outer, inner]), "~/inner/Docs/x.docx");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #8954: `fs::metadata` follows symlinks, so a dangling symlink at the preferred home
+/// stats as `NotFound` (its target is gone) and the legacy home's regular file wins.
+/// The link itself exists under the preferred home; falling back past it is the accepted
+/// behaviour, pinned here.
+#[cfg(unix)]
+#[test]
+fn a_dangling_symlink_at_the_preferred_home_falls_back_to_the_legacy_file() {
+    let base = store_dir("recent8954link");
+    let legacy = base.join("legacy-home");
+    let current = base.join("current-home");
+    let legacy_doc = legacy.join("Docs").join("a.docx");
+    std::fs::create_dir_all(legacy.join("Docs")).unwrap();
+    std::fs::write(&legacy_doc, "legacy").unwrap();
+    std::fs::create_dir_all(current.join("Docs")).unwrap();
+    std::os::unix::fs::symlink("missing-target.docx", current.join("Docs").join("a.docx")).unwrap();
+    let homes = vec![current, legacy];
+    assert_eq!(super::expand_recent_path_with("~/Docs/a.docx", &homes), legacy_doc.to_string_lossy());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #8954: a stat error other than `NotFound` at the preferred home (here: its `Docs`
+/// folder loses execute permission, so the file under it cannot be statted) is treated
+/// as present — expansion keeps the preferred home and never silently falls back to the
+/// legacy file. Where the test runs privileged (root), chmod cannot deny the stat; then
+/// the assert is skipped and the behaviour rests on the `candidate_outcome` unit asserts.
+#[cfg(unix)]
+#[test]
+fn a_stat_error_at_the_preferred_home_does_not_fall_back_to_the_legacy_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = store_dir("recent8954perm");
+    let legacy = base.join("legacy-home");
+    let current = base.join("current-home");
+    std::fs::create_dir_all(legacy.join("Docs")).unwrap();
+    std::fs::write(legacy.join("Docs").join("a.docx"), "legacy").unwrap();
+    let current_doc = current.join("Docs").join("a.docx");
+    std::fs::create_dir_all(current.join("Docs")).unwrap();
+    std::fs::write(&current_doc, "current").unwrap();
+    let homes = vec![current.clone(), legacy];
+    std::fs::set_permissions(current.join("Docs"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let permission_denied = matches!(std::fs::metadata(&current_doc), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied);
+    let expanded = super::expand_recent_path_with("~/Docs/a.docx", &homes);
+    let _ = std::fs::set_permissions(current.join("Docs"), std::fs::Permissions::from_mode(0o755));
+    if permission_denied {
+        assert_eq!(expanded, current_doc.to_string_lossy(), "a stat error is present, not missing: no fallback");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #8954: removing by a `~/...` argument matches the stored entry by contracted form.
+/// Re-expanding the argument at removal time can resolve under a different candidate
+/// than at load (here the preferred home gained its own `a.docx` meanwhile), while the
+/// contracted form of the stored legacy absolute is the same `~/...` entry.
+#[test]
+fn a_tilde_removal_matches_the_stored_entry_by_contracted_form() {
+    let base = store_dir("recent8954remove");
+    let legacy = base.join("legacy-home");
+    let current = base.join("current-home");
+    std::fs::create_dir_all(legacy.join("Docs")).unwrap();
+    std::fs::write(legacy.join("Docs").join("a.docx"), "legacy").unwrap();
+    let legacy_doc = legacy.join("Docs").join("a.docx").to_string_lossy().into_owned();
+    let homes = vec![current.clone(), legacy];
+    // The filesystem changed since load: the preferred home now holds a different a.docx,
+    // so re-expansion alone would miss the stored legacy entry.
+    std::fs::create_dir_all(current.join("Docs")).unwrap();
+    let current_doc = current.join("Docs").join("a.docx");
+    std::fs::write(&current_doc, "different").unwrap();
+    let current_doc = current_doc.to_string_lossy().into_owned();
+    assert_ne!(super::expand_recent_path_with("~/Docs/a.docx", &homes), legacy_doc, "timing divergence staged");
+    // Expansion-equal and contracted-form are separate predicates, used in that order.
+    let expands =
+        |stored: &str, supplied: &str| super::recent_expansion_matches_with(stored, supplied, &super::expand_recent_path_with(supplied, &homes));
+    let contracts = |stored: &str, supplied: &str| super::recent_contracted_matches_with(stored, supplied, &homes);
+    assert!(!expands(&legacy_doc, "~/Docs/a.docx"), "re-expansion resolves under the preferred home now");
+    assert!(contracts(&legacy_doc, "~/Docs/a.docx"), "contracted forms match across candidates");
+    assert!(contracts(&legacy_doc, "~/Docs//a.docx"), "redundant separators normalise");
+    assert!(expands(&current_doc, "~/Docs/a.docx"), "the current-home entry is expansion-equal");
+    assert!(expands("~/Docs/a.docx", "~/Docs/a.docx"), "a stored tilde entry matches itself");
+    assert!(expands(&legacy_doc, &legacy_doc), "absolute removal unchanged");
+    assert!(!expands(&legacy_doc, &current_doc), "a different absolute does not match");
+    assert!(!expands(&legacy_doc, "/tmp/outside.docx"), "an outside absolute does not match");
+    assert!(!contracts(&legacy_doc, "~/Docs/other.docx"), "a different document does not match");
+    assert!(!contracts(&legacy_doc, "~/Docs/../a.docx"), "a malformed tilde does not match");
+    assert!(!contracts(&legacy_doc, &legacy_doc), "contracted fallback is for tilde arguments only");
+    // With only the legacy entry listed, the fallback pass removes it.
+    let mut recents = vec![legacy_doc.clone()];
+    assert_eq!(super::remove_recent_entry_with(&mut recents, "~/Docs/a.docx", &homes), 1);
+    assert!(recents.is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+
+    // Through the command: a stored tilde entry is removed by a differently-spelled
+    // tilde argument (expansion of the argument could never equal the stored tilde form).
+    let mut a = app();
+    a.ui.recent = vec!["~/Docs/a.docx".into()];
+    let r = a.run("ui.recentRemove", json!({"path": "~/Docs//a.docx"})).unwrap();
+    assert_eq!(r["removed"], 1);
+    assert!(a.ui.recent.is_empty());
+}
+
+/// #8954: with both homes' documents on the recent list, a tilde removal takes exactly
+/// the expansion-equal (preferred-home) entry and leaves the legacy entry alone; the
+/// contracted-form fallback runs only when no expansion-equal entry is listed. (The
+/// command harness expands against the real environment's homes, so both-entries staging
+/// needs the injected-candidate helper tested here.)
+#[test]
+fn a_tilde_removal_removes_only_the_expand_equal_entry_when_both_homes_are_listed() {
+    let base = store_dir("recent8954both");
+    let legacy = base.join("legacy-home");
+    let current = base.join("current-home");
+    std::fs::create_dir_all(legacy.join("Docs")).unwrap();
+    std::fs::create_dir_all(current.join("Docs")).unwrap();
+    std::fs::write(legacy.join("Docs").join("a.docx"), "legacy").unwrap();
+    std::fs::write(current.join("Docs").join("a.docx"), "current").unwrap();
+    let legacy_doc = legacy.join("Docs").join("a.docx").to_string_lossy().into_owned();
+    let current_doc = current.join("Docs").join("a.docx").to_string_lossy().into_owned();
+    let homes = vec![current, legacy];
+
+    let mut recents = vec![current_doc.clone(), legacy_doc.clone()];
+    assert_eq!(super::remove_recent_entry_with(&mut recents, "~/Docs/a.docx", &homes), 1, "one document per removal");
+    assert_eq!(recents, std::slice::from_ref(&legacy_doc), "the legacy entry stays");
+
+    // No expansion-equal entry listed: the contracted fallback removes the legacy entry.
+    let mut recents = vec![legacy_doc.clone()];
+    assert_eq!(super::remove_recent_entry_with(&mut recents, "~/Docs/a.docx", &homes), 1);
+    assert!(recents.is_empty());
+
+    // An absolute argument removes only the identical entry, as before.
+    let mut recents = vec![current_doc.clone(), legacy_doc.clone()];
+    assert_eq!(super::remove_recent_entry_with(&mut recents, &current_doc, &homes), 1);
+    assert_eq!(recents, std::slice::from_ref(&legacy_doc));
+
+    // Nothing denotes the supplied path: nothing is removed.
+    let mut recents = vec![legacy_doc.clone()];
+    assert_eq!(super::remove_recent_entry_with(&mut recents, "~/Docs/other.docx", &homes), 0);
+    assert_eq!(super::remove_recent_entry_with(&mut recents, "~/Docs/../a.docx", &homes), 0);
+    assert_eq!(recents, [legacy_doc]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #8954: `fs::metadata` follows symlinks, so a preferred-home symlink to a regular file
+/// stats as a regular file and wins (as the symlink path) over the legacy file.
+#[cfg(unix)]
+#[test]
+fn a_symlink_to_a_regular_file_at_the_preferred_home_wins_over_the_legacy_file() {
+    let base = store_dir("recent8954symlinkfile");
+    let legacy = base.join("legacy-home");
+    let current = base.join("current-home");
+    std::fs::create_dir_all(legacy.join("Docs")).unwrap();
+    std::fs::write(legacy.join("Docs").join("a.docx"), "legacy").unwrap();
+    std::fs::create_dir_all(current.join("Docs")).unwrap();
+    std::fs::write(current.join("Docs").join("real.docx"), "linked").unwrap();
+    let link = current.join("Docs").join("a.docx");
+    std::os::unix::fs::symlink("real.docx", &link).unwrap();
+    let homes = vec![current, legacy];
+    let expanded = super::expand_recent_path_with("~/Docs/a.docx", &homes);
+    assert_eq!(expanded, link.to_string_lossy(), "the symlink path itself wins");
+    assert_eq!(std::fs::read_to_string(std::path::Path::new(&expanded)).unwrap(), "linked");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #8954: an inconclusive stat at a later candidate wins nothing — only a regular file
+/// there may beat the preferred join. The legacy `Docs` loses execute permission so its
+/// `a.docx` cannot be statted (`PermissionDenied`); where the test runs privileged the
+/// assert is skipped and the `candidate_outcome` unit asserts pin the classification.
+#[cfg(unix)]
+#[test]
+fn an_inconclusive_stat_at_the_legacy_home_keeps_the_preferred_join() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = store_dir("recent8954laterperm");
+    let legacy = base.join("legacy-home");
+    let current = base.join("current-home");
+    let legacy_doc = legacy.join("Docs").join("a.docx");
+    std::fs::create_dir_all(legacy.join("Docs")).unwrap();
+    std::fs::write(&legacy_doc, "legacy").unwrap();
+    std::fs::create_dir_all(&current).unwrap();
+    let homes = vec![current.clone(), legacy.clone()];
+    std::fs::set_permissions(legacy.join("Docs"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let permission_denied = matches!(std::fs::metadata(&legacy_doc), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied);
+    let expanded = super::expand_recent_path_with("~/Docs/a.docx", &homes);
+    let _ = std::fs::set_permissions(legacy.join("Docs"), std::fs::Permissions::from_mode(0o755));
+    if permission_denied {
+        assert_eq!(expanded, current.join("Docs").join("a.docx").to_string_lossy(), "later Present wins nothing");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #8954: the contracted fallback removes only the first match. Two stored `./`-spelled
+/// absolutes both contract to `~/Docs/a.docx`, but they are two documents: a tilde
+/// removal takes the first (the list is most-recent-first) and leaves the other.
+#[test]
+fn a_tilde_removal_fallback_removes_only_the_first_contracted_match() {
+    let base = store_dir("recent8954firstmatch");
+    let legacy = base.join("legacy-home");
+    let current = base.join("current-home");
+    std::fs::create_dir_all(legacy.join("Docs")).unwrap();
+    std::fs::create_dir_all(current.join("Docs")).unwrap();
+    std::fs::write(legacy.join("Docs").join("a.docx"), "legacy").unwrap();
+    std::fs::write(current.join("Docs").join("a.docx"), "current").unwrap();
+    let homes = vec![current.clone(), legacy.clone()];
+    // Stored verbatim with a `./` spelling, as opening each document in-session saved it.
+    let spelled = |home: &std::path::Path| format!("{}/Docs/./a.docx", home.to_string_lossy());
+    let first = spelled(&current);
+    let second = spelled(&legacy);
+    // Expansion yields the canonical preferred path, which string-matches neither spelling,
+    // so pass 1 removes nothing and the fallback is what runs.
+    assert_eq!(super::expand_recent_path_with("~/Docs/a.docx", &homes), current.join("Docs").join("a.docx").to_string_lossy());
+    assert!(super::recent_contracted_matches_with(&first, "~/Docs/a.docx", &homes));
+    assert!(super::recent_contracted_matches_with(&second, "~/Docs/a.docx", &homes));
+
+    let mut recents = vec![first.clone(), second.clone()];
+    assert_eq!(super::remove_recent_entry_with(&mut recents, "~/Docs/a.docx", &homes), 1, "one document per removal");
+    assert_eq!(recents, std::slice::from_ref(&second), "only the first contracted match is gone");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #8954: a `.` component in a tilde path normalises away in both directions, while `..`
+/// stays rejected. The empty-parts spellings pin against the pre-existing `~/` behaviour:
+/// expansion yields the preferred home itself; contraction of a tilde form with no parts
+/// left returns the supplied string unchanged.
+#[test]
+fn a_dot_spelled_tilde_entry_expands_and_contracts_canonically() {
+    let base = store_dir("recent8954dot");
+    let legacy = base.join("legacy-home");
+    let current = base.join("current-home");
+    std::fs::create_dir_all(legacy.join("Docs")).unwrap();
+    std::fs::create_dir_all(&current).unwrap();
+    std::fs::write(legacy.join("Docs").join("a.docx"), "legacy").unwrap();
+    let homes = vec![current.clone(), legacy.clone()];
+    let legacy_doc = legacy.join("Docs").join("a.docx").to_string_lossy().into_owned();
+
+    assert_eq!(super::expand_recent_path_with("~/Docs/./a.docx", &homes), legacy_doc, "`.` expands canonically (legacy fallback)");
+    assert_eq!(super::contract_recent_path_with("~/Docs/./a.docx", &homes), "~/Docs/a.docx", "`.` contracts away");
+    assert!(super::recent_contracted_matches_with(&legacy_doc, "~/Docs/./a.docx", &homes));
+    assert_eq!(super::expand_recent_path_with("~/Docs/../a.docx", &homes), "~/Docs/../a.docx", "`..` stays rejected");
+
+    // Once the preferred home holds the file, the `./`-spelled tilde argument is
+    // expansion-equal to the canonical preferred entry and removes exactly it.
+    std::fs::create_dir_all(current.join("Docs")).unwrap();
+    let current_doc = current.join("Docs").join("a.docx");
+    std::fs::write(&current_doc, "current").unwrap();
+    let current_doc = current_doc.to_string_lossy().into_owned();
+    assert!(super::recent_expansion_matches_with(&current_doc, "~/Docs/./a.docx", &super::expand_recent_path_with("~/Docs/./a.docx", &homes)));
+    let mut recents = vec![current_doc.clone(), legacy_doc.clone()];
+    assert_eq!(super::remove_recent_entry_with(&mut recents, "~/Docs/./a.docx", &homes), 1);
+    assert_eq!(recents, std::slice::from_ref(&legacy_doc));
+
+    // Empty-parts edges: `~/` expands to the preferred home (unchanged pre-fix behaviour)
+    // and `~/.'` now does the same instead of being rejected for its CurDir part;
+    // contraction leaves both spellings untouched (no parts to emit).
+    assert_eq!(super::expand_recent_path_with("~/", &homes), current.to_string_lossy());
+    assert_eq!(super::expand_recent_path_with("~/.", &homes), current.to_string_lossy());
+    assert_eq!(super::contract_recent_path_with("~/", &homes), "~/");
+    assert_eq!(super::contract_recent_path_with("~/.", &homes), "~/.");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #8954: a contraction is kept only when expanding it back lands on the original path.
+/// When both homes hold `Docs/a.docx`, the legacy absolute stays absolute (its `~/...`
+/// would reload as the preferred home's different file); once the preferred file is gone
+/// the legacy absolute contracts (expansion falls back to it), and a preferred absolute
+/// whose file was deleted stays absolute (its `~/...` would land on the legacy file).
+#[test]
+fn contracting_keeps_a_path_absolute_when_expansion_would_land_on_the_other_home() {
+    let base = store_dir("recent8954roundtrip");
+    let legacy = base.join("legacy-home");
+    let current = base.join("current-home");
+    std::fs::create_dir_all(legacy.join("Docs")).unwrap();
+    std::fs::create_dir_all(current.join("Docs")).unwrap();
+    std::fs::write(legacy.join("Docs").join("a.docx"), "legacy").unwrap();
+    std::fs::write(current.join("Docs").join("a.docx"), "current").unwrap();
+    let legacy_doc = legacy.join("Docs").join("a.docx").to_string_lossy().into_owned();
+    let current_doc = current.join("Docs").join("a.docx").to_string_lossy().into_owned();
+    let homes = vec![current.clone(), legacy];
+
+    assert_eq!(super::contract_recent_path_with(&legacy_doc, &homes), legacy_doc, "both exist: legacy stays absolute");
+    assert_eq!(super::contract_recent_path_with(&current_doc, &homes), "~/Docs/a.docx", "both exist: preferred contracts");
+
+    std::fs::remove_file(&current_doc).unwrap();
+    assert_eq!(super::contract_recent_path_with(&legacy_doc, &homes), "~/Docs/a.docx", "preferred missing: legacy contracts via fallback");
+    assert_eq!(
+        super::contract_recent_path_with(&current_doc, &homes),
+        current_doc,
+        "preferred deleted: ~/... would land on legacy, so it stays absolute"
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }

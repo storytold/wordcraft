@@ -490,13 +490,64 @@ pub fn import_legacy_window(bytes: &[u8], store: &mut craft::window::restore::St
 #[cfg(test)]
 mod tests;
 
-/// Returns the user's home directory from `HOME` or `USERPROFILE`, if set and non-empty.
-/// Windows checks `USERPROFILE` first: there `HOME` is often a mapped network drive or
-/// Git for Windows' home, not the profile folder.
+/// The user's home directories, current one first: both spellings of the home folder, so a
+/// `~/…` recent entry minted under the other one (#8954) can still be found. The first
+/// candidate is the home directory every single-home reader used.
+fn home_candidates() -> Vec<std::path::PathBuf> {
+    home_candidates_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
+}
+
+/// `home` and `userprofile` as home candidates, in the order the engine's `home_from` reads
+/// them (#8865): `USERPROFILE` first on Windows (there `HOME` is often a mapped network
+/// drive or Git for Windows' home, not the profile folder), `HOME` first elsewhere.
+/// Empty values are skipped and duplicates dropped, preserving the order.
+fn home_candidates_from(home: Option<std::ffi::OsString>, userprofile: Option<std::ffi::OsString>) -> Vec<std::path::PathBuf> {
+    let (first, second) = if cfg!(windows) { (userprofile, home) } else { (home, userprofile) };
+    let mut candidates = Vec::new();
+    for value in [first, second] {
+        if let Some(value) = value.filter(|h| !h.is_empty()) {
+            let path = std::path::PathBuf::from(value);
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+    }
+    candidates
+}
+
+/// Returns the user's home directory from `HOME` or `USERPROFILE`, if set and non-empty:
+/// the first of [`home_candidates`]. Only the tests still read the single home; expansion
+/// and contraction go through the candidate list above (#8954).
+#[cfg(test)]
 fn home_dir() -> Option<std::path::PathBuf> {
-    let var = |key: &str| std::env::var_os(key).filter(|h| !h.is_empty());
-    let (first, second) = if cfg!(windows) { ("USERPROFILE", "HOME") } else { ("HOME", "USERPROFILE") };
-    var(first).or_else(|| var(second)).map(std::path::PathBuf::from)
+    home_candidates().into_iter().next()
+}
+
+/// Whether `home` names another machine or a device, lexically: `\\host\share`, `//host`,
+/// `\\?\UNC\...`, `\??\UNC\...` and the other doubled-separator forms count; the verbatim,
+/// device and NT prefixes are local when a drive letter follows (`\\?\C:\...` does not).
+/// This mirrors the engine's network-path check (crate-private there), rule for rule, so
+/// the two agree on what a network home is. Purely lexical, so it is the same on every
+/// platform and deciding costs no look at the host. A mapped drive letter (`Z:\...`)
+/// cannot be told from a local one this way and is statted like a local home, the same
+/// limit the engine's check has.
+fn is_network_home(home: &std::path::Path) -> bool {
+    let text = home.to_string_lossy();
+    let sep = |c: Option<&u8>| matches!(c, Some(b'\\' | b'/'));
+    let b = text.as_bytes();
+    // `\\?\`, `\\.\` or `\??\`, then `X:` and the end or a separator.
+    let prefix = sep(b.first())
+        && sep(b.get(3))
+        && match (b.get(1), b.get(2)) {
+            (Some(b'?'), Some(b'?')) => true,
+            (c, Some(b'?' | b'.')) => sep(c),
+            _ => false,
+        };
+    let drive = b.get(4).is_some_and(u8::is_ascii_alphabetic) && b.get(5) == Some(&b':') && (b.len() == 6 || sep(b.get(6)));
+    if prefix {
+        return !drive;
+    }
+    sep(b.first()) && sep(b.get(1))
 }
 
 fn strip_tilde_prefix(path: &str) -> Option<&str> {
@@ -505,7 +556,9 @@ fn strip_tilde_prefix(path: &str) -> Option<&str> {
 
 fn split_tilde_rest(rest: &str) -> impl Iterator<Item = &str> {
     let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
-    rest.split(is_sep).filter(|s| !s.is_empty())
+    // `.` parts normalise away (`~/Docs/./a.docx` is `~/Docs/a.docx`); `..` parts are
+    // kept so expansion still rejects them and contraction never resolves them.
+    rest.split(is_sep).filter(|s| !s.is_empty() && *s != ".")
 }
 
 fn strip_home_prefix<'a>(path: &'a std::path::Path, home: &std::path::Path) -> Option<Vec<std::path::Component<'a>>> {
@@ -533,62 +586,207 @@ fn strip_home_prefix<'a>(path: &'a std::path::Path, home: &std::path::Path) -> O
     Some(path_comps.collect())
 }
 
-/// Contracts a path inside `home` to `~/...` with `/` separators for cross-OS profile sync (#8189).
-/// Paths outside `home`, containing `..`, or (on Unix) literal backslashes are returned unchanged.
-pub(crate) fn contract_recent_path_with(path: &str, home: Option<&std::path::Path>) -> String {
+/// Contracts a path inside any of `homes` to `~/...` with `/` separators for cross-OS
+/// profile sync (#8189). A lexical contraction is accepted only when expanding it back
+/// against the same homes resolves to the original path: when both homes hold the same
+/// relative file, the legacy absolute would otherwise save as `~/...` and reload as the
+/// preferred home's different file (and two listed absolutes would collapse into one at
+/// load dedupe), so no candidate passing the round-trip check means the path stays
+/// absolute (#8954). The legacy home still contracts when the preferred file is missing
+/// (expansion falls back to it). The round-trip check goes through
+/// [`expand_recent_path_with`], which never stats a network home. Paths outside every
+/// home, containing `..`, or (on Unix) literal backslashes are returned unchanged. The
+/// tilde-input normalisation branch is unchanged by the guard.
+pub(crate) fn contract_recent_path_with(path: &str, homes: &[std::path::PathBuf]) -> String {
     if let Some(rest) = strip_tilde_prefix(path) {
         let parts: Vec<_> = split_tilde_rest(rest).collect();
         return if parts.is_empty() { path.to_string() } else { format!("~/{}", parts.join("/")) };
     }
-    let Some(home) = home else {
-        return path.to_string();
-    };
-    let Some(rel) = strip_home_prefix(std::path::Path::new(path), home) else {
-        return path.to_string();
-    };
+    for home in homes {
+        if let Some(contracted) = contract_home_path(path, home) {
+            let expanded = expand_recent_path_with(&contracted, homes);
+            if same_path(std::path::Path::new(&expanded), std::path::Path::new(path)) {
+                return contracted;
+            }
+        }
+    }
+    path.to_string()
+}
+
+/// Whether `a` and `b` are the same path, component by component: separator and `.`
+/// spelling do not defeat it, and on Windows neither does case — the same equality
+/// [`strip_home_prefix`] contracts by, applied in both directions with nothing left over.
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    strip_home_prefix(a, b).is_some_and(|rel| rel.is_empty()) && strip_home_prefix(b, a).is_some_and(|rel| rel.is_empty())
+}
+
+/// `path` contracted against the one `home`, or `None` when it is not a plain path inside it
+/// (outside it, the home folder itself, or holding `..` or a literal backslash).
+fn contract_home_path(path: &str, home: &std::path::Path) -> Option<String> {
+    let rel = strip_home_prefix(std::path::Path::new(path), home)?;
     let mut parts = Vec::new();
     for c in rel {
         match c {
             std::path::Component::Normal(s) => {
                 let s = s.to_string_lossy();
                 if s.contains('\\') {
-                    return path.to_string();
+                    return None;
                 }
                 parts.push(s);
             }
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
-                return path.to_string();
+                return None;
             }
         }
     }
-    if parts.is_empty() { path.to_string() } else { format!("~/{}", parts.join("/")) }
+    if parts.is_empty() { None } else { Some(format!("~/{}", parts.join("/"))) }
 }
 
-/// Expands a `~/...` recent-file path against `home`; other paths (or entries whose components
-/// would replace `home`, such as `..` or a Windows drive prefix) are returned unchanged (#8189).
-pub(crate) fn expand_recent_path_with(path: &str, home: Option<&std::path::Path>) -> String {
+/// Expands a `~/...` recent-file path against `homes`; other paths (or entries whose
+/// components would replace a home, such as `..` or a Windows drive prefix) are returned
+/// unchanged (#8189). A candidate wins only when statting it (`fs::metadata`, which follows
+/// symlinks) says a regular file is there: a missing file or a directory at the preferred
+/// home falls through to the next candidate, so an entry minted under the legacy home
+/// (#8954) resolves to the file that exists. A stat error other than `NotFound` at the
+/// preferred home proves neither absence nor kind, so the preferred join is kept instead
+/// of silently resolving to a different file; at a later candidate such an error wins
+/// nothing, and the preferred join is kept unless a later candidate is a regular file.
+/// `metadata` follows symlinks, so a dangling
+/// symlink at the preferred home stats as `NotFound` and the legacy home may win although
+/// the link itself is there; that is accepted and pinned by a test. A network home is
+/// never statted at any position: a preferred network home returns its join unstated and
+/// a later network candidate is skipped, because even checking existence can make Windows
+/// authenticate to that host (#2852). With a single candidate there is nothing to fall
+/// back to, so its join is returned unstated, byte-identical to the single-home behaviour
+/// before this fallback existed. When no candidate wins, the preferred join is kept.
+pub(crate) fn expand_recent_path_with(path: &str, homes: &[std::path::PathBuf]) -> String {
     let Some(rest) = strip_tilde_prefix(path) else {
         return path.to_string();
     };
-    let Some(home) = home else {
+    let Some(preferred) = homes.first() else {
         return path.to_string();
     };
-    let mut out = home.to_path_buf();
+    let mut parts = Vec::new();
     for part in split_tilde_rest(rest) {
         let mut comps = std::path::Path::new(part).components();
         if !matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None)) {
             return path.to_string();
         }
-        out.push(part);
+        parts.push(part);
     }
-    out.to_string_lossy().into_owned()
+    let join = |home: &std::path::Path| {
+        let mut out = home.to_path_buf();
+        for part in &parts {
+            out.push(part);
+        }
+        out
+    };
+    if homes.len() == 1 || is_network_home(preferred) {
+        return join(preferred).to_string_lossy().into_owned();
+    }
+    for (index, home) in homes.iter().enumerate() {
+        if is_network_home(home) {
+            continue;
+        }
+        let candidate = join(home);
+        match candidate_outcome(std::fs::metadata(&candidate)) {
+            CandidateOutcome::File => return candidate.to_string_lossy().into_owned(),
+            // Only the preferred candidate may win on an inconclusive stat: falling back
+            // to a different file on a permission error would silently change the entry.
+            CandidateOutcome::Present if index == 0 => return candidate.to_string_lossy().into_owned(),
+            CandidateOutcome::Present | CandidateOutcome::NotFileOrMissing => {}
+        }
+    }
+    join(preferred).to_string_lossy().into_owned()
+}
+
+/// How a candidate home's file may be used by [`expand_recent_path_with`].
+enum CandidateOutcome {
+    /// A regular file is there: the candidate wins.
+    File,
+    /// Statting failed for a reason other than `NotFound` (permissions, a component that
+    /// is not a directory, ...): absence and kind are both unproven. At the preferred home
+    /// this is treated as present and wins; at a later home it wins nothing.
+    Present,
+    /// Nothing usable is there: missing (`NotFound`, including a dangling symlink whose
+    /// target is gone) or not a regular file. The next candidate may win.
+    NotFileOrMissing,
+}
+
+/// Classifies the `fs::metadata` of one expanded candidate.
+fn candidate_outcome(stat: std::io::Result<std::fs::Metadata>) -> CandidateOutcome {
+    match stat {
+        Ok(md) if md.is_file() => CandidateOutcome::File,
+        Ok(_) => CandidateOutcome::NotFileOrMissing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => CandidateOutcome::NotFileOrMissing,
+        Err(_) => CandidateOutcome::Present,
+    }
+}
+
+/// Whether the stored recent entry `stored` is the entry `supplied` expands to (or is
+/// `supplied` itself): the identity/expansion-equal match. `expanded` is
+/// `expand_recent_path_with(supplied, homes)` computed once by the caller, so a
+/// filesystem change mid-scan cannot switch candidates and match a second document.
+/// An absolute `supplied` matches only the identical entry, as it always has.
+pub(crate) fn recent_expansion_matches_with(stored: &str, supplied: &str, expanded: &str) -> bool {
+    stored == supplied || expanded == stored
+}
+
+/// Whether the stored recent entry `stored` contracts to the same `~/...` form as the
+/// tilde `supplied`. Used only as a fallback when no expansion-equal entry exists:
+/// re-expanding a tilde argument at removal time can resolve under a different home
+/// candidate than the stored entry did at load if the filesystem changed in between,
+/// while the contracted form of the stored absolute is the stable `~/...` (#8954).
+pub(crate) fn recent_contracted_matches_with(stored: &str, supplied: &str, homes: &[std::path::PathBuf]) -> bool {
+    if strip_tilde_prefix(supplied).is_none() {
+        return false;
+    }
+    let contracted = contract_recent_path_with(supplied, homes);
+    if !contracted.starts_with("~/") {
+        return false;
+    }
+    // The stored side contracts lexically (any home, no round-trip guard): this fallback
+    // matches the spelling of an entry loaded under the legacy resolution, and the
+    // save-time identity guard in `contract_recent_path_with` must not defeat it.
+    if strip_tilde_prefix(stored).is_some() {
+        return contracted == contract_recent_path_with(stored, homes);
+    }
+    homes.iter().any(|home| contract_home_path(stored, home).as_deref() == Some(contracted.as_str()))
+}
+
+/// Removes the recent entry `supplied` denotes from `recents`, returning how many were
+/// removed. `supplied` is expanded once, before the first pass; exactly the
+/// expansion-equal entry is removed first; the contracted-form
+/// fallback runs only when that removed nothing (and `supplied` is a tilde path), so a
+/// tilde removal never takes a second document that merely shares the contracted form
+/// (#8954). The fallback likewise removes only the first contracted match: several
+/// stored spellings can contract to the same `~/...` (e.g. non-canonical `./` spellings
+/// kept verbatim from when each document was opened), and the list is most-recent-first,
+/// so the first match is the most recent of them — one document per removal, always.
+/// An absolute `supplied` behaves as it always has: identical entries only.
+pub(crate) fn remove_recent_entry_with(recents: &mut Vec<String>, supplied: &str, homes: &[std::path::PathBuf]) -> usize {
+    let before = recents.len();
+    let expanded = expand_recent_path_with(supplied, homes);
+    recents.retain(|r| !recent_expansion_matches_with(r, supplied, &expanded));
+    let first_contracted = (recents.len() == before && strip_tilde_prefix(supplied).is_some())
+        .then(|| recents.iter().position(|r| recent_contracted_matches_with(r, supplied, homes)))
+        .flatten();
+    if let Some(pos) = first_contracted {
+        recents.remove(pos);
+    }
+    before - recents.len()
+}
+
+/// [`remove_recent_entry_with`] over [`home_candidates`].
+pub(crate) fn remove_recent_entry(recents: &mut Vec<String>, supplied: &str) -> usize {
+    remove_recent_entry_with(recents, supplied, &home_candidates())
 }
 
 pub(crate) fn contract_recent_path(path: &str) -> String {
-    contract_recent_path_with(path, home_dir().as_deref())
+    contract_recent_path_with(path, &home_candidates())
 }
 
 pub(crate) fn expand_recent_path(path: &str) -> String {
-    expand_recent_path_with(path, home_dir().as_deref())
+    expand_recent_path_with(path, &home_candidates())
 }

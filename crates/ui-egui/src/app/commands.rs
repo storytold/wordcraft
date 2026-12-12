@@ -1064,10 +1064,10 @@ impl WordApp {
                 let Some(path) = p.get("path").and_then(Value::as_str) else {
                     return Some(Err("`path` must name a document on the recent list".into()));
                 };
-                let resolved = crate::prefs::expand_recent_path(path);
-                let before = self.ui.recent.len();
-                self.ui.recent.retain(|r| r != path && r != &resolved);
-                if self.ui.recent.len() == before {
+                // One document per removal: the expansion-equal entry first, contracted
+                // form only as a fallback (#8954). The count reported is the true one.
+                let removed = crate::prefs::remove_recent_entry(&mut self.ui.recent, path);
+                if removed == 0 {
                     return Some(Err(format!("`{path}` is not on the recent list")));
                 }
                 let saved = self.flush_prefs();
@@ -1075,7 +1075,7 @@ impl WordApp {
                     let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(path.to_string());
                     self.status(i18n::fmt(tl!("Removed {name} from the recent list"), &[("name", &name)]));
                 }
-                let mut r = json!({"removed": 1, "recent": self.ui.recent});
+                let mut r = json!({"removed": removed, "recent": self.ui.recent});
                 add_saved(&mut r, saved);
                 r
             }
