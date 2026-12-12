@@ -2515,6 +2515,152 @@ fn projector_rejects_literal_lt_in_skipped_attribute_values() {
     );
 }
 
+fn assert_literal_lt_error_and_clean_state(label: &str, xml: &str) {
+    let mut proj = MceProjector::new(xml);
+    assert!(matches!(proj.next_event().expect("root start"), ProjectedEvent::Event(Event::Start(_))), "{label}: expected root Start");
+    match proj.next_event() {
+        Err(XmlError::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{label}: expected InvalidData for literal '<'"),
+        Err(other) => panic!("{label}: must error with InvalidData, got {other}"),
+        Ok(_) => panic!("{label}: must error with InvalidData, got Ok"),
+    }
+    assert!(proj.budget_exceeded().is_none(), "{label}: literal '<' must not set budget_exceeded");
+    assert_eq!(
+        resolve_element(proj.resolver(), QName(b"p:x")).0,
+        ResolveResult::Bound(Namespace(b"urn:outer")),
+        "{label}: local xmlns:p binding must not leak"
+    );
+    assert!(matches!(proj.next_event().expect("fused eof"), ProjectedEvent::Event(Event::Eof)), "{label}: projector must fuse to EOF");
+}
+
+#[test]
+fn projector_rejects_literal_lt_on_selected_choice_and_fallback_wrappers() {
+    let selected_choice = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:outer"><mc:AlternateContent><mc:Choice Requires="w" xmlns:p="urn:leak" a="<"><w:ok/></mc:Choice><mc:Fallback><w:bad/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let selected_choice_empty = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:outer"><mc:AlternateContent><mc:Choice Requires="w" a='<'/><mc:Fallback><w:bad/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let selected_choice_xmlns = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:outer"><mc:AlternateContent><mc:Choice Requires="w" xmlns:q="<"><w:ok/></mc:Choice></mc:AlternateContent></w:p>"#
+    );
+    let selected_fallback = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="urn:outer"><mc:AlternateContent><mc:Choice Requires="mac"><w:bad/></mc:Choice><mc:Fallback xmlns:p="urn:leak" a="<"><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let selected_fallback_only = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:outer"><mc:AlternateContent><mc:Fallback a="foo<bar"><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let selected_fallback_empty = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:outer"><mc:AlternateContent><mc:Fallback a="<"/></mc:AlternateContent></w:p>"#
+    );
+    for (label, xml) in [
+        ("selected Choice a=\"<\"", selected_choice),
+        ("selected empty Choice a='<'", selected_choice_empty),
+        ("selected Choice xmlns:q=\"<\"", selected_choice_xmlns),
+        ("selected Fallback a=\"<\"", selected_fallback),
+        ("selected Fallback-only embedded '<'", selected_fallback_only),
+        ("selected empty Fallback a=\"<\"", selected_fallback_empty),
+    ] {
+        assert_literal_lt_error_and_clean_state(label, &xml);
+    }
+
+    // Control: escaped `<` on selected Choice and selected Fallback stay Clean.
+    let escaped_choice = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice Requires="w" a="&lt;" b="&#60;" xmlns:q="urn:&lt;"><w:ok/></mc:Choice></mc:AlternateContent></w:p>"#
+    );
+    let escaped_fallback = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"/><mc:Fallback a="&lt;" b="&#x3C;"><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let expected = vec![
+        Step::Start(NS_W.to_string(), "p".to_string()),
+        Step::Empty(NS_W.to_string(), "ok".to_string()),
+        Step::End(NS_W.to_string(), "p".to_string()),
+    ];
+    assert_eq!(project(&escaped_choice).expect("escaped Choice must stay Clean"), expected);
+    assert_eq!(project(&escaped_fallback).expect("escaped Fallback must stay Clean"), expected);
+}
+
+#[test]
+fn projector_rejects_literal_lt_on_alternate_content_wrapper() {
+    let ac_attr = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:outer"><mc:AlternateContent xmlns:p="urn:leak" a="<"><mc:Choice Requires="w"><w:ok/></mc:Choice></mc:AlternateContent></w:p>"#
+    );
+    let ac_empty = format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:outer"><mc:AlternateContent a='<'/></w:p>"#);
+    let ac_xmlns = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:outer"><mc:AlternateContent xmlns:q="<"><mc:Choice Requires="w"><w:ok/></mc:Choice></mc:AlternateContent></w:p>"#
+    );
+    let ac_nested_in_fallback = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:outer"><mc:AlternateContent><mc:Fallback><mc:AlternateContent xmlns:p="urn:leak" a="<"><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    for (label, xml) in [
+        ("AlternateContent a=\"<\"", ac_attr),
+        ("empty AlternateContent a='<'", ac_empty),
+        ("AlternateContent xmlns:q=\"<\"", ac_xmlns),
+        ("nested AlternateContent replayed from Fallback lookahead", ac_nested_in_fallback),
+    ] {
+        assert_literal_lt_error_and_clean_state(label, &xml);
+    }
+
+    // Control: escaped `<` on AlternateContent stays Clean.
+    let escaped_ac = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent a="&lt;" b="&#60;" xmlns:q="urn:&lt;"><mc:Choice Requires="w"><w:ok/></mc:Choice></mc:AlternateContent></w:p>"#
+    );
+    assert_eq!(
+        project(&escaped_ac).expect("escaped AlternateContent must stay Clean"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Empty(NS_W.to_string(), "ok".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn projector_rejects_literal_lt_on_process_content_unwrapped_wrapper() {
+    let pc_exact = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="urn:strip" xmlns:p="urn:outer" mc:Ignorable="z" mc:ProcessContent="z:wrap"><z:wrap xmlns:p="urn:leak" a="<"><w:ok/></z:wrap></w:p>"#
+    );
+    let pc_empty_wildcard = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="urn:strip" xmlns:p="urn:outer" mc:Ignorable="z" mc:ProcessContent="z:*"><z:wrap a='<'/></w:p>"#
+    );
+    let pc_xmlns = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="urn:strip" xmlns:p="urn:outer" mc:Ignorable="z" mc:ProcessContent="z:wrap"><z:wrap xmlns:q="<"><w:ok/></z:wrap></w:p>"#
+    );
+    for (label, xml) in [
+        ("ProcessContent unwrapped exact QName a=\"<\"", pc_exact),
+        ("ProcessContent unwrapped empty wildcard a='<'", pc_empty_wildcard),
+        ("ProcessContent unwrapped xmlns:q=\"<\"", pc_xmlns),
+    ] {
+        assert_literal_lt_error_and_clean_state(label, &xml);
+    }
+
+    // Scope restoration check: mc:Ignorable declared on the rejected unwrapped wrapper must not persist.
+    let pc_scope_restore = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="urn:strip" xmlns:y="urn:other" mc:Ignorable="z" mc:ProcessContent="z:wrap"><z:wrap mc:Ignorable="y" a="<"><w:ok/></z:wrap></w:p>"#
+    );
+    let mut proj = MceProjector::new(&pc_scope_restore);
+    assert!(matches!(proj.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+    match proj.next_event() {
+        Err(XmlError::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::InvalidData),
+        Err(other) => panic!("expected InvalidData, got {other}"),
+        Ok(_) => panic!("expected InvalidData, got Ok"),
+    }
+    assert!(proj.ignorable_scope_status(b"urn:other") == IgnorableScopeStatus::Kept);
+    assert!(matches!(proj.next_event().expect("fused eof"), ProjectedEvent::Event(Event::Eof)));
+
+    // Control: escaped `<` on ProcessContent unwrapped wrapper stays Clean and unwraps <w:ok/>.
+    let escaped_pc = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="urn:strip" mc:Ignorable="z" mc:ProcessContent="z:wrap"><z:wrap a="&lt;" b="&#x3C;" xmlns:q="urn:&lt;"><w:ok/></z:wrap></w:p>"#
+    );
+    assert_eq!(
+        project(&escaped_pc).expect("escaped ProcessContent wrapper must stay Clean"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Empty(NS_W.to_string(), "ok".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+}
+
 fn project_and_measure_uri_work(xml: &str) -> (Vec<Step>, usize) {
     let mut proj = MceProjector::new(xml);
     let mut steps = Vec::new();
