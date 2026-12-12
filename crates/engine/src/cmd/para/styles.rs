@@ -256,24 +256,327 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
         }
     }
 
+    fn text_fill_variants() -> Result<Vec<(String, Vec<String>, wordcraft_doc::wordart::TextFill)>, serde_json::Error> {
+        use serde::Serialize;
+        use serde::ser::{Impossible, SerializeMap};
+        use wordcraft_doc::props::Rgb;
+        use wordcraft_doc::wordart::{GradStop, TextFill};
+
+        struct CaptureTag(Option<String>);
+        impl serde::Serializer for &mut CaptureTag {
+            type Ok = ();
+            type Error = serde::de::value::Error;
+            type SerializeSeq = Impossible<(), Self::Error>;
+            type SerializeTuple = Impossible<(), Self::Error>;
+            type SerializeTupleStruct = Impossible<(), Self::Error>;
+            type SerializeTupleVariant = Impossible<(), Self::Error>;
+            type SerializeMap = Impossible<(), Self::Error>;
+            type SerializeStruct = Impossible<(), Self::Error>;
+            type SerializeStructVariant = Impossible<(), Self::Error>;
+            fn serialize_str(self, v: &str) -> Result<(), Self::Error> {
+                self.0 = Some(v.to_string());
+                Ok(())
+            }
+            fn serialize_bool(self, _: bool) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_i8(self, _: i8) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_i16(self, _: i16) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_i32(self, _: i32) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_i64(self, _: i64) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_u8(self, _: u8) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_u16(self, _: u16) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_u32(self, _: u32) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_u64(self, _: u64) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_f32(self, _: f32) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_f64(self, _: f64) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_char(self, _: char) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_bytes(self, _: &[u8]) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_none(self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_unit(self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_unit_struct(self, _: &'static str) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, _: &T) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_struct_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeStructVariant, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+        }
+
+        struct VariantFields {
+            tag: Option<String>,
+            keys: Vec<String>,
+        }
+        impl SerializeMap for VariantFields {
+            type Ok = (String, Vec<String>);
+            type Error = serde::de::value::Error;
+            fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), Self::Error> {
+                let mut cap = CaptureTag(None);
+                key.serialize(&mut cap)?;
+                if let Some(k) = cap.0 {
+                    self.keys.push(k);
+                }
+                Ok(())
+            }
+            fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+                if self.keys.last().is_some_and(|k| k == "type") {
+                    let mut cap = CaptureTag(None);
+                    value.serialize(&mut cap)?;
+                    self.tag = cap.0;
+                }
+                Ok(())
+            }
+            fn end(self) -> Result<Self::Ok, Self::Error> {
+                Ok((self.tag.unwrap_or_default(), self.keys))
+            }
+        }
+        impl serde::ser::SerializeStruct for VariantFields {
+            type Ok = (String, Vec<String>);
+            type Error = serde::de::value::Error;
+            fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), Self::Error> {
+                self.keys.push(key.to_string());
+                if key == "type" {
+                    let mut cap = CaptureTag(None);
+                    value.serialize(&mut cap)?;
+                    self.tag = cap.0;
+                }
+                Ok(())
+            }
+            fn end(self) -> Result<Self::Ok, Self::Error> {
+                Ok((self.tag.unwrap_or_default(), self.keys))
+            }
+        }
+        struct FieldOrderSer;
+        impl serde::Serializer for FieldOrderSer {
+            type Ok = (String, Vec<String>);
+            type Error = serde::de::value::Error;
+            type SerializeSeq = Impossible<Self::Ok, Self::Error>;
+            type SerializeTuple = Impossible<Self::Ok, Self::Error>;
+            type SerializeTupleStruct = Impossible<Self::Ok, Self::Error>;
+            type SerializeTupleVariant = Impossible<Self::Ok, Self::Error>;
+            type SerializeMap = VariantFields;
+            type SerializeStruct = VariantFields;
+            type SerializeStructVariant = Impossible<Self::Ok, Self::Error>;
+            fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+                Ok(VariantFields { tag: None, keys: Vec::new() })
+            }
+            fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, Self::Error> {
+                Ok(VariantFields { tag: None, keys: Vec::new() })
+            }
+            fn serialize_bool(self, _: bool) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_i8(self, _: i8) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_i16(self, _: i16) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_i32(self, _: i32) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_i64(self, _: i64) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_u8(self, _: u8) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_u16(self, _: u16) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_u32(self, _: u32) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_u64(self, _: u64) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_f32(self, _: f32) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_f64(self, _: f64) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_char(self, _: char) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_str(self, _: &str) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, _: &T) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: &T,
+            ) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+
+            fn serialize_struct_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeStructVariant, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+        }
+
+        let samples = [
+            TextFill::None,
+            TextFill::Solid { color: Rgb::BLACK, transparency: 0.0 },
+            TextFill::Gradient { stops: vec![GradStop { pos: 0.0, color: Rgb::BLACK, transparency: 0.0 }], angle: 0.0 },
+        ];
+        // Exhaustive match so adding a variant or field to `TextFill` fails to compile here.
+        for sample in &samples {
+            match sample {
+                TextFill::None => {}
+                TextFill::Solid { color: _, transparency: _ } => {}
+                TextFill::Gradient { stops: _, angle: _ } => {}
+            }
+        }
+        samples
+            .into_iter()
+            .map(|sample| {
+                let (tag, keys) =
+                    sample.serialize(FieldOrderSer).map_err(|e| serde::de::Error::custom(format!("failed to build TextFill schema: {e}")))?;
+                if tag.is_empty() {
+                    return Err(serde::de::Error::custom("failed to build TextFill schema: missing tag"));
+                }
+                Ok((tag, keys, sample))
+            })
+            .collect()
+    }
+
     // Internally tagged enums buffer their fields before decoding them, bypassing StrictMap.
     fn validate_text_fill(path: &str, fill: &Value) -> Result<(), serde_json::Error> {
         let fill_path = format!("{path}.fill");
+        let variants = text_fill_variants()?;
         let tag = fill.get("type").or_else(|| fill.get(0));
-        // Serde's numeric variant indices follow the TextFill declaration order.
-        let fields: &[_] = match (tag.and_then(Value::as_str), tag.and_then(Value::as_u64)) {
-            (Some("none"), _) | (_, Some(0)) => &["type"],
-            (Some("solid"), _) | (_, Some(1)) => &["type", "color", "transparency"],
-            (Some("gradient"), _) | (_, Some(2)) => &["type", "stops", "angle"],
-            _ => return Ok(()), // The regular decoder reports missing or unknown tags.
+        let fields = match (tag.and_then(Value::as_str), tag.and_then(Value::as_u64)) {
+            (Some(name), _) => variants.iter().find(|(tag, _, _)| tag == name).map(|(_, keys, _)| keys),
+            (_, Some(index)) => variants
+                .iter()
+                .find(|(_, _, sample)| {
+                    let Ok(Value::Object(mut obj)) = serde_json::to_value(sample) else {
+                        return false;
+                    };
+                    obj.insert("type".to_string(), Value::from(index));
+                    let val = Value::Object(obj);
+                    <wordcraft_doc::wordart::TextFill as serde::Deserialize>::deserialize(StrictDe { value: &val, path: String::new() })
+                        .is_ok_and(|decoded| std::mem::discriminant(&decoded) == std::mem::discriminant(sample))
+                })
+                .map(|(_, keys, _)| keys),
+            _ => None,
+        };
+        let Some(fields) = fields else {
+            return Ok(()); // The regular decoder reports missing or unknown tags.
         };
         let stops = if let Some(map) = fill.as_object() {
-            if let Some(key) = map.keys().find(|key| !fields.contains(&key.as_str())) {
-                return Err(serde::de::Error::custom(format!("`{fill_path}`: unknown field `{key}`, {}", format_expected(fields))));
+            if let Some(key) = map.keys().find(|key| !fields.iter().any(|allowed| allowed == *key)) {
+                let expected: Vec<&str> = fields.iter().map(String::as_str).collect();
+                return Err(serde::de::Error::custom(format!("`{fill_path}`: unknown field `{key}`, {}", format_expected(&expected))));
             }
             map.get("stops")
-        } else if fields.contains(&"stops") {
-            fill.get(1)
+        } else if let Some(pos) = fields.iter().filter(|k| k.as_str() != "type").position(|k| k == "stops") {
+            fill.get(pos + 1)
         } else {
             None
         };
