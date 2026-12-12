@@ -561,9 +561,14 @@ pub(super) fn record_doctype_shape(cell: &DoctypeCell) {
     record_shape(|| shape_key("XML-DOCTYPE", &doctype_cell_variant(cell)));
 }
 
-fn validate_fixture_shapes(bytes: &[u8]) -> HashSet<String> {
+/// Validate a committed fixture's HEAD bytes and collect the shapes it emits. The bytes are
+/// presented under the fixture's own repository filename: a shape whose defect is a relation
+/// between the bytes and the supplied filename (CT-FILENAME-MAIN-TYPE) can only be exhibited
+/// under that presentation, which is also the filename the consumer measurement used. The
+/// bytes themselves still come from the committed HEAD blob, never the working tree.
+fn validate_fixture_shapes(bytes: &[u8], fixture_path: &Path) -> HashSet<String> {
     EMITTED_SHAPES.with_borrow_mut(|slot| *slot = Some(HashSet::new()));
-    crate::validate_bytes(bytes);
+    crate::validate_limited(bytes, crate::Limits::default(), Some(fixture_path));
     EMITTED_SHAPES.with_borrow_mut(|slot| slot.take().expect("fixture validation was traced"))
 }
 
@@ -940,7 +945,7 @@ fn check_record<'a>(
                         }
                     };
                     if rec.status == RecordStatus::Anchored && rec.fixture_sha256.as_ref() == Some(&actual_sha) {
-                        let shapes = validate_fixture_shapes(&head_bytes);
+                        let shapes = validate_fixture_shapes(&head_bytes, Path::new(path));
                         let missing: Vec<_> =
                             std::iter::once(&rec.shape_key).chain(&rec.combined_shapes).filter(|shape| !shapes.contains(*shape)).collect();
                         if !missing.is_empty() {
@@ -3416,8 +3421,38 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         basis: Basis::Construction { kind: ConstructionKind::MissingPackageManifest, why: "OPC package has no [Content_Types].xml manifest" },
     },
     ProvenanceEntry { rule: "PKG-NO-MAIN", variant: "default", basis: pending_attestation(&["05-no-main"], Isolation::OneFactor, None) },
+    ProvenanceEntry {
+        rule: "PKG-CONCATENATED",
+        variant: "default",
+        basis: Basis::Measured {
+            probes: &[
+                "30-pkg-concatenated-win",
+                "30-pkg-concatenated-win-s2",
+                "30-pkg-concatenated-mac-20261130",
+                "30-pkg-concatenated-win-20261127",
+                "30-pkg-concatenated-win-20261127-ext",
+            ],
+            isolation: Isolation::OneFactor,
+            spec: None,
+        },
+    },
     ProvenanceEntry { rule: "CT-UNDECLARED", variant: "default", basis: pending_attestation(&["06-ct-undeclared"], Isolation::OneFactor, None) },
     ProvenanceEntry { rule: "CT-MAIN-TYPE", variant: "default", basis: pending_attestation(&["07-ct-main-type"], Isolation::OneFactor, None) },
+    ProvenanceEntry {
+        rule: "CT-FILENAME-MAIN-TYPE",
+        variant: "default",
+        basis: Basis::Measured {
+            probes: &[
+                "31-ct-filename-main-type-win",
+                "31-ct-filename-main-type-win-s2",
+                "31-ct-filename-main-type-mac-20261130",
+                "31-ct-filename-main-type-win-20261127",
+                "31-ct-filename-main-type-win-20261127-ext",
+            ],
+            isolation: Isolation::OneFactor,
+            spec: None,
+        },
+    },
     ProvenanceEntry {
         rule: "CT-DUP-MAIN",
         variant: "default",
