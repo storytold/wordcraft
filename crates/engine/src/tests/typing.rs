@@ -552,12 +552,20 @@ fn user_autocorrect_rule_overrides_builtin_arrow() {
 fn user_autocorrect_arrow_keeps_surrounding_char_props() {
     let mut s = s();
     run(&mut s, "tools.autocorrect", json!({"add": {"from": "==>", "to": "\u{279C}"}}));
+    // A font and size other than the defaults, so a replacement inserted with default
+    // formatting would show.
+    run(&mut s, "format.font", json!({"name": "Courier New"}));
+    run(&mut s, "format.size", json!({"size": 18.0}));
     typ(&mut s, "a ==> b");
     let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
-    let chars: Vec<char> = p.text.chars().collect();
-    let arrow = chars.iter().position(|&c| c == '\u{279C}').expect("arrow inserted");
+    // props_of_char takes byte offsets.
+    let byte_of = |ch: char| p.text.char_indices().find(|&(_, c)| c == ch).map(|(i, _)| i);
+    let arrow = byte_of('\u{279C}').expect("arrow inserted");
+    let b = byte_of('b').expect("b typed");
+    assert_eq!(p.props_of_char(arrow).font.as_deref(), Some("Courier New"));
+    assert_eq!(p.props_of_char(arrow).size, Some(18.0));
     assert_eq!(p.props_of_char(arrow), p.props_of_char(0));
-    assert_eq!(p.props_of_char(arrow), p.props_of_char(chars.len() - 1));
+    assert_eq!(p.props_of_char(arrow), p.props_of_char(b));
 }
 
 /// #835: the English replacement list applies only to English text. Polish "i" ("and") stays
