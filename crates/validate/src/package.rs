@@ -1699,22 +1699,49 @@ fn eocd_start_in(bytes: &[u8], start: usize, end: usize) -> bool {
 }
 
 /// Whether the footer at `footer` declares a comment consisting of exactly
-/// one EOCD record that declares the same directory (start, count) as the
-/// footer itself. Such a comment is a duplicate pointer to the directory the
-/// footer already selects: it is not a second archive, it introduces no
-/// alternative boundary, and a reader selecting either record lands on the
-/// same directory, so the comment does not make a boundary unresolved. Any
-/// other EOCD-bearing comment — a record declaring a different directory,
-/// bytes before or after the record, or more than one record — is not a
-/// duplicate pointer; its ownership is never adjudicated.
+/// one EOCD record that selects the same directory as the footer itself.
+/// Such a comment is a duplicate pointer to the directory the footer already
+/// selects: it is not a second archive, it introduces no alternative
+/// boundary, and a reader selecting either record lands on the same
+/// directory, so the comment does not make a boundary unresolved. The pair
+/// must be consistent single-disk ZIP32 records in which only the directory
+/// size field may differ — the one field a reader ignores when both records
+/// agree on start and count. Neither count nor start may be a ZIP64
+/// sentinel: a sentinel record is resolved through a locator the comment
+/// copy does not carry, so raw field equality would not imply the same
+/// selection. The this-disk count (the count a reader selects by) must
+/// equal the total on both records, both disk numbers must be zero, the
+/// copied record must declare no comment of its own (a nonzero inner
+/// comment would end it at a different boundary than the footer's), and no
+/// second EOCD signature may start inside the comment — one could hide in
+/// the size field. Any other EOCD-bearing comment — a record declaring a
+/// different directory, bytes before or after the record, or more than one
+/// record — is not a duplicate pointer; its ownership is never adjudicated.
 fn duplicate_pointer_comment(bytes: &[u8], footer: usize, comment: u16) -> bool {
-    if comment != 22 {
+    if comment != 22 || footer + 44 > bytes.len() {
         return false;
     }
     let inner = footer + 22;
-    u32_at(bytes, inner) == Some(0x0605_4B50)
-        && u32_at(bytes, inner + 16) == u32_at(bytes, footer + 16)
-        && u16_at(bytes, inner + 10) == u16_at(bytes, footer + 10)
+    let Some(count) = u16_at(bytes, footer + 10) else {
+        return false;
+    };
+    let Some(start) = u32_at(bytes, footer + 16) else {
+        return false;
+    };
+    u32_at(bytes, footer) == Some(0x0605_4B50)
+        && u32_at(bytes, inner) == Some(0x0605_4B50)
+        && u16_at(bytes, footer + 4) == Some(0)
+        && u16_at(bytes, footer + 6) == Some(0)
+        && u16_at(bytes, inner + 4) == Some(0)
+        && u16_at(bytes, inner + 6) == Some(0)
+        && count != u16::MAX
+        && u16_at(bytes, footer + 8) == Some(count)
+        && u16_at(bytes, inner + 8) == Some(count)
+        && u16_at(bytes, inner + 10) == Some(count)
+        && start != u32::MAX
+        && u32_at(bytes, inner + 16) == Some(start)
+        && u16_at(bytes, inner + 20) == Some(0)
+        && !eocd_start_in(bytes, inner + 1, footer + 44)
 }
 
 /// Isolated loading reuses the normal entry, decompression and XML budgets. `None` when the slice is not a

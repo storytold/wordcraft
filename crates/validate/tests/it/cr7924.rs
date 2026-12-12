@@ -1254,3 +1254,100 @@ fn an_overlapped_outer_footer_still_blocks_its_own_comment() {
         }
     }
 }
+
+/// A duplicate pointer must agree on every field a reader selects by, not
+/// just the directory start and total count: a copied record that declares
+/// a comment of its own ends at a different boundary than the footer that
+/// carries it, a copied record whose comment runs past the end of the file
+/// selects nothing at all, and a copied record whose this-disk count
+/// differs selects a different number of entries. None of them is the same
+/// selection, so each leaves the boundary unresolved.
+#[test]
+fn a_duplicate_pointer_must_agree_on_every_selection_field() {
+    let ordinary = Doc::minimal().build();
+    let footer = ordinary.len() - 22;
+    let real_count = u16::from_le_bytes(ordinary[footer + 10..footer + 12].try_into().unwrap());
+
+    // Swapped comment lengths: the record in the comment declares a comment
+    // of its own reaching a whole second archive, so it is an exact-end
+    // outer footer claiming that archive as its comment — an alternative
+    // boundary, not a duplicate pointer.
+    let mut swapped = ordinary[footer..].to_vec();
+    swapped[20..22].copy_from_slice(&(ordinary.len() as u16).to_le_bytes());
+    let mut whole = with_comment(ordinary.clone(), &swapped);
+    whole.extend_from_slice(&ordinary);
+    let report = validate_bytes(&whole);
+    assert!(!concatenated(&report), "{report:?}");
+    assert!(noted(&report), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+
+    // A record whose own declared comment runs past the end of the file is
+    // selected by no reader: the carrying footer stays unresolved rather
+    // than passing silently.
+    let mut past_eof = ordinary[footer..].to_vec();
+    past_eof[20..22].copy_from_slice(&500u16.to_le_bytes());
+    let report = validate_bytes(&with_comment(ordinary.clone(), &past_eof));
+    assert!(!concatenated(&report), "{report:?}");
+    assert!(noted(&report), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+
+    // The this-disk count is the count a reader selects by: a record whose
+    // this-disk count differs from its total is a different selection.
+    let mut disk_count = ordinary[footer..].to_vec();
+    disk_count[8..10].copy_from_slice(&(real_count - 1).to_le_bytes());
+    let report = validate_bytes(&with_comment(ordinary.clone(), &disk_count));
+    assert!(!concatenated(&report), "{report:?}");
+    assert!(noted(&report), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+
+    // A second signature start hidden in the size field: with a further
+    // archive behind the comment, the signature completes a 22-byte record
+    // start inside the comment span, so the comment holds more than the one
+    // record and is not a duplicate pointer.
+    let mut size_sig = ordinary[footer..].to_vec();
+    size_sig[12..16].copy_from_slice(&0x06054b50u32.to_le_bytes());
+    let commented = with_comment(ordinary.clone(), &size_sig);
+    let report = pair(&commented, &ordinary);
+    assert!(!concatenated(&report), "{report:?}");
+    assert!(noted(&report), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+}
+
+/// ZIP64 sentinel fields are not a selection: a FULL64 footer's count and
+/// start are resolved through the ZIP64 locator before it, and a bare copy
+/// of the record as the archive's comment carries no locator, so raw field
+/// equality between the two records does not make the copy a duplicate
+/// pointer — alone, leading, or trailing. The same holds under partial
+/// saturation, where only the count is a sentinel: the real footer resolves
+/// its count through its locator, while the copy would be read as a ZIP32
+/// record with count 65535.
+#[test]
+fn a_zip64_sentinel_comment_is_not_a_duplicate_pointer() {
+    let ordinary = Doc::minimal().build();
+    let full64 = shaped(Doc::minimal(), FULL64);
+    let mut bare = full64[full64.len() - 22..].to_vec();
+    bare[12..16].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    let commented = with_comment(full64, &bare);
+    let alone = validate_bytes(&commented);
+    assert!(!concatenated(&alone), "{alone:?}");
+    assert!(noted(&alone), "{alone:?}");
+    assert_eq!(alone.verdict, Verdict::Incomplete, "{alone:?}");
+    for (label, report) in [("leading", pair(&commented, &ordinary)), ("trailing", pair(&ordinary, &commented))] {
+        assert!(!concatenated(&report), "{label}: {report:?}");
+        assert!(noted(&report), "{label}: {report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+    }
+
+    // Partial saturation: the start field holds the real directory start
+    // and only the count is a sentinel.
+    let mut partial = shaped(Doc::minimal(), FULL64);
+    let pfooter = partial.len() - 22;
+    let cd_start = partial.windows(4).position(|w| w == b"PK\x01\x02").unwrap() as u32;
+    partial[pfooter + 16..pfooter + 20].copy_from_slice(&cd_start.to_le_bytes());
+    let bare_partial = partial[pfooter..].to_vec();
+    let report = validate_bytes(&with_comment(partial, &bare_partial));
+    assert!(!concatenated(&report), "{report:?}");
+    assert!(noted(&report), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+}
