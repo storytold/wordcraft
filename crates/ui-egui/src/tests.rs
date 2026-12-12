@@ -2193,6 +2193,43 @@ fn title_and_account_buttons_work() {
     assert!(h.query_by_label("User name:").is_some());
 }
 
+/// #6418: selecting and copying the document title from the Rename Document dialog (opened from
+/// the title bar) populates the clipboard via both `Event::Copy` and `Cmd+C` on macOS.
+#[test]
+fn rename_document_copy_populates_clipboard_on_macos() {
+    use craft::host::target::{Os, ShellInfo};
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let spec = || {
+        craft::ui::InstallSpec::new(ShellInfo::default().os(Os::Mac), std::sync::Arc::new(craft::ui::testing::windows::NoWindows))
+            .clipboard(Clipboard::new(MemoryClipboard::default()))
+    };
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Document1 \u{2014} Not saved").click();
+    h.step();
+    let id = craft::ui::dialog::dialog_id("renameDocument");
+    assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.id == id), "renameDocument dialog is open");
+
+    let cmd = egui::Modifiers { command: true, mac_cmd: true, ..Default::default() };
+    h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: cmd });
+    h.step();
+    h.event(egui::Event::Copy);
+    h.step();
+    let copied = ClipboardHandle::of(&h.ctx).read_text().unwrap();
+    assert_eq!(copied.as_deref(), Some("Document1"), "Event::Copy in Rename Document must copy selected title");
+
+    // Also test Cmd+C key event directly without Event::Copy.
+    let _ = ClipboardHandle::of(&h.ctx).offer(&[ClipItem::Text("".into())]).unwrap();
+    h.event(egui::Event::Key { key: egui::Key::C, physical_key: None, pressed: true, repeat: false, modifiers: cmd });
+    h.step();
+    let copied_key = ClipboardHandle::of(&h.ctx).read_text().unwrap();
+    assert_eq!(copied_key.as_deref(), Some("Document1"), "Cmd+C in Rename Document must copy selected title");
+}
+
 /// A pointer drag on a pane's resize edge leaves no keyboard focus behind, so Ctrl and
 /// F-key shortcuts run right after it, docked or floating (#1756).
 #[test]
