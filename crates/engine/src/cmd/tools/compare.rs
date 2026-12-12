@@ -10,20 +10,21 @@ use wordcraft_doc::para::OBJ;
 pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
 
 /// What Compare / Combine compares (the More >> settings of Word's dialog).
-struct CompareOptions {
+#[derive(Default)]
+pub(super) struct CompareOptions {
     /// Differences only in letter case count as changes.
-    case: bool,
+    pub(super) case: bool,
     /// Differences only in white space count as changes.
-    white_space: bool,
+    pub(super) white_space: bool,
     /// Formatting differences become tracked formatting changes.
-    formatting: bool,
+    pub(super) formatting: bool,
     /// Changed paragraphs are compared character by character (else word by word).
-    characters: bool,
+    pub(super) characters: bool,
 }
 
 impl CompareOptions {
     /// The text a comparison sees: case folded and white space collapsed as the options say.
-    fn key(&self, t: &str) -> String {
+    pub(super) fn key(&self, t: &str) -> String {
         let t = if self.white_space { t.to_string() } else { t.split_whitespace().collect::<Vec<_>>().join(" ") };
         if self.case { t } else { t.to_lowercase() }
     }
@@ -37,6 +38,7 @@ struct DiffCtx<'a> {
     author: &'a str,
     date: &'a str,
     budget: &'a mut u64,
+    sim_budget: &'a mut u64,
     char_fallbacks: &'a mut usize,
     table_fallbacks: &'a mut usize,
     changes: usize,
@@ -123,6 +125,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let ins = (s.doc.revisions.len() - 1) as u32;
     s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, author.clone(), date.clone()));
     let del = (s.doc.revisions.len() - 1) as u32;
+    let mut sim_budget = MAX_SIM_BUDGET;
     let mut char_fallbacks = 0usize;
     let mut table_fallbacks = 0usize;
     let (out, changes) = {
@@ -133,6 +136,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
             author: &author,
             date: &date,
             budget: &mut budget,
+            sim_budget: &mut sim_budget,
             char_fallbacks: &mut char_fallbacks,
             table_fallbacks: &mut table_fallbacks,
             changes: 0,
@@ -410,7 +414,22 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 let (a, b) = (old.get(i), new.get(j));
                 // The revised block, with its formatting and object changes tracked.
                 if let (Some(Block::Para(pa)), Some(Block::Para(pb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
-                    if !same_objects(&doc.parts, ctx.opts, pa, pb) {
+                    if section_incompatible(pa, pb, ctx.opts, ctx.plain_revised) {
+                        if let Some(x) = a {
+                            out.push(Arc::new(mark_block(
+                                x,
+                                &|c| {
+                                    c.del.get_or_insert(ctx.del);
+                                },
+                                &|_| {},
+                            )));
+                            ctx.changes = ctx.changes.saturating_add(1);
+                        }
+                        if let Some(x) = b {
+                            out.push(Arc::new(mark_inserted_block(x, ctx.ins)));
+                            ctx.changes = ctx.changes.saturating_add(1);
+                        }
+                    } else if !same_objects(&doc.parts, ctx.opts, pa, pb) {
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
                         out.push(para_block(word_diff(doc, pa, pb, ctx)));
@@ -436,34 +455,20 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 k += 1;
             }
             Some(_) => {
-                // A run of deletions and insertions: changed paragraphs pair up and are diffed
-                // word by word (or by character); the rest are deleted or inserted whole.
+                // A run of deletions and insertions: changed paragraphs pair up by text similarity
+                // and are diffed word by word (or by character); unpartnered blocks are deleted
+                // or inserted whole.
                 let run = ops.get(k..).unwrap_or_default().iter().take_while(|o| **o != Op::Same).count();
                 let dels = ops.get(k..k + run).unwrap_or_default().iter().filter(|o| **o == Op::Del).count();
                 let inss = run - dels;
-                for x in 0..dels.max(inss) {
-                    let (a, b) = (if x < dels { old.get(i + x) } else { None }, if x < inss { new.get(j + x) } else { None });
-                    match (a.map(|x| &**x), b.map(|x| &**x)) {
-                        (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
-                        _ => {
-                            if let Some(x) = a {
-                                out.push(Arc::new(mark_block(
-                                    x,
-                                    &|c| {
-                                        // An existing deletion is another author's: keep their revision
-                                        // stamp instead of re-attributing the paragraph to this compare.
-                                        c.del.get_or_insert(ctx.del);
-                                    },
-                                    &|_| {},
-                                )));
-                            }
-                            if let Some(x) = b {
-                                out.push(Arc::new(mark_block(x, &|c| c.ins = Some(ctx.ins), &|c| c.del = None)));
-                            }
-                        }
-                    }
-                    ctx.changes = ctx.changes.saturating_add(1);
-                }
+                let old_slice = old.get(i..i + dels).unwrap_or_default();
+                let new_slice = new.get(j..j + inss).unwrap_or_default();
+                let run_cap = MAX_RUN_SIM_BUDGET.min(*ctx.sim_budget);
+                let mut run_budget = run_cap;
+                let pairs = align_block_run(old_slice, new_slice, ctx.opts, ctx.plain_revised, &mut run_budget);
+                *ctx.sim_budget = ctx.sim_budget.saturating_sub(run_cap.saturating_sub(run_budget));
+                let added = emit_run_pairs(doc, &pairs, old_slice, new_slice, ctx, &mut out);
+                ctx.changes = ctx.changes.saturating_add(added);
                 i += dels;
                 j += inss;
                 k += run.max(1);
@@ -2128,4 +2133,430 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         }
     }
     p
+}
+
+/// Per-run similarity LCS cell allowance.
+const MAX_RUN_SIM_BUDGET: u64 = 5_000_000;
+/// Aggregate document-wide similarity LCS cell budget across all edit runs.
+const MAX_SIM_BUDGET: u64 = 25_000_000;
+
+/// Returns a copy of `b` with all text runs and paragraph marks marked as inserted under `ins`,
+/// clearing foreign revision metadata including paragraph-level and section formatting changes.
+fn mark_inserted_block(b: &Block, ins: u32) -> Block {
+    let mut out = b.clone();
+    let mut todo = vec![&mut out];
+    while let Some(blk) = todo.pop() {
+        match blk {
+            Block::Para(p) => {
+                let len = p.len();
+                let _ = p.format(0, len, &|c| {
+                    c.ins = Some(ins);
+                    c.del = None;
+                    c.fmt_change = None;
+                });
+                p.mark.ins = Some(ins);
+                p.mark.del = None;
+                p.mark.fmt_change = None;
+                p.props.fmt_change = None;
+                if let Some(sec) = p.section.as_deref_mut() {
+                    sec.fmt_change = None;
+                    sec.headers = Default::default();
+                    sec.footers = Default::default();
+                }
+                p.touch();
+            }
+            Block::Table(t) => {
+                for c in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+                    todo.extend(c.blocks.iter_mut().map(Arc::make_mut));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Emits alignment pairs within an edit run, diffing paired paragraphs or emitting whole-block
+/// deletions and insertions.
+fn emit_run_pairs(
+    doc: &mut Document,
+    pairs: &[RunPair],
+    old_s: &[Arc<Block>],
+    new_s: &[Arc<Block>],
+    ctx: &mut DiffCtx<'_>,
+    out: &mut Vec<Arc<Block>>,
+) -> usize {
+    let mut changes = 0usize;
+    for &pair in pairs {
+        match pair {
+            RunPair::Diff(u, v) => {
+                if let (Some(Block::Para(pa)), Some(Block::Para(pb))) = (old_s.get(u).map(|x| &**x), new_s.get(v).map(|x| &**x)) {
+                    if section_incompatible(pa, pb, ctx.opts, ctx.plain_revised) {
+                        if let Some(x) = old_s.get(u) {
+                            out.push(Arc::new(mark_block(
+                                x,
+                                &|c| {
+                                    c.del.get_or_insert(ctx.del);
+                                },
+                                &|_| {},
+                            )));
+                            changes += 1;
+                        }
+                        if let Some(x) = new_s.get(v) {
+                            out.push(Arc::new(mark_inserted_block(x, ctx.ins)));
+                            changes += 1;
+                        }
+                    } else {
+                        out.push(para_block(word_diff(doc, pa, pb, ctx)));
+                        changes += 1;
+                    }
+                }
+            }
+            RunPair::Del(u) => {
+                if let Some(x) = old_s.get(u) {
+                    out.push(Arc::new(mark_block(
+                        x,
+                        &|c| {
+                            c.del.get_or_insert(ctx.del);
+                        },
+                        &|_| {},
+                    )));
+                    changes += 1;
+                }
+            }
+            RunPair::Ins(v) => {
+                if let Some(x) = new_s.get(v) {
+                    out.push(Arc::new(mark_inserted_block(x, ctx.ins)));
+                    changes += 1;
+                }
+            }
+        }
+    }
+    changes
+}
+
+/// Minimum word-level similarity score (out of 1000) to pair two differing paragraphs.
+#[cfg_attr(not(test), allow(dead_code))]
+const SIMILARITY_THRESHOLD: u32 = 400;
+
+/// Minimum character similarity required to pair single-token paragraphs (such as headings)
+/// when word tokenization shares zero common words.
+#[cfg_attr(not(test), allow(dead_code))]
+const SINGLE_TOKEN_SIMILARITY_THRESHOLD: u32 = 700;
+
+/// Maximum number of word tokens considered per paragraph when computing similarity scores.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const MAX_SIM_WORDS: usize = 500;
+
+/// Maximum number of characters considered per paragraph when computing character similarity scores.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const MAX_SIM_CHARS: usize = 200;
+
+/// Precomputed representation of a block for fast paragraph similarity scoring.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub(super) enum PrecomputedBlock<'a> {
+    /// A non-paragraph block (e.g. table), which does not participate in similarity scoring.
+    NonPara,
+    /// A paragraph block with normalized text and token representations.
+    Para { key: &'a str, has_cjk: bool, words: Vec<&'a str>, chars: Vec<char> },
+}
+
+/// Samples up to `limit` items from `iter` (head, interior, and tail when longer than `limit`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn sample_bounded<T>(iter: impl Iterator<Item = T> + Clone, limit: usize) -> Vec<T> {
+    let total = iter.clone().count();
+    if total <= limit {
+        return iter.collect();
+    }
+    let head = limit / 3;
+    let tail = limit / 3;
+    let mid = limit.saturating_sub(head).saturating_sub(tail);
+    let mid_start = (total / 2).saturating_sub(mid / 2).max(head);
+    let mid_end = mid_start.saturating_add(mid).min(total.saturating_sub(tail));
+    let tail_start = total.saturating_sub(tail);
+    let mut out = Vec::with_capacity(limit);
+    for (i, item) in iter.enumerate() {
+        if i < head || (i >= mid_start && i < mid_end) || i >= tail_start {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Extracts a bounded sample of whitespace-delimited words from `key` (head, interior, tail).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn sample_words(key: &str, limit: usize) -> Vec<&str> {
+    sample_bounded(key.split_whitespace(), limit)
+}
+
+/// Extracts a bounded sample of non-whitespace characters from `key` (head, interior, tail).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn sample_chars(key: &str, limit: usize) -> Vec<char> {
+    sample_bounded(key.chars().filter(|c| !c.is_whitespace()), limit)
+}
+
+/// Extracts a precomputed token representation for a single block.
+#[cfg_attr(not(test), allow(dead_code))]
+fn precompute_block<'a>(block: &Block, key: Option<&'a str>) -> PrecomputedBlock<'a> {
+    match (block, key) {
+        (Block::Para(_), Some(key)) => PrecomputedBlock::Para {
+            key,
+            has_cjk: key.chars().any(wordcraft_fonts::is_cjk),
+            words: sample_words(key, MAX_SIM_WORDS),
+            chars: sample_chars(key, MAX_SIM_CHARS),
+        },
+        _ => PrecomputedBlock::NonPara,
+    }
+}
+
+/// Extracts precomputed token representations for a sequence of blocks.
+#[cfg(test)]
+pub(super) fn precompute_blocks<'a>(blocks: &'a [Arc<Block>], keys: &'a [Option<String>]) -> Vec<PrecomputedBlock<'a>> {
+    blocks.iter().zip(keys).map(|(b, k)| precompute_block(b, k.as_deref())).collect()
+}
+
+/// Alignment step within a run of changed blocks.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RunPair {
+    Diff(usize, usize),
+    Del(usize),
+    Ins(usize),
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+const MAX_RUN_ALIGN_CELLS: usize = 1_000_000;
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn section_incompatible(a: &Paragraph, b: &Paragraph, opts: &CompareOptions, plain_revised: bool) -> bool {
+    !plain_revised && opts.formatting && a.section.is_some() != b.section.is_some()
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn positional_fallback(n: usize, m: usize, old_b: &[Arc<Block>], new_b: &[Arc<Block>], opts: &CompareOptions, plain_rev: bool) -> Vec<RunPair> {
+    let mut pairs = Vec::with_capacity(n.max(m));
+    for x in 0..n.max(m) {
+        match (old_b.get(x), new_b.get(x)) {
+            (Some(a), Some(b)) if matches!((&**a, &**b), (Block::Para(pa), Block::Para(pb)) if !section_incompatible(pa, pb, opts, plain_rev)) => {
+                pairs.push(RunPair::Diff(x, x));
+            }
+            _ => {
+                if x < n {
+                    pairs.push(RunPair::Del(x));
+                }
+                if x < m {
+                    pairs.push(RunPair::Ins(x));
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// Pairs blocks in an edited run between exact matches using bounded similarity DP,
+/// falling back to positional pairing when limits or budgets are exceeded.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn align_block_run(
+    old_blocks: &[Arc<Block>],
+    new_blocks: &[Arc<Block>],
+    opts: &CompareOptions,
+    plain_revised: bool,
+    budget: &mut u64,
+) -> Vec<RunPair> {
+    let (n, m) = (old_blocks.len(), new_blocks.len());
+    if n == 0 {
+        return (0..m).map(RunPair::Ins).collect();
+    }
+    if m == 0 {
+        return (0..n).map(RunPair::Del).collect();
+    }
+    if n == 1 && m == 1 {
+        return match (old_blocks.first().map(|x| &**x), new_blocks.first().map(|x| &**x)) {
+            (Some(Block::Para(pa)), Some(Block::Para(pb))) if !section_incompatible(pa, pb, opts, plain_revised) => vec![RunPair::Diff(0, 0)],
+            _ => vec![RunPair::Del(0), RunPair::Ins(0)],
+        };
+    }
+    if n.saturating_mul(m) > MAX_RUN_ALIGN_CELLS {
+        return positional_fallback(n, m, old_blocks, new_blocks, opts, plain_revised);
+    }
+    let Some(scores) = compute_align_scores(old_blocks, new_blocks, opts, plain_revised, budget) else {
+        return positional_fallback(n, m, old_blocks, new_blocks, opts, plain_revised);
+    };
+    dp_align_from_scores(&scores, old_blocks, new_blocks, opts, plain_revised)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn dp_align_from_scores(scores: &[u32], old_b: &[Arc<Block>], new_b: &[Arc<Block>], opts: &CompareOptions, plain_rev: bool) -> Vec<RunPair> {
+    let (n, m) = (old_b.len(), new_b.len());
+    let stride = m.saturating_add(1);
+    let mut dp = vec![0u32; n.saturating_add(1).saturating_mul(stride)];
+    for u in 0..n {
+        for v in 0..m {
+            let mut best = dp[u * stride + v + 1].max(dp[(u + 1) * stride + v]);
+            let score = scores[u * m + v];
+            if score > 0 {
+                best = best.max(dp[u * stride + v].saturating_add(score));
+            }
+            dp[(u + 1) * stride + v + 1] = best;
+        }
+    }
+    if dp[n * stride + m] == 0 && n == m {
+        return positional_fallback(n, m, old_b, new_b, opts, plain_rev);
+    }
+    backtrack_align_dp(scores, &dp, n, m)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn compute_align_scores(old_b: &[Arc<Block>], new_b: &[Arc<Block>], opts: &CompareOptions, plain_rev: bool, budget: &mut u64) -> Option<Vec<u32>> {
+    let (n, m) = (old_b.len(), new_b.len());
+    let mut scores = vec![0u32; n.saturating_mul(m)];
+    let new_keys: Vec<std::cell::OnceCell<String>> = std::iter::repeat_with(std::cell::OnceCell::new).take(m).collect();
+    let mut new_cache: Vec<Option<PrecomputedBlock<'_>>> = vec![None; m];
+    let mut dp_buf = Vec::new();
+    for (u, ob) in old_b.iter().enumerate() {
+        let Block::Para(pa) = &**ob else { continue };
+        let key_a_cell = std::cell::OnceCell::new();
+        let mut a_cache: Option<PrecomputedBlock<'_>> = None;
+        for (v, nb) in new_b.iter().enumerate() {
+            let Block::Para(pb) = &**nb else { continue };
+            if section_incompatible(pa, pb, opts, plain_rev) {
+                continue;
+            }
+            let a = a_cache.get_or_insert_with(|| precompute_block(ob, Some(key_a_cell.get_or_init(|| opts.key(&pa.plain_text())).as_str())));
+            let b = new_cache[v].get_or_insert_with(|| precompute_block(nb, Some(new_keys[v].get_or_init(|| opts.key(&pb.plain_text())).as_str())));
+            scores[u * m + v] = para_similarity(a, b, opts, &mut dp_buf, budget)?;
+        }
+    }
+    Some(scores)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn backtrack_align_dp(scores: &[u32], dp: &[u32], n: usize, m: usize) -> Vec<RunPair> {
+    let stride = m.saturating_add(1);
+    let mut pairs = Vec::with_capacity(n.max(m));
+    let (mut u, mut v) = (n, m);
+    while u > 0 || v > 0 {
+        let cur = dp[u * stride + v];
+        let ps = if u > 0 && v > 0 { scores[(u - 1) * m + v - 1] } else { 0 };
+        if u > 0 && v > 0 && ps > 0 && cur == dp[(u - 1) * stride + v - 1].saturating_add(ps) {
+            pairs.push(RunPair::Diff(u - 1, v - 1));
+            u -= 1;
+            v -= 1;
+        } else if v > 0 && (u == 0 || cur == dp[u * stride + v - 1]) {
+            pairs.push(RunPair::Ins(v - 1));
+            v -= 1;
+        } else if u > 0 {
+            pairs.push(RunPair::Del(u - 1));
+            u -= 1;
+        } else {
+            break;
+        }
+    }
+    pairs.reverse();
+    pairs
+}
+
+/// Scores similarity (0..=1000) between two precomputed blocks using bounded LCS.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn para_similarity(
+    a: &PrecomputedBlock<'_>,
+    b: &PrecomputedBlock<'_>,
+    opts: &CompareOptions,
+    dp_buf: &mut Vec<u32>,
+    budget: &mut u64,
+) -> Option<u32> {
+    let (
+        PrecomputedBlock::Para { key: key_a, has_cjk: cjk_a, words: w_a, chars: ch_a },
+        PrecomputedBlock::Para { key: key_b, has_cjk: cjk_b, words: w_b, chars: ch_b },
+    ) = (a, b)
+    else {
+        return Some(0);
+    };
+    if key_a == key_b {
+        return Some(1000);
+    }
+    let score = if opts.characters || *cjk_a || *cjk_b {
+        score_tokens(ch_a, ch_b, dp_buf, budget)?
+    } else {
+        let word_score = score_tokens(w_a, w_b, dp_buf, budget)?;
+        if word_score == 0 && w_a.len() <= 1 && w_b.len() <= 1 {
+            let char_score = score_tokens(ch_a, ch_b, dp_buf, budget)?;
+            if char_score >= SINGLE_TOKEN_SIMILARITY_THRESHOLD { char_score } else { 0 }
+        } else {
+            word_score
+        }
+    };
+    // Paragraphs whose full keys differ cannot receive a perfect score even if bounded samples match.
+    Some(score.min(999))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn score_tokens<T: PartialEq>(tokens_a: &[T], tokens_b: &[T], dp_buf: &mut Vec<u32>, budget: &mut u64) -> Option<u32> {
+    let (len_a, len_b) = (tokens_a.len(), tokens_b.len());
+    if len_a == 0 && len_b == 0 {
+        return Some(1000);
+    }
+    if len_a == 0 || len_b == 0 {
+        return Some(0);
+    }
+    let total = len_a.saturating_add(len_b);
+    let max_possible = (2000u64 * len_a.min(len_b) as u64) / total as u64;
+    if max_possible < SIMILARITY_THRESHOLD as u64 {
+        return Some(0);
+    }
+    let lcs = lcs_len_bounded(tokens_a, tokens_b, dp_buf, budget)?;
+    let score = ((2000u64 * lcs as u64) / total as u64) as u32;
+    Some(if score >= SIMILARITY_THRESHOLD { score } else { 0 })
+}
+
+/// Computes the length of the longest common subsequence between `a` and `b`,
+/// charging prefix/suffix comparisons and core DP cells to `budget`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn lcs_len_bounded<T: PartialEq>(a: &[T], b: &[T], dp_buf: &mut Vec<u32>, budget: &mut u64) -> Option<usize> {
+    if a.is_empty() || b.is_empty() {
+        return Some(0);
+    }
+    let mut pre = 0usize;
+    while pre < a.len() && pre < b.len() {
+        *budget = budget.checked_sub(1)?;
+        if a.get(pre) != b.get(pre) {
+            break;
+        }
+        pre = pre.saturating_add(1);
+    }
+    let (a_mid, b_mid) = (a.get(pre..).unwrap_or_default(), b.get(pre..).unwrap_or_default());
+    let mut suf = 0usize;
+    while suf < a_mid.len() && suf < b_mid.len() {
+        *budget = budget.checked_sub(1)?;
+        if a_mid.get(a_mid.len() - 1 - suf) != b_mid.get(b_mid.len() - 1 - suf) {
+            break;
+        }
+        suf = suf.saturating_add(1);
+    }
+    let a_core = a_mid.get(..a_mid.len().saturating_sub(suf)).unwrap_or_default();
+    let b_core = b_mid.get(..b_mid.len().saturating_sub(suf)).unwrap_or_default();
+    if a_core.is_empty() || b_core.is_empty() {
+        return Some(pre.saturating_add(suf));
+    }
+    let cells = (a_core.len() as u64).saturating_mul(b_core.len() as u64);
+    *budget = budget.checked_sub(cells)?;
+    let (short, long) = if a_core.len() <= b_core.len() { (a_core, b_core) } else { (b_core, a_core) };
+    dp_buf.clear();
+    dp_buf.resize(short.len().saturating_add(1), 0);
+    for item_l in long {
+        let mut prev_diag = 0u32;
+        for (j, item_s) in short.iter().enumerate() {
+            let temp = dp_buf.get(j + 1).copied().unwrap_or(0);
+            let next = if item_l == item_s {
+                prev_diag.saturating_add(1)
+            } else {
+                dp_buf.get(j + 1).copied().unwrap_or(0).max(dp_buf.get(j).copied().unwrap_or(0))
+            };
+            if let Some(c) = dp_buf.get_mut(j + 1) {
+                *c = next;
+            }
+            prev_diag = temp;
+        }
+    }
+    Some(pre.saturating_add(suf).saturating_add(dp_buf.last().copied().unwrap_or(0) as usize))
 }
