@@ -644,7 +644,7 @@ fn column_segment_rects(
     doc: &wordcraft_doc::Document,
     segments: &[(wordcraft_doc::Pos, wordcraft_doc::Pos)],
     table_paragraphs: bool,
-    page_hint: Option<u32>,
+    page_hint: usize,
 ) -> Vec<(usize, wordcraft_geom::Rect)> {
     let mut out: Vec<(usize, wordcraft_geom::Rect)> = segments.iter()
         .flat_map(|(a, b)| layout.selection_rects(doc, a, b, page_hint))
