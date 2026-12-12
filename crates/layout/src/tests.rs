@@ -20041,6 +20041,35 @@ fn a_hyphen_before_a_slash_is_a_break_opportunity_like_word() {
     panic!("no width in the sweep wrapped the paragraph");
 }
 
+/// Word breaks after a hyphen before an opening guillemet ("Office «North Ural»-" / "«Branch»"),
+/// where UAX #14 keeps a hyphen with a quotation mark (LB19), so the first width that wraps breaks
+/// there instead of moving "Ural»-«Branch»" whole. A non-breaking hyphen (U+2011) gains no
+/// break: its first wrap is at the space.
+#[test]
+fn a_hyphen_before_an_opening_guillemet_is_a_break_opportunity_like_word() {
+    let first_wrap = |text: &str| -> Vec<String> {
+        for m in 100..=540 {
+            let mut d = Document::from_text(text);
+            d.last_section.margin_right = m as f32;
+            let l = lay(&d);
+            let lines: Vec<String> = l.pages[0]
+                .items
+                .iter()
+                .filter_map(|it| if let Placed::Lines { para, l0, l1, .. } = it { Some(&para.lines[*l0..*l1]) } else { None })
+                .flatten()
+                .map(|line| text[line.start..line.stop].to_string())
+                .collect();
+            if lines.len() >= 2 {
+                return lines;
+            }
+        }
+        panic!("no width in the sweep wrapped {text:?}");
+    };
+    assert_eq!(first_wrap("Office «North Ural»-«Branch»"), ["Office «North Ural»-", "«Branch»"]);
+    assert_eq!(first_wrap("Office North Ural-«Branch»"), ["Office North Ural-", "«Branch»"]);
+    assert_eq!(first_wrap("Office «North Ural»\u{2011}«Branch»"), ["Office «North ", "Ural»\u{2011}«Branch»"]);
+}
+
 /// A row of hyphens wraps at any hyphen in Word: after a gap, the row first fills the line and
 /// its rest goes on the next, where UAX #14 (LB21) keeps the hyphens together and the whole row
 /// moved to the next line. The first width that wraps must leave `Deed ` and part of the row on
