@@ -520,11 +520,25 @@ fn clipboard_section(s: &mut Session, v: &Value, copy: bool) -> CmdResult {
     Ok(r)
 }
 
+/// Whether a marker paragraph at `p` lies in one of the whole blocks `[first, end)` of
+/// `container`. Match the `container` prefix first, then read the block index immediately after
+/// it: a descendant paragraph inside a trailing table (`container` + `[1,0,0,0]`) belongs to block
+/// 1, while the next section's heading (`container` + `[2]`) belongs to block 2 and is excluded
+/// (#10131 review, finding 4897590129). An exact-parent check would misclassify table-cell
+/// markers as outside a section that actually contains them.
+fn marker_in_blocks(p: &Path, container: &[u32], first: usize, end: usize) -> bool {
+    p.0.len() > container.len()
+        && p.0.starts_with(container)
+        && (first..end).contains(&(p.0[container.len()] as usize))
+}
+
 /// `delete_range` keeps a control marker whose partner lies outside the deleted range. Whole-block
 /// removal must apply the same rule: refuse before editing if a control would be split.
 fn splits_control(s: &Session, container: &[u32], first: usize, end: usize) -> bool {
-    let inside = |p: &Path| p.parent() == container && (first..end).contains(&p.last());
-    s.doc.control_ranges(StoryRef::Body).iter().any(|r| inside(&r.start.path) != inside(&r.end.path))
+    s.doc.control_ranges(StoryRef::Body).iter().any(|r| {
+        marker_in_blocks(&r.start.path, container, first, end)
+            != marker_in_blocks(&r.end.path, container, first, end)
+    })
 }
 
 /// Bookmarks are marker pairs keyed by name. A whole-block removal that drops one marker while
@@ -534,12 +548,11 @@ fn splits_control(s: &Session, container: &[u32], first: usize, end: usize) -> b
 /// whole. An already-unpaired marker is not our concern here.
 fn splits_bookmark(s: &Session, container: &[u32], first: usize, end: usize) -> bool {
     use std::collections::HashMap;
-    let inside = |p: &Path| p.parent() == container && (first..end).contains(&p.last());
     let mut starts: HashMap<String, Vec<bool>> = HashMap::new();
     let mut ends: HashMap<String, Vec<bool>> = HashMap::new();
     for path in s.doc.para_paths(StoryRef::Body) {
         let Some(para) = s.doc.para(StoryRef::Body, &path) else { continue };
-        let removed = inside(&path);
+        let removed = marker_in_blocks(&path, container, first, end);
         for (_, obj) in para.objects_with_offsets() {
             match obj {
                 wordcraft_doc::InlineObject::BookmarkStart { name } => starts.entry(name.clone()).or_default().push(removed),
@@ -906,6 +919,33 @@ mod tests {
         assert!(s.run("nav.cut", &json!({"path": [2]})).is_err(), "cut must apply the same bookmark rule");
         assert_eq!(texts(&s), before, "a refused cut must leave the document untouched");
         assert_eq!(s.doc.bookmarks().len(), 1, "the bookmark pair stays intact");
+    }
+
+    #[test]
+    fn removing_a_section_with_a_bookmark_ending_in_its_table_is_allowed() {
+        // A bookmark that starts in heading A (`[0]`) and ends in a cell paragraph of A's own
+        // table (`[1,0,0,0]`) is wholly inside A's section (the next H1 is at `[2]`).
+        // `insert.bookmark` permits that range, so removing the section must be allowed: both
+        // markers are removed with it. The containment test must match the container prefix and
+        // inspect the block index immediately after it, so table descendants count as inside
+        // (#10131 review, finding 4897590129).
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "A\nB\nC"})).unwrap();
+        s.doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(Table::new(1, 1, 100.0))).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        s.run("para.heading1", &json!({})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 2, "off": 0}, "focus": {"block": 2, "off": 0}})).unwrap();
+        s.run("para.heading1", &json!({})).unwrap();
+        let props = CharProps::default();
+        let start = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        start.insert_object(start.len(), InlineObject::BookmarkStart { name: "cross".into() }, &props).unwrap();
+        let cell_path = Path(vec![1, 0, 0, 0]);
+        let end = s.doc.para_mut(StoryRef::Body, &cell_path).unwrap();
+        end.insert_object(end.len(), InlineObject::BookmarkEnd { name: "cross".into() }, &props).unwrap();
+        assert_eq!(s.doc.bookmarks().len(), 1, "the bookmark pair is intact before removal");
+
+        assert!(s.run("nav.remove", &json!({"path": [0]})).is_ok(), "the whole bookmark is inside the section being removed");
+        assert!(s.doc.bookmarks().is_empty(), "no endpoint survives");
     }
 
     #[test]
