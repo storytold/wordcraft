@@ -955,6 +955,11 @@ fn main() -> eframe::Result {
             if updates_unsafe {
                 app.disable_self_update();
             }
+            // A build that a distribution's package or a fork updates is never replaced by an
+            // official release.
+            if option_env!("WORDCRAFT_SELF_UPDATE").is_some_and(|v| v.trim().eq_ignore_ascii_case("off")) {
+                app.leave_updates_to_packager();
+            }
         }
         // Language packs from the suite's font store; an Install click is the person's own.
         // Nightly keeps its own store in the profile, so a pack installed there is not a
