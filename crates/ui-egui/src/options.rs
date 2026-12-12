@@ -10,7 +10,6 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show, ShowCollection, ShowContainer};
 use craft::ui::display::{Elide, Shade, Text};
-use craft::ui::form::{FieldDecimals, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow};
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -955,17 +954,7 @@ impl OptionsModel<'_> {
 
     /// The Read Aloud speed: a slider with its number, as the player's.
     fn read_aloud_speed(&mut self, ui: &mut Ui) -> bool {
-        use wordcraft_engine::speech::{MAX_RATE, MIN_RATE};
-        let rate = f64::from(self.app.session.read_aloud.rate());
-        let out = SliderField::new(tl!("Speed"), Bind::given(rate), f64::from(MIN_RATE)..=f64::from(MAX_RATE))
-            .step(0.05)
-            .field_decimals(FieldDecimals::Fixed(2))
-            .layout(SliderFieldLayout::Inline)
-            .short(true)
-            .unit(tl!("×"))
-            .show(ui);
-        // Committed, not live, so a drag doesn't restart the sentence on every frame.
-        let committed = out.edit.events.committed().copied();
+        let committed = crate::read_aloud::speed_control(ui, self.app.session.read_aloud.rate());
         if let Some(v) = committed {
             self.set("accessibility.readAloudSpeed", PrefValue::Float(v));
         }
