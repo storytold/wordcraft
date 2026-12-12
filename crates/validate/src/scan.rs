@@ -749,10 +749,11 @@ struct State {
     unresolved_families: u8,
     /// An unresolved `fldChar` was seen: a `w:fldChar` end that follows it may close a begin the scan never saw.
     fld_unresolved_seen: bool,
-
+    /// An `mc:AlternateContent` was entered: its skipped branches may hold a `w:fldChar` begin that a later end closes.
+    fld_alt_skipped: bool,
     /// An unresolved `contentPart` was seen (see `PartScan::content_part_unresolved`).
     content_part_unresolved: bool,
-    /// A `w:fldChar` end at depth 0 was not counted because an unresolved `fldChar` precedes it.
+    /// A `w:fldChar` end at depth 0 was not counted because an unresolved `fldChar` or a skipped `mc:AlternateContent` precedes it.
     fld_end_withheld: bool,
     frames: Vec<Frame>,
     del_depth: i64,
@@ -1536,6 +1537,7 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
     let is_mc = id.ns == Some(NS_MC.as_bytes());
     let is_alt = id.local == "AlternateContent" && (is_mc || id.unresolved);
     if is_alt {
+        state.fld_alt_skipped = true;
         state.alt_depth += 1;
         state.alt_seq += 1;
         state.alt_stack.push(AltCtx {
@@ -3411,7 +3413,7 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
                     Some("end") => {
                         if state.fld_depth == 0 {
                             if state.fld_state_unknown {
-                            } else if state.fld_unresolved_seen {
+                            } else if state.fld_unresolved_seen || state.fld_alt_skipped {
                                 state.fld_end_withheld = true;
                             } else {
                                 state.fld_extra_end += 1;
@@ -3818,7 +3820,7 @@ fn completion_dependent_pending(state: &State) -> bool {
         package_loss: "independent";
     }
 
-    (state.fld_depth > 0 && !state.fld_noncanonical)
+    ((state.fld_depth > 0 || state.fld_end_withheld) && !state.fld_noncanonical)
         || state.move_from_start != state.move_from_end
         || state.move_to_start != state.move_to_end
         || state.move_from_names != state.move_to_names
