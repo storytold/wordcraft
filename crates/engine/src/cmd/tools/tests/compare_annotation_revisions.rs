@@ -3343,3 +3343,49 @@ fn compare_ruby_empty_emitted_base_preserves_surviving_whitespace_state() {
     assert_eq!(plain_text_after_review_cmd(&bwd_doc, "review.acceptAll"), "new X");
     assert_eq!(plain_text_after_review_cmd(&bwd_doc, "review.rejectAll"), "old X");
 }
+
+/// #8137: appending N adjacent matched Ruby guides in `word_diff` must not rescan the output
+/// paragraph prefix via `Paragraph::objects_before` on each guide (which would be O(N^2) in
+/// `wordcraft_doc::work::count`).
+#[test]
+fn compare_ruby_adjacent_matched_guides_append_is_linear() {
+    let build_para = |n: usize, tail: &str| {
+        let mut p = Paragraph::new();
+        let props = CharProps::default();
+        for _ in 0..n {
+            p.text.push(wordcraft_doc::para::OBJ);
+            p.objects.push(ruby_with_text("漢", "かん", false));
+        }
+        p.text.push_str(tail);
+        p.runs.push(wordcraft_doc::para::Run { len: p.text.len(), props });
+        p
+    };
+    let measure = |tag: &str, n: usize| -> (u64, Document) {
+        let mut orig = Document::new();
+        orig.body = vec![para_block(build_para(n, " old"))];
+        let mut rev = Document::new();
+        rev.body = vec![para_block(build_para(n, " new"))];
+        let rev_path = save_temp_json(tag, &rev);
+        let params = json!({"path": rev_path.to_string_lossy(), "whiteSpace": false, "level": "word"});
+        let mut s = Session::new(orig);
+        let steps = wordcraft_doc::work::count(|| {
+            s.run("review.compare", &params).unwrap();
+        });
+        let _ = std::fs::remove_file(&rev_path);
+        assert_all_revision_indices_valid(&s.doc);
+        (steps, s.doc)
+    };
+
+    let (small_steps, small_doc) = measure("ruby-append-500", 500);
+    let (big_steps, big_doc) = measure("ruby-append-4000", 4_000);
+
+    assert_eq!(small_doc.body[0].as_para().unwrap().objects.len(), 500);
+    assert_eq!(big_doc.body[0].as_para().unwrap().objects.len(), 4_000);
+    assert_eq!(plain_text_after_review_cmd(&small_doc, "review.acceptAll"), format!("{} new", "漢".repeat(500)));
+    assert_eq!(plain_text_after_review_cmd(&small_doc, "review.rejectAll"), format!("{} old", "漢".repeat(500)));
+    // 8x input size must scale linearly (not 64x quadratic); allow generous slack for O(N) scans.
+    assert!(
+        big_steps <= small_steps.saturating_mul(16).saturating_add(4_000),
+        "8x Ruby count must not scale quadratically: N=500 took {small_steps} steps, N=4000 took {big_steps} steps"
+    );
+}

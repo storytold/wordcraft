@@ -2904,6 +2904,10 @@ fn output_props(side: &mut SideProps<'_>, t: Option<&Tok<'_>>, fallback: &CharPr
 }
 
 /// Add a token at the end of `p` with `props`.
+///
+/// `p` is built sequentially from `Paragraph::new()` inside `word_diff`, so appending an inline
+/// object directly onto `p.text`/`p.objects`/`p.runs` preserves every `Paragraph` invariant in
+/// O(1) without rescanning the prefix through `Paragraph::objects_before`.
 fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
     let at = p.len();
     match t {
@@ -2913,7 +2917,13 @@ fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
         Some(Tok::Obj(o, _)) => {
             let mut obj = (*o).clone();
             strip_object_revisions(&mut obj);
-            let _ = p.insert_object(at, obj, props);
+            p.text.push(OBJ);
+            p.objects.push(obj);
+            match p.runs.last_mut() {
+                Some(r) if r.props == *props => r.len += OBJ.len_utf8(),
+                _ => p.runs.push(wordcraft_doc::para::Run { len: OBJ.len_utf8(), props: props.clone() }),
+            }
+            p.touch();
         }
         None => {}
     }
