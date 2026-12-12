@@ -112,12 +112,90 @@ pub fn names_in(s: &Session, a: &Pos, b: &Pos, caret_mark: Option<&wordcraft_doc
     out
 }
 
+/// Update `pos` after `super::join_next_para(s, story, path)` joined the paragraph at
+/// `path.with_last(path.last() + 1)` onto the end of `path` (which had length `pre_len` before
+/// the join), removing the following block from their shared container.
+fn remap_after_join(pos: &mut Pos, story: StoryRef, path: &wordcraft_doc::Path, pre_len: usize) {
+    if pos.story != story {
+        return;
+    }
+    let Some((&idx, parent)) = path.0.split_last() else { return };
+    let depth = parent.len();
+    if pos.path.0.len() <= depth || &pos.path.0[..depth] != parent {
+        return;
+    }
+    let Some(next) = idx.checked_add(1) else { return };
+    if pos.path.0[depth] == next && pos.path.0.len() == path.0.len() {
+        pos.path.0[depth] = idx;
+        pos.off = pos.off.saturating_add(pre_len);
+    } else if pos.path.0[depth] > next {
+        pos.path.0[depth] -= 1;
+    }
+}
+
+/// Update `pos` after `super::remove_empty_para(s, story, path)` removed the empty paragraph at
+/// `path`: later siblings (including a following table containing `pos`) shift back by one, and an
+/// anchor on `path` itself moves into a table that shifted into `path` (or to offset 0 of a
+/// following paragraph).
+fn remap_after_remove_empty_para(doc: &wordcraft_doc::Document, pos: &mut Pos, story: StoryRef, path: &wordcraft_doc::Path) {
+    if pos.story != story {
+        return;
+    }
+    let Some((&idx, parent)) = path.0.split_last() else { return };
+    let depth = parent.len();
+    if pos.path.0.len() <= depth || &pos.path.0[..depth] != parent {
+        return;
+    }
+    if pos.path.0[depth] > idx {
+        pos.path.0[depth] -= 1;
+    } else if pos.path == *path {
+        if let Some(first) = crate::cmd::review::first_para_in_table(doc, story, path) {
+            pos.path = first;
+        }
+        pos.off = 0;
+    }
+}
+
+/// Update `pos` after removing an emptied terminal paragraph at `path`: an anchor in that
+/// paragraph clamps to the end of the preceding paragraph in the container.
+fn remap_after_remove_trailing_para(doc: &wordcraft_doc::Document, pos: &mut Pos, story: StoryRef, path: &wordcraft_doc::Path) {
+    if pos.story == story && pos.path == *path {
+        *pos = doc.clamp(&Pos { off: usize::MAX, ..pos.clone() });
+    }
+}
+
+/// Update `pos` after deleting bytes `a..b` from paragraph `(story, path)`.
+fn remap_after_delete(pos: &mut Pos, story: StoryRef, path: &wordcraft_doc::Path, a: usize, b: usize) {
+    if pos.story == story && pos.path == *path {
+        if pos.off > b {
+            pos.off -= b - a;
+        } else if pos.off > a {
+            pos.off = a;
+        }
+    }
+}
+
+/// Apply `f` to the active review anchor (if any) and both endpoints of the saved body selection
+/// restored by Close Header (`hf_return`).
+fn for_each_tracked_pos(anchor: &mut Option<&mut Pos>, hf_return: &mut Option<Selection>, mut f: impl FnMut(&mut Pos)) {
+    if let Some(pos) = anchor.as_deref_mut() {
+        f(pos);
+    }
+    if let Some(ret) = hf_return.as_mut() {
+        f(&mut ret.anchor);
+        f(&mut ret.focus);
+    }
+}
+
 /// Accept or reject every end of the moves named `names`: accepting removes the source and
-/// keeps the destination, rejecting removes the destination and restores the source.
-pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool) -> Result<(), CmdError> {
+/// keeps the destination, rejecting removes the destination and restores the source. Remaps
+/// `anchor` (if given) and `s.hf_return` (if set) through any deletions, empty-paragraph
+/// removals, paragraph joins, and terminal-paragraph removals performed while resolving moves.
+pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool, mut anchor: Option<&mut Pos>) -> Result<(), CmdError> {
     if names.is_empty() {
         return Ok(());
     }
+    let mut hf_candidates = std::collections::HashSet::new();
     let named = |s: &Session, r: Option<u32>| s.doc.move_name(r).is_some_and(|n| names.contains(n));
     for st in stories(s) {
         for path in s.doc.para_paths(st).into_iter().rev() {
@@ -132,6 +210,7 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool) -> Resul
             for (a, b, ins, del) in ranges.into_iter().rev() {
                 if (del && accept) || (ins && !accept) {
                     para.delete(a, b)?;
+                    for_each_tracked_pos(&mut anchor, &mut s.hf_return, |pos| remap_after_delete(pos, st, &path, a, b));
                 } else {
                     para.format(a, b, &|c| {
                         if ins {
@@ -146,9 +225,28 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool) -> Resul
             if !mark_ins && !mark_del {
                 continue;
             }
-            // A moved paragraph mark that goes away joins the next paragraph to this one.
-            if ((mark_del && accept) || (mark_ins && !accept)) && super::join_next_para(s, st, &path)? {
-                continue;
+            // A moved paragraph mark that goes away follows the same empty-paragraph removal and
+            // join rules as `review::resolve_para` (including removing an empty paragraph before a
+            // table while preserving a sole separator between two tables).
+            if (mark_del && accept) || (mark_ins && !accept) {
+                let pre_len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
+                match crate::cmd::review::remove_resolved_mark(s, st, &path, pre_len, &mut hf_candidates)? {
+                    Some(crate::cmd::review::MarkRemoval::EmptyPara) => {
+                        let doc = &s.doc;
+                        for_each_tracked_pos(&mut anchor, &mut s.hf_return, |pos| remap_after_remove_empty_para(doc, pos, st, &path));
+                        continue;
+                    }
+                    Some(crate::cmd::review::MarkRemoval::Joined(pre_len)) => {
+                        for_each_tracked_pos(&mut anchor, &mut s.hf_return, |pos| remap_after_join(pos, st, &path, pre_len));
+                        continue;
+                    }
+                    Some(crate::cmd::review::MarkRemoval::TrailingPara) => {
+                        let doc = &s.doc;
+                        for_each_tracked_pos(&mut anchor, &mut s.hf_return, |pos| remap_after_remove_trailing_para(doc, pos, st, &path));
+                        continue;
+                    }
+                    None => {}
+                }
             }
             let para = s.doc.para_mut(st, &path)?;
             if mark_ins {
@@ -160,6 +258,7 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool) -> Resul
             para.touch();
         }
     }
+    crate::cmd::review::prune_unreferenced_hf_ids(&mut s.doc, &hf_candidates);
     Ok(())
 }
 

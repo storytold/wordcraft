@@ -227,6 +227,20 @@ pub fn made_revision(kind: RevisionKind, author: String, utc: String) -> Revisio
     Revision::made_at(kind, author, date, utc)
 }
 
+/// Whether another block (a paragraph or a table) follows `path` in the same container without
+/// making two tables adjacent if `path` is removed (adjacent tables join into one in DOCX).
+pub fn can_remove_before_next(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -> bool {
+    let Some(next) = path.last().checked_add(1).and_then(|i| s.doc.block(story, &path.with_last(i))) else {
+        return false;
+    };
+    if matches!(next, wordcraft_doc::Block::Table(_))
+        && path.last().checked_sub(1).is_some_and(|i| matches!(s.doc.block(story, &path.with_last(i)), Some(wordcraft_doc::Block::Table(_))))
+    {
+        return false;
+    }
+    true
+}
+
 /// Whether the paragraph at `path` is followed by another paragraph in the same container (so
 /// its paragraph mark can be removed by joining the two).
 pub fn has_next_para(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -> bool {
@@ -251,12 +265,14 @@ pub fn join_next_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Pa
     Ok(true)
 }
 
-/// Remove the paragraph at `path` when it is empty, carries no section break and another
-/// paragraph follows in the same container: the next paragraph keeps its own properties. Returns
-/// `false`, changing nothing, otherwise.
+/// Remove the paragraph at `path` when it is empty, carries no section break and another block
+/// (a paragraph or a table) follows in the same container without making two tables adjacent: a
+/// following paragraph keeps its own properties, and a following table is an independent block.
+/// Returns `false`, changing nothing, otherwise (a story's or cell's last paragraph, or the sole
+/// separating paragraph between two tables, stays).
 pub fn remove_empty_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<bool, CmdError> {
     let empty = s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none());
-    if !empty || !has_next_para(s, story, path) {
+    if !empty || !can_remove_before_next(s, story, path) {
         return Ok(false);
     }
     s.doc.remove_block(story, path)?;
