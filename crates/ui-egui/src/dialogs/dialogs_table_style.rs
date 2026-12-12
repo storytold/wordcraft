@@ -246,11 +246,11 @@ pub fn region_changes(r: &TableRegion, basis: &TableRegion) -> Value {
 }
 
 /// Apply the border picker's `edges` choice to `b` with `pen`: All, None, Outside and Inside set
-/// their edges; a single edge toggles.
+/// their edges. A single edge toggles off when it already matches the pen.
 pub fn pick_edges(b: &mut Borders, edges: &str, pen: &BorderPen) {
     let none = Border { style: BorderStyle::None, width: 0.0, color: None, space: 0.0 };
     let line = pen.line();
-    let toggle = |e: &mut Option<Border>| *e = Some(if e.is_some_and(|x| x.is_visible()) { none } else { line });
+    let toggle = |e: &mut Option<Border>| *e = Some(if *e == Some(line) { none } else { line });
     match edges {
         "all" => *b = Borders::all(line),
         "none" => *b = Borders::all(none),
@@ -355,6 +355,41 @@ fn look_for(mut look: TableLook, part: TablePart) -> TableLook {
     look
 }
 
+/// Draw a border in the compact style sample, where each cell edge is a short segment.
+fn preview_border(shapes: &mut Vec<Shape>, [from, to]: [egui::Pos2; 2], border: Border, color: Color32) {
+    let width = border.width.clamp(0.5, 3.0) * 1.3;
+    let stroke = Stroke::new(width, color);
+    let points = [from, to];
+    let delta = to - from;
+    let normal = vec2(-delta.y, delta.x).normalized();
+    match border.style {
+        BorderStyle::Dotted => shapes.extend(Shape::dotted_line(&points, color, width * 2.0, width / 2.0)),
+        BorderStyle::Dashed => Shape::dashed_line_many(&points, stroke, width * 3.0, width, shapes),
+        BorderStyle::DotDash => Shape::dashed_line_many_with_offset(&points, stroke, &[width * 3.0, width], &[width, width], 0.0, shapes),
+        BorderStyle::Double | BorderStyle::Triple => {
+            let offsets: &[f32] = if border.style == BorderStyle::Double { &[-0.9, 0.9] } else { &[-1.8, 0.0, 1.8] };
+            for offset in offsets {
+                let shift = normal * (width * offset);
+                shapes.push(Shape::line_segment([from + shift, to + shift], Stroke::new(width * 0.6, color)));
+            }
+        }
+        BorderStyle::Wave => {
+            let amplitude = (width * 1.2).max(0.8);
+            let cycles = (delta.length() / (4.0 * amplitude)).round().clamp(1.0, 64.0) as usize;
+            let samples = cycles * 8;
+            let points = (0..=samples)
+                .map(|i| {
+                    let t = i as f32 / samples as f32;
+                    from + delta * t + normal * (amplitude * (std::f32::consts::TAU * i as f32 / 8.0).sin())
+                })
+                .collect();
+            shapes.push(Shape::line(points, Stroke::new(width * 0.8, color)));
+        }
+        BorderStyle::Thick => shapes.push(Shape::line_segment(points, Stroke::new(width.max(1.5), color))),
+        _ => shapes.push(Shape::line_segment(points, stroke)),
+    }
+}
+
 /// A small sample table drawn with `style` (5 columns, a header, three body rows and a total
 /// row), showing the parts `look` turns on: the dialog's live preview.
 fn paint_preview(cx: &ContentPainterCx<'_>, rect: Rect, style: Option<&TableStyleProps>, look: &TableLook) {
@@ -372,7 +407,8 @@ fn paint_preview(cx: &ContentPainterCx<'_>, rect: Rect, style: Option<&TableStyl
     cx.data_shapes([Shape::rect_filled(rect, 2.0, Color32::WHITE)]);
     cx.painter.rect_stroke(rect, 2.0, Stroke::new(cx.stroke_width(craft::ui::primitives::StrokeWidth::Thin), cx.ink()), egui::StrokeKind::Inside);
     let Some(st) = style else { return };
-    let mut shapes: Vec<Shape> = Vec::new();
+    let mut fills = Vec::new();
+    let mut shapes = Vec::new();
     let formats: Vec<PartFormat> = TablePart::ALL.iter().map(|p| st.part(*p)).collect();
     let pad_x = (rect.width() * 0.035).clamp(6.0, 14.0);
     let pad_y = (rect.height() * 0.06).clamp(4.0, 10.0);
@@ -422,17 +458,11 @@ fn paint_preview(cx: &ContentPainterCx<'_>, rect: Rect, style: Option<&TableStyl
                 }
             }
             if let Some(f) = fill {
-                shapes.push(Shape::rect_filled(cell, 0.0, rgb(f)));
+                fills.push(Shape::rect_filled(cell, 0.0, rgb(f)));
             }
             let mut edge = |from: egui::Pos2, to: egui::Pos2, e: Option<Border>| {
                 if let Some(e) = e.filter(Border::is_visible) {
-                    let color = e.color.map_or(Color32::BLACK, rgb);
-                    let stroke = Stroke::new(e.width.clamp(0.5, 3.0) * 1.3, color);
-                    if matches!(e.style, BorderStyle::Dotted | BorderStyle::Dashed | BorderStyle::DotDash) {
-                        shapes.extend(Shape::dashed_line(&[from, to], stroke, 3.0, 2.0));
-                    } else {
-                        shapes.push(Shape::line_segment([from, to], stroke));
-                    }
+                    preview_border(&mut shapes, [from, to], e, e.color.map_or(Color32::BLACK, rgb));
                 }
             };
             edge(cell.left_top(), cell.right_top(), b.top);
@@ -468,7 +498,8 @@ fn paint_preview(cx: &ContentPainterCx<'_>, rect: Rect, style: Option<&TableStyl
             }
         }
     }
-    cx.data_shapes(shapes);
+    // A border can straddle two cells. Paint all fills before drawing those edges.
+    cx.data_shapes(fills.into_iter().chain(shapes));
 }
 
 /// A table style the form can be based on, with the parts it resolves to: a new style takes these
@@ -1150,6 +1181,65 @@ mod tests {
         assert_eq!(v["cellAlign"], "bottomRight");
         assert_eq!(align_name(Some(Align::Center), Some(VAlign::Bottom)), "bottomCenter");
         assert_eq!(align_name(None, None), "");
+    }
+
+    #[test]
+    fn changing_an_existing_table_style_border_replaces_its_line() {
+        use crate::dialogs::host::FormHost;
+        use egui::accesskit::Role;
+
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
+        app.run(
+            "table.newStyle",
+            json!({
+                "name": "Border test",
+                "wholeTable": {"borders": [{"edges": "top", "style": "single"}]}
+            }),
+        )
+        .unwrap();
+        let style = current_table_style(&app).unwrap();
+        let dialog = crate::dialogs::open(&mut app, "modifyTableStyle", &json!({})).unwrap();
+        app.ui.tab = "Insert".into();
+        let mut h = harness(app);
+        steps(&mut h);
+        for (style, expected) in [("Dot dash", BorderStyle::DotDash), ("Wave", BorderStyle::Wave)] {
+            h.get_by_role_and_label(Role::ComboBox, "Style:").click();
+            steps(&mut h);
+            h.get_by_label(style).click();
+            steps(&mut h);
+            h.get_by_label("Borders:").click();
+            steps(&mut h);
+            h.get_by_label("Top Border").click();
+            steps(&mut h);
+            let form = h.state().dialog_host.get_by_id::<FormHost<TableStyleForm>>(dialog).unwrap().form();
+            let top = form.regions[part_index(TablePart::WholeTable)].borders.top;
+            assert_eq!(top.map(|line| line.style), Some(expected), "{style} replaces the existing edge");
+        }
+        let preview = h.get_by_role_and_label(Role::Image, "Table style preview").rect();
+        fn wave_in(shape: &Shape, preview: Rect) -> bool {
+            match shape {
+                Shape::Vec(shapes) => shapes.iter().any(|shape| wave_in(shape, preview)),
+                Shape::Path(path) => {
+                    path.points.len() > 4
+                        && path.points.iter().all(|p| preview.contains(*p))
+                        && path.points.windows(2).any(|p| p[0].x != p[1].x && p[0].y != p[1].y)
+                }
+                _ => false,
+            }
+        }
+        let preview_has_wave = h.output().shapes.iter().any(|shape| wave_in(&shape.shape, preview));
+        h.get_by_label("OK").click();
+        steps(&mut h);
+
+        let doc = &h.state().session.doc;
+        let top =
+            |doc: &wordcraft_doc::Document| doc.styles.get(&style).unwrap().table_part(TablePart::WholeTable).borders.unwrap().top.unwrap().style;
+        assert_eq!(top(doc), BorderStyle::Wave);
+        assert!(preview_has_wave, "the live preview paints the selected wave");
+        let bytes = wordcraft_engine::io::save_bytes("border.docx", doc).unwrap();
+        let reopened = wordcraft_engine::io::open_bytes("border.docx", &bytes).unwrap();
+        assert_eq!(top(&reopened), BorderStyle::Wave);
     }
 
     /// #1288: "No Border" on a part that inherits its lines (the header row of a style based on
