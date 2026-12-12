@@ -546,6 +546,8 @@ pub struct WordApp {
     pub(crate) closing: Option<app::Closing>,
     /// The file dialog the host is showing, and what its answer is for ([`file_dialogs`]).
     file_dialog: Option<file_dialogs::PendingDialog>,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    pub(crate) folder_documents: folder_documents::FolderDocuments,
     /// Desktop hosts that parent native panels by window submit one pick at a time.
     file_panel_queue: Option<file_dialogs::FilePanelQueue>,
     /// Whether the in-app file chooser is forced in place of the system one.
@@ -591,6 +593,7 @@ pub struct WordApp {
     /// Active gesture id and whether an edit was applied for it ([`undo_marks`]).
     pub(crate) edits_gesture: Option<(craft::behavior::GestureId, bool)>,
     /// The Equation tab's symbol set.
+    pub(crate) documents_pane_open: bool,
     pub(crate) equation_symbol_set: usize,
     /// The gradient variation memory of Format Shape.
     pub(crate) shape_variation: Option<format_shape::Variation>,
@@ -622,6 +625,8 @@ pub(crate) fn rust_sources(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 
 #[cfg(test)]
 mod file_browser;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+mod folder_documents;
 #[cfg(test)]
 mod test_harness;
 #[cfg(test)]
