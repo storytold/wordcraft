@@ -1,0 +1,1 @@
+- 2026-12-11 · Paragraph layout now uses the font resolver's list of Times New Roman substitutes when choosing the line height for a fallback glyph (#8550).
