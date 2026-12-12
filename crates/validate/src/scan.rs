@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::xml::{AttrValue, XmlReader};
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::name::{Namespace, NamespaceResolver, QName, ResolveResult};
+use quick_xml::name::{Namespace, NamespaceError, NamespaceResolver, QName, ResolveResult};
 
 use crate::observed::{CompleteSet, Completeness, Observed};
 use crate::{Acc, NS_DS, NS_M, NS_MC, NS_R, NS_W, NS_W14, NS_W15, NS_W16CID, NS_WP};
@@ -1142,6 +1142,13 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         }
         events += 1;
         match reader.read_event_into(&mut buf) {
+            // The per-element declaration cap is our reader's limit, not a property of the document.
+            Err(quick_xml::Error::Namespace(NamespaceError::TooManyDeclarations(cap))) => {
+                acc.note(format!("{part} has an element with more than {cap} namespace declarations; the rest of the part was not checked"));
+                acc.set_incomplete();
+                budget_stopped = true;
+                break;
+            }
             Err(e) => {
                 out.malformed = Some(e.to_string());
                 break;

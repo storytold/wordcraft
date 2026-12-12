@@ -8309,6 +8309,24 @@ mod budget_tests {
         assert_eq!(stopped.verdict, Verdict::Fail, "an established Error outranks the stop's INCOMPLETE: {:?}", stopped.findings);
     }
 
+    /// An element with more declarations than the reader's per-element cap is well-formed XML: the
+    /// reader's limit must end the scan as INCOMPLETE, not as `XML-MALFORMED` (#10683).
+    #[test]
+    fn too_many_namespace_declarations_is_incomplete_not_malformed() {
+        let decls: String = (0..300).map(|i| format!(r#" xmlns:p{i}="urn:x:{i}""#)).collect();
+        let doc = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"{decls}><w:body><w:p/></w:body></w:document>"#).into_bytes();
+        let zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", doc),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let report = validate_bytes(&zip);
+        assert!(!report.findings.iter().any(|f| f.rule == "XML-MALFORMED"), "findings: {:?}", report.findings);
+        assert_ne!(report.verdict, Verdict::Fail, "findings: {:?}", report.findings);
+        assert_eq!(report.verdict, Verdict::Incomplete, "notes: {:?}", report.coverage_notes);
+    }
+
     /// §3 canary (b): a malformed part whose scanned prefix leaves a `fldChar begin` unclosed marks
     /// the run INCOMPLETE with a note naming the part, and reports no FLD-UNBALANCED Error, because
     /// the completion-dependent check that would decide it could not run.
