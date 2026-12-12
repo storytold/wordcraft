@@ -1088,7 +1088,9 @@ fn check_concatenated_archives(bytes: &[u8], readable: bool, acc: &mut Acc) {
         remaining -= 1;
         let first_rels =
             if first_count.is_some_and(|count| count <= acc.limits.entries as u64) { standalone_opc(first, footer, acc.limits) } else { None };
-        if first_rels.is_none() {
+        // The claim is two complete OPC packages: the first slice must clear the same bar as the
+        // second — loaded with its package relationships read cleanly, not merely loaded.
+        if first_rels != Some(true) {
             unresolved = true;
             continue;
         }

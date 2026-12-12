@@ -509,6 +509,21 @@ fn identical_archives_with_a_malformed_relationships_part_are_not_certified_comp
     assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
 }
 
+/// The first slice clears the same bar as the second: an archive whose package relationships
+/// part is malformed loads, but is not a complete OPC package, whichever side of the boundary
+/// it sits on.
+#[test]
+fn a_first_archive_with_a_malformed_relationships_part_is_not_certified_complete() {
+    let ordinary = Doc::minimal().build();
+    let mut doc = Doc::minimal();
+    doc.set("_rels/.rels", [package_rels_xml(), b"trailing text".to_vec()].concat());
+    let bad = doc.build();
+    let report = validate_bytes(&[bad.as_slice(), ordinary.as_slice()].concat());
+    assert!(!concatenated(&report), "{report:?}");
+    assert!(noted(&report), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+}
+
 #[test]
 fn a_second_archive_with_a_malformed_relationships_part_is_not_certified_complete() {
     let ordinary = Doc::minimal().build();
