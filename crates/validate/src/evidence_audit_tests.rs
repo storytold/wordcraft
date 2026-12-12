@@ -3446,17 +3446,26 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "GRAMMAR-REQUIRED-CHILD",
         variant: "default",
-        basis: Basis::Spec { citation: "ECMA-376-1 WordprocessingML complex-type content models (minOccurs)", tolerated_probes: &[] },
+        basis: Basis::Spec {
+            citation: "ECMA-376-1 (WordprocessingML, Office Math, DrawingML and chart) and ECMA-376-4 (Transitional) complex-type content models (minOccurs) across the w, m, c and a vocabularies",
+            tolerated_probes: &[],
+        },
     },
     ProvenanceEntry {
         rule: "GRAMMAR-CHILD-NOT-ALLOWED",
         variant: "default",
-        basis: Basis::Spec { citation: "ECMA-376-1 WordprocessingML complex-type content models (child membership)", tolerated_probes: &[] },
+        basis: Basis::Spec {
+            citation: "ECMA-376-1 (WordprocessingML, Office Math, DrawingML and chart) and ECMA-376-4 (Transitional) complex-type content models (child membership) across the w, m, c and a vocabularies",
+            tolerated_probes: &[],
+        },
     },
     ProvenanceEntry {
         rule: "GRAMMAR-CHILD-TOO-MANY",
         variant: "default",
-        basis: Basis::Spec { citation: "ECMA-376-1 WordprocessingML complex-type content models (maxOccurs)", tolerated_probes: &[] },
+        basis: Basis::Spec {
+            citation: "ECMA-376-1 (WordprocessingML, Office Math, DrawingML and chart) and ECMA-376-4 (Transitional) complex-type content models (maxOccurs) across the w, m, c and a vocabularies",
+            tolerated_probes: &[],
+        },
     },
     ProvenanceEntry {
         rule: "GRAMMAR-ORDER",
