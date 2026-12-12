@@ -343,20 +343,52 @@ impl Checker<'_> {
         for runs in para.runs.chunk_by(|a, b| a.props.link == b.props.link) {
             let start = end;
             end += runs.iter().map(|run| run.len).sum::<usize>();
-            if runs[0].props.link.is_none() || para.text.get(start..end).is_none_or(|text| !text.trim().eq_ignore_ascii_case("click here")) {
+            if runs[0].props.link.is_none() {
                 continue;
             }
+            let Some(finding) = para.text.get(start..end).and_then(vague_link_text) else { continue };
             if runs.iter().any(|r| r.props.del.is_some() || self.doc.styles.resolve_char(para.props.style.as_deref(), &r.props).hidden) {
                 continue;
             }
             let anchor = Pos::new(story, path.clone(), start);
             let focus = Pos::new(story, path.clone(), end);
-            self.push(json!({
-                "kind": "tip", "rule": "linkText", "issue": "Link text \"click here\" isn't descriptive",
-                "where": path.0, "pos": anchor, "select": {"anchor": anchor, "focus": focus},
-            }));
+            let mut v = json!({"kind": "tip", "rule": "linkText", "where": path.0, "pos": anchor, "select": {"anchor": anchor, "focus": focus}});
+            match finding {
+                VagueLink::Phrase(phrase) => v["issue"] = format!("Link text \"{phrase}\" isn't descriptive").into(),
+                VagueLink::Url => {
+                    v["issue"] = "Link text is a bare web address".into();
+                    v["fix"] = "Use words that say where the link goes, such as the page's title".into();
+                }
+            }
+            self.push(v);
         }
     }
+}
+
+/// Link labels that say nothing about where the link goes, out of context (WCAG 2.4.4).
+const VAGUE_LINK_PHRASES: [&str; 6] = ["here", "click here", "link", "more", "read more", "this page"];
+
+enum VagueLink {
+    /// The label is only this phrase (as listed in [`VAGUE_LINK_PHRASES`]).
+    Phrase(&'static str),
+    /// The label is a bare web address.
+    Url,
+}
+
+/// Why a link's whole visible label doesn't describe it, if it doesn't. A phrase matches ignoring
+/// ASCII case, surrounding white space, the amount of white space between words, and trailing
+/// `.`, `,`, `:`, `;`, `!` or `?`. A web address is one word starting `http://` or `https://`
+/// with something after it; a label that only contains one among other words is descriptive.
+fn vague_link_text(label: &str) -> Option<VagueLink> {
+    let label = label.trim();
+    let words = label.trim_end_matches(['.', ',', ':', ';', '!', '?']).split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(phrase) = VAGUE_LINK_PHRASES.into_iter().find(|p| words.eq_ignore_ascii_case(p)) {
+        return Some(VagueLink::Phrase(phrase));
+    }
+    let rest = ["http://", "https://"]
+        .into_iter()
+        .find_map(|scheme| label.get(..scheme.len()).filter(|s| s.eq_ignore_ascii_case(scheme)).map(|_| &label[scheme.len()..]))?;
+    (!rest.is_empty() && !label.contains(char::is_whitespace)).then_some(VagueLink::Url)
 }
 
 /// WCAG 2 relative luminance of an sRGB colour.
@@ -495,7 +527,15 @@ mod tests {
         let mut s = Session::new(doc);
         let report = s.run("file.accessibility", &json!({})).unwrap();
         let issues: Vec<_> = report["issues"].as_array().unwrap().iter().filter(|i| i["rule"] == "linkText").collect();
-        let expected = [(1, 13, 23, "click here"), (2, 3, 13, "click here"), (2, 18, 28, "click here"), (3, 9, 19, "Click HERE")];
+        let expected = [
+            (1, 13, 23, "click here"),
+            (2, 3, 13, "click here"),
+            (2, 18, 28, "click here"),
+            (3, 9, 19, "Click HERE"),
+            (5, 0, 27, "https://example.org/reading"),
+            (6, 0, 4, "here"),
+            (8, 5, 10, " here"),
+        ];
         assert_eq!(issues.len(), expected.len(), "{issues:?}");
         for (issue, (path, start, end, label)) in issues.into_iter().zip(expected) {
             assert_eq!(issue["pos"], json!({"story": "body", "path": [path], "off": start}));
@@ -503,6 +543,83 @@ mod tests {
             assert_eq!(issue["select"]["focus"], json!({"story": "body", "path": [path], "off": end}));
             s.run("select.range", &issue["select"]).unwrap();
             assert_eq!(s.selected_text(), label);
+        }
+    }
+
+    /// Puts each row in its own paragraph of `story`: (text, link target, bold).
+    fn fill_links(doc: &mut Document, story: StoryRef, rows: &[&[(&str, Option<&str>, bool)]]) {
+        for (index, parts) in rows.iter().enumerate() {
+            let para = doc.para_mut(story, &Path::top(index)).unwrap();
+            for &(text, target, bold) in *parts {
+                let props = CharProps { link: target.map(|t| format!("https://example.org/{t}")), bold: bold.then_some(true), ..Default::default() };
+                para.insert_text(para.text.len(), text, &props).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn link_text_that_is_only_a_vague_phrase_or_a_web_address_is_reported() {
+        let rows: &[&[(&str, Option<&str>, bool)]] = &[
+            &[("The syllabus is ", None, false), ("Here", Some("a"), false), (".", None, false)],
+            &[("CLICK HERE", Some("a"), false)],
+            &[("Link", Some("a"), false)],
+            &[("more", Some("a"), false)],
+            &[("Read", Some("a"), true), ("  More ", Some("a"), false)],
+            &[("this page:", Some("a"), false)],
+            &[("here.", Some("a"), false)],
+            &[("https://example.org/a/long/path?term=2026&id=12345", Some("a"), false)],
+            &[("Notes: ", None, false), ("more", Some("a"), false), (" and ", None, false), ("HTTP://EXAMPLE.ORG", Some("b"), false)],
+            // Not reported: descriptive labels, a label that only contains a web address among
+            // other words, a phrase with more words, and labels that aren't http(s) addresses.
+            &[("See https://example.org/reading for the reading list", Some("a"), false)],
+            &[("Read more about the syllabus", Some("a"), false)],
+            &[("here and there", Some("a"), false)],
+            &[("https://example.org/reading is the spring reading list", Some("a"), false)],
+            &[("https://", Some("a"), false)],
+            &[("www.example.org", Some("a"), false)],
+            &[("mailto:office@example.org", Some("a"), false)],
+            &[("Click here or https://example.org/x if the link above fails.", None, false)],
+        ];
+        let mut doc = Document::from_text(&"\n".repeat(rows.len() - 1));
+        doc.core.title = "Links fixture".into();
+        fill_links(&mut doc, StoryRef::Body, rows);
+        let header = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("", Default::default()))]);
+        fill_links(&mut doc, StoryRef::Part(header), &[&[("Contact ", None, false), ("read more", Some("c"), false)]]);
+        doc.last_section.headers.default = Some(header);
+        let mut s = Session::new(doc);
+        let report = s.run("file.accessibility", &json!({})).unwrap();
+        let issues: Vec<_> = report["issues"].as_array().unwrap().iter().filter(|i| i["rule"] == "linkText").cloned().collect();
+
+        let url = "https://example.org/a/long/path?term=2026&id=12345";
+        let phrase = |p: &str| Some(format!("Link text \"{p}\" isn't descriptive"));
+        let expected = [
+            (json!("body"), 0, "Here", phrase("here")),
+            (json!("body"), 1, "CLICK HERE", phrase("click here")),
+            (json!("body"), 2, "Link", phrase("link")),
+            (json!("body"), 3, "more", phrase("more")),
+            (json!("body"), 4, "Read  More ", phrase("read more")),
+            (json!("body"), 5, "this page:", phrase("this page")),
+            (json!("body"), 6, "here.", phrase("here")),
+            (json!("body"), 7, url, None),
+            (json!("body"), 8, "more", phrase("more")),
+            (json!("body"), 8, "HTTP://EXAMPLE.ORG", None),
+            (json!(StoryRef::Part(header)), 0, "read more", phrase("read more")),
+        ];
+        assert_eq!(issues.len(), expected.len(), "{issues:#?}");
+        for (issue, (story, path, label, phrase_issue)) in issues.iter().zip(expected) {
+            assert_eq!(issue["kind"], "tip");
+            assert_eq!((&issue["pos"]["story"], &issue["pos"]["path"]), (&story, &json!([path])), "{issue}");
+            assert_eq!(issue["select"]["anchor"], issue["pos"]);
+            s.run("select.range", &issue["select"]).unwrap();
+            assert_eq!(s.selected_text(), label);
+            match phrase_issue {
+                Some(text) => assert_eq!(issue["issue"], text.as_str()),
+                // A web address gets its own wording and says how to fix it.
+                None => {
+                    assert!(issue["issue"].as_str().unwrap().contains("web address"), "{issue}");
+                    assert!(issue["fix"].as_str().is_some_and(|fix| !fix.trim().is_empty()), "{issue}");
+                }
+            }
         }
     }
 
