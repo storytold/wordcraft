@@ -483,9 +483,54 @@ fn matches_abbreviated_style_words(abbr: &str, style_words_str: &str) -> bool {
     if abbr.is_empty() || !abbr.is_ascii() {
         return false;
     }
-    let words: Vec<String> =
-        style_words_str.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).take(6).map(str::to_ascii_lowercase).collect();
+    let words: Vec<String> = style_words_str
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(6)
+        .flat_map(|w| split_compound_style(&w.to_ascii_lowercase()))
+        .take(MAX_STYLE_WORDS)
+        .collect();
     !words.is_empty() && match_word_abbrevs(abbr, &words, false)
+}
+
+const MAX_STYLE_WORDS: usize = 8;
+
+/// Splits a compact style token such as `bolditalic` (from ID 17 `BoldItalic`) into its style
+/// words (`bold`, `italic`), so it abbreviates exactly like the spaced `Bold Italic`. A token that
+/// is not wholly made of known style words is returned unchanged.
+fn split_compound_style(token: &str) -> Vec<String> {
+    const MAX_LEN: usize = 64;
+    let len = token.len();
+    if !token.is_ascii() || len == 0 || len > MAX_LEN {
+        return vec![token.to_owned()];
+    }
+    let mut prev = [None::<usize>; MAX_LEN + 1];
+    let mut reach = [false; MAX_LEN + 1];
+    reach[0] = true;
+    for i in 0..len {
+        if !reach[i] {
+            continue;
+        }
+        for atom in STYLE_ATOMS {
+            let end = i + atom.len();
+            if end <= len && !reach[end] && token.get(i..end) == Some(*atom) {
+                reach[end] = true;
+                prev[end] = Some(i);
+            }
+        }
+    }
+    if !reach[len] {
+        return vec![token.to_owned()];
+    }
+    let mut words = Vec::new();
+    let mut end = len;
+    while end > 0 {
+        let Some(start) = prev[end] else { return vec![token.to_owned()] };
+        words.push(token[start..end].to_owned());
+        end = start;
+    }
+    words.reverse();
+    words
 }
 
 fn strip_leading_digits<'a>(s: &'a str, digits: &str) -> Option<&'a str> {

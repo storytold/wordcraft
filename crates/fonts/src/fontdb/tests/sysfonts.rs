@@ -2123,6 +2123,28 @@ fn round3_hyphen_tail_needs_a_style_abbreviation() {
 }
 
 #[test]
+fn round3_compact_id17_style_abbreviates_like_spaced_style() {
+    for id17 in ["Bold Italic", "BoldItalic", "bolditalic", "BOLDITALIC"] {
+        let (accepted, _) = parse_round3_with_loaded(&[
+            (3, 1, 0x0409, 1, "NHaasGroteskTXPro-BdIt"),
+            (3, 1, 0x0409, 2, "Regular"),
+            (3, 1, 0x0409, 16, "Neue Haas Grotesk Text Pro"),
+            (3, 1, 0x0409, 17, id17),
+        ]);
+        assert_eq!(accepted.family, "Neue Haas Grotesk Text Pro", "ID 17 {id17:?}");
+
+        let (fork, _) = parse_round3_with_loaded(&[
+            (3, 1, 0x0409, 1, "NHaasGroteskTXPro-BdFork"),
+            (3, 1, 0x0409, 2, "Regular"),
+            (3, 1, 0x0409, 4, "NHaasGroteskTXPro-BdFork"),
+            (3, 1, 0x0409, 16, "Neue Haas Grotesk Text Pro"),
+            (3, 1, 0x0409, 17, id17),
+        ]);
+        assert_eq!(fork.family, "NHaasGroteskTXPro-BdFork", "ID 17 {id17:?}");
+    }
+}
+
+#[test]
 fn round3_id16_confirmation_ends_at_a_word_boundary() {
     let (reverse_prefix, _) = parse_round3_with_loaded(&[
         (3, 1, 0x0409, 1, "Acme"),
