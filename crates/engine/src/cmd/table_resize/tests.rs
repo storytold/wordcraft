@@ -128,30 +128,125 @@ fn the_corner_handle_scales_the_table() {
     assert!(((d1.bottom() - a1.y) - h * 2.0).abs() < 0.5, "{h} → {}", d1.bottom() - a1.y);
 }
 
-/// #6438: a right-to-left table's columns run from its right edge, and mirrored drags for its
-/// column borders and corner aren't built yet: they aren't grabbed, so a drag leaves its columns
-/// alone (one used to squeeze all but the first to nothing). Its rows' borders resize as in any
-/// table.
+/// #10305: a right-to-left table's drags are mirrored, its first column drawn at the right. A
+/// border between columns moves the way it's dragged, the column on its left making up the
+/// difference so the table keeps its edges; its right edge, where it starts, moves with its first
+/// column; the handle past its bottom-left corner scales it. No column is squeezed to nothing
+/// (#6438), and its rows' borders resize as in any table.
 #[test]
-fn a_right_to_left_tables_columns_keep_their_widths() {
+fn a_right_to_left_tables_drags_are_mirrored() {
     let mut s = table_session(2, 3);
     s.run("table.rtl", &json!({"value": true})).unwrap();
     let start = first_table(&s);
-    let (a, c) = (cell_rect(&mut s, 0, 0), cell_rect(&mut s, 1, 2));
+    // The first cell is drawn on the right, the last on the left.
+    let (a, b, c) = (cell_rect(&mut s, 0, 0), cell_rect(&mut s, 0, 1), cell_rect(&mut s, 0, 2));
+    assert!(c.x < b.x && b.x < a.x, "{a:?} {b:?} {c:?}");
     let y = a.y + a.h / 2.0;
+    let edges = |s: &mut Session| (cell_rect(s, 0, 2).x, cell_rect(s, 0, 0).right());
+    s.run("table.resizeDrag", &json!({"page": 0, "x": a.x, "y": y, "toX": a.x - 30.0, "toY": y})).unwrap();
+    let (a1, b1) = (cell_rect(&mut s, 0, 0), cell_rect(&mut s, 0, 1));
+    assert!(a1.x < a.x - 20.0 && a1.w > a.w + 20.0, "the border follows the drag: {a:?} → {a1:?}");
+    assert!(b1.w < b.w - 20.0, "the column left of it gives up the room: {b:?} → {b1:?}");
+    let (l1, r1) = edges(&mut s);
+    assert!((l1 - c.x).abs() < 1.0 && (r1 - a.right()).abs() < 1.0, "the table keeps its edges");
+    let t = first_table(&s);
+    assert!(t.grid[0] > start.grid[0] && t.grid[1] < start.grid[1], "the grid changes from the right: {:?}", t.grid);
+    assert!(t.grid.iter().all(|w| *w >= MIN_COL), "no column is squeezed: {:?}", t.grid);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(first_table(&s), start, "one undo step");
+    // The right edge is the table's start: dragged in, the first column narrows and the left
+    // edge stays.
+    s.run("table.resizeDrag", &json!({"page": 0, "x": a.right(), "y": y, "toX": a.right() - 40.0, "toY": y})).unwrap();
+    let a2 = cell_rect(&mut s, 0, 0);
+    let (l2, r2) = edges(&mut s);
+    assert!(r2 < a.right() - 20.0 && a2.w < a.w - 20.0, "the start edge follows the drag: {a:?} → {a2:?}");
+    assert!((l2 - c.x).abs() < 1.0, "the other borders stay: {} → {l2}", c.x);
+    s.run("edit.undo", &json!({})).unwrap();
+    // The resize handle is past the bottom-left corner; dragged out, the table grows that way.
     let l = s.layout();
-    for x in [a.x, a.x + 1.0, a.x - 1.0, a.right(), c.x, c.right()] {
-        assert!(resize_target(&l, &s.doc, 0, x, y, REACH).is_none_or(|t| !matches!(t.edge, Edge::Column(_))), "x {x}");
-        let _ = s.run("table.resizeDrag", &json!({"page": 0, "x": x, "y": y, "toX": x - 30.0, "toY": y}));
-        assert_eq!(first_table(&s), start, "x {x}");
-    }
-    let below = c.bottom() + 1.0 + HANDLE / 2.0;
-    for (x, y) in [(a.right() + 1.0 + HANDLE / 2.0, below), (c.x - 1.0 - HANDLE / 2.0, below), (a.x + 10.0, y)] {
-        assert!(table_under(&l, &s.doc, 0, x, y, REACH).is_none(), "no corner handle at {x}, {y}");
-    }
+    let bottom = cell_rect(&mut s, 1, 0).bottom();
+    let (hx, hy) = (c.x - 1.0 - HANDLE / 2.0, bottom + 1.0 + HANDLE / 2.0);
+    assert_eq!(resize_target(&l, &s.doc, 0, hx, hy, REACH).map(|t| t.edge), Some(Edge::Corner));
+    s.run("table.resizeDrag", &json!({"page": 0, "x": hx, "y": hy, "toX": hx - 60.0, "toY": hy})).unwrap();
+    let (l3, r3) = edges(&mut s);
+    assert!(l3 < c.x - 30.0 && (r3 - a.right()).abs() < 1.0, "{} → {l3}, {} → {r3}", c.x, a.right());
+    s.run("edit.undo", &json!({})).unwrap();
     let x = a.x + a.w / 2.0;
     s.run("table.resizeDrag", &json!({"page": 0, "x": x, "y": a.bottom() + 1.0, "toX": x, "toY": a.bottom() + 21.0})).unwrap();
     assert!((cell_rect(&mut s, 0, 0).h - (a.h + 20.0)).abs() < 0.1, "the row border moves");
+}
+
+/// A right-to-left table floating at an offset grows from its left too: its right edge, where it
+/// starts, stays put when the handle or its left edge is dragged out, though the offset places its
+/// left edge.
+#[test]
+fn a_floating_right_to_left_table_keeps_its_right_edge() {
+    let mut d = Document::from_text("Text");
+    let mut t = Table::new(2, 3, 300.0);
+    t.props.bidi_visual = true;
+    t.props.float = Some(wordcraft_doc::props::TableFloat {
+        h_rel: wordcraft_doc::para::Anchor::Margin,
+        v_rel: wordcraft_doc::para::Anchor::Paragraph,
+        x: 100.0,
+        ..Default::default()
+    });
+    d.insert_block(StoryRef::Body, &Path(vec![0]), wordcraft_doc::Block::Table(t)).unwrap();
+    let mut s = Session::new(d);
+    let edges = |s: &mut Session| (cell_rect(s, 0, 2).x, cell_rect(s, 0, 0).right());
+    let (l0, r0) = edges(&mut s);
+    let y = cell_rect(&mut s, 0, 0).y + 5.0;
+    let bottom = cell_rect(&mut s, 1, 0).bottom();
+    let (hx, hy) = (l0 - 1.0 - HANDLE / 2.0, bottom + 1.0 + HANDLE / 2.0);
+    for (x, y, to) in [(hx, hy, hx - 60.0), (l0, y, l0 - 60.0)] {
+        s.run("table.resizeDrag", &json!({"page": 0, "x": x, "y": y, "toX": to, "toY": y})).unwrap();
+        let (l1, r1) = edges(&mut s);
+        assert!(l1 < l0 - 30.0 && (r1 - r0).abs() < 1.0, "from {x}: {l0} → {l1}, {r0} → {r1}");
+        s.run("edit.undo", &json!({})).unwrap();
+    }
+}
+
+/// A floating right-to-left table near the foot of a page that a corner drag makes too tall to
+/// fit moves to the next page and keeps its right edge there, where it starts.
+#[test]
+fn a_floating_right_to_left_table_moved_to_the_next_page_keeps_its_right_edge() {
+    let mut d = Document::from_text("Text");
+    let mut t = Table::new(2, 3, 300.0);
+    t.props.bidi_visual = true;
+    t.props.float = Some(wordcraft_doc::props::TableFloat {
+        h_rel: wordcraft_doc::para::Anchor::Margin,
+        v_rel: wordcraft_doc::para::Anchor::Paragraph,
+        x: 100.0,
+        ..Default::default()
+    });
+    // After the text, so the table isn't at the top of its page.
+    d.insert_block(StoryRef::Body, &Path(vec![1]), wordcraft_doc::Block::Table(t)).unwrap();
+    let mut s = Session::new(d);
+    // Where cell (`row`, `cell`) is drawn: its page and rectangle.
+    let cell = |s: &mut Session, row: usize, cell: usize| {
+        let l = s.layout();
+        l.pages
+            .iter()
+            .enumerate()
+            .find_map(|(p, pg)| {
+                pg.items.iter().find_map(|it| match it {
+                    Placed::Cell { rect, row: r, cell: c, .. } if *r == row && *c == cell => Some((p, *rect)),
+                    _ => None,
+                })
+            })
+            .unwrap()
+    };
+    // Put the table 20 pt above the foot of the page.
+    let gap = s.layout().pages[0].body.bottom() - 20.0 - cell(&mut s, 1, 0).1.bottom();
+    s.doc.table_mut(StoryRef::Body, &Path(vec![1])).unwrap().props.float.as_mut().unwrap().y += gap;
+    s.touch();
+    let ((p0, first), (_, last)) = (cell(&mut s, 1, 0), cell(&mut s, 1, 2));
+    assert_eq!(p0, 0);
+    let (l0, r0) = (last.x, first.right());
+    let (hx, hy) = (l0 - 1.0 - HANDLE / 2.0, first.bottom() + 1.0 + HANDLE / 2.0);
+    s.run("table.resizeDrag", &json!({"page": 0, "x": hx, "y": hy, "toX": hx - 60.0, "toY": hy + 60.0})).unwrap();
+    let ((p1, first1), (_, last1)) = (cell(&mut s, 1, 0), cell(&mut s, 1, 2));
+    assert!(p1 > 0, "it moves to the next page");
+    assert!(last1.x < l0 - 30.0 && (first1.right() - r0).abs() < 1.0, "{l0} → {}, {r0} → {}", last1.x, first1.right());
 }
 
 /// A merged cell hides the border it covers: no column border to grab in its middle.
