@@ -739,7 +739,7 @@ fn is_main_typed(pkg: &Package, name: &str) -> bool {
 fn check_dup_main(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-DUP-MAIN";
-        collections: "access.missing*1,field.content_types*2,field.entries*1,type.Vec*1";
+        collections: "access.missing*1,field.bytes*1,field.content_types*2,field.entries*2,type.Vec*1";
         scope: "main-typed OPC parts; inert classification requires a selected ordinary main and complete internal target discovery";
         loss: "selection unavailable or ambiguous; incomplete content-type or relationship discovery";
         fallback: "retain proven cardinality findings when inertness cannot be established";
@@ -747,7 +747,7 @@ fn check_dup_main(pkg: &Package, acc: &mut Acc) {
     }
 
     // The manifest supplies types to parts but is itself package metadata.
-    let main_typed: Vec<&str> = pkg
+    let mut main_typed: Vec<&str> = pkg
         .entries
         .iter()
         .filter(|e| !e.is_dir && !e.name.eq_ignore_ascii_case("[Content_Types].xml") && is_main_typed(pkg, &e.name))
@@ -760,6 +760,18 @@ fn check_dup_main(pkg: &Package, acc: &mut Acc) {
         Resolution::One(name) => Some(name.as_str()),
         Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
     };
+    // A whole .docx embedded through an altChunk is content, not a second main document; its
+    // contents are not examined. The part the officeDocument relationship selects always counts.
+    let alt_chunks = relationship_targets(pkg, "aFChunk");
+    main_typed.retain(|name| {
+        let embedded = !anchor.is_some_and(|a| a.eq_ignore_ascii_case(name))
+            && alt_chunks.contains(&name.to_ascii_lowercase())
+            && pkg.entries.iter().any(|e| e.name == *name && e.bytes.as_deref().is_some_and(package::is_zip_package));
+        if embedded {
+            acc.note(format!("CT-DUP-MAIN: {name} is a package embedded through an altChunk relationship; its contents were not examined"));
+        }
+        !embedded
+    });
     let ordinary_main = anchor.filter(|main| {
         pkg.content_types.of(main) == Some(package::MAIN_CONTENT_TYPE)
             && main_typed.iter().filter(|candidate| candidate.eq_ignore_ascii_case(main)).count() == 1

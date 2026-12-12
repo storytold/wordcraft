@@ -687,7 +687,7 @@ fn is_xml_relationship_kind(kind: &str) -> bool {
 fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart]) -> HashSet<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*1,type.HashSet*5";
+        collections: "field.bytes*1,field.rels*1,type.HashSet*7";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -695,8 +695,14 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart])
     }
 
     let mut role_targets: HashSet<String> = HashSet::new();
+    let mut alt_chunk_targets: HashSet<String> = HashSet::new();
     for rp in rels {
         for r in &rp.rels {
+            if r.role.kind() == Some("aFChunk")
+                && let Some(t) = &r.target_abs
+            {
+                alt_chunk_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
+            }
             if is_xml_relationship_kind(&r.kind)
                 && let Some(t) = &r.target_abs
             {
@@ -711,11 +717,20 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart])
     let mut set: HashSet<String> = HashSet::from(["[content_types].xml".to_string()]);
     for e in entries.iter().filter(|e| !e.is_dir) {
         let l = e.name.to_ascii_lowercase();
+        // A whole package embedded through an altChunk is a zip whatever its `+xml` type says.
+        if alt_chunk_targets.contains(&l) && e.bytes.as_deref().is_some_and(is_zip_package) {
+            continue;
+        }
         if ct.of(&e.name).is_some_and(is_xml_content_type) || l.ends_with(".rels") || role_targets.contains(&l) {
             set.insert(l);
         }
     }
     set
+}
+
+/// Whether `bytes` begin with a zip local file header, the mark of an embedded package.
+pub(crate) fn is_zip_package(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04")
 }
 
 /// Whether `name` is an XML part, by the classification stored on the package (J4).
