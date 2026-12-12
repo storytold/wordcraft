@@ -1,3 +1,4 @@
+use craft::host::PickRequest;
 use craft::ui::runtime::commands::ClipboardHandle;
 
 use super::{Value, WordApp, json};
@@ -11,6 +12,25 @@ fn paste_target(canvas_focused: bool, backstage: bool, dialog: bool) -> bool {
 }
 
 impl WordApp {
+    /// Save the selected picture as a standalone PNG.
+    pub(crate) fn save_selected_picture(&mut self) -> Result<(), String> {
+        let reply = self.run("picture.saveAs", json!({}))?;
+        let name = reply.get("name").and_then(Value::as_str).unwrap_or("Picture.png");
+        let data = reply.get("data").and_then(Value::as_str).ok_or_else(|| "the exported picture has no image data".to_string())?;
+        let bytes = wordcraft_engine::cmd::insert::base64_decode(data).ok_or_else(|| "the exported picture has invalid image data".to_string())?;
+        let request = PickRequest::save("export").file_name(name).suggested_extension("png").filter(tl!("PNG"), &["png"]).save_as(false);
+        let ticket = self.host.files().save(request, bytes);
+        self.saves_in_flight.push(crate::SaveInFlight {
+            ticket,
+            name: name.to_string(),
+            document: self.session.document_id(),
+            marked_saved: false,
+            rev: self.session.rev(),
+            undo_stamp: None,
+        });
+        Ok(())
+    }
+
     /// Select the picture or icon the person just inserted or pasted, so it shows its handles.
     /// `insert.picture` leaves the caret after it, which scripts and agents keep so their next
     /// typing doesn't replace it (#965).

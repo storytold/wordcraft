@@ -5,8 +5,8 @@ use super::picture::{
 };
 use super::select::{
     all_objects, alt_text, can_group, edit_obj, has_any_movable, has_any_picture, has_any_shape, has_floating, has_group, has_movable, has_object,
-    has_picture, has_placeable, has_shape, has_shape_or_canvas, has_sizable, is_shape_or_canvas, obj_size, objects_list, selected_or_text_box,
-    target_objects, with_float, with_floats_matching, with_movable_floats, with_obj,
+    has_picture, has_placeable, has_shape, has_shape_or_canvas, has_sizable, is_shape_or_canvas, obj_size, objects_list, selected,
+    selected_or_text_box, target_objects, with_float, with_floats_matching, with_movable_floats, with_obj,
 };
 use super::shape::{NO_TEXT_BOX, can_link, has_text_box, link_text_box, set_text_body, shape_effects, text_box_target};
 use super::{CmdError, CommandSpec, InlineObject, Pos, Rgb, Selection, Spin, TextVert, VAlign, Wrap, WrapText, json, p, sel_result};
@@ -199,6 +199,52 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"path"?: string, "data"?: base64}"#)
         .when(has_picture),
+        CommandSpec::new("picture.saveAs", "Save as Picture", "Picture Format › Adjust", |s, _| {
+            let (_, object) = selected(s).ok_or_else(|| CmdError::Disabled("select a picture first".into()))?;
+            let InlineObject::Image { media, crop, fx, float, .. } = object else {
+                return Err(CmdError::Disabled("select a picture".into()));
+            };
+            let bytes = s.doc.media.get(&media).ok_or_else(|| CmdError::Failed("the picture media is missing".into()))?;
+            let image = wordcraft_geom::picture::decode(bytes, wordcraft_geom::MAX_DECODED_BYTES)
+                .map_err(|_| CmdError::Failed("the picture can't be read".into()))?;
+            let mut rgba = image.to_rgba8();
+            fx.apply_rgba(rgba.as_mut());
+            let opacity = fx.opacity();
+            for pixel in rgba.pixels_mut() {
+                pixel.0[3] = (pixel.0[3] as f32 * opacity).round().clamp(0.0, 255.0) as u8;
+            }
+
+            let width = rgba.width() as usize;
+            let height = rgba.height() as usize;
+            let [left, top, right, bottom] = crop.map(|v| v.clamp(0.0, 0.95));
+            let left = (left as f64 * width as f64).floor() as usize;
+            let top = (top as f64 * height as f64).floor() as usize;
+            let right = ((1.0 - right as f64) * width as f64).ceil().clamp(left as f64, width as f64) as usize;
+            let bottom = ((1.0 - bottom as f64) * height as f64).ceil().clamp(top as f64, height as f64) as usize;
+            let out_width = right.saturating_sub(left).max(1);
+            let out_height = bottom.saturating_sub(top).max(1);
+            let mut out = image::RgbaImage::new(out_width as u32, out_height as u32);
+            for y in 0..out_height {
+                for x in 0..out_width {
+                    let source_x = if float.flip_h { right - 1 - x } else { left + x };
+                    let source_y = if float.flip_v { bottom - 1 - y } else { top + y };
+                    let pixel = rgba.get_pixel(source_x as u32, source_y as u32);
+                    out.put_pixel(x as u32, y as u32, *pixel);
+                }
+            }
+            let png = wordcraft_geom::picture::encode_png(&image::DynamicImage::ImageRgba8(out))
+                .map_err(|error| CmdError::Failed(error))?;
+            let name = "Picture.png".to_string();
+            Ok(json!({
+                "name": name,
+                "data": crate::cmd::insert::base64_encode(&png),
+                "width": out_width,
+                "height": out_height,
+            }))
+        })
+        .params(r#"{} → {name, data, width, height}"#)
+        .when(has_picture)
+        .pure(),
         CommandSpec::new("picture.style", "Picture Styles", "Picture Format › Picture Styles", |s, v| {
             each_picture(s, |s| {
                 // A style replaces the picture's style and border, as Word's gallery does (#2052).

@@ -1321,6 +1321,13 @@ fn a_footnote_link_shows_its_tip_with_the_caret_in_the_body() {
     assert_eq!(h.query_all_by_label_contains("Inserted ").count(), 0, "not the tracked insertion's tip");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn context_menu_picture_has_save_as_picture() {
+    let (mut h, at) = picture_target();
+    right_click(&mut h, at);
+    menu_entry(&h, "Save as Picture…").expect("Save as Picture menu item");
+}
 /// #8849: choosing Paste in the right-click context menu pastes from the system clipboard
 /// directly without relying on a platform `RequestPaste` round-trip.
 #[test]
