@@ -450,7 +450,7 @@ fn copy_report(app: &mut WordApp, ctx: &egui::Context, id: DialogId) -> Settle {
     Settle::Keep
 }
 
-/// The dialog that shows a report command's result: Match Fields, Check for Errors.
+/// The dialog that shows a report command's result: Match Fields, Check for Errors, a PDF's import.
 pub(crate) fn report(app: &mut WordApp, id: &str, result: &Value) -> Option<DialogId> {
     let strings = |k: &str| -> Vec<String> {
         result.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
@@ -470,6 +470,21 @@ pub(crate) fn report(app: &mut WordApp, id: &str, result: &Value) -> Option<Dial
             let mut notes: Vec<ReportNote> = unknown.into_iter().map(|f| ReportNote::new(Tone::Bad, f)).collect();
             notes.push(ReportNote::new(Tone::Info, crate::i18n::fmt(tl!("Recipients: {count}"), &[("count", &records)])));
             let report = HostedReport::new(tl!("Check for Errors"), summary, vec![]).notes(notes);
+            Some(open_with(app, None, report, DialogHooks { prepare: None, settle: copy_report }))
+        }
+        // A PDF the user opened shows what its conversion left out. Only commands the user ran come here; a script or
+        // agent gets the same warnings in the command's result.
+        "file.open" if result.pointer("/import/format").and_then(Value::as_str) == Some("pdf") => {
+            let notes = result
+                .pointer("/import/warnings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|w| ReportNote::new(Tone::Info, tl!(w).to_string()))
+                .collect();
+            let summary = tl!("The PDF is now an editable copy. Save it as a new document; the original PDF has not changed.");
+            let report = HostedReport::new(tl!("PDF import"), summary, vec![]).notes(notes);
             Some(open_with(app, None, report, DialogHooks { prepare: None, settle: copy_report }))
         }
         _ => None,

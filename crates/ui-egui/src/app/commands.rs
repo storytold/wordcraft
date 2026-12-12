@@ -119,7 +119,7 @@ impl WordApp {
         if id == "file.accessibility" && r.is_ok() {
             self.session.view.accessibility_pane = true;
         }
-        // Match Fields and Check for Errors show what they found.
+        // Match Fields, Check for Errors and a PDF's import show what they found.
         if let Ok(v) = &r {
             let _ = dialogs::merge_dialogs::report(self, id, v);
         }

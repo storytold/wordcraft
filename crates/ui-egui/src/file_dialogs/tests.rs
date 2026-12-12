@@ -302,6 +302,29 @@ fn imported_word_programmatic_and_explicit_saves_never_open_dialogs() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn pdf_import_picker_and_report_keep_the_conversion_unsaved() {
+    assert!(open_filters("document")[0].1.contains(&"pdf"));
+    let (mut app, _) = async_app();
+    let bytes = wordcraft_engine::io::save_bytes("original.pdf", &wordcraft_doc::Document::from_text("Editable in the window")).unwrap();
+    app.run("file.open", json!({"path": "original.pdf", "data": wordcraft_engine::cmd::insert::base64_encode(&bytes)})).unwrap();
+    assert!(body_text(&app).contains("Editable in the window"));
+    assert!(app.session.dirty && app.session.path.is_none());
+    assert!(!app.dialog_host.is_empty(), "the import report opens");
+    crate::dialogs::close_all(&mut app, &egui::Context::default());
+    app.run("text.insert", json!({"text": "Edited: "})).unwrap();
+    assert!(body_text(&app).starts_with("Edited: "));
+}
+
+#[test]
+fn a_script_opening_a_pdf_gets_the_warnings_without_a_dialog() {
+    let (mut app, _) = async_app();
+    let bytes = wordcraft_engine::io::save_bytes("original.pdf", &wordcraft_doc::Document::from_text("Opened by an agent")).unwrap();
+    let r = app.execute("file.open", json!({"path": "original.pdf", "data": wordcraft_engine::cmd::insert::base64_encode(&bytes)})).unwrap();
+    assert!(app.dialog_host.is_empty(), "programmatic calls never open dialogs");
+    assert!(r["import"]["warnings"].as_array().is_some_and(|w| !w.is_empty()));
+}
+
 fn typed(a: &mut WordApp) {
     a.run("text.insert", json!({"text": UNSAVED})).unwrap();
     assert!(a.session.dirty);
