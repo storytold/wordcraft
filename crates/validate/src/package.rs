@@ -2853,7 +2853,7 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
     };
     let mut transitional = false;
     let mut strict = false;
-    for r in rp.rels.iter().filter(|r| !r.external && is_office_document_relationship(&r.kind)) {
+    for r in rp.rels.iter().filter(|r| !r.is_effective_external() && is_office_document_relationship(&r.kind)) {
         if r.kind == "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" {
             strict = true;
         } else {

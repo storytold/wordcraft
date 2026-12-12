@@ -3689,3 +3689,51 @@ fn cr8303_fix2_xml_discovery_skips_dtd_defaulted_external_role_targets() {
         assert_eq!(report.verdict, Verdict::Fail, "lowercase control {label}: {report:?}");
     }
 }
+
+/// Enumeration fix (package.rs `entry_point_profile`): the profile is resolved across
+/// recognized INTERNAL entry points, but the walk filtered only the explicit mode, so a
+/// DTD-defaulted External officeDocument link counted toward the profile. A defaulted Strict
+/// link beside an internal Transitional one manufactured a mixed-profile ambiguity (document
+/// checks skipped); a lone defaulted Strict link manufactured the unsupported-Strict outcome.
+#[test]
+fn cr8303_fix2_entry_point_profile_ignores_dtd_defaulted_external_links() {
+    let ct = common::content_types_xml(&[], &[]);
+    let malformed_main = format!(r#"<?xml version="1.0"?><w:document {NS}><w:body></w:document>"#).into_bytes();
+    let transitional = format!(r#"<Relationship Id="t" Type="{R_NS}/officeDocument" Target="word/document.xml" TargetMode="Internal"/>"#);
+    let strict_defaulted = r#"<Relationship Id="s" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/>"#.to_string();
+    let root_rels = |body: &str| {
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{body}</Relationships>"#
+        )
+        .into_bytes()
+    };
+    let run = |root: Vec<u8>| {
+        validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), root),
+            ("word/document.xml".to_string(), malformed_main.clone()),
+        ]))
+    };
+    // Mixed shape: the defaulted Strict link must not compete with the internal Transitional
+    // entry point, so document checks run and the malformed main is reported.
+    let mixed = run(root_rels(&format!("{transitional}{strict_defaulted}")));
+    assert!(
+        !mixed.coverage_notes.iter().any(|n| n.contains("mixed Transitional/Strict")),
+        "defaulted Strict link must not manufacture a mixed profile: {mixed:?}"
+    );
+    assert!(
+        mixed.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/document.xml")),
+        "document checks must run under the Transitional profile: {mixed:?}"
+    );
+    // Lone defaulted Strict link: no internal entry point declares Strict, so the unsupported
+    // profile outcome must not fire either.
+    let lone = run(root_rels(&strict_defaulted));
+    assert!(
+        !lone.coverage_notes.iter().any(|n| n.contains("Strict OOXML profile is unsupported")),
+        "defaulted Strict link must not establish the Strict profile: {lone:?}"
+    );
+    assert!(
+        lone.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/document.xml")),
+        "document checks must run when no internal entry point is Strict: {lone:?}"
+    );
+}
