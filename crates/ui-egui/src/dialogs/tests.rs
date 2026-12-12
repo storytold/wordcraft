@@ -3125,6 +3125,106 @@ fn manage_styles_opens_on_caret_style() {
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
 }
 
+/// Manage Styles names built-in styles in the interface language, in the list and in "Based on",
+/// and leaves the author's own names as written.
+#[test]
+fn manage_styles_translates_built_in_style_names() {
+    // The translations come from craft-i18n's catalogs, which a build may be without.
+    let Some(es) = crate::i18n::Lang::from_code("es") else { return };
+    let mut app = app_with("Body line");
+    app.run("styles.create", json!({"name": "My Heading", "basedOn": "Heading 2"})).unwrap();
+
+    // The dialog selects by id.
+    let own_id = app.session.doc.styles.find("My Heading").map(|st| st.id.clone()).unwrap_or_default();
+
+    // The harness has no frame input, which is where the app binds its language.
+    crate::i18n::apply_language(es);
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    open_named(&mut h, "manageStyles", json!({"style": "Heading2"}));
+    let heading = crate::i18n::fmt(crate::i18n::tr(es, "Heading {n}"), &[("n", "2")]);
+    let listed = h.query_all_by_label_contains(&heading).count();
+    let english = h.query_all_by_label_contains("Heading 2").count();
+    let manage_id = id_of(h.state(), "manageStyles");
+    cancel(&mut h, manage_id);
+
+    open_named(&mut h, "manageStyles", json!({"style": own_id}));
+    let based_on = crate::i18n::fmt(crate::i18n::tr(es, "Based on: {style}"), &[("style", &heading)]);
+    let based = h.query_all_by_label_contains(&based_on).count();
+    let own = h.query_all_by_label_contains("My Heading").count();
+
+    crate::i18n::apply_language(crate::i18n::Lang::EN);
+
+    assert_ne!(heading, "Heading 2", "Spanish translates the name");
+    assert!(listed > 0, "the list shows {heading}");
+    assert_eq!(english, 0, "no English built-in name is left");
+    assert!(based > 0, "the description says {based_on}");
+    assert!(own > 0, "an author's style keeps its name");
+}
+
+/// "Based on" translates by which style the base is, not by its name: an author's style renamed
+/// like a built-in one keeps that name.
+#[test]
+fn manage_styles_keeps_the_name_of_an_authors_base_style() {
+    let Some(es) = crate::i18n::Lang::from_code("es") else { return };
+    let mut app = app_with("Body line");
+    app.run("styles.create", json!({"name": "Parent", "basedOn": "Normal"})).unwrap();
+    app.run("styles.create", json!({"name": "Child", "basedOn": "Parent"})).unwrap();
+    let child = app.session.doc.styles.find("Child").map(|st| st.id.clone()).unwrap_or_default();
+    app.run("styles.modify", json!({"style": "Parent", "name": "Heading 2"})).unwrap();
+
+    crate::i18n::apply_language(es);
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    open_named(&mut h, "manageStyles", json!({"style": child}));
+    let based_on = |name: &str| crate::i18n::fmt(crate::i18n::tr(es, "Based on: {style}"), &[("style", name)]);
+    let own = based_on("Heading 2");
+    let translated = based_on(&crate::i18n::fmt(crate::i18n::tr(es, "Heading {n}"), &[("n", "2")]));
+    let kept = h.query_all_by_label_contains(&own).count();
+    let renamed = h.query_all_by_label_contains(&translated).count();
+    crate::i18n::apply_language(crate::i18n::Lang::EN);
+
+    assert!(kept > 0, "the description says {own}");
+    assert_eq!(renamed, 0, "the author's style is not shown as {translated}");
+}
+
+/// Both sort orders follow the names shown: "Heading 1" sorts before "Opening" in English, and
+/// its Spanish name after it.
+#[test]
+fn manage_styles_sorts_by_the_translated_names() {
+    let Some(es) = crate::i18n::Lang::from_code("es") else { return };
+    let mut app = app_with("Body line");
+    app.run("styles.create", json!({"name": "Opening", "basedOn": "Normal"})).unwrap();
+    let own = app.session.doc.styles.find("Opening").map(|st| st.id.clone()).unwrap_or_default();
+    // The same recommended priority, so that order too is decided by name.
+    for st in &mut std::sync::Arc::make_mut(&mut app.session.doc.styles).styles {
+        if st.id == own || st.id == "Heading1" {
+            st.priority = Some(1);
+        }
+    }
+
+    crate::i18n::apply_language(es);
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    open_named(&mut h, "manageStyles", json!({}));
+    let dialog = id_of(h.state(), "manageStyles");
+    let mut orders = Vec::new();
+    for alphabetical in [false, true] {
+        if let Some(d) = h.state_mut().dialog_host.get_mut_by_id::<super::styles::ManageStylesDialog>(dialog) {
+            d.alphabetical = alphabetical;
+        }
+        h.run_steps(3);
+        let listed = h.state().dialog_host.get_by_id::<super::styles::ManageStylesDialog>(dialog);
+        let at = |id: &str| listed.and_then(|d| d.styles.iter().position(|st| st.get("id").and_then(Json::as_str) == Some(id)));
+        orders.push((alphabetical, at(&own), at("Heading1")));
+    }
+    crate::i18n::apply_language(crate::i18n::Lang::EN);
+
+    for (alphabetical, own_at, heading_at) in orders {
+        assert!(own_at.is_some() && own_at < heading_at, "alphabetical {alphabetical}: Opening comes before the translated Heading 1");
+    }
+}
+
 /// #5833: opening Modify Style and clicking OK with no edits preserves the style's own properties
 /// without saving unedited values, so derived styles continue inheriting updates from their base style.
 #[test]

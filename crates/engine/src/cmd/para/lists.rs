@@ -125,6 +125,9 @@ pub fn manage_list(s: &Session, alphabetical: bool) -> Value {
     Value::Array(
         list.into_iter()
             .map(|st| {
+                let built_in = |x: &Style| x.builtin || (x.kind == StyleKind::Table && crate::cmd::table_style::is_builtin_table_style(x));
+                // The base by id: its name alone can't tell it from another style of the same name.
+                let base = st.based_on.as_deref().and_then(|b| sheet.get(b));
                 let ty = match st.kind {
                     // Linked: its character half links back (or isn't in the document yet).
                     StyleKind::Paragraph
@@ -140,10 +143,11 @@ pub fn manage_list(s: &Session, alphabetical: bool) -> Value {
                     "id": st.id,
                     "name": st.name,
                     "type": ty,
-                    "builtIn": st.builtin || (st.kind == StyleKind::Table && crate::cmd::table_style::is_builtin_table_style(st)),
+                    "builtIn": built_in(st),
                     "inGallery": st.quick && !st.hidden && st.kind != StyleKind::Table,
                     "hidden": st.hidden,
-                    "basedOn": st.based_on.as_deref().and_then(|b| sheet.get(b)).map(|b| b.name.clone()),
+                    "basedOn": base.map(|b| b.name.clone()),
+                    "basedOnBuiltIn": base.map(built_in),
                     "priority": st.priority,
                     "format": own_format(st),
                 })
