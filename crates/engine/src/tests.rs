@@ -7614,6 +7614,35 @@ fn case_and_clearing_commands_on_a_selected_text_box_work_on_its_text() {
 }
 
 #[test]
+fn format_state_uses_selected_paragraph_not_the_next_one_at_its_start() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Heading\rBody\rLast", "raw": true}));
+    let heading = run(&mut s, "styles.create", json!({"name": "NZ Nadpis 2", "basedOn": "Heading 2", "fromSelection": false}))["id"].clone();
+    let body = run(&mut s, "styles.create", json!({"name": "NZ Text", "basedOn": "Normal", "fromSelection": false}))["id"].clone();
+    for (block, style) in [(0, &heading), (1, &body)] {
+        run(&mut s, "caret.set", json!({"pos": {"block": block, "off": 0}}));
+        run(&mut s, "styles.apply", json!({"style": style}));
+    }
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 2}}));
+    run(&mut s, "select.paragraph", json!({}));
+    assert_eq!(s.selected_text(), "Heading\n");
+    let before = s.doc.clone();
+    let state = run(&mut s, "format.state", json!({}));
+    assert_eq!(state["style"], heading);
+    assert_eq!(state["styleName"], "NZ Nadpis 2");
+    // Reversing the same selection doesn't change its style. A real caret at the next start does.
+    run(&mut s, "select.range", json!({"anchor": Pos::body(1, 0), "focus": Pos::body(0, 0)}));
+    assert_eq!(run(&mut s, "format.state", json!({}))["style"], heading);
+    run(&mut s, "caret.set", json!({"pos": {"block": 1, "off": 0}}));
+    assert_eq!(run(&mut s, "format.state", json!({}))["style"], body);
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 1)}));
+    assert_eq!(run(&mut s, "format.state", json!({}))["style"], body);
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(2, 0)}));
+    assert_eq!(run(&mut s, "format.state", json!({}))["style"], body);
+    assert_eq!(s.doc.body, before.body);
+}
+
+#[test]
 fn a_selected_text_box_shows_its_own_paragraph_style() {
     // Word, with a text box selected as an object, shows the style of the box's text, not of the
     // body paragraph the box is anchored in, as it does for its font.
