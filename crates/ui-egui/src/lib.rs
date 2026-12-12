@@ -464,8 +464,9 @@ pub struct WordApp {
     pub(crate) packs_rt: language_packs::Runtime,
     /// The control channel's requests and replies, once a host started it.
     pub(crate) control: Option<craft::automation::control::ControlChannel>,
-    /// Last document selection published to the primary selection (#6473), so it is not
-    /// republished every frame.
+    /// Last document selection this window published to the primary selection (#6473), so it is
+    /// not republished every frame. Per window, as each window has its own caret: one shared
+    /// record would be replaced by another window's pass and publish again.
     pub(crate) shared_selection: Option<system_clipboard::SharedSelection>,
     /// Agents in the open window: the agent link, the launcher's switch and the folders agent
     /// requests are confined to ([`agents`]); `None` in a window without them (tests, the web).

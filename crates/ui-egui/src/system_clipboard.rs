@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use craft::platform::clipboard::{ClipboardError, HTML, RTF, Written};
+use craft::platform::clock::monotonic_ms;
 // PLAN(app-hub): craft facade path of the framework's clipboard handle, and the craft-platform dependency
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
 use serde_json::Value;
@@ -234,16 +235,43 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
     }
 }
 
-/// Last document selection published to the primary selection (#6473).
-#[derive(Clone, PartialEq, Eq)]
+/// Soonest a failed publish is tried again, in milliseconds; each further failure doubles it.
+const PRIMARY_RETRY_MS: f64 = 500.0;
+/// Longest wait between tries of a publish that keeps failing, in milliseconds.
+const PRIMARY_RETRY_MAX_MS: f64 = 30_000.0;
+
+/// The selection a window last offered to the primary selection (#6473): which one it was, and
+/// whether the write took.
+#[derive(Clone)]
 pub(crate) struct SharedSelection {
     pub doc: u64,
     pub rev: u64,
     pub range: (wordcraft_doc::Pos, wordcraft_doc::Pos),
+    /// The column block's line pieces: a stream and a column selection with the same corners
+    /// hold different text, and `select.column` doesn't bump `rev`.
+    pub column: Option<Vec<(wordcraft_doc::Pos, wordcraft_doc::Pos)>>,
+    /// Writes of this selection that failed in a row; `0` once it is published or skipped.
+    pub failures: u32,
+    /// The [`monotonic_ms`] reading from which a failed write is tried again.
+    pub retry_at: f64,
+}
+
+impl SharedSelection {
+    /// Whether `other` is the same selection of the same document, whatever became of the write.
+    fn same(&self, other: &SharedSelection) -> bool {
+        (self.doc, self.rev, &self.range, &self.column) == (other.doc, other.rev, &other.range, &other.column)
+    }
 }
 
 /// Publish the current non-empty selection to the primary selection once it settles (#6473).
 pub(crate) fn share_selection(app: &mut WordApp, ctx: &egui::Context) {
+    share_selection_at(app, ctx, monotonic_ms());
+}
+
+/// [`share_selection`] at time `now` ([`monotonic_ms`]): a write that fails is recorded with a
+/// growing wait before the next try, so an unavailable backend isn't written to every frame
+/// and a recovered one gets the same selection again.
+fn share_selection_at(app: &mut WordApp, ctx: &egui::Context, now: f64) {
     if ctx.input(|i| i.pointer.any_down()) {
         return;
     }
@@ -254,18 +282,35 @@ pub(crate) fn share_selection(app: &mut WordApp, ctx: &egui::Context) {
     let Some(set) = &app.services.set_primary_text else {
         return;
     };
-    let doc = app.session.document_id();
-    let rev = app.session.rev();
-    let range = app.session.sel.ordered();
-    if app.shared_selection.as_ref().is_some_and(|s| s.doc == doc && s.rev == rev && s.range == range) {
-        return;
+    let mut current = SharedSelection {
+        doc: app.session.document_id(),
+        rev: app.session.rev(),
+        range: app.session.sel.ordered(),
+        column: app.session.column_segments().map(<[_]>::to_vec),
+        failures: 0,
+        retry_at: 0.0,
+    };
+    if let Some(last) = app.shared_selection.as_ref().filter(|s| s.same(&current)) {
+        if last.failures == 0 {
+            return;
+        }
+        if now < last.retry_at {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((last.retry_at - now) / 1000.0));
+            return;
+        }
+        current.failures = last.failures;
     }
-    app.shared_selection = Some(SharedSelection { doc, rev, range });
     let text = app.session.selected_text();
-    if text.is_empty() || text.len() > MAX_PASTE_BYTES {
-        return;
+    // Empty and oversized selections are recorded as skipped, so they aren't read every frame.
+    if !text.is_empty() && text.len() <= MAX_PASTE_BYTES && !set(&text) {
+        current.failures = current.failures.saturating_add(1);
+        let wait = (PRIMARY_RETRY_MS * 2f64.powi(i32::try_from(current.failures - 1).unwrap_or(i32::MAX))).min(PRIMARY_RETRY_MAX_MS);
+        current.retry_at = now + wait;
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait / 1000.0));
+    } else {
+        current.failures = 0;
     }
-    let _ = set(&text);
+    app.shared_selection = Some(current);
 }
 
 /// RGBA8 pixels as an egui image, refused when the length doesn't match the size.
@@ -501,6 +546,111 @@ mod tests {
 
         a.run("edit.copy", json!({})).unwrap();
         assert_eq!(primary.borrow().len(), 4, "copy also publishes to primary");
+    }
+
+    /// An app whose primary-selection setter records what it is given; it fails while `ok` is
+    /// false.
+    fn app_with_primary() -> (WordApp, std::rc::Rc<std::cell::RefCell<Vec<String>>>, std::rc::Rc<std::cell::Cell<bool>>) {
+        let primary = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let ok = std::rc::Rc::new(std::cell::Cell::new(true));
+        let mut a = app_holding(&[]);
+        a.services.set_primary_text = Some(Box::new({
+            let (s, ok) = (primary.clone(), ok.clone());
+            move |t: &str| {
+                s.borrow_mut().push(t.to_string());
+                ok.get()
+            }
+        }));
+        (a, primary, ok)
+    }
+
+    /// #6473: each window keeps its own record, so another window's pass (with no selection, or
+    /// its own) doesn't make a window publish again over what another program has since put
+    /// in the primary selection.
+    #[test]
+    fn selection_is_published_once_per_window_not_again_after_other_windows_pass() {
+        let (mut a, primary, _) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+        let first = a.windows.shown();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy"]);
+
+        // A second window on another document, with nothing selected.
+        a.run("file.new", json!({})).unwrap();
+        let second = a.windows.shown();
+        assert_ne!(first, second);
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 1, "a collapsed selection publishes nothing");
+
+        // Another program takes the primary selection; the first window passes again.
+        assert!(a.enter_window(first));
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 1, "the other window's pass didn't clear the first one's record");
+
+        // The second window selects its own text, publishes it, and the first still holds its record.
+        assert!(a.enter_window(second));
+        a.run("document.setText", json!({"text": "other"})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 2);
+        assert!(a.enter_window(first));
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 2, "the second window's selection didn't replace the first one's record");
+        assert!(a.enter_window(second));
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 2);
+    }
+
+    /// #6473: a stream and a column selection with the same corners are different selections,
+    /// though `select.column` leaves the revision alone.
+    #[test]
+    fn switching_between_stream_and_column_selection_republishes() {
+        let (mut a, primary, _) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "abcd\nefgh"})).unwrap();
+        let corners = json!({"anchor": {"block": 0, "off": 1}, "focus": {"block": 1, "off": 3}});
+        a.run("select.range", corners.clone()).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["bcd\nefg"]);
+
+        let rev = a.session.rev();
+        a.run("select.column", corners).unwrap();
+        assert_eq!(a.session.rev(), rev, "the column selection keeps the revision");
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["bcd\nefg", "bc\nfg"]);
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 2, "an unchanged column selection isn't republished");
+    }
+
+    /// #6473: a write that fails isn't recorded as published: the same selection is tried again
+    /// once the wait is over (not before, so an unavailable backend isn't written to every
+    /// frame), the wait grows, and a skipped (empty or oversized) selection isn't retried.
+    #[test]
+    fn failed_primary_write_is_retried_with_backoff() {
+        let (mut a, primary, ok) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        ok.set(false);
+
+        share_selection_at(&mut a, &ctx, 1_000.0);
+        assert_eq!(primary.borrow().len(), 1);
+        share_selection_at(&mut a, &ctx, 1_100.0);
+        assert_eq!(primary.borrow().len(), 1, "no retry before the wait is over");
+        share_selection_at(&mut a, &ctx, 1_000.0 + PRIMARY_RETRY_MS);
+        assert_eq!(primary.borrow().len(), 2, "retried after the wait");
+        share_selection_at(&mut a, &ctx, 1_000.0 + PRIMARY_RETRY_MS + PRIMARY_RETRY_MS);
+        assert_eq!(primary.borrow().len(), 2, "the wait doubled");
+
+        ok.set(true);
+        let later = 1_000.0 + 3.0 * PRIMARY_RETRY_MS;
+        share_selection_at(&mut a, &ctx, later);
+        assert_eq!(primary.borrow().len(), 3, "published once the backend is back");
+        assert!(a.shared_selection.as_ref().is_some_and(|s| s.failures == 0));
+        share_selection_at(&mut a, &ctx, later + 10.0 * PRIMARY_RETRY_MAX_MS);
+        assert_eq!(primary.borrow().len(), 3, "published selections aren't written again");
     }
 
     /// Which flavours each paste command sends: HTML formatting for Paste and Merge Formatting,

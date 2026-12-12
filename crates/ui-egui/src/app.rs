@@ -92,6 +92,7 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            shared_selection,
             tab,
             backstage,
             backstage_page,
@@ -126,7 +127,6 @@ impl WordApp {
             agents: None,
             pass_roots: None,
             capture_token: 0,
-            shared_selection: None,
             native_scale: 1.0,
             software_drawing: false,
             auto_scale_limit: f32::INFINITY,
@@ -194,6 +194,7 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            shared_selection,
         }
     }
 

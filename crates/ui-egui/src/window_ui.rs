@@ -60,6 +60,9 @@ pub(crate) struct WindowUi {
     pub(crate) equation_symbol_set: usize,
     pub(crate) md_source_visit: u64,
     pub(crate) more_colors: std::collections::HashMap<String, colors::Target>,
+    /// Last selection this window published to the primary selection (#6473). Per window: each
+    /// window has its own caret, and another window's pass must not reset or replace it.
+    pub(crate) shared_selection: Option<crate::system_clipboard::SharedSelection>,
     // From Prefs.
     pub(crate) tab: String,
     pub(crate) backstage: bool,
@@ -113,6 +116,7 @@ impl WindowUi {
             equation_symbol_set: Default::default(),
             md_source_visit: 0,
             more_colors: Default::default(),
+            shared_selection: None,
             tab,
             backstage,
             backstage_page,
@@ -168,7 +172,6 @@ impl WordApp {
             packs_rt: _,
             // The control channel's screenshots and input go to the active window, whichever it is.
             control: _,
-            shared_selection: _,
             #[cfg(not(target_arch = "wasm32"))]
                 agents: _,
             pass_roots: _,
@@ -241,6 +244,7 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            shared_selection,
         } = self;
         let Prefs {
             // App-wide: preferences, recent lists, and the settings the session owns while
@@ -344,6 +348,7 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            shared_selection,
             tab,
             backstage,
             backstage_page,
