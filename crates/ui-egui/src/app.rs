@@ -92,6 +92,7 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            shared_selection,
             tab,
             backstage,
             backstage_page,
@@ -114,6 +115,7 @@ impl WordApp {
             search_cache: None,
             fonts_frames: 0,
             clipboard_published: false,
+            primary_published: 0,
             printing: Default::default(),
             print_feedback_seen: None,
             print_gen: 0,
@@ -193,6 +195,7 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            shared_selection,
         }
     }
 
@@ -489,6 +492,8 @@ impl WordApp {
             crate::keys::window_cancel(self, &ctx);
         }
         if !moved(self) {
+            // Publish settled non-empty selections to the primary selection (#6473).
+            crate::system_clipboard::share_selection(self, &ctx);
             self.frame_ms = monotonic_ms() - t0;
             // Typing and formatting land here, after `logic` has reported.
             self.report_dirty();
