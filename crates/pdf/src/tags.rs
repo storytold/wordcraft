@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use super::{ArtifactType, DocPath, Document, Draw, GraphicKind, Node, NonZeroU32, StoryRef, TableHeaderScope, Tag, TagGroup, TagKind, TagTree};
 
@@ -38,6 +38,8 @@ pub(crate) fn figure_alt(alt: &str, kind: Option<GraphicKind>) -> &str {
 pub(crate) struct TagEntry {
     pub(crate) kind: TagKind,
     pub(crate) children: Vec<Node>,
+    /// The child containing a reference mark and the footnote or endnote part it names.
+    pub(crate) note_refs: Vec<(usize, wordcraft_layout::display::NoteMark)>,
     /// Paragraph `(story, path)` this entry belongs to, used to nest table cell entries under `Table`/`TR`/`TH` or `TD`.
     pub(crate) source: Option<(StoryRef, DocPath)>,
     /// Where it is first read: the page (in the order pages are drawn) and the place there of
@@ -81,6 +83,95 @@ struct CellNode {
 
 /// Build the PDF structure tree, nesting table cell entries under `Table` -> `TR` -> `TH` / `TD`.
 pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
+    let mut tree = TagTree::new().with_lang(doc.styles.default_chr.lang.clone());
+    for group in tag_groups(doc, associate_notes(doc, tags)) {
+        tree.push(group);
+    }
+    tree
+}
+
+/// DOCX writes a custom mark as ordinary text in the note story. Identify its exact
+/// prefix from the source reference once per export, including references inside tables.
+pub(crate) fn note_labels(doc: &Document) -> Option<HashMap<u32, usize>> {
+    if !doc.parts.values().any(|p| matches!(p.kind, wordcraft_doc::PartKind::Footnote | wordcraft_doc::PartKind::Endnote)) {
+        return None;
+    }
+    let mut labels = HashMap::new();
+    doc.objects_in_reading_order(&mut |obj| {
+        if let wordcraft_doc::para::InlineObject::NoteRef { id, custom, .. } = obj
+            && !custom.is_empty()
+            && let Some(p) = doc.parts.get(id).and_then(|part| part.blocks.first()).and_then(|block| block.as_para())
+            && p.text.starts_with(custom)
+        {
+            labels.entry(*id).or_insert(custom.len());
+        }
+    });
+    Some(labels)
+}
+
+/// Put each note immediately after its first visible reference in logical reading order,
+/// even if its paragraphs are on a later page. The part ID distinguishes identical marks.
+fn associate_notes(doc: &Document, tags: Vec<TagEntry>) -> Vec<TagEntry> {
+    use wordcraft_doc::PartKind;
+    let is_note = |kind| matches!(kind, PartKind::Footnote | PartKind::Endnote);
+    if !doc.parts.values().any(|p| is_note(p.kind)) {
+        return tags;
+    }
+    let mut stories: HashMap<u32, Vec<TagEntry>> = HashMap::new();
+    let mut body = Vec::new();
+    for entry in tags {
+        if let Some((StoryRef::Part(id), _)) = &entry.source
+            && doc.parts.get(id).is_some_and(|p| is_note(p.kind))
+        {
+            stories.entry(*id).or_default().push(entry);
+        } else {
+            body.push(entry);
+        }
+    }
+    let mut notes = BTreeMap::new();
+    for (id, entries) in stories {
+        let Some(at) = entries.first().map(|e| e.at) else { continue };
+        let mut paragraphs = tag_groups(doc, entries);
+        let mut note = TagGroup::new(Tag::Note);
+        if let Some(p) = paragraphs.first_mut()
+            && matches!(p.tag, TagKind::P(_))
+            && matches!(p.children.first(), Some(Node::Group(g)) if matches!(g.tag, TagKind::Lbl(_)))
+        {
+            note.push(p.children.remove(0));
+        }
+        for p in paragraphs.into_iter().filter(|p| !p.children.is_empty()) {
+            note.push(p);
+        }
+        if !note.children.is_empty() {
+            notes.insert(id, (at, note));
+        }
+    }
+    for e in &mut body {
+        if e.note_refs.is_empty() {
+            continue;
+        }
+        let mut refs = std::mem::take(&mut e.note_refs).into_iter().peekable();
+        for (i, child) in std::mem::take(&mut e.children).into_iter().enumerate() {
+            e.children.push(child);
+            while let Some((_, mark)) = refs.next_if(|&(after, _)| after == i) {
+                if let Some((_, note)) = notes.remove(&mark.part) {
+                    e.children.push(Node::Group(note));
+                }
+            }
+        }
+    }
+    // A selected page can contain a continued note without the page of its reference.
+    if !notes.is_empty() {
+        for (_, (at, note)) in notes {
+            body.push(TagEntry { kind: note.tag, children: note.children, note_refs: Vec::new(), source: None, at });
+        }
+        body.sort_by_key(|e| e.at);
+    }
+    body
+}
+
+/// Assemble paragraphs and tables for one story or the document body.
+fn tag_groups(doc: &Document, tags: Vec<TagEntry>) -> Vec<TagGroup> {
     let mut roots = Vec::new();
     for e in tags {
         let group = (!e.children.is_empty()).then(|| TagGroup::with_children(e.kind, e.children));
@@ -99,11 +190,7 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
         later.pop_front();
     }
     parts.seen.clear();
-    let mut tree = TagTree::new().with_lang(doc.styles.default_chr.lang.clone());
-    for node in roots {
-        tree.push(into_tag_group(doc, node, false, &mut parts));
-    }
-    tree
+    roots.into_iter().map(|node| into_tag_group(doc, node, false, &mut parts)).collect()
 }
 
 /// The parts of tables split across pages, met in reading order.

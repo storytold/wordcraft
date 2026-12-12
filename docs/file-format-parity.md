@@ -1,5 +1,7 @@
 # File-format parity with Microsoft Word
 
+> **2026-12-12 PDF accessibility update:** Footnotes and endnotes follow their reference marks in the PDF tag tree, including custom marks (#7472).
+
 > **2026-12-06 tracked changes update:** WordCraft JSON documents retain the author of tracked cell merges in earlier formatting when their tables are pasted into another document (#9867).
 
 > **2026-11-08:** `wordcraft-cli convert --strict` refuses a PDF or PNG that would draw an empty box for a character or leave out a picture, including those a DOCX names outside the file or not at all (#6005); never fetched.
@@ -334,6 +336,8 @@ figure does not scan the unused paragraph suffix. Original synthetic scaling and
 cover this part of #3614. PDF layout, saved content and format-readiness estimates are unchanged.
 
 ## Revision history
+
+> 2026-12-12 · Tagged PDF groups each note’s paragraphs under `Note` and identifies its reference and label (#7472).
 
 > 2026-11-11 · Hardening of import and export on hostile or oversized input, merged: DOC import attaches sections and table-cell overrides through indexes (#5373, #5374); DOCX import looks relationships up by id and refuses parts named like WordCraft's bookkeeping, and DOCX save collects embedded-object relationship ids in a set (#5410, #5411, #5414); LaTeX import parses at most the column cap of a tabular row (#5415); spreadsheet import counts cell characters as they are added and indexes worksheet relationships (#5421, #5424); WOFF2 collections with huge rebuilt directories or a repeated table are refused and font names are cut to 128 characters (#5332, #5333); a TIFF naming its compression twice is refused and PNGs are measured from their chunk headers (#5337, #5459); export refuses links holding characters the writers drop (#5426); PDF export leaves the document's creator out of the author when personal information is removed, while an author set through `PdfOptions.author` is still written (#5452). Apart from that PDF author and font names over 128 characters, valid files open and save as before; readiness unchanged.
 

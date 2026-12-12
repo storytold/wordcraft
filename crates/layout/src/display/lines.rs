@@ -88,15 +88,16 @@ pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
 
 fn collect_glyph_run(
     ctx: &LineContext<'_, '_, '_>,
-    start: usize,
+    clusters: std::ops::Range<usize>,
     style_index: u32,
     style: &crate::para::StyleRun,
 ) -> (usize, Vec<(u32, f32, f32)>, String, Vec<std::ops::Range<usize>>) {
     let (pl, para, line, x, base) = (ctx.pl, ctx.para, ctx.line, ctx.x, ctx.base);
     let si = style_index;
     let st = style;
+    let start = clusters.start;
     let mut k = start;
-    let run = pl.clusters.get(start..line.c1.min(pl.clusters.len())).unwrap_or_default();
+    let run = pl.clusters.get(start..clusters.end.min(pl.clusters.len())).unwrap_or_default();
     let (n_glyphs, n_bytes) = run
         .iter()
         .take_while(|cluster| cluster.style == si)
@@ -110,7 +111,7 @@ fn collect_glyph_run(
     let symbol_font = wordcraft_doc::symbol_fonts::is_symbol_font(&st.rc.font);
     // On a bidirectional line a run also ends where the direction does, so each piece reads one way.
     let level = |k: usize| k.checked_sub(line.c0).and_then(|i| line.vis.get(i)).map(|v| v.level);
-    while k < line.c1 {
+    while k < clusters.end {
         let Some(c) = pl.clusters.get(k) else { break };
         if c.style != si || level(k) != level(start) {
             break;
@@ -189,6 +190,27 @@ fn collect_glyph_run(
     (k, glyphs, text, ranges)
 }
 
+/// A custom mark can share the raised style of adjacent text or another mark. Isolate
+/// the source clusters so only the mark becomes a label in the PDF.
+fn note_run(ctx: &LineContext<'_, '_, '_>, start: usize) -> (std::ops::Range<usize>, Option<super::NoteMark>) {
+    let end = ctx.line.c1;
+    let Some(labels) = &ctx.opts.note_labels else { return (start..end, None) };
+    if let StoryRef::Part(id) = ctx.story
+        && ctx.path.0.as_slice() == [0]
+        && let Some(&bytes) = labels.get(&id)
+        && ctx.pl.clusters.get(start).is_some_and(|c| c.start < bytes)
+    {
+        let last = ctx.pl.clusters.partition_point(|c| c.start < bytes);
+        return (start..last.max(start.saturating_add(1)).min(end), Some(super::NoteMark { part: id, cluster: 0 }));
+    }
+    let notes = &ctx.pl.notes;
+    match notes.get(notes.partition_point(|&(i, _)| i < start)) {
+        Some(&(i, id)) if i == start => (start..start.saturating_add(1), Some(super::NoteMark { part: id, cluster: i })),
+        Some(&(i, _)) => (start..i.min(end), None),
+        None => (start..end, None),
+    }
+}
+
 fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     let (doc, pl, line, x, base, opts, authors, alpha, down) =
         (ctx.doc, ctx.pl, ctx.line, ctx.x, ctx.base, ctx.opts, ctx.authors, ctx.alpha, ctx.down);
@@ -201,7 +223,8 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             continue;
         };
         let run_start = k;
-        let (run_end, mut glyphs, text, ranges) = collect_glyph_run(ctx, run_start, si, st);
+        let (range, note) = note_run(ctx, k);
+        let (run_end, mut glyphs, text, ranges) = collect_glyph_run(ctx, range, si, st);
         k = run_end;
         let rc = &st.rc;
         let m = &opts.revisions;
@@ -300,6 +323,7 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 synth_italic,
                 text,
                 link: rc.link.clone(),
+                note,
                 ranges,
                 text_bg,
                 x_scale: rc.scale / 100.0,
@@ -585,6 +609,7 @@ fn draw_label_and_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 synth_italic: style.synth_italic || del_mark == Some(DeleteMark::Italic),
                 text: run.text.clone(),
                 link: None,
+                note: None,
                 ranges: Vec::new(),
                 text_bg: None,
                 x_scale: 1.0,
@@ -625,6 +650,7 @@ fn draw_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             synth_italic: style.synth_italic,
             text: "-".into(),
             link: None,
+            note: None,
             ranges: Vec::new(),
             text_bg: None,
             x_scale: style.rc.scale / 100.0,
@@ -736,6 +762,7 @@ fn draw_rubies(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 synth_italic: st.synth_italic,
                 text: r.text.clone(),
                 link: None,
+                note: None,
                 ranges,
                 text_bg: st.rc.highlight.or(st.rc.shading),
                 x_scale: 1.0,
@@ -846,6 +873,7 @@ fn tab_leaders(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             synth_italic: false,
             text: String::new(),
             link: None,
+            note: None,
             ranges: Vec::new(),
             text_bg: None,
             x_scale: 1.0,
@@ -984,6 +1012,7 @@ fn equation(items: &[MItem], x: f32, base: f32, alpha: f32, screen: bool, out: &
                 synth_italic: *synth_italic,
                 text: text.clone(),
                 link: None,
+                note: None,
                 ranges: ranges.clone(),
                 text_bg: None,
                 x_scale: 1.0,
