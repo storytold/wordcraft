@@ -944,12 +944,26 @@ impl Document {
 
     /// Bookmark names in the body, in order.
     pub fn bookmarks(&self) -> Vec<(String, Pos)> {
+        self.bookmarks_in(StoryRef::Body)
+    }
+
+    /// Bookmark names in the body and the footnotes, endnotes and text boxes it shows
+    /// ([`Self::counted_stories`], body first, nested stories after their anchors), in
+    /// that order. Headers, footers and comments are excluded: they repeat on many pages
+    /// or have no page, so a bookmark there has no single destination. A name used in
+    /// more than one story appears once per story, body first, so a first-wins lookup
+    /// prefers the body.
+    pub fn story_bookmarks(&self) -> Vec<(String, Pos)> {
+        self.counted_stories().into_iter().flat_map(|story| self.bookmarks_in(story)).collect()
+    }
+
+    fn bookmarks_in(&self, story: StoryRef) -> Vec<(String, Pos)> {
         let mut out = Vec::new();
-        for path in self.para_paths(StoryRef::Body) {
-            if let Some(p) = self.para(StoryRef::Body, &path) {
+        for path in self.para_paths(story) {
+            if let Some(p) = self.para(story, &path) {
                 for (off, o) in p.objects_with_offsets() {
                     if let InlineObject::BookmarkStart { name } = o {
-                        out.push((name.clone(), Pos { story: StoryRef::Body, path: path.clone(), off }));
+                        out.push((name.clone(), Pos { story, path: path.clone(), off }));
                     }
                 }
             }

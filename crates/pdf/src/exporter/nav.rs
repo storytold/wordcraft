@@ -2,8 +2,8 @@ use wordcraft_doc::numbering::NumberingIndex;
 use wordcraft_doc::section::NumFormat;
 
 use super::{
-    Annotation, ClKind, DocPath, Draw, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, LinkRect, LinkTag, Outline, OutlineNode, Placed, Point,
-    StoryRef, Target, XyzDestination, krilla, write,
+    Annotation, ClKind, Draw, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, LinkRect, LinkTag, Outline, OutlineNode, Placed, Point, StoryRef,
+    Target, XyzDestination, krilla, write,
 };
 
 /// A leading page or column break can be placed separately from the heading.
@@ -26,7 +26,9 @@ impl Exporter<'_> {
     pub(crate) fn bookmark(&self, name: &str) -> Option<(usize, f32, f32)> {
         let (exact, folded) = self.bookmarks.get_or_init(|| {
             let (mut exact, mut folded) = (HashMap::new(), HashMap::new());
-            for (n, pos) in self.doc.bookmarks() {
+            // Body first (see `Document::story_bookmarks`), so `or_insert` keeps the body's
+            // bookmark when a name is reused in a note or text box.
+            for (n, pos) in self.doc.story_bookmarks() {
                 folded.entry(n.to_ascii_lowercase()).or_insert_with(|| pos.clone());
                 exact.entry(n).or_insert(pos);
             }
@@ -52,22 +54,35 @@ impl Exporter<'_> {
             let (x, y) = fit.point(x, c.top);
             return Some((*out, x, y));
         }
-        self.locate(pos.story, &pos.path)
+        self.locate(&pos)
     }
 
-    /// The first output page showing a paragraph, with the top of its first line.
-    fn locate(&self, story: StoryRef, path: &DocPath) -> Option<(usize, f32, f32)> {
-        let places = self.lay.index.get(&(story, path.clone()))?;
+    /// The output page showing the piece of a paragraph that holds the bookmark's line,
+    /// with the top of that piece. A piece per page is not contiguous for a linked text
+    /// box chain whose boxes sit on non-adjacent pages, so the caret above can miss the
+    /// piece the bookmark was drawn in; then the piece whose line range contains the
+    /// bookmark's line wins, and only a bookmark in no shown piece (clipped box text)
+    /// falls back to the first exported piece.
+    fn locate(&self, pos: &wordcraft_doc::Pos) -> Option<(usize, f32, f32)> {
+        let places = self.lay.index.get(&(pos.story, pos.path.clone()))?;
+        let mut first = None;
         for (pi, ii) in places {
             let Some((out, fit)) = self.out_index.get(pi) else { continue };
             let Some(page) = self.lay.pages.get(*pi) else { continue };
-            let (x, y) = match page.items.get(*ii) {
+            let placed = page.items.get(*ii);
+            let (x, y) = match placed {
                 Some(Placed::Lines { x, y, .. }) => fit.point(*x, *y),
                 _ => (0.0, 0.0),
             };
-            return Some((*out, x, y));
+            first.get_or_insert((*out, x, y));
+            if let Some(Placed::Lines { para, l0, l1, .. }) = placed {
+                let li = para.line_of(pos.off);
+                if (*l0..*l1).contains(&li) {
+                    return Some((*out, x, y));
+                }
+            }
         }
-        None
+        first
     }
 
     pub(super) fn link_target(&self, target: &str) -> Option<Target> {
