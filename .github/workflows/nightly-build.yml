@@ -46,7 +46,7 @@ jobs:
       - name: Check out craft-fonts
         uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
         with:
-          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+          ref: aced4137c022f1f587624d48e81ec77e1914a9cc
       - uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
       - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
         with:
@@ -130,7 +130,7 @@ jobs:
       - name: Check out craft-fonts
         uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
         with:
-          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+          ref: aced4137c022f1f587624d48e81ec77e1914a9cc
       - uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
       - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
         with:
@@ -190,7 +190,7 @@ jobs:
       - name: Check out craft-fonts
         uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
         with:
-          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+          ref: aced4137c022f1f587624d48e81ec77e1914a9cc
       - uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
       - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
         with:
