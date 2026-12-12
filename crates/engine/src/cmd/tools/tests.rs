@@ -3525,3 +3525,150 @@ fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
     assert!(runs.iter().any(|(t, ins, del)| t.contains("会议改到周") && ins.is_none() && del.is_none()));
     assert!(runs.iter().any(|(t, ins, del)| t.contains("下午。") && ins.is_none() && del.is_none()));
 }
+
+/// #5861: Verifies that Op::Del preserves another author's existing deletion revision.
+#[test]
+fn compare_word_diff_put_del_preserves_existing_deletion_author() {
+    let mut orig = Document::from_text("keep gone changed");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Delete,
+        author: "Alice".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(5, 10, &|c| c.del = Some(0));
+    }
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"text": "keep revised"})).unwrap();
+    let p = s.doc.body[0].as_para().unwrap();
+    let gone = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("gone")).unwrap();
+    assert_eq!(gone.1.del, Some(0));
+}
+
+/// #5861: Verifies revision range mapping across lowercase expansions (e.g. İ -> i\u{0307}).
+#[test]
+fn compare_maps_revision_ranges_across_lowercase_expansions() {
+    let mut orig = Document::from_text("i\u{0307} keep");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Insert,
+        author: "Author".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(0, 4, &|c| c.ins = Some(0));
+    }
+    let rev = Document::from_text("İ keep");
+    let mut s = Session::new(orig);
+    let path = std::env::temp_dir().join(format!("wc-compare-case-exp-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "caseChanges": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let p = s.doc.body[0].as_para().unwrap();
+    let keep_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("keep")).unwrap();
+    assert_eq!(keep_run.1.ins, None);
+}
+
+/// #5861: Verifies revision range mapping across Greek final sigma and whitespace normalization.
+#[test]
+fn compare_maps_revision_ranges_across_greek_final_sigma() {
+    let mut orig = Document::from_text("ΟΣ        keep");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Insert,
+        author: "Author".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(0, 12, &|c| c.ins = Some(0));
+    }
+    let rev = Document::from_text("ος keep");
+    let path = std::env::temp_dir().join(format!("wc-compare-greek-sigma-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "caseChanges": false, "whiteSpace": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let p = s.doc.body[0].as_para().unwrap();
+    let keep_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("keep")).unwrap();
+    assert_eq!(keep_run.1.ins, None);
+}
+
+/// #5861: Verifies build_same_para preserves run boundaries across leading whitespace when whiteSpace=false.
+#[test]
+fn compare_same_para_leading_whitespace_preserves_run_boundaries() {
+    for formatting in [true, false] {
+        let mut orig = Document::from_text("Hello world");
+        if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+            let _ = p.format(6, 11, &|c| c.bold = Some(true));
+        }
+        let mut rev = Document::from_text("\tHello world");
+        if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+            let _ = p.format(7, 12, &|c| c.bold = Some(true));
+        }
+        let mut s = Session::new(orig);
+        let path = std::env::temp_dir().join(format!("wc-compare-leading-ws-{formatting}-{}.docx", std::process::id()));
+        crate::io::save_path(&path, &rev).unwrap();
+        s.run("review.compare", &json!({"path": path.to_string_lossy(), "whiteSpace": false, "formatting": formatting})).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let p = s.doc.body[0].as_para().unwrap();
+        let bold_text: String = p.run_ranges().filter(|(_, props)| props.bold == Some(true)).map(|(r, _)| &p.text[r]).collect();
+        assert_eq!(bold_text, "world");
+    }
+}
+
+/// #5861: Verifies build_same_para preserves own-author fmt_change baselines and foreign stamps.
+#[test]
+fn compare_same_para_preserves_own_author_fmt_change_baseline() {
+    use wordcraft_doc::props::PropChange;
+    let mut orig = Document::from_text("Hello world");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "Reviewer".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "Alice".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(0, 6, &|c| {
+            c.bold = Some(true);
+            c.fmt_change = PropChange::boxed(0, CharProps::default());
+        });
+        let _ = p.format(6, 11, &|c| {
+            c.italic = Some(true);
+            c.fmt_change = PropChange::boxed(1, CharProps::default());
+        });
+    }
+    let mut rev = Document::from_text("Hello world");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        let _ = p.format(0, 6, &|c| {
+            c.bold = Some(true);
+            c.italic = Some(true);
+        });
+        let _ = p.format(6, 11, &|c| {
+            c.italic = Some(true);
+            c.strike = Some(true);
+        });
+    }
+    let mut s = Session::new(orig);
+    let path = std::env::temp_dir().join(format!("wc-compare-same-baseline-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "author": "Reviewer"})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let p = s.doc.body[0].as_para().unwrap();
+    let hello = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "Hello ").unwrap();
+    assert_eq!(hello.1.fmt_change.as_ref().unwrap().rev, 0);
+    assert_eq!(hello.1.fmt_change.as_ref().unwrap().old.bold, None);
+    let world = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "world").unwrap();
+    assert_ne!(world.1.fmt_change.as_ref().unwrap().rev, 1);
+}
