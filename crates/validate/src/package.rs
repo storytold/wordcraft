@@ -1153,15 +1153,7 @@ fn check_concatenated_archives(bytes: &[u8], readable: bool, acc: &mut Acc) {
         // second slice. A lookalike inside its comment can be plausible too, so every plausible candidate is
         // tried in decreasing offset order, each attempt charged to the shared budget; the first one before the
         // boundary ends the list.
-        let plausible = |from: usize, walks: &mut FooterWalks| {
-            exact_ends[from..]
-                .iter()
-                .enumerate()
-                .map_while(|(at, &last)| last.checked_sub(boundary).map(|last| (from + at, last)))
-                .take_while(|_| walks.charge(1))
-                .find_map(|(at, last)| archive_count_at(second, last).map(|count| (at, last, count)))
-        };
-        let mut next = plausible(0, &mut walks);
+        let mut next = walks.plausible(&exact_ends, boundary, second, 0);
         if (first_count.is_none() || !header_follows) && next.is_none() {
             continue;
         }
@@ -1185,7 +1177,7 @@ fn check_concatenated_archives(bytes: &[u8], readable: bool, acc: &mut Acc) {
         // only when another attempt is actually needed, so it cannot spend the budget the attempt in hand needs.
         while let Some((at, last, count)) = next {
             if count > acc.limits.entries as u64 {
-                next = plausible(at + 1, &mut walks);
+                next = walks.plausible_successor(&exact_ends, boundary, second, at);
                 continue;
             }
             // No trailing load remains: a further candidate cannot certify, so stop retrying the
@@ -1204,7 +1196,7 @@ fn check_concatenated_archives(bytes: &[u8], readable: bool, acc: &mut Acc) {
             if first == second {
                 break;
             }
-            next = plausible(at + 1, &mut walks);
+            next = walks.plausible_successor(&exact_ends, boundary, second, at);
         }
         unresolved = true;
     }
@@ -1321,6 +1313,32 @@ impl FooterWalks {
         let outcome = verify_footer(bytes, footer, limit);
         self.walked_footers.insert((start, count), (footer, outcome));
         outcome
+    }
+
+    /// The next plausible second-archive footer among the exact-end candidates
+    /// from index `from`: each candidate examined is charged to the scan-wide
+    /// budget. `boundary` is where the second slice starts in the whole input;
+    /// `second` is that slice. Returns the candidate's exact-end index, its
+    /// position within the slice, and its entry count.
+    fn plausible(&mut self, exact_ends: &[usize], boundary: usize, second: &[u8], from: usize) -> Option<(usize, usize, u64)> {
+        exact_ends[from..]
+            .iter()
+            .enumerate()
+            .map_while(|(at, &last)| last.checked_sub(boundary).map(|last| (from + at, last)))
+            .take_while(|_| self.charge(1))
+            .find_map(|(at, last)| archive_count_at(second, last).map(|count| (at, last, count)))
+    }
+
+    /// The successor of the candidate at index `at`. A successor search is
+    /// charged work like the search it extends, and once the load allowance is
+    /// exhausted no candidate it could return can certify — so it returns None
+    /// without charging, rather than spending layout budget on a search whose
+    /// result could never be attempted.
+    fn plausible_successor(&mut self, exact_ends: &[usize], boundary: usize, second: &[u8], at: usize) -> Option<(usize, usize, u64)> {
+        if self.loads_left == 0 {
+            return None;
+        }
+        self.plausible(exact_ends, boundary, second, at + 1)
     }
 }
 

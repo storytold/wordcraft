@@ -264,3 +264,28 @@ mod trailing_budget {
         assert!(report.coverage_notes.iter().any(|n| n.contains(NOTE)), "{report:?}");
     }
 }
+
+/// A successor search is charged per candidate examined, so once an attempt
+/// has consumed the final trailing load it must not run at all: no candidate
+/// it returned could be attempted. With loads remaining it charges and
+/// searches exactly like the initial search.
+#[test]
+fn a_successor_search_charges_nothing_once_the_load_allowance_is_exhausted() {
+    let archive = build(&named(2));
+    let footer = archive.len() - 22;
+    // Two exact-end candidates for the same second slice: index 0 is the
+    // candidate in hand, index 1 its would-be successor.
+    let exact_ends = [footer, footer];
+    let mut walks = FooterWalks::new(40);
+    let budget = walks.budget;
+    let successor = walks.plausible_successor(&exact_ends, 0, &archive, 0);
+    assert!(successor.is_some_and(|(at, last, count)| at == 1 && last == footer && count == 2));
+    assert!(walks.budget < budget, "a live successor search charges for the candidate it examines");
+
+    let mut drained = FooterWalks::new(40);
+    drained.loads_left = 0;
+    let budget = drained.budget;
+    assert!(drained.plausible_successor(&exact_ends, 0, &archive, 0).is_none());
+    assert_eq!(drained.budget, budget, "an exhausted allowance buys no successor search");
+    assert!(!drained.spent);
+}
