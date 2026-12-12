@@ -22990,6 +22990,62 @@ fn a_right_aligned_widthless_body_frame_fits_its_text() {
     assert!(flowing.top > first.top && flowing.top < implicit.top, "the unpositioned frame stays in the body flow: {flowing:?}");
 }
 
+fn right_aligned_widthless_body_frame(text: &str, first_indent: f32) -> DocLayout {
+    use wordcraft_doc::props::TextFrame;
+
+    crate::test_fonts();
+    let mut d = Document::from_text(text);
+    d.last_section.page_w = 432.0;
+    (d.last_section.margin_left, d.last_section.margin_right) = (36.0, 36.0);
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.bidi = Some(false);
+    p.props.indent_first = Some(first_indent);
+    p.props.frame = Some(TextFrame {
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        x_align: Some("right".into()),
+        y: 110.0,
+        wrap: "none".into(),
+        ..Default::default()
+    });
+    lay(&d)
+}
+
+fn widthless_body_frame_geometry(l: &DocLayout) -> (&crate::para::ParaLayout, f32) {
+    l.pages[0]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Placed::Lines { path, para, x, .. } if *path == Path::top(0) => Some((para.as_ref(), *x)),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_widthless_body_frame_keeps_a_positive_first_line_indent_without_wrapping() {
+    let text = "alpha beta";
+    let l = right_aligned_widthless_body_frame(text, 36.0);
+    let start = l.caret(&Pos::body(0, 0)).unwrap();
+    let end = l.caret(&Pos::body(0, text.len())).unwrap();
+    let (_, frame_x) = widthless_body_frame_geometry(&l);
+    assert!((start.top - 110.0).abs() < 0.5, "{start:?}");
+    assert!((start.x - frame_x - 36.0).abs() < 0.5, "the first line keeps its indent: {start:?}");
+    assert!((end.top - start.top).abs() < 0.5, "the indent must leave room for both words: {start:?} to {end:?}");
+    assert!((end.x - 432.0).abs() < 0.5, "the text still reaches the right page edge: {end:?}");
+}
+
+#[test]
+fn a_widthless_body_frame_fits_the_visual_extent_of_a_mixed_bidi_line() {
+    let l = right_aligned_widthless_body_frame("abc אבג", 0.0);
+    let (para, x) = widthless_body_frame_geometry(&l);
+    assert_eq!(para.lines.len(), 1, "both runs fit on the same line");
+    let line = &para.lines[0];
+    assert!(line.vis.iter().any(crate::para::VisCl::is_rtl));
+    assert!(line.visual_end_x() > line.end_x() + 1.0, "the logical end is inside the visual line");
+    assert!((x + line.visual_end_x() - 432.0).abs() < 0.5, "the visual right edge reaches the page edge");
+}
+
 /// A page-anchored text frame is not content above the paragraph after it: a paragraph with a
 /// page break before stays on the frame's page, and the frame's wrap area moves it below or
 /// beside the frame.
