@@ -229,6 +229,36 @@ fn case3_recognized_doctype_envelopes_still_establish_the_binding() {
 }
 
 #[test]
+fn case3_unclosed_subset_and_invalid_entity_names_establish_nothing() {
+    // Two ways a malformed subset was made to look complete. In the first two, an
+    // entity "named" `[` opens a bracket the envelope scan never sees closed, so
+    // the scan fell through without ever testing the suffix after the real close.
+    // In the third the brackets balance, but the subset only parses because a
+    // non-name token was accepted as an entity name; an invalid declaration cannot
+    // make a subset look complete. All three keep the unresolved treatment.
+    let build = |dtd: &str| {
+        let mut doc = Doc::minimal();
+        doc.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0"?>{dtd}<w:document {NS}><w:body><w:tbl><w:tr><w:tc><x:AlternateContent xmlns:x="&n;"><x:Fallback><w:p><w:hyperlink r:id="rAbsent"/></w:p></x:Fallback></x:AlternateContent></w:tc></w:tr></w:tbl></w:body></w:document>"#
+            ),
+        );
+        validate_bytes(&doc.build())
+    };
+    for dtd in [
+        r#"<!DOCTYPE w:document [<!ENTITY n "urn:other"><!ENTITY [ "x">] extra>"#,
+        r#"<!DOCTYPE w:document [<!ENTITY n "urn:other"><!ENTITY [ "x">] "junk">"#,
+        r#"<!DOCTYPE w:document [<!ENTITY [] "x"><!ENTITY n "urn:other">]>"#,
+    ] {
+        let report = build(dtd);
+        assert!(has_mc_note(&report), "{dtd}: {report:?}");
+        assert!(!has_rule(&report, "STRUCT-TC-NO-P"), "{dtd}: {report:?}");
+        assert!(!has_rule(&report, "REL-REF-MISSING"), "{dtd}: {report:?}");
+    }
+}
+
+#[test]
 fn case3_malformed_prefixes_do_not_borrow_the_default_declaration() {
     // The resolver spells an unresolved default namespace and a malformed explicit
     // prefix with the same empty string. Only a genuinely unprefixed name may borrow

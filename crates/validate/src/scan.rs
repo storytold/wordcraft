@@ -993,9 +993,11 @@ fn doctype_envelope_recognized(text: &str, decl: &[u8]) -> bool {
             },
         }
     }
-    // No internal subset (or an unterminated one): the subset's own completeness
-    // gate already leaves the refutation nothing established to draw on.
-    true
+    // The scan ended without a recognized subset close: either there is no
+    // internal subset (which contributes no entities) or the brackets never
+    // balanced back to the close whose suffix was checked. Neither may supply
+    // entity evidence.
+    false
 }
 
 /// Whether the text before the internal subset's opening bracket is the header
@@ -5015,7 +5017,10 @@ fn internal_general_entity(tail: &str) -> Option<(&str, &str)> {
     }
     let (name, value) = tail.split_once(|c: char| c.is_ascii_whitespace())?;
     let (literal, trailing) = split_quoted_literal(value.trim_start_matches(xml_space))?;
-    (!name.is_empty() && trailing.trim_matches(xml_space).is_empty()).then_some((name, literal))
+    // The name must be a name: a bracket or other non-name token in the name
+    // position is a malformed declaration, not an entity with an exotic name,
+    // and it cannot make the containing subset look complete.
+    (craft_xml::is_name(name) && trailing.trim_matches(xml_space).is_empty()).then_some((name, literal))
 }
 
 /// Extract a complete quoted literal and the remaining declaration text.
@@ -6190,6 +6195,15 @@ mod tests {
         assert!(!recognized(r#" [<!ENTITY n "urn:other">]"#));
         assert!(!recognized(r#" 123 [<!ENTITY n "urn:other">]"#));
         assert!(!recognized(r#" w:document extra [<!ENTITY n "urn:other">]"#));
+    }
+
+    #[test]
+    fn doctype_envelope_requires_a_recognized_subset_close() {
+        // The second declaration opens a bracket that never closes, so the scan
+        // reaches the end of the declaration without testing any suffix.
+        let decl = r#" w:document [<!ENTITY n "urn:other"><!ENTITY [ "x">] extra"#;
+        let text = format!("<!DOCTYPE{decl}><w:document/>");
+        assert!(!doctype_envelope_recognized(&text, decl.as_bytes()));
     }
 
     #[test]
