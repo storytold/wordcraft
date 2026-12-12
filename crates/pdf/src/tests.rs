@@ -3978,6 +3978,37 @@ fn exported_page_references_show_the_page_or_words_error() {
 }
 
 #[test]
+fn exported_noteref_links_to_the_bookmarked_note_reference() {
+    use hayro_syntax::object::{Array, Dict};
+    use wordcraft_doc::{PartKind, Path, StoryRef, para::NoteKind};
+
+    // Synthetic document with a bookmark around a footnote mark on a later page.
+    let mut d = Document::from_text("See note \nPlain reference \nNote source");
+    for (block, instr) in [(0, r"NOTEREF NoteMark \h"), (1, "NOTEREF NoteMark")] {
+        let p = d.para_mut(StoryRef::Body, &Path::top(block)).unwrap();
+        let field = InlineObject::Field { instr: instr.into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
+        p.insert_object(p.len(), field, &CharProps::default()).unwrap();
+    }
+    let id = d.add_part(PartKind::Footnote, Document::from_text("Synthetic footnote.").body);
+    let target = d.para_mut(StoryRef::Body, &Path::top(2)).unwrap();
+    target.props.page_break_before = Some(true);
+    for object in [
+        InlineObject::BookmarkStart { name: "NoteMark".into() },
+        InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() },
+        InlineObject::BookmarkEnd { name: "NoteMark".into() },
+    ] {
+        target.insert_object(target.len(), object, &CharProps::default()).unwrap();
+    }
+
+    let pdf = hayro_syntax::Pdf::new(export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    let annotations = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("the linked note reference produces an annotation");
+    let destinations: Vec<_> = annotations.iter::<Dict>().filter_map(|a| a.get::<Array>(b"Dest")).collect();
+    assert_eq!(destinations.len(), 1, "only the note reference with the hyperlink switch has a destination");
+    let linked_page = destinations[0].raw_iter().next().unwrap().as_obj_ref().map(Into::into);
+    assert_eq!(linked_page, pdf.pages()[1].raw().obj_id());
+}
+
+#[test]
 fn the_author_is_left_out_when_personal_information_is_removed() {
     let mut d = Document::from_text("Private");
     d.core.creator = "Ada Writer".into();
