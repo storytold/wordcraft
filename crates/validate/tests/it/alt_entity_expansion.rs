@@ -171,9 +171,7 @@ fn case3_malformed_prefixes_do_not_borrow_the_default_declaration() {
         let mut doc = Doc::minimal();
         doc.set(
             "word/document.xml",
-            format!(
-                r#"<?xml version="1.0"?>{dtd}<w:document {NS}><w:body><w:tbl><w:tr><w:tc>{body}</w:tc></w:tr></w:tbl></w:body></w:document>"#
-            ),
+            format!(r#"<?xml version="1.0"?>{dtd}<w:document {NS}><w:body><w:tbl><w:tr><w:tc>{body}</w:tc></w:tr></w:tbl></w:body></w:document>"#),
         );
         validate_bytes(&doc.build())
     };

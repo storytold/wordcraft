@@ -933,7 +933,6 @@ pub(crate) fn doctype_in_prolog(text: &str) -> Option<DoctypeForm> {
     }
 }
 
-
 /// Whether the DOCTYPE declaration the reader delivered sits in the envelope the
 /// prolog check recognizes: the exact `<!DOCTYPE` keyword at the prolog position,
 /// and nothing but XML whitespace after the internal subset's closing bracket.
@@ -1365,10 +1364,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 // The refutation draws only on a subset delivered inside a recognized
                 // DOCTYPE envelope; a complete declaration inventory alone does not
                 // establish that the envelope was one.
-                plain_entities = complete_entities
-                    .as_ref()
-                    .filter(|_| doctype_envelope_recognized(text, e.as_ref()))
-                    .map(|_| plain_text_entities(&entity_decls));
+                plain_entities =
+                    complete_entities.as_ref().filter(|_| doctype_envelope_recognized(text, e.as_ref())).map(|_| plain_text_entities(&entity_decls));
             }
             Ok(Event::GeneralRef(e)) => {
                 let outside_err = if state.frames.is_empty() {
@@ -1604,7 +1601,13 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
 /// a different namespace. The expansion only refutes — it never establishes a binding — and
 /// a definite markup-compatibility expansion, a nearer declaration of any other form, or no
 /// definite expansion at all leaves the unresolved treatment untouched.
-fn alt_entity_refuted(state: &State, id: &ElemId, qname: &[u8], own: &[(String, Option<String>)], entities: Option<&BTreeMap<String, String>>) -> bool {
+fn alt_entity_refuted(
+    state: &State,
+    id: &ElemId,
+    qname: &[u8],
+    own: &[(String, Option<String>)],
+    entities: Option<&BTreeMap<String, String>>,
+) -> bool {
     observation_contract! {
         rules: "-";
         collections: "field.binding_entities*1,type.BTreeMap*1";
