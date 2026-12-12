@@ -206,7 +206,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-08 | trivial | Charts from Word, now drawn by craft-docx (storytold/craft-libs#2736): bubble charts instead of a placeholder (#5941); one-series charts vary colours by point (#5955); line, scatter and radar points take their `c:dPt` colours (#5960); automatic colours from six on are shaded and tinted as in Word (#5961); a one-series chart with a point coloured on its own lists its categories in the legend (#5978) |
+| 2026-12-08 | trivial | Charts from Word, now drawn by craft-docx (storytold/craft-libs#2736): bubble charts instead of a placeholder (#5941); one-series charts vary colours by point (#5955); line, scatter and radar points take their `c:dPt` colours (#5960); automatic colours from six on are shaded and tinted as in Word (#5961); a one-series bar, line, scatter or radar chart lists its categories in the legend when its colours vary by point or one point is coloured on its own; area, filled radar and bubble charts keep their series entry (#5978) |
 | 2026-11-18 | trivial | Pagination gap #4: the note on pictures lowered past their height says that with exact spacing, lowering beyond the picture's height doesn't move the baseline further (#5796 review). |
 | 2026-10-30 | trivial | #29: Left and Right step into an equation next to the caret and leave it on the far side (#4138); right-to-left paragraphs stay open in typing-parity's known gaps; readiness estimates unchanged |
 | 2026-11-21 | trivial | Pagination gap #4: strict column balancing measures kept paragraphs again after moving them to account for wrap areas in the new column (#6821). Readiness estimates unchanged |
