@@ -373,6 +373,13 @@ fn deletion_plan(
             kept.push(format!("{}（隐式根）", st.name));
             continue;
         }
+        // A document can designate its own localized style as the default for its kind
+        // (`w:default`, builtin=false). Deleting it loses that designation on the next
+        // native save even when no table names it explicitly (#10127 review, cleanup_tools.rs:376).
+        if st.default {
+            kept.push(format!("{}（文档默认）", st.name));
+            continue;
+        }
         if st.builtin || (st.kind == StyleKind::Table && super::table_style::is_builtin_table_style(st)) {
             continue;
         }
@@ -618,13 +625,36 @@ fn table_segments(s: &Session) -> Vec<(Pos, Pos)> {
 
 /// Count top-level and nested table blocks in document order, keeping the story each path
 /// belongs to: body and a header both start at path `[0]`, so a bare path cannot be resolved.
+/// A table only counts when it contributes at least one cell paragraph: a native JSON table
+/// with `rows: []` has no segment, so reporting it would inflate `count` beyond the actual
+/// selection (#10127 review, cleanup_tools.rs:627).
 fn table_paths(s: &Session) -> Vec<(StoryRef, Path)> {
+    /// Whether this table (including nested tables in its cells) has a paragraph to select.
+    fn contributes(t: &wordcraft_doc::Table) -> bool {
+        for row in &t.rows {
+            for cell in &row.cells {
+                for b in &cell.blocks {
+                    if matches!(&**b, Block::Para(_)) {
+                        return true;
+                    }
+                    if let Block::Table(inner) = &**b {
+                        if contributes(inner) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
     fn walk(blocks: &wordcraft_doc::Blocks, prefix: &[u32], out: &mut Vec<Path>) {
         for (i, b) in blocks.iter().enumerate() {
             let mut path = prefix.to_vec();
             path.push(i as u32);
             if let Block::Table(t) = &**b {
-                out.push(Path(path.clone()));
+                if contributes(t) {
+                    out.push(Path(path.clone()));
+                }
                 for (r, row) in t.rows.iter().enumerate() {
                     for (c, cell) in row.cells.iter().enumerate() {
                         let mut inner = path.clone();
@@ -741,18 +771,24 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_keeps_styles_used_only_by_the_clipboard() {
+    fn cleanup_keeps_styles_used_only_by_the_clipboard_and_history_separately() {
+        // Two distinct styles in two distinct stores: removing either scan makes one
+        // assertion fail, so the test actually guards both paste paths (#10127 review).
         let mut s = session();
-        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("CopyFace", "Copy Face", StyleKind::Character));
-        let p = Paragraph::with_text("x".into(), CharProps { style: Some("CopyFace".into()), ..Default::default() });
-        let fragment = wordcraft_doc::edit::Fragment::new(
-            vec![Block::Para(p)], Default::default(), Default::default()
-        );
-        s.clipboard = Some(fragment.clone());
-        s.clip_history.push(&fragment, "x");
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("ClipFace", "Clip Face", StyleKind::Character));
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("HistoryFace", "History Face", StyleKind::Character));
+        let para = |id: &str| Paragraph::with_text(
+            "x".into(), CharProps { style: Some(id.into()), ..Default::default() });
+        let clip = wordcraft_doc::edit::Fragment::new(
+            vec![Block::Para(para("ClipFace"))], Default::default(), Default::default());
+        let hist = wordcraft_doc::edit::Fragment::new(
+            vec![Block::Para(para("HistoryFace"))], Default::default(), Default::default());
+        s.clipboard = Some(clip);
+        s.clip_history.push(&hist, "x");
 
         s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
-        assert!(s.doc.styles.get("CopyFace").is_some(), "Paste can reintroduce a style held only by the clipboard");
+        assert!(s.doc.styles.get("ClipFace").is_some(), "ordinary clipboard must protect its own style");
+        assert!(s.doc.styles.get("HistoryFace").is_some(), "clipboard history must protect its own style");
     }
 
     #[test]
@@ -1021,6 +1057,34 @@ mod tests {
             let cell = s.doc.para(StoryRef::Body, &path).unwrap();
             assert_eq!(cell.mark.bold, Some(true), "an empty cell's paragraph mark must take the character format");
         }
+    }
+
+    #[test]
+    fn cleanup_keeps_a_localized_default_style_without_references() {
+        let mut s = session();
+        let mut st = style("LocalizedGrid", "Localized Grid", StyleKind::Table);
+        st.default = true;
+        st.builtin = false;
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(st);
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("LocalizedGrid").is_some(),
+            "a document-designated default style must survive cleanup even when unreferenced");
+    }
+
+    #[test]
+    fn select_all_tables_does_not_count_a_table_with_no_cell_paragraph() {
+        let mut s = session();
+        // A native JSON table can load with rows:[]; it contributes no segment and must
+        // not inflate the receipt count (#10127 review, cleanup_tools.rs:627).
+        let mut empty = Table::new(1, 1, 100.0);
+        empty.rows.clear(); // native JSON can load a table with rows: []
+        let real = Table::new(1, 1, 100.0);
+        s.doc.body = vec![
+            std::sync::Arc::new(Block::Table(empty)),
+            std::sync::Arc::new(Block::Table(real)),
+        ];
+        let r = s.run("tools.selectAllTables", &json!({})).unwrap();
+        assert_eq!(r["count"], json!(1), "only the table with a cell paragraph is reported");
     }
 
     #[test]

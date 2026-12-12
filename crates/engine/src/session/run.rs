@@ -368,7 +368,10 @@ impl Session {
         // Set As Default and Reset change the Normal template, not the document: Repeat or a macro
         // replaying one would rewrite the person's defaults unasked (#4237 review).
         let template_command = id.ends_with(".setDefault") || id == "defaults.reset";
-        let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat")
+        // `tools.cleanUnusedStyles` is recorded only after the protection post-check accepts
+        // it (see note_successful_cleanup_for_repeat); recording it here would save a cleanup
+        // that the post-check later rejects and rolls back (#10127 review).
+        let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat" | "tools.cleanUnusedStyles")
             && !template_command
             && (mutates || id.starts_with("caret.") || id.starts_with("select."));
         // A password never lands in a recorded macro or Repeat.
@@ -403,6 +406,13 @@ impl Session {
         let mut kept = params.clone();
         if let Some(m) = kept.as_object_mut() {
             m.remove("password");
+        }
+        // Cleanup is only recorded once the protection post-check has accepted it. The
+        // pre-run recorder excludes cleanUnusedStyles, so a cleanup that the post-check
+        // rejects (and rolls back) never becomes a saved macro step or Repeat target
+        // (#10127 review, finding on run.rs:291).
+        if let Some((_, steps)) = self.recording.as_mut() {
+            steps.push((id.to_string(), kept.clone()));
         }
         self.last_command = Some((id.to_string(), kept));
     }
