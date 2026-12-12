@@ -53,9 +53,23 @@ pub(crate) struct FontconfigAliases {
 /// One `<alias>` or unconditional `<match target="pattern">` rule on `family`.
 #[derive(Clone, Debug)]
 struct FamilyRule {
+    qual: TestQual,
     sources: Vec<String>,
     edits: Vec<(EditMode, Vec<String>)>,
     is_user: bool,
+}
+
+/// Fontconfig `<test name="family" qual="...">` qualifier semantics (`fccfg.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestQual {
+    /// Any family in the pattern matches (default).
+    Any,
+    /// Every family in the pattern must match.
+    All,
+    /// Only the first family in the pattern is tested.
+    First,
+    /// Any family after the first matches.
+    NotFirst,
 }
 
 /// One `<include>` directive encountered in a fontconfig XML file.
@@ -279,51 +293,84 @@ impl FontconfigAliases {
 /// Apply one rule to `families` using Fontconfig's `FcConfigSubstituteWithPat` edit semantics.
 /// Returns whether the rule matched the current `families` list.
 fn apply_rule(families: &mut Vec<String>, rule: &FamilyRule) -> bool {
-    let Some(mut idx) = families.iter().position(|f| rule.sources.iter().any(|s| s.eq_ignore_ascii_case(f))) else {
+    let matches_source = |f: &String| rule.sources.iter().any(|s| s.eq_ignore_ascii_case(f));
+    let matched_idx = match rule.qual {
+        TestQual::Any => families.iter().position(matches_source),
+        TestQual::All => (!families.is_empty() && families.iter().all(matches_source)).then_some(0),
+        TestQual::First => families.first().is_some_and(matches_source).then_some(0),
+        TestQual::NotFirst => families.iter().enumerate().skip(1).find(|(_, f)| matches_source(f)).map(|(i, _)| i),
+    };
+    let Some(matched_idx) = matched_idx else {
         return false;
     };
-    let matched_name = families[idx].clone();
+    let mut idx = Some(matched_idx);
+    let matched_name = families[matched_idx].clone();
     for (mode, raw_targets) in &rule.edits {
         match mode {
             EditMode::Assign => {
-                let targets = dedup_targets(raw_targets);
-                if !targets.is_empty() && idx < families.len() {
-                    families.splice(idx..=idx, targets);
+                if let Some(pos) = idx
+                    && pos < families.len()
+                {
+                    let limit = MAX_CANDIDATE_FAMILIES.saturating_sub(pos);
+                    let targets = take_targets(raw_targets, None, limit);
+                    if !targets.is_empty() {
+                        families.splice(pos..=pos, targets);
+                    }
                 }
             }
             EditMode::AssignReplace => {
-                let targets = dedup_targets(raw_targets);
+                let targets = take_targets(raw_targets, None, MAX_CANDIDATE_FAMILIES);
                 if !targets.is_empty() {
                     *families = targets;
-                    idx = 0;
+                    // Whole-list replacement clears the matched position in Fontconfig (`fccfg.c`),
+                    // so subsequent `append` edits in the same rule append to the end.
+                    idx = None;
                 }
             }
             EditMode::Prepend => {
-                let targets = non_self_targets(raw_targets, &matched_name);
-                if !targets.is_empty() && idx <= families.len() {
+                let skip = idx.is_some().then_some(matched_name.as_str());
+                let pos = idx.unwrap_or(0);
+                let limit = MAX_CANDIDATE_FAMILIES.saturating_sub(pos);
+                let targets = take_targets(raw_targets, skip, limit);
+                if !targets.is_empty() && pos <= families.len() {
                     let added = targets.len();
-                    families.splice(idx..idx, targets);
-                    idx = idx.saturating_add(added);
+                    families.splice(pos..pos, targets);
+                    if let Some(p) = idx {
+                        idx = Some(p.saturating_add(added));
+                    }
                 }
             }
             EditMode::PrependFirst => {
-                let targets = non_self_targets(raw_targets, &matched_name);
+                let skip = idx.is_some().then_some(matched_name.as_str());
+                let targets = take_targets(raw_targets, skip, MAX_CANDIDATE_FAMILIES);
                 if !targets.is_empty() {
                     let added = targets.len();
                     families.splice(0..0, targets);
-                    idx = idx.saturating_add(added);
+                    if let Some(p) = idx {
+                        idx = Some(p.saturating_add(added));
+                    }
                 }
             }
             EditMode::Append => {
-                let targets = non_self_targets(raw_targets, &matched_name);
-                if !targets.is_empty() && idx < families.len() {
-                    let at = idx + 1;
-                    families.splice(at..at, targets);
+                let skip = idx.is_some().then_some(matched_name.as_str());
+                if let Some(pos) = idx {
+                    if pos < families.len() {
+                        let at = pos + 1;
+                        let limit = MAX_CANDIDATE_FAMILIES.saturating_sub(at);
+                        let targets = take_targets(raw_targets, skip, limit);
+                        if !targets.is_empty() {
+                            families.splice(at..at, targets);
+                        }
+                    }
+                } else {
+                    let limit = MAX_CANDIDATE_FAMILIES.saturating_sub(families.len());
+                    families.extend(take_targets(raw_targets, None, limit));
                 }
             }
             EditMode::AppendLast => {
-                let targets = non_self_targets(raw_targets, &matched_name);
-                families.extend(targets);
+                let skip = idx.is_some().then_some(matched_name.as_str());
+                let limit = MAX_CANDIDATE_FAMILIES.saturating_sub(families.len());
+                families.extend(take_targets(raw_targets, skip, limit));
             }
         }
         if families.len() > MAX_CANDIDATE_FAMILIES {
@@ -333,19 +380,19 @@ fn apply_rule(families: &mut Vec<String>, rule: &FamilyRule) -> bool {
     true
 }
 
-fn dedup_targets(raw: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(raw.len());
-    for t in raw {
-        push_unique(&mut out, t.clone());
+/// Copy at most `limit` already-deduplicated targets, optionally skipping `skip_name`.
+fn take_targets(raw: &[String], skip_name: Option<&str>, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
     }
-    out
-}
-
-fn non_self_targets(raw: &[String], matched_name: &str) -> Vec<String> {
-    let mut out = Vec::with_capacity(raw.len());
+    let mut out = Vec::with_capacity(raw.len().min(limit));
     for t in raw {
-        if !t.eq_ignore_ascii_case(matched_name) {
-            push_unique(&mut out, t.clone());
+        if skip_name.is_some_and(|m| t.eq_ignore_ascii_case(m)) {
+            continue;
+        }
+        out.push(t.clone());
+        if out.len() >= limit {
+            break;
         }
     }
     out
@@ -434,7 +481,7 @@ fn parse_alias(reader: &mut Reader<&[u8]>, is_user: bool) -> Option<FamilyRule> 
         }
     }
     let edits = [(EditMode::Prepend, prefer), (EditMode::Append, accept), (EditMode::AppendLast, default)];
-    build_rule(sources, edits, is_user)
+    build_rule(TestQual::Any, sources, edits, is_user)
 }
 
 fn parse_match(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>, is_user: bool) -> Option<FamilyRule> {
@@ -442,6 +489,7 @@ fn parse_match(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>, is_user: bool
     let is_pattern = target.as_deref().is_none_or(|t| t.eq_ignore_ascii_case("pattern"));
     let mut eligible = is_pattern;
     let mut family_tests = 0usize;
+    let mut qual = TestQual::Any;
     let mut sources: Vec<String> = Vec::new();
     let mut edits: Vec<(EditMode, Vec<String>)> = Vec::new();
     let mut depth = 1usize;
@@ -451,9 +499,10 @@ fn parse_match(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>, is_user: bool
                 if depth == 1 && eligible {
                     match e.local_name().as_ref() {
                         b"test" => {
-                            if let Some(found) = parse_family_test(reader, &e) {
+                            if let Some((found_qual, found)) = parse_family_test(reader, &e) {
                                 family_tests += 1;
                                 if family_tests == 1 {
+                                    qual = found_qual;
                                     sources = found;
                                 } else {
                                     eligible = false;
@@ -490,32 +539,54 @@ fn parse_match(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>, is_user: bool
     if !eligible || family_tests != 1 {
         return None;
     }
-    build_rule(sources, edits, is_user)
+    build_rule(qual, sources, edits, is_user)
 }
 
-fn build_rule(raw_sources: Vec<String>, raw_edits: impl IntoIterator<Item = (EditMode, Vec<String>)>, is_user: bool) -> Option<FamilyRule> {
+fn build_rule(
+    qual: TestQual,
+    raw_sources: Vec<String>,
+    raw_edits: impl IntoIterator<Item = (EditMode, Vec<String>)>,
+    is_user: bool,
+) -> Option<FamilyRule> {
     let mut sources = Vec::new();
+    let mut seen_sources = HashSet::new();
     for s in raw_sources {
         let k = normalize_key(&s);
-        if !k.is_empty() && !is_generic_family(&k) && !sources.contains(&k) {
+        if !k.is_empty() && !is_generic_family(&k) && seen_sources.insert(k.clone()) {
             sources.push(k);
         }
     }
     if sources.is_empty() {
         return None;
     }
+    // Deduplicate targets in config order and cap per edit at `MAX_CANDIDATE_FAMILIES` during
+    // parsing so evaluation is always bounded. Retain generic targets (e.g. `serif`) in the
+    // working pattern so an `assign` to a generic removes the source family from subsequent rules;
+    // generics are excluded only when emitting final concrete candidates in `evaluate_rules`.
     let edits: Vec<(EditMode, Vec<String>)> = raw_edits
         .into_iter()
         .filter_map(|(mode, targets)| {
-            let filtered: Vec<String> =
-                targets.into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty() && !is_generic_family(t)).collect();
-            (!filtered.is_empty()).then_some((mode, filtered))
+            let mut deduped = Vec::new();
+            let mut seen = HashSet::new();
+            for raw in targets {
+                let t = raw.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if seen.insert(t.to_ascii_lowercase()) {
+                    deduped.push(t.to_string());
+                    if deduped.len() >= MAX_CANDIDATE_FAMILIES {
+                        break;
+                    }
+                }
+            }
+            (!deduped.is_empty()).then_some((mode, deduped))
         })
         .collect();
     if edits.is_empty() {
         return None;
     }
-    Some(FamilyRule { sources, edits, is_user })
+    Some(FamilyRule { qual, sources, edits, is_user })
 }
 
 impl FontconfigEnv {
@@ -613,10 +684,25 @@ fn resolve_include(inc: &IncludeDirective, base_dir: Option<&Path>, env: &Fontco
     let path = Path::new(raw);
     let resolved = if path.is_absolute() {
         path.to_path_buf()
-    } else if inc.prefix.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("default")) {
-        env.search_dirs().first().map(|d| d.join(path)).or_else(|| base_dir.map(|b| b.join(path)))?
-    } else {
+    } else if inc.prefix.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("relative")) {
         base_dir?.join(path)
+    } else if inc.prefix.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("default")) {
+        env.search_dirs()
+            .iter()
+            .map(|d| d.join(path))
+            .find(|p| p.exists())
+            .or_else(|| base_dir.map(|b| b.join(path)).filter(|p| p.exists()))
+            .or_else(|| env.search_dirs().first().map(|d| d.join(path)))
+            .or_else(|| base_dir.map(|b| b.join(path)))?
+    } else {
+        // Per Fontconfig (`fcxml.c`), a relative `<include>` without `prefix="relative"` resolves
+        // against the parent directory or the configuration search path (`FONTCONFIG_PATH` /
+        // default system directories).
+        base_dir
+            .map(|b| b.join(path))
+            .filter(|p| p.exists())
+            .or_else(|| env.search_dirs().iter().map(|d| d.join(path)).find(|p| p.exists()))
+            .or_else(|| base_dir.map(|b| b.join(path)))?
     };
     let is_user = parent_is_user || env.is_under_user_dir(&resolved);
     Some((resolved, is_user))
@@ -628,16 +714,24 @@ fn parse_include(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>) -> Option<I
     Some(IncludeDirective { path, prefix })
 }
 
-/// Parse a `<test ...>` child of `<match>`. Returns `Some(families)` only for unconditional
-/// equality tests on `family` (e.g. `<test name="family"><string>Foo</string></test>`).
-fn parse_family_test(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>) -> Option<Vec<String>> {
+/// Parse a `<test ...>` child of `<match>`. Returns `Some((qual, families))` only for
+/// unconditional equality tests on `family` (e.g. `<test name="family"><string>Foo</string></test>`).
+fn parse_family_test(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>) -> Option<(TestQual, Vec<String>)> {
     let name_ok = attr_value(start, b"name").is_some_and(|n| n.eq_ignore_ascii_case("family"));
     let compare_ok = attr_value(start, b"compare").is_none_or(|c| c.eq_ignore_ascii_case("eq"));
+    let qual = match attr_value(start, b"qual").as_deref() {
+        None | Some("any") => Some(TestQual::Any),
+        Some("all") => Some(TestQual::All),
+        Some("first") => Some(TestQual::First),
+        Some("not_first") => Some(TestQual::NotFirst),
+        _ => None,
+    };
     let strings = collect_direct_strings(reader);
+    let qual = qual?;
     if !name_ok || !compare_ok || strings.is_empty() {
         return None;
     }
-    Some(strings)
+    Some((qual, strings))
 }
 
 /// Parse an `<edit ...>` child of `<match>`. Returns `Some((mode, families))` for `family` edits
@@ -965,6 +1059,92 @@ mod tests {
         let fc = FontconfigAliases::load_with_env(&env);
         assert_eq!(fc.resolve_user("Relative Root Font", |f| f == "Liberation Sans Narrow").as_deref(), Some("Liberation Sans Narrow"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn honors_test_qualifiers_assign_replace_append_generic_assign_and_search_path_includes() {
+        // 1. `qual="all"` must fail once a prior rule prepended `Inter` ahead of `Brand Sans`.
+        let qual_xml = r#"
+        <fontconfig>
+          <alias><family>Brand Sans</family><prefer><family>Inter</family></prefer></alias>
+          <match target="pattern">
+            <test name="family" qual="all"><string>Brand Sans</string></test>
+            <edit name="family" mode="assign_replace"><string>Source Serif 4</string></edit>
+          </match>
+        </fontconfig>
+        "#;
+        let fc = FontconfigAliases::from_xml(qual_xml, true);
+        assert_eq!(fc.resolve_user("Brand Sans", |f| f == "Inter" || f == "Source Serif 4").as_deref(), Some("Inter"));
+
+        // 2. `assign_replace` clears the matched position so a following `append` in the same
+        //    rule goes at the end (`[Missing One, Inter, Source Serif 4]`).
+        let replace_xml = r#"
+        <fontconfig>
+          <match target="pattern">
+            <test name="family"><string>Brand Replace</string></test>
+            <edit name="family" mode="assign_replace">
+              <string>Missing One</string>
+              <string>Inter</string>
+            </edit>
+            <edit name="family" mode="append">
+              <string>Source Serif 4</string>
+            </edit>
+          </match>
+        </fontconfig>
+        "#;
+        let fc = FontconfigAliases::from_xml(replace_xml, true);
+        assert_eq!(fc.reachable_targets("Brand Replace", true), vec!["Missing One", "Inter", "Source Serif 4"]);
+        assert_eq!(fc.resolve_user("Brand Replace", |f| f == "Inter" || f == "Source Serif 4").as_deref(), Some("Inter"));
+
+        // 3. Assigning a generic (`serif`) removes `Brand Sans` from the pattern so a later match
+        //    on `Brand Sans` does not fire; generic-only defaults still emit no concrete target.
+        let generic_xml = r#"
+        <fontconfig>
+          <alias><family>Brand Generic</family><accept><family>Inter</family></accept></alias>
+          <match target="pattern">
+            <test name="family"><string>Brand Generic</string></test>
+            <edit name="family" mode="assign"><string>serif</string></edit>
+          </match>
+          <match target="pattern">
+            <test name="family"><string>Brand Generic</string></test>
+            <edit name="family" mode="assign_replace"><string>Source Serif 4</string></edit>
+          </match>
+          <alias><family>Generic Only</family><default><family>sans-serif</family></default></alias>
+        </fontconfig>
+        "#;
+        let fc = FontconfigAliases::from_xml(generic_xml, true);
+        assert_eq!(fc.reachable_targets("Brand Generic", true), vec!["Inter"]);
+        assert_eq!(fc.reachable_targets("Generic Only", true), Vec::<String>::new());
+
+        // 4. Relative `<include>` falls back to `FONTCONFIG_PATH` when absent from parent dir.
+        let root = temp_root("rel-include");
+        let custom = root.join("custom");
+        let shared = root.join("shared");
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(custom.join("fonts.conf"), r#"<fontconfig><include>extra.conf</include></fontconfig>"#).unwrap();
+        std::fs::write(
+            shared.join("extra.conf"),
+            r#"<fontconfig><alias><family>Shared Alias</family><accept><family>Liberation Sans Narrow</family></accept></alias></fontconfig>"#,
+        )
+        .unwrap();
+        let env = FontconfigEnv { fontconfig_file: Some(custom.join("fonts.conf")), fontconfig_path: vec![shared], ..Default::default() };
+        let fc = FontconfigAliases::load_with_env(&env);
+        assert_eq!(fc.resolve_user("Shared Alias", |f| f == "Liberation Sans Narrow").as_deref(), Some("Liberation Sans Narrow"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn large_target_list_is_deduplicated_and_bounded_during_parsing() {
+        let mut xml = String::from("<fontconfig><alias><family>HugeAlias</family><accept>");
+        for i in 0..2000 {
+            xml.push_str(&format!("<family>F{i}</family>"));
+        }
+        xml.push_str("</accept></alias></fontconfig>");
+        let fc = FontconfigAliases::from_xml(&xml, true);
+        assert_eq!(fc.rules.len(), 1);
+        assert_eq!(fc.rules[0].edits[0].1.len(), MAX_CANDIDATE_FAMILIES);
+        assert_eq!(fc.resolve_user("HugeAlias", |f| f == "F0").as_deref(), Some("F0"));
     }
 
     #[test]
