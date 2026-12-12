@@ -2219,6 +2219,7 @@ fn shortcuts_run_after_a_pane_resize() {
         |h: &H| h.query_all(By::new().role(Role::Group).label("Styles")).map(|n| n.rect()).find(|r| r.height() > 300.0).expect("Styles pane frame");
 
     let mut a = app();
+    // Open the styles pane; it lists non-hidden, non-table styles without a used-styles filter.
     a.run("view.stylesPane", json!({"value": true})).unwrap();
     let mut h = harness(a);
     h.step();

@@ -1488,19 +1488,19 @@ fn rotation_drag_keeps_text_boxes_outline_only_until_their_text_can_rotate() {
     let top = crate::canvas::page_to_screen(h.state_mut(), 0, cx, bx.rect.y).unwrap();
     let radius = center.distance(top) + 22.0;
     let (start, end) = (center - egui::vec2(0.0, radius), center + egui::vec2(radius, 0.0));
-    // The frame's textured meshes at rest: a preview texture would add one. The pictures of the pages render on the
-    // host's jobs, so run the queue and take a frame to upload them before sampling (#9821).
-    let meshes = |h: &crate::table_resize::tests::H| h.output().shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count();
+    // The pictures of the pages render on the host's jobs, so run the queue and take a frame
+    // before the drag begins (#9821).
     jobs.run_all();
     steps(&mut h, 1);
-    let at_rest = meshes(&h);
     h.event(egui::Event::PointerMoved(start));
     button(&h, start, true);
     h.step();
     h.event(egui::Event::PointerMoved(end));
     steps(&mut h, 2);
     assert!(h.state().canvas.frame_gesture(), "turning the text box frame");
-    assert_eq!(meshes(&h), at_rest, "do not preview rotated text that would snap upright on release");
+    // Check the preview state directly. Counting mesh shapes also counts glyph/hover batches,
+    // which vary with font-atlas warm-up and made this assertion flaky in a full-suite run.
+    assert!(h.state().canvas.turning.is_none(), "do not preview rotated text that would snap upright on release");
     assert_eq!(serde_json::to_value(&h.state().session.doc).unwrap(), original);
     assert_eq!(h.state().session.undo_depth(), depth);
     button(&h, end, false);

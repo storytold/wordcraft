@@ -13,6 +13,16 @@ use craft::ui::runtime::frame::FrameOutput;
 
 use super::{Value, WordApp, json};
 
+/// Commands shown with an explicit one-line tooltip in the Home "Enhanced Tools" group and the
+/// View → Macros menu. Their registered location is deliberately unchanged for the macro menu;
+/// only the automatic hint is suppressed while they can run.
+const ENHANCED_TOOLS: &[&str] = &[
+    "tools.applyHeadingStyles",
+    "tools.cleanManualNumbering",
+    "tools.cleanUnusedStyles",
+    "tools.selectAllTables",
+];
+
 /// A pointer release on the ribbon's Format Painter button, noted by the ribbon pass that drew it.
 /// The button's command stays constant, so the originating window travels here, in release order,
 /// and the app queue pairs each pointer-fired Format Painter command with the next one.
@@ -155,6 +165,12 @@ impl CommandStatesCache {
     }
 
     fn hint_for(&mut self, idx: usize, location: &str, label: &str, reason: Option<&'static str>) -> Option<Arc<str>> {
+        // The four VBA-style tools have explicit one-line tooltips in both the Home group and the
+        // View menu. Their registry location stays "View › Macros", but appending it under the
+        // tooltip reads as a shifted, duplicated tip. Disabled reasons still belong in the tip.
+        if ENHANCED_TOOLS.contains(&self.registered[idx].0) {
+            return reason.and_then(|why| crate::widgets::command_hint("", "", Some(why)).map(Arc::from));
+        }
         self.hints.entry((idx, reason)).or_insert_with(|| crate::widgets::command_hint(location, label, reason).map(Arc::from)).clone()
     }
 }
@@ -494,7 +510,25 @@ mod tests {
     use craft::ui::runtime::frame::FrameOutput;
     use wordcraft_engine::Session;
 
-    use super::{WordApp, json};
+    use super::{CommandStatesCache, WordApp, json};
+    use std::sync::Arc;
+
+    /// The Home group and the View menu give these four commands explicit one-line tooltips. Their
+    /// registered location stays "View › Macros", but it must not be appended as a second tip line.
+    #[test]
+    fn enhanced_tool_tips_drop_the_macro_location_but_keep_disable_reasons() {
+        let mut cache = CommandStatesCache::new(Arc::new(wordcraft_engine::cmd::registry()), "en");
+        for id in super::ENHANCED_TOOLS {
+            let idx = cache.registered.iter().position(|(i, _, _, _, _)| i == id).expect("tool command is registered");
+            let (_, location, label, _, _) = cache.registered[idx];
+            assert_eq!(cache.hint_for(idx, location, label, None), None, "{id} keeps its tooltip to one line");
+            let disabled = cache.hint_for(idx, location, label, Some("no document open")).expect("a disabled tool explains why");
+            assert!(disabled.contains("document open"), "{id}: {disabled}");
+        }
+        let idx = cache.registered.iter().position(|(i, _, _, _, _)| *i == "tools.macros").expect("the macro command is registered");
+        let (_, location, label, _, _) = cache.registered[idx];
+        assert!(cache.hint_for(idx, location, label, None).is_some(), "other commands keep their location hint");
+    }
 
     /// A size-field gesture is live through `apply_edits`; a fired Undo takes the gesture back first
     /// (`GestureHost::before_undo`), then undoes the step from before it. The gesture's later

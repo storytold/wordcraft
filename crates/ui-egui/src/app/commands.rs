@@ -122,6 +122,7 @@ impl WordApp {
         // Match Fields and Check for Errors show what they found.
         if let Ok(v) = &r {
             let _ = dialogs::merge_dialogs::report(self, id, v);
+            let _ = dialogs::reports::report(self, id, v);
         }
         r
     }
@@ -394,7 +395,7 @@ impl WordApp {
         // Copy and Cut put what they took on the system clipboard, whichever control ran them
         // (the ribbon, a context menu, the native menu, or the Cmd+C/X event). Only the key event
         // used to write it, so a Cut button deleted the words without copying them.
-        if matches!(id, "edit.copy" | "edit.cut")
+        if matches!(id, "edit.copy" | "edit.cut" | "nav.copy" | "nav.cut")
             && let Ok(v) = &r
             && let Some(ctx) = &ctx
         {
@@ -1368,6 +1369,10 @@ fn input_dialog_other(id: &str, params: &Value) -> Option<&'static str> {
         "tools.templates" => Some("templates"),
         // Macros without a name to run, define or delete shows its dialog (#4327); scripts get the list.
         "tools.macros" if !["run", "define", "delete"].into_iter().any(|key| has_value(params, key)) => Some("macros"),
+        // The two broad VBA-style tools preview their scope before changing the document. Scripts
+        // pass `confirmed` or `map` and skip the dialog.
+        "tools.cleanUnusedStyles" if !has_value(params, "confirmed") => Some("cleanUnusedStyles"),
+        "tools.applyHeadingStyles" if !has_value(params, "confirmed") && !has_value(params, "map") => Some("applyHeadingStyles"),
         "styles.organizer" if !has_value(params, "path") => Some("organizer"),
         "developer.properties" if no_settings(params) => Some("controlProperties"),
         _ => None,

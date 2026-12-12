@@ -440,7 +440,7 @@ impl WordForm for MatchFieldsForm {
 }
 
 /// Puts a report's Copy text on the clipboard; spent once the report is gone.
-fn copy_report(app: &mut WordApp, ctx: &egui::Context, id: DialogId) -> Settle {
+pub(crate) fn copy_report(app: &mut WordApp, ctx: &egui::Context, id: DialogId) -> Settle {
     let Some(report) = app.dialog_host.get_mut_by_id::<HostedReport>(id) else {
         return Settle::Done;
     };

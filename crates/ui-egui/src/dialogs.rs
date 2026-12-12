@@ -10,6 +10,7 @@ use crate::WordApp;
 
 mod bookmarks;
 pub(crate) mod chrome;
+mod clean_styles;
 mod customize_keyboard;
 mod enclose;
 mod find;
@@ -26,6 +27,7 @@ mod paragraph;
 mod paste_special;
 mod phonetic;
 pub(crate) mod prompts;
+pub(crate) mod reports;
 mod search_commands;
 pub(crate) mod set_default;
 mod simple_forms;
@@ -89,6 +91,7 @@ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>
         "customizeKeyboard" => customize_keyboard::open(app, name, params, parent),
         "customizeRibbon" | "customizeQuickAccess" => dialogs_ribbon::open(app, name, params, parent),
         "macros" => macros::open(app, name, params, parent),
+        "cleanUnusedStyles" => clean_styles::open(app, name, params, parent),
         "controlProperties" => dialogs_controls::open(app, name, params, parent),
         // Search opens in the title bar's box when the window shows it; its module decides.
         "commands" => search_commands::open(app, name, params, parent),
