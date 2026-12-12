@@ -41,6 +41,8 @@ pub struct MdSource {
     pub loses_content: bool,
     /// When the front end last applied the text while it was being typed, on its own clock.
     pub applied_at_ms: f64,
+    /// Show the formatted document beside the Markdown source.
+    pub preview: bool,
     /// The text on entry.
     entry_text: Arc<str>,
     /// The document on entry, which that text stands for: back to it, nothing is lost.
@@ -123,6 +125,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         // Not `pure`: leaving edits the document. Entering changes nothing, so it adds no undo step.
         CommandSpec::new(TOGGLE, LABEL, "View › Views", toggle).params(r#"{"value"?: bool}"#).when(can_toggle),
+        CommandSpec::new(PREVIEW, "Markdown Preview", "View › Views", preview).params(r#"{"value"?: bool}"#).pure().when(can_toggle),
         CommandSpec::new(TEXT, "Markdown Source Text", "View › Views", text)
             .params(r#"{"text"?: string (up to 2 MB), "caret"?: integer >= 0}"#)
             .when(|s| s.md_source.is_none().then_some("only in Markdown Source")),
@@ -130,6 +133,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 const TOGGLE: &str = "view.markdownSource";
+const PREVIEW: &str = "view.markdownSourcePreview";
 const TEXT: &str = "view.markdownSourceText";
 /// The views that replace this one: they show the document, so the text goes into it first.
 const LEAVES: [&str; 5] = ["view.printLayout", "view.webLayout", "view.draft", "view.outline", "view.readMode"];
@@ -241,6 +245,7 @@ fn enter(s: &mut Session) -> Result<(), CmdError> {
         reset_undo: true,
         loses_content,
         applied_at_ms: 0.0,
+        preview: false,
         entry_doc: Arc::new(s.doc.clone()),
         entry_lines,
         entry_text: text_arc.clone(),
@@ -251,6 +256,23 @@ fn enter(s: &mut Session) -> Result<(), CmdError> {
         block_lines,
     });
     Ok(())
+}
+
+/// Toggles or sets the side-by-side formatted preview beside Markdown Source.
+fn preview(s: &mut Session, v: &Value) -> CmdResult {
+    let want = p::bool(v, "value");
+    if s.md_source.is_none() {
+        if want == Some(false) {
+            return Ok(json!({"preview": false}));
+        }
+        enter(s)?;
+    }
+    let Some(src) = s.md_source.as_mut() else {
+        return Err(CmdError::Disabled("not in Markdown Source".into()));
+    };
+    let on = want.unwrap_or(!src.preview);
+    src.preview = on;
+    Ok(json!({"preview": on}))
 }
 
 /// Leaves Markdown Source view, applying changes to the document model.
@@ -383,6 +405,7 @@ fn block_of_caret(text: &str, caret: usize, doc: &Document, block_lines: &[usize
 pub(crate) fn refusal(s: &Session, id: &str, mutates: bool) -> Option<&'static str> {
     (s.md_source.is_some()
         && id != TOGGLE
+        && id != PREVIEW
         && id != TEXT
         && !LEAVES.contains(&id)
         && (mutates || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo" | "edit.repeat")))
@@ -391,7 +414,7 @@ pub(crate) fn refusal(s: &Session, id: &str, mutates: bool) -> Option<&'static s
 
 /// What a command does while the text is open, before it runs (see the module's header).
 pub(crate) fn before_command(s: &mut Session, id: &str, mutates: bool) -> Result<(), CmdError> {
-    if s.md_source.is_none() || id == TOGGLE || id == TEXT {
+    if s.md_source.is_none() || id == TOGGLE || id == PREVIEW || id == TEXT {
         return Ok(());
     }
     if LEAVES.contains(&id) {
@@ -932,5 +955,17 @@ mod tests {
         wordcraft_formats::with_shared_conversion_error("bridge failed", || apply(&mut s));
         assert_eq!(body_text(&s), before, "failed apply leaves the document intact");
         assert!(s.status.contains("bridge failed"), "{}", s.status);
+    }
+
+    #[test]
+    fn preview_toggles_split_mode_and_enters_markdown_source() {
+        let mut s = session(SAMPLE);
+        let r = s.run(PREVIEW, &json!({})).unwrap();
+        assert_eq!(r["preview"], json!(true));
+        assert!(s.md_source.as_ref().is_some_and(|src| src.preview));
+
+        let r = s.run(PREVIEW, &json!({"value": false})).unwrap();
+        assert_eq!(r["preview"], json!(false));
+        assert!(s.md_source.as_ref().is_some_and(|src| !src.preview));
     }
 }

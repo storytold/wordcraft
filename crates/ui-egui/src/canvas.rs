@@ -940,7 +940,9 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                     input::handle_secondary_selection(app, body, layout, request.at);
                 }
                 tool_response = Some(response);
-                caret::paint_caret(app, ui, pass, body, Env::of(ui).motion.mode);
+                if app.session.md_source.is_none() {
+                    caret::paint_caret(app, ui, pass, body, Env::of(ui).motion.mode);
+                }
                 // This pass's keys and press have moved the caret: follow it, not the one from before the pass.
                 let fresh = app.session.layout();
                 caret_after = fresh.caret_on(&preview_sel(app).unwrap_or(app.session.sel_ends()).focus, app.session.page_hint);
