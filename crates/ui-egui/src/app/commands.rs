@@ -95,6 +95,7 @@ impl WordApp {
             && let Ok(v) = &r
             && let Some(comment_id) = v.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
         {
+            self.canvas.new_comments.insert((self.session.document_id(), comment_id));
             self.focus_new_comment(comment_id);
         }
         // A save error already on the status line is the reason to see; the refusal shows otherwise.
