@@ -1268,8 +1268,16 @@ mod tests {
             acc.add_grammar(&TYPO, None, "probe".to_string());
         }));
         if cfg!(debug_assertions) {
-            assert!(outcome.is_err(), "an unregistered spec must be a hard error in debug builds");
+            let msg = outcome
+                .as_ref()
+                .err()
+                .and_then(|p| p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()))
+                .unwrap_or("");
+            assert!(msg.contains("unregistered rule spec"), "expected unregistered rule spec panic in debug builds, got: {outcome:?}");
+        } else {
+            assert!(outcome.is_ok(), "an unregistered spec must return cleanly without panicking in release builds: {outcome:?}");
         }
+        assert!(acc.rule_counts.is_empty(), "{:?}", acc.rule_counts);
         let report = acc.finish();
         assert!(report.findings.is_empty(), "{:?}", report.findings);
     }
@@ -1284,8 +1292,16 @@ mod tests {
             acc.add_grammar(&NUM_DANGLING, None, "probe".to_string());
         }));
         if cfg!(debug_assertions) {
-            assert!(outcome.is_err(), "a non-grammar spec must be a hard error in debug builds");
+            let msg = outcome
+                .as_ref()
+                .err()
+                .and_then(|p| p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()))
+                .unwrap_or("");
+            assert!(msg.contains("unregistered rule spec"), "expected unregistered rule spec panic in debug builds, got: {outcome:?}");
+        } else {
+            assert!(outcome.is_ok(), "a non-grammar spec must return cleanly without panicking in release builds: {outcome:?}");
         }
+        assert!(acc.rule_counts.is_empty(), "{:?}", acc.rule_counts);
         let report = acc.finish();
         assert!(report.findings.is_empty(), "{:?}", report.findings);
     }
