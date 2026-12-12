@@ -433,7 +433,7 @@ fn adopt_revised_blocks(
 #[derive(Clone, Copy)]
 enum BlockOrigin<'a> {
     /// A matched paragraph (`Op::Same` or paired `word_diff`).
-    Matched { orig_para: &'a Paragraph, rev_para: &'a Paragraph },
+    Matched { orig_para: &'a Paragraph, rev_para: &'a Paragraph, word_diffed: bool },
     /// A whole deleted paragraph (`mark_block(_, del)`).
     DeletedPara { orig_para: &'a Paragraph },
     /// A whole inserted paragraph (`mark_block(_, ins)`).
@@ -446,7 +446,7 @@ impl<'a> BlockOrigin<'a> {
     fn has_section(&self) -> bool {
         matches!(
             self,
-            BlockOrigin::Matched { orig_para, rev_para } if orig_para.section.is_some() || rev_para.section.is_some()
+            BlockOrigin::Matched { orig_para, rev_para, .. } if orig_para.section.is_some() || rev_para.section.is_some()
         ) || matches!(
             self,
             BlockOrigin::DeletedPara { orig_para } if orig_para.section.is_some()
@@ -914,7 +914,7 @@ fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> GateOutcome<'a> {
     if hi >= last_idx {
         return GateOutcome::FallbackBase;
     }
-    let Some(&BlockOrigin::Matched { orig_para: last_orig, rev_para: last_rev }) = origins.get(last_idx) else {
+    let Some(&BlockOrigin::Matched { orig_para: last_orig, rev_para: last_rev, .. }) = origins.get(last_idx) else {
         return GateOutcome::FallbackBase;
     };
     if !paras_equal_modulo_section_parts(last_orig, last_rev, &orig_to_rev)
@@ -924,7 +924,7 @@ fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> GateOutcome<'a> {
     }
 
     // Structural base-resolver exactness preconditions on carriers and split span:
-    let Some(&BlockOrigin::Matched { orig_para: lo_orig, rev_para: lo_rev }) = origins.get(lo) else {
+    let Some(&BlockOrigin::Matched { orig_para: lo_orig, rev_para: lo_rev, .. }) = origins.get(lo) else {
         return GateOutcome::FallbackBase;
     };
     let moving_earlier = ins_idx < del_idx;
@@ -995,19 +995,55 @@ fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> GateOutcome<'a> {
     GateOutcome::Admit(GatedRelocation { del_idx, ins_idx, orig_sec, rev_sec, needs_split_groups })
 }
 
-/// Restore original section assignments when declining a pending-revision relocation: matched
-/// paragraphs recover `orig_para.section` (including any pending `sectPrChange`), and inserted
-/// paragraphs clear any revised-only break so fallback never keeps the wrong break or duplicates
-/// one alongside an original break.
-fn restore_orig_sections_on_fallback(out: &mut [Arc<Block>], origins: &[BlockOrigin<'_>]) {
+/// Restore original section assignments and pending revision metadata when declining a
+/// pending-revision relocation:
+/// - Matched paragraphs recover `orig_para.section` (including any pending `sectPrChange`).
+/// - Same-text matched paragraphs (`!word_diffed`, where `diff_blocks_inner` cloned `rev_para`)
+///   carrying non-section revisions on either side are restored from `orig_para` verbatim so
+///   original-only run/mark revisions are preserved and foreign revised revision indices never
+///   leak into `doc`.
+/// - Word-diffed matched paragraphs whose `orig_para` carried run/mark ins/del or run formatting
+///   revisions (stripped by `word_diff`) are restored from `orig_para`; those with only pending
+///   mark/paragraph-property revisions keep their text diff while restoring `orig_para`'s mark
+///   and/or paragraph-property revisions.
+/// - Inserted paragraphs clear any revised-only break so fallback never duplicates a break
+///   alongside an original one.
+fn restore_orig_on_fallback(out: &mut [Arc<Block>], origins: &[BlockOrigin<'_>]) {
     for (idx, origin) in origins.iter().enumerate() {
         match *origin {
-            BlockOrigin::Matched { orig_para, .. } => {
-                if let Some(Block::Para(p)) = out.get_mut(idx).map(Arc::make_mut)
-                    && p.section != orig_para.section
-                {
-                    p.section = orig_para.section.clone();
-                    p.touch();
+            BlockOrigin::Matched { orig_para, rev_para, word_diffed } => {
+                if !word_diffed {
+                    if para_has_non_section_revisions(orig_para) || para_has_non_section_revisions(rev_para) {
+                        if let Some(slot) = out.get_mut(idx) {
+                            *slot = para_block(orig_para.clone());
+                        }
+                        continue;
+                    }
+                } else if para_has_ins_del(orig_para) || orig_para.runs.iter().any(|r| r.props.fmt_change.is_some()) {
+                    if let Some(slot) = out.get_mut(idx) {
+                        *slot = para_block(orig_para.clone());
+                    }
+                    continue;
+                }
+                if let Some(Block::Para(p)) = out.get_mut(idx).map(Arc::make_mut) {
+                    let mut changed = false;
+                    if p.section != orig_para.section {
+                        p.section = orig_para.section.clone();
+                        changed = true;
+                    }
+                    if word_diffed {
+                        if orig_para.mark.fmt_change.is_some() && p.mark != orig_para.mark {
+                            p.mark = orig_para.mark.clone();
+                            changed = true;
+                        }
+                        if (orig_para.props.fmt_change.is_some() || orig_para.props.num_change.is_some()) && p.props != orig_para.props {
+                            p.props = orig_para.props.clone();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        p.touch();
+                    }
                 }
             }
             BlockOrigin::InsertedPara { .. } => {
@@ -1036,7 +1072,7 @@ fn merge_matched_sections(
         if skip_range.as_ref().is_some_and(|r| r.contains(&idx)) {
             continue;
         }
-        if let BlockOrigin::Matched { orig_para, rev_para } = *origin
+        if let BlockOrigin::Matched { orig_para, rev_para, .. } = *origin
             && let (Some(orig_s), Some(rev_s)) = (orig_para.section.as_deref(), rev_para.section.as_deref())
         {
             let merged = merge_section(doc, ctx, orig_s, rev_s);
@@ -1186,7 +1222,7 @@ fn reconcile_section_breaks(
     let mut inserted_breaks: Vec<(usize, &wordcraft_doc::SectionProps)> = Vec::new();
     for (idx, origin) in origins.iter().enumerate() {
         match *origin {
-            BlockOrigin::Matched { orig_para, rev_para } => match (orig_para.section.as_deref(), rev_para.section.as_deref()) {
+            BlockOrigin::Matched { orig_para, rev_para, .. } => match (orig_para.section.as_deref(), rev_para.section.as_deref()) {
                 (Some(os), None) => deleted_breaks.push((idx, os)),
                 (None, Some(rs)) => inserted_breaks.push((idx, rs)),
                 _ => {}
@@ -1237,9 +1273,9 @@ fn reconcile_section_breaks(
         }
         GateOutcome::FallbackPreserveOrig => {
             // Structurally eligible relocation declined due to pending revisions: restore original
-            // section assignments on matched paragraphs (and clear revised-only breaks on inserted
-            // paragraphs) before flagging `"sections"` in `notHonoured`.
-            restore_orig_sections_on_fallback(&mut out, origins);
+            // section assignments and matched-paragraph revision metadata (and clear revised-only
+            // breaks on inserted paragraphs) before flagging `"sections"` in `notHonoured`.
+            restore_orig_on_fallback(&mut out, origins);
             *ctx.section_fallbacks = ctx.section_fallbacks.saturating_add(1);
         }
     }
@@ -1282,11 +1318,12 @@ fn diff_blocks_inner(
                 let (a, b) = (old.get(i), new.get(j));
                 // The revised block, with its formatting and object changes tracked.
                 if let (Some(Block::Para(pa)), Some(Block::Para(pb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
-                    if !same_objects(&doc.parts, ctx.opts, pa, pb) {
+                    let word_diffed = if !same_objects(&doc.parts, ctx.opts, pa, pb) {
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
                         out.push(para_block(word_diff(doc, pa, pb, ctx)));
                         ctx.changes = ctx.changes.saturating_add(1);
+                        true
                     } else {
                         let mut p = pb.clone();
                         if ctx.opts.formatting && pa.text == pb.text {
@@ -1297,9 +1334,10 @@ fn diff_blocks_inner(
                             }
                         }
                         out.push(para_block(p));
-                    }
+                        false
+                    };
                     if reconcile_sections {
-                        origins.push(BlockOrigin::Matched { orig_para: pa, rev_para: pb });
+                        origins.push(BlockOrigin::Matched { orig_para: pa, rev_para: pb, word_diffed });
                     }
                 } else if let (Some(Block::Table(ta)), Some(Block::Table(tb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
                     diff_matched_table(doc, (a, ta), (b, tb), ctx, depth, &mut out);
@@ -1328,7 +1366,7 @@ fn diff_blocks_inner(
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) => {
                             out.push(para_block(word_diff(doc, pa, pb, ctx)));
                             if reconcile_sections {
-                                origins.push(BlockOrigin::Matched { orig_para: pa, rev_para: pb });
+                                origins.push(BlockOrigin::Matched { orig_para: pa, rev_para: pb, word_diffed: true });
                             }
                         }
                         _ => {
