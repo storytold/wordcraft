@@ -970,7 +970,12 @@ fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> GateOutcome<'a> {
     {
         return GateOutcome::FallbackPreserveOrig;
     }
-    if [Some(lo_orig), Some(lo_rev), Some(lo_out), hi_origin.orig_para(), hi_origin.rev_para()].into_iter().flatten().any(para_has_mark_ins_del) {
+    if para_has_non_section_revisions(lo_orig)
+        || para_has_non_section_revisions(lo_rev)
+        || para_has_mark_ins_del(lo_out)
+        || hi_origin.orig_para().is_some_and(para_has_mark_ins_del)
+        || hi_origin.rev_para().is_some_and(para_has_mark_ins_del)
+    {
         return GateOutcome::FallbackPreserveOrig;
     }
     if break_carriers_have_para_prop_revisions(orig_carrier, rev_carrier) {
