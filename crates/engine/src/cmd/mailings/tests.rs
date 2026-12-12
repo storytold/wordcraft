@@ -350,6 +350,89 @@ fn recipients_from_a_workbook_ask_for_the_sheet_when_there_are_several() {
     assert!(s.run("mailings.recipients", &json!({"data": "%%%"})).is_err());
 }
 
+/// A spreadsheet with a wide header row over many one-value rows holds few cells, but every
+/// record is padded to the header's width: the list is refused before it is padded, from an
+/// `.xlsx` and an `.ods`, with or without a header row. A narrow list of the same length loads.
+#[test]
+fn recipients_from_a_workbook_refuse_a_wide_header_over_many_records() {
+    let col = |mut i: usize| {
+        let mut name = String::new();
+        loop {
+            name.insert(0, char::from(b'A' + (i % 26) as u8));
+            if i < 26 {
+                break name;
+            }
+            i = i / 26 - 1;
+        }
+    };
+    let records = MAX_CELLS / MAX_FIELDS + 1;
+    let xlsx = |width: usize| {
+        let mut rows = String::from(r#"<row r="1">"#);
+        for i in 0..width {
+            rows.push_str(&format!(r#"<c r="{}1" t="inlineStr"><is><t>f{i}</t></is></c>"#, col(i)));
+        }
+        rows.push_str("</row>");
+        for r in 2..=records + 1 {
+            rows.push_str(&format!(r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>v</t></is></c></row>"#));
+        }
+        let mut z = craft_zip::Writer::new();
+        let parts = [
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#.to_string(),
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_string(),
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Guests" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_string(),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_string(),
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                format!(r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#),
+            ),
+        ];
+        for (name, body) in parts {
+            z.add(name, body.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+        }
+        super::super::insert::base64_encode(&z.finish().unwrap())
+    };
+    let ods = |width: usize| {
+        let cell = |t: &str| format!(r#"<table:table-cell office:value-type="string"><text:p>{t}</text:p></table:table-cell>"#);
+        let mut rows = format!("<table:table-row>{}</table:table-row>", (0..width).map(|i| cell(&format!("f{i}"))).collect::<String>());
+        for _ in 0..records {
+            rows.push_str(&format!("<table:table-row>{}</table:table-row>", cell("v")));
+        }
+        let content = format!(
+            r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="Guests">{rows}</table:table></office:spreadsheet></office:body></office:document-content>"#
+        );
+        let mut z = craft_zip::Writer::new();
+        z.add("mimetype", b"application/vnd.oasis.opendocument.spreadsheet", craft_zip::Compression::Stored).unwrap();
+        z.add("content.xml", content.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+        super::super::insert::base64_encode(&z.finish().unwrap())
+    };
+    for (kind, data) in [("xlsx", xlsx(MAX_FIELDS)), ("ods", ods(MAX_FIELDS))] {
+        for headers in [true, false] {
+            let mut s = Session::new(Document::new());
+            let e = s.run("mailings.recipients", &json!({"data": data, "headers": headers})).unwrap_err();
+            assert!(e.to_string().contains(&format!("{MAX_CELLS} cells")), "{kind} headers={headers}: {e}");
+            assert!(s.merge.rows.is_empty() && s.merge.source.is_empty(), "{kind} headers={headers}");
+        }
+    }
+    for (kind, data) in [("xlsx", xlsx(2)), ("ods", ods(2))] {
+        let mut s = Session::new(Document::new());
+        let r = s.run("mailings.recipients", &json!({"data": data})).unwrap();
+        assert_eq!(r["records"], records, "{kind}");
+        assert_eq!(s.merge.rows[0], ["v", ""], "{kind}");
+    }
+}
+
 #[test]
 fn recipients_from_fields_and_array_rows() {
     let mut s = Session::new(Document::new());
