@@ -14,15 +14,22 @@ use crate::{Session, cmd};
 mod bidi;
 mod documents;
 mod find_apostrophes;
+mod find_refresh;
 mod fit_one_page;
 mod font_sizes;
 mod fonts;
+mod format_painter;
 mod home_borders_cells;
 mod ime_noop;
+mod linked_styles;
+mod normal_template;
 mod page_number_formats_in_lists;
 mod para_tools;
+mod paragraph_sort;
 mod paste_table_in_cell;
 mod revision_checks;
+mod similar;
+mod table_sort;
 mod typing;
 mod wordart;
 
@@ -315,15 +322,63 @@ fn confined_sessions_neither_save_the_dictionary_nor_choose_folders_outside_thei
     std::fs::write(&outside, "outsideword\n").unwrap();
     assert!(confined(&mut s, "file.options", json!({"customDictionary": outside})).is_err());
     assert_eq!(s.prefs.custom_dictionary, None);
-    for key in ["dictionariesFolder", "userTemplatesFolder"] {
+    for key in ["dictionariesFolder", "userTemplatesFolder", "defaultFileLocation"] {
         assert!(confined(&mut s, "file.options", json!({key: base.join("outside").to_string_lossy()})).is_err(), "{key}");
     }
     assert_eq!((s.prefs.dictionaries_folder.as_deref(), s.prefs.user_templates_folder.as_deref()), (None, None));
+    assert_eq!(s.prefs.default_file_location, None);
     // A folder inside the read root is still taken.
     let inside = base.join("in");
     assert!(confined(&mut s, "file.options", json!({"userTemplatesFolder": inside.to_string_lossy()})).is_ok());
     let _ = std::fs::remove_dir_all(&base);
     assert_eq!(s.prefs.user_templates_folder.as_deref(), Some(inside.to_string_lossy().as_ref()));
+}
+
+/// #6721: the default local file location is saved with the other preferences, read back by
+/// `file.options`, forgotten by `auto`, and a bad value changes nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn default_file_location_is_set_read_cleared_and_refuses_bad_folders() {
+    let base = scratch_dir("default-location");
+    let folder = base.join("Documents");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = base.join("note.txt");
+    std::fs::write(&file, "x").unwrap();
+    let mut s = s();
+    assert_eq!(s.prefs.default_file_location, None, "nothing is set to begin with");
+    assert_eq!(run(&mut s, "file.options", json!({"author": "Test Author"}))["defaultFileLocation"], json!(null));
+    let set = run(&mut s, "file.options", json!({"defaultFileLocation": folder.to_string_lossy()}));
+    assert_eq!(set["defaultFileLocation"], json!(folder.to_string_lossy()));
+    assert_eq!(set["opened"], json!(false), "setting it opens nothing");
+    let saved_json = serde_json::to_value(&s.prefs).unwrap();
+    assert_eq!(saved_json["defaultFileLocation"], json!(folder.to_string_lossy()), "saved with the preferences");
+    let restored: crate::Prefs = serde_json::from_value(saved_json).unwrap();
+    assert_eq!(restored.default_file_location.as_deref(), Some(folder.to_string_lossy().as_ref()), "and restored");
+    let too_long = "x".repeat(5000);
+    let bad = [
+        json!("relative/folder"),
+        json!(folder.join("missing").to_string_lossy()),
+        json!(file.to_string_lossy()),
+        json!("/tmp/nul\u{0}byte"),
+        json!(too_long),
+        json!(r"\\server\share\docs"),
+        json!(5),
+        json!(["a"]),
+    ];
+    for b in bad {
+        assert!(s.run("file.options", &json!({"defaultFileLocation": b})).is_err(), "{b}");
+        assert_eq!(s.prefs.default_file_location.as_deref(), Some(folder.to_string_lossy().as_ref()), "a refused value changes nothing: {b}");
+    }
+    for unc in [r"\\server\share\docs", "//server/share"] {
+        let e = s.run("file.options", &json!({"defaultFileLocation": unc})).unwrap_err().to_string();
+        assert!(e.contains("network folder"), "{unc} is refused as a network folder, not for another reason: {e}");
+    }
+    run(&mut s, "file.options", json!({"defaultFileLocation": "auto"}));
+    assert_eq!(s.prefs.default_file_location, None, "auto forgets it");
+    run(&mut s, "file.options", json!({"defaultFileLocation": folder.to_string_lossy()}));
+    run(&mut s, "file.options", json!({"defaultFileLocation": ""}));
+    assert_eq!(s.prefs.default_file_location, None, "an empty value forgets it too");
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -2309,6 +2364,125 @@ fn paste_merge_formatting_keeps_a_character_styles_emphasis_not_a_paragraph_styl
     }
 }
 #[test]
+fn paste_merge_keeps_emphasis_only_in_scripts_the_source_shows() {
+    use wordcraft_doc::styles::{Style, StyleKind};
+    use wordcraft_doc::{CharProps, Document, Path};
+
+    let latin = CharProps { bold: Some(true), italic: Some(true), ..Default::default() };
+    let split = CharProps { bold_cs: Some(false), italic_cs: Some(false), ..latin.clone() };
+    let complex = CharProps { bold: Some(false), italic: Some(false), bold_cs: Some(true), italic_cs: Some(true), ..Default::default() };
+    let inherited = CharProps { bold_cs: Some(true), italic_cs: Some(true), ..latin.clone() };
+    for (label, source_style, direct, expected) in [
+        ("marked complex", CharProps { cs: Some(true), ..Default::default() }, latin.clone(), (false, false)),
+        ("marked rtl", CharProps { rtl: Some(true), ..Default::default() }, split.clone(), (false, false)),
+        ("\u{e44}\u{e17}\u{e22} ", CharProps::default(), split.clone(), (false, false)),
+        ("\u{e44}\u{e17}\u{e22} Latin", CharProps::default(), split, (true, true)),
+        ("latin only", CharProps::default(), complex.clone(), (false, false)),
+        ("\u{e2a}\u{e2d}\u{e07}", CharProps::default(), complex, (true, true)),
+        ("explicit script off", CharProps { cs: Some(true), ..Default::default() }, CharProps { cs: Some(false), ..latin.clone() }, (true, true)),
+        ("paragraph only", inherited.clone(), CharProps::default(), (false, false)),
+        ("\u{e2a}\u{e32}\u{e21}", inherited.clone(), latin, (false, false)),
+        ("off", inherited, CharProps { bold: Some(false), italic: Some(false), ..Default::default() }, (false, false)),
+    ] {
+        let mut doc = Document::from_text(&format!("{label}\nTarget "));
+        Arc::make_mut(&mut doc.styles).upsert(Style { id: "Source".into(), kind: StyleKind::Paragraph, chr: source_style, ..Default::default() });
+        Arc::make_mut(&mut doc.styles).upsert(Style { id: "Target".into(), kind: StyleKind::Paragraph, ..Default::default() });
+        let source = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        source.props.style = Some("Source".into());
+        source.runs[0].props = direct;
+        doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.style = Some("Target".into());
+        let before = doc.body.clone();
+
+        let mut s = Session::new(doc);
+        run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, label.len())}));
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        let depth = s.undo_depth();
+        run(&mut s, "edit.pasteMerge", json!({}));
+        let p = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap();
+        assert_eq!(p.text, format!("Target {label}"));
+        assert_eq!(p.props.style.as_deref(), Some("Target"));
+        let pasted = p.props_of_char("Target ".len());
+        assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), expected, "{label}");
+        assert_eq!((pasted.bold_cs == Some(true), pasted.italic_cs == Some(true)), expected, "{label}");
+        assert_eq!(s.undo_depth(), depth + 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body, before);
+    }
+}
+
+#[test]
+fn paste_merge_keeps_emphasis_on_stored_field_results() {
+    use wordcraft_doc::{InlineObject, Path, para::OBJ};
+
+    for (label, field, source_text, props, expected) in [
+        ("DATE", true, "", json!({"bold": true, "italic": true}), (true, true)),
+        ("complex DATE", true, "", json!({"cs": true, "bold": true, "boldCs": false, "italic": false, "italicCs": true}), (false, true)),
+        ("ordinary text", false, "Visible word", json!({"bold": true, "italic": true}), (true, true)),
+        ("whitespace", false, "  ", json!({"bold": true, "italic": true}), (false, false)),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(&format!("Source {source_text}\nTarget Z")));
+        let start = "Source ".len();
+        if field {
+            s.set_selection(crate::Selection::caret(Pos::body(0, start)));
+            run(&mut s, "insert.field", json!({"instr": r#"DATE \@ "yyyy-MM-dd""#, "result": "2000-01-02"}));
+        }
+        let copied = if field { OBJ.to_string() } else { source_text.into() };
+        let selection = json!({"anchor": Pos::body(0, start), "focus": Pos::body(0, start + copied.len())});
+        run(&mut s, "select.range", selection.clone());
+        run(&mut s, "format.set", json!({"props": props}));
+        run(&mut s, "select.range", selection);
+        let source = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        let source_field = source.objects.first().cloned();
+        if field {
+            let Some(InlineObject::Field { result, .. }) = &source_field else { panic!("the native DATE field must exist") };
+            assert!(result.chars().any(wordcraft_layout::para::draws_something), "DATE must have visible text");
+        }
+        let before = s.doc.body.clone();
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        let depth = s.undo_depth();
+        run(&mut s, "edit.pasteMerge", json!({}));
+
+        let target = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap();
+        assert_eq!(target.text, format!("Target Z{copied}"));
+        assert_eq!(target.objects.first(), source_field.as_ref(), "{label} must keep the same field");
+        let pasted = target.props_of_char("Target Z".len());
+        assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), expected, "{label}");
+        assert_eq!((pasted.bold_cs == Some(true), pasted.italic_cs == Some(true)), expected, "{label}");
+        assert_eq!(s.undo_depth(), depth + 1, "{label}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body, before, "{label}");
+    }
+}
+
+#[test]
+fn paste_merge_uses_the_copied_documents_paragraph_style() {
+    use wordcraft_doc::styles::{Style, StyleKind};
+    use wordcraft_doc::{CharProps, Document, Path};
+
+    let mut source = Document::from_text("Copied");
+    let mut target = Document::from_text("Target ");
+    let style =
+        Style { id: "SameName".into(), kind: StyleKind::Paragraph, chr: CharProps { cs: Some(true), ..Default::default() }, ..Default::default() };
+    Arc::make_mut(&mut source.styles).upsert(style.clone());
+    Arc::make_mut(&mut target.styles).upsert(Style { chr: CharProps::default(), ..style });
+    let p = source.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.style = Some("SameName".into());
+    p.runs[0].props.bold = Some(true);
+    let mut s = Session::new(source);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    s.add_document(target);
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.pasteMerge", json!({}));
+    let pasted = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+    assert_eq!(pasted.text, "Target Copied");
+    assert_ne!(pasted.props_of_char("Target ".len()).bold, Some(true));
+    assert_ne!(pasted.props_of_char("Target ".len()).bold_cs, Some(true));
+}
+
+#[test]
 fn pasted_rtf_sections_link_their_headers_to_the_previous() {
     // #1378: the RTF's own header part ids mean nothing in this document; a pasted section
     // break keeps its page but links its headers and footers to the previous section.
@@ -3808,6 +3982,71 @@ fn tables_nest_only_as_deep_as_a_json_save_reads() {
     assert_eq!(s.sel.focus.path.depth(), MAX_TABLE_DEPTH);
 }
 
+/// #10209: a Word file may nest tables deeper than editing builds them (its reader keeps 24),
+/// and a `.json` save of what it opened reads back whole.
+#[test]
+fn deep_tables_opened_from_a_word_file_reopen_from_a_json_save() {
+    use wordcraft_doc::{Block, CharProps, Document, Paragraph};
+    let mut blk = Block::Para(Paragraph::with_text("innermost", CharProps::default()));
+    for _ in 0..24 {
+        let mut t = wordcraft_doc::table::Table::new(1, 1, 200.0);
+        t.rows[0].cells[0].blocks = vec![Arc::new(blk), Arc::new(Block::Para(Paragraph::new()))];
+        blk = Block::Table(t);
+    }
+    let mut src = Document::new();
+    src.body = vec![Arc::new(blk), Arc::new(Block::Para(Paragraph::new()))];
+    let opened = crate::io::open_bytes("deep.docx", &crate::io::save_bytes("deep.docx", &src).unwrap()).unwrap();
+    // How many tables deep the first cells go, and the text of the paragraph inside the last.
+    let innermost = |d: &Document| {
+        let (mut n, mut b) = (0, d.body.first().cloned());
+        while let Some(t) = b.as_deref().and_then(Block::as_table) {
+            n += 1;
+            b = t.rows[0].cells[0].blocks.first().cloned();
+        }
+        (n, b.as_deref().and_then(Block::as_para).map(|p| p.plain_text()))
+    };
+    let (depth, text) = innermost(&opened);
+    assert!(depth > wordcraft_doc::table::MAX_TABLE_DEPTH, "the Word file opens deeper than editing nests");
+    assert_eq!(text.as_deref(), Some("innermost"));
+    let saved = crate::io::save_bytes("deep.json", &opened).unwrap();
+    let back = crate::io::open_bytes("deep.json", &saved).unwrap();
+    assert_eq!(innermost(&back), (depth, text));
+    assert!(back == opened, "the reopened document is the one saved");
+}
+
+/// #10209: the native reader's raised nesting bound still holds. A document nested right up to it
+/// reads back without exhausting a 1 MB stack (the smallest a UI thread has); one level past it,
+/// and hostile brackets, are errors.
+#[test]
+fn native_json_nesting_stays_bounded() {
+    use crate::io::{NATIVE_MAX_DEPTH, json_depth};
+    use wordcraft_doc::{Block, Document, Paragraph};
+    let nested = |levels: usize| {
+        let mut blk = Block::Para(Paragraph::new());
+        for _ in 0..levels {
+            let mut t = wordcraft_doc::table::Table::new(1, 1, 200.0);
+            t.rows[0].cells[0].blocks = vec![Arc::new(blk)];
+            blk = Block::Table(t);
+        }
+        let mut d = Document::new();
+        d.body = vec![Arc::new(blk)];
+        crate::io::save_bytes("deep.json", &d).unwrap()
+    };
+    let mut levels = 24;
+    while json_depth(&nested(levels + 1)) <= NATIVE_MAX_DEPTH {
+        levels += 1;
+    }
+    let deepest = nested(levels);
+    let read = std::thread::Builder::new().stack_size(1 << 20).spawn(move || crate::io::open_bytes("deep.json", &deepest).is_ok()).unwrap().join();
+    assert_eq!(read.ok(), Some(true), "{levels} tables read back on a 1 MB stack");
+    assert!(crate::io::open_bytes("deep.json", &nested(levels + 1)).is_err());
+    for junk in ["[".repeat(1_000_000), format!("{{\"body\":{}", "[".repeat(100_000)), "{\"a\":".repeat(100_000)] {
+        assert!(crate::io::open_bytes("junk.json", junk.as_bytes()).is_err());
+    }
+    // Brackets inside strings are text, not nesting.
+    assert_eq!(json_depth(br#"{"a":"[[[{{\"[["}"#), 1);
+}
+
 /// #3618: a text box story sits two JSON levels below the body, and its deepest cell still reads
 /// back from a `.json` save with the richest content measured pasted in: a gradient shape, and
 /// gradient text effects changed with Track Changes on (the change keeps the old effects too).
@@ -3987,6 +4226,327 @@ fn table_properties_apply_in_one_step() {
     run(&mut s, "table.properties", json!({"rowHeight": null}));
     assert_eq!(s.doc.body.iter().find_map(|b| b.as_table()).unwrap().rows[0].props.height_rule, HeightRule::Auto);
     assert!(s.run("table.properties", &json!({"valign": "middle"})).is_err());
+}
+
+/// #5884: Table Properties supports text wrapping options: "none" (inline) and "around" (floating).
+#[test]
+fn table_properties_text_wrapping() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    let query0 = run(&mut s, "table.properties", json!({}));
+    assert_eq!(query0["wrapping"], "none");
+    assert_eq!(s.doc.body.iter().find_map(|b| b.as_table()).unwrap().props.float, None);
+
+    // Set wrapping to around.
+    run(&mut s, "table.properties", json!({"wrapping": "around"}));
+    let query_around = run(&mut s, "table.properties", json!({}));
+    assert_eq!(query_around["wrapping"], "around");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert!(t.props.float.is_some());
+
+    // Undo restores none.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "table.properties", json!({}))["wrapping"], "none");
+    assert_eq!(s.doc.body.iter().find_map(|b| b.as_table()).unwrap().props.float, None);
+
+    // Redo restores around.
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(run(&mut s, "table.properties", json!({}))["wrapping"], "around");
+    assert!(s.doc.body.iter().find_map(|b| b.as_table()).unwrap().props.float.is_some());
+
+    // Set wrapping back to none.
+    run(&mut s, "table.properties", json!({"wrapping": "none"}));
+    assert_eq!(run(&mut s, "table.properties", json!({}))["wrapping"], "none");
+    assert_eq!(s.doc.body.iter().find_map(|b| b.as_table()).unwrap().props.float, None);
+
+    // "wrap" alias also works.
+    run(&mut s, "table.properties", json!({"wrap": "around"}));
+    assert_eq!(run(&mut s, "table.properties", json!({}))["wrapping"], "around");
+    run(&mut s, "table.properties", json!({"wrap": "none"}));
+    assert_eq!(run(&mut s, "table.properties", json!({}))["wrapping"], "none");
+
+    // Both "wrapping" and "wrap" matching succeeds.
+    run(&mut s, "table.properties", json!({"wrapping": "around", "wrap": "around"}));
+    assert_eq!(run(&mut s, "table.properties", json!({}))["wrapping"], "around");
+    run(&mut s, "table.properties", json!({"wrapping": "none", "wrap": "none"}));
+    assert_eq!(run(&mut s, "table.properties", json!({}))["wrapping"], "none");
+
+    // Conflicting "wrapping" and "wrap" parameters return an error.
+    assert!(s.run("table.properties", &json!({"wrapping": "around", "wrap": "none"})).is_err());
+    assert!(s.run("table.properties", &json!({"wrapping": "none", "wrap": "around"})).is_err());
+
+    // Invalid wrapping value returns error (unknown strings and non-string types).
+    assert!(s.run("table.properties", &json!({"wrapping": "tight"})).is_err());
+    assert!(s.run("table.properties", &json!({"wrap": "tight"})).is_err());
+    assert!(s.run("table.properties", &json!({"wrapping": 123})).is_err());
+    assert!(s.run("table.properties", &json!({"wrap": true})).is_err());
+    assert!(s.run("table.properties", &json!({"wrapping": []})).is_err());
+    assert!(s.run("table.properties", &json!({"wrap": {}})).is_err());
+
+    // Nested tables cannot wrap text around.
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    let (nested_path, _, _) = s.sel.focus.path.cell().unwrap();
+    assert_eq!(nested_path.0.len(), 4, "inside nested table");
+    let err = s.run("table.properties", &json!({"wrapping": "around"}));
+    assert!(matches!(err, Err(crate::CmdError::Disabled(_))), "nested table text wrapping around rejected");
+    // Nested table setting wrapping to none is permitted.
+    assert!(s.run("table.properties", &json!({"wrapping": "none"})).is_ok());
+
+    // Non-body tables (e.g. in headers/footers) also cannot wrap text around.
+    let hid = s.doc.add_part(
+        wordcraft_doc::PartKind::Header,
+        vec![std::sync::Arc::new(wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::with_text("header", Default::default())))],
+    );
+    s.doc.last_section.headers.default = Some(hid);
+    s.sel = crate::Selection::caret(s.doc.start_of(wordcraft_doc::StoryRef::Part(hid)));
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    let err_header = s.run("table.properties", &json!({"wrapping": "around"}));
+    assert!(matches!(err_header, Err(crate::CmdError::Disabled(_))), "header table text wrapping around rejected");
+    assert!(s.run("table.properties", &json!({"wrapping": "none"})).is_ok());
+}
+
+/// #5884: Table Properties text wrapping preserves custom float settings and initializes alignment.
+#[test]
+fn table_properties_text_wrapping_float_alignment_and_preservation() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+
+    // A pre-existing custom float is preserved when "around" is re-applied,
+    // and is restored intact after "none" via undo.
+    let custom_float = wordcraft_doc::props::TableFloat {
+        h_rel: wordcraft_doc::para::Anchor::Margin,
+        v_rel: wordcraft_doc::para::Anchor::Page,
+        x: 42.0,
+        y: 108.0,
+        dist: [12.0, 15.0, 12.0, 15.0],
+        overlap: false,
+        ..Default::default()
+    };
+    let (tp, _, _) = s.sel.focus.path.cell().unwrap();
+    s.doc.table_mut(s.sel.focus.story, &tp).unwrap().props.float = Some(custom_float);
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.float, Some(custom_float));
+
+    // Re-applying "around" preserves custom float settings without resetting to default.
+    run(&mut s, "table.properties", json!({"wrapping": "around"}));
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.float, Some(custom_float));
+
+    // Changing non-alignment properties with "around" preserves the custom float.
+    run(&mut s, "table.properties", json!({"width": 200.0, "wrapping": "around"}));
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.float, Some(custom_float));
+
+    // Changing alignment on a wrapped table updates the float's h_align and position.
+    run(&mut s, "table.properties", json!({"align": "center"}));
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.float.unwrap().h_align, Some(wordcraft_doc::para::FloatAlign::Center));
+
+    run(&mut s, "table.properties", json!({"align": "right"}));
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.float.unwrap().h_align, Some(wordcraft_doc::para::FloatAlign::End));
+
+    run(&mut s, "table.properties", json!({"align": "left", "indent": 18.0}));
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.float.unwrap().h_align, None);
+    assert_eq!(t.props.float.unwrap().x, 18.0);
+
+    // Setting "none" clears the float.
+    run(&mut s, "table.properties", json!({"wrapping": "none"}));
+    assert_eq!(s.doc.body.iter().find_map(|b| b.as_table()).unwrap().props.float, None);
+
+    // Undo restores the previous float settings.
+    run(&mut s, "edit.undo", json!({}));
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert!(t.props.float.is_some());
+    run(&mut s, "table.properties", json!({"wrapping": "none", "align": "left", "indent": 0.0}));
+
+    // When enabling around wrapping, float position is initialized from table alignment for LTR tables.
+    run(&mut s, "table.properties", json!({"align": "center", "wrapping": "around"}));
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.float.unwrap().h_align, Some(wordcraft_doc::para::FloatAlign::Center));
+    run(&mut s, "table.properties", json!({"wrapping": "none"}));
+
+    run(&mut s, "table.properties", json!({"align": "right", "wrapping": "around"}));
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.float.unwrap().h_align, Some(wordcraft_doc::para::FloatAlign::End));
+    run(&mut s, "table.properties", json!({"wrapping": "none"}));
+
+    // RTL table float h_align: start (default / left) -> End (right margin), center -> Center, right -> None (visual left).
+    run(&mut s, "table.properties", json!({"align": "left", "rtl": true, "wrapping": "around"}));
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.float.unwrap().h_align, Some(wordcraft_doc::para::FloatAlign::End));
+    run(&mut s, "table.properties", json!({"wrapping": "none"}));
+
+    run(&mut s, "table.properties", json!({"align": "center", "rtl": true, "wrapping": "around"}));
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.float.unwrap().h_align, Some(wordcraft_doc::para::FloatAlign::Center));
+    run(&mut s, "table.properties", json!({"wrapping": "none"}));
+
+    run(&mut s, "table.properties", json!({"align": "right", "rtl": true, "wrapping": "around"}));
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.float.unwrap().h_align, None);
+    run(&mut s, "table.properties", json!({"wrapping": "none"}));
+
+    // Turning rtl on for an already wrapped, centred table keeps FloatAlign::Center.
+    run(&mut s, "table.properties", json!({"align": "center", "rtl": false, "wrapping": "around"}));
+    assert_eq!(s.doc.body.iter().find_map(|b| b.as_table()).unwrap().props.float.unwrap().h_align, Some(wordcraft_doc::para::FloatAlign::Center));
+    run(&mut s, "table.properties", json!({"rtl": true}));
+    assert_eq!(s.doc.body.iter().find_map(|b| b.as_table()).unwrap().props.float.unwrap().h_align, Some(wordcraft_doc::para::FloatAlign::Center));
+    run(&mut s, "table.properties", json!({"wrapping": "none", "rtl": false, "align": "left"}));
+
+    // Left-aligned indented table retains position when wrapped around.
+    run(&mut s, "table.columnWidth", json!({"width": 80.0}));
+    run(&mut s, "table.properties", json!({"indent": 36.0, "wrapping": "none"}));
+    let x_left_none = s.layout().pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            wordcraft_layout::Placed::Cell { rect, row: 0, cell: 0, .. } => Some(rect.x),
+            _ => None,
+        })
+        .unwrap();
+    run(&mut s, "table.properties", json!({"wrapping": "around"}));
+    let x_left_around = s.layout().pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            wordcraft_layout::Placed::Cell { rect, row: 0, cell: 0, .. } => Some(rect.x),
+            _ => None,
+        })
+        .unwrap();
+    assert!((x_left_none - x_left_around).abs() < 1.0, "left-aligned indented table retains position when wrapped around");
+
+    // Narrow centered/right-aligned tables retain alignment in page layout when wrapped around.
+    run(&mut s, "table.properties", json!({"align": "center", "indent": 0.0, "wrapping": "none"}));
+    let x_center_none = s.layout().pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            wordcraft_layout::Placed::Cell { rect, row: 0, cell: 0, .. } => Some(rect.x),
+            _ => None,
+        })
+        .unwrap();
+    run(&mut s, "table.properties", json!({"wrapping": "around"}));
+    let x_center_around = s.layout().pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            wordcraft_layout::Placed::Cell { rect, row: 0, cell: 0, .. } => Some(rect.x),
+            _ => None,
+        })
+        .unwrap();
+    assert!((x_center_none - x_center_around).abs() < 1.0, "centered table retains position when wrapped around");
+
+    run(&mut s, "table.properties", json!({"align": "right", "wrapping": "none"}));
+    let x_right_none = s.layout().pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            wordcraft_layout::Placed::Cell { rect, row: 0, cell: 0, .. } => Some(rect.x),
+            _ => None,
+        })
+        .unwrap();
+    run(&mut s, "table.properties", json!({"wrapping": "around"}));
+    let x_right_around = s.layout().pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            wordcraft_layout::Placed::Cell { rect, row: 0, cell: 0, .. } => Some(rect.x),
+            _ => None,
+        })
+        .unwrap();
+    assert!((x_right_none - x_right_around).abs() < 1.0, "right-aligned table retains position when wrapped around");
+
+    // RTL tables retain position when wrapped around for start-aligned, centered, and right-aligned.
+    run(&mut s, "table.properties", json!({"align": "left", "rtl": true, "indent": 0.0, "wrapping": "none"}));
+    let x_rtl_start_none = s.layout().pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            wordcraft_layout::Placed::Cell { rect, row: 0, cell: 0, .. } => Some(rect.x),
+            _ => None,
+        })
+        .unwrap();
+    run(&mut s, "table.properties", json!({"wrapping": "around"}));
+    let x_rtl_start_around = s.layout().pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            wordcraft_layout::Placed::Cell { rect, row: 0, cell: 0, .. } => Some(rect.x),
+            _ => None,
+        })
+        .unwrap();
+    assert!((x_rtl_start_none - x_rtl_start_around).abs() < 1.0, "RTL start-aligned table retains position when wrapped around");
+
+    run(&mut s, "table.properties", json!({"align": "center", "rtl": true, "wrapping": "none"}));
+    let x_rtl_center_none = s.layout().pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            wordcraft_layout::Placed::Cell { rect, row: 0, cell: 0, .. } => Some(rect.x),
+            _ => None,
+        })
+        .unwrap();
+    run(&mut s, "table.properties", json!({"wrapping": "around"}));
+    let x_rtl_center_around = s.layout().pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            wordcraft_layout::Placed::Cell { rect, row: 0, cell: 0, .. } => Some(rect.x),
+            _ => None,
+        })
+        .unwrap();
+    assert!((x_rtl_center_none - x_rtl_center_around).abs() < 1.0, "RTL centered table retains position when wrapped around");
+
+    run(&mut s, "table.properties", json!({"align": "right", "rtl": true, "wrapping": "none"}));
+    let x_rtl_right_none = s.layout().pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            wordcraft_layout::Placed::Cell { rect, row: 0, cell: 0, .. } => Some(rect.x),
+            _ => None,
+        })
+        .unwrap();
+    run(&mut s, "table.properties", json!({"wrapping": "around"}));
+    let x_rtl_right_around = s.layout().pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            wordcraft_layout::Placed::Cell { rect, row: 0, cell: 0, .. } => Some(rect.x),
+            _ => None,
+        })
+        .unwrap();
+    assert!((x_rtl_right_none - x_rtl_right_around).abs() < 1.0, "RTL right-aligned table retains position when wrapped around");
+}
+
+/// #5884: DOCX round-trip preserves table text wrapping ("around" and "none").
+#[test]
+fn table_properties_text_wrapping_docx_round_trip() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    run(&mut s, "table.properties", json!({"wrapping": "around"}));
+    let bytes = wordcraft_docx::write(&s.doc).unwrap();
+    let back = wordcraft_docx::read(&bytes).unwrap();
+    let t_back = back.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert!(t_back.props.float.is_some(), "table float persists across DOCX round-trip");
+    let f_back = t_back.props.float.unwrap();
+    assert_eq!(f_back.h_rel, wordcraft_doc::para::Anchor::Column);
+    assert_eq!(f_back.v_rel, wordcraft_doc::para::Anchor::Paragraph);
+    assert!(f_back.overlap);
+
+    let mut s_back = Session::new(back);
+    // Put caret into table
+    let tp = s_back.doc.body.iter().position(|b| b.as_table().is_some()).unwrap();
+    s_back.sel.focus = Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![tp as u32, 0, 0, 0]), 0);
+    s_back.sel.anchor = s_back.sel.focus.clone();
+    assert_eq!(run(&mut s_back, "table.properties", json!({}))["wrapping"], "around");
+
+    run(&mut s_back, "table.properties", json!({"wrapping": "none"}));
+    let bytes2 = wordcraft_docx::write(&s_back.doc).unwrap();
+    let back2 = wordcraft_docx::read(&bytes2).unwrap();
+    let t_back2 = back2.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert!(t_back2.props.float.is_none(), "table float cleared across DOCX round-trip");
 }
 
 /// #4857: Table Properties' row settings apply to every selected row (the whole table, say), the
@@ -4597,6 +5157,55 @@ fn a_navigated_target_change_can_be_resolved_at_its_anchor() {
     let st = s.doc.styles.get("Heading1").unwrap();
     assert_eq!(st.chr.bold, None);
     assert!(st.para_change.is_none() && st.chr_change.is_none());
+}
+
+/// #5841: Giving a style an explicit list via `styles.modify` or `list.define` clears `numbering_from_base`.
+#[test]
+fn setting_style_numbering_clears_numbering_from_base() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "item"}));
+    if let Some(h) = Arc::make_mut(&mut s.doc.styles).get_mut("Heading1") {
+        h.numbering_from_base = true;
+    }
+    run(&mut s, "styles.modify", json!({"style": "Heading1", "para": {"numbering": {"num": 1, "level": 1}}}));
+    assert!(!s.doc.styles.get("Heading1").unwrap().numbering_from_base);
+
+    if let Some(h) = Arc::make_mut(&mut s.doc.styles).get_mut("Heading1") {
+        h.numbering_from_base = true;
+    }
+    run(&mut s, "list.define", json!({"levels": [{"format": "decimal", "text": "%1.", "style": "Heading1"}]}));
+    assert!(!s.doc.styles.get("Heading1").unwrap().numbering_from_base);
+}
+
+/// #5841: Changing a base style's list via `list.define` or `styles.modify` propagates immediately
+/// to styles whose numbering is inherited (`numbering_from_base`) so session state agrees with save.
+#[test]
+fn changing_base_style_list_recomputes_inheriting_styles() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "item"}));
+    {
+        let sheet = Arc::make_mut(&mut s.doc.styles);
+        if let Some(h1) = sheet.get_mut("Heading1") {
+            h1.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 0 });
+            h1.numbering_from_base = false;
+        }
+        if let Some(h2) = sheet.get_mut("Heading2") {
+            h2.based_on = Some("Heading1".into());
+            h2.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 1 });
+            h2.numbering_from_base = true;
+        }
+    }
+
+    let defined = run(&mut s, "list.define", json!({"levels": [{"format": "decimal", "text": "%1.", "style": "Heading1"}]}));
+    let new_num = defined["num"].as_u64().unwrap() as u32;
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert!(h2.numbering_from_base);
+    assert_eq!(h2.para.numbering, Some(wordcraft_doc::props::NumRef { num: new_num, level: 1 }));
+
+    let other_num = new_num + 1;
+    run(&mut s, "styles.modify", json!({"style": "Heading1", "para": {"numbering": {"num": other_num, "level": 0}}}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert_eq!(h2.para.numbering, Some(wordcraft_doc::props::NumRef { num: other_num, level: 1 }));
 }
 
 /// #2697 review: every style change sits at the same collapsed anchor, so Accept or Reject of
@@ -6336,6 +6945,152 @@ fn toc_entries_carry_heading_numbers() {
     assert!(t.contains("1.\tAlpha\t2") && t.contains("2.\tBravo\t3"), "{t}");
 }
 
+/// A TOC of numbered headings (`1.`…`10.`, `1.1`) builds and updates.
+fn numbered_toc(styles: impl FnOnce(&mut wordcraft_doc::StyleSheet)) -> Session {
+    let mut s = s();
+    styles(Arc::make_mut(&mut s.doc.styles));
+    run(&mut s, "references.toc", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    for (k, name) in ["One", "Section", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten"].iter().enumerate() {
+        run(&mut s, "text.insert", json!({"text": name}));
+        run(&mut s, if k == 1 { "para.heading2" } else { "para.heading1" }, json!({}));
+        run(&mut s, "text.newParagraph", json!({}));
+    }
+    let num = Arc::make_mut(&mut s.doc.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    for b in s.doc.body.iter_mut() {
+        if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b) {
+            let level = match p.props.style.as_deref() {
+                Some("Heading1") => 0,
+                Some("Heading2") => 1,
+                _ => continue,
+            };
+            p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level });
+        }
+    }
+    run(&mut s, "references.updateToc", json!({}));
+    s
+}
+
+/// The TOC entries (body index, paragraph) of a session.
+fn toc_entries(s: &Session) -> Vec<(usize, wordcraft_doc::Paragraph)> {
+    s.doc
+        .body
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| Some((i, b.as_para()?)))
+        .filter(|(_, p)| p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC") && st != "TOCHeading"))
+        .map(|(i, p)| (i, p.clone()))
+        .collect()
+}
+
+/// #4185: a numbered entry whose style has no stop for the tab after its number gets a left stop
+/// 11 pt past the number, so the title follows the number and the page number stays on the
+/// entry's line at the right margin, on every level and after the cached stops are reused by an
+/// update. A style with a stop of its own, or a hanging indent, gets none.
+/// A first level without page numbers (`\n "1-1"`) ends its entries with the number's left stop:
+/// the next update still takes the page numbers' leader from an entry that has one. The entries
+/// start without direct stops, as in a file whose TOC styles carry them.
+#[test]
+fn toc_leader_survives_a_first_level_without_page_numbers() {
+    use wordcraft_doc::props::{TabAlign, TabLeader};
+    let mut s = numbered_toc(|_| {});
+    for b in s.doc.body.iter_mut() {
+        if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b) {
+            if p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC") && st != "TOCHeading") {
+                p.props.tabs = None;
+            }
+            for o in &mut p.objects {
+                if let wordcraft_doc::para::InlineObject::Field { instr, .. } = o
+                    && instr.starts_with("TOC")
+                {
+                    instr.push_str(" \\n \"1-1\"");
+                }
+            }
+        }
+    }
+    run(&mut s, "references.updateToc", json!({}));
+    run(&mut s, "references.updateToc", json!({}));
+    let leaders: Vec<Option<TabLeader>> = toc_entries(&s)
+        .iter()
+        .filter(|(_, p)| p.props.style.as_deref() == Some("TOC2"))
+        .map(|(_, p)| p.props.tabs.as_ref().and_then(|t| t.iter().find(|t| matches!(t.align, TabAlign::Right))).map(|t| t.leader))
+        .collect();
+    assert_eq!(leaders, [Some(TabLeader::Dot)], "{}", text(&s));
+}
+
+#[test]
+fn toc_number_tab_follows_the_number() {
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    // Each entry's title starts 11 pt past its number (`exact`) or at least past it, and its page
+    // number is on the title's line at the right margin.
+    fn check(s: &mut Session, when: &str, exact: impl Fn(&str) -> bool) {
+        let margin = s.doc.sections()[0].1.margin_left;
+        let width = s.doc.sections()[0].1.text_width();
+        let entries = toc_entries(s);
+        assert_eq!(entries.len(), 11, "{}", text(s));
+        assert!(entries.iter().any(|(_, p)| p.text.starts_with("10.\t")) && entries.iter().any(|(_, p)| p.props.style.as_deref() == Some("TOC2")));
+        let l = s.layout();
+        for (i, p) in entries {
+            let tab = p.text.find('\t').unwrap();
+            let number = l.caret(&Pos::body(i, tab)).unwrap();
+            let title = l.caret(&Pos::body(i, tab + 1)).unwrap();
+            let page = l.caret(&Pos::body(i, p.text.rfind('\t').unwrap() + 1)).unwrap();
+            let gap = title.x - number.x;
+            assert!(gap > 1.0 && gap < 11.5 && (!exact(&p.text) || gap > 10.5), "{when}, {:?}: title {gap} pt past the number", p.plain_text());
+            assert!(page.top == title.top && page.x > margin + width - 30.0, "{when}, {:?}: page number at {page:?}", p.plain_text());
+        }
+    }
+    let mut s = numbered_toc(|_| {});
+    check(&mut s, "built", |_| true);
+    // An update reuses the level's first stop, which a wider number ("2." in a font with
+    // proportional digits, "10.") still fits: only that first entry, and the level-2 entries with
+    // stops of their own, get the full 11 pt.
+    let own_stop = |t: &str| t.starts_with("1.\t") || t.starts_with("a.\t");
+    run(&mut s, "references.updateToc", json!({}));
+    check(&mut s, "updated", own_stop);
+    // A hanging indent the number ends past, and a style stop before the number's end, don't
+    // serve the number's tab.
+    let mut s = numbered_toc(|st| {
+        let toc1 = st.get_mut("TOC1").unwrap();
+        toc1.para.indent_left = Some(4.0);
+        toc1.para.indent_first = Some(-4.0);
+        st.get_mut("TOC2").unwrap().para.tabs = Some(vec![TabStop { pos: 5.0, align: TabAlign::Left, leader: TabLeader::None }]);
+    });
+    check(&mut s, "short hanging indent, early style stop", |_| true);
+    // The number measured at its character scale and spacing, as layout draws it.
+    let mut s = numbered_toc(|st| {
+        let toc1 = st.get_mut("TOC1").unwrap();
+        toc1.chr.scale = Some(200.0);
+        toc1.chr.spacing = Some(3.0);
+    });
+    check(&mut s, "scaled and spaced number", |_| true);
+    // A style stop a cached Clear removes doesn't serve the tab either.
+    let mut s = numbered_toc(|_| {});
+    let left = |pos| TabStop { pos, align: TabAlign::Left, leader: TabLeader::None };
+    Arc::make_mut(&mut s.doc.styles).get_mut("TOC2").unwrap().para.tabs = Some(vec![left(60.0)]);
+    for b in s.doc.body.iter_mut() {
+        if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b)
+            && p.props.style.as_deref() == Some("TOC2")
+        {
+            p.props.tabs = Some(vec![left(13.0), TabStop { pos: 60.0, align: TabAlign::Clear, leader: TabLeader::None }]);
+        }
+    }
+    run(&mut s, "references.updateToc", json!({}));
+    check(&mut s, "style stop cleared", own_stop);
+    // A hanging indent past the number, and a style stop of its own, do: no stop is added.
+    let own = TabStop { pos: 60.0, align: TabAlign::Left, leader: TabLeader::None };
+    let s = numbered_toc(|st| {
+        let toc1 = st.get_mut("TOC1").unwrap();
+        toc1.para.indent_left = Some(30.0);
+        toc1.para.indent_first = Some(-30.0);
+        st.get_mut("TOC2").unwrap().para.tabs = Some(vec![own]);
+    });
+    for (_, p) in toc_entries(&s) {
+        let lefts: Vec<f32> = p.props.tabs.iter().flatten().filter(|t| t.align == TabAlign::Left).map(|t| t.pos).collect();
+        assert!(lefts.is_empty() || lefts == [own.pos], "{:?}: inferred left stops {lefts:?}", p.plain_text());
+    }
+}
+
 /// A heading above the TOC keeps its index when the entries go in below it, so its page is read
 /// where it is, not `entries` blocks further down.
 #[test]
@@ -6516,7 +7271,7 @@ fn hostile_file_params_never_panic() {
             json!({"path": path, "data": "not base64!"}),
             json!({"path": path, "data": "AAAA"}),
             json!({"path": path, "pagesPerSheet": 7, "range": "x", "pages": "9-1,,", "parity": "x", "copies": 3, "paper": "x"}),
-            json!({"dir": path, "name": path, "template": path, "userTemplatesFolder": path, "id": 1e30, "restore": 1e30, "save": path}),
+            json!({"dir": path, "name": path, "template": path, "userTemplatesFolder": path, "defaultFileLocation": path, "id": 1e30, "restore": 1e30, "save": path}),
         ]);
     }
 
@@ -6671,6 +7426,45 @@ fn inspect_reports_structure() {
     assert!(r["blocks"].as_array().unwrap().iter().any(|b| b["type"] == "table"));
     let f = run(&mut s, "format.state", json!({}));
     assert_eq!(f["styleName"], "Title");
+}
+
+/// #9928: the inspector's text leaves a paragraph's objects out, and positions count them. Each
+/// object's offset says where the text between them is.
+#[test]
+fn inspect_gives_each_object_its_offset() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "An Intro here"}));
+    run(&mut s, "select.text", json!({"text": "Intro"}));
+    run(&mut s, "insert.bookmark", json!({"name": "mark"}));
+    let r = run(&mut s, "document.inspect", json!({}));
+    let para = &r["blocks"][0];
+    assert_eq!(para["text"], "An Intro here");
+    let offs: Vec<u64> = para["objects"].as_array().unwrap().iter().map(|o| o["off"].as_u64().unwrap()).collect();
+    assert_eq!(offs.len(), 2, "{para}");
+    assert_eq!(para["objects"][0]["type"], "bookmarkStart");
+    // From the first object's end to the second object is the bookmarked text.
+    let obj = wordcraft_doc::para::OBJ.len_utf8() as u64;
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": offs[0] + obj}}));
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": offs[1]}, "extend": true}));
+    assert_eq!(s.selected_text(), "Intro");
+    assert!(para["len"].as_u64().unwrap() > "An Intro here".len() as u64);
+
+    // #9936 review: `text` has what an object shows (a caption's number), and non-ASCII text
+    // counts in bytes. `textAt`/`textLen` say where that is in `text`; `off` where it is to select.
+    let mut c = Session::new(wordcraft_doc::Document::new());
+    run(&mut c, "document.setText", json!({"text": "Body"}));
+    run(&mut c, "references.caption", json!({"label": "Table", "text": "été"}));
+    let r = run(&mut c, "document.inspect", json!({}));
+    let (i, para) = r["blocks"].as_array().unwrap().iter().enumerate().find(|(_, b)| b["style"] == "Caption").expect("the caption");
+    let text = para["text"].as_str().unwrap();
+    let field = para["objects"].as_array().unwrap().iter().find(|o| o["type"] == "field").expect("the number's field");
+    let (off, at, len) = (field["off"].as_u64().unwrap(), field["textAt"].as_u64().unwrap() as usize, field["textLen"].as_u64().unwrap() as usize);
+    assert_eq!(&text[at..at + len], field["result"].as_str().unwrap(), "{para}");
+    assert!(len > 0);
+    run(&mut c, "caret.set", json!({"pos": {"story": "body", "path": [i], "off": off + obj}}));
+    run(&mut c, "caret.set", json!({"pos": {"story": "body", "path": [i], "off": para["len"]}, "extend": true}));
+    assert_eq!(c.selected_text(), &text[at + len..], "the text after the field");
+    assert!(text.ends_with("été"));
 }
 
 #[test]
@@ -8439,6 +9233,102 @@ fn styles_apply_multi_paragraph_selection() {
     }
 }
 
+/// #8350: character and paragraph params must not silently ignore a misspelled field.
+#[test]
+fn command_props_refuse_unknown_fields() {
+    use wordcraft_doc::props::Align;
+
+    let mut s = s();
+    let mark_bold = |s: &Session| s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props_of_char(0).bold;
+
+    // format.set: preset a value, then a bad key must fail before applying its new value.
+    run(&mut s, "format.set", json!({"props": {"bold": false}}));
+    assert_eq!(mark_bold(&s), Some(false));
+    let r = s.run("format.set", &json!({"props": {"bold": true, "bogus": 1}}));
+    assert!(matches!(&r, Err(crate::CmdError::Params(e)) if e.contains("bogus")), "{r:?}");
+    assert_eq!(mark_bold(&s), Some(false), "the bad command applied nothing");
+
+    // para.set: the same, on a paragraph property.
+    run(&mut s, "para.set", json!({"props": {"align": "left"}}));
+    let align = |s: &Session| s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.align;
+    assert_eq!(align(&s), Some(Align::Left));
+    let r = s.run("para.set", &json!({"props": {"align": "center", "levle": 1}}));
+    assert!(matches!(&r, Err(crate::CmdError::Params(e)) if e.contains("levle")), "{r:?}");
+    assert_eq!(align(&s), Some(Align::Left), "the bad command applied nothing");
+
+    // Valid fields still work. A known null is accepted and leaves the current value alone.
+    run(&mut s, "format.set", json!({"props": {"bold": true}}));
+    assert_eq!(mark_bold(&s), Some(true));
+    run(&mut s, "format.set", json!({"props": {"bold": null}}));
+    assert_eq!(mark_bold(&s), Some(true), "null does not clear the direct bold");
+    run(&mut s, "para.set", json!({"props": {"align": null}}));
+    assert_eq!(align(&s), Some(Align::Left), "null does not clear the alignment");
+
+    // `props` is still required where it was required.
+    let r = s.run("format.set", &json!({}));
+    assert!(matches!(&r, Err(crate::CmdError::Params(e)) if e.contains("props")), "{r:?}");
+}
+
+/// #8350: style and table-style params must not silently ignore a misspelled field.
+#[test]
+fn style_props_refuse_unknown_fields() {
+    use wordcraft_doc::props::Align;
+
+    let mut s = s();
+
+    // styles.modify: both maps are checked, and a bad para after a valid chr leaves the style alone.
+    let normal = s.doc.styles.get("Normal").cloned().expect("Normal");
+    for params in [
+        json!({"style": "Normal", "chr": {"bold": true, "bogus": 1}}),
+        json!({"style": "Normal", "para": {"align": "center", "bogus": 1}}),
+        json!({"style": "Normal", "chr": {"bold": true}, "para": {"align": "center", "bogus": 1}}),
+    ] {
+        let r = s.run("styles.modify", &params);
+        assert!(matches!(&r, Err(crate::CmdError::Params(e)) if e.contains("bogus")), "{params}: {r:?}");
+    }
+    let after = s.doc.styles.get("Normal").expect("Normal");
+    assert_eq!((after.chr.bold, after.para.align), (normal.chr.bold, normal.para.align), "the failed calls changed nothing");
+
+    // Table styles: table.newStyle and table.modifyStyle both parse `para` through the same edit.
+    let r = s.run("table.newStyle", &json!({"name": "Bogus", "apply": false, "para": {"align": "center", "bogus": 1}}));
+    assert!(matches!(&r, Err(crate::CmdError::Params(e)) if e.contains("bogus")), "{r:?}");
+    assert!(s.doc.styles.find("Bogus").is_none(), "the bad newStyle added nothing");
+    let table = s.doc.styles.get("TableGrid").cloned().expect("the default Table Grid style");
+    let r = s.run("table.modifyStyle", &json!({"style": "Table Grid", "para": {"align": "center", "bogus": 1}}));
+    assert!(matches!(&r, Err(crate::CmdError::Params(e)) if e.contains("bogus")), "{r:?}");
+    let after = s.doc.styles.get("TableGrid").expect("TableGrid");
+    assert_eq!((after.chr.bold, after.para.align), (table.chr.bold, table.para.align), "the failed modifyStyle changed nothing");
+
+    // A valid call still works.
+    run(&mut s, "styles.modify", json!({"style": "Normal", "chr": {"bold": true}, "para": {"align": "center"}}));
+    let normal = s.doc.styles.get("Normal").expect("Normal");
+    assert_eq!((normal.chr.bold, normal.para.align), (Some(true), Some(Align::Center)));
+}
+
+/// #8350: the props reader refuses an unknown non-null key, accepts known nulls and renamed
+/// fields, and ignores an unknown null (the documented limitation).
+#[test]
+fn props_reader_refuses_unknown_keys() {
+    use crate::p;
+    use wordcraft_doc::props::{CharProps, ParaProps};
+
+    let read: CharProps = p::props(&json!({"props": {"bold": true}}), "props").unwrap().unwrap();
+    assert_eq!(read.bold, Some(true));
+
+    let r = p::props::<CharProps>(&json!({"props": {"bold": true, "bogus": 1}}), "props");
+    assert!(matches!(&r, Err(crate::CmdError::Params(e)) if e.contains("bogus")), "{r:?}");
+
+    let read: CharProps = p::props(&json!({"props": {"bold": null}}), "props").unwrap().unwrap();
+    assert_eq!(read.bold, None, "a known null deserializes to None");
+
+    let read: CharProps = p::props(&json!({"props": {"bold": true, "bogus": null}}), "props").unwrap().unwrap();
+    assert_eq!(read.bold, Some(true), "an unknown null is ignored");
+
+    // The renamed paragraph fields round-trip under their wire names.
+    let read: ParaProps = p::props(&json!({"props": {"autoSpaceDE": true, "autoSpaceDN": false}}), "props").unwrap().unwrap();
+    assert_eq!((read.auto_space_de, read.auto_space_dn), (Some(true), Some(false)));
+}
+
 /// #9203: `styles.modify` rejects unknown keys in `para` and `chr` (such as snake_case names)
 /// instead of silently dropping them, while applying camelCase `ParaProps` fields.
 #[test]
@@ -9752,6 +10642,76 @@ fn inserted_chart_is_saved_and_reopened_with_its_data() {
 }
 
 #[test]
+fn html_and_rtf_exports_keep_a_docx_charts_appearance_in_place() {
+    use wordcraft_doc::para::InlineObject;
+
+    let mut chart = s();
+    run(
+        &mut chart,
+        "insert.chart",
+        json!({
+            "type": "column", "title": "Quarterly units", "width": 216, "height": 144, "legend": "none",
+            "data": {"categories": ["A", "B", "C"], "series": [{"name": "Units", "values": [2, 7, 4]}]}
+        }),
+    );
+    let mut source = wordcraft_doc::Document::from_text("Before chart\n\nAfter chart\nPicture control");
+    let mut object = chart.doc.para_at(&Pos::body(0, 0)).unwrap().objects[0].clone();
+    let InlineObject::Graphic { alt, .. } = &mut object else { panic!("expected a chart") };
+    *alt = "Quarterly units chart".into();
+    source.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().insert_object(0, object, &Default::default()).unwrap();
+
+    let media = source.add_media(tiny_png(), "png");
+    let picture = InlineObject::Image {
+        media,
+        w: 48.0,
+        h: 24.0,
+        alt: "Picture control".into(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    let last = source.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(3)).unwrap();
+    last.insert_object(last.len(), picture, &Default::default()).unwrap();
+
+    let bytes = wordcraft_docx::write(&source).unwrap();
+    let opened = crate::io::open_bytes("chart.docx", &bytes).unwrap();
+    for name in ["chart.html", "chart.xhtml", "chart.rtf"] {
+        let copy = crate::io::save_bytes(name, &opened).unwrap();
+        if !name.ends_with(".rtf") {
+            assert!(String::from_utf8_lossy(&copy).contains(r#"alt="Quarterly units chart""#));
+        }
+        let back = crate::io::open_bytes(name, &copy).unwrap();
+        let paragraphs: Vec<_> = back.body.iter().filter_map(|b| b.as_para()).collect();
+        let before = paragraphs.iter().position(|p| p.plain_text() == "Before chart").unwrap();
+        let after = paragraphs.iter().position(|p| p.plain_text() == "After chart").unwrap();
+        let pictures: Vec<_> = paragraphs
+            .iter()
+            .enumerate()
+            .flat_map(|(i, p)| {
+                p.objects.iter().filter_map(move |o| {
+                    let InlineObject::Image { media, w, h, .. } = o else { return None };
+                    Some((i, media, *w, *h))
+                })
+            })
+            .collect();
+        let [(chart_para, chart_media, chart_w, chart_h), (picture_para, picture_media, picture_w, picture_h)] = pictures.as_slice() else {
+            panic!("{name}: expected a chart appearance and the ordinary picture: {pictures:?}");
+        };
+        assert!(before < *chart_para && chart_para < &after && &after < picture_para, "{name}: {pictures:?}");
+        assert_eq!((*chart_w, *chart_h, *picture_w, *picture_h), (216.0, 144.0, 48.0, 24.0), "{name}");
+        let chart_pixels = image::load_from_memory(&back.media[*chart_media]).unwrap().to_rgba8();
+        assert!(chart_pixels.pixels().any(|p| p[3] > 0 && p[0].abs_diff(p[2]) > 25), "{name}: colored chart bars are painted");
+        let original = image::load_from_memory(&tiny_png()).unwrap().to_rgba8();
+        assert_eq!(image::load_from_memory(&back.media[*picture_media]).unwrap().to_rgba8(), original, "{name}");
+    }
+
+    let saved = crate::io::save_bytes("chart.docx", &opened).unwrap();
+    let back = wordcraft_docx::read(&saved).unwrap();
+    assert!(matches!(&back.body[1].as_para().unwrap().objects[0], InlineObject::Graphic { graphic, .. } if graphic.chart.is_some()));
+}
+
+#[test]
 fn redrawing_a_chart_keeps_the_chart_as_read() {
     // A chart read from a file keeps its original (`source`) through drawing it again (when it
     // opens or is resized): saving writes that back while the chart is unchanged.
@@ -10073,6 +11033,101 @@ fn password_protected_documents_round_trip() {
     // A password never shows in debug output.
     assert_eq!(format!("{:?}", crate::io::Password::new("hunter2")), "Password(***)");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pdf_save_with_metric_notices_respects_password_policy() {
+    let dir = scratch_dir("pdf-notices-password");
+    let source = dir.join("source.docx");
+    let pdf = dir.join(".PDF");
+    let path = pdf.to_string_lossy();
+    let mut a = s();
+    run(&mut a, "document.setText", json!({"text": "Protected source"}));
+    let saved = run(&mut a, "file.save", json!({"path": source.to_string_lossy(), "password": "fixture-original"}));
+    assert_eq!(saved["encrypted"], true);
+    run(&mut a, "text.insert", json!({"text": "Unsaved text"}));
+    assert!(a.dirty);
+    let stamp = a.disk_stamp;
+    std::fs::write(&pdf, b"existing destination").unwrap();
+
+    let result = a.run("file.save", &json!({"path": path, "password": "fixture-rejected", "metricFontNotices": true}));
+    assert!(matches!(result, Err(crate::CmdError::Params(message)) if message.contains("can be saved with a password")));
+    assert_eq!(std::fs::read(&pdf).unwrap(), b"existing destination");
+    assert_eq!(a.password.as_ref().map(crate::io::Password::as_str), Some("fixture-original"));
+    assert_eq!(a.path.as_deref(), Some(source.as_path()));
+    assert_eq!(a.disk_stamp, stamp);
+    assert!(a.dirty);
+
+    let exported = run(&mut a, "file.save", json!({"path": path, "copy": true, "metricFontNotices": true}));
+    assert_eq!(exported["saved"], true);
+    assert_eq!(exported["copy"], true);
+    assert_eq!(exported["encrypted"], false);
+    assert!(exported["metricFontNotices"].is_array());
+    let bytes = std::fs::read(&pdf).unwrap();
+    assert!(bytes.starts_with(b"%PDF-"));
+    assert!(!bytes.windows(b"/Encrypt".len()).any(|part| part == b"/Encrypt"));
+    assert_eq!(a.password.as_ref().map(crate::io::Password::as_str), Some("fixture-original"));
+    assert_eq!(a.path.as_deref(), Some(source.as_path()));
+    assert_eq!(a.disk_stamp, stamp);
+    assert!(a.dirty);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #7593: a save to a format that can't be encrypted is refused while Encrypt with Password is
+/// set, as a `password` given to that save is, instead of writing the document in the clear.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_save_that_cannot_keep_the_password_writes_nothing() {
+    let dir = scratch_dir("password-plain-save");
+    let mut a = s();
+    run(&mut a, "document.setText", json!({"text": "Confidential memo"}));
+    run(&mut a, "file.encrypt", json!({"password": "fixture-memo"}));
+    for name in ["memo.rtf", "memo.txt"] {
+        let target = dir.join(name);
+        let result = a.run("file.save", &json!({"path": target.to_string_lossy()}));
+        assert!(matches!(&result, Err(crate::CmdError::Params(message)) if message.contains("password")), "{name}: {result:?}");
+        assert!(!target.exists(), "{name} was written in the clear");
+        assert!(a.path.is_none() && a.dirty && a.password.is_some(), "{name}");
+    }
+    // An exported copy is the user's explicit choice of a separate, unprotected file.
+    let copy = dir.join("copy.txt");
+    let exported = run(&mut a, "file.save", json!({"path": copy.to_string_lossy(), "copy": true}));
+    assert_eq!(exported["encrypted"], false);
+    assert!(std::fs::read_to_string(&copy).unwrap().contains("Confidential memo"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_conditional_pdf_save_with_metric_notices_updates_the_written_stamp() {
+    let dir = scratch_dir("pdf-notices-unchanged");
+    let path = dir.join("document.pdf");
+    std::fs::write(&path, b"existing destination").unwrap();
+    let initial_stamp = crate::io::file_stamp(&path);
+    assert!(initial_stamp.is_some());
+    let mut a = s();
+    run(&mut a, "document.setText", json!({"text": "New PDF contents"}));
+    a.path = Some(path.clone());
+    a.disk_stamp = initial_stamp;
+    let params = json!({"ifUnchanged": true, "metricFontNotices": true});
+    let saved = a.run("file.save", &params).unwrap();
+    assert_eq!(saved["saved"], true);
+    assert!(saved["metricFontNotices"].is_array());
+    assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF-"));
+    let saved_stamp = crate::io::file_stamp(&path);
+    assert_ne!(saved_stamp, initial_stamp);
+    assert_eq!(a.disk_stamp, saved_stamp);
+    assert!(!a.dirty);
+
+    std::fs::write(&path, b"another program's contents").unwrap();
+    run(&mut a, "text.insert", json!({"text": "Another edit"}));
+    let error = a.run("file.save", &params).unwrap_err().to_string();
+    assert!(error.contains("another program"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"another program's contents");
+    assert_eq!(a.disk_stamp, saved_stamp);
+    assert!(a.dirty);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -10874,13 +11929,19 @@ More"}),
     assert_eq!((p.props.shading, p.props_of_char(0).shading), (orange, None));
 }
 
+/// The shading of the cell holding `pos`.
+fn cell_shading(s: &Session, pos: &Pos) -> Option<wordcraft_doc::Rgb> {
+    let (tp, r, c) = pos.path.cell().expect("in a cell");
+    s.doc.table(pos.story, &tp).and_then(|t| t.rows.get(r)).and_then(|row| row.cells.get(c)).and_then(|cl| cl.props.shading)
+}
+
 /// #4685 review: in a cell's last paragraph all of its text stands for the paragraph with its
-/// mark (a selection can't reach the next paragraph's start there), so Shading shades the
-/// paragraph; part of the text is text.
+/// mark (a selection can't reach the next paragraph's start there), so Shading doesn't shade it as
+/// text; part of the text is text. What isn't text shades the cell (#7873).
 #[test]
-fn shading_all_of_a_cells_last_paragraph_shades_the_paragraph() {
+fn shading_all_of_a_cells_last_paragraph_shades_the_cell() {
     let orange = wordcraft_doc::Rgb::parse("FFA500");
-    for (from, to, paragraph) in [(0, 9, true), (0, 4, false)] {
+    for (from, to, whole) in [(0, 9, true), (0, 4, false)] {
         let mut s = s();
         run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
         run(&mut s, "text.insert", json!({"text": "Cell text"}));
@@ -10889,9 +11950,51 @@ fn shading_all_of_a_cells_last_paragraph_shades_the_paragraph() {
         run(&mut s, "select.range", json!({"anchor": Pos { off: from, ..cell.clone() }, "focus": Pos { off: to, ..cell.clone() }}));
         run(&mut s, "para.shading", json!({"color": "FFA500"}));
         let p = s.doc.para_at(&cell).unwrap();
-        let want = if paragraph { (orange, None) } else { (None, orange) };
-        assert_eq!((p.props.shading, p.props_of_char(0).shading), want, "{from}..{to}");
+        let want = if whole { (orange, None, None) } else { (None, None, orange) };
+        assert_eq!((cell_shading(&s, &cell), p.props.shading, p.props_of_char(0).shading), want, "{from}..{to}");
     }
+}
+
+/// #7873: with the caret in a table cell, Home › Paragraph › Shading shades the cell, to its edges, as in Word: a
+/// paragraph's shading stops at the cell's margins. No Color takes it off, with a shading the paragraph carries;
+/// Borders and Shading › Apply to: Paragraph still shades the paragraph.
+#[test]
+fn shading_in_a_table_cell_shades_the_cell() {
+    let orange = wordcraft_doc::Rgb::parse("FFA500");
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    run(&mut s, "text.insert", json!({"text": "Cell"}));
+    let cell = s.sel.focus.clone();
+    let shadings = |s: &Session| (cell_shading(s, &cell), s.doc.para_at(&cell).unwrap().props.shading);
+    run(&mut s, "para.shading", json!({"color": "FFA500"}));
+    assert_eq!(shadings(&s), (orange, None), "the cell is shaded, not its paragraph");
+    let other = s.doc.table(cell.story, &cell.path.cell().unwrap().0).and_then(|t| t.rows.get(1)).and_then(|r| r.cells.first()).unwrap();
+    assert_eq!(other.props.shading, None, "only the caret's cell");
+    run(&mut s, "para.shading", json!({"color": "FFA500", "paragraph": true}));
+    assert_eq!(shadings(&s), (orange, orange), "Apply to: Paragraph shades the paragraph");
+    run(&mut s, "para.shading", json!({"color": null}));
+    assert_eq!(shadings(&s), (None, None), "No Color clears the cell and the paragraph");
+}
+
+/// A selected cell that starts with a nested table has one end of its selection in that table; Shading still
+/// shades the selected cell, as Table Design's Shading does, and not its paragraphs (noted in review).
+#[test]
+fn shading_a_selected_cell_that_starts_with_a_nested_table_shades_that_cell() {
+    use wordcraft_doc::{Block, Document, Paragraph, Path, Table, para_block};
+    let mut outer = Table::new(1, 2, 200.0);
+    outer.rows[0].cells[0].blocks =
+        vec![std::sync::Arc::new(Block::Table(Table::new(1, 1, 80.0))), para_block(Paragraph::with_text("tail", Default::default()))];
+    let mut d = Document::new();
+    d.body = vec![std::sync::Arc::new(Block::Table(outer)), para_block(Paragraph::new())];
+    let mut s = Session::new(d);
+    let tail = Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 1]), 0);
+    run(&mut s, "caret.set", json!({"pos": tail}));
+    run(&mut s, "table.selectCell", json!({}));
+    assert_ne!(s.sel.anchor.path.cell().map(|c| c.0), s.sel.focus.path.cell().map(|c| c.0), "the ends are in different tables");
+    run(&mut s, "para.shading", json!({"color": "FFA500"}));
+    let nested = Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(cell_shading(&s, &tail), wordcraft_doc::Rgb::parse("FFA500"), "the selected cell");
+    assert_eq!((cell_shading(&s, &nested), s.doc.para_at(&tail).unwrap().props.shading), (None, None), "not the nested cell or the paragraph");
 }
 
 /// #2738: Home › Underline › Underline Color sets the underline's own colour and leaves its style
@@ -13402,6 +14505,30 @@ fn table_formula_reads_and_writes_decimal_comma_in_polish() {
     assert_eq!(run(&mut s, "table.formula", json!({"formula": "=SUM(ABOVE)"}))["result"], "1350,50");
     let mut s = column_table("en-US", &["$1,250.50", "3.25", ""]);
     assert_eq!(run(&mut s, "table.formula", json!({"formula": "=SUM(ABOVE)"}))["result"], "1253.75");
+}
+
+#[test]
+fn updating_table_formulas_does_not_drop_malformed_grouping_commas() {
+    for (lang, operand, result) in [("en-US", "1,5", "0"), ("en-US", "190,00", "0"), ("en-US", "1,234", "1234"), ("de-DE", "190,00", "190")] {
+        let mut s = column_table(lang, &["10", ""]);
+        run(&mut s, "table.formula", json!({"formula": "=SUM(ABOVE)"}));
+        assert_eq!(formula_result(&s, 1, 0).as_deref(), Some("10"));
+        let table = s.doc.body.iter().position(|block| block.as_table().is_some()).unwrap();
+        run(
+            &mut s,
+            "select.range",
+            json!({"anchor": {"story": "body", "path": [table, 0, 0, 0], "off": 0}, "focus": {"story": "body", "path": [table, 0, 0, 0], "off": 2}}),
+        );
+        run(&mut s, "text.insert", json!({"text": operand}));
+        run(&mut s, "references.updateFields", json!({}));
+        assert_eq!(formula_result(&s, 1, 0).as_deref(), Some(result), "{lang}: {operand}");
+    }
+
+    // A direct reference should report a nonnumeric cell rather than multiply the stripped digits.
+    let mut s = column_table("en-US", &["190,00", ""]);
+    let err = s.run("table.formula", &json!({"formula": "=A1*100"})).unwrap_err();
+    assert_eq!(err, crate::CmdError::Failed("A1 doesn't hold a number".into()));
+    assert_eq!(formula_result(&s, 1, 0), None);
 }
 
 /// #837: text sorts follow the language's alphabet: Polish `ł` after `l`, `ć` after `c`.
@@ -16568,7 +17695,7 @@ fn copied_paragraph_formatting_carries_no_tracked_changes() {
     let f = s.sel.focus.clone();
     assert!(s.doc.para_at(&f).unwrap().props.fmt_change.is_some(), "the source paragraph has a tracked formatting change");
     run(&mut s, "edit.copyFormat", json!({}));
-    let (_, para) = s.copied_format.clone().unwrap();
+    let (_, Some(para)) = s.copied_format.clone().unwrap() else { panic!("a whole source paragraph captures its properties") };
     assert!(para.fmt_change.is_none() && para.num_change.is_none());
     run(&mut s, "select.text", json!({"text": "two"}));
     run(&mut s, "edit.pasteFormat", json!({}));
@@ -16891,6 +18018,47 @@ fn an_if_unchanged_save_leaves_a_file_another_program_changed() {
     r.run("text.insert", &json!({"text": "edit "})).unwrap();
     assert!(r.run("file.save", &json!({"ifUnchanged": true})).is_err());
     assert_eq!(std::fs::read(dir.join("renamed.docx")).unwrap(), theirs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #9865: a template saved over the document's own file is the file now, so AutoSave goes on
+/// from it instead of taking WordCraft's own write for another program's.
+#[test]
+fn a_template_saved_over_the_own_file_keeps_autosave_going() {
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("wordcraft-9865-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("own.dotx").to_string_lossy().to_string();
+    let mut s = crate::Session::new(wordcraft_doc::Document::from_text("Mine"));
+    s.run("file.save", &json!({"path": p})).unwrap();
+    s.run("text.insert", &json!({"text": "more "})).unwrap();
+    s.run("file.saveTemplate", &json!({"path": p})).unwrap();
+    s.run("text.insert", &json!({"text": "again "})).unwrap();
+    s.run("file.save", &json!({"ifUnchanged": true})).expect("the template is the file now");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #9905: saving a template to a different path leaves `disk_stamp` alone, so AutoSave still
+/// refuses when another program changes the document's own file.
+#[test]
+fn a_template_saved_to_another_path_leaves_the_autosave_stamp_alone() {
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("wordcraft-9905-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let own = dir.join("own.docx");
+    let other = dir.join("other.dotx");
+    let mut s = crate::Session::new(wordcraft_doc::Document::from_text("Mine"));
+    s.run("file.save", &json!({"path": own.to_string_lossy()})).unwrap();
+    let stamp_before = s.disk_stamp;
+    s.run("text.insert", &json!({"text": "more "})).unwrap();
+    s.run("file.saveTemplate", &json!({"path": other.to_string_lossy()})).unwrap();
+    assert_eq!(s.disk_stamp, stamp_before, "saving a template elsewhere leaves the AutoSave stamp alone");
+
+    std::fs::write(&own, b"external").unwrap();
+    s.run("text.insert", &json!({"text": "again "})).unwrap();
+    let err = s.run("file.save", &json!({"ifUnchanged": true})).unwrap_err().to_string();
+    assert!(err.contains("changed or removed by another program"), "{err}");
+    assert_eq!(std::fs::read(&own).unwrap(), b"external");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -202,7 +202,7 @@ fn read_mode_input(app: &mut WordApp, ctx: &egui::Context, inputs: &[EditorInput
             EditorInput::Edit(EditCommand::Copy) => {
                 let selected = app.session.selected_text();
                 if !selected.is_empty() {
-                    ClipboardHandle::of(ctx).put(&[ClipItem::Text(selected.into())]);
+                    let _ = crate::system_clipboard::offer_or_copy_text(ctx, &[ClipItem::Text(selected.as_str().into())], &selected);
                 }
             }
             _ => {}
@@ -582,9 +582,10 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
             };
             let _ = app.run(id, json!({}));
         }
-        EditorInput::Newline { .. } => {
+        // Shift+Enter breaks the line and stays in the paragraph (#9875).
+        EditorInput::Newline { shift, .. } => {
             if !crate::objects::key(app, Key::Enter, Modifiers::NONE) {
-                let _ = app.run("text.newParagraph", json!({}));
+                let _ = app.run(if *shift { "text.lineBreak" } else { "text.newParagraph" }, json!({}));
             }
         }
         EditorInput::Tab => {
@@ -598,7 +599,7 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
             }
         }
         EditorInput::Cancel => cancel(app, ctx),
-        EditorInput::Edit(cmd) => edit_command(app, ctx, *cmd),
+        EditorInput::Edit(cmd) => edit_command(app, ctx, *cmd, pass.pasted.as_deref()),
         _ => {}
     }
 }
@@ -615,7 +616,11 @@ fn move_input(app: &mut WordApp, mv: NavMove, m: MoveMods) {
     }
 }
 
-fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
+/// `pasted` is the text of the platform's paste event (`ToolPass::pasted`). It goes to `fill` under the
+/// internal `pasteEventText` key, only so `fill` can tell a clipboard changed since the event (X11
+/// external-tool paste) from the one it captured (#6940); it is not explicit paste content, so pictures
+/// and rich formats on a matching clipboard still win over the text.
+fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand, pasted: Option<&str>) {
     match cmd {
         // The chord runs only what the greyed button would (`command_enabled`): with nothing selected, and for Cut
         // also where protection or Markdown Source greys the button, it does nothing, silently, rather than put
@@ -633,7 +638,8 @@ fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
             }
         }
         EditCommand::Paste => {
-            let _ = app.run("edit.paste", json!({}));
+            let params = pasted.filter(|t| !t.is_empty()).map_or_else(|| json!({}), |t| json!({crate::system_clipboard::PASTE_EVENT_TEXT: t}));
+            let _ = app.run("edit.paste", params);
         }
         EditCommand::SelectAll => {
             let _ = app.run("select.all", json!({}));
@@ -827,7 +833,7 @@ mod tests {
         assert!(app.session.sel.is_collapsed());
         let ctx = egui::Context::default();
         for cmd in [EditCommand::Copy, EditCommand::Cut] {
-            edit_command(&mut app, &ctx, cmd);
+            edit_command(&mut app, &ctx, cmd, None);
             assert!(app.status.is_none(), "{cmd:?}: nothing selected, nothing said");
             assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire clay", "{cmd:?}: the text is untouched");
         }

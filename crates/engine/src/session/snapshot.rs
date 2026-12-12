@@ -84,9 +84,15 @@ impl Session {
             file_name: _,
             // The custom dictionary file, like the file path: host wiring, not an edit.
             user_dict_path: _,
+            // Host wiring, like the dictionary file.
+            normal_store: _,
+            // Written or dropped before `run` returns.
+            pending_template: _,
+            run_depth: _,
             default_user_dict_path: _,
             dirty,
             clipboard: _,
+            clipboard_styles: _,
             // Like the clipboard: what the next paste can make a move of.
             pending_move: _,
             clipboard_text: _,
@@ -288,6 +294,11 @@ impl Session {
     /// command cached at the revision it touched to is dropped: that number comes round again
     /// with the next edit, for a different document.
     pub(super) fn restore_rev(&mut self, rev: u64) {
+        // A rejected handler can cache matches before its edit commits a new revision.
+        // Restoring the document must invalidate those matches even when `rev` is unchanged.
+        if let Some((r, _)) = &mut self.find.results_revision {
+            *r = rev.wrapping_sub(1);
+        }
         if self.rev == rev {
             return;
         }
