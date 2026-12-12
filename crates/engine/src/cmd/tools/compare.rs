@@ -793,16 +793,13 @@ fn earlier_carriers_exact(lo_orig: &Paragraph, lo_rev: &Paragraph, characters: b
     !(lo_orig.is_empty() && non_default_first_run(lo_rev)) && !(lo_rev.is_empty() && non_default_first_run(lo_orig))
 }
 
-/// Whether the original and revised break-carrier paragraphs have identical paragraph formatting
-/// properties and carry no pre-existing paragraph-property or numbering revisions, so the
-/// surviving carrier at `hi` matches the relocated break's paragraph properties across the mark
-/// join on both endpoints.
-fn break_carriers_match_para_props(orig_carrier: &Paragraph, rev_carrier: &Paragraph) -> bool {
-    orig_carrier.props.formatting() == rev_carrier.props.formatting()
-        && orig_carrier.props.fmt_change.is_none()
-        && orig_carrier.props.num_change.is_none()
-        && rev_carrier.props.fmt_change.is_none()
-        && rev_carrier.props.num_change.is_none()
+/// Whether either break-carrier paragraph carries a pre-existing paragraph-property or numbering
+/// revision (`w:pPrChange` / `w:numPrChange`).
+fn break_carriers_have_para_prop_revisions(orig_carrier: &Paragraph, rev_carrier: &Paragraph) -> bool {
+    orig_carrier.props.fmt_change.is_some()
+        || orig_carrier.props.num_change.is_some()
+        || rev_carrier.props.fmt_change.is_some()
+        || rev_carrier.props.num_change.is_some()
 }
 
 /// Verified single section-break relocation that satisfies the structural gate.
@@ -814,6 +811,18 @@ struct GatedRelocation<'a> {
     /// Whether `lo + 1..=hi` contains surviving blocks on the opposite side (requiring the
     /// split-group encoding rather than in-place carrier adjustment).
     needs_split_groups: bool,
+}
+
+/// Decision produced by [`check_relocation_gate`].
+enum GateOutcome<'a> {
+    /// Relocate the single section break cleanly.
+    Admit(GatedRelocation<'a>),
+    /// Outside the structural `#8146` gate: fall back to base `out` untouched.
+    FallbackBase,
+    /// Structurally eligible single-break relocation blocked by pending revisions: fall back
+    /// while restoring original section assignments so Reject All never keeps the wrong break or
+    /// duplicates one.
+    FallbackPreserveOrig,
 }
 
 /// Inputs to [`check_relocation_gate`].
@@ -847,123 +856,171 @@ struct GateInput<'a, 'b> {
 ///    break carriers, no pending paragraph-mark or section-setup revisions on either carrier or
 ///    pending revisions on any split-group source that the rewrite would overwrite, and no
 ///    terminal-paragraph involvement in the comparison's changes.
-fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> Option<GatedRelocation<'a>> {
+fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> GateOutcome<'a> {
     let &GateInput { doc, old, revised, new, out, origins, deleted_breaks, inserted_breaks, characters } = input;
     // Conditions 1 & 4: exactly one deleted break and one inserted break.
     if deleted_breaks.len() != 1 || inserted_breaks.len() != 1 {
-        return None;
+        return GateOutcome::FallbackBase;
     }
-    let (del_idx, orig_sec) = *deleted_breaks.first()?;
-    let (ins_idx, rev_sec) = *inserted_breaks.first()?;
+    let Some(&(del_idx, orig_sec)) = deleted_breaks.first() else {
+        return GateOutcome::FallbackBase;
+    };
+    let Some(&(ins_idx, rev_sec)) = inserted_breaks.first() else {
+        return GateOutcome::FallbackBase;
+    };
     if del_idx == ins_idx {
-        return None;
+        return GateOutcome::FallbackBase;
     }
 
     // Condition 5 (section count): equal section counts (no genuine section addition or removal).
     let orig_sections = document_sections(old, &doc.last_section);
     let rev_sections = document_sections(new, &revised.last_section);
     if orig_sections.len() != rev_sections.len() {
-        return None;
+        return GateOutcome::FallbackBase;
     }
 
     // Condition 2: no tables anywhere in either document body.
     if old.iter().any(|b| matches!(&**b, Block::Table(_))) || new.iter().any(|b| matches!(&**b, Block::Table(_))) {
-        return None;
+        return GateOutcome::FallbackBase;
     }
 
     let (lo, hi) = (del_idx.min(ins_idx), del_idx.max(ins_idx));
     // Condition 4 (no crossing another section boundary): no break strictly between `lo` and `hi`.
-    if origins.get(lo + 1..hi)?.iter().any(BlockOrigin::has_section) {
-        return None;
+    let Some(between) = origins.get(lo + 1..hi) else {
+        return GateOutcome::FallbackBase;
+    };
+    if between.iter().any(BlockOrigin::has_section) {
+        return GateOutcome::FallbackBase;
     }
 
     // Condition 3: document-wide text-only scan across all header/footer parts of both documents.
     if !all_section_parts_text_only(&doc.parts, &orig_sections) || !all_section_parts_text_only(&revised.parts, &rev_sections) {
-        return None;
+        return GateOutcome::FallbackBase;
     }
 
     // Condition 5 (header/footer identity): every section's 6 slots match identically by part
     // identity (1-to-1 bijection) and part content across both documents.
-    let orig_to_rev = headers_and_footers_identical(&doc.parts, &orig_sections, &revised.parts, &rev_sections)?;
+    let Some(orig_to_rev) = headers_and_footers_identical(&doc.parts, &orig_sections, &revised.parts, &rev_sections) else {
+        return GateOutcome::FallbackBase;
+    };
 
     // Condition 6 (no terminal-paragraph involvement): the relocation span must not reach the
     // final paragraph, and the final paragraph itself must be matched, unchanged (modulo the
     // established header/footer part-ID bijection), and free of tracked revisions (otherwise the
     // base resolver cannot remove a marked terminal paragraph).
-    let last_idx = origins.len().checked_sub(1)?;
+    let Some(last_idx) = origins.len().checked_sub(1) else {
+        return GateOutcome::FallbackBase;
+    };
     if hi >= last_idx {
-        return None;
+        return GateOutcome::FallbackBase;
     }
-    let BlockOrigin::Matched { orig_para: last_orig, rev_para: last_rev } = *origins.get(last_idx)? else {
-        return None;
+    let Some(&BlockOrigin::Matched { orig_para: last_orig, rev_para: last_rev }) = origins.get(last_idx) else {
+        return GateOutcome::FallbackBase;
     };
     if !paras_equal_modulo_section_parts(last_orig, last_rev, &orig_to_rev)
         || out.get(last_idx).and_then(|b| b.as_para()).is_none_or(para_has_revisions)
     {
-        return None;
+        return GateOutcome::FallbackBase;
     }
 
-    // Base-resolver exactness preconditions on carriers:
-    // - `lo` must be a matched paragraph that remains non-empty after run resolution on the side
-    //   where `join_next_para` runs.
-    let BlockOrigin::Matched { orig_para: lo_orig, rev_para: lo_rev } = *origins.get(lo)? else {
-        return None;
+    // Structural base-resolver exactness preconditions on carriers and split span:
+    let Some(&BlockOrigin::Matched { orig_para: lo_orig, rev_para: lo_rev }) = origins.get(lo) else {
+        return GateOutcome::FallbackBase;
     };
     let moving_earlier = ins_idx < del_idx;
-    let lo_out = out.get(lo)?.as_para()?;
-    if (moving_earlier
-        && (lo_rev.is_empty() || !para_nonempty_after_run_resolution(lo_rev, true) || !para_nonempty_after_run_resolution(lo_out, true)))
-        || (!moving_earlier
-            && (lo_orig.is_empty() || !para_nonempty_after_run_resolution(lo_orig, false) || !para_nonempty_after_run_resolution(lo_out, false)))
-    {
-        return None;
+    let Some(lo_out) = out.get(lo).and_then(|b| b.as_para()) else {
+        return GateOutcome::FallbackBase;
+    };
+    if (moving_earlier && lo_rev.is_empty()) || (!moving_earlier && lo_orig.is_empty()) {
+        return GateOutcome::FallbackBase;
     }
-    // - Any empty carrier on either endpoint with non-default mark formatting falls back, as does
-    //   an empty non-join carrier paired with non-default first-run formatting (whose resolution
-    //   would overwrite the empty paragraph's mark in `Paragraph::delete`), any mixed-formatting
-    //   token on either earlier carrier at the effective diff granularity (whose mid-token
-    //   formatting `word_diff` would flatten), differing paragraph properties between the original
-    //   and revised break carriers (so the surviving carrier at `hi` cannot diverge from the
-    //   break-bearing paragraph's properties across the mark join), any pending paragraph-mark
-    //   revision on either carrier that the relocation rewrite would overwrite, or a pending
-    //   section-property revision on the relocated break when page setup also changes.
-    let hi_origin = origins.get(hi)?;
+    let Some(hi_origin) = origins.get(hi) else {
+        return GateOutcome::FallbackBase;
+    };
     let styled_empty_carrier = |p: &Paragraph| p.is_empty() && !p.mark.is_empty();
     if [Some(lo_orig), Some(lo_rev), hi_origin.orig_para(), hi_origin.rev_para()].into_iter().flatten().any(styled_empty_carrier) {
-        return None;
-    }
-    if [Some(lo_orig), Some(lo_rev), Some(lo_out), hi_origin.orig_para(), hi_origin.rev_para()].into_iter().flatten().any(para_has_mark_ins_del) {
-        return None;
+        return GateOutcome::FallbackBase;
     }
     if !earlier_carriers_exact(lo_orig, lo_rev, characters) {
-        return None;
+        return GateOutcome::FallbackBase;
     }
-    let orig_carrier = origins.get(del_idx)?.orig_para()?;
-    let rev_carrier = origins.get(ins_idx)?.rev_para()?;
-    if !break_carriers_match_para_props(orig_carrier, rev_carrier) {
-        return None;
+    let Some(orig_carrier) = origins.get(del_idx).and_then(BlockOrigin::orig_para) else {
+        return GateOutcome::FallbackBase;
+    };
+    let Some(rev_carrier) = origins.get(ins_idx).and_then(BlockOrigin::rev_para) else {
+        return GateOutcome::FallbackBase;
+    };
+    if orig_carrier.props.formatting() != rev_carrier.props.formatting() {
+        return GateOutcome::FallbackBase;
     }
-    if orig_sec.fmt_change.is_some() && strip_section(orig_sec) != strip_section(rev_sec) {
-        return None;
+    let Some(span) = origins.get(lo + 1..=hi) else {
+        return GateOutcome::FallbackBase;
+    };
+    let needs_split_groups = if moving_earlier { span.iter().any(|o| o.rev_para().is_some()) } else { span.iter().any(|o| o.orig_para().is_some()) };
+    if needs_split_groups
+        && span.iter().any(|o| o.orig_para().is_some_and(|p| !p.objects.is_empty()) || o.rev_para().is_some_and(|p| !p.objects.is_empty()))
+    {
+        return GateOutcome::FallbackBase;
     }
 
-    let span = origins.get(lo + 1..=hi)?;
-    let needs_split_groups = if moving_earlier { span.iter().any(|o| o.rev_para().is_some()) } else { span.iter().any(|o| o.orig_para().is_some()) };
+    // Pending-revision preconditions: declining here preserves original section assignments so
+    // fallback never keeps a revised break or duplicates a break alongside an original one.
+    if (moving_earlier && (!para_nonempty_after_run_resolution(lo_rev, true) || !para_nonempty_after_run_resolution(lo_out, true)))
+        || (!moving_earlier && (!para_nonempty_after_run_resolution(lo_orig, false) || !para_nonempty_after_run_resolution(lo_out, false)))
+    {
+        return GateOutcome::FallbackPreserveOrig;
+    }
+    if [Some(lo_orig), Some(lo_rev), Some(lo_out), hi_origin.orig_para(), hi_origin.rev_para()].into_iter().flatten().any(para_has_mark_ins_del) {
+        return GateOutcome::FallbackPreserveOrig;
+    }
+    if break_carriers_have_para_prop_revisions(orig_carrier, rev_carrier) {
+        return GateOutcome::FallbackPreserveOrig;
+    }
+    if orig_sec.fmt_change.is_some() && strip_section(orig_sec) != strip_section(rev_sec) {
+        return GateOutcome::FallbackPreserveOrig;
+    }
     if needs_split_groups {
-        // Avoid duplicating inline objects (note refs, text boxes, comments) or overwriting
-        // pending revisions across split-group alternatives. Ignore `rev_para.section.fmt_change`
-        // here because `apply_gated_relocation` replaces the carrier's section with `merge_section`
-        // (which strips `rev_sec.fmt_change` symmetrically in both move directions).
+        // Avoid overwriting pending revisions across split-group alternatives. Ignore
+        // `rev_para.section.fmt_change` here because `apply_gated_relocation` replaces the
+        // carrier's section with `merge_section` (which strips `rev_sec.fmt_change` symmetrically
+        // in both move directions).
         let clean = span.iter().all(|o| {
-            o.orig_para().is_none_or(|p| p.objects.is_empty() && !para_has_ins_del(p))
-                && o.rev_para().is_none_or(|p| p.objects.is_empty() && !para_has_non_section_revisions(p))
+            o.orig_para().is_none_or(|p| !para_has_ins_del(p)) && o.rev_para().is_none_or(|p| !para_has_non_section_revisions(p))
         });
         if !clean {
-            return None;
+            return GateOutcome::FallbackPreserveOrig;
         }
     }
 
-    Some(GatedRelocation { del_idx, ins_idx, orig_sec, rev_sec, needs_split_groups })
+    GateOutcome::Admit(GatedRelocation { del_idx, ins_idx, orig_sec, rev_sec, needs_split_groups })
+}
+
+/// Restore original section assignments when declining a pending-revision relocation: matched
+/// paragraphs recover `orig_para.section` (including any pending `sectPrChange`), and inserted
+/// paragraphs clear any revised-only break so fallback never keeps the wrong break or duplicates
+/// one alongside an original break.
+fn restore_orig_sections_on_fallback(out: &mut [Arc<Block>], origins: &[BlockOrigin<'_>]) {
+    for (idx, origin) in origins.iter().enumerate() {
+        match *origin {
+            BlockOrigin::Matched { orig_para, .. } => {
+                if let Some(Block::Para(p)) = out.get_mut(idx).map(Arc::make_mut)
+                    && p.section != orig_para.section
+                {
+                    p.section = orig_para.section.clone();
+                    p.touch();
+                }
+            }
+            BlockOrigin::InsertedPara { .. } => {
+                if let Some(Block::Para(p)) = out.get_mut(idx).map(Arc::make_mut)
+                    && p.section.is_some()
+                {
+                    p.section = None;
+                    p.touch();
+                }
+            }
+            BlockOrigin::DeletedPara { .. } | BlockOrigin::Other => {}
+        }
+    }
 }
 
 /// Merge page-setup changes on every matched `(Some, Some)` section break in `origins` outside
@@ -1159,7 +1216,7 @@ fn reconcile_section_breaks(
         return out;
     }
 
-    let Some(reloc) = check_relocation_gate(&GateInput {
+    match check_relocation_gate(&GateInput {
         doc,
         old,
         revised,
@@ -1169,14 +1226,23 @@ fn reconcile_section_breaks(
         deleted_breaks: &deleted_breaks,
         inserted_breaks: &inserted_breaks,
         characters: ctx.opts.characters,
-    }) else {
-        // Outside the structural gate: return `out` untouched (byte-identical to base) and flag
-        // partial section coverage via `notHonoured`.
-        *ctx.section_fallbacks = ctx.section_fallbacks.saturating_add(1);
-        return out;
-    };
-
-    apply_gated_relocation(doc, &mut out, origins, &reloc, ctx);
+    }) {
+        GateOutcome::Admit(reloc) => {
+            apply_gated_relocation(doc, &mut out, origins, &reloc, ctx);
+        }
+        GateOutcome::FallbackBase => {
+            // Outside the structural gate: return `out` untouched (byte-identical to base) and
+            // flag partial section coverage via `notHonoured`.
+            *ctx.section_fallbacks = ctx.section_fallbacks.saturating_add(1);
+        }
+        GateOutcome::FallbackPreserveOrig => {
+            // Structurally eligible relocation declined due to pending revisions: restore original
+            // section assignments on matched paragraphs (and clear revised-only breaks on inserted
+            // paragraphs) before flagging `"sections"` in `notHonoured`.
+            restore_orig_sections_on_fallback(&mut out, origins);
+            *ctx.section_fallbacks = ctx.section_fallbacks.saturating_add(1);
+        }
+    }
     out
 }
 
