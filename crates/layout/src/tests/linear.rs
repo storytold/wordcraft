@@ -32,6 +32,24 @@ pub(crate) fn assert_linear_steps<T>(what: &str, n: usize, make: impl Fn(usize) 
     assert!(ratio <= MAX_STEP_RATIO, "{what}: {SCALE}x the input took {ratio:.1}x the steps ({s} → {b}): not linear");
 }
 
+#[test]
+fn reading_highlights_dont_rescan_a_long_paragraph_for_each_match() {
+    let laid = |n: usize| {
+        let mut d = Document::new();
+        let text = "match here\n".repeat(n);
+        d.body = vec![wordcraft_doc::para_block(Paragraph::with_text(&text, CharProps::default()))];
+        let l = lay(&d, &LayoutOptions { view: crate::ViewMode::Web, web_width: 500.0, ..Default::default() });
+        assert_eq!(first_para(&l).unwrap().lines.len(), n + 1, "each match has its own line");
+        (d, l, text)
+    };
+    assert_linear_steps("reading highlight", 48, laid, |(d, l, text)| {
+        for (start, word) in text.match_indices("match") {
+            let rects = l.selection_rects(d, &Pos::body(0, start), &Pos::body(0, start + word.len()), 0);
+            assert_eq!(rects.len(), 1, "one highlight at byte {start}");
+        }
+    });
+}
+
 /// [`assert_linear_steps`] for laying out `doc(n)`.
 fn assert_layout_linear(what: &str, n: usize, doc: impl Fn(usize) -> Document, opts: &LayoutOptions) {
     assert_linear_steps(what, n, doc, |d| drop(std::hint::black_box(lay(d, opts))));
