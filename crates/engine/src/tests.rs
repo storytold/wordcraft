@@ -10713,6 +10713,45 @@ fn html_and_rtf_exports_keep_a_docx_charts_appearance_in_place() {
 }
 
 #[test]
+fn html_and_rtf_exports_keep_a_chart_that_sits_inside_a_group() {
+    use wordcraft_doc::para::{GroupChild, InlineObject};
+
+    let mut chart = s();
+    run(
+        &mut chart,
+        "insert.chart",
+        json!({
+            "type": "column", "title": "Quarterly units", "width": 216, "height": 144, "legend": "none",
+            "data": {"categories": ["A", "B", "C"], "series": [{"name": "Units", "values": [2, 7, 4]}]}
+        }),
+    );
+    let mut source = wordcraft_doc::Document::from_text("Before group\n\nAfter group");
+    let mut object = chart.doc.para_at(&Pos::body(0, 0)).unwrap().objects[0].clone();
+    let InlineObject::Graphic { alt, .. } = &mut object else { panic!("expected a chart") };
+    *alt = "Grouped units chart".into();
+    let group = InlineObject::Group {
+        w: 216.0,
+        h: 144.0,
+        float: Default::default(),
+        ch_w: 216.0,
+        ch_h: 144.0,
+        children: vec![GroupChild { x: 0.0, y: 0.0, obj: object }],
+        canvas: None,
+    };
+    source.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().insert_object(0, group, &Default::default()).unwrap();
+
+    for name in ["group.html", "group.xhtml", "group.rtf"] {
+        let copy = crate::io::save_bytes(name, &source).unwrap();
+        if !name.ends_with(".rtf") {
+            assert!(String::from_utf8_lossy(&copy).contains(r#"alt="Grouped units chart""#), "{name}: the grouped chart is written");
+        }
+        let back = crate::io::open_bytes(name, &copy).unwrap();
+        let has_picture = back.body.iter().filter_map(|b| b.as_para()).any(|p| p.objects.iter().any(|o| matches!(o, InlineObject::Image { .. })));
+        assert!(has_picture, "{name}: the grouped chart comes back as a picture");
+    }
+}
+
+#[test]
 fn redrawing_a_chart_keeps_the_chart_as_read() {
     // A chart read from a file keeps its original (`source`) through drawing it again (when it
     // opens or is resized): saving writes that back while the chart is unchanged.

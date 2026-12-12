@@ -105,12 +105,33 @@ fn with_chart_pictures(doc: &Document) -> Document {
     let mut output = doc.clone();
     let mut media = Document::new();
     media.media = std::mem::take(&mut output.media);
-    let visible_chart = |o: &InlineObject| {
-        matches!(o, InlineObject::Graphic { graphic, w, h, float, .. }
-            if graphic.kind == GraphicKind::Chart && !graphic.items.is_empty() && !float.hidden
-                && w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
-    };
-    output.objects_mut(&visible_chart, &mut |obj| {
+    /// Groups nest at most this deep here (the readers flatten deeper ones), as in `draw_charts`.
+    const DEPTH: usize = 16;
+    fn visible_chart(o: &InlineObject, depth: usize) -> bool {
+        match o {
+            InlineObject::Graphic { graphic, w, h, float, .. } => {
+                graphic.kind == GraphicKind::Chart
+                    && !graphic.items.is_empty()
+                    && !float.hidden
+                    && w.is_finite()
+                    && h.is_finite()
+                    && *w > 0.0
+                    && *h > 0.0
+            }
+            InlineObject::Group { children, .. } if depth < DEPTH => children.iter().any(|c| visible_chart(&c.obj, depth + 1)),
+            _ => false,
+        }
+    }
+    fn picture(obj: &mut InlineObject, doc: &Document, media: &mut Document, depth: usize) {
+        if let InlineObject::Group { children, .. } = obj {
+            if depth < DEPTH {
+                children.iter_mut().for_each(|c| picture(&mut c.obj, doc, media, depth + 1));
+            }
+            return;
+        }
+        if !visible_chart(obj, depth) {
+            return;
+        }
         let InlineObject::Graphic { w, h, alt, float, graphic } = obj else { return };
         let area = wordcraft_geom::Rect::new(0.0, 0.0, *w, *h);
         let items = wordcraft_layout::display::graphic_draws(doc, graphic, area, 1.0);
@@ -129,7 +150,8 @@ fn with_chart_pictures(doc: &Document) -> Document {
                 ole: None,
             };
         }
-    });
+    }
+    output.objects_mut(&|o| visible_chart(o, 0), &mut |obj| picture(obj, doc, &mut media, 0));
     output.media = media.media;
     output
 }
