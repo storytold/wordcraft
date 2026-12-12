@@ -232,6 +232,9 @@ fn preview_and_finish_apply_numeric_pictures_to_numeric_merge_fields() {
         r"MERGEFIELD Cost \#0.00'\*tag'\*Upper",
         r"MERGEFIELD Cost \#0.00\\*tag\*Upper",
         r#"MERGEFIELD Cost \#"0.00'\\*Upper'""#,
+        r"MERGEFIELD Cost \#0.00net\\*Upper",
+        r"MERGEFIELD Cost \#0.00net\\*Upper \* Lower",
+        r"MERGEFIELD Cost \#0.00net\\\*Upper",
         r"MERGEFIELD Cost \# \* MERGEFORMAT",
         r#"MERGEFIELD Cost \* "literal \# 0.00""#,
         r#"MERGEFIELD Label \# "0.00""#,
@@ -240,7 +243,10 @@ fn preview_and_finish_apply_numeric_pictures_to_numeric_merge_fields() {
         s.run("insert.field", &json!({"instr": instr, "result": "stale"})).unwrap();
         s.run("text.insert", &json!({"text": "|"})).unwrap();
     }
-    let expected = r"12.346|12.35|12.347|12.35 NET|12.35|12.35NET|12.35net|12.35\*TAG|12.35\\*TAG|12.35\*Upper|12.346|12.346|Item-7||";
+    let expected = concat!(
+        r"12.346|12.35|12.347|12.35 NET|12.35|12.35NET|12.35net|12.35\*TAG|12.35\\*TAG|12.35\*Upper|",
+        r"12.35net\\*Upper|12.35net\\*upper|12.35NET\\|12.346|12.346|Item-7||",
+    );
     s.run("mailings.preview", &json!({"value": true})).unwrap();
     assert_eq!(s.doc.plain_text(StoryRef::Body), expected);
     s.run("mailings.finish", &json!({})).unwrap();
