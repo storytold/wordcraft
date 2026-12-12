@@ -3929,6 +3929,10 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 Some(format) => match decode_alternate_image_step(format, bytes, acc.limits.part_bytes, &mut decode_bytes, true) {
                     Ok(AlternateStep::Done(AlternateAssessment::Usable)) => true,
                     Ok(AlternateStep::Done(AlternateAssessment::Unusable)) => false,
+                    Ok(AlternateStep::WebpProbeFailed(error)) => {
+                        acc.note(format!("MEDIA-MAGIC: WebP allocation probe failed for {} ({error})", e.name));
+                        false
+                    }
                     Ok(AlternateStep::Done(AlternateAssessment::Unassessed)) => {
                         acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed by the validator", format.name(), e.name));
                         false
@@ -3962,11 +3966,18 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                         acc.note(format!("MEDIA-MAGIC: pixels in {} were not assessed because the codec declined the layout ({error})", e.name));
                         false
                     }
-                    Err(_) => {
-                        // An adapter can report a refusal as plain malformed data. Name the layouts
-                        // that the header alone shows the codec declines by construction.
+                    Err(error) => {
+                        // The WebP adapter flattens both frame checks and decoder failures into
+                        // malformed data. A VP8 tag alone cannot tell us which failed (#8187).
                         if let Some(reason) = media_boundary::declined_layout(format, media_boundary::coded_image(format, bytes)) {
-                            acc.note(format!("MEDIA-MAGIC: pixels in {} were not assessed because the codec declined the layout ({reason})", e.name));
+                            if format == Format::WebP && !media_boundary::webp_decoder_refused(&error) {
+                                acc.note(format!("MEDIA-MAGIC: WebP frame processing failed for {} ({error})", e.name));
+                            } else {
+                                acc.note(format!(
+                                    "MEDIA-MAGIC: pixels in {} were not assessed because the codec declined the layout ({reason})",
+                                    e.name
+                                ));
+                            }
                         }
                         false
                     }
@@ -4109,6 +4120,7 @@ struct DeferredTiff<'a> {
 
 enum AlternateStep<'a> {
     Done(AlternateAssessment),
+    WebpProbeFailed(CodecError),
     DeferredTiff(DeferredTiff<'a>),
 }
 
@@ -4117,6 +4129,7 @@ enum AlternateStep<'a> {
 fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining: &mut u64) -> Result<AlternateAssessment, CodecError> {
     match decode_alternate_image_step(format, bytes, per_part, remaining, false)? {
         AlternateStep::Done(assessment) => Ok(assessment),
+        AlternateStep::WebpProbeFailed(error) => Err(error),
         AlternateStep::DeferredTiff(_) => Ok(AlternateAssessment::Unassessed),
     }
 }
@@ -4203,7 +4216,12 @@ fn decode_alternate_image_step<'a>(
         }
         Format::Gif | Format::WebP => {
             // This walks container bounds without asking a decoder to allocate metadata.
-            let (width, height) = codecs::probe_allocation_size(bytes)?;
+            let (width, height) = match codecs::probe_allocation_size(bytes) {
+                Ok(size) => size,
+                Err(error @ CodecError::LimitExceeded(_)) => return Err(error),
+                Err(error) if format == Format::WebP => return Ok(AlternateStep::WebpProbeFailed(error)),
+                Err(error) => return Err(error),
+            };
             (width, height, 0)
         }
         Format::Bmp => {
@@ -6373,6 +6391,15 @@ mod budget_tests {
         assert!(!named(frame(3, 1)) && !named(frame(0, 1)));
     }
 
+    fn assert_webp_failure(bytes: &[u8], stage: &str) {
+        let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
+        assert_eq!(report.verdict, Verdict::Fail);
+        let findings: Vec<_> = report.findings.iter().map(|f| (f.rule, f.severity)).collect();
+        assert_eq!(findings, [("MEDIA-MAGIC", Severity::Error)]);
+        assert!(report.coverage_notes.iter().any(|note| note.contains(stage)), "{:?}", report.coverage_notes);
+        assert!(!report.coverage_notes.iter().any(|note| note.contains("codec declined")));
+    }
+
     #[test]
     fn media_magic_names_header_declined_layouts_the_adapter_flattens() {
         let grade = |bytes: &[u8]| {
@@ -6404,8 +6431,20 @@ mod budget_tests {
         let vp8x = |flags: u8| [b"VP8X".as_slice(), &10u32.to_le_bytes(), &[flags, 0, 0, 0, 0, 0, 0, 0xff, 1, 0]].concat();
         let (still, vp8x) = (vp8x(0), vp8x(2));
         let anim = [b"ANIM".as_slice(), &6u32.to_le_bytes(), &[0; 6]].concat();
-        assert_eq!(grade(&riff(&[&still, frame])), declined(1));
-        assert_eq!(grade(&riff(&[&vp8x, &anim, &anmf(frame)])), declined(1));
+        // The extended forms reach a decoder read error before it can reject the
+        // interframe. Only the plain VP8 case above reports an unsupported feature.
+        assert_webp_failure(&riff(&[&still, frame]), "IO Error");
+        assert_webp_failure(&riff(&[&vp8x, &anim, &anmf(frame)]), "IO Error");
+        // After ALPH, the same payload can fail either the outer allocation probe (VP8)
+        // or the adapter's frame-header consistency check (VP8L). Its odd first byte
+        // alone cannot establish that the pixel decoder refused an interframe (#8187).
+        for (tag, stage) in [(b"VP8 ", "allocation probe"), (b"VP8L", "frame header")] {
+            let alpha = b"ALPH\x02\0\0\0\0\0";
+            let picture = b"\x0a\0\0\0\x2f\0\0\0\0\0\0\0\0\0";
+            let bytes = riff(&[&vp8x, &anim, &anmf(&[alpha.as_slice(), tag, picture].concat())]);
+            assert_eq!(codecs::probe_allocation_size(&bytes).is_ok(), tag == b"VP8L");
+            assert_webp_failure(&bytes, stage);
+        }
         // The first frame of an animation is the one assessed: a later interframe is neither claimed
         // nor denied by the note, and the verdict is the first frame's.
         assert_eq!(grade(&riff(&[&vp8x, &anim, &anmf(key), &anmf(frame)])), (Verdict::Pass, vec![("MEDIA-MAGIC", Severity::Warning)], 0));
