@@ -540,9 +540,9 @@ pub(super) fn wants_space(s: &Session, first: Option<char>) -> bool {
     !inside_word
 }
 
-/// Is the character at byte `i` one a reader doesn't see: a field's start or end marker?
-fn is_field_marker(p: &Paragraph, i: usize) -> bool {
-    p.object_at(i).is_some_and(|o| matches!(o, InlineObject::FieldStart { .. } | InlineObject::FieldEnd))
+/// Is object `k` of `p` one a reader doesn't see: a field's start or end marker?
+fn is_field_marker(p: &Paragraph, k: usize) -> bool {
+    p.objects.get(k).is_some_and(|o| matches!(o, InlineObject::FieldStart { .. } | InlineObject::FieldEnd))
 }
 
 /// Up to `n` characters of `p` before byte `off`, nearest first, without tracked deletions
@@ -552,11 +552,17 @@ fn shown_before(p: &Paragraph, deleted: &[std::ops::Range<usize>], off: usize, n
     let mut out = Vec::with_capacity(n);
     let Some(head) = p.text.get(..off) else { return out };
     let mut j = deleted.partition_point(|r| r.start < off);
+    // The index of the next object back, walked with the characters: one count, not one per marker.
+    let mut k = head.chars().filter(|c| *c == OBJ).count();
     for (i, c) in head.char_indices().rev() {
         while j > 0 && deleted[j - 1].start > i {
             j -= 1;
         }
-        if (j > 0 && deleted[j - 1].end > i) || (c == OBJ && is_field_marker(p, i)) {
+        let marker = c == OBJ && {
+            k -= 1;
+            is_field_marker(p, k)
+        };
+        if (j > 0 && deleted[j - 1].end > i) || marker {
             continue;
         }
         out.push(c);
@@ -573,6 +579,8 @@ fn shown_after(p: &Paragraph, deleted: &[std::ops::Range<usize>], off: usize, li
     let mut out = Vec::with_capacity(n);
     let Some(tail) = p.text.get(off..) else { return out };
     let mut k = deleted.partition_point(|r| r.end <= off);
+    // The index of the next object, walked with the characters (see `shown_before`).
+    let mut obj = p.text[..off].chars().filter(|c| *c == OBJ).count();
     for (d, c) in tail.char_indices() {
         let i = off + d;
         if i >= limit {
@@ -581,7 +589,11 @@ fn shown_after(p: &Paragraph, deleted: &[std::ops::Range<usize>], off: usize, li
         while k < deleted.len() && deleted[k].end <= i {
             k += 1;
         }
-        if (k < deleted.len() && deleted[k].start <= i) || (c == OBJ && is_field_marker(p, i)) {
+        let marker = c == OBJ && {
+            obj += 1;
+            is_field_marker(p, obj - 1)
+        };
+        if (k < deleted.len() && deleted[k].start <= i) || marker {
             continue;
         }
         out.push(c);
@@ -592,10 +604,12 @@ fn shown_after(p: &Paragraph, deleted: &[std::ops::Range<usize>], off: usize, li
     out
 }
 
-/// The first character of the text a fragment starts with.
+/// The first character a reader sees of the text a fragment starts with: tracked deletions and
+/// field markers are skipped, so deleted text in front doesn't hide the first word, and a visible
+/// leading space still means no space is added.
 pub(super) fn first_char(frag: &Fragment) -> Option<char> {
     match frag.blocks.first() {
-        Some(Block::Para(p)) => p.text.chars().next(),
+        Some(Block::Para(p)) => shown_after(p, &p.deleted_ranges(), 0, usize::MAX, 1).first().copied(),
         _ => None,
     }
 }

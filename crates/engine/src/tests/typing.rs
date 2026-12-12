@@ -5411,6 +5411,22 @@ fn a_tracked_deleted_period_gets_no_space_and_the_option_turns_it_off() {
 }
 
 #[test]
+fn a_pasted_fragment_is_judged_by_its_first_visible_character() {
+    // Copied text that starts with a tracked deletion (`1`) reads from `two`: it gets the space.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "1two End."}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 1}}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 4}}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "two End. two");
+}
+
+#[test]
 fn replacing_a_selected_word_with_a_word_adds_no_space() {
     // Review of #6931: `com` selected in `www.example.com`, paste `org`: no space after the period.
     let mut s = s();
