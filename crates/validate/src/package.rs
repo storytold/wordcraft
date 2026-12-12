@@ -1084,13 +1084,23 @@ fn check_concatenated_archives(bytes: &[u8], readable: bool, acc: &mut Acc) {
     let mut sig_starts = SigStarts::new(bytes);
     let mut walks = FooterWalks::new(acc.limits.entries);
     for (footer, byte) in bytes.iter().enumerate() {
-        if footer < blocked_end || *byte != b'P' || u32_at(bytes, footer) != Some(0x0605_4B50) {
+        if *byte != b'P' || u32_at(bytes, footer) != Some(0x0605_4B50) {
             continue;
         }
         let Some(comment) = u16_at(bytes, footer + 20) else {
             continue;
         };
         let boundary = footer + 22 + usize::from(comment);
+        // A footer starting inside an earlier footer's unresolved comment span can never
+        // certify a split. When its own declared comment ends within that span it can neither
+        // certify nor extend the span, so it is skipped outright; when its comment reaches
+        // past the span it is still walked below, so a non-Rejected outcome transitively
+        // extends the blocked span across its own comment — an overlapped outer footer is
+        // never silently dropped from the blocking it is owed.
+        let blocked = footer < blocked_end;
+        if blocked && boundary <= blocked_end {
+            continue;
+        }
         // A trailing archive normally starts with a local header; a supported stub prefix puts other bytes first,
         // so a later footer-like record that ends the input keeps the boundary in play, as for the first archive.
         let header_follows = u32_at(bytes, boundary) == Some(0x0403_4B50);
@@ -1133,6 +1143,9 @@ fn check_concatenated_archives(bytes: &[u8], readable: bool, acc: &mut Acc) {
             }
             Footer::Rejected => None,
         };
+        if blocked {
+            continue;
+        }
         if !header_follows && !stub_candidate {
             continue;
         }

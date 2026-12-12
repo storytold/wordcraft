@@ -1144,3 +1144,113 @@ fn an_embedded_pair_in_a_stored_part_is_not_certified_at_the_inner_boundary() {
     assert!(noted(&report), "{report:?}");
     assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
 }
+
+/// A 101-byte one-member stored archive (`x` -> `y`) whose local header sits
+/// at `at` in the enclosing file, so its directory declares offsets measured
+/// from the start of that file; its EOCD declares `comment`. With
+/// `clear_local_sig`, the local header signature is zeroed before the
+/// archive is written, so the record's directory does not verify and the
+/// footer walk rejects it.
+fn embedded_member_archive(at: usize, comment: u16, clear_local_sig: bool) -> Vec<u8> {
+    let crc = raw_zip::crc32(b"y");
+    let mut blob = Vec::new();
+    blob.extend(0x04034b50u32.to_le_bytes());
+    for value in [20u16, 0, 0, 0, 0] {
+        blob.extend(value.to_le_bytes());
+    }
+    blob.extend(crc.to_le_bytes());
+    blob.extend(1u32.to_le_bytes());
+    blob.extend(1u32.to_le_bytes());
+    blob.extend(1u16.to_le_bytes());
+    blob.extend(0u16.to_le_bytes());
+    blob.push(b'x');
+    blob.push(b'y');
+    blob.extend(0x02014b50u32.to_le_bytes());
+    for value in [20u16, 20, 0, 0, 0, 0] {
+        blob.extend(value.to_le_bytes());
+    }
+    blob.extend(crc.to_le_bytes());
+    blob.extend(1u32.to_le_bytes());
+    blob.extend(1u32.to_le_bytes());
+    for value in [1u16, 0, 0, 0, 0] {
+        blob.extend(value.to_le_bytes());
+    }
+    blob.extend(0u32.to_le_bytes());
+    blob.extend((at as u32).to_le_bytes());
+    blob.push(b'x');
+    blob.extend(0x06054b50u32.to_le_bytes());
+    blob.extend([0u8; 4]);
+    blob.extend(1u16.to_le_bytes());
+    blob.extend(1u16.to_le_bytes());
+    blob.extend(47u32.to_le_bytes());
+    blob.extend(((at + 32) as u32).to_le_bytes());
+    blob.extend(comment.to_le_bytes());
+    assert_eq!(blob.len(), 101);
+    if clear_local_sig {
+        blob[0] = 0;
+    }
+    blob
+}
+
+/// Blocking is transitive across overlapping comments: an embedded record
+/// whose declared comment straddles the host's real outer footer leaves that
+/// footer inside the blocked span, but the outer footer must still be
+/// walked so its own EOCD-bearing comment — holding two complete archives —
+/// extends the span to the end of the file. Skipping the outer footer
+/// outright would let the pair inside its comment certify the single host
+/// as a concatenation.
+#[test]
+fn an_overlapped_outer_footer_still_blocks_its_own_comment() {
+    let blob_name = "word/embeddings/blob.bin";
+    let mut probe_doc = Doc::minimal();
+    probe_doc.set("[Content_Types].xml", content_types_xml(&[("bin", "application/octet-stream")], &[]));
+    // The blob entry's data offset in the host: every earlier entry's local
+    // header and body, then the blob entry's own local header.
+    let mut data_at = 30 + blob_name.len();
+    for (name, body) in &probe_doc.entries {
+        data_at += 30 + name.len() + body.len();
+    }
+    let footer_0 = data_at + 79;
+    let host = |comment_0: u16, cleared: bool| {
+        let mut blob = embedded_member_archive(data_at, comment_0, cleared);
+        blob.extend(vec![0u8; 8_000]);
+        let mut doc = Doc::minimal();
+        doc.set("[Content_Types].xml", content_types_xml(&[("bin", "application/octet-stream")], &[]));
+        doc.set(blob_name, blob);
+        shaped(doc, Shape::default())
+    };
+    let base = host(0, false);
+    let base_report = validate_bytes(&base);
+    assert_eq!(base_report.verdict, Verdict::Pass, "{base_report:?}");
+    let footer_x = base.len() - 22;
+    let comment_start_x = base.len();
+
+    // The host's own declared comment: a first archive written with offsets
+    // absolute to the host (a stub build minus its stub), padded so the
+    // embedded record falls outside the first slice's EOCD finder window,
+    // followed by a plain second archive.
+    let mut first_doc = Doc::minimal();
+    first_doc.set("[Content_Types].xml", content_types_xml(&[("bin", "application/octet-stream")], &[]));
+    first_doc.set("word/embeddings/pad.bin", vec![b'p'; 56_000]);
+    let stubbed = shaped(first_doc, Shape { stub: comment_start_x, ..Shape::default() });
+    let first = stubbed[comment_start_x..].to_vec();
+    let second = Doc::minimal().build();
+    let outer_comment = [first.as_slice(), second.as_slice()].concat();
+    assert!(outer_comment.len() <= usize::from(u16::MAX), "outer comment fits u16: {}", outer_comment.len());
+    let boundary_first = comment_start_x + first.len();
+    assert!(boundary_first - 22 - 0xFFFF > footer_0 + 22, "embedded record outside the first slice's finder window");
+
+    for straddle in [1usize, 10, 21, 22] {
+        let comment_0 = u16::try_from(footer_x + straddle - (footer_0 + 22)).unwrap();
+        // Control: with the embedded record's local signature cleared, its
+        // footer is rejected, the outer footer is visited directly, and the
+        // boundary is likewise unresolved.
+        for cleared in [true, false] {
+            let whole = with_comment(host(comment_0, cleared), &outer_comment);
+            let report = validate_bytes(&whole);
+            assert!(!concatenated(&report), "straddle {straddle}, cleared {cleared}: {report:?}");
+            assert!(noted(&report), "straddle {straddle}, cleared {cleared}: {report:?}");
+            assert_eq!(report.verdict, Verdict::Incomplete, "straddle {straddle}, cleared {cleared}: {report:?}");
+        }
+    }
+}
