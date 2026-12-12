@@ -517,7 +517,7 @@ fn face_runs<'a>(
     let df_face_for = |df: &std::sync::Arc<wordcraft_fonts::FontFace>, covered: &[char]| {
         if bold {
             let styled = db.face(&df.family, "Bold");
-            if styled.family.eq_ignore_ascii_case(&df.family) && covered.iter().all(|c| styled.covers(*c)) {
+            if styled.can_style_fallback(df, covered) {
                 return FaceRef::of(&styled);
             }
         }
