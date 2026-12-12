@@ -982,6 +982,35 @@ fn item7_evidence_stamps_and_compat_scope_and_wording() {
     );
     let ct_no_settings = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/header1.xml", common::CT_HEADER)]);
 
+    // Positive control for the unlinked cases below: with a header relationship the
+    // header part is reachable and carries a story role, so the same 20,001-entry
+    // package with readable settings at 20,000 fires BOOKMARK-COUNT with On only
+    // (16,381 paired bookmarks exceed the On limit) — the distinction a regression
+    // treating readable On as Off at the entry cap would erase.
+    let doc_rels_with_settings_and_header = common::rels_xml(&format!(
+        r#"<Relationship Id="rS" Type="{R_NS}/settings" Target="settings.xml"/><Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"/>"#
+    ));
+    for (label, settings, fires) in [("on", settings_on.clone(), true), ("off", settings_off.clone(), false)] {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct_with_settings.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels_with_settings_and_header.clone()),
+            ("word/header1.xml".to_string(), bm_hdr.clone()),
+        ];
+        push_bin_fillers(&mut entries, ENTRY_LIMIT - 6);
+        entries.push(("word/settings.xml".to_string(), settings));
+        entries.push(("pad/trailing.bin".to_string(), Vec::new()));
+        let r = validate_bytes(&stored_zip(&entries));
+        assert_eq!(
+            r.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"),
+            fires,
+            "reachable header with {label} settings at 20,000: {:?}",
+            r.findings
+        );
+        assert!(!r.coverage_notes.iter().any(|n| n.contains("compatibility limits")), "{label}: {:?}", r.coverage_notes);
+    }
+
     // 20,001 entries with readable Off settings at 20,000: NO BOOKMARK-COUNT and NO compat note.
     {
         let mut entries = vec![
@@ -1399,6 +1428,48 @@ fn settings_default_has_the_same_discovery_coverage_as_an_override() {
             assert!(
                 !report.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"),
                 "unreachable header must not be bookmark-counted (enabled={enabled}, position={position}): {report:?}"
+            );
+            assert_eq!(
+                report.coverage_notes.iter().any(|note| note.contains("settings part discovery was incomplete")),
+                position > ENTRY_LIMIT,
+                "{position}: {report:?}"
+            );
+        }
+    }
+
+    // Positive control: the same positions with settings and header relationships,
+    // so both parts carry story roles (the settings part content type still comes
+    // from the extension Default — the subject of this test). BOOKMARK-COUNT now
+    // fires exactly when the settings part is discovered and On — a regression
+    // treating readable On as Off at the entry cap would pass the unlinked loop above.
+    for position in [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
+        for enabled in [true, false] {
+            let mut entries = vec![
+                (
+                    "[Content_Types].xml".into(),
+                    common::content_types_xml(
+                        &[("bin", "application/octet-stream"), ("settings", common::CT_SETTINGS)],
+                        &[("/word/header.xml", common::CT_HEADER)],
+                    ),
+                ),
+                ("_rels/.rels".into(), common::package_rels_xml()),
+                ("word/document.xml".into(), common::document_xml("<w:p/>")),
+                (
+                    "word/_rels/document.xml.rels".into(),
+                    common::rels_xml(&format!(
+                        r#"<Relationship Id="rS" Type="{R_NS}/settings" Target="compat.settings"/><Relationship Id="rH" Type="{R_NS}/header" Target="header.xml"/>"#
+                    )),
+                ),
+                ("word/header.xml".into(), bookmarks.as_bytes().to_vec()),
+            ];
+            push_bin_fillers(&mut entries, ENTRY_LIMIT - 5);
+            let flag = if enabled { "<w:uiCompat97to2003/>" } else { "" };
+            entries.insert(position - 1, ("word/compat.settings".into(), format!("<w:settings {NS}>{flag}</w:settings>").into_bytes()));
+            let report = validate_bytes(&stored_zip(&entries));
+            assert_eq!(
+                report.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"),
+                enabled && position <= ENTRY_LIMIT,
+                "reachable header (enabled={enabled}, position={position}): {report:?}"
             );
             assert_eq!(
                 report.coverage_notes.iter().any(|note| note.contains("settings part discovery was incomplete")),
@@ -2117,6 +2188,42 @@ fn cr8303_item6_simultaneous_body_and_raw_loss_tests_settings_duplicates_indepen
         r_on.coverage_notes.iter().any(|n| n.contains("story reachability for word/header1.xml is unknown")),
         "the story-reachability coverage note must name the unreachable header: {:?}",
         r_on.coverage_notes
+    );
+
+    // 2b. Positive control for case 2: with a header relationship the header part is
+    // reachable, so the same competing-duplicate package with established On settings
+    // DOES fire BOOKMARK-COUNT and the story-reachability note disappears.
+    let doc_rels_with_header = common::rels_xml(&format!(
+        r#"<Relationship Id="rS" Type="{R_NS}/settings" Target="settings.xml"/><Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"/>"#
+    ));
+    let settings_on_bytes = format!(r#"<?xml version="1.0"?><w:settings {NS}><w:uiCompat97to2003/></w:settings>"#).into_bytes();
+    let mut linked_on_retained = vec![
+        ("[Content_Types].xml".to_string(), ct.clone()),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), doc_rels_with_header),
+        ("word/settings.xml".to_string(), settings_off.clone()),
+        ("word/header1.xml".to_string(), bm_hdr.clone()),
+    ];
+    let linked_filler_count = ENTRY_LIMIT + 1 - linked_on_retained.len();
+    push_bin_fillers(&mut linked_on_retained, linked_filler_count);
+    linked_on_retained.push(("word/settingx.xml".to_string(), settings_on_bytes));
+    let bytes_linked = common::replace_all(&stored_zip(&linked_on_retained), b"word/settingx.xml", b"word/settings.xml");
+    let r_linked = validate_bytes(&bytes_linked);
+    assert!(
+        r_linked.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"),
+        "reachable header with established On settings must be bookmark-counted: {:?}",
+        r_linked.findings
+    );
+    assert!(
+        !r_linked.coverage_notes.iter().any(|n| n.contains("story reachability for word/header1.xml is unknown")),
+        "reachable header must not emit the story-reachability note: {:?}",
+        r_linked.coverage_notes
+    );
+    assert!(
+        !r_linked.coverage_notes.iter().any(|n| n.contains("compatibility limits")),
+        "established On settings must not emit the compat note: {:?}",
+        r_linked.coverage_notes
     );
 
     // 3. Mixed loss with ONLY an unrelated padding duplicate preserves established Off.
