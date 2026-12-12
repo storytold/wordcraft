@@ -71,7 +71,7 @@ fn case3_unresolvable_entity_bindings_keep_the_unresolved_wrapper_treatment() {
         );
         validate_bytes(&doc.build())
     };
-    let cases: [(&str, &str); 5] = [
+    let cases: [(&str, &str); 6] = [
         // External general entity: no internal replacement text exists to establish the binding.
         (r#"<!DOCTYPE w:document [<!ENTITY ext SYSTEM "urn:external">]>"#, "&ext;"),
         // Recursive entity: the replacement is the reference itself, never plain text.
@@ -81,6 +81,11 @@ fn case3_unresolvable_entity_bindings_keep_the_unresolved_wrapper_treatment() {
         // A parameter-entity declaration leaves the subset unresolved, so even a plain general
         // entity declared beside it does not establish the binding.
         (r#"<!DOCTYPE w:document [<!ENTITY % pe "x"><!ENTITY other "urn:other">]>"#, "&other;"),
+        // The same poison declared AFTER the usable entity: `other` is recorded in the
+        // retained declaration map in this order, so this case pins that an incomplete
+        // subset's retained declarations stay unusable -- the completeness gate, not
+        // the accident of declaration order, is what withholds the binding.
+        (r#"<!DOCTYPE w:document [<!ENTITY other "urn:other"><!ENTITY % pe "x">]>"#, "&other;"),
         // Undeclared entity: nothing to expand.
         (r#"<!DOCTYPE w:document [<!ENTITY other "urn:other">]>"#, "&missing;"),
     ];
