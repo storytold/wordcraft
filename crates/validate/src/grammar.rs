@@ -235,9 +235,24 @@ fn render_path(ancestors: &[WalkFrame], leaf: &str) -> String {
     render_segments(ancestors.iter().map(|f| f.segment.as_str()).chain(std::iter::once(leaf)), MAX_RENDERED_PATH_LEN)
 }
 
-/// Render an occurrence path from `ancestors`, an open `parent`, and `leaf`.
-fn render_path_with_parent(ancestors: &[WalkFrame], parent: &str, leaf: &str) -> String {
-    render_segments(ancestors.iter().map(|f| f.segment.as_str()).chain([parent, leaf]), MAX_RENDERED_PATH_LEN)
+/// Render an occurrence path from `ancestors`, an open `parent`, the
+/// `mc:ProcessContent` wrapper segments between that parent and the
+/// element, and `leaf`. The wrapper segments keep the path pointing at
+/// the physical occurrence, as [`render_path`] does when it walks the
+/// full frame stack: without them, a child counted through an unwrapped
+/// wrapper would render with the ordinal it has inside the wrapper
+/// under the effective parent's segment, identifying a different
+/// (earlier, direct) sibling.
+fn render_path_with_parent(ancestors: &[WalkFrame], parent: &str, wrappers: &[String], leaf: &str) -> String {
+    render_segments(
+        ancestors
+            .iter()
+            .map(|f| f.segment.as_str())
+            .chain(std::iter::once(parent))
+            .chain(wrappers.iter().map(String::as_str))
+            .chain(std::iter::once(leaf)),
+        MAX_RENDERED_PATH_LEN,
+    )
 }
 
 /// Grammar state for one open element.
@@ -1138,7 +1153,7 @@ impl GrammarWalk {
     fn enter_element(&mut self, ev: &ElementEvent<'_>, part: &str, segment: &str, acc: &mut Acc) -> Entered {
         observation_contract! {
             rules: "-";
-            collections: "field.fallback_noted*1,field.ignorable_ns*1,field.mce_ignorable*1,field.mce_process*1,field.mce_process_unresolved_locals*1,field.frames*9,field.process*1,field.process_unresolved_locals*1,type.Vec*6";
+            collections: "field.fallback_noted*1,field.ignorable_ns*1,field.mce_ignorable*1,field.mce_process*1,field.mce_process_unresolved_locals*1,field.frames*9,field.process*1,field.process_unresolved_locals*1,type.Vec*7";
             scope: "streaming grammar evaluation for one XML start/empty event";
             loss: "DTD internal subset (taint forces lower-bound ordinals and ATTLIST suppresses all grammar checks), suppressed mc:AlternateContent subtrees, unresolved namespaces, undeliverable w:val values, unresolved-prefix val attributes, or >32 unmodelled child names";
             fallback: "records distinct isolated informational grammar notes for DTD taint, undeliverable values, unresolved attribute identity, and an mc:ProcessContent element whose effective parent could not be resolved, propagates parent lower-bound uncertainty for DTD taint, mc:AlternateContent, and unresolved-namespace children, enforces finite limits for explicitly declared cross-namespace child slots while leaving child subtrees out of scope, never calls set_incomplete(), emits Warning only";
@@ -1255,6 +1270,7 @@ impl GrammarWalk {
         let eff = self.frames.iter().rposition(|f| !f.wrapper);
         if let Some(eff_idx) = eff {
             let (ancestors, rest) = self.frames.split_at_mut(eff_idx);
+            let wrapper_segments: Vec<String> = rest[1..].iter().map(|f| f.segment.clone()).collect();
             let parent = &mut rest[0];
             let parent_segment = parent.segment.as_str();
             if let Some(pg) = &mut parent.grammar {
@@ -1287,7 +1303,7 @@ impl GrammarWalk {
                         && let Some(display) = prefixed_name(ev.ns, ev.local)
                         && ((self.scope.allows(prefix) && is_modelled(&display)) || pg.is_known_child(&display))
                     {
-                        judge_child(pg, &display, part, || render_path_with_parent(ancestors, parent_segment, segment), acc);
+                        judge_child(pg, &display, part, || render_path_with_parent(ancestors, parent_segment, &wrapper_segments, segment), acc);
                     }
                 }
             }
