@@ -28,4 +28,8 @@ pub struct Services {
     pub templates_dir: Option<std::path::PathBuf>,
     /// Files the system asked the app to open, and files dropped on a window, read once per frame.
     pub intake: Option<craft::platform::open::FileIntake>,
+    /// Desktop: the file picker for files to attach to an AI Assistant message (any kind, several
+    /// at once); the files picked, none when cancelled. `None` leaves Attach files out of the
+    /// assistant's + menu.
+    pub pick_attachments: Option<Box<dyn Fn() -> Vec<std::path::PathBuf>>>,
 }

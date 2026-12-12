@@ -158,6 +158,8 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
     let ends = [
         // The strip lays these out start to end, so Share, the old strip's outermost button, comes last. Comments and
         // Editing are plain (ghost) buttons, as in v0.18.1; Share is a filled accent button.
+        // The AI Assistant pane, in reach whatever the ribbon shows ([`crate::assistant`]).
+        StripEnd::command(tl!("AI Assistant").to_string(), IconSpec::svg(IconId::new("sparkle")), CommandRef::new("ui.assistant")),
         StripEnd::command(tl!("Comments").to_string(), IconSpec::svg(IconId::new("comment")), CommandRef::new("view.commentsPane")),
         StripEnd::menu(editing_label.to_string(), IconSpec::svg(IconId::new("wordcraft.pencil")), &modes),
         StripEnd::command(

@@ -829,8 +829,10 @@ impl WordApp {
         if self.modal_open() {
             return;
         }
+        // Files dropped on the open AI Assistant pane are attached to its next message instead.
+        let files = crate::assistant::take_drops(self, files.to_vec());
         let mut placed_picture = false;
-        for file in files {
+        for file in &files {
             if self.open_dropped_file(file, &mut placed_picture).is_ok() {
                 self.ui.backstage = false;
             }
