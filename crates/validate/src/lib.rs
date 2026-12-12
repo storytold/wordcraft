@@ -1077,11 +1077,13 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             if scanned.malformed.is_some() {
                 *note_incomplete_parts.entry(l.clone()).or_default() |= scan::NOTE_ALL;
             }
-            // Only a settings part scanned to its end decides the flag: a scan
-            // stopped by a malformation or a reader limit may not have reached
-            // `w:uiCompat97to2003`, so its absence proves nothing.
+            // A scan stopped early (malformation or reader limit) cannot prove
+            // `w:uiCompat97to2003` is absent, so the mode is unknown. A flag
+            // already seen before a reader-limit stop still decides On, since
+            // later content cannot clear it; On wins over unknown. A malformed
+            // part never decides the mode.
             compat_unknown |= !scanned.syntax_complete;
-            compat_on |= scanned.syntax_complete && scanned.compat_97_2003;
+            compat_on |= scanned.malformed.is_none() && scanned.compat_97_2003;
         }
         if let Some(err) = &scanned.malformed {
             report_malformed(pkg, &e.name, err, acc);
@@ -8333,27 +8335,40 @@ mod budget_tests {
 
     /// A settings part whose scan the declaration limit stopped before `w:uiCompat97to2003` leaves
     /// the compatibility mode undecided: the 97-2003 count limits are reported as skipped, not as
-    /// checked against the default mode, while a fully scanned settings part still decides it.
+    /// checked against the default mode. A fully scanned settings part decides it, and so does a
+    /// flag read before the stop (later content cannot clear it): the mode is On, the skipped note
+    /// is absent, and the 97-2003 move-range limit is enforced.
     #[test]
-    fn settings_stopped_by_namespace_declaration_limit_leaves_compat_unknown() {
+    fn settings_stopped_by_namespace_declaration_limit_compat_mode() {
         let compat_note = |report: &Report| report.coverage_notes.iter().any(|n| n.contains("Word 97-2003 compatibility limits"));
-        let run = |settings: String| {
+        let run = |settings: String, body: String| {
             validate_bytes(&tiny_zip(&[
                 (
                     "[Content_Types].xml",
                     content_types_with_override("word/settings.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"),
                 ),
                 ("_rels/.rels", package_rels()),
-                ("word/document.xml", document()),
+                (
+                    "word/document.xml",
+                    format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p>{body}</w:p></w:body></w:document>"#).into_bytes(),
+                ),
                 ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="rS" Type="{NS_R}/settings" Target="settings.xml"/>"#))),
                 ("word/settings.xml", settings.into_bytes()),
             ]))
         };
         let decls: String = (0..300).map(|i| format!(r#" xmlns:p{i}="urn:x:{i}""#)).collect();
-        let stopped = run(format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"><w:x{decls}/><w:uiCompat97to2003/></w:settings>"#));
+        let stopped =
+            run(format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"><w:x{decls}/><w:uiCompat97to2003/></w:settings>"#), String::new());
         assert!(compat_note(&stopped), "a stopped settings scan must not decide the compatibility mode: {:?}", stopped.coverage_notes);
-        let complete = run(format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"><w:x/><w:uiCompat97to2003/></w:settings>"#));
+        let complete = run(format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"><w:x/><w:uiCompat97to2003/></w:settings>"#), String::new());
         assert!(!compat_note(&complete), "a fully scanned settings part decides the mode: {:?}", complete.coverage_notes);
+        // The flag precedes the stop: the mode is On, and a document over the 97-2003 move-range
+        // limit (32,751) is reported.
+        let moves: String =
+            (0..32_752).map(|i| format!(r#"<w:moveFromRangeStart w:id="{i}" w:name="f{i}"/><w:moveFromRangeEnd w:id="{i}"/>"#)).collect();
+        let flagged = run(format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"><w:uiCompat97to2003/><w:x{decls}/></w:settings>"#), moves);
+        assert!(!compat_note(&flagged), "a flag read before the stop decides the mode: {:?}", flagged.coverage_notes);
+        assert!(flagged.findings.iter().any(|f| f.rule == "MOVE-RANGE-COUNT"), "findings: {:?}", flagged.findings);
     }
 
     /// §3 canary (b): a malformed part whose scanned prefix leaves a `fldChar begin` unclosed marks
