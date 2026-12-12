@@ -3899,10 +3899,13 @@ fn plausible_unassessed_header(format: Format, data: &[u8]) -> bool {
     }
 }
 
+/// How far into a Netpbm file the header scan reads.
+const PNM_SCAN_LIMIT: usize = 4096;
+
 /// The next Netpbm header token: whitespace and `#` comments skipped, then a run of non-whitespace
-/// data that must end at a whitespace byte. Only the first 4 KiB are read.
+/// data that must end at a whitespace byte. Only the first [`PNM_SCAN_LIMIT`] bytes are read.
 fn pnm_token<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
-    let data = &data[..data.len().min(4096)];
+    let data = &data[..data.len().min(PNM_SCAN_LIMIT)];
     loop {
         match data.get(*pos)? {
             b'#' => {
@@ -3930,21 +3933,27 @@ fn ascii_decimal(token: &[u8]) -> Option<u32> {
 }
 
 /// A Netpbm header: P1-P6 with positive dimensions (and a maxval for P2, P3, P5 and P6), PF/Pf with
-/// dimensions and a nonzero scale, or a P7 header with every required field up to ENDHDR.
+/// dimensions and a nonzero scale, or a P7 header with every required field up to ENDHDR. A header
+/// the scan limit cuts off before it could be judged is unassessed, so it counts as plausible.
 fn plausible_pnm_header(data: &[u8]) -> bool {
     let mut pos = 2;
+    pnm_header_parses(data, &mut pos) || (pos >= PNM_SCAN_LIMIT && data.len() > PNM_SCAN_LIMIT)
+}
+
+/// Whether the Netpbm header parses within the scan limit; `pos` ends where parsing stopped.
+fn pnm_header_parses(data: &[u8], pos: &mut usize) -> bool {
     let positive = |token: Option<&[u8]>| token.and_then(ascii_decimal).is_some_and(|n| n > 0);
     match data.get(1) {
-        Some(b'1' | b'4') => positive(pnm_token(data, &mut pos)) && positive(pnm_token(data, &mut pos)),
+        Some(b'1' | b'4') => positive(pnm_token(data, pos)) && positive(pnm_token(data, pos)),
         Some(b'2' | b'3' | b'5' | b'6') => {
-            positive(pnm_token(data, &mut pos))
-                && positive(pnm_token(data, &mut pos))
-                && pnm_token(data, &mut pos).and_then(ascii_decimal).is_some_and(|max| (1..=65535).contains(&max))
+            positive(pnm_token(data, pos))
+                && positive(pnm_token(data, pos))
+                && pnm_token(data, pos).and_then(ascii_decimal).is_some_and(|max| (1..=65535).contains(&max))
         }
         Some(b'F' | b'f') => {
-            positive(pnm_token(data, &mut pos))
-                && positive(pnm_token(data, &mut pos))
-                && pnm_token(data, &mut pos)
+            positive(pnm_token(data, pos))
+                && positive(pnm_token(data, pos))
+                && pnm_token(data, pos)
                     .and_then(|t| std::str::from_utf8(t).ok())
                     .and_then(|t| t.parse::<f32>().ok())
                     .is_some_and(|scale| scale.is_finite() && scale != 0.0)
@@ -3953,7 +3962,7 @@ fn plausible_pnm_header(data: &[u8]) -> bool {
             let mut seen = [false; 4];
             // The header is a short list of keyword lines, so a bounded token count is ample.
             for _ in 0..64 {
-                let Some(keyword) = pnm_token(data, &mut pos) else { return false };
+                let Some(keyword) = pnm_token(data, pos) else { return false };
                 let slot = match keyword {
                     b"ENDHDR" => return seen == [true; 4],
                     b"WIDTH" => 0,
@@ -3961,14 +3970,14 @@ fn plausible_pnm_header(data: &[u8]) -> bool {
                     b"DEPTH" => 2,
                     b"MAXVAL" => 3,
                     b"TUPLTYPE" => {
-                        while data.get(pos).is_some_and(|&b| b != b'\n') {
-                            pos += 1;
+                        while data.get(*pos).is_some_and(|&b| b != b'\n') {
+                            *pos += 1;
                         }
                         continue;
                     }
                     _ => return false,
                 };
-                let Some(value) = pnm_token(data, &mut pos).and_then(ascii_decimal) else { return false };
+                let Some(value) = pnm_token(data, pos).and_then(ascii_decimal) else { return false };
                 if value == 0 || (slot == 3 && value > 65535) {
                     return false;
                 }
@@ -3998,7 +4007,11 @@ fn plausible_qoi_header(data: &[u8]) -> bool {
 /// codestream whose SizeHeader (read least significant bit first) parses inside the data given.
 fn plausible_jxl_header(data: &[u8]) -> bool {
     if data.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n") {
-        return data.get(16..24).is_some_and(|b| &b[..4] == b"ftyp" && &b[4..] == b"jxl ");
+        // The whole `ftyp` box (major brand and minor version at least) must be present.
+        return data.get(12..24).is_some_and(|b| {
+            let length = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+            length >= 16 && length <= data.len() - 12 && &b[4..8] == b"ftyp" && &b[8..] == b"jxl "
+        });
     }
     let Some(body) = data.strip_prefix(&[0xFF, 0x0A]) else { return false };
     let read = |bit: &mut usize, count: usize| -> Option<u32> {
@@ -4081,6 +4094,8 @@ fn plausible_jp2_header(data: &[u8]) -> bool {
     siz.starts_with(&[0xFF, 0x4F, 0xFF, 0x51])
         && (1..=16384).contains(&components)
         && length == 38 + 3 * components
+        // SOC and the SIZ marker precede the segment `length` counts, which must be wholly present.
+        && 4 + length <= data.len()
         && be32(8) > be32(16)
         && be32(12) > be32(20)
         && be32(24) > 0
@@ -6729,6 +6744,7 @@ mod budget_tests {
             (tiff.as_slice(), Verdict::Pass, Some(Severity::Warning)),
             (&tiff[..tiff.len() / 2], Verdict::Fail, Some(Severity::Error)),
             (b"\xff\x0a\x41\x00".as_slice(), Verdict::Incomplete, None),
+            (b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".as_slice(), Verdict::Incomplete, None),
         ] {
             let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
             assert_eq!(report.verdict, verdict, "{report:?}");
@@ -6754,7 +6770,14 @@ mod budget_tests {
         let ico = b"\0\0\x01\0\x01\0\x01\x01\0\0\x01\0\x20\0\x04\0\0\0\x16\0\0\0abcd".as_slice();
         let tga = b"\0\0\x02\0\0\0\0\0\0\0\0\0\x01\0\x01\0\x18\0abc".as_slice();
         let jp2 = b"\0\0\0\x0cjP  \r\n\x87\n\0\0\0\x14ftypjp2 \0\0\0\0jp2 ".as_slice();
+        let j2k = test_j2k_codestream();
+        // Whitespace pushes the header past the scan limit, so it can't be judged either way.
+        let mut pnm_long = b"P6".to_vec();
+        pnm_long.resize(PNM_SCAN_LIMIT + 16, b' ');
+        pnm_long.extend_from_slice(b"1 1\n255\n\xc8((");
         for (bytes, format) in [
+            (pnm_long.as_slice(), Format::Pnm),
+            (j2k.as_slice(), Format::Jp2),
             (b"P6\n1 1\n255\n\xc8((".as_slice(), Format::Pnm),
             (b"P1 # comment\n2 2\n0110".as_slice(), Format::Pnm),
             (b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nTUPLTYPE GRAYSCALE\nENDHDR\n\x80".as_slice(), Format::Pnm),
@@ -6774,8 +6797,19 @@ mod budget_tests {
         }
     }
 
+    /// A raw JPEG 2000 codestream: SOC, then a one-component 1x1 SIZ segment.
+    fn test_j2k_codestream() -> Vec<u8> {
+        let mut j2k = vec![0xFF, 0x4F, 0xFF, 0x51, 0, 41, 0, 0];
+        for value in [1u32, 1, 0, 0, 1, 1, 0, 0] {
+            j2k.extend_from_slice(&value.to_be_bytes());
+        }
+        j2k.extend_from_slice(&[0, 1, 7, 1, 1]);
+        j2k
+    }
+
     #[test]
     fn media_magic_keeps_the_error_for_implausible_headers_of_skipped_formats() {
+        let j2k = test_j2k_codestream();
         let mut tga_by_footer = vec![0xAA; 8];
         tga_by_footer.extend_from_slice(b"TRUEVISION-XFILE.\0");
         // More than 256 directory entries, all valid but the last.
@@ -6802,6 +6836,8 @@ mod budget_tests {
             (b"\0\0\0\x0cjP  \r\n\x87\n".as_slice(), Format::Jp2),
             (b"\0\0\0\x0cjP  \r\n\x87\n\0\0\0\x14ftypjp2 ".as_slice(), Format::Jp2),
             (b"\xff\x4f\xff\x51".as_slice(), Format::Jp2),
+            (b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl ".as_slice(), Format::Jxl),
+            (&j2k[..j2k.len() - 1], Format::Jp2),
         ] {
             assert_eq!(codecs::detect(bytes), Some(format));
             let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
