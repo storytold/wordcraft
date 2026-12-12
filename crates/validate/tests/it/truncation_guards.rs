@@ -3840,3 +3840,23 @@ fn cr8303_fix2_typed_image_refs_treat_dtd_defaulted_external_as_external() {
     }
 }
 
+/// Enumeration fix (check_typed_targets): typed relationships in the main part's `.rels` were
+/// judged by their local target's content type even when DTD-defaulted External, manufacturing
+/// REL-TYPED for a part Word never loads through that link. Explicit External was skipped.
+#[test]
+fn cr8303_fix2_typed_targets_skip_dtd_defaulted_external_links() {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/header1.xml", "application/octet-stream")]);
+    let header = format!(r#"<?xml version="1.0"?><w:hdr {NS}/>"#).into_bytes();
+    let template = format!(r#"<Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"{{mode}}/>"#);
+    for (label, doc_rels, expect) in fix2_cases(&template, [true, false, false]) {
+        let report = validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels),
+            ("word/header1.xml".to_string(), header.clone()),
+        ]));
+        assert_eq!(fix2_has_rule(&report, "REL-TYPED"), expect, "{label}: {report:?}");
+    }
+}
+
