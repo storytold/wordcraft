@@ -188,7 +188,9 @@ fn waker(ctx: &egui::Context) -> impl Fn() + Send + Sync + Clone + 'static {
 /// The clipboard's copy path: eframe's own text copy is the browser's only write.
 fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
     let (index, text) = flavors.iter().enumerate().find(|(_, f)| f.mime == TEXT).ok_or(ClipboardError::NoFormat)?;
-    ctx.copy_text(String::from_utf8_lossy(&text.data).into_owned());
+    // Other programs read HTML and RTF beside this text, and the vertical tab of a manual line
+    // break is for plain-text readers only; a paste back is matched by `matches_session_clipboard`.
+    ctx.copy_text(String::from_utf8_lossy(&text.data).replace('\u{B}', "\n"));
     Ok(index)
 }
 

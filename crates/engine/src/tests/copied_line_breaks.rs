@@ -67,3 +67,41 @@ fn a_tracked_cut_with_a_line_break_still_pastes_as_a_move() {
     let moved = s.doc.revisions.iter().filter(|r| r.move_name.is_some()).count();
     assert_eq!(moved, 2, "the cut and the paste are the two ends of one move: {:?}", s.doc.revisions);
 }
+
+/// The lines of a comment, after saving as .docx and opening again.
+fn saved_comment_lines(s: &Session, id: u32) -> Vec<String> {
+    let bytes = crate::io::save_bytes("c.docx", &s.doc).unwrap();
+    let doc = crate::io::open_bytes("c.docx", &bytes).unwrap();
+    let part = doc.comments[&id].part;
+    doc.plain_text(StoryRef::Part(part)).split('\n').map(str::to_string).collect()
+}
+
+#[test]
+fn a_comment_keeps_a_pasted_line_break_through_a_docx_save() {
+    let (mut s, text) = copied();
+    assert!(text.contains('\u{B}'), "the copy writes the break as a vertical tab: {text:?}");
+    let first = text.split('\n').next().unwrap().to_string();
+    run(&mut s, "select.all", json!({}));
+    let id = run(&mut s, "review.newComment", json!({"text": first}))["id"].as_u64().unwrap() as u32;
+    assert_eq!(saved_comment_lines(&s, id), ["one", "two"], "new comment");
+    let reply = run(&mut s, "review.reply", json!({"id": id, "text": first}))["id"].as_u64().unwrap() as u32;
+    assert_eq!(saved_comment_lines(&s, reply), ["one", "two"], "reply");
+    run(&mut s, "review.editComment", json!({"id": id, "text": "x\u{B}y\u{B}z"}));
+    assert_eq!(saved_comment_lines(&s, id), ["x", "y", "z"], "edit");
+}
+
+#[test]
+fn the_web_apps_line_feed_copy_is_still_the_sessions_own() {
+    let (mut s, text) = copied();
+    let web = text.replace('\u{B}', "\n");
+    assert_ne!(web, text);
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.newParagraph", json!({}));
+    let html = s.clipboard_html.clone();
+    assert!(crate::cmd::paste::matches_session_clipboard(&s, &json!({"text": web, "html": html, "privateClipboard": true})));
+    run(&mut s, "edit.paste", json!({"text": web, "privateClipboard": true}));
+    let pasted: Vec<_> = paragraphs(&s).split_off(2);
+    assert_eq!(pasted, ["one\ntwo", "three"], "the formatted copy, not three paragraphs");
+    // A paste of text that is not the copy is not taken for it.
+    assert!(!crate::cmd::paste::matches_session_clipboard(&s, &json!({"text": web.replace("one", "uno")})));
+}

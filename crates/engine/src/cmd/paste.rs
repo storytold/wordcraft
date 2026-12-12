@@ -105,8 +105,11 @@ pub(crate) fn matches_session_clipboard(s: &Session, v: &Value) -> bool {
 
     owns_clipboard(v)
         && s.clipboard.as_ref().is_some_and(|f| {
-            text.as_ref().is_none_or(|t| f.clipboard_text() == *t || (t.is_empty() && has_rich))
-                && html_matches
+            text.as_ref().is_none_or(|t| {
+                let own = f.clipboard_text();
+                // The web app writes a line feed for the vertical tab of a manual line break (#3383).
+                own == *t || own.replace('\u{B}', "\n") == *t || (t.is_empty() && has_rich)
+            }) && html_matches
                 && rtf_matches
                 && (text.is_some() || has_rich || (html.is_none() && rtf.is_none()))
         })
