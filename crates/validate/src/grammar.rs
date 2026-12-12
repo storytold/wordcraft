@@ -558,15 +558,15 @@ fn judge(model: &TypeModel, over: Option<&TypeModel>, frame: &GFrame) -> Vec<Vio
 /// Judge a closed element's required children (`GRAMMAR-REQUIRED-CHILD`).
 /// Runs at element close (prefix-established for the closed element). Fallback
 /// frames and frames whose direct-child set is incomplete (`mc:AlternateContent`,
-/// unresolved-namespace direct child, or unexpanded entity reference in element
-/// content) are skipped so required-child absence is never inferred from
-/// partial child evidence.
+/// skipped non-modelled subtree in `mc:ProcessContent` scope, unresolved-namespace
+/// direct child, or unexpanded entity reference in element content) are skipped so
+/// required-child absence is never inferred from partial child evidence.
 pub(crate) fn close(frame: &GFrame, part: &str, path: impl FnOnce() -> String, acc: &mut Acc) {
     observation_contract! {
         rules: "GRAMMAR-REQUIRED-CHILD";
         collections: "-";
         scope: "closed modelled element's direct children in a non-DTD-tainted grammar-scoped XML part";
-        loss: "DTD internal subset (part-level DTD taint), fallback selection, skipped mc:AlternateContent child, unresolved-namespace direct child, or unexpanded entity reference in element content";
+        loss: "DTD internal subset (part-level DTD taint), fallback selection, skipped mc:AlternateContent child, skipped non-modelled subtree in mc:ProcessContent scope, unresolved-namespace direct child, or unexpanded entity reference in element content";
         fallback: "skip required-child check when the part is DTD-tainted or the element's child set is incomplete; emit Warning only and never set Incomplete";
         package_loss: "independent";
     }
@@ -674,7 +674,7 @@ pub(crate) fn judge_child(frame: &mut GFrame, child: &str, part: &str, child_pat
         rules: "GRAMMAR-CHILD-NOT-ALLOWED,GRAMMAR-CHILD-TOO-MANY";
         collections: "-";
         scope: "direct modelled child (or explicitly declared cross-namespace child slot) of an open modelled element in a grammar-scoped XML part (suppressed in ATTLIST-tainted parts)";
-        loss: "DTD internal subset (taint forces lower-bound ordinals, and ATTLIST suppresses structural checks because xmlns defaults can alter element identities), fallback parents have no single model, Transitional overrides veto Strict-only offences, prior unexpanded entity, skipped mc:AlternateContent, or matching-local unresolved-namespace sibling in parent makes occurrence ordinals a lower bound";
+        loss: "DTD internal subset (taint forces lower-bound ordinals, and ATTLIST suppresses structural checks because xmlns defaults can alter element identities), fallback parents have no single model, Transitional overrides veto Strict-only offences, prior unexpanded entity, skipped mc:AlternateContent, skipped non-modelled subtree in mc:ProcessContent scope, or matching-local unresolved-namespace sibling in parent makes occurrence ordinals a lower bound";
         fallback: "fallback parents check union membership only and skip cardinality/order; GRAMMAR-CHILD-TOO-MANY always reports at least N at the crossing occurrence without claiming a final total; emits Warning only";
         package_loss: "independent";
     }
@@ -1039,7 +1039,7 @@ impl GrammarWalk {
             rules: "-";
             collections: "field.child_counts*3,field.frames*1";
             scope: "1-based sibling occurrence-path segment for one element in a grammar walk";
-            loss: "DTD internal subset (part-level DTD taint); distinct unmodelled sibling names capped at 1024 per parent frame; u32 ordinal overflow; unknown/unresolved element namespace; prior unexpanded entity, skipped mc:AlternateContent, or matching-local unresolved-namespace sibling in parent frame";
+            loss: "DTD internal subset (part-level DTD taint); distinct unmodelled sibling names capped at 1024 per parent frame; u32 ordinal overflow; unknown/unresolved element namespace; prior unexpanded entity, skipped mc:AlternateContent, skipped non-modelled subtree in mc:ProcessContent scope, or matching-local unresolved-namespace sibling in parent frame";
             fallback: "modelled sibling names are never capped and retain exact [n] ordinals when not DTD-tainted and no parent child-stream loss occurred; when DTD-tainted or after parent loss, known-namespace siblings render lower-bound [>=n]; elements with unknown/unresolved namespaces render {?}local[?] (or {?}local at root) instead of bare no-namespace names; unmodelled names past the cap or overflowing u32 render [?]; full paths render lazily and cap at 4096 bytes with explicit truncation marker";
             package_loss: "independent";
         }
