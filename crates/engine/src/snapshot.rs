@@ -34,6 +34,10 @@ pub struct EditSnapshot {
     /// The body's replacement epoch then: a previewed replacement that is rolled back is not a
     /// replacement after all.
     pub(super) ime_body_epoch: u64,
+    /// The active document's heading-map provenance then: an apply previewed and then rolled
+    /// back must not leave recorded paths that make `edit.repeat` skip a write that never
+    /// committed (#10126 round-7b review).
+    pub(super) heading_applied: Option<crate::session::HeadingApplied>,
 }
 
 /// Undo steps that the commands run between [`Session::edit_snapshot`] and [`Session::restore`]

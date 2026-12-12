@@ -193,14 +193,21 @@ fn title_after_prefix_spaces(chars: &[char], at: usize, allow_uncertainty: bool)
     // An uncertainty expression such as `± 0.03` continues the measurement begun by `1.25`:
     // `1.25 ± 0.03 mm tolerance` is a heading title, not a bare `1.25 ` prefix to strip. Span
     // both the plus-minus sign and the minus signs used for a range/uncertainty, with optional
-    // spacing before the following number (#10126 post-push review). Only dotted numeric prefixes
-    // can be a measurement's central value: `第一章 - 2026 Results` is a chapter title (#10126
-    // current-head review).
-    if allow_uncertainty
-        && matches!(chars.get(at).copied(), Some('\u{00B1}' | '\u{2212}' | '-'))
-        && chars.get(at + 1..).is_some_and(|rest| uncertainty_value_follows(rest))
-    {
-        return None;
+    // spacing before the following number (#10126 post-push review). The ASCII spelling `+/-`
+    // is the same expression and must keep the central value too (#10126 round-4 review,
+    // finding 4896963611). Only dotted numeric prefixes can be a measurement's central value:
+    // `第一章 - 2026 Results` is a chapter title (#10126 current-head review).
+    if allow_uncertainty {
+        let after_sign = if matches!(chars.get(at).copied(), Some('\u{00B1}' | '\u{2212}' | '-')) {
+            at + 1
+        } else if matches!(chars.get(at..at + 3), Some(['+', '/', '-'])) {
+            at + 3
+        } else {
+            at
+        };
+        if after_sign > at && chars.get(after_sign..).is_some_and(uncertainty_value_follows) {
+            return None;
+        }
     }
     Some(at)
 }
@@ -1470,6 +1477,10 @@ mod tests {
         assert!(parse_prefix("1.25±0.03 mm").is_none(), "a tight ± uncertainty is not a heading number");
         assert!(parse_prefix("1.25 − 0.03 mm").is_none(), "a minus uncertainty is not a heading number");
         assert!(parse_prefix("1.25 Scope").is_some(), "a real title after the number still works");
+        // ASCII `+/-` is the same uncertainty expression as `±` and must keep the central value
+        // from being stripped by cleanup (#10126 round-4 review, finding 4896963611).
+        assert!(parse_prefix("1.25 +/- .03 mm tolerance").is_none(), "ASCII +/- uncertainty is not a heading number");
+        assert!(parse_prefix("1.25 +/- 0.03 mm tolerance").is_none(), "ASCII +/- with a full value is not a heading number");
         assert!(parse_prefix("1.25 ± .03 mm tolerance").is_none(), "a leading-zero uncertainty value is still a measurement");
         assert!(parse_prefix("第一章 - 2026 Results").is_some(), "a chapter title may start with a dash and a digit");
         // A `、` prefix introduces a title, never a measurement: a dash-led title after it must
@@ -1709,7 +1720,7 @@ mod tests {
             {"styleId": "CoverTitle", "target": "h1"},
             {"styleId": "Normal", "target": "keep"}
         ]});
-        let applied = s.run("tools.applyHeadingStyles", &map).unwrap();
+        s.run("tools.applyHeadingStyles", &map).unwrap();
         assert_eq!(style(&s, 0), "Heading1", "explicit mapping wins");
         assert_eq!(style(&s, 1), "Normal", "an explicit keep row keeps the numbered Normal paragraph");
         assert_eq!(style(&s, 2), "Normal", "other styles are untouched");
@@ -2220,6 +2231,28 @@ mod tests {
         s.doc.settings.protect_formatting = true;
         let err = s.run("edit.repeat", &json!({})).unwrap_err().to_string();
         assert!(err.contains("locked"), "prefix-only replay must validate the write: {err}");
+    }
+
+    #[test]
+    fn edit_snapshot_restores_provenance() {
+        // An apply followed by `restore` (the front end's transactional preview) rolls the
+        // document back; its recorded heading paths must go with it, or a later `edit.repeat`
+        // skips a paragraph whose write no longer exists (#10126 round-7b review, finding
+        // 4897314077).
+        let mut s = session("1.1 Scope");
+        let snap = s.edit_snapshot();
+        assert!(s.heading_applied.is_empty(), "no provenance before the apply");
+        let map = json!({"map": [{"styleId": "Normal", "target": "h1"}]});
+        s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(style(&s, 0), "Heading1");
+        assert!(!s.heading_applied.is_empty(), "apply recorded its provenance");
+
+        s.restore(snap);
+        assert_eq!(style(&s, 0), "Normal", "restore put the document back");
+        assert!(s.heading_applied.is_empty(), "restore must also put the provenance back");
+
+        s.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&s, 0), "Heading1", "repeat after restore re-applies the map");
     }
 
     #[test]
