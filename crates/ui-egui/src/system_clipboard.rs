@@ -207,10 +207,21 @@ pub(crate) fn offer_or_copy_text(ctx: &egui::Context, items: &[ClipItem], plain_
 /// this does nothing: it avoids overwriting external clipboard contents with
 /// previously-copied fragments or modifying the published ownership state.
 pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
+    put_result_as(app, ctx, r, cfg!(target_arch = "wasm32"));
+}
+
+/// [`put_result`], with the copy's plain text carrying a manual line break as a line feed instead
+/// of a vertical tab when `line_feeds` (#3383). The web app's clipboard hands the text back to a
+/// paste as the browser stores it, and a program that takes HTML or RTF reads it too; the
+/// framework tells the window's own copy by the hash of the bytes it wrote, so those bytes are
+/// offered as the browser will return them.
+fn put_result_as(app: &mut WordApp, ctx: &egui::Context, r: &Value, line_feeds: bool) {
     if !has_copied_content(r) {
         return;
     }
-    let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("");
+    let plain = r.get("text").and_then(Value::as_str).unwrap_or("");
+    let plain = if line_feeds { plain.replace('\u{B}', "\n") } else { plain.to_owned() };
+    let s = |k: &str| if k == "text" { plain.as_str() } else { r.get(k).and_then(Value::as_str).unwrap_or("") };
     let item = |make: fn(Arc<str>) -> ClipItem, text: &str| (!text.is_empty()).then(|| make(Arc::from(text)));
     let items: Vec<ClipItem> = match copied_image(app) {
         Some(Ok(image)) => {
@@ -379,6 +390,49 @@ pub(crate) mod testing {
         }
     }
 
+    /// [`MemoryClipboard`] that keeps only the text of a write, as the web app's clipboard does, and
+    /// leaves ownership to the framework's hash of what was written (`owns` is `None`, as there).
+    struct TextOnlyClipboard(MemoryClipboard);
+
+    impl ClipboardBackend for TextOnlyClipboard {
+        fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+            let (index, text) =
+                flavors.iter().enumerate().find(|(_, f)| f.mime == craft::platform::clipboard::TEXT).ok_or(ClipboardError::NoFormat)?;
+            self.0.write(std::slice::from_ref(text))?;
+            Ok(index)
+        }
+
+        fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
+            self.0.read(mimes, limit)
+        }
+
+        fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+            self.0.read_image(limit)
+        }
+
+        fn read_files(&mut self, limit: usize) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
+            self.0.read_files(limit)
+        }
+
+        fn has(&mut self, mimes: &[&str]) -> bool {
+            self.0.has(mimes)
+        }
+
+        fn formats(&mut self) -> Vec<String> {
+            self.0.formats()
+        }
+    }
+
+    /// An empty document whose window's clipboard keeps only the text of what it is given.
+    pub(crate) fn app_with_text_only_clipboard() -> WordApp {
+        let ctx = egui::Context::default();
+        craft::ui::install(&ctx, crate::test_harness::install_spec().clipboard(Clipboard::new(TextOnlyClipboard(MemoryClipboard::default()))))
+            .unwrap();
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        a.ctx = Some(ctx);
+        a
+    }
+
     /// An empty document whose window's clipboard holds `flavors`.
     pub(crate) fn app_holding(flavors: &[Flavor]) -> WordApp {
         app_holding_with_image_error(flavors, None)
@@ -410,7 +464,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{app_holding, rgba8};
+    use super::testing::{app_holding, app_with_text_only_clipboard, rgba8};
     use super::*;
     use craft::platform::clipboard::{Flavor, TEXT};
     use serde_json::json;
@@ -525,6 +579,37 @@ mod tests {
         put_result(&mut a, &ctx, &r);
         assert!(has_mathml(), "the equation alone has a MathML flavour");
         assert_eq!(flavor(TEXT).as_deref(), Some("y=2x_s"));
+    }
+
+    /// The web app's own copy of text with a manual line break, pasted back (#3383): its clipboard
+    /// keeps only the text, and the browser hands it back with a line feed. The paste is still the
+    /// window's own copy (a text paste would make three paragraphs of it).
+    #[test]
+    fn the_web_apps_own_copy_with_a_line_break_pastes_back_as_its_own() {
+        let mut a = app_with_text_only_clipboard();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("text.insert", json!({"text": "one\ntwo"})).unwrap();
+        a.run("text.newParagraph", json!({})).unwrap();
+        a.run("text.insert", json!({"text": "Three"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        let r = a.run("edit.copy", json!({})).unwrap();
+        assert!(r["text"].as_str().unwrap().contains('\u{B}'));
+        put_result_as(&mut a, &ctx, &r, true);
+        assert!(a.clipboard_published);
+        let held = ClipboardHandle::of(&ctx).read(&[TEXT]).unwrap().unwrap();
+        assert_eq!(String::from_utf8_lossy(&held.data), "one\ntwo\nThree", "the browser's text has line feeds only");
+        a.run("caret.docEnd", json!({})).unwrap();
+        a.run("text.newParagraph", json!({})).unwrap();
+        a.run("edit.paste", json!({})).unwrap();
+        let paras = |a: &WordApp| -> Vec<String> {
+            a.session
+                .doc
+                .para_paths(wordcraft_doc::StoryRef::Body)
+                .iter()
+                .map(|p| a.session.doc.para(wordcraft_doc::StoryRef::Body, p).unwrap().text.clone())
+                .collect()
+        };
+        assert_eq!(paras(&a), ["one\ntwo", "Three", "one\ntwo", "Three"]);
     }
 
     fn app_with_copied_picture() -> WordApp {
