@@ -149,12 +149,25 @@ impl Session {
     /// Whether a single stroke Undo restores the same selection in document text.
     /// A stroke can put an object character in front of a selection without moving it.
     pub fn stroke_undo_keeps_selection(&self) -> bool {
-        let (Some(step), Some(stroke)) = (self.history.last(), self.registry.get("draw.stroke")) else { return false };
+        self.stroke_history_keeps_selection(false)
+    }
+
+    /// Whether a single stroke Redo restores the same selection in document text.
+    pub fn stroke_redo_keeps_selection(&self) -> bool {
+        self.stroke_history_keeps_selection(true)
+    }
+
+    fn stroke_history_keeps_selection(&self, redo: bool) -> bool {
+        let steps = if redo { &self.redo } else { &self.history };
+        let (Some(step), Some(stroke)) = (steps.last(), self.registry.get("draw.stroke")) else { return false };
         if step.label != stroke.label {
             return false;
         }
-        let same = |saved, live| stroke_undo_endpoint_matches(&step.doc, &self.doc, saved, live);
-        same(&step.sel.anchor, &self.sel.anchor) && ((step.sel.is_collapsed() && self.sel.is_collapsed()) || same(&step.sel.focus, &self.sel.focus))
+        // Map from the snapshot without the stroke to the snapshot with it in both directions.
+        let ((before_doc, before), (after_doc, after)) =
+            if redo { ((&self.doc, &self.sel), (&step.doc, &step.sel)) } else { ((&step.doc, &step.sel), (&self.doc, &self.sel)) };
+        let same = |before, after| stroke_endpoint_matches(before_doc, after_doc, before, after);
+        same(&before.anchor, &after.anchor) && ((before.is_collapsed() && after.is_collapsed()) || same(&before.focus, &after.focus))
     }
 
     pub fn redo_label(&self) -> Option<&str> {
@@ -301,21 +314,21 @@ impl Session {
     }
 }
 
-/// Compare in the live document, using the same strict boundary rule as draw::place.
-fn stroke_undo_endpoint_matches(saved_doc: &Document, live_doc: &Document, saved: &Pos, live: &Pos) -> bool {
-    if saved.story != live.story || saved.path != live.path {
+/// Compare in the document with the stroke, using the same strict boundary rule as draw::place.
+fn stroke_endpoint_matches(before_doc: &Document, after_doc: &Document, before: &Pos, after: &Pos) -> bool {
+    if before.story != after.story || before.path != after.path {
         return false;
     }
-    if saved.story != StoryRef::Body {
-        return saved.off == live.off;
+    if before.story != StoryRef::Body {
+        return before.off == after.off;
     }
-    let (Some(before), Some(after)) = (saved_doc.para_at(saved), live_doc.para_at(live)) else { return false };
-    if before.text == after.text && before.objects == after.objects {
-        return saved.off == live.off;
+    let (Some(before_para), Some(after_para)) = (before_doc.para_at(before), after_doc.para_at(after)) else { return false };
+    if before_para.text == after_para.text && before_para.objects == after_para.objects {
+        return before.off == after.off;
     }
-    let Some(at) = inserted_stroke_offset(before, after) else { return false };
-    let shift = if saved.off > at { OBJ.len_utf8() } else { 0 };
-    saved.off + shift == live.off
+    let Some(at) = inserted_stroke_offset(before_para, after_para) else { return false };
+    let shift = if before.off > at { OBJ.len_utf8() } else { 0 };
+    before.off + shift == after.off
 }
 
 /// Locate a single inserted drawing in the two snapshots. Compare both object order and the

@@ -71,6 +71,11 @@ pub(crate) struct Exporter<'a> {
     pub(crate) links: Vec<LinkRect>,
     /// Index in `links` touched by the most recent `Draw::Glyphs` item, if any.
     pub(crate) last_link: Option<usize>,
+    /// The linked pictures of the item being drawn: each `Draw::Image`'s address to its index
+    /// in `links`.
+    pub(crate) picture_link_at: HashMap<usize, usize>,
+    /// Indices in `links` of the linked pictures drawn inside the figure being tagged.
+    pub(crate) figure_links: Vec<usize>,
     /// Bookmark positions by name (the first of a name wins), gathered once: looking each internal
     /// link up by walking the whole document made a long document with a linked table of contents
     /// take seconds to export.
@@ -174,11 +179,21 @@ impl Exporter<'_> {
                 }
             }
             Role::Figure(source) => {
+                self.figure_links.clear();
                 let id: Identifier = s.start_tagged(ContentTag::Other);
                 f(self, s);
                 s.end_tagged();
                 let alt = alt.map(str::to_string).filter(|a| !a.is_empty()).or_else(|| Some("picture".to_string()));
-                let g = TagGroup::with_children(Tag::Figure(alt), vec![Node::Leaf(id)]);
+                let mut g = TagGroup::with_children(Tag::Figure(alt), vec![Node::Leaf(id)]);
+                // A linked picture's Figure goes inside its Link, which `attach_link_annotation`
+                // then gives the annotation's OBJR, as linked text's spans are.
+                if let [li] = self.figure_links[..]
+                    && let Some(link) = self.links.get_mut(li)
+                {
+                    link.tag = Some((self.tags.len(), 0));
+                    g = TagGroup::with_children(Tag::Link, vec![Node::Group(g)]);
+                }
+                self.figure_links.clear();
                 let source = source.filter(|(_, p)| p.0.len() >= 4).map(|(st, p)| (st, p.clone()));
                 self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source, at: self.at });
             }
