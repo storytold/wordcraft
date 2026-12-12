@@ -437,6 +437,47 @@ fn paste_formatting_on_f4_alongside_mod_shift_v_leaves_later_paste_alone() {
     assert_eq!(body(h.state()), "source !", "a standalone paste right after F4 is not swallowed");
 }
 
+/// #8547: another Mod+Shift chord (Mod+Shift+F) bound alongside Mod+Shift+V does not fall back to
+/// plain-text paste when nothing is copied, while Mod+Shift+V itself still does.
+#[test]
+fn mod_shift_f_alongside_mod_shift_v_with_nothing_copied_does_not_paste_text() {
+    let mut h = alt_frame_app();
+    h.state_mut()
+        .session
+        .keymap_mut()
+        .insert(craft::keymap::CommandRef::new("edit.pasteFormat").key(), vec!["Mod+Shift+V".to_string(), "Mod+Shift+F".to_string()]);
+    offer(&h, vec![ClipItem::Text("zzz".into())]);
+    let chord = Modifiers { shift: true, ..mod_held() };
+    mods_frame(&mut h, chord, vec![key_event(Key::F, true, chord)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::F, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "", "Mod+Shift+F does not fall back to pasting text");
+
+    mods_frame(&mut h, chord, vec![key_event(Key::V, true, chord)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "zzz", "Mod+Shift+V still falls back to pasting text");
+}
+
+/// #8547: another Mod+Shift chord (Mod+Shift+F) bound alongside Mod+Shift+V pastes formatting
+/// without arming browser paste suppression.
+#[test]
+fn mod_shift_f_alongside_mod_shift_v_with_copied_format_leaves_later_paste_alone() {
+    let mut app = copied_bold_app();
+    app.session
+        .keymap_mut()
+        .insert(craft::keymap::CommandRef::new("edit.pasteFormat").key(), vec!["Mod+Shift+V".to_string(), "Mod+Shift+F".to_string()]);
+    let mut h = app_harness(app);
+    h.state_mut().canvas.paste_event_follows_chord = true;
+    let chord = Modifiers { shift: true, ..mod_held() };
+    mods_frame(&mut h, chord, vec![key_event(Key::F, true, chord)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::F, false, Modifiers::NONE)]);
+    assert!(is_bold(&mut h), "Mod+Shift+F pasted formatting");
+    assert!(!h.state().canvas.ignore_next_paste, "Mod+Shift+F does not arm browser paste suppression even while Mod+Shift+V is bound");
+    offer(&h, vec![ClipItem::Text("!".into())]);
+    batch_frame(&mut h, vec![egui::Event::Paste("!".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()), "source !", "a standalone paste right after Mod+Shift+F is not swallowed");
+}
+
 /// A delayed browser paste followed immediately by typing in the same frame after Mod+Shift+V
 /// still suppresses the paired paste before typing runs.
 #[test]

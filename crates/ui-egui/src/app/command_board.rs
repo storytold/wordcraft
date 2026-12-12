@@ -456,6 +456,7 @@ impl WordApp {
             }
         }
         self.canvas.paste_event_consumed_same_frame = false;
+        self.canvas.mod_shift_v_pressed = false;
     }
 
     /// Paste Formatting from its key. Mod+Shift+V pastes the formatting Mod+Shift+C (or the Format
@@ -466,7 +467,9 @@ impl WordApp {
     fn paste_format_command(&mut self, ctx: &egui::Context, fired_mods: craft::keymap::Mods, params: Value) -> (&'static str, Value) {
         let formatting = self.session.painter.is_some() || self.session.copied_format.is_some();
         // `fired.mods` carries the chord's modifiers across every OS window, even after a quick
-        // tap releases the physical keys before `run_fired` runs.
+        // tap releases the physical keys before `run_fired` runs; `mod_shift_v_pressed` tracks the
+        // `V` key press itself so another `Mod+Shift+*` chord bound alongside `Mod+Shift+V` does
+        // not match (#8547).
         let platform = if craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac {
             craft::keymap::Platform::Mac
         } else {
@@ -475,7 +478,8 @@ impl WordApp {
         let eff = fired_mods.effective(platform);
         let mod_shift = eff.cmd && eff.shift && !eff.alt && !eff.ctrl;
         let default = Binding::parse("Mod+Shift+V").ok().map(|binding| binding.trigger.chord);
-        let chord = mod_shift
+        let chord = std::mem::take(&mut self.canvas.mod_shift_v_pressed)
+            && mod_shift
             && craft::ui::runtime::commands::bindings(ctx, &CommandRef::new("edit.pasteFormat"))
                 .iter()
                 .any(|binding| Some(binding.trigger.chord.effective(platform)) == default);
