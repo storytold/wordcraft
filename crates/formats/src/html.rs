@@ -33,7 +33,8 @@ pub fn import_on(html: &str, images: ImageLoader<'_>, page: &SectionProps) -> Re
 /// `<table>`) gets a `<table>` of its own. A run starts at a `<tr>` or a row group holding one,
 /// and ends at the first thing that is not a row, a row group, a comment or whitespace; a row left
 /// open ends at the next row or row-group tag, or the end of the input. Tags inside comments,
-/// `<script>`/`<style>` and quoted attribute values are not tags, and a cell without a row stays text.
+/// elements the reader skips (`<script>`, `<textarea>`, ...) and quoted attribute values are not
+/// tags, and a cell without a row stays text.
 fn wrap_bare_rows(html: &str) -> Cow<'_, str> {
     let (mut out, mut copied, mut at, mut depth) = (String::new(), 0, 0, 0usize);
     while let Some((end, tok)) = lex(html, at) {
@@ -69,7 +70,8 @@ fn is_group(name: &str) -> bool {
     matches!(name, "tbody" | "thead" | "tfoot")
 }
 
-/// The token at `at` and where it ends. `<script>`/`<style>` run to their close tag.
+/// The token at `at` and where it ends. Elements the reader skips whole (`<script>`, `<style>`,
+/// `<noscript>`, `<template>`, `<textarea>`) run to their close tag.
 fn lex(h: &str, at: usize) -> Option<(usize, Tok)> {
     let b = h.as_bytes();
     let first = *b.get(at)?;
@@ -90,10 +92,13 @@ fn lex(h: &str, at: usize) -> Option<(usize, Tok)> {
     let len = b[start..].iter().take_while(|c| !c.is_ascii_whitespace() && !matches!(c, b'>' | b'/')).count();
     let name = h[start..start + len].to_ascii_lowercase();
     let mut end = tag_end(b, start + len);
-    if !close && matches!(name.as_str(), "script" | "style") {
+    if !close && matches!(name.as_str(), "script" | "style" | "noscript" | "template" | "textarea") {
         let pat = format!("</{name}");
-        let at_close = b.get(end..).and_then(|r| r.windows(pat.len()).position(|w| w.eq_ignore_ascii_case(pat.as_bytes())));
-        end = at_close.map_or(b.len(), |i| tag_end(b, end + i));
+        let named = |i: usize| {
+            b[i..].get(..pat.len()).is_some_and(|w| w.eq_ignore_ascii_case(pat.as_bytes()))
+                && b.get(i + pat.len()).is_none_or(|c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>'))
+        };
+        end = (end..b.len()).find(|&i| named(i)).map_or(b.len(), |i| tag_end(b, i));
     }
     Some((end, if close { Tok::Close(name) } else { Tok::Open(name) }))
 }

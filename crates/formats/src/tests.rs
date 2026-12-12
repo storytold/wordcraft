@@ -1467,4 +1467,8 @@ fn html_rows_without_a_table_read_as_a_table() {
     // A table nested in an open row stays inside it.
     assert_eq!(shape("<tr><td><table><tr><td>n</td></tr></table></td><td>m</td></tr><p>after</p>"), ["T", "after"]);
     assert_eq!(tables("<tr><td><table><tr><td>n</td></tr></table></td></tr>"), 1);
+    // `</scriptx>` does not end a script, so the `</table>` after it does not close the real table.
+    assert_eq!(shape(&format!("<table><tr><td><script>x</scriptx></table></SCRIPT ></td></tr>{rows}</table><p>after</p>")), ["T", "after"]);
+    // A `</table>` inside a textarea does not close the real table around it.
+    assert_eq!(shape(&format!("<table><tr><td><textarea></table></textarea></td></tr>{rows}</table><p>after</p>")), ["T", "after"]);
 }
