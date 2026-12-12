@@ -925,7 +925,16 @@ fn call(name: &str, args: &[Expr], here: &Here) -> Result<f64, CmdError> {
                 if y == 0.0 {
                     return Err(CmdError::Failed("division by zero".into()));
                 }
-                Ok(x - y * (x / y).floor())
+                // Computing the quotient first can round away the entire remainder.
+                // The % operator follows the dividend's sign, MOD follows the divisor's.
+                let remainder = x % y;
+                Ok(if remainder == 0.0 {
+                    0.0
+                } else if remainder.is_sign_negative() != y.is_sign_negative() {
+                    remainder + y
+                } else {
+                    remainder
+                })
             }
             _ => Err(CmdError::Failed("MOD takes two arguments".into())),
         },
@@ -1021,6 +1030,17 @@ mod tests {
         assert_eq!(ev(&t, 2, 0, "=MAX(A1:B2)"), Ok(4.0));
         assert_eq!(ev(&t, 2, 0, "=ROUND(2.5, 0)"), Ok(3.0));
         assert_eq!(ev(&t, 2, 0, "=MOD(7, 3)"), Ok(1.0));
+    }
+
+    #[test]
+    fn mod_keeps_the_remainder_when_the_quotient_loses_precision() {
+        let t = table(&[&[""]]);
+        // 2^60 is exactly representable and is one more than a multiple of three.
+        assert_eq!(ev(&t, 0, 0, "=MOD(2^60,3)"), Ok(1.0));
+        assert_eq!(ev(&t, 0, 0, "=MOD(-(2^60),3)"), Ok(2.0));
+        assert_eq!(ev(&t, 0, 0, "=MOD(2^60,-3)"), Ok(-2.0));
+        assert_eq!(ev(&t, 0, 0, "=MOD(-6,3)"), Ok(0.0));
+        assert!(ev(&t, 0, 0, "=MOD(2,0)").is_err());
     }
 
     #[test]
