@@ -71,6 +71,9 @@ pub struct AutoCorrectPrefs {
     pub cap_cells: bool,
     /// Capitalize names of days.
     pub cap_days: bool,
+    /// Capitalize standalone English i to I: the built-in "i" → "I" replacement. Gated in
+    /// `replacement_in` only, so a user entry for "i" — checked first — is unaffected (#8082).
+    pub cap_pronoun_i: bool,
     /// Correct accidental usage of cAPS LOCK: "wORD" → "Word".
     pub caps_lock: bool,
     /// AutoFormat As You Type: "straight quotes" with “smart quotes”.
@@ -129,6 +132,7 @@ impl Default for AutoCorrectPrefs {
             cap_sentences: true,
             cap_cells: true,
             cap_days: true,
+            cap_pronoun_i: true,
             caps_lock: true,
             smart_quotes: true,
             fractions: true,
@@ -190,7 +194,8 @@ impl AutoCorrectPrefs {
     /// The replacement for `word` in text that is (`english`) or isn't English: the built-in
     /// English words ("teh", "i", "dont") apply only to English text, as Word keeps a list per
     /// language (#835: Polish "i" means "and"); symbols, fractions and the user's entries apply
-    /// whatever the language.
+    /// whatever the language. The built-in "i" also needs `cap_pronoun_i`; the user's entries
+    /// are checked first and are unaffected by it (#8082).
     pub fn replacement_in(&self, word: &str, english: bool) -> Option<String> {
         if let Some((_, b)) = self.entries.iter().find(|(a, _)| a == word) {
             return Some(b.clone());
@@ -200,6 +205,7 @@ impl AutoCorrectPrefs {
             .filter(|(a, _)| english || !is_english_entry(a))
             .filter(|(a, _)| !self.removed.iter().any(|r| r == a) && !self.entries.iter().any(|(e, _)| e == a))
             .filter(|(a, _)| self.fractions || !FRACTIONS.contains(a))
+            .filter(|(a, _)| self.cap_pronoun_i || *a != "i")
             .find(|(a, _)| {
                 *a == word || (a.chars().all(char::is_lowercase) && word.to_lowercase() == *a && word.chars().next().is_some_and(char::is_uppercase))
             })
@@ -409,6 +415,7 @@ pub(super) fn autocorrect_options(s: &mut Session, v: &Value) -> CmdResult {
         ("capSentences", &mut ac.cap_sentences),
         ("capCells", &mut ac.cap_cells),
         ("capDays", &mut ac.cap_days),
+        ("capPronounI", &mut ac.cap_pronoun_i),
         ("capsLock", &mut ac.caps_lock),
         ("smartQuotes", &mut ac.smart_quotes),
         ("fractions", &mut ac.fractions),
@@ -486,6 +493,7 @@ pub(super) fn autocorrect_options(s: &mut Session, v: &Value) -> CmdResult {
         "capSentences": ac.cap_sentences,
         "capCells": ac.cap_cells,
         "capDays": ac.cap_days,
+        "capPronounI": ac.cap_pronoun_i,
         "capsLock": ac.caps_lock,
         "smartQuotes": ac.smart_quotes,
         "fractions": ac.fractions,
@@ -506,4 +514,25 @@ pub(super) fn autocorrect_options(s: &mut Session, v: &Value) -> CmdResult {
         "exceptions": ac.exception_list(),
         "initialCapsExceptions": INITIAL_CAPS_EXCEPTIONS.iter().map(|e| e.to_string()).chain(ac.initial_caps_exceptions.iter().cloned()).collect::<Vec<_>>(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #8082: with the pref off the built-in "i" entry does not apply (other built-ins
+    /// still do), while a user's own "i" entry, checked first, is unaffected. Saved prefs
+    /// predating the key load as true, as the default does.
+    #[test]
+    fn cap_pronoun_i_pref_gates_only_the_builtin_i_entry() {
+        assert!(AutoCorrectPrefs::default().cap_pronoun_i);
+        let off = AutoCorrectPrefs { cap_pronoun_i: false, ..AutoCorrectPrefs::default() };
+        assert_eq!(off.replacement_in("i", true), None);
+        assert_eq!(off.replacement_in("teh", true).as_deref(), Some("the"));
+        let mut user = off.clone();
+        user.entries.push(("i".to_string(), "I".to_string()));
+        assert_eq!(user.replacement_in("i", true).as_deref(), Some("I"));
+        let loaded: AutoCorrectPrefs = serde_json::from_str(r#"{"capDays":false}"#).unwrap();
+        assert!(loaded.cap_pronoun_i, "old saved prefs without the key load as true");
+    }
 }

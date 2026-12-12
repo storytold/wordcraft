@@ -206,7 +206,9 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
 
 - First letter of a sentence (paragraph or list item start, after `. ! ?`) is capitalised; not
   after abbreviations (`e.g.`, `Dr.`, …) or initials (`J.`), and not for mixed-case words
-  (`iPhone`) or single-letter labels (`a.`). `teh`→`the`, `i`→`I`, `(c)`→`©`, `(tm)`→`™`,
+  (`iPhone`) or single-letter labels (`a.`). `teh`→`the`, `i`→`I` (the built-in replacement,
+  gated by `capPronounI`, on by default; off leaves a mid-sentence `i` lowercase, while a
+  sentence-initial `i` is still capitalised by Cap Sentences), `(c)`→`©`, `(tm)`→`™`,
   `wait...`→`wait…`, smart quotes (`autocorrect_as_you_type`); a quote opens after a space,
   an opening bracket, a dash, `«` `‹` `„` `‚`, or the other kind of opening quote, so nested
   quotes curl correctly (`smart_quotes_nested_and_opening_delimiters`).
@@ -262,7 +264,7 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
 - Capitalize first letter of table cells: the first word typed in a cell is capitalised like a
   sentence start, under its own option (`first_letter_of_a_table_cell_is_capitalised`).
 - Each fix is one undo step right after it, and each has its own switch (`twoInitialCaps`,
-  `capsLock`, `capCells` on `tools.autocorrect`; on by default)
+  `capsLock`, `capCells`, `capPronounI` on `tools.autocorrect`; on by default)
   (`capitalisation_fixes_undo_and_turn_off`).
 - `1/2 1/4 3/4` → `½ ¼ ¾`; `1st 22nd 13th` get superscript suffixes (`ordinals_become_superscript`).
 - With `*Bold* and _italic_ as real formatting` on (`tools.autocorrect {"boldItalic": true}`;
