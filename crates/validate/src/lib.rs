@@ -2441,6 +2441,9 @@ fn check_typed_targets(pkg: &Package, acc: &mut Acc) {
         return;
     };
     for r in &rp.rels {
+        if r.is_effective_external() {
+            continue;
+        }
         let Some(target) = &r.target_abs else { continue };
         let ct = pkg.content_types.of(target);
         if ct.is_none() && pkg.content_types.incomplete {
