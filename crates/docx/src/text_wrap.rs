@@ -2365,9 +2365,18 @@ fn validate_tree_ns_in_scope(root: &El, outer_frames: &[NsFrame], max_attrs_tota
         if *total_attrs > max_attrs_total {
             return false;
         }
-        for (i, (k, _)) in el.attrs.iter().enumerate() {
-            if el.attrs.get(i + 1..).is_some_and(|rest| rest.iter().any(|(ok, _)| ok == k)) {
-                return false;
+        if el.attrs.len() <= 8 {
+            for (i, (k, _)) in el.attrs.iter().enumerate() {
+                if el.attrs.get(i + 1..).is_some_and(|rest| rest.iter().any(|(ok, _)| ok == k)) {
+                    return false;
+                }
+            }
+        } else {
+            let mut seen_attrs: HashSet<&str> = HashSet::with_capacity(el.attrs.len());
+            for (k, _) in &el.attrs {
+                if !seen_attrs.insert(k.as_str()) {
+                    return false;
+                }
             }
         }
         ns.push(el);
@@ -4517,5 +4526,24 @@ mod tests {
         let ok = normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_part_elements: 16, ..PackageLimits::DEFAULT })
             .expect("must publish when repaired enclosing part fits exact element cap (16 <= 16)");
         assert!(String::from_utf8(ok).expect("utf8").contains("<w:r><w:tab/></w:r>"));
+    }
+
+    #[test]
+    fn validator_detects_duplicate_attributes_across_small_and_large_attr_lists() {
+        let mut distinct = El::new("root");
+        for i in 0..64 {
+            distinct.attrs.push((format!("a{i}"), "1".into()));
+        }
+        assert!(is_tree_ns_well_formed(&distinct));
+
+        let mut dup_large = distinct.clone();
+        dup_large.attrs.push(("a0".into(), "2".into()));
+        assert!(!is_tree_ns_well_formed(&dup_large));
+
+        let mut dup_small = El::new("root");
+        dup_small.attrs.push(("x".into(), "1".into()));
+        dup_small.attrs.push(("y".into(), "2".into()));
+        dup_small.attrs.push(("x".into(), "3".into()));
+        assert!(!is_tree_ns_well_formed(&dup_small));
     }
 }
