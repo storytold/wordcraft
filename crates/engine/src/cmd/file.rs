@@ -290,7 +290,13 @@ fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let max = u64::try_from(super::md_source::MAX_SOURCE_BYTES).unwrap_or(u64::MAX).saturating_add(1);
-        crate::io::read_file_head(path, max).map(|bytes| super::md_source::FileText::from_bytes(&bytes)).unwrap_or_default()
+        match crate::io::read_file_head(path, max) {
+            Ok(bytes) => super::md_source::FileText::from_bytes(&bytes),
+            Err(e) => {
+                log::warn!("file.open: cannot read the head of {path}: {e}");
+                super::md_source::FileText::default()
+            }
+        }
     }
     #[cfg(target_arch = "wasm32")]
     {
