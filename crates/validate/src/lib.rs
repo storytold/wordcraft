@@ -1694,10 +1694,13 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
 }
 
 /// Report an `XML-MALFORMED` finding with severity graded by whether the malformed part is main, reachable, or unused.
+/// The unused grade is a negative conclusion drawn from the parsed relationship inventory, so
+/// while any relationships part's inventory is incomplete it is reported as unestablished: the
+/// Warning is emitted, but the run is marked incomplete.
 fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-MALFORMED";
-        collections: "field.reachable*1";
+        collections: "field.reachable*1,field.rels*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1716,6 +1719,15 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
     } else if pkg.reachable.contains(&lower) {
         acc.add_graded(&XML_MALFORMED_REACHABLE, Some(name.to_string()), message);
     } else {
+        if pkg.rels.iter().any(|rp| !rp.inventory_complete) {
+            // Reachability is computed from the parsed relationship inventory; when any
+            // relationships part lost declarations, absence from the reachable set does not
+            // establish that this part is unused, so the Warning below is not a settled
+            // conclusion: the run is marked incomplete — the same inventory gate
+            // complete_internal_targets applies to its negative conclusions, and the same
+            // outcome a malformed relationships part already produces for its own grade.
+            acc.set_incomplete();
+        }
         acc.add_graded(&XML_MALFORMED_UNUSED, Some(name.to_string()), message);
     }
 }
@@ -8307,6 +8319,53 @@ mod budget_tests {
             stopped.findings
         );
         assert_eq!(stopped.verdict, Verdict::Fail, "an established Error outranks the stop's INCOMPLETE: {:?}", stopped.findings);
+    }
+
+    #[test]
+    fn malformed_unused_softening_requires_complete_relationship_inventory() {
+        // The reachable/unused boundary is computed from the parsed relationship inventory, so
+        // when a relationships part lost a declaration, absence from the reachable set proves
+        // nothing: the unused Warning is reported as unestablished (the run is marked
+        // incomplete), the same inventory gate complete_internal_targets applies to its
+        // negative conclusions.
+        let build = |doc_rels_part: Vec<u8>| {
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels_part),
+                ("word/extra.xml", b"<extra><oops></extra>".to_vec()),
+            ])
+        };
+        let grade_of = |report: &Report| {
+            let findings: Vec<_> =
+                report.findings.iter().filter(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/extra.xml")).collect();
+            assert_eq!(findings.len(), 1, "{report:?}");
+            (findings[0].severity, findings[0].evidence)
+        };
+
+        // The only declaration reaching word/extra.xml is dropped (a Relationship with no Id),
+        // so the inventory of word/_rels/document.xml.rels is incomplete: the unused Warning
+        // is still emitted, but the run is marked incomplete instead of passing on an
+        // unestablished "unused" conclusion.
+        let dropped =
+            build(rels(r#"<Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="extra.xml"/>"#));
+        let report = validate_bytes(&dropped);
+        assert_eq!(grade_of(&report), (Severity::Warning, Evidence::Observed), "{report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+
+        // The same declaration with an Id binds, so the part is reachable on any inventory.
+        let bound = build(rels(
+            r#"<Relationship Id="rId7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="extra.xml"/>"#,
+        ));
+        let report = validate_bytes(&bound);
+        assert_eq!(grade_of(&report), (Severity::Error, Evidence::Inferred), "{report:?}");
+
+        // No declaration at all and a complete inventory: the softening stands, and the
+        // run passes — the "unused" conclusion is established.
+        let report = validate_bytes(&build(doc_rels()));
+        assert_eq!(grade_of(&report), (Severity::Warning, Evidence::Observed), "{report:?}");
+        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
     }
 
     /// §3 canary (b): a malformed part whose scanned prefix leaves a `fldChar begin` unclosed marks
