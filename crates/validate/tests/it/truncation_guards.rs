@@ -3860,3 +3860,23 @@ fn cr8303_fix2_typed_targets_skip_dtd_defaulted_external_links() {
     }
 }
 
+/// Enumeration fix (check_typed_content): CT-MISMATCH judged the local target of a
+/// DTD-defaulted External settings relationship against the fixed settings content type.
+/// The relationship selects no local part; explicit External was skipped at the same read.
+#[test]
+fn cr8303_fix2_ct_mismatch_skips_dtd_defaulted_external_links() {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/settings.xml", "application/octet-stream")]);
+    let settings = format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes();
+    let template = format!(r#"<Relationship Id="rS" Type="{R_NS}/settings" Target="settings.xml"{{mode}}/>"#);
+    for (label, doc_rels, expect) in fix2_cases(&template, [true, false, false]) {
+        let report = validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels),
+            ("word/settings.xml".to_string(), settings.clone()),
+        ]));
+        assert_eq!(fix2_has_rule(&report, "CT-MISMATCH"), expect, "{label}: {report:?}");
+    }
+}
+

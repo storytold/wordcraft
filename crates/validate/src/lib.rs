@@ -2712,6 +2712,9 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         let consumption = content_consumption(pkg, xml, rp, &bindings);
         for r in &rp.rels {
             let first_with_id = bindings.is_first(r);
+            if r.is_effective_external() {
+                continue;
+            }
             let Some(target) = &r.target_abs else { continue };
             let Some(kind) = r.role.kind() else { continue };
             let Some(want) = fixed_rel_content_type(kind) else { continue };
