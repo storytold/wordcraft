@@ -527,6 +527,37 @@ fn splits_control(s: &Session, container: &[u32], first: usize, end: usize) -> b
     s.doc.control_ranges(StoryRef::Body).iter().any(|r| inside(&r.start.path) != inside(&r.end.path))
 }
 
+/// Bookmarks are marker pairs keyed by name. A whole-block removal that drops one marker while
+/// the other survives produces an unpaired bookmark (the same defect range deletion already
+/// avoids). Match a `BookmarkStart` to its `BookmarkEnd` by name and refuse when exactly one of
+/// them falls inside the removed blocks. Both markers inside is fine: the bookmark is removed
+/// whole. An already-unpaired marker is not our concern here.
+fn splits_bookmark(s: &Session, container: &[u32], first: usize, end: usize) -> bool {
+    use std::collections::HashMap;
+    let inside = |p: &Path| p.parent() == container && (first..end).contains(&p.last());
+    let mut starts: HashMap<String, Vec<bool>> = HashMap::new();
+    let mut ends: HashMap<String, Vec<bool>> = HashMap::new();
+    for path in s.doc.para_paths(StoryRef::Body) {
+        let Some(para) = s.doc.para(StoryRef::Body, &path) else { continue };
+        let removed = inside(&path);
+        for (_, obj) in para.objects_with_offsets() {
+            match obj {
+                wordcraft_doc::InlineObject::BookmarkStart { name } => starts.entry(name.clone()).or_default().push(removed),
+                wordcraft_doc::InlineObject::BookmarkEnd { name } => ends.entry(name.clone()).or_default().push(removed),
+                _ => {}
+            }
+        }
+    }
+    // Pair markers by document order: the nth start of a name closes with the nth end. A
+    // cross product would flag a document that happens to hold two complete same-named pairs
+    // (one inside, one outside) even though no individual bookmark is split.
+    starts.iter().any(|(name, start_flags)| {
+        ends.get(name).is_some_and(|end_flags| {
+            start_flags.iter().zip(end_flags).any(|(start, finish)| start != finish)
+        })
+    })
+}
+
 /// Preflight a whole-block removal while the document and clipboard are still untouched. A
 /// control whose markers are both inside the section is removed whole; a deletion-locked one
 /// must not be removed, just as ordinary range deletion refuses it.
@@ -539,6 +570,9 @@ fn check_section_deletion(
 ) -> Result<(), CmdError> {
     if splits_control(s, container, first, end) {
         return Err(CmdError::Params(format!("{verb} this section would split a content control")));
+    }
+    if splits_bookmark(s, container, first, end) {
+        return Err(CmdError::Params(format!("{verb} this section would split a bookmark")));
     }
     let path_at = |i: usize| {
         let mut p = Path(container.to_vec());
@@ -853,6 +887,77 @@ mod tests {
         assert_eq!(texts(&s), before, "the split control must be refused before any edit");
         assert!(s.run("nav.cut", &json!({"path": [2]})).is_err());
         assert_eq!(texts(&s), before, "cut must apply the same control-marker rule");
+    }
+
+    #[test]
+    fn removing_a_section_that_splits_a_bookmark_is_refused() {
+        let mut s = two_sections();
+        let props = CharProps::default();
+        // Section [2] is paragraphs 2..4. A bookmark that starts before it and ends inside it
+        // would lose its end and leave an unpaired start.
+        let start = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        start.insert_object(start.len(), InlineObject::BookmarkStart { name: "cross".into() }, &props).unwrap();
+        let end = s.doc.para_mut(StoryRef::Body, &Path::top(3)).unwrap();
+        end.insert_object(end.len(), InlineObject::BookmarkEnd { name: "cross".into() }, &props).unwrap();
+        let before = texts(&s);
+
+        assert!(s.run("nav.remove", &json!({"path": [2]})).is_err(), "delete must not split a bookmark");
+        assert_eq!(texts(&s), before, "a refused delete must leave the document untouched");
+        assert!(s.run("nav.cut", &json!({"path": [2]})).is_err(), "cut must apply the same bookmark rule");
+        assert_eq!(texts(&s), before, "a refused cut must leave the document untouched");
+        assert_eq!(s.doc.bookmarks().len(), 1, "the bookmark pair stays intact");
+    }
+
+    #[test]
+    fn removing_a_section_whose_bookmark_crosses_into_the_next_section_is_refused() {
+        let mut s = two_sections();
+        let props = CharProps::default();
+        // Start inside the removed section, end in the following one: the surviving end would
+        // become unpaired. This is the exact case StrajnarFilip reported.
+        let start = s.doc.para_mut(StoryRef::Body, &Path::top(2)).unwrap();
+        start.insert_object(start.len(), InlineObject::BookmarkStart { name: "cross".into() }, &props).unwrap();
+        let end = s.doc.para_mut(StoryRef::Body, &Path::top(4)).unwrap();
+        end.insert_object(end.len(), InlineObject::BookmarkEnd { name: "cross".into() }, &props).unwrap();
+        let before = texts(&s);
+
+        assert!(s.run("nav.remove", &json!({"path": [2]})).is_err());
+        assert_eq!(texts(&s), before, "the whole section stays untouched");
+        assert_eq!(s.doc.bookmarks().len(), 1, "the bookmark start is still there");
+        assert!(s.run("nav.move", &json!({"path": [2], "before": [5]})).is_err(), "move uses the same preflight");
+        assert_eq!(texts(&s), before, "a refused move must leave the document untouched");
+    }
+
+    #[test]
+    fn removing_a_section_with_a_whole_bookmark_inside_it_is_allowed() {
+        let mut s = two_sections();
+        let props = CharProps::default();
+        // Both markers live in the removed section: the bookmark disappears with its section,
+        // so there is no unpaired endpoint left behind.
+        for name in ["BookmarkStart", "BookmarkEnd"] {
+            let p = s.doc.para_mut(StoryRef::Body, &Path::top(3)).unwrap();
+            let mark = if name == "BookmarkStart" { InlineObject::BookmarkStart { name: "inner".into() } } else { InlineObject::BookmarkEnd { name: "inner".into() } };
+            p.insert_object(p.len(), mark, &props).unwrap();
+        }
+
+        assert!(s.run("nav.remove", &json!({"path": [2]})).is_ok(), "a whole bookmark may be removed with its section");
+        assert!(s.doc.bookmarks().is_empty(), "no bookmark endpoint survives");
+    }
+
+    #[test]
+    fn removing_a_section_with_two_complete_same_named_bookmarks_is_allowed() {
+        let mut s = two_sections();
+        let props = CharProps::default();
+        // One full pair before the removed section, one full pair inside it. No individual
+        // bookmark is split, so pairing by document order must not produce a false positive.
+        let outside = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        outside.insert_object(outside.len(), InlineObject::BookmarkStart { name: "dup".into() }, &props).unwrap();
+        outside.insert_object(outside.len(), InlineObject::BookmarkEnd { name: "dup".into() }, &props).unwrap();
+        let inside = s.doc.para_mut(StoryRef::Body, &Path::top(3)).unwrap();
+        inside.insert_object(inside.len(), InlineObject::BookmarkStart { name: "dup".into() }, &props).unwrap();
+        inside.insert_object(inside.len(), InlineObject::BookmarkEnd { name: "dup".into() }, &props).unwrap();
+
+        assert!(s.run("nav.remove", &json!({"path": [2]})).is_ok(), "two whole pairs must not be mistaken for a split");
+        assert_eq!(s.doc.bookmarks().len(), 1, "only the outside pair survives");
     }
 
     #[test]
