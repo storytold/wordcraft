@@ -188,6 +188,8 @@ fn waker(ctx: &egui::Context) -> impl Fn() + Send + Sync + Clone + 'static {
 /// The clipboard's copy path: eframe's own text copy is the browser's only write.
 fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
     let (index, text) = flavors.iter().enumerate().find(|(_, f)| f.mime == TEXT).ok_or(ClipboardError::NoFormat)?;
+    // The text already has a line feed for a manual line break (`put_result`), so that a paste
+    // back is recognised as this window's own copy.
     ctx.copy_text(String::from_utf8_lossy(&text.data).into_owned());
     Ok(index)
 }
@@ -236,6 +238,7 @@ impl eframe::App for WebShell {
                 }
             });
         }
+        wordcraft_ui_egui::system_clipboard::text_field_paste(raw);
         embed::before_input(ctx, |out| self.app.frame_input(out));
     }
 

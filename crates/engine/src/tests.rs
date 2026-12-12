@@ -12,6 +12,7 @@ use wordcraft_doc::{Pos, StoryRef};
 use crate::{Session, cmd};
 
 mod bidi;
+mod copied_line_breaks;
 mod documents;
 mod find_apostrophes;
 mod find_refresh;

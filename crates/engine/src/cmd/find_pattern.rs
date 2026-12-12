@@ -538,7 +538,9 @@ pub fn expand(pieces: &[Piece], found: &str, group: &dyn Fn(usize) -> Option<Str
             Piece::Lit(t) => out.push_str(t),
             Piece::Found => out.push_str(&as_inserted(found)),
             Piece::Group(n) => out.push_str(&as_inserted(&group(*n).unwrap_or_default())),
-            Piece::Clip => out.push_str(&clip.replace("\r\n", "\r").replace('\n', "\r")),
+            // The clipboard's paragraph marks are new lines and its manual line breaks vertical tabs
+            // ([`wordcraft_doc::Fragment::clipboard_text`]); Replace with reads `\r` and `\n` for them.
+            Piece::Clip => out.push_str(&clip.replace("\r\n", "\r").replace('\n', "\r").replace('\u{B}', "\n")),
             Piece::Named(_) => {}
             Piece::Quote(q) => {
                 let curly = match quotes {
@@ -588,6 +590,12 @@ mod tests {
 
     fn curled(with: &str, o: &Opts, before: Option<char>) -> String {
         expand(&parse_replace(with, o), "", &|_| None, "", Quotes::Smart { before })
+    }
+
+    #[test]
+    fn the_clipboard_in_replace_with_keeps_paragraph_marks_and_line_breaks_apart() {
+        let rep = expand(&parse_replace("^c", &Opts::default()), "", &|_| None, "a\u{B}b\nc\r\nd", Quotes::Straight);
+        assert_eq!(rep, "a\nb\rc\rd");
     }
 
     #[test]

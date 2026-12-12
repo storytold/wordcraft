@@ -200,7 +200,7 @@ fn read_mode_input(app: &mut WordApp, ctx: &egui::Context, inputs: &[EditorInput
                 break;
             }
             EditorInput::Edit(EditCommand::Copy) => {
-                let selected = app.session.selected_text();
+                let selected = read_mode_copy_text(&app.session, cfg!(target_arch = "wasm32"));
                 if !selected.is_empty() {
                     let _ = crate::system_clipboard::offer_or_copy_text(ctx, &[ClipItem::Text(selected.as_str().into())], &selected);
                 }
@@ -208,6 +208,13 @@ fn read_mode_input(app: &mut WordApp, ctx: &egui::Context, inputs: &[EditorInput
             _ => {}
         }
     }
+}
+
+/// What Copy in Read Mode puts on the clipboard as text: as `edit.copy` writes it, a manual line break a
+/// vertical tab, or a line feed on the web, as `put_result` does (#3383).
+fn read_mode_copy_text(session: &wordcraft_engine::Session, line_feeds: bool) -> String {
+    let text = session.selected_clipboard_text();
+    if line_feeds { text.replace('\u{B}', "\n") } else { text }
 }
 
 /// An input that is the queued replacement for an interrupted pre-edit: dropped.
@@ -837,5 +844,24 @@ mod tests {
             assert!(app.status.is_none(), "{cmd:?}: nothing selected, nothing said");
             assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire clay", "{cmd:?}: the text is untouched");
         }
+    }
+}
+
+#[cfg(test)]
+mod read_mode_copy_tests {
+    use super::read_mode_copy_text;
+    use serde_json::json;
+
+    /// Copy in Read Mode tells a manual line break from a paragraph mark, as `edit.copy` does, and
+    /// writes a line feed for it on the web (#3383).
+    #[test]
+    fn read_mode_copy_tells_a_line_break_from_a_paragraph_mark() {
+        let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
+        s.run("text.insert", &json!({"text": "one\ntwo"})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": "three"})).unwrap();
+        s.run("select.all", &json!({})).unwrap();
+        assert_eq!(read_mode_copy_text(&s, false), "one\u{B}two\nthree");
+        assert_eq!(read_mode_copy_text(&s, true), "one\ntwo\nthree");
     }
 }

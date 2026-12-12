@@ -343,10 +343,11 @@ impl Document {
         self.story_text(s, TextMode::Plain)
     }
 
-    /// [`Self::plain_text`] as it reads on screen: symbol-font characters (Wingdings…) as their
-    /// Unicode equivalents ([`Paragraph::shown_text`]).
-    pub fn shown_text(&self, s: StoryRef) -> String {
-        self.story_text(s, TextMode::Shown)
+    /// [`Self::plain_text`] for the clipboard: symbol-font characters (Wingdings…) as their Unicode
+    /// equivalents ([`Paragraph::shown_text`]), and a manual line break as a vertical tab (U+000B),
+    /// which pasting and text import read back as one (#3383).
+    pub fn clipboard_text(&self, s: StoryRef) -> String {
+        self.story_text(s, TextMode::Clipboard)
     }
 
     /// [`Self::plain_text`] without tracked-deleted runs. A deleted paragraph mark still yields `\n`.
