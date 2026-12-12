@@ -12,7 +12,6 @@ use craft::theme::Variant;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::buttons::ControlPlace;
-use craft::ui::buttons::IconButton;
 use craft::ui::contract::{
     BodyCx, CollectionEvent, Commands as _, Gap, LeastWidth, Pad, Props as _, Scroll, Show as _, ShowContainer as _, Sizing, clicked,
 };
@@ -255,14 +254,20 @@ fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_dis
         .scroll(Scroll::vertical())
         .header(move |ui, _| {
             ui.add_space(band);
-            // The side menu place, so the arrow reads in the rail's white ink, not a panel button's dark ink (#7707).
+            // Give Back the same visible row and hit target as the other File actions.
             with_env(
                 ui,
                 |overrides| {
                     overrides.values.set(ControlPlace::SideMenu);
                 },
                 |ui| {
-                    let _ = IconButton::command(IconSpec::svg(IconId::new("chevronLeft")), BackstagePageCommand::Back).show(ui);
+                    let _ = Button::command(BackstagePageCommand::Back)
+                        .label(label("Back"))
+                        .icon(IconSpec::svg(IconId::new("chevronLeft")))
+                        .variant(Variant::GHOST)
+                        .sizing(Sizing::FillWidth)
+                        .align(HAlign::Start)
+                        .show(ui);
                 },
             );
         })
