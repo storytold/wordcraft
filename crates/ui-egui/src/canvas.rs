@@ -604,6 +604,25 @@ fn collapsed_table_cell_rects(
     if !table_paragraphs {
         return out;
     }
+    // Index every placed cell once, keyed by its logical location, so each collapsed segment is
+    // a single lookup instead of rescanning every placed item on every paint. `tools.selectAllTables`
+    // can produce thousands of empty segments over a layout with thousands of items; the old
+    // nested scan was quadratic in the number of cells (#10127 review, finding 4897960761).
+    // Header/footer cells are placed in their own vectors, outside `page.items`.
+    type CellKey = (wordcraft_doc::StoryRef, wordcraft_doc::Path, usize, usize);
+    let mut by_cell: std::collections::HashMap<CellKey, Vec<(usize, wordcraft_geom::Rect)>> = std::collections::HashMap::new();
+    for (pi, page) in layout.pages.iter().enumerate() {
+        let mut index = |placed: &[Placed]| {
+            for item in placed {
+                if let Placed::Cell { rect, table, row, cell, story, covered: false, .. } = item {
+                    by_cell.entry((*story, table.clone(), *row, *cell)).or_default().push((pi, *rect));
+                }
+            }
+        };
+        index(&page.items);
+        index(&page.header);
+        index(&page.footer);
+    }
     for (a, b) in segments {
         if a != b {
             continue;
@@ -613,23 +632,8 @@ fn collapsed_table_cell_rects(
         if t.rows.get(row).and_then(|r| r.cells.get(cell)).is_none() {
             continue;
         }
-        for (pi, page) in layout.pages.iter().enumerate() {
-            // Header/footer cells are placed in their own vectors, outside `page.items`.
-            let mut collect = |placed: &[Placed]| {
-                for item in placed {
-                    if let Placed::Cell { rect, table: placed_table, row: placed_row, cell: placed_cell, story, covered: false, .. } = item
-                        && *story == a.story
-                        && *placed_table == table
-                        && *placed_row == row
-                        && *placed_cell == cell
-                    {
-                        out.push((pi, *rect));
-                    }
-                }
-            };
-            collect(&page.items);
-            collect(&page.header);
-            collect(&page.footer);
+        if let Some(rects) = by_cell.get(&(a.story, table, row, cell)) {
+            out.extend(rects.iter().copied());
         }
     }
     out
