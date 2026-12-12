@@ -119,7 +119,7 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             });
         },
     );
-    let has_changes = app.canvas.has_changes(&app.session);
+    let (has_body_changes, has_resolvable_changes) = app.canvas.changes_state(&app.session);
     row.group(RibbonGroup::new("review.changes", tl!("Changes").to_string(), IconId::new("accept").into()), |ui| {
         SplitButton::<u8>::command(
             CommandRef::with_params("review.accept", json!({"next": true})),
@@ -137,7 +137,7 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         .arrow_label(crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("Accept"))]))
         .icon(IconId::new("accept"))
         .arrangement(Arrangement::Stacked)
-        .enabled(has_changes)
+        .enabled(has_resolvable_changes)
         .show(ui);
         SplitButton::<u8>::command(
             CommandRef::with_params("review.reject", json!({"next": true})),
@@ -155,20 +155,20 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         .arrow_label(crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("Reject"))]))
         .icon(IconId::new("reject"))
         .arrangement(Arrangement::Stacked)
-        .enabled(has_changes)
+        .enabled(has_resolvable_changes)
         .show(ui);
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             Button::command(CommandRef::new("review.previousChange"))
                 .label(tl!("Previous").to_string())
                 .tooltip(tl!("Previous Change").to_string())
                 .icon(IconId::new("prevChange"))
-                .enabled(has_changes)
+                .enabled(has_body_changes)
                 .show(ui);
             Button::command(CommandRef::new("review.nextChange"))
                 .label(tl!("Next").to_string())
                 .tooltip(tl!("Next Change").to_string())
                 .icon(IconId::new("nextChange"))
-                .enabled(has_changes)
+                .enabled(has_body_changes)
                 .show(ui);
         });
     });

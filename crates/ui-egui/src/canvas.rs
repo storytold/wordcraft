@@ -170,9 +170,9 @@ pub struct CanvasState {
     /// Whether the document has tracked formatting changes, moves and deletions, by document
     /// revision: finding out walks every paragraph, too slow for every frame (#811).
     markup_facts: Cell<Option<((u64, u64), [bool; 3])>>,
-    /// Whether the body has any tracked change, by document revision: `review::has_changes`
-    /// walks the body, too slow for every frame (#10663).
-    has_changes: Cell<Option<((u64, u64), bool)>>,
+    /// Cached `(has_changes, has_resolvable_changes)` by document revision: finding out walks
+    /// the document, too slow for every frame (#10663).
+    has_changes: Cell<Option<((u64, u64), (bool, bool))>>,
     pub scroll_to_caret: bool,
     /// Set while a pointer-triggered command runs through `WordApp::run_keep_view`
     /// to suppress automatic scrolling to the caret.
@@ -326,17 +326,19 @@ impl CanvasState {
         self.layout_preview.as_ref()?.shown.as_ref()
     }
 
-    /// Whether the body has any tracked change, cached per `(document_id, rev)`.
-    pub(crate) fn has_changes(&self, s: &wordcraft_engine::Session) -> bool {
+    /// Cached `(has_changes, has_resolvable_changes)` per `(document_id, rev)`.
+    pub(crate) fn changes_state(&self, s: &wordcraft_engine::Session) -> (bool, bool) {
         let key = (s.document_id(), s.rev());
-        if let Some((rev, has)) = self.has_changes.get()
+        if let Some((rev, state)) = self.has_changes.get()
             && rev == key
         {
-            return has;
+            return state;
         }
-        let has = wordcraft_engine::cmd::review::has_changes(s);
-        self.has_changes.set(Some((key, has)));
-        has
+        let body = wordcraft_engine::cmd::review::has_changes(s);
+        let resolvable = body || wordcraft_engine::cmd::review::has_resolvable_changes(s);
+        let state = (body, resolvable);
+        self.has_changes.set(Some((key, state)));
+        state
     }
 
     /// Returns cached `(body.y, body.bottom)` pairs for `layout`, rebuilding only when the layout changes.
