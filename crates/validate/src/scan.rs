@@ -1163,11 +1163,15 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 }
                 let mut id = resolve_elem(reader.resolver(), e.name());
-                let Some(attrs) =
-                    open_checked_attributes(&e, part, (&state.declared, id.unknown.as_deref()), &mut entity_refs, &mut out, acc, |name, acc| {
-                        scan_general_ref(part, name, complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
-                    })
-                else {
+                let scope = PrefixScope {
+                    declared: &state.declared,
+                    unknown: id.unknown.as_deref(),
+                    res: reader.resolver(),
+                    entities: complete_entities.as_ref().map(|_| &entity_decls),
+                };
+                let Some(attrs) = open_checked_attributes(&e, part, &scope, &mut entity_refs, &mut out, acc, |name, acc| {
+                    scan_general_ref(part, name, complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
+                }) else {
                     break;
                 };
                 let was_suppressed = state.alt_depth > 0;
@@ -1217,11 +1221,15 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     root_count += 1;
                 }
                 let mut id = resolve_elem(reader.resolver(), e.name());
-                let Some(attrs) =
-                    open_checked_attributes(&e, part, (&state.declared, id.unknown.as_deref()), &mut entity_refs, &mut out, acc, |name, acc| {
-                        scan_general_ref(part, name, complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
-                    })
-                else {
+                let scope = PrefixScope {
+                    declared: &state.declared,
+                    unknown: id.unknown.as_deref(),
+                    res: reader.resolver(),
+                    entities: complete_entities.as_ref().map(|_| &entity_decls),
+                };
+                let Some(attrs) = open_checked_attributes(&e, part, &scope, &mut entity_refs, &mut out, acc, |name, acc| {
+                    scan_general_ref(part, name, complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
+                }) else {
                     break;
                 };
                 let was_suppressed = state.alt_depth > 0;
@@ -1497,13 +1505,22 @@ fn own_declarations(e: &BytesStart<'_>) -> Vec<String> {
     declarations(&attrs)
 }
 
+/// What is needed to record an opening tag's undeclared prefixes before its own declarations are pushed.
+struct PrefixScope<'a> {
+    declared: &'a [Vec<String>],
+    unknown: Option<&'a str>,
+    res: &'a NamespaceResolver,
+    entities: Option<&'a BTreeMap<String, String>>,
+}
+
 /// Collect an opening tag's attributes and check their values for illegal characters and malformed
 /// general references. `None` means the scan of the part stops here (`out.malformed` is set);
-/// `unknown_prefix` is the element's declared-scope and unknown prefix, noted when the attributes are malformed.
+/// `scope` is the element's declared scope and unknown prefix: when the attributes are malformed the element and
+/// attribute prefixes are still noted (with the tag's own declarations in scope) so the finding is not lost.
 fn open_checked_attributes<'a>(
     e: &'a BytesStart<'_>,
     part: &str,
-    unknown_prefix: (&[Vec<String>], Option<&str>),
+    scope: &PrefixScope<'_>,
     entity_refs: &mut EntityRefNotes,
     out: &mut PartScan,
     acc: &mut Acc,
@@ -1519,11 +1536,14 @@ fn open_checked_attributes<'a>(
     }
 
     let Some(attrs) = open_attributes(e, out) else {
-        push_unknown_prefix(out, unknown_prefix.0, &own_declarations(e), unknown_prefix.1);
+        push_unknown_prefix(out, scope.declared, &own_declarations(e), scope.unknown);
         return None;
     };
     scan_attr_refs(part, &attrs, acc);
     if check_attr_general_refs(part, &attrs, entity_refs, out, acc, resolve) {
+        let decls = declarations(&attrs);
+        push_unknown_prefix(out, scope.declared, &decls, scope.unknown);
+        check_prefixes(scope.declared, &attrs, scope.res, (&decls, scope.entities), out);
         return None;
     }
     Some(attrs)
@@ -4997,7 +5017,7 @@ fn check_attr_general_refs(
             };
             let body = &after[..end];
             if !attr_ref_body_ok(body) {
-                out.malformed = Some(format!("a `&` in an attribute value that does not start a valid reference (`&{body};`)"));
+                out.malformed = Some(format!("a `&` in an attribute value that does not start a valid reference (`&{};`)", clip_echo(body)));
                 return true;
             }
             if !body.starts_with('#') {
@@ -5029,6 +5049,15 @@ fn check_attr_general_refs(
         }
     }
     false
+}
+
+/// At most 24 characters of `text`, with an ellipsis when cut, for echoing attribute text in a message.
+fn clip_echo(text: &str) -> String {
+    const MAX: usize = 24;
+    match text.char_indices().nth(MAX) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
+    }
 }
 
 /// Whether the text between `&` and `;` is a character reference (`#N`, `#xH`) or an XML name.

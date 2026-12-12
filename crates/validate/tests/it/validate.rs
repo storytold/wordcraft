@@ -4405,6 +4405,37 @@ fn bare_ampersand_in_attribute_value_is_malformed() {
 }
 
 #[test]
+fn bare_ampersand_attribute_still_reports_undeclared_prefixes() {
+    // Element prefix, and an attribute prefix; `q` is never declared.
+    for body in [r#"<q:x a="R&D"/>"#, r#"<w:p q:a="R&D"/>"#] {
+        let mut d = Doc::minimal();
+        d.set_document(body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "{body}: {:?}", report.findings);
+        assert_finding(&report, "XML-MALFORMED", Some("word/document.xml"));
+        assert_finding(&report, "XML-UNDECLARED-PREFIX", Some("word/document.xml"));
+    }
+    // Unreferenced part: malformed alone is only a Warning, so the undeclared prefix must carry the Fail.
+    for body in [r#"<q:x a="R&D"/>"#, r#"<w:p q:a="R&D"/>"#] {
+        let mut d = Doc::minimal();
+        d.set("word/junk.xml", format!(r#"<j xmlns:w="{W_NS}">{body}</j>"#).into_bytes());
+        let report = validate(&d);
+        assert_finding(&report, "XML-UNDECLARED-PREFIX", Some("word/junk.xml"));
+        assert_ne!(report.verdict, Verdict::Pass, "{body}: {:?}", report.findings);
+    }
+}
+
+#[test]
+fn bad_reference_message_echoes_bounded_text() {
+    let long = "x".repeat(200);
+    let mut d = Doc::minimal();
+    d.set_document(&format!(r#"<w:p><w:pPr><w:pStyle w:val="&1{long};"/></w:pPr></w:p>"#));
+    let report = validate(&d);
+    let f = assert_finding(&report, "XML-MALFORMED", Some("word/document.xml"));
+    assert!(f.message.len() < 200, "{}", f.message);
+}
+
+#[test]
 fn valid_references_in_attribute_values_are_not_malformed() {
     let mut d = Doc::minimal();
     d.set_document(r#"<w:p><w:pPr><w:pStyle w:val="R&amp;D &#38; &#x26; &lt;&gt;&quot;&apos;"/></w:pPr></w:p>"#);
