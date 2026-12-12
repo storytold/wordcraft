@@ -2054,7 +2054,8 @@ fn find_eocd(bytes: &[u8]) -> Option<EocdSelection> {
                 first.disputed = true;
             }
         } else {
-            selected = Some(EocdSelection { footer: i, directory: candidate.directory, exact_end: candidate.comment_end == bytes.len(), disputed: false });
+            selected =
+                Some(EocdSelection { footer: i, directory: candidate.directory, exact_end: candidate.comment_end == bytes.len(), disputed: false });
         }
     }
     if exact_end { selected } else { None }
