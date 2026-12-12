@@ -2229,6 +2229,29 @@ fn struct_end_p_other_block_kinds() {
     assert_finding(&validate(&d), "STRUCT-END-P", Some("word/document.xml"));
 }
 
+/// Two prefixes bound to the SAME unresolved entity are one declaration
+/// scenario, not two: the cell ends in a table in every scenario
+/// (the known nested table, or the candidate that ends the cell under that
+/// binding), so STRUCT-END-P fires. Independent declarations keep the
+/// candidates apart and the ending stays unestablished.
+#[test]
+fn struct_end_p_shared_unresolved_binding_ends_in_table() {
+    let document_with = |q_val: &str, r_val: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:document SYSTEM "ext.dtd"><w:document xmlns:w="{W_NS}" xmlns:q="{q_val}" xmlns:r="{r_val}"><w:body><w:tbl><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><q:p/><r:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></r:tbl></w:tc></w:tr></w:tbl></w:body></w:document>"#
+            ),
+        );
+        d
+    };
+    let report = validate(&document_with("&e;", "&e;"));
+    assert!(has(&report, "STRUCT-END-P"), "shared binding: {:?}", report.findings);
+    let report = validate(&document_with("&e1;", "&e2;"));
+    assert!(!has(&report, "STRUCT-END-P"), "independent bindings: {:?}", report.findings);
+}
+
 /// Wrapper endings are unknown, not violations: an sdt, customXml or altChunk can hold a
 /// terminal paragraph the scanner does not descend into, so none of them is flagged.
 #[test]

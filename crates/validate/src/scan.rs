@@ -651,13 +651,27 @@ fn is_alternate_content(id: &ElemId) -> bool {
     id.ns == Some(NS_MC.as_bytes()) && id.local == "AlternateContent"
 }
 
-/// The last observed direct block child of a table cell.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Possible terminal-block outcomes for a table cell, across the interpretations
+/// its unresolved namespace bindings permit.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum TcEnd {
-    /// A paragraph satisfies the cell's terminal-block requirement.
-    Paragraph,
-    /// A nested table: the one non-paragraph ending calibration shows Word rejecting.
-    Other,
+    /// Every interpretation leaves no known terminal table: a paragraph, a wrapper
+    /// that may hold one, or no block yet.
+    #[default]
+    NoKnownTable,
+    /// Every interpretation leaves a terminal table: the one non-paragraph ending
+    /// calibration shows Word rejecting.
+    Table,
+    /// Whether the cell ends in a table depends on an unresolved element.
+    PossibleTable,
+}
+
+impl TcEnd {
+    /// Combine the outcome so far with a candidate that is terminal only under one
+    /// interpretation: agreement keeps the outcome, disagreement leaves it possible.
+    fn with_unresolved_block(self, candidate: Self) -> Self {
+        if self == candidate { self } else { Self::PossibleTable }
+    }
 }
 
 struct Frame {
@@ -708,8 +722,14 @@ struct Frame {
     tc_known_block: bool,
     /// A direct child of unresolved namespace named like a block element was seen in this cell.
     tc_unresolved_candidate: bool,
-    /// None also represents an unknown last block in skipped AlternateContent.
-    tc_last_block: Option<TcEnd>,
+    /// The cell's terminal outcome if none of the inherited unresolved bindings is
+    /// WordprocessingML, folded with any locally declared candidates.
+    tc_end: TcEnd,
+    /// The last direct block each inherited unresolved binding could supply, keyed by
+    /// the binding's raw value: prefixes declared with the same value share one
+    /// binding (their namespace names come from the same replacement text), while a
+    /// tag declaring a different value starts a separate candidate.
+    tc_binding_ends: Vec<(Vec<u8>, TcEnd)>,
     is_del: bool,
     is_wrapper: bool,
     /// This frame is an `mc:AlternateContent` element.
@@ -747,6 +767,10 @@ struct State {
     /// The `NOTE_*` collections an attribute or parent of unresolved namespace left unestablished.
     note_loss: u8,
     declared: Vec<Vec<String>>,
+    /// Raw `xmlns:prefix` values per open element scope, parallel to `declared`:
+    /// cell-ending candidates are keyed by the binding value in effect, which the
+    /// prefix-only `declared` stack does not retain.
+    ns_values: Vec<Vec<(String, Vec<u8>)>>,
     /// The pairing families (`FAMILY_*`) an element of unresolved namespace could belong to, by its local name: a
     /// counterpart of that family may hide in it, so that family's completion reports cannot run (`ElemId::unresolved`).
     unresolved_families: u8,
@@ -1089,7 +1113,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.ns_values*2,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1175,6 +1199,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 state.unresolved_alt_content |= in_unresolved_alt(&state);
                 let decls = declarations(&attrs);
                 state.declared.push(decls);
+                state.ns_values.push(raw_declarations(&attrs));
                 note_unresolved_element(&mut state, &mut id, &[]);
                 record_root_profile(&mut state, is_root, &id);
                 let is_alt = enter_alt(&mut state, &id, part, acc);
@@ -1260,6 +1285,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             }
             Ok(Event::End(_)) => {
                 state.declared.pop();
+                state.ns_values.pop();
                 if let Some(f) = state.frames.pop() {
                     if f.alt {
                         exit_alt(&mut state, part, &mut out, acc);
@@ -1544,7 +1570,7 @@ fn in_unresolved_alt(state: &State) -> bool {
 fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.alt_stack*1,field.frames*1,type.Vec*1";
+        collections: "field.alt_stack*1,field.frames*1,field.tc_binding_ends*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1580,7 +1606,8 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
             f.tc_has_block = true;
             f.tc_known_block = true;
             // The skipped branch may end in a paragraph; do not infer its terminal kind.
-            f.tc_last_block = None;
+            f.tc_end = TcEnd::NoKnownTable;
+            f.tc_binding_ends.clear();
         }
     }
     is_alt
@@ -1664,6 +1691,15 @@ fn flush_unclosed_pending_dml(state: &mut State, out: &mut PartScan, cap: usize)
 
 /// Construct a stack frame for the element indicating whether it is a table cell, deletion, or revision wrapper.
 fn frame_for(id: &ElemId) -> Frame {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "one element's frame";
+        loss: "none; the frame starts empty";
+        fallback: "not applicable";
+        package_loss: "independent";
+    }
+
     let w = id.w();
     let local = id.local.as_str();
     Frame {
@@ -1703,7 +1739,8 @@ fn frame_for(id: &ElemId) -> Frame {
         tc_has_block: false,
         tc_known_block: false,
         tc_unresolved_candidate: false,
-        tc_last_block: None,
+        tc_end: TcEnd::NoKnownTable,
+        tc_binding_ends: Vec::new(),
         is_del: w && local == "del",
         is_wrapper: w && matches!(local, "ins" | "del" | "moveFrom" | "moveTo"),
         alt: false,
@@ -1719,7 +1756,7 @@ fn frame_for(id: &ElemId) -> Frame {
 fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-END-P,STRUCT-TC-NO-P";
-        collections: "field.withheld*1";
+        collections: "field.tc_binding_ends*1,field.withheld*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1729,8 +1766,19 @@ fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mu
     if !f.is_tc || !role.is_main() {
         return;
     }
-    if f.tc_has_block && f.tc_last_block == Some(TcEnd::Other) {
-        acc.add(&crate::STRUCT_END_P, Some(part.to_string()), format!("w:tc in {part} does not end with a paragraph"));
+    // Each retained candidate can be the last block, with its binding read as
+    // WordprocessingML and the competing bindings read as foreign: the ending is
+    // decided only when every interpretation agrees.
+    let mut outcome = f.tc_end;
+    for (_, end) in &f.tc_binding_ends {
+        outcome = outcome.with_unresolved_block(*end);
+    }
+    match outcome {
+        TcEnd::Table => acc.add(&crate::STRUCT_END_P, Some(part.to_string()), format!("w:tc in {part} does not end with a paragraph")),
+        TcEnd::PossibleTable => {
+            state.withheld.insert("STRUCT-END-P");
+        }
+        TcEnd::NoKnownTable => {}
     }
     if !f.tc_has_block {
         acc.add(&crate::STRUCT_TC_NO_P, Some(part.to_string()), format!("w:tc in {part} has no block-level content"));
@@ -1765,28 +1813,42 @@ fn note_withheld(state: &State, part: &str, acc: &mut Acc) {
 /// A block-level child satisfies its enclosing `w:tc` (ECMA-376 Part 1 §17.4.65: a cell with no
 /// block content is corrupt). Only the immediately enclosing frame is checked, so a run-level
 /// `w:sdt` inside a `w:p` does not satisfy the cell. Also record the terminal block kind.
-fn mark_block_content(state: &mut State, id: &ElemId) {
+fn mark_block_content(state: &mut State, id: &ElemId, attrs: &[Attribute], own_on_stack: bool) {
     observation_contract! {
         rules: "-";
-        collections: "field.frames*2";
+        collections: "field.frames*2,field.tc_binding_ends*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    if id.unresolved {
-        // It may be a paragraph or a table (by its local name): the cell has block content, of unknown last kind.
-        if matches!(id.local.as_str(), "p" | "tbl" | "sdt" | "customXml" | "altChunk")
-            && let Some(f) = state.frames.last_mut().filter(|f| f.is_tc)
-        {
-            f.tc_has_block = true;
-            f.tc_unresolved_candidate = true;
-            f.tc_last_block = None;
-        }
+    if !(id.w() || id.unresolved) || !matches!(id.local.as_str(), "p" | "tbl" | "sdt" | "customXml" | "altChunk") {
         return;
     }
-    if !id.w() || !matches!(id.local.as_str(), "p" | "tbl" | "sdt" | "customXml" | "altChunk") {
+    // A nested table is the only calibrated non-paragraph ending. A wrapper can
+    // contain a terminal paragraph that this check does not inspect, so every
+    // other block kind leaves no known terminal table.
+    let end = if id.local == "tbl" { TcEnd::Table } else { TcEnd::NoKnownTable };
+    if id.unresolved {
+        // It may be a paragraph or a table (by its local name): the cell has block
+        // content whose terminal kind is a candidate, keyed by the namespace
+        // binding in effect for its prefix.
+        let binding = cell_binding_key(state, id, attrs, own_on_stack);
+        if let Some(f) = state.frames.last_mut().filter(|f| f.is_tc) {
+            f.tc_has_block = true;
+            f.tc_unresolved_candidate = true;
+            match binding {
+                Some(key) => {
+                    if let Some(slot) = f.tc_binding_ends.iter_mut().find(|(k, _)| *k == key) {
+                        slot.1 = end;
+                    } else {
+                        f.tc_binding_ends.push((key, end));
+                    }
+                }
+                None => f.tc_end = f.tc_end.with_unresolved_block(end),
+            }
+        }
         return;
     }
     if let Some(f) = state.frames.last_mut()
@@ -1794,16 +1856,63 @@ fn mark_block_content(state: &mut State, id: &ElemId) {
     {
         f.tc_has_block = true;
         f.tc_known_block = true;
-        // Only a nested table is a *known* non-paragraph ending (calibration fixture 32).
-        // The wrapper kinds (sdt, customXml, altChunk) can hold a terminal paragraph the
-        // scanner does not descend into, so they leave the terminal kind unknown — the
-        // same treatment a skipped AlternateContent branch gets in enter_alt.
-        f.tc_last_block = match id.local.as_str() {
-            "p" => Some(TcEnd::Paragraph),
-            "tbl" => Some(TcEnd::Other),
-            _ => None,
-        };
+        f.tc_end = end;
+        f.tc_binding_ends.clear();
     }
+}
+
+/// The binding key for an unresolved element's cell-ending candidate: the raw
+/// namespace value in effect for its prefix, when that binding is inherited —
+/// the element does not redeclare the prefix, or redeclares it with the same
+/// raw value its ancestors carry. A divergent own redeclaration starts a
+/// candidate of its own (reported as no key, folding into the cell's base
+/// track); a prefix declared nowhere keys by its own name.
+fn cell_binding_key(state: &State, id: &ElemId, attrs: &[Attribute], own_on_stack: bool) -> Option<Vec<u8>> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.ns_values*3,type.Vec*1";
+        scope: "one unresolved element and the namespace declarations in scope for it";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let prefix = id.unknown.as_deref()?;
+    let own = attrs
+        .iter()
+        .filter_map(|a| a.key.as_ref().strip_prefix(b"xmlns:").filter(|p| !p.is_empty()).map(|p| (p, &a.value)))
+        .find(|(p, _)| *p == prefix.as_bytes())
+        .map(|(_, v)| v);
+    let scopes = if own_on_stack { &state.ns_values[..state.ns_values.len().saturating_sub(1)] } else { &state.ns_values[..] };
+    let ancestor = scopes.iter().rev().find_map(|scope| scope.iter().find(|(p, _)| p == prefix).map(|(_, v)| v));
+    match own {
+        Some(value) if Some(&value[..]) != ancestor.map(|v| &v[..]) => None,
+        _ => Some(ancestor.cloned().or_else(|| own.map(|v| v.to_vec())).unwrap_or_else(|| prefix.as_bytes().to_vec())),
+    }
+}
+
+/// The raw `xmlns:prefix` declarations of one element, for the binding stack:
+/// unlike `declarations`, the values are retained verbatim.
+fn raw_declarations(attrs: &[Attribute]) -> Vec<(String, Vec<u8>)> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*2";
+        scope: "one element's namespace declarations";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    attrs
+        .iter()
+        .filter_map(|a| {
+            let p = a.key.as_ref().strip_prefix(b"xmlns:")?;
+            if p.is_empty() {
+                return None;
+            }
+            Some((lossy(p), a.value.clone().into_owned()))
+        })
+        .collect()
 }
 
 /// Whether the wrapper frame at `idx` (a `w:sdtContent` or `w:customXml`) sits
@@ -3043,7 +3152,7 @@ fn restore_branch(state: &mut State, prev: Option<(u32, bool, bool)>) {
 }
 
 fn on_open(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, role: PartRole, part: &str, acc: &mut Acc) {
-    mark_block_content(state, id);
+    mark_block_content(state, id, attrs, true);
     check_math_placement(state, id, role, part, acc);
     check_protection(id, attrs, res, role, part, acc);
     check_header_source(state, id, role, part, acc);
@@ -3068,7 +3177,7 @@ fn on_empty(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespace
         package_loss: "independent";
     }
 
-    mark_block_content(state, id);
+    mark_block_content(state, id, attrs, false);
     check_math_placement(state, id, role, part, acc);
     check_protection(id, attrs, res, role, part, acc);
     check_header_source(state, id, role, part, acc);
