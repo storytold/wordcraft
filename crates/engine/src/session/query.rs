@@ -99,8 +99,24 @@ impl Session {
     }
 
     pub fn touch(&mut self) {
+        if self.run_depth == 0 {
+            self.sync_external_dirty();
+        }
+        self.touch_mutating();
+    }
+
+    /// Bump the revision, assign a fresh state identity and mark dirty without re-running
+    /// external-dirty reconciliation (used inside [`Session::run`] after entry reconciliation).
+    pub(super) fn touch_mutating(&mut self) {
         self.rev = self.rev.wrapping_add(1);
+        self.state_id = self.alloc_state_id();
         self.dirty = true;
+        self.dirty_synced = true;
+    }
+
+    /// Monotonic identity of the active document's current state.
+    pub(crate) fn state_id(&self) -> u64 {
+        self.state_id
     }
 
     /// Current Find result ranges, refreshed after edits without moving the selection or

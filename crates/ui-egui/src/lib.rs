@@ -137,6 +137,9 @@ struct SaveInFlight {
     document: u64,
     /// Whether it marked the document saved (a Save in a format that keeps everything).
     marked_saved: bool,
+    /// Pending save token returned by [`wordcraft_engine::Session::begin_save`] while the picker
+    /// is open, confirmed only once the save reaches its destination.
+    pending_save: Option<wordcraft_engine::PendingSave>,
     /// The session revision when the save started: a later edit isn't in that save.
     rev: u64,
     /// Puts back what a Save stamped (zoom, author, dates, revision) and the dirty flag, when the

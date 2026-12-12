@@ -336,6 +336,16 @@ impl WordApp {
             // An export is a copy, and so is a save in a format that doesn't keep everything (a
             // page image, plain text): the document itself still has unsaved changes.
             let marked_saved = matches!(id, "file.save" | "file.saveAs") && !as_copy && keeps_everything(&name);
+            // Save As tells the host page the document is now this file, which it only is when the
+            // save marks it saved. A Save under a name the page never sent (an untitled document,
+            // an imported .doc saved as .docx) is a new file too, never an overwrite.
+            let opened_name = self.session.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
+            let new_file = id == "file.saveAs" || opened_name.as_deref() != Some(name.as_str());
+            let len = bytes.len();
+            // PLAN: assumed `self.host.files()` is the app's `craft::host::Files`.
+            let request = PickRequest::save("document").file_name(name.clone()).save_as(marked_saved && new_file);
+            let ticket = self.host.files().save(request, bytes);
+            let pending_save = marked_saved.then(|| self.session.begin_save());
             // The ticket's answer may be a failure: what the save stamped is put back then (`settle_saves`).
             // A copy already restored its stamps above, so settling it leaves the document's own stamps alone.
             let undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>> =
@@ -349,28 +359,19 @@ impl WordApp {
                             session.doc.core.modified,
                             session.doc.core.revision,
                         ) = before_stamp;
-                        session.dirty = dirty;
+                        if let Some(pending) = pending_save {
+                            session.cancel_save(pending);
+                        } else {
+                            session.dirty = dirty;
+                        }
                     }) as Box<dyn FnOnce(&mut wordcraft_engine::Session)>
                 });
-            // Save As tells the host page the document is now this file, which it only is when the
-            // save marks it saved. A Save under a name the page never sent (an untitled document,
-            // an imported .doc saved as .docx) is a new file too, never an overwrite.
-            let opened_name = self.session.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
-            let new_file = id == "file.saveAs" || opened_name.as_deref() != Some(name.as_str());
-            let len = bytes.len();
-            // PLAN: assumed `self.host.files()` is the app's `craft::host::Files`.
-            let request = PickRequest::save("document").file_name(name.clone()).save_as(marked_saved && new_file);
-            let ticket = self.host.files().save(request, bytes);
-            if marked_saved {
-                self.session.dirty = false;
-                // PLAN(shell-w8): `settle_saves` sets `session.path` when the answer's `records_file()` is true (S-L159).
-            }
             // The browser's picker writes the file later (#1315): until it says how that went
             // (`settle_saves` reads the ticket), the document's save isn't confirmed.
             let document = self.session.document_id();
             let rev = self.session.rev();
             let pending = ticket.0;
-            self.saves_in_flight.push(SaveInFlight { ticket, name: name.clone(), document, marked_saved, rev, undo_stamp });
+            self.saves_in_flight.push(SaveInFlight { ticket, name: name.clone(), document, marked_saved, pending_save, rev, undo_stamp });
             return Ok(json!({"downloaded": name, "bytes": len, "pendingSave": pending}));
         }
         let document = self.session.document_id();

@@ -356,7 +356,7 @@ pub(super) fn finish(s: &mut Session, v: &Value) -> CmdResult {
         return Ok(json!({"records": count, "path": path}));
     }
     s.add_document(out);
-    s.dirty = true;
+    s.invalidate_saved_state();
     Ok(json!({"records": count}))
 }
 
