@@ -702,16 +702,22 @@ fn paras_equal_modulo_section_parts(orig: &Paragraph, rev: &Paragraph, orig_to_r
     }
 }
 
-/// Whether a paragraph carries any tracked revision metadata (on runs, paragraph mark, paragraph
-/// properties, or section break).
-fn para_has_revisions(p: &Paragraph) -> bool {
+/// Whether a paragraph carries any tracked revision metadata on its runs, paragraph mark, or
+/// paragraph properties (excluding section-break `fmt_change`, which is reconciled separately via
+/// [`merge_section`]).
+fn para_has_non_section_revisions(p: &Paragraph) -> bool {
     p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some() || r.props.fmt_change.is_some())
         || p.mark.ins.is_some()
         || p.mark.del.is_some()
         || p.mark.fmt_change.is_some()
         || p.props.fmt_change.is_some()
         || p.props.num_change.is_some()
-        || p.section.as_deref().is_some_and(|s| s.fmt_change.is_some())
+}
+
+/// Whether a paragraph carries any tracked revision metadata (on runs, paragraph mark, paragraph
+/// properties, or section break).
+fn para_has_revisions(p: &Paragraph) -> bool {
+    para_has_non_section_revisions(p) || p.section.as_deref().is_some_and(|s| s.fmt_change.is_some())
 }
 
 /// Whether a paragraph carries a tracked insertion or deletion on its paragraph mark.
@@ -945,10 +951,12 @@ fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> Option<GatedRelocatio
     let needs_split_groups = if moving_earlier { span.iter().any(|o| o.rev_para().is_some()) } else { span.iter().any(|o| o.orig_para().is_some()) };
     if needs_split_groups {
         // Avoid duplicating inline objects (note refs, text boxes, comments) or overwriting
-        // pending revisions across split-group alternatives.
+        // pending revisions across split-group alternatives. Ignore `rev_para.section.fmt_change`
+        // here because `apply_gated_relocation` replaces the carrier's section with `merge_section`
+        // (which strips `rev_sec.fmt_change` symmetrically in both move directions).
         let clean = span.iter().all(|o| {
             o.orig_para().is_none_or(|p| p.objects.is_empty() && !para_has_ins_del(p))
-                && o.rev_para().is_none_or(|p| p.objects.is_empty() && !para_has_revisions(p))
+                && o.rev_para().is_none_or(|p| p.objects.is_empty() && !para_has_non_section_revisions(p))
         });
         if !clean {
             return None;

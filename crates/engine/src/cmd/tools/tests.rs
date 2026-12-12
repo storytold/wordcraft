@@ -6170,4 +6170,53 @@ fn compare_gate_rejects_pending_revisions_on_carriers_and_split_sources() {
             assert_eq!(rej.doc.sections()[0].1.margin_left, 38.0, "control pending sectPrChange ({mode}): Reject All restores 38 pt");
         }
     }
+
+    // Control 3 (Item 1 symmetry): a revised-only pending `w:sectPrChange` is admitted symmetrically
+    // in both directions (B->A and A->B), whether visible page setup changes or stays identical,
+    // matching base: Accept All keeps the revised visible setup and Reject All restores the
+    // original's 54 pt break on its original carrier.
+    for (tag, rev_margin) in [("same visible margin", 54.0_f32), ("changed visible margin", 90.0_f32)] {
+        let build_clean_break = |break_on_a: bool| -> Document {
+            let mut doc = Document::new();
+            let mut a = Paragraph::with_text("A", CharProps::default());
+            let mut b = Paragraph::with_text("B", CharProps::default());
+            if break_on_a {
+                a.section = Some(Box::new(make_sec(54.0)));
+            } else {
+                b.section = Some(Box::new(make_sec(54.0)));
+            }
+            doc.body = vec![para_block(a), para_block(b), para_block(Paragraph::with_text("Z", CharProps::default()))];
+            doc.last_section = make_sec(72.0);
+            doc
+        };
+        let build_rev_sect_change = |break_on_a: bool| -> Document {
+            let mut doc = Document::new();
+            doc.revisions.push(Revision::new(RevisionKind::Format, "Prior", "2026-01-01T00:00:00Z"));
+            let mut a = Paragraph::with_text("A", CharProps::default());
+            let mut b = Paragraph::with_text("B", CharProps::default());
+            let mut sp = make_sec(rev_margin);
+            sp.fmt_change = PropChange::boxed(0, SectionProps { margin_left: 38.0, ..SectionProps::default() });
+            if break_on_a {
+                a.section = Some(Box::new(sp));
+            } else {
+                b.section = Some(Box::new(sp));
+            }
+            doc.body = vec![para_block(a), para_block(b), para_block(Paragraph::with_text("Z", CharProps::default()))];
+            doc.last_section = make_sec(if rev_margin >= 90.0 { 108.0 } else { 72.0 });
+            doc
+        };
+
+        let cases = [
+            (format!("revised-only sectPrChange B->A ({tag})"), build_clean_break(false), build_rev_sect_change(true)),
+            (format!("revised-only sectPrChange A->B ({tag})"), build_clean_break(true), build_rev_sect_change(false)),
+        ];
+        for (label, orig, rev) in cases {
+            let (res, marked, orig_rt, rev_rt) = run_compare_docs(&orig, &rev, json!({}));
+            let nh = res["notHonoured"].as_array().expect("notHonoured array");
+            assert!(!nh.iter().any(|v| v == "sections"), "{label}: must be admitted symmetrically (got {nh:?})");
+            let mut want_acc = Session::new(rev_rt);
+            want_acc.run("review.acceptAll", &json!({})).unwrap();
+            assert_endpoints(&label, &marked, &want_acc.doc, &orig_rt);
+        }
+    }
 }
