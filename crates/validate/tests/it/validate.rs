@@ -2017,11 +2017,7 @@ fn num_dangling_conflicted_singletons_are_unknown_in_both_orders() {
         );
         let report = validate(&d);
         assert!(!has(&report, "NUM-DANGLING"), "{a_types:?}/{b_types:?}: {:?}", report.findings);
-        assert!(
-            report.coverage_notes.iter().any(|n| n.contains("unknown numbering selection")),
-            "notes: {:?}",
-            report.coverage_notes
-        );
+        assert!(report.coverage_notes.iter().any(|n| n.contains("unknown numbering selection")), "notes: {:?}", report.coverage_notes);
     }
 }
 
@@ -2054,18 +2050,11 @@ fn num_dangling_incomplete_manifest_default_is_unexamined_not_conflicted() {
     let report = validate(&d);
     assert!(!has(&report, "NUM-DANGLING"), "{:?}", report.findings);
     assert!(
-        report
-            .coverage_notes
-            .iter()
-            .any(|n| n.contains("unknown numbering selection") && n.contains("source discovery was not fully examined")),
+        report.coverage_notes.iter().any(|n| n.contains("unknown numbering selection") && n.contains("source discovery was not fully examined")),
         "notes: {:?}",
         report.coverage_notes
     );
-    assert!(
-        !report.coverage_notes.iter().any(|n| n.contains("conflicting content-type declaration")),
-        "notes: {:?}",
-        report.coverage_notes
-    );
+    assert!(!report.coverage_notes.iter().any(|n| n.contains("conflicting content-type declaration")), "notes: {:?}", report.coverage_notes);
 }
 
 /// A conflicted Override pair for docProps/custom.xml establishes no
@@ -2086,11 +2075,7 @@ fn prop_dup_name_conflicted_singleton_is_withheld() {
         );
         let report = validate(&d);
         assert!(!has(&report, "PROP-DUP-NAME"), "{overrides:?}: {:?}", report.findings);
-        assert!(
-            report.coverage_notes.iter().any(|n| n.contains("custom-properties selection is unknown")),
-            "notes: {:?}",
-            report.coverage_notes
-        );
+        assert!(report.coverage_notes.iter().any(|n| n.contains("custom-properties selection is unknown")), "notes: {:?}", report.coverage_notes);
     }
 }
 

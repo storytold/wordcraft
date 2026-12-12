@@ -1871,7 +1871,12 @@ fn mark_block_content(state: &mut State, id: &ElemId, attrs: &[Attribute], own_o
 /// raw value its ancestors carry. A divergent own redeclaration starts a
 /// candidate of its own (reported as no key, folding into the cell's base
 /// track); a prefix declared nowhere keys by its own name.
-fn cell_binding_key<'a>(ns_values: &'a [Vec<(String, Vec<u8>)>], id: &'a ElemId<'a>, attrs: &'a [Attribute<'a>], own_on_stack: bool) -> Option<Cow<'a, [u8]>> {
+fn cell_binding_key<'a>(
+    ns_values: &'a [Vec<(String, Vec<u8>)>],
+    id: &'a ElemId<'a>,
+    attrs: &'a [Attribute<'a>],
+    own_on_stack: bool,
+) -> Option<Cow<'a, [u8]>> {
     observation_contract! {
         rules: "-";
         collections: "field.ns_values*1,type.Vec*2";
@@ -1889,11 +1894,7 @@ fn cell_binding_key<'a>(ns_values: &'a [Vec<(String, Vec<u8>)>], id: &'a ElemId<
         .iter()
         .filter_map(|a| {
             let key = a.key.as_ref();
-            if key == b"xmlns" {
-                Some((&b""[..], &a.value))
-            } else {
-                key.strip_prefix(b"xmlns:").filter(|p| !p.is_empty()).map(|p| (p, &a.value))
-            }
+            if key == b"xmlns" { Some((&b""[..], &a.value)) } else { key.strip_prefix(b"xmlns:").filter(|p| !p.is_empty()).map(|p| (p, &a.value)) }
         })
         .find(|(p, _)| *p == prefix.as_bytes())
         .map(|(_, v)| v);
