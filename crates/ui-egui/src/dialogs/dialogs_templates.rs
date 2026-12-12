@@ -191,6 +191,12 @@ fn text_of(x: &Value, k: &str) -> String {
     x.get(k).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
+/// A previously selected style may disappear from the other file after an export folds it into
+/// a linked pair. Only restore a selection the reloaded list still shows (#10125 review).
+fn other_has(other: &[(String, String, bool)], name: &str) -> bool {
+    other.iter().any(|(candidate, _, _)| candidate == name)
+}
+
 /// The Organizer used to show the document's raw English style names even in a translated UI.
 /// Built-in names go through the same display translation as the styles pane; author styles keep
 /// exactly the name they were given, in both lists.
@@ -435,7 +441,12 @@ fn organizer_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
                 let reload_failed = loaded.is_err();
                 if let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) {
                     d.apply_loaded(&path, loaded);
-                    d.right = selected;
+                    // A linked pair can fold the exported character style into its paragraph
+                    // partner, hiding the old name from the reloaded list. Keeping `right` then
+                    // would leave Copy enabled while no visible row is selected (#10125 review).
+                    if !reload_failed && other_has(&d.other, &selected) {
+                        d.right = selected;
+                    }
                     if !export_failed && !reload_failed && let Some(message) = export_skipped {
                         d.message = message;
                     }
@@ -599,5 +610,12 @@ mod tests {
         assert_eq!(org.file, path.to_string_lossy(), "the picked path reaches the organizer");
         assert!(org.other.iter().any(|(name, _, _)| name == "FromOther"), "the right list loads the picked file's styles: {:?}", org.other);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_exported_style_hidden_by_a_linked_pair_is_no_longer_restored_as_selected() {
+        let other = vec![("Paragraph Style".to_string(), "paragraph".to_string(), false)];
+        assert!(other_has(&other, "Paragraph Style"));
+        assert!(!other_has(&other, "Character Style"), "the folded-away style must not stay selected");
     }
 }
