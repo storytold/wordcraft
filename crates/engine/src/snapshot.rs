@@ -34,6 +34,10 @@ pub struct EditSnapshot {
     /// The body's replacement epoch then: a previewed replacement that is rolled back is not a
     /// replacement after all.
     pub(super) ime_body_epoch: u64,
+    /// The active document's heading-map provenance then: an apply previewed and then rolled
+    /// back must not leave recorded paths that make `edit.repeat` skip a write that never
+    /// committed (#10126 round-7b review).
+    pub(super) heading_applied: Option<crate::session::SharedHeadingApplied>,
 }
 
 /// Undo steps that the commands run between [`Session::edit_snapshot`] and [`Session::restore`]
@@ -56,9 +60,10 @@ impl EditSnapshot {
 }
 
 /// What `run` keeps to take a failed mutating command back: the document, the selection, the
-/// undo and redo stacks, the open typing group, the undo steps dropped so far and the column
-/// block.
-pub(super) type RunSnapshot = (Document, Selection, Vec<Arc<Undo>>, Vec<Arc<Undo>>, bool, u64, Option<ColumnBlock>);
+/// undo and redo stacks, the open typing group, the undo steps dropped so far, the column block
+/// and the heading-map provenance of the command's document (a protected-region post-check can
+/// reject an apply after it recorded written paths — #10126 round-7 review).
+pub(super) type RunSnapshot = (Document, Selection, Vec<Arc<Undo>>, Vec<Arc<Undo>>, bool, u64, Option<ColumnBlock>, Option<crate::session::SharedHeadingApplied>);
 
 /// A layout made and what it was made for: ((revision, proofing dictionaries' generation), width, read height, view, read line
 /// spacing, layout, proofing, outline, (deletions left out, deletions marked Hidden, body

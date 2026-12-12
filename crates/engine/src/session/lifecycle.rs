@@ -156,6 +156,8 @@ impl Session {
             md_file,
             picture_looks,
             last_command: None,
+            replaying: false,
+            heading_applied: std::collections::BTreeMap::new(),
             recording: None,
             macros: Default::default(),
             versions,

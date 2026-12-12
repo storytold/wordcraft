@@ -1,5 +1,6 @@
 //! The editing session: document, selection, undo/redo, layout, view state.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -24,6 +25,20 @@ mod run;
 mod snapshot;
 
 use crate::doc_state;
+
+/// Provenance of one document's last `applyHeadingStyles`: which map produced it and which
+/// paragraphs that application actually wrote. Reuse on `edit.repeat` only when the map identity
+/// matches — a later application of a different map must not inherit these paths (#10126 review).
+/// Held behind an `Arc` so undo checkpoints, run snapshots and edit snapshots share the immutable
+/// record instead of copying every path on every step (#10126 review, finding 4897526043).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeadingApplied {
+    pub(crate) map_sig: String,
+    pub(crate) paths: BTreeSet<Path>,
+}
+/// Shared, immutable heading provenance: a `Path` owns a vector, so a map of thousands of written
+/// paragraphs would otherwise be cloned into every undo step after one apply.
+pub(crate) type SharedHeadingApplied = Arc<HeadingApplied>;
 use crate::ime as ime_state;
 use crate::locale;
 use crate::prefs;
@@ -213,6 +228,16 @@ pub struct Session {
     pub picture_looks: std::collections::HashMap<String, crate::cmd::objects::PictureLook>,
     /// Last mutating command (Repeat).
     pub last_command: Option<(String, Value)>,
+    /// Set by `edit.repeat` just before it replays the last mutating command, so a handler can
+    /// tell a replay from a first call. Consumed by the handler it is meant for (#10126 review).
+    pub replaying: bool,
+    /// Paragraphs each document's last `applyHeadingStyles` actually wrote, keyed by document id:
+    /// an `edit.repeat` replay leaves those paragraphs alone, but switching to another document
+    /// (same paths, different paragraphs) must not inherit the record, and returning to the first
+    /// document must still find its own record. Undo/Redo clears the active document's entry
+    /// because the recorded write no longer exists in the restored document. A no-op replay
+    /// carries the entry forward instead of replacing it with an empty set (#10126 round-6 review).
+    pub heading_applied: std::collections::BTreeMap<u64, SharedHeadingApplied>,
     /// Macro being recorded: (name, steps).
     pub recording: Option<(String, Vec<(String, Value)>)>,
     pub macros: std::collections::BTreeMap<String, Vec<(String, Value)>>,

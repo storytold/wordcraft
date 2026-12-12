@@ -278,6 +278,8 @@ impl Session {
             windows: _,
             status: _,
             last_command: _,
+            replaying: _,
+            heading_applied: _,
             recording: _,
             macros: _,
             building_blocks: _,
@@ -691,7 +693,7 @@ impl Session {
     /// the command ended up in another document (it opened or made one) and left the first
     /// document's text as it was: opening a document is no edit to undo there.
     pub(super) fn put_back_parked(&mut self, id: u64, before: Option<super::RunSnapshot>) {
-        let Some((doc, sel, history, redo, typing_open, evicted, column)) = before else { return };
+        let Some((doc, sel, history, redo, typing_open, evicted, column, heading_applied)) = before else { return };
         if !self.is_open(id) {
             return;
         }
@@ -705,6 +707,11 @@ impl Session {
             s.typing_open = typing_open;
             s.undo_evicted = evicted;
             s.column = column;
+            if let Some(h) = heading_applied {
+                s.heading_applied.insert(id, h.clone());
+            } else {
+                s.heading_applied.remove(&id);
+            }
         });
     }
 }

@@ -19,6 +19,7 @@ pub mod find_pattern;
 pub mod fmt_revisions;
 pub mod font;
 pub mod format;
+pub mod heading_tools;
 pub mod index;
 pub mod ink_shape;
 pub mod insert;
@@ -70,6 +71,7 @@ pub fn registry() -> Registry {
     v.extend(edit::specs());
     v.extend(paste::specs());
     v.extend(format::specs());
+    v.extend(heading_tools::specs());
     v.extend(font::specs());
     v.extend(phonetic::specs());
     v.extend(para::specs());

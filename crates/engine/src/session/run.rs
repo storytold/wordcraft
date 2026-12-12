@@ -165,6 +165,7 @@ impl Session {
                 self.typing_open,
                 self.undo_evicted,
                 self.column.clone(),
+                self.heading_applied.get(&home).cloned(),
             ))
         } else {
             None
@@ -323,7 +324,7 @@ impl Session {
                     self.bib_style = bib_style;
                     self.merge.preview = merge_preview;
                 }
-                if let Some((d, s, h, r, t, ev, c)) = before_doc {
+                if let Some((d, s, h, r, t, ev, c, ha)) = before_doc {
                     self.doc = d;
                     self.sel = s;
                     self.hf_return = hf_return_before;
@@ -333,6 +334,14 @@ impl Session {
                     // The steps the command pushed out are back, so they no longer count as gone.
                     self.undo_evicted = ev;
                     self.column = c;
+                    // The command's document write was rolled back; its recorded heading paths
+                    // must go with it, or a later Repeat skips a write that never committed
+                    // (#10126 round-7 review, finding 4897182122).
+                    if let Some(h) = ha {
+                        self.heading_applied.insert(home, h);
+                    } else {
+                        self.heading_applied.remove(&document_id_before);
+                    }
                     // Its step is gone with them: its undo group has none to merge into.
                     if pushed {
                         self.join_anchor = false;
@@ -442,7 +451,7 @@ impl Session {
             // it, and `document_id` catches any other that does (through
             // `set_document`, which starts a new history the old one must not overwrite).
             let unchanged = |s: &Session| match (before_doc, pending_before) {
-                (Some((doc, sel, _, _, _, _, column)), Some(pending)) => {
+                (Some((doc, sel, _, _, _, _, column, _)), Some(pending)) => {
                     !replaces_document && s.document_id == document_id_before && s.unchanged(doc, sel, column, pending)
                 }
                 _ => false,
@@ -467,11 +476,19 @@ impl Session {
                 // they were, so the redo stack survives and no step is evicted. The
                 // group it belonged to is left without a step of its own, so the next
                 // command in it starts one.
-                if let Some((_, _, history, redo, typing_open, evicted, _)) = before_doc {
+                if let Some((_, _, history, redo, typing_open, evicted, _, ha)) = before_doc {
                     self.history = history.clone();
                     self.redo = redo.clone();
                     self.typing_open = *typing_open;
                     self.undo_evicted = *evicted;
+                    // A no-op left no write behind: keep the provenance exactly as it was, or the
+                    // next Repeat would see a fresh signature and re-infer a correctly applied
+                    // paragraph (#10126 round-7 review).
+                    if let Some(h) = ha {
+                        self.heading_applied.insert(document_id_before, h.clone());
+                    } else {
+                        self.heading_applied.remove(&document_id_before);
+                    }
                 }
                 if let Some(dirty) = dirty_before {
                     self.dirty = dirty;
@@ -599,7 +616,7 @@ impl Session {
                     for d in opened {
                         let _ = self.close_document(d);
                     }
-                    if let Some((d, s, h, r, t, ev, c)) = before_doc {
+                    if let Some((d, s, h, r, t, ev, c, ha)) = before_doc {
                         self.doc = d;
                         self.sel = s;
                         self.history = h;
@@ -607,6 +624,11 @@ impl Session {
                         self.typing_open = t;
                         self.undo_evicted = ev;
                         self.column = c;
+                        if let Some(h) = ha {
+                            self.heading_applied.insert(home, h);
+                        } else {
+                            self.heading_applied.remove(&home);
+                        }
                     }
                     // The command failed, so the tracked move it would have dropped is still
                     // there: the paste after it is a move, as it was before the command.
