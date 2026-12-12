@@ -4109,3 +4109,93 @@ fn text_cursor_by_shell_uses_painted_ibeam_only_on_native_windows() {
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Linux).runtime(Runtime::Native)), Cursor::System(BehaviorCursorIcon::Text));
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Web)), Cursor::System(BehaviorCursorIcon::Text));
 }
+
+/// #10431: a page's context menu acts on the page right-clicked, not the caret's, and the Menu
+/// key's menu on the caret's page.
+#[test]
+fn page_context_menu_acts_on_the_right_clicked_page() {
+    use egui_kittest::kittest::Queryable;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Alpha\u{c}\nBravo")), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 0));
+    a.run("view.zoom", json!({"value": 40})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    assert_eq!(h.state_mut().session.layout().pages.len(), 2);
+    // The Menu key: the caret's page.
+    h.event(egui::Event::Key { key: egui::Key::F10, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT });
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open);
+    assert_eq!(h.state().canvas.context_page.map(|c| c.page), Some(0), "the keyboard's menu is for the caret's page");
+    assert!(h.query_by_label("Delete Page").is_some(), "the page's actions are in the menu");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 2);
+    // A right click in the second page's margin, the caret staying on the first.
+    let at = crate::canvas::page_to_screen(h.state_mut(), 1, 20.0, 20.0).expect("page 2 on screen");
+    h.event(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(&mut h, 2);
+    assert_eq!(h.state().canvas.context_page.map(|c| c.page), Some(1), "the menu is for the page right-clicked");
+    let row = h.get_by_label("Delete Page").rect().center();
+    h.event(egui::Event::PointerMoved(row));
+    steps(&mut h, 2);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: row, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(&mut h, 2);
+    let text = h.state().session.doc.plain_text(StoryRef::Body);
+    assert!(text.contains("Alpha") && !text.contains("Bravo"), "page 2 is deleted, page 1 kept: {text:?}");
+    assert_eq!(h.state_mut().session.layout().pages.len(), 1);
+}
+
+/// #10431: an edit made while a page's context menu is open (an agent's) can renumber the pages;
+/// the menu's page actions then refuse rather than act on the page that now has the number.
+#[test]
+fn page_context_menu_does_not_act_after_the_document_changed_under_it() {
+    use egui_kittest::kittest::Queryable;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Alpha\u{c}\nBravo")), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 0));
+    a.run("view.zoom", json!({"value": 40})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let at = crate::canvas::page_to_screen(h.state_mut(), 1, 20.0, 20.0).expect("page 2 on screen");
+    h.event(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(&mut h, 2);
+    assert_eq!(h.state().canvas.context_page.map(|c| c.page), Some(1), "the menu is for Bravo's page");
+    // Another hand puts a blank page first: page 2 is now Alpha's.
+    h.state_mut().run("page.insertBlankAbove", json!({"page": 0})).unwrap();
+    steps(&mut h, 2);
+    assert!(h.state().canvas.context_menu_open, "the menu stays up");
+    let row = h.get_by_label("Delete Page").rect().center();
+    h.event(egui::Event::PointerMoved(row));
+    steps(&mut h, 2);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: row, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(&mut h, 2);
+    let text = h.state().session.doc.plain_text(StoryRef::Body);
+    assert!(text.contains("Alpha") && text.contains("Bravo"), "no page's text is deleted: {text:?}");
+    assert_eq!(h.state_mut().session.layout().pages.len(), 3);
+}

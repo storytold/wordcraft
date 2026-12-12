@@ -12,6 +12,7 @@ mod header_footer;
 mod items;
 mod links;
 mod objects;
+mod pages;
 
 pub(crate) use header_footer::saved_copy;
 use header_footer::{create_hf, edit_hf, header_footer, new_empty_headers, remove_first_hf, strip_headers};
@@ -41,6 +42,15 @@ pub fn specs() -> Vec<CommandSpec> {
             s.sel = Selection::caret(at);
             sel_result(s)
         }),
+        CommandSpec::new("page.insertBlankAbove", "Insert Blank Page Above", "Page", pages::insert_above)
+            .when(pages::in_body)
+            .params(r#"{"page": n (0-based)} — an empty page before that page, with the caret on it; refused when the page starts inside a table continuing from the page before"#),
+        CommandSpec::new("page.insertBlankBelow", "Insert Blank Page Below", "Page", pages::insert_below)
+            .when(pages::in_body)
+            .params(r#"{"page": n (0-based)} — an empty page after that page, with the caret on it; refused when the next page starts inside a table continuing from that page"#),
+        CommandSpec::new("page.delete", "Delete Page", "Page", pages::delete).when(pages::in_body).params(
+            r#"{"page": n (0-based)} — deletes the text laid out on that page, up to where the next page's text starts (a page or section break ending the page goes with it); on the last page the break that made the page goes too; refused when the page starts or ends inside a table split across pages"#,
+        ),
         CommandSpec::new("insert.coverPage", "Cover Page", "Insert › Pages", cover_page).params(r#"{"title"?: string, "subtitle"?: string, "author"?: string}"#),
         CommandSpec::new("insert.table", "Table", "Insert › Tables", table).params(r#"{"rows": n, "cols": n, "style"?: string}"#),
         CommandSpec::new("insert.picture", "Pictures", "Insert › Illustrations", picture).params(r#"{"path"?: string, "data"?: base64, "width"?: pt, "alt"?: string}"#),
