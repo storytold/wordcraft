@@ -1365,6 +1365,46 @@ fn ref_t_suppression_retains_a_bullet_level_a_legal_label_renders_decimal() {
     }
 }
 
+/// #7272: two instances of one abstract list overriding the ancestor level differently share
+/// the counter cache's ancestor label (rendered by the first instance, `Chapter a.`), so a
+/// descendant of the second instance suppresses that cached prefix with the first instance's
+/// formatted value (`a`), not its own recomputation (`1`, which the cached label does not
+/// show). The unsuppressed `\w` still shows the shared cached label whole, as before.
+#[test]
+fn ref_t_suppression_uses_the_cached_ancestors_rendered_numbers() {
+    use std::sync::Arc;
+    use wordcraft_doc::numbering::Level;
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::section::NumFormat;
+    use wordcraft_doc::{Document, ListKind};
+
+    let mut doc = Document::from_text("Parent\nTarget\nRefs ");
+    let numbering = Arc::make_mut(&mut doc.numbering);
+    let first = numbering.add_list(ListKind::Numbered);
+    numbering.nums[0].level_overrides = vec![(0, Level { format: NumFormat::LowerLetter, text: "Chapter %1.".into(), ..Default::default() })];
+    let mut second = numbering.num(first).unwrap().clone();
+    second.id = first + 1;
+    second.level_overrides = vec![
+        (0, Level { format: NumFormat::Decimal, text: "Part %1.".into(), ..Default::default() }),
+        (1, Level { format: NumFormat::LowerLetter, text: "(%2)".into(), ..Default::default() }),
+    ];
+    let second_id = second.id;
+    numbering.nums.push(second);
+    doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(NumRef { num: first, level: 0 });
+    doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.numbering = Some(NumRef { num: second_id, level: 1 });
+    let mut s = Session::new(doc);
+    s.run("select.text", &json!({"text": "Target"})).unwrap();
+    s.run("insert.bookmark", &json!({"name": "Mark"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    for instr in [r"REF Mark \n \t", r"REF Mark \w \t", r"REF Mark \w"] {
+        s.run("insert.field", &json!({"instr": instr})).unwrap();
+        s.run("text.insert", &json!({"text": " "})).unwrap();
+    }
+    let refs = stale_last_paragraph(&mut s, "stale");
+    update_fields(&mut s).unwrap();
+    assert_eq!(results_in(&s.doc, &refs), ["(a)", "a(a)", "Chapter a(a)"]);
+}
+
 /// A REF showing the bookmarked paragraph's number (`\r`, `\n`, `\w`), which output doesn't
 /// compute, keeps its stored number when printed or exported rather than show the paragraph's
 /// text; a plain REF to the same bookmark is filled in.

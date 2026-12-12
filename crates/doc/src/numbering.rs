@@ -350,7 +350,9 @@ pub struct Counters {
     /// Per abstract list: whether each level has counted yet (a value of 0 can be a real count when a
     /// level starts at 0).
     flags: HashMap<u32, [LevelFlags; 9]>,
-    /// The last explicitly rendered label and template at each abstract-list level.
+    /// The last explicitly rendered label, template and formatted values at each abstract-list
+    /// level: shared by every instance of the abstract list, so all of it describes the label
+    /// the rendering instance actually showed.
     labels: HashMap<(u32, u8), CountedLabel>,
 }
 
@@ -358,6 +360,13 @@ pub struct Counters {
 struct CountedLabel {
     label: Option<String>,
     levels: Vec<usize>,
+    /// The formatted value of each level the rendered label shows, as it rendered them (legal
+    /// conversion included, `none`/bullet and omitted cardinal/ordinal placeholders excluded):
+    /// stored with the label so a reader of the cached label searches for what it shows, not
+    /// for what its own instance's definitions would render.
+    numbers: Vec<(usize, String)>,
+    /// Whether the rendered level has a number of its own (not a `"none"` or bullet level).
+    has_number: bool,
 }
 
 /// Whether a level has counted yet, and the value its next item takes if a start override says so.
@@ -480,13 +489,18 @@ impl Counters {
         let vals = *st;
         let started = *fl;
         let numeric = def.format != NumFormat::Bullet;
-        let label = if numeric { render_label(level_def, &def, &vals, &started) } else { def.text.clone() };
+        let (label, numbers) = if numeric { render_label(level_def, &def, &vals, &started) } else { (def.text.clone(), Vec::new()) };
         // A "none" level shows its literal text, but has no number of its own for a reference to
         // show (#4985): it is kept as one that shows none.
         let counted = if def.format == NumFormat::None {
-            CountedLabel { label: None, levels: Vec::new() }
+            CountedLabel { label: None, levels: Vec::new(), numbers: Vec::new(), has_number: false }
         } else {
-            CountedLabel { label: numeric.then(|| label.clone()), levels: template_levels(&def.text) }
+            CountedLabel {
+                label: numeric.then(|| label.clone()),
+                levels: template_levels(&def.text),
+                numbers,
+                has_number: def.format != NumFormat::Bullet,
+            }
         };
         self.labels.insert((abs.id, lv as u8), counted);
         Some((label, def))
@@ -514,7 +528,42 @@ impl Counters {
         }
         let vals = self.state.get(&abs.id).copied().unwrap_or([0; 9]);
         let started = self.flags.get(&abs.id).copied().unwrap_or_default();
-        Some(render_label(|k| n.level(Some(abs), k as u8), def, &vals, &started))
+        Some(render_label(|k| n.level(Some(abs), k as u8), def, &vals, &started).0)
+    }
+
+    /// The formatted values the label [`Self::current_label`] returns for `num`/`level` shows,
+    /// as that label rendered them, without counting: from the cached label's rendering
+    /// instance when one is cached (another instance of the same abstract list may have
+    /// rendered it), else computed from `num`'s own definitions as [`Self::current_label`]'s
+    /// fallback render does. Empty when the label is absent, a bullet or "none" level, or a
+    /// level the list doesn't define — exactly where `current_label` returns `None`, apart
+    /// from a cached bullet/"none" label, whose stored values are likewise empty.
+    pub fn current_label_numbers(&self, numbering: &Numbering, num: u32, level: u8) -> Vec<(usize, String)> {
+        let Some(n) = numbering.num(num) else { return Vec::new() };
+        let Some(abs) = numbering.abstracts.iter().find(|a| a.id == n.abstract_id) else { return Vec::new() };
+        if let Some(last) = self.labels.get(&(abs.id, level.min(8))) {
+            return last.numbers.clone();
+        }
+        let Some(def) = n.level(Some(abs), level.min(8)) else { return Vec::new() };
+        if matches!(def.format, NumFormat::None | NumFormat::Bullet) {
+            return Vec::new();
+        }
+        let vals = self.state.get(&abs.id).copied().unwrap_or([0; 9]);
+        let started = self.flags.get(&abs.id).copied().unwrap_or_default();
+        render_label(|k| n.level(Some(abs), k as u8), def, &vals, &started).1
+    }
+
+    /// Whether the level [`Self::current_label`] returns for `num`/`level` has a number of its
+    /// own, as the instance that rendered the cached label defined it; from `num`'s own
+    /// definition when no label is cached. False for a bullet or "none" level, or a level the
+    /// list doesn't define.
+    pub fn current_label_has_number(&self, numbering: &Numbering, num: u32, level: u8) -> bool {
+        if let Some(abs) = numbering.abstract_of(num)
+            && let Some(last) = self.labels.get(&(abs.id, level.min(8)))
+        {
+            return last.has_number;
+        }
+        numbering.level(num, level.min(8)).is_some_and(|d| !matches!(d.format, NumFormat::None | NumFormat::Bullet))
     }
 
     /// Levels shown by the last rendered label, or the current definition for an implicit level.
@@ -549,9 +598,17 @@ pub fn template_levels(text: &str) -> Vec<usize> {
     out
 }
 
-/// Render a list label without advancing counters, retaining the existing hostile-input caps.
-fn render_label<'a>(level_def: impl Fn(usize) -> Option<&'a Level>, def: &Level, vals: &[u32; 9], started: &[LevelFlags; 9]) -> String {
+/// Render a list label without advancing counters, retaining the existing hostile-input caps,
+/// with the formatted value of each level it shows as rendered (placeholders a `none`/bullet
+/// level or an omitted cardinal/ordinal value leaves out contribute none).
+fn render_label<'a>(
+    level_def: impl Fn(usize) -> Option<&'a Level>,
+    def: &Level,
+    vals: &[u32; 9],
+    started: &[LevelFlags; 9],
+) -> (String, Vec<(usize, String)>) {
     let mut label = String::new();
+    let mut numbers: Vec<(usize, String)> = Vec::new();
     // Word's level text is short; .docx and the lists command already cap it at 64.
     let mut chars = def.text.chars().take(MAX_LEVEL_TEXT).peekable();
     while let Some(c) = chars.next() {
@@ -573,7 +630,11 @@ fn render_label<'a>(level_def: impl Fn(usize) -> Option<&'a Level>, def: &Level,
             // Word's list formats omit the number above 999,999 for these two formats
             // (MS-OI29500 §2.1.548(j)). Keep the counter and the rest of the label template.
             if val <= 999_999 || !matches!(fmt, NumFormat::CardinalText | NumFormat::OrdinalText) {
-                label.push_str(&fmt.format(val));
+                let formatted = fmt.format(val);
+                label.push_str(&formatted);
+                if !matches!(fmt, NumFormat::None | NumFormat::Bullet) && !numbers.iter().any(|(j, _)| *j == k) {
+                    numbers.push((k, formatted));
+                }
             }
             if label.len() > MAX_LABEL_BYTES {
                 break;
@@ -582,7 +643,7 @@ fn render_label<'a>(level_def: impl Fn(usize) -> Option<&'a Level>, def: &Level,
             label.push(c);
         }
     }
-    label
+    (label, numbers)
 }
 
 /// Longest level text (in characters) expanded into a list label.
@@ -653,6 +714,43 @@ mod tests {
         assert_eq!(counters.current_label(&numbering, second_id, 0).as_deref(), Some("Clause 1."));
         assert_eq!(counters.current_template_levels(&numbering, second_id, 0), vec![0]);
         assert_eq!(counters.started(&numbering, second_id).unwrap()[..2], [true, true]);
+    }
+
+    /// The formatted values stored with a cached label are the rendering instance's, even when
+    /// another instance of the same abstract list (with a different override for that level)
+    /// asks; with nothing cached they are computed from the asking instance's definitions, as
+    /// the fallback label render does.
+    #[test]
+    fn label_numbers_keep_the_formats_of_the_instance_that_rendered_the_label() {
+        let mut numbering = Numbering::default();
+        let first = numbering.add_list(ListKind::Numbered);
+        numbering.abstracts[0].levels[0] = Level { format: NumFormat::LowerLetter, text: "Chapter %1.".into(), ..Level::default() };
+        let mut second = numbering.num(first).unwrap().clone();
+        second.id = first + 1;
+        second.level_overrides = vec![
+            (0, Level { format: NumFormat::Decimal, text: "Part %1.".into(), ..Level::default() }),
+            (1, Level { format: NumFormat::LowerLetter, text: "(%2)".into(), ..Level::default() }),
+        ];
+        let second_id = second.id;
+        numbering.nums.push(second);
+
+        let mut counters = Counters::default();
+        assert_eq!(counters.next_label(&numbering, first, 0).unwrap().0, "Chapter a.");
+        assert_eq!(counters.current_label(&numbering, second_id, 0).as_deref(), Some("Chapter a."));
+        assert_eq!(
+            counters.current_label_numbers(&numbering, second_id, 0),
+            vec![(0, "a".to_string())],
+            "the cached label's formats, not this instance's"
+        );
+        assert!(counters.current_label_has_number(&numbering, second_id, 0));
+
+        // Nothing cached at level 0: the descendant counted it implicitly, and the formats are
+        // computed from the asking instance's definitions, matching its fallback label.
+        let mut fresh = Counters::default();
+        assert_eq!(fresh.next_label(&numbering, second_id, 1).unwrap().0, "(a)");
+        assert_eq!(fresh.current_label(&numbering, second_id, 0).as_deref(), Some("Part 1."));
+        assert_eq!(fresh.current_label_numbers(&numbering, second_id, 0), vec![(0, "1".to_string())]);
+        assert_eq!(fresh.current_label_numbers(&numbering, second_id, 1), vec![(1, "a".to_string())]);
     }
 
     /// #7381: a level a list defines itself (Word's lvlOverride/lvl) counts on with its abstract

@@ -16,11 +16,13 @@ pub(super) struct ParaNumber {
     labels: Vec<Option<String>>,
     shows: Vec<Vec<usize>>,
     /// For the label at the same index, the formatted value of each level that label's template
-    /// shows, as that label renders it (legal numbering follows that level's own definition):
-    /// what `\t` suppression searches the label for.
+    /// shows, as that label renders it (stored with the cached label, so the rendering
+    /// instance's formats even when another instance of the abstract list asks): what `\t`
+    /// suppression searches the label for.
     label_numbers: Vec<Vec<(usize, String)>>,
-    /// Whether the level at the same index has a number of its own: not a `"none"` or bullet
-    /// level, and defined. A label part with none that shows no number suppresses to nothing.
+    /// Whether the level at the same index has a number of its own, as the instance that
+    /// rendered the cached label defined it: not a `"none"` or bullet level, and defined. A
+    /// label part with none that shows no number suppresses to nothing.
     has_number: Vec<bool>,
 }
 
@@ -49,7 +51,6 @@ fn in_merged_cell(doc: &wordcraft_doc::Document, path: &Path) -> bool {
 /// Every numbered body paragraph's number, by path, walking the lists in document order as the
 /// layout does (cells merged into the one above count nothing). Bullets have no number.
 pub(super) fn para_numbers(doc: &wordcraft_doc::Document) -> std::collections::HashMap<Path, ParaNumber> {
-    let indexing = wordcraft_doc::numbering::NumberingIndex::new(&doc.numbering);
     let mut counters = Counters::default();
     let mut out = std::collections::HashMap::new();
     // The paragraph before ended a section: the lists that start over there do (#7382).
@@ -71,39 +72,18 @@ pub(super) fn para_numbers(doc: &wordcraft_doc::Document) -> std::collections::H
         let level = usize::from(n.level.min(8));
         let values = counters.values(&doc.numbering, n.num).unwrap_or_default();
         let started = counters.started(&doc.numbering, n.num).unwrap_or_default();
-        let counted = counters.counted_values_indexed(&indexing, n.num);
         let mut num = ParaNumber { list: n.num, ..Default::default() };
         for k in 0..=level {
             num.values.push(values.get(k).copied().unwrap_or(0));
             num.started.push(started.get(k).copied().unwrap_or(false));
-            let def = doc.numbering.level(n.num, k as u8);
-            num.has_number.push(def.is_some_and(|d| !matches!(d.format, NumFormat::None | NumFormat::Bullet)));
+            // The label, its template and its formatted values all come from the one cached
+            // rendering (or the same fallback render when nothing is cached): instances of an
+            // abstract list share that cache, so the values suppression searches this label
+            // for must be the rendering instance's, not this instance's recomputation.
+            num.has_number.push(counters.current_label_has_number(&doc.numbering, n.num, k as u8));
             let label = counters.current_label(&doc.numbering, n.num, k as u8);
             let shows = counters.current_template_levels(&doc.numbering, n.num, k as u8);
-            // The formatted value of each level this label shows, as this label renders it: legal
-            // numbering (`2.1` for a letter level) follows this level's definition, as in the doc
-            // counter's label rendering and layout's STYLEREF index. The effective format is
-            // computed exactly as that rendering does — `none` and `decimalZero` keep their
-            // format, any other level (a bullet level included) shows decimal under a legal
-            // label — and only a `none`/bullet result is excluded, so a bullet placeholder a
-            // legal label renders as a digit stays searchable.
-            let legal = def.is_some_and(|d| d.legal);
-            let label_numbers = shows
-                .iter()
-                .filter_map(|&j| {
-                    let lv = doc.numbering.level(n.num, j as u8)?;
-                    let fmt = match lv.format {
-                        f @ (NumFormat::DecimalZero | NumFormat::None) => f,
-                        _ if legal => NumFormat::Decimal,
-                        f => f,
-                    };
-                    if matches!(fmt, NumFormat::None | NumFormat::Bullet) {
-                        return None;
-                    }
-                    let value = counted.get(j).copied().flatten().unwrap_or(lv.start);
-                    Some((j, fmt.format(value)))
-                })
-                .collect();
+            let label_numbers = counters.current_label_numbers(&doc.numbering, n.num, k as u8);
             num.labels.push(label);
             num.shows.push(shows);
             num.label_numbers.push(label_numbers);
