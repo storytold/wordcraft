@@ -1214,6 +1214,50 @@ fn finish_flat_data_end(
     }
 }
 
+/// Mirror `craft_docx::flat::unpack_within`: a part name is reserved in `store` only when a
+/// payload (`pkg:xmlData` or `pkg:binaryData`) is present, so a data-less `<pkg:part/>` does not
+/// shadow a later part with the same name. Once a non-empty `pkg:xmlData` ends, `p.data` is
+/// cleared so subsequent sibling payloads in the same `pkg:part` are still charged before `store`
+/// drops the duplicate name; repair selection stays restricted to the first payload.
+fn start_flat_part_data(
+    p: &mut FlatPartState,
+    ns: &NsScope,
+    name: &str,
+    span: std::ops::Range<usize>,
+    seen: &mut HashSet<String>,
+    ct_stories: &mut Vec<String>,
+) {
+    if p.binary_active || p.xml_data_start.is_some() {
+        return;
+    }
+    let is_xml = is_pkg_name(ns, name, "xmlData");
+    let is_bin = !is_xml && is_pkg_name(ns, name, "binaryData");
+    if !(is_xml || is_bin) {
+        return;
+    }
+    if !p.got_data {
+        p.got_data = true;
+        p.first_payload_active = true;
+        if !p.key.is_empty() && seen.insert(p.key.clone()) {
+            p.keep = true;
+            if p.is_story_ct {
+                ct_stories.push(std::mem::take(&mut p.norm));
+            }
+        }
+    } else {
+        p.first_payload_active = false;
+    }
+    if is_xml {
+        p.xml_data_start = Some(span.end);
+        if p.first_payload_active {
+            p.xml_data_tag_range = span;
+        }
+    } else {
+        p.binary_data_start = Some(span.end);
+        p.binary_active = true;
+    }
+}
+
 fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
     let mut events = flat_opc_scan_options().events(src);
     let mut depth = 0usize;
@@ -1296,42 +1340,8 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                         }
                     }
                     3 => {
-                        // Mirror `craft_docx::flat::unpack_within`: a part name is reserved in
-                        // `store` only when a payload (`pkg:xmlData` or `pkg:binaryData`) is
-                        // present, so a data-less `<pkg:part/>` does not shadow a later part with
-                        // the same name. Once a non-empty `pkg:xmlData` ends, `p.data` is cleared
-                        // so subsequent sibling payloads in the same `pkg:part` are still charged
-                        // before `store` drops the duplicate name; repair selection stays
-                        // restricted to the first payload.
-                        if let Some(p) = cur_part.as_mut()
-                            && !p.binary_active
-                            && p.xml_data_start.is_none()
-                        {
-                            let is_xml = is_pkg_name(&ns, &name, "xmlData");
-                            let is_bin = !is_xml && is_pkg_name(&ns, &name, "binaryData");
-                            if is_xml || is_bin {
-                                if !p.got_data {
-                                    p.got_data = true;
-                                    p.first_payload_active = true;
-                                    if !p.key.is_empty() && seen.insert(p.key.clone()) {
-                                        p.keep = true;
-                                        if p.is_story_ct {
-                                            ct_stories.push(std::mem::take(&mut p.norm));
-                                        }
-                                    }
-                                } else {
-                                    p.first_payload_active = false;
-                                }
-                                if is_xml {
-                                    p.xml_data_start = Some(span.end);
-                                    if p.first_payload_active {
-                                        p.xml_data_tag_range = span;
-                                    }
-                                } else {
-                                    p.binary_data_start = Some(span.end);
-                                    p.binary_active = true;
-                                }
-                            }
+                        if let Some(p) = cur_part.as_mut() {
+                            start_flat_part_data(p, &ns, &name, span, &mut seen, &mut ct_stories);
                         }
                     }
                     _ => {}
