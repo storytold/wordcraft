@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::SystemTime;
 
 use craft::host::PickRequest;
 use craft::ui::buttons::Button;
@@ -44,6 +45,7 @@ enum ListingState {
 #[derive(Debug)]
 enum ReadError {
     LinkedRoot,
+    Changed,
     Io(io::Error),
 }
 
@@ -65,8 +67,35 @@ struct Listing {
     canonical_root: PathBuf,
     entries: Vec<Entry>,
     // Retain the directory position without caching earlier pages or rescanning them.
-    next: Option<Peekable<fs::ReadDir>>,
+    next: Option<DirectoryCursor>,
     later_page: bool,
+}
+
+struct DirectoryCursor {
+    items: Peekable<fs::ReadDir>,
+    stamp: DirectoryStamp,
+}
+
+#[derive(PartialEq, Eq)]
+struct DirectoryStamp {
+    #[cfg(unix)]
+    identity: (u64, u64),
+    created: Option<SystemTime>,
+    modified: Option<SystemTime>,
+}
+
+impl DirectoryStamp {
+    fn of(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        Self {
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino()),
+            created: meta.created().ok(),
+            modified: meta.modified().ok(),
+        }
+    }
 }
 
 struct Entry {
@@ -98,8 +127,10 @@ impl Root {
                 Err(TryRecvError::Empty) => continue,
                 Err(TryRecvError::Disconnected) => Err(io::Error::from(io::ErrorKind::Interrupted).into()),
             };
-            if *path == self.path {
-                self.canonical = listing.as_ref().ok().map(|value| value.canonical_root.clone());
+            if *path == self.path
+                && let Ok(listing) = &listing
+            {
+                self.canonical = Some(listing.canonical_root.clone());
             }
             *folder = ListingState::Ready(listing);
         }
@@ -112,12 +143,19 @@ impl Root {
                 Text::new(tl!("Loading folder…")).show(ui);
                 return;
             }
-            ListingState::Ready(Err(ReadError::LinkedRoot)) => {
-                Text::new(tl!("This folder is a link. Choose the folder itself.")).show(ui);
-                return;
-            }
-            ListingState::Ready(Err(ReadError::Io(error))) => {
-                Text::new(format!("{} {error}", tl!("Could not read this folder."))).show(ui);
+            ListingState::Ready(Err(error)) => {
+                let message = match error {
+                    ReadError::Changed => tl!("This folder changed during browsing.").to_string(),
+                    ReadError::Io(error) => format!("{} {error}", tl!("Could not read this folder.")),
+                    ReadError::LinkedRoot => {
+                        Text::new(tl!("This folder is a link. Choose the folder itself.")).show(ui);
+                        return;
+                    }
+                };
+                Text::new(message).show(ui);
+                if Button::new(tl!("Start folder scan again")).show(ui).clicked() {
+                    *action = Some(Action::FirstPage(path.to_path_buf()));
+                }
                 return;
             }
             ListingState::Ready(Ok(listing)) => listing,
@@ -196,7 +234,7 @@ impl WordApp {
         root: PathBuf,
         path: PathBuf,
         canonical: Option<PathBuf>,
-        next: Option<Peekable<fs::ReadDir>>,
+        next: Option<DirectoryCursor>,
         slot: ScanSlot,
     ) -> ListingState {
         let (send, receive) = mpsc::channel();
@@ -251,18 +289,22 @@ impl WordApp {
             return;
         };
         let Some(root) = self.folder_documents.root.as_mut() else { return };
-        let Some(canonical) = root.canonical.clone() else { return };
-        let Some(ListingState::Ready(Ok(listing))) = root.folders.get_mut(&path) else { return };
-        let next = if later {
-            let Some(next) = listing.next.take() else { return };
-            Some(next)
-        } else {
-            None
+        let canonical = root.canonical.clone();
+        if canonical.is_none() && path != root.path {
+            return;
+        }
+        let next = match root.folders.get_mut(&path) {
+            Some(ListingState::Ready(Ok(listing))) if later => {
+                let Some(next) = listing.next.take() else { return };
+                Some(next)
+            }
+            Some(ListingState::Ready(_)) if !later => None,
+            _ => return,
         };
         let base = root.path.clone();
         // Expanded children from the previous page no longer have visible rows.
         root.folders.retain(|entry, _| entry == &path || !entry.starts_with(&path));
-        let listing = self.scan_documents_folder(base, path.clone(), Some(canonical), next, slot);
+        let listing = self.scan_documents_folder(base, path.clone(), canonical, next, slot);
         if let Some(root) = self.folder_documents.root.as_mut() {
             root.folders.insert(path, listing);
         }
@@ -355,7 +397,7 @@ fn supported_document(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| DOCUMENTS.iter().any(|known| known.eq_ignore_ascii_case(ext)))
 }
 
-fn read_folder(root: &Path, path: &Path, canonical: Option<&Path>, next: Option<Peekable<fs::ReadDir>>) -> Result<Listing, ReadError> {
+fn read_folder(root: &Path, path: &Path, canonical: Option<&Path>, next: Option<DirectoryCursor>) -> Result<Listing, ReadError> {
     if !local_absolute(root) {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
     }
@@ -370,17 +412,31 @@ fn read_folder(root: &Path, path: &Path, canonical: Option<&Path>, next: Option<
         Some(root) => root.to_path_buf(),
         None => root.canonicalize()?,
     };
-    if !local_absolute(&canonical_root) || !checked_entry(root, &canonical_root, path)?.is_dir() {
-        return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
-    }
+    let stamp = directory_stamp(root, path, &canonical_root)?;
     let later_page = next.is_some();
     let mut items = match next {
-        Some(cursor) => cursor,
+        Some(cursor) if cursor.stamp == stamp => cursor.items,
+        Some(_) => return Err(ReadError::Changed),
         None => fs::read_dir(path)?.peekable(),
     };
     let entries = collect_entries(&mut items, listing_entry)?;
-    let next = items.peek().is_some().then_some(items);
+    let has_next = items.peek().is_some();
+    if directory_stamp(root, path, &canonical_root)? != stamp {
+        return Err(ReadError::Changed);
+    }
+    let next = has_next.then_some(DirectoryCursor { items, stamp });
     Ok(Listing { canonical_root, entries, next, later_page })
+}
+
+fn directory_stamp(root: &Path, path: &Path, canonical_root: &Path) -> io::Result<DirectoryStamp> {
+    if !local_absolute(canonical_root) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let meta = checked_entry(root, canonical_root, path)?;
+    if !meta.is_dir() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(DirectoryStamp::of(&meta))
 }
 
 fn listing_entry(item: fs::DirEntry) -> Option<Entry> {

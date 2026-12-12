@@ -227,7 +227,7 @@ fn documents_pane_can_show_the_next_page_and_return_to_the_start() {
     };
     let labels = |a: &WordApp| {
         let root = a.folder_documents.root.as_ref().unwrap();
-        let Some(ListingState::Ready(Ok(listing))) = root.folders.get(&temp.0) else {
+        let Some(ListingState::Ready(Ok(listing))) = root.folders.get(&root.path) else {
             panic!("expected a folder page");
         };
         listing.entries.iter().map(|e| e.label.clone()).collect::<Vec<_>>()
@@ -248,6 +248,18 @@ fn documents_pane_can_show_the_next_page_and_return_to_the_start() {
     settle(&mut h);
     assert_eq!(labels(h.state()).len(), MAX_ENTRIES_PER_FOLDER);
     assert!(h.query_by_role_and_label(Role::Button, "Back to first entries").is_none());
+
+    let replacement = Scratch::new();
+    fs::write(replacement.0.join("Replacement.txt"), []).unwrap();
+    h.get_by_role_and_label(Role::Button, "Show next folder entries").click();
+    crate::test_harness::frames(&mut h, 1);
+    assert!(
+        matches!(h.state().folder_documents.root.as_ref().unwrap().folders.get(&temp.0), Some(ListingState::Pending(_))),
+        "the old root has an unfinished continuation"
+    );
+    h.state_mut().set_documents_folder(replacement.0.clone()).unwrap();
+    settle(&mut h);
+    assert_eq!(labels(h.state()), ["Replacement.txt"]);
 }
 
 #[test]
@@ -326,4 +338,41 @@ fn a_picked_link_reports_the_link_without_listing_its_target() {
     let link = temp.0.join("Link");
     std::os::unix::fs::symlink(&outside.0, &link).unwrap();
     assert!(matches!(read_folder(&link, &link, None, None), Err(ReadError::LinkedRoot)));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_directory_rejects_its_stale_cursor_and_can_restart() {
+    let temp = Scratch::new();
+    let root_path = temp.0.join("Workspace");
+    fs::create_dir(&root_path).unwrap();
+    for id in 0..=MAX_ENTRIES_PER_FOLDER {
+        fs::write(root_path.join(format!("Chapter{id}.txt")), []).unwrap();
+    }
+    let files = Arc::new(ScriptedFiles::held());
+    let jobs = Arc::new(ManualJobs::new());
+    let mut a = app(&files, &jobs);
+    a.set_documents_folder(root_path.clone()).unwrap();
+    jobs.run_all();
+    a.folder_documents.root.as_mut().unwrap().poll();
+    fs::rename(&root_path, temp.0.join("Old workspace")).unwrap();
+    fs::create_dir(&root_path).unwrap();
+    fs::write(root_path.join("Current.txt"), []).unwrap();
+
+    a.show_documents_page(root_path.clone(), true);
+    jobs.run_all();
+    let root = a.folder_documents.root.as_mut().unwrap();
+    root.poll();
+    assert!(matches!(root.folders.get(&root_path), Some(ListingState::Ready(Err(ReadError::Changed)))));
+    assert!(root.canonical.is_some(), "the retry still verifies the original picked path");
+
+    a.show_documents_page(root_path.clone(), false);
+    jobs.run_all();
+    let root = a.folder_documents.root.as_mut().unwrap();
+    root.poll();
+    let Some(ListingState::Ready(Ok(page))) = root.folders.get(&root_path) else {
+        panic!("expected a new listing");
+    };
+    assert_eq!(page.entries.iter().map(|entry| entry.label.as_str()).collect::<Vec<_>>(), ["Current.txt"]);
+    assert!(page.next.is_none());
 }
