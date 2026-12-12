@@ -14,7 +14,7 @@ use super::placed::Placed;
 use super::table_flow::place_table;
 use super::{
     Arc, Block, Counters, DocLayout, Document, FieldCtx, HashMap, InlineObject, LayoutOptions, Page, Paragraph, Path, SectionProps, SectionStart,
-    StoryRef, TextDirection, ViewMode, balloons, para, textbox, vertical,
+    StoryRef, TextDirection, ViewMode, balloons, boxes, para, textbox, vertical,
 };
 use wordcraft_doc::legacy_form::LegacyForm;
 
@@ -528,6 +528,9 @@ fn finish_pages(pb: PageBuilder, doc: &Document, sections: &[(usize, &SectionPro
     pb.carry.clear();
     pb.raise_front();
     let mut pages = pb.pages;
+    for p in &mut pages {
+        boxes::join_shading(&mut p.items, &mut p.reading);
+    }
     if !web {
         for p in &mut pages {
             if let Some((_, s)) = sections.get(p.section) {
@@ -712,6 +715,10 @@ pub(crate) fn layout_pass(
         && let Some(found) = fill_headers_footers(&mut ctx, &mut pages, sections, (totals, may_repeat))
     {
         return Pass::Again(found);
+    }
+    for p in &mut pages {
+        boxes::join_shading(&mut p.header, &mut Vec::new());
+        boxes::join_shading(&mut p.footer, &mut Vec::new());
     }
     evict_unused(ctx.cache);
     let mut lay = DocLayout { index: index_lines(&pages), pages, ms: 0.0, text_boxes: 0 };
