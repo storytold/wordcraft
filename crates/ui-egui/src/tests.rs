@@ -3689,6 +3689,9 @@ fn check_spelling_off_in_a_second_window_stays_off_in_every_window() {
 
     assert!(a.enter_window(first));
     assert!(!a.session.view.proofing, "the first window's own view, put back, follows the setting");
+    // New replaces an untouched blank in its window, so the document is typed in first: this is a
+    // document of its own, in a window of its own.
+    a.run("text.insert", json!({"text": "typed"})).unwrap();
     a.run("file.new", json!({})).unwrap();
     assert!(!a.session.view.proofing, "a new document's window");
     assert!(a.enter_window(second));
