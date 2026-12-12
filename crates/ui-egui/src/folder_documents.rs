@@ -67,7 +67,7 @@ struct Listing {
     canonical_root: PathBuf,
     entries: Vec<Entry>,
     // Retain the directory position without caching earlier pages or rescanning them.
-    next: Option<DirectoryCursor>,
+    next: Option<Box<DirectoryCursor>>,
     later_page: bool,
 }
 
@@ -234,7 +234,7 @@ impl WordApp {
         root: PathBuf,
         path: PathBuf,
         canonical: Option<PathBuf>,
-        next: Option<DirectoryCursor>,
+        next: Option<Box<DirectoryCursor>>,
         slot: ScanSlot,
     ) -> ListingState {
         let (send, receive) = mpsc::channel();
@@ -397,7 +397,7 @@ fn supported_document(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| DOCUMENTS.iter().any(|known| known.eq_ignore_ascii_case(ext)))
 }
 
-fn read_folder(root: &Path, path: &Path, canonical: Option<&Path>, next: Option<DirectoryCursor>) -> Result<Listing, ReadError> {
+fn read_folder(root: &Path, path: &Path, canonical: Option<&Path>, next: Option<Box<DirectoryCursor>>) -> Result<Listing, ReadError> {
     if !local_absolute(root) {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
     }
@@ -424,7 +424,7 @@ fn read_folder(root: &Path, path: &Path, canonical: Option<&Path>, next: Option<
     if directory_stamp(root, path, &canonical_root)? != stamp {
         return Err(ReadError::Changed);
     }
-    let next = has_next.then_some(DirectoryCursor { items, stamp });
+    let next = has_next.then(|| Box::new(DirectoryCursor { items, stamp }));
     Ok(Listing { canonical_root, entries, next, later_page })
 }
 
