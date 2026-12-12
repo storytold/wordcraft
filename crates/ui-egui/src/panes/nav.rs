@@ -147,6 +147,21 @@ fn secondary_release_at(ctx: &egui::Context) -> Option<Pos2> {
 /// A heading's context menu. The menu is opened by the list's context request and kept across
 /// passes in `id`'s temp slot, like the style pane's row menu. It hangs from a 1x1 point at the
 /// request instead of the whole list: otherwise the list itself is the menu's "outside" zone and
+/// Section-menu state: the originating heading's path, the screen position, whether the menu came
+/// from a pointer, and the outline hash it was opened against. egui keys temporary data by type,
+/// so the app's outside-release fallback must use this exact type to find and clear it.
+pub(crate) type SectionMenuState = (Path, Pos2, bool, u64);
+
+/// Clear the section menu stored under `id`, returning whether one was present. The shared helper
+/// keeps the pane and the app's fallback in step when the state type changes (#10132 review).
+pub(crate) fn clear_section_menu_state(ctx: &egui::Context, id: egui::Id) -> bool {
+    let present = ctx.data(|d| d.get_temp::<SectionMenuState>(id).is_some());
+    if present {
+        ctx.data_mut(|d| d.remove::<SectionMenuState>(id));
+    }
+    present
+}
+
 /// a primary click on a heading is swallowed instead of closing the menu.
 fn heading_menu(
     ui: &mut Ui,
@@ -159,14 +174,13 @@ fn heading_menu(
     // Keep the heading's path, not its row number, and dismiss the menu if the outline changes
     // while it is open. Either guard keeps a destructive action from landing on the heading that
     // slid into the old row (#10132 review).
-    type MenuState = (Path, Pos2, bool, u64);
-    let stored = ui.data(|d| d.get_temp::<MenuState>(id));
+    let stored = ui.data(|d| d.get_temp::<SectionMenuState>(id));
     // A stale menu closes, but a fresh context request in the same frame wins: otherwise an
     // outline edit followed immediately by a right click would swallow the new menu.
     if asked.is_none()
         && stored.as_ref().is_some_and(|(_, _, _, key)| *key != outline_key)
     {
-        ui.data_mut(|d| d.remove::<MenuState>(id));
+        ui.data_mut(|d| d.remove::<SectionMenuState>(id));
         return None;
     }
     let (path, at, from_pointer, key) = asked
@@ -197,7 +211,7 @@ fn heading_menu(
     };
     let menu = Menu::context(label.to_owned(), &opener).id(id).anchor(anchor).pick(ui, &entries());
     if menu.closed.is_some() {
-        ui.data_mut(|d| d.remove::<MenuState>(id));
+        ui.data_mut(|d| d.remove::<SectionMenuState>(id));
     } else {
         ui.data_mut(|d| d.insert_temp(id, (path.clone(), at, from_pointer, key)));
     }
@@ -776,5 +790,17 @@ mod tests {
         h.state_mut().session = wordcraft_engine::Session::new(shifted);
         h.run_steps(3);
         assert!(h.query_by_label("Select Section").is_none(), "an outline change dismisses the stale section menu");
+    }
+
+    /// The app releases stale menus outside `nav`'s own frame; it must use the same typed key as
+    /// the pane, or egui's type-keyed temp store silently misses the state (#10132 review).
+    #[test]
+    fn the_app_fallback_clears_section_menu_state_by_its_shared_type() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("nav_row_menu");
+        ctx.data_mut(|d| d.insert_temp(id, (Path::top(0), Pos2::new(1.0, 2.0), true, 7u64)));
+        assert!(clear_section_menu_state(&ctx, id), "the shared helper finds the stored state");
+        assert!(!clear_section_menu_state(&ctx, id), "and removes it");
+        ctx.data(|d| assert!(d.get_temp::<SectionMenuState>(id).is_none()));
     }
 }

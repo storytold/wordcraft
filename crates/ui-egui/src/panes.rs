@@ -16,6 +16,7 @@ mod comments;
 mod host;
 mod inspector;
 mod nav;
+pub(crate) use nav::clear_section_menu_state;
 mod side;
 mod state;
 

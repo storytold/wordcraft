@@ -524,8 +524,7 @@ impl WordApp {
             dismissed = true;
         }
         let nav_menu = self.window_id("nav_row_menu");
-        if ctx.data(|data| data.get_temp::<(usize, egui::Pos2, bool)>(nav_menu).is_some()) {
-            ctx.data_mut(|data| data.remove::<(usize, egui::Pos2, bool)>(nav_menu));
+        if crate::panes::clear_section_menu_state(ctx, nav_menu) {
             dismissed = true;
         }
         if dismissed {
