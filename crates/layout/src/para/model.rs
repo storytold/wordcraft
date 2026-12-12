@@ -422,6 +422,8 @@ pub struct ParaEnv<'a> {
     pub read_line_spacing: Option<f32>,
     /// The section's document grid (`Grid::default()`: none).
     pub grid: Grid,
+    /// Let the rotated frame choose the line's start edge.
+    pub vertical_text: bool,
     /// Shrink inline drawings wider than the line to fit it: in text boxes, which don't clip what
     /// runs past their sides. Elsewhere such a drawing keeps its size and the page edge clips it.
     pub fit_objects: bool,

@@ -86,6 +86,8 @@ pub struct ParaLayout {
     /// Bidi embedding level of each byte of the paragraph text (UAX #9, before the per-line
     /// rule L1). Empty when the paragraph is plain left-to-right text.
     pub bidi_levels: Vec<u8>,
+    /// Base character direction, independent of the frame’s alignment.
+    pub(crate) text_bidi: bool,
     /// Width of the drop cap letter itself (without the gap to the text).
     pub drop_cap_w: f32,
     /// Laid-out equations by object index.
@@ -378,6 +380,7 @@ mod label_spacing_tests {
             typing_word: None,
             field_codes: false,
             grid: Grid::default(),
+            vertical_text: false,
             exclusions: &[],
             space_before: 0.0,
             eq_number: 0,
@@ -596,6 +599,7 @@ mod tests {
             typing_word: None,
             field_codes: false,
             grid: Grid::default(),
+            vertical_text: false,
             exclusions: &[],
             space_before: 0.0,
             eq_number: 0,

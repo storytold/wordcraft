@@ -33,15 +33,30 @@ pub(crate) struct BoxInput<'a> {
     pub(crate) context: BoxContext<'a>,
     pub(crate) depth: usize,
     pub(crate) frame: Option<PageFrame<'a>>,
+    pub(crate) vertical_text: Option<bool>,
 }
 
 impl<'a> BoxInput<'a> {
     pub(crate) fn other(story: StoryRef, blocks: &'a Blocks, width: f32, depth: usize, frame: Option<PageFrame<'a>>) -> Self {
-        Self { story, blocks, prefix: &[], width, context: BoxContext::Other, depth, frame }
+        Self { story, blocks, prefix: &[], width, context: BoxContext::Other, depth, frame, vertical_text: Some(false) }
     }
 
     pub(crate) fn cell(story: StoryRef, blocks: &'a Blocks, prefix: &'a [u32], width: f32, cell: Option<&'a para::CellText>, depth: usize) -> Self {
-        Self { story, blocks, prefix, width, context: BoxContext::Cell { text: cell, left: 0.0, right: width, clamp: false }, depth, frame: None }
+        Self {
+            story,
+            blocks,
+            prefix,
+            width,
+            context: BoxContext::Cell { text: cell, left: 0.0, right: width, clamp: false },
+            depth,
+            frame: None,
+            vertical_text: None,
+        }
+    }
+
+    pub(crate) fn vertical(mut self, vertical: bool) -> Self {
+        self.vertical_text = Some(vertical);
+        self
     }
 }
 
@@ -219,7 +234,9 @@ fn legacy_header_reach(text_bottom: f32, reach: &[(f32, f32)]) -> f32 {
 /// says where the box sits on its page, for floating objects positioned relative to the page or
 /// its margins; without it (cells, notes, text boxes) they're positioned in the box.
 pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
-    let BoxInput { story, blocks, prefix, width, context, depth, frame } = input;
+    let BoxInput { story, blocks, prefix, width, context, depth, frame, vertical_text } = input;
+    let outer_vertical = ctx.vertical_text;
+    ctx.vertical_text = vertical_text.unwrap_or(outer_vertical);
     // Deletions in balloons leave the body's text only: a header, note or text box keeps its own
     // inline (restored for the story around this box when it's done).
     let outer_hide = std::mem::replace(&mut ctx.hide_deleted, ctx.opts.hides_deleted(story));
@@ -468,6 +485,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     y = y.max(legacy_header_reach(y, &legacy_reach));
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
+    ctx.vertical_text = outer_vertical;
     ctx.joined = outer_joined;
     BoxLayout { items, height: y.max(0.0), floats_bottom, last_top: last_top.max(0.0), table_areas, page_table_wraps }
 }

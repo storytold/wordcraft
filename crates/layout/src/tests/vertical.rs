@@ -401,3 +401,74 @@ fn turned_line_does_not_cross_pages_in_a_header_text_box() {
         assert!(l.turned_line(&at(0, 1), None, false, page).is_none(), "previous from the first column on page {page}");
     }
 }
+
+#[test]
+fn vertical_paragraph_direction_controls_the_start_edge() {
+    for turn in [TextDirection::Down, TextDirection::Up, TextDirection::Horizontal] {
+        let mut doc = Document::from_text("abc");
+        doc.last_section.text_direction = turn;
+        let baseline = lay(&doc).caret(&Pos::body(0, 0)).unwrap();
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.bidi = Some(true);
+        let layout = lay(&doc);
+        let rtl = layout.caret(&Pos::body(0, 0)).unwrap();
+        if turn.is_turned() {
+            assert!((rtl.top - baseline.top).abs() < 0.5, "{turn:?}: {rtl:?} vs {baseline:?}");
+        } else {
+            assert!(rtl.x > baseline.x + 100.0, "{rtl:?} vs {baseline:?}");
+        }
+    }
+}
+
+#[test]
+fn right_to_left_paragraph_starts_at_the_top_of_a_turned_cell() {
+    let mut doc = Document::from_text("before");
+    let mut table = wordcraft_doc::Table::new(1, 1, 180.0);
+    table.rows[0].props.height = Some(96.0);
+    table.rows[0].props.height_rule = wordcraft_doc::props::HeightRule::Exact;
+    let cell = &mut table.rows[0].cells[0];
+    cell.props.text_direction = TextDirection::Down;
+    cell.blocks = wordcraft_doc::Cell::with_text("abc").blocks;
+    doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(table)).unwrap();
+    let pos = Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 };
+    let baseline = lay(&doc).caret(&pos).unwrap();
+    doc.para_mut(pos.story, &pos.path).unwrap().props.bidi = Some(true);
+    let rtl = lay(&doc).caret(&pos).unwrap();
+    assert!((rtl.top - baseline.top).abs() < 0.5, "{rtl:?} vs {baseline:?}");
+}
+
+#[test]
+fn switching_to_vertical_keeps_bidi_run_order_without_reusing_horizontal_alignment() {
+    let text = "אבג abc	ABC אבג  ";
+    let mut doc = Document::from_text(text);
+    doc.last_section.page_h = doc.last_section.page_w;
+    doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.bidi = Some(true);
+    let level = wordcraft_doc::numbering::Level { text: "(%1) אבג ABC".into(), ..Default::default() };
+    let num = Arc::make_mut(&mut doc.numbering).try_add_levels(None, vec![level]).unwrap();
+    doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+    let mut cache = LayoutCache::new();
+    let options = LayoutOptions::default();
+    let horizontal = layout(&doc, &mut cache, &options);
+    doc.last_section.text_direction = TextDirection::Down;
+    let vertical = layout(&doc, &mut cache, &options);
+    let para = |page: &Page| {
+        page.items
+            .iter()
+            .find_map(|item| match item {
+                Placed::Lines { para, story: StoryRef::Body, .. } => Some(para.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (horizontal, vertical) = (para(&horizontal.pages[0]), para(&vertical.pages[0]));
+    assert!(horizontal.rp.bidi);
+    assert!(!vertical.rp.bidi);
+    let visual = |para: &ParaLayout| {
+        let line = &para.lines[0];
+        let mut positions: Vec<_> = line.vis.iter().enumerate().collect();
+        positions.sort_by(|(_, a), (_, b)| a.x.total_cmp(&b.x));
+        positions.into_iter().map(|(i, c)| (i, c.level)).collect::<Vec<_>>()
+    };
+    assert_eq!(visual(&vertical), visual(&horizontal), "visual order and tab/space levels");
+    let label_glyphs = |para: &ParaLayout| para.label.as_ref().unwrap().glyphs.iter().map(|g| g.gid).collect::<Vec<_>>();
+    assert_eq!(label_glyphs(&vertical), label_glyphs(&horizontal), "list label order");
+}

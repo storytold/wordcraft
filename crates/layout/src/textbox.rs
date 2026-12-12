@@ -102,7 +102,7 @@ fn lay(ctx: &mut Ctx, id: u32, blocks: &Blocks, len: f32, vert: TextVert, depth:
             .collect();
         return layout_box(ctx, BoxInput::other(story, &stacked, STACK_WIDTH, depth + 1, None)).items;
     }
-    layout_box(ctx, BoxInput::other(story, blocks, len, depth + 1, None)).items
+    layout_box(ctx, BoxInput::other(story, blocks, len, depth + 1, None).vertical(vert.turn().is_turned())).items
 }
 
 /// The items showing text box `id` in its frame `rect` (page coordinates): its text, or its

@@ -31,6 +31,7 @@ struct Cx<'a> {
     p: &'a Paragraph,
     env: &'a ParaEnv<'a>,
     rp: &'a ResolvedPara,
+    text_bidi: bool,
     res: Resolver<'a>,
     math_props: wordcraft_doc::math::MathProps,
     /// The first character, if it is to be a drop cap.
@@ -101,9 +102,13 @@ fn is_special(c: char) -> bool {
 }
 
 /// The paragraph's formatting: its style's, the table's and the list level's indents.
-fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
+fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> (ResolvedPara, bool) {
     let doc = env.doc;
     let mut rp = doc.styles.resolve_para_in(&p.props, env.table.map(|t| &t.para));
+    // Keep the paragraph base direction for character reordering. The turned frame
+    // already determines which physical edge starts the line.
+    let text_bidi = rp.bidi;
+    rp.bidi &= !env.vertical_text;
     // Before Word 2013 layout (compatibility mode 15) a row split across pages divides its cells'
     // text at any line: widow/orphan control doesn't apply in a table (measured in modes 12, 14).
     if env.table.is_some() && doc.settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT {
@@ -128,7 +133,7 @@ fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
     if doc.settings.odf.is_some() {
         odf_padding(&mut rp);
     }
-    rp
+    (rp, text_bidi)
 }
 
 /// ODF keeps a paragraph's padding on a side without a border (XSL's box model; Word drops it): the room
@@ -591,7 +596,7 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
     // A Symbol/Wingdings bullet (U+F0B7…) is drawn as its Unicode equivalent when the font
     // isn't installed (shaping maps it); the label's text reads as that character too.
     let shown = |t: &str| -> String { wordcraft_doc::symbol_fonts::map_text(&rc.font, t) };
-    let cl = shape_label(b, text, &rc, rp.bidi);
+    let cl = shape_label(b, text, &rc, cx.text_bidi);
     let mut glyphs = Vec::new();
     let mut runs: Vec<LabelRun> = Vec::new();
     let mut ascent = 0.0f32;
@@ -709,9 +714,9 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     #[cfg(test)]
     crate::test_fonts();
     let doc = env.doc;
-    let rp = paragraph_props(p, env);
+    let (rp, text_bidi) = paragraph_props(p, env);
     let res = Resolver { doc, style: p.props.style.as_deref(), table: env.table.map(|t| &t.chr) };
-    let levels = bidi_levels(&p.text, rp.bidi);
+    let levels = bidi_levels(&p.text, text_bidi);
     let b = Builder {
         env,
         styles: Vec::new(),
@@ -723,8 +728,16 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         substituted: Vec::new(),
         font_notices: Default::default(),
     };
-    let mut cx =
-        Cx { p, env, rp: &rp, res, math_props: doc.settings.math.clone().unwrap_or_default(), drop_first: drop_cap_char(p, &rp), shown: None };
+    let mut cx = Cx {
+        p,
+        env,
+        rp: &rp,
+        text_bidi,
+        res,
+        math_props: doc.settings.math.clone().unwrap_or_default(),
+        drop_first: drop_cap_char(p, &rp),
+        shown: None,
+    };
     cx.shown = shown_text(&cx);
     let mut sh = Shaped::new(b, env.eq_number);
     let mark_rc = cx.res.char(&p.mark);
@@ -789,6 +802,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         drop_cap,
         hyph_after: Vec::new(),
         bidi_levels: b.levels,
+        text_bidi,
         drop_cap_w,
         maths,
         check_boxes,
