@@ -15,7 +15,7 @@ use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::para::OBJ;
 use wordcraft_doc::resolve::ResolvedChar;
 use wordcraft_doc::styles::{StyleKind, StyleSheet};
-use wordcraft_doc::{Block, CharProps, Document, InlineObject, Paragraph};
+use wordcraft_doc::{Block, CharProps, Document, InlineObject, Paragraph, Pos};
 
 use super::{delete_selection, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -179,7 +179,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
     };
     let frag = match fmt {
         "text" => {
-            super::paste_text(s, &src.replace("\r\n", "\r").replace('\n', "\r"))?;
+            super::paste_text_spaced(s, &src.replace("\r\n", "\r").replace('\n', "\r"))?;
             let mut r = sel_result(s)?;
             r["pastedAs"] = json!(fmt);
             return Ok(r);
@@ -193,7 +193,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         "html" => adopt(s, import_html(&src).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?),
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
-    insert(s, frag)?;
+    insert_spaced(s, frag)?;
     let mut r = sel_result(s)?;
     r["pastedAs"] = json!(fmt);
     Ok(r)
@@ -379,7 +379,7 @@ pub(super) fn merge_fragment(s: &mut Session, v: &Value) -> Result<Fragment, Cmd
 pub fn insert_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
     // Only our own cut, pasted straight after it, becomes a move (see `insert`).
     s.pending_move = None;
-    super::paste_text(s, &text.replace("\r\n", "\r").replace('\n', "\r"))
+    super::paste_text_spaced(s, &text.replace("\r\n", "\r").replace('\n', "\r"))
 }
 
 /// Merge Formatting (#687): the pasted text takes the formatting where it lands — the paragraph's
@@ -495,6 +495,168 @@ fn stored_field_text(object: &InlineObject) -> Option<&str> {
     }
 }
 
+/// Smart spacing (#6931): words pasted right after a sentence's punctuation get the space the
+/// punctuation is missing, as Word does with its paste spacing option on (File › Options ›
+/// Advanced, `pasteAdjustsSpacing`; on by default). `first` is the first character about to be
+/// pasted. Call it after [`super::controls::prepare_edit`] (a placeholder about to be replaced
+/// is the selection, not the text before the caret) and before the selection is deleted; the
+/// paste then puts the space in front of the pasted text, in the same revision and undo step.
+///
+/// Nothing is added before a digit or symbol (`3.` + `14`), after punctuation that does not
+/// follow a word or a closing bracket or quote (`...`), in front of a letter or digit (inside
+/// `e.g`), or when the selection being replaced starts with a letter or digit (`com` in
+/// `www.example.com`). Tracked deletions and field markers are skipped: the text is read as it
+/// reads with the changes accepted, and a caret just before a field's end marker is read as just
+/// after it, where text goes. A tracked-deleted paragraph mark is skipped too: the paragraph reads
+/// as joined to the next one in its container.
+pub(super) fn wants_space(s: &Session, first: Option<char>) -> bool {
+    if !s.prefs.paste_adjusts_spacing || !first.is_some_and(char::is_alphabetic) {
+        return false;
+    }
+    let (mut a, mut b) = s.sel.ordered();
+    if a == b {
+        a = s.doc.past_field_ends(&a);
+        b = a.clone();
+    }
+    if s.doc.para_at(&a).is_some() {
+        // The selection is replaced: a word replaced by a word keeps what is around it.
+        if a != b && read_after(&s.doc, &a, Some(&b), 1).first().is_some_and(|c| c.is_alphanumeric()) {
+            return false;
+        }
+        let mut before = read_before(&s.doc, &a, 2).into_iter();
+        if !(matches!(before.next(), Some('.' | ',' | ';' | ':' | '!' | '?'))
+            && before.next().is_some_and(|c| c.is_alphanumeric() || matches!(c, ')' | ']' | '}' | '"' | '\u{201D}' | '\u{2019}')))
+        {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    let inside_word = read_after(&s.doc, &b, None, 1).first().is_some_and(|c| c.is_alphanumeric());
+    !inside_word
+}
+
+/// The paragraph after the one at `at` in the same container, if there is one.
+fn next_sibling(doc: &Document, at: &Pos) -> Option<Pos> {
+    let path = at.path.with_last(at.path.last().saturating_add(1));
+    match doc.block(at.story, &path) {
+        Some(Block::Para(_)) => Some(Pos { story: at.story, path, off: 0 }),
+        _ => None,
+    }
+}
+
+/// Up to `n` shown characters before `at`, nearest first ([`shown_before`]), continuing at the end
+/// of the previous paragraph of the container while that paragraph's mark is tracked-deleted
+/// (accepted, it joins this one). A surviving mark or the container's start ends the walk.
+fn read_before(doc: &Document, at: &Pos, n: usize) -> Vec<char> {
+    let mut at = at.clone();
+    let mut out = Vec::new();
+    while let Some(p) = doc.para_at(&at) {
+        out.extend(shown_before(p, &p.deleted_ranges(), at.off, n - out.len()));
+        if out.len() >= n || at.path.last() == 0 {
+            break;
+        }
+        let path = at.path.with_last(at.path.last() - 1);
+        match doc.block(at.story, &path) {
+            Some(Block::Para(q)) if q.mark.del.is_some() => at = Pos { story: at.story, off: q.text.len(), path },
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Up to `n` shown characters from `at` on ([`shown_after`]), continuing into the next paragraph
+/// of the container while the paragraph's mark is tracked-deleted. With `end` (the end of a
+/// replaced selection) nothing at or past it is read.
+fn read_after(doc: &Document, at: &Pos, end: Option<&Pos>, n: usize) -> Vec<char> {
+    let mut at = at.clone();
+    let mut out = Vec::new();
+    while let Some(p) = doc.para_at(&at) {
+        let limit = end.filter(|e| e.story == at.story && e.path == at.path).map_or(usize::MAX, |e| e.off);
+        out.extend(shown_after(p, &p.deleted_ranges(), at.off, limit, n - out.len()));
+        if out.len() >= n || limit != usize::MAX || p.mark.del.is_none() {
+            break;
+        }
+        let Some(next) = next_sibling(doc, &at) else { break };
+        at = next;
+    }
+    out
+}
+
+/// Is object `k` of `p` one a reader doesn't see: a field's start or end marker?
+fn is_field_marker(p: &Paragraph, k: usize) -> bool {
+    p.objects.get(k).is_some_and(|o| matches!(o, InlineObject::FieldStart { .. } | InlineObject::FieldEnd))
+}
+
+/// Up to `n` characters of `p` before byte `off`, nearest first, without tracked deletions
+/// (`deleted`, in order) and field markers. It stops once it has them: a long paragraph with many
+/// deletions costs no more than the few characters it reads and the deletions it steps over.
+fn shown_before(p: &Paragraph, deleted: &[std::ops::Range<usize>], off: usize, n: usize) -> Vec<char> {
+    let mut out = Vec::with_capacity(n);
+    let Some(head) = p.text.get(..off) else { return out };
+    let mut j = deleted.partition_point(|r| r.start < off);
+    // The index of the next object back, walked with the characters: one count, not one per marker.
+    let mut k = head.chars().filter(|c| *c == OBJ).count();
+    for (i, c) in head.char_indices().rev() {
+        while j > 0 && deleted[j - 1].start > i {
+            j -= 1;
+        }
+        let marker = c == OBJ && {
+            k -= 1;
+            is_field_marker(p, k)
+        };
+        if (j > 0 && deleted[j - 1].end > i) || marker {
+            continue;
+        }
+        out.push(c);
+        if out.len() == n {
+            break;
+        }
+    }
+    out
+}
+
+/// Up to `n` characters of `p` from byte `off` on and before byte `limit`, without tracked
+/// deletions and field markers; the mirror of [`shown_before`].
+fn shown_after(p: &Paragraph, deleted: &[std::ops::Range<usize>], off: usize, limit: usize, n: usize) -> Vec<char> {
+    let mut out = Vec::with_capacity(n);
+    let Some(tail) = p.text.get(off..) else { return out };
+    let mut k = deleted.partition_point(|r| r.end <= off);
+    // The index of the next object, walked with the characters (see `shown_before`).
+    let mut obj = p.text[..off].chars().filter(|c| *c == OBJ).count();
+    for (d, c) in tail.char_indices() {
+        let i = off + d;
+        if i >= limit {
+            break;
+        }
+        while k < deleted.len() && deleted[k].end <= i {
+            k += 1;
+        }
+        let marker = c == OBJ && {
+            obj += 1;
+            is_field_marker(p, obj - 1)
+        };
+        if (k < deleted.len() && deleted[k].start <= i) || marker {
+            continue;
+        }
+        out.push(c);
+        if out.len() == n {
+            break;
+        }
+    }
+    out
+}
+
+/// The first character a reader sees of the text a fragment starts with: tracked deletions and
+/// field markers are skipped, so deleted text in front doesn't hide the first word, and a visible
+/// leading space still means no space is added.
+pub(super) fn first_char(frag: &Fragment) -> Option<char> {
+    match frag.blocks.first() {
+        Some(Block::Para(p)) => shown_after(p, &p.deleted_ranges(), 0, usize::MAX, 1).first().copied(),
+        _ => None,
+    }
+}
+
 /// Paste `frag` at the selection. A copied table pasted with the caret in a table cell goes the way
 /// Word's Paste does it (rows inserted or cells overwritten, #6739; see [`super::paste_cells`]);
 /// anything else is [`insert_as_is`].
@@ -505,13 +667,36 @@ pub fn insert(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
     insert_as_is(s, frag)
 }
 
+/// [`insert`] for a paste: the pasted words get the space that sentence punctuation before them
+/// is missing (see [`wants_space`]).
+pub fn insert_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+    if super::paste_cells::paste_cells(s, &frag)? {
+        return Ok(());
+    }
+    insert_as_is_spaced(s, frag)
+}
+
 /// Replace the selection with `frag`, marking it as an insertion under Track Changes. A table pasted
 /// with the caret in a cell nests in that cell (Word's Paste as Nested Table).
-pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError> {
+pub fn insert_as_is(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+    insert_fragment(s, frag, false)
+}
+
+/// [`insert_as_is`] for a paste that may need the space after sentence punctuation (see [`wants_space`]).
+pub fn insert_as_is_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+    insert_fragment(s, frag, true)
+}
+
+/// [`insert_as_is`]; `spaced` = add the space a paste right after sentence punctuation is missing.
+/// The space is added once the control placeholder is gone and the selection deleted, and gets the
+/// revision of the pasted text (also when that is a tracked move), so it is rejected, accepted and
+/// undone with it.
+fn insert_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<(), CmdError> {
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
     s.forget_carried();
     super::controls::prepare_edit(s)?;
-    let at = delete_selection(s)?;
+    let space = spaced && wants_space(s, first_char(&frag));
+    let mut at = delete_selection(s)?;
     let track = s.doc.settings.track_changes;
     let mut rid = None;
     if track {
@@ -532,6 +717,10 @@ pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError>
                 p.mark.del = None;
             });
         }
+    }
+    if space {
+        super::paste_text_in(s, " ", rid)?;
+        at = s.sel.focus.clone();
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
     let end = s.doc.insert_fragment(&at, &frag)?;

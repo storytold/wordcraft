@@ -5317,3 +5317,250 @@ fn arrow_keys_navigate_vertical_text() {
     run(&mut tbl, "caret.right", json!({}));
     assert_eq!(tbl.sel.focus, cell0(2), "single-line vertical cell Right falls back forwards along text");
 }
+
+#[test]
+fn pasting_words_right_after_punctuation_adds_the_missing_space() {
+    // Issue #6931: "word3." + paste "word4" gave "word3.word4".
+    let after = |before: &str, id: &str, v: serde_json::Value| {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": before, "raw": true}));
+        run(&mut s, id, v);
+        s.doc.plain_text(StoryRef::Body)
+    };
+    for (id, v) in [
+        ("edit.paste", json!({"text": "word4"})),
+        ("edit.paste", json!({"html": "<p><b>word4</b></p>"})),
+        ("edit.pasteText", json!({"text": "word4"})),
+        ("edit.pasteMerge", json!({"html": "<p><i>word4</i></p>"})),
+        ("edit.pasteSpecial", json!({"as": "text", "text": "word4"})),
+        ("edit.pasteSpecial", json!({"as": "html", "html": "<p>word4</p>"})),
+    ] {
+        assert_eq!(after("word1 word2 word3.", id, v.clone()), "word1 word2 word3. word4", "{id} {v}");
+    }
+    // No space where one would change what the text means.
+    for (before, pasted) in [("word3. ", "word4"), ("word", "s"), ("3.", "14"), ("(", "word4"), ("...", "word4"), ("word3.", " word4")] {
+        assert_eq!(after(before, "edit.paste", json!({"text": pasted})), format!("{before}{pasted}"));
+    }
+    // Inside a word.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "a.b", "raw": true}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 2}}));
+    run(&mut s, "edit.paste", json!({"text": "x"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "a.xb");
+}
+
+#[test]
+fn the_space_added_by_paste_is_one_step_with_it_and_tracked() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "One.", "raw": true}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "edit.paste", json!({"text": "two"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "One. two");
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "One.");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "One.", "one undo takes out the space with the paste");
+}
+
+#[test]
+fn the_other_paste_commands_add_the_missing_space_too() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "alpha beta word3."}));
+    for (a, b) in [(0, 5), (6, 10)] {
+        run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": a}, "focus": {"block": 0, "off": b}}));
+        run(&mut s, "edit.copy", json!({}));
+    }
+    let base = s.doc.plain_text(StoryRef::Body);
+    let pasted = |s: &mut Session, id: &str, v: serde_json::Value| {
+        run(s, "caret.docEnd", json!({}));
+        run(s, id, v);
+        let t = s.doc.plain_text(StoryRef::Body);
+        run(s, "edit.undo", json!({}));
+        t.strip_prefix(&base).map(str::to_string)
+    };
+    for (id, v) in [
+        ("edit.pasteNestedTable", json!({"html": "<p>word4</p>"})),
+        ("edit.pasteSpecial", json!({"as": "rtf", "rtf": r"{\rtf1\ansi word4}"})),
+        ("edit.pasteClipboardItem", json!({"index": 0})),
+    ] {
+        assert!(pasted(&mut s, id, v.clone()).is_some_and(|t| t.starts_with(' ') && !t.starts_with("  ")), "{id} {v}");
+    }
+    // Paste All: one space before the first item only; the items follow each other as copied.
+    assert_eq!(pasted(&mut s, "edit.pasteAllClipboard", json!({})).as_deref(), Some(" alphabeta"));
+}
+
+#[test]
+fn a_tracked_deleted_period_gets_no_space_and_the_option_turns_it_off() {
+    // The deleted period is not part of the text as it reads: no space after `word3`.
+    let mut d = s();
+    run(&mut d, "text.insert", json!({"text": "word3.", "raw": true}));
+    run(&mut d, "review.trackChanges", json!({"value": true}));
+    run(&mut d, "text.backspace", json!({}));
+    run(&mut d, "caret.set", json!({"pos": {"block": 0, "off": 6}}));
+    run(&mut d, "edit.paste", json!({"text": "word4"}));
+    run(&mut d, "review.acceptAll", json!({}));
+    assert_eq!(d.doc.plain_text(StoryRef::Body), "word3word4");
+
+    // With paste spacing off, the text goes in exactly as copied.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "mailto:", "raw": true}));
+    run(&mut s, "file.options", json!({"pasteAdjustsSpacing": false}));
+    run(&mut s, "edit.paste", json!({"text": "user"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "mailto:user");
+}
+
+#[test]
+fn a_pasted_fragment_is_judged_by_its_first_visible_character() {
+    // Copied text that starts with a tracked deletion (`1`) reads from `two`: it gets the space.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "1two End."}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 1}}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 4}}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "two End. two");
+}
+
+#[test]
+fn replacing_a_selected_word_with_a_word_adds_no_space() {
+    // Review of #6931: `com` selected in `www.example.com`, paste `org`: no space after the period.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "www.example.com", "raw": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 12}, "focus": {"block": 0, "off": 15}}));
+    run(&mut s, "edit.paste", json!({"text": "org"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "www.example.org");
+    // The same through a formatted paste.
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 12}, "focus": {"block": 0, "off": 15}}));
+    run(&mut s, "edit.paste", json!({"html": "<p><b>net</b></p>"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "www.example.net");
+    // A selection that does not start with a letter or digit still gets the space.
+    run(&mut s, "document.setText", json!({"text": "Hello. x"}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 8}}));
+    run(&mut s, "edit.paste", json!({"text": "word"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello. word");
+}
+
+#[test]
+fn a_placeholders_own_full_stop_does_not_trigger_the_space() {
+    let mut s = s();
+    run(&mut s, "developer.plainText", json!({}));
+    run(&mut s, "developer.properties", json!({"placeholder": "Type here."}));
+    let end = s.doc.control_at(&s.sel.focus).expect("a control at the caret").end;
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": end.off}}));
+    assert!(s.doc.control_at(&s.sel.focus).is_some_and(|c| c.control.showing_placeholder));
+    run(&mut s, "edit.paste", json!({"text": "Ada"}));
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(text.contains("Ada") && !text.contains(" Ada") && !text.contains("here"), "{text:?}");
+}
+
+#[test]
+fn the_space_before_a_tracked_move_goes_with_the_move() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "A. Moved text here. B."}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 3}, "focus": {"block": 0, "off": 19}}));
+    run(&mut s, "edit.cut", json!({}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 2}}));
+    run(&mut s, "edit.paste", json!({}));
+    let pending = |s: &Session| {
+        let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.run_ranges().filter(|(_, c)| c.ins.is_some()).map(|(r, _)| p.text[r].to_string()).collect::<String>()
+    };
+    assert_eq!(pending(&s), " Moved text here.", "the space is part of the inserted text");
+    // Rejecting only the moved text takes the space too.
+    let at = s.doc.plain_text(StoryRef::Body).find("Moved").unwrap();
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": at}, "focus": {"block": 0, "off": at + 16}}));
+    run(&mut s, "review.reject", json!({}));
+    assert_eq!(pending(&s), "", "no insertion is left behind");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A. Moved text here. B.");
+}
+
+#[test]
+fn tracked_deletions_after_the_caret_are_skipped_when_reading_what_follows() {
+    // `Hi.` + deleted `zzz` + `Q`: the pasted word would land before Q as accepted text reads.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Hi.zzzQ", "raw": true}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 3}, "focus": {"block": 0, "off": 6}}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 3}}));
+    run(&mut s, "edit.paste", json!({"text": "x"}));
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hi.xQ");
+}
+
+#[test]
+fn a_caret_after_a_field_result_checks_what_follows_the_field() {
+    use wordcraft_doc::props::CharProps;
+    use wordcraft_doc::{InlineObject, Path};
+    let build = |tail: &str| {
+        let mut doc = wordcraft_doc::Document::from_text("");
+        let c = CharProps::default();
+        let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.insert_object(0, InlineObject::FieldStart { instr: "ADDIN X".into(), locked: false, dirty: false }, &c).unwrap();
+        let n = p.insert_text(p.len(), "One.", &c).unwrap();
+        let end = p.len();
+        p.insert_object(end, InlineObject::FieldEnd, &c).unwrap();
+        let _ = n;
+        p.insert_text(p.len(), tail, &c).unwrap();
+        let mut s = Session::new(doc);
+        // Just before the end marker: where a click after the result lands.
+        s.sel = crate::Selection::caret(Pos::body(0, end));
+        s
+    };
+    // A digit follows the field: the pasted word would land beside it, so no space.
+    let mut t = build("2");
+    run(&mut t, "edit.paste", json!({"text": "two"}));
+    assert!(t.doc.plain_text(StoryRef::Body).ends_with("One.two2"), "{:?}", t.doc.plain_text(StoryRef::Body));
+    // Nothing follows: the space is added, after the field.
+    let mut t = build("");
+    run(&mut t, "edit.paste", json!({"text": "two"}));
+    assert!(t.doc.plain_text(StoryRef::Body).ends_with("One. two"), "{:?}", t.doc.plain_text(StoryRef::Body));
+    let mut t = build(" x");
+    run(&mut t, "edit.paste", json!({"html": "<p>two</p>"}));
+    assert!(t.doc.plain_text(StoryRef::Body).contains("One. two x"), "{:?}", t.doc.plain_text(StoryRef::Body));
+}
+
+#[test]
+fn a_deleted_paragraph_mark_is_read_through_when_spacing_a_paste() {
+    // `One.` + deleted break + `X`: accepted it reads `One.X`, so the caret is inside a word.
+    let build = |deleted: bool| {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": "One.\nX"}));
+        if deleted {
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+            run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 4}, "focus": {"block": 1, "off": 0}}));
+            run(&mut s, "text.delete", json!({}));
+        }
+        run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 4}}));
+        s
+    };
+    let mut t = build(true);
+    assert!(t.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().mark.del.is_some());
+    run(&mut t, "edit.paste", json!({"text": "two"}));
+    run(&mut t, "review.acceptAll", json!({}));
+    assert_eq!(t.doc.plain_text(StoryRef::Body), "One.twoX");
+    // A surviving mark stops the read: the space is added.
+    let mut t = build(false);
+    run(&mut t, "edit.paste", json!({"text": "two"}));
+    assert_eq!(t.doc.plain_text(StoryRef::Body), "One. two\nX");
+}
+
+#[test]
+fn a_deleted_paragraph_mark_before_the_caret_is_read_through_when_spacing_a_paste() {
+    // `One.` + deleted break + empty paragraph: the caret reads as just after `One.`.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "One.\n"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 4}, "focus": {"block": 1, "off": 0}}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 1, "off": 0}}));
+    run(&mut s, "edit.paste", json!({"text": "two"}));
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "One. two");
+}
