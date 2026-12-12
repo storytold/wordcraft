@@ -1701,9 +1701,9 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-MALFORMED";
         collections: "field.reachable*1,field.rels*1,type.Vec*1";
-        scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        scope: "package-wide relationship inventory: the unused grade of any malformed part reads every relationships part's inventory completeness, including declarations dropped from any of them; no implicit document owner";
+        loss: "source unavailable or malformed; dropped relationship declarations; XML event/depth budget; category allocation cap";
+        fallback: "while any inventory is incomplete, retain the unused Warning and mark the run incomplete, with a coverage note naming the part and the incomplete source; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
