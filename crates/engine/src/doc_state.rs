@@ -226,6 +226,9 @@ pub(super) struct Undo {
     pub(super) pending: Option<CharProps>,
     /// Where that formatting applies, if Backspace carried it over (`Session::pending_at`).
     pub(super) pending_at: Option<Pos>,
+    /// Bold waiting at the math caret (`MathEdit::bold`), which Undo takes back the same way,
+    /// with the equation it waits in.
+    pub(super) math_bold: Option<(Pos, bool)>,
     /// The column block or whole cells the selection was (undoing brings the selection back as
     /// it was).
     pub(super) column: Option<ColumnBlock>,
@@ -244,6 +247,9 @@ pub struct MathEdit {
     pub pos: wordcraft_doc::math_edit::MathPos,
     /// A stable token for this editing session, unique across documents and re-entry.
     pub session: u64,
+    /// Bold turned on or off at the caret for what is typed next (Bold with nothing selected),
+    /// until the caret moves.
+    pub bold: Option<bool>,
 }
 
 /// Next stable token for an equation editing session, or `None` when the counter is exhausted.
