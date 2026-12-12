@@ -1,5 +1,7 @@
 //! Namespace-aware reader for already decoded XML parts.
 
+use std::{collections::HashMap, sync::Arc};
+
 use quick_xml::{
     Reader, XmlVersion,
     events::{BytesStart, Event},
@@ -28,13 +30,26 @@ pub(crate) fn resolve_element<'r, 'n>(res: &'r NamespaceResolver, name: QName<'n
     }
 }
 
+/// Canonical URI ID reserved for the built-in `xml` namespace
+/// (`http://www.w3.org/XML/1998/namespace`).
+const URI_ID_XML: u64 = 0;
+
+/// Canonical URI ID reserved for the built-in `xmlns` namespace
+/// (`http://www.w3.org/2000/xmlns/`).
+const URI_ID_XMLNS: u64 = 1;
+
+/// First canonical URI ID assigned to user-declared `xmlns:prefix` bindings.
+const FIRST_DYNAMIC_URI_ID: u64 = 2;
+
 /// Namespace resolution of an attribute name against the active scope in [`XmlReader`].
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AttributeNamespace<'r> {
+pub(crate) enum AttributeNamespace {
     /// Unprefixed attribute (in no namespace).
     Unbound,
-    /// Prefixed attribute whose prefix resolved cleanly to a namespace URI.
-    Bound(&'r [u8]),
+    /// Prefixed attribute whose prefix resolved cleanly to a canonical namespace URI ID
+    /// assigned at binding time. Equal normalized URI bytes share the same ID across
+    /// descendants and alias prefixes within their active scopes.
+    Bound(u64),
     /// Prefixed attribute whose active `xmlns:prefix` declaration failed value
     /// normalization (e.g. an unexpanded general entity or malformed character reference),
     /// leaving its real namespace URI unknowable.
@@ -44,48 +59,208 @@ pub(crate) enum AttributeNamespace<'r> {
     Undeclared,
 }
 
-/// Scoped record tracking a named `xmlns:prefix` binding at `level` that either failed
-/// normalization (`obscured == true`) or shadowed an outer obscured binding with a
-/// resolved value (`obscured == false`).
-struct NamedBindingState {
-    level: u16,
-    obscured_prefix: Vec<u8>,
-    obscured: bool,
+/// Active state of a named `xmlns:prefix` binding at a given scope level.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrefixBindingState {
+    Bound(u64),
+    Obscured,
+    Unbound,
 }
 
-fn is_prefix_obscured(obscured_bindings: &[NamedBindingState], prefix: &[u8]) -> bool {
-    observation_contract! {
-        rules: "-";
-        collections: "field.obscured_prefix*1";
-        scope: "scoped stack of failed or shadowed named XML namespace declarations";
-        loss: "namespace declaration value that failed normalization";
-        fallback: "report the prefix as obscured so callers do not assume distinct expanded names";
-        package_loss: "independent";
-    }
+struct UriSlot {
+    uri: Arc<[u8]>,
+    id: u64,
+    refcount: usize,
+}
 
-    for entry in obscured_bindings.iter().rev() {
-        if entry.obscured_prefix.as_slice() == prefix {
-            return entry.obscured;
+struct ScopedPrefixPush {
+    level: u16,
+    bound_prefix: Vec<u8>,
+    uri_slot: Option<usize>,
+}
+
+/// Binding-time canonical URI interner and scoped prefix table for named `xmlns:prefix`
+/// declarations.
+///
+/// Each normalized URI value is hashed once when bound (and once when its last active
+/// scope pops) so attribute resolution across descendants returns canonical URI IDs in
+/// O(1) without scanning or re-hashing URI bytes.
+struct AttributeNamespaceTable {
+    prefix_scopes: HashMap<Vec<u8>, Vec<(u16, PrefixBindingState)>>,
+    uri_ids: HashMap<Arc<[u8]>, usize>,
+    uri_slots: Vec<Option<UriSlot>>,
+    free_slots: Vec<usize>,
+    scope_pushes: Vec<ScopedPrefixPush>,
+    next_uri_id: u64,
+    #[cfg(test)]
+    uri_work_bytes: usize,
+}
+
+impl AttributeNamespaceTable {
+    fn new() -> Self {
+        observation_contract! {
+            rules: "-";
+            collections: "type.HashMap*2,type.Vec*3";
+            scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap";
+            loss: "reader failure, namespace binding error, or declaration/depth limit";
+            fallback: "return read error or mark failed named prefix as obscured until its scope pops";
+            package_loss: "independent";
+        }
+
+        Self {
+            prefix_scopes: HashMap::new(),
+            uri_ids: HashMap::new(),
+            uri_slots: Vec::new(),
+            free_slots: Vec::new(),
+            scope_pushes: Vec::new(),
+            next_uri_id: FIRST_DYNAMIC_URI_ID,
+            #[cfg(test)]
+            uri_work_bytes: 0,
         }
     }
-    false
-}
 
-/// Expand and bind `element`'s XML namespace declarations into `resolver` at a new nesting level.
-fn push_namespace_bindings(
-    resolver: &mut NamespaceResolver,
-    obscured_bindings: &mut Vec<NamedBindingState>,
-    element: &BytesStart<'_>,
-) -> quick_xml::Result<()> {
-    observation_contract! {
-        rules: "-";
-        collections: "type.Vec*1";
-        scope: "scoped stack of failed or shadowed named XML namespace declarations, bounded by element depth and per-element declaration cap";
-        loss: "reader failure, namespace binding error, or declaration/depth limit";
-        fallback: "return read error or mark failed named prefix as obscured until its scope pops";
-        package_loss: "independent";
+    fn intern_uri(&mut self, value: &[u8]) -> (usize, u64) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.free_slots*1,field.uri_ids*2,field.uri_slots*4";
+            scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap";
+            loss: "reader failure, namespace binding error, or declaration/depth limit";
+            fallback: "return read error or mark failed named prefix as obscured until its scope pops";
+            package_loss: "independent";
+        }
+
+        #[cfg(test)]
+        {
+            self.uri_work_bytes += value.len().saturating_mul(2);
+        }
+        if let Some(&slot_idx) = self.uri_ids.get(value)
+            && let Some(slot) = self.uri_slots.get_mut(slot_idx).and_then(Option::as_mut)
+        {
+            slot.refcount += 1;
+            return (slot_idx, slot.id);
+        }
+        let id = self.next_uri_id;
+        self.next_uri_id += 1;
+        let arc: Arc<[u8]> = Arc::from(value);
+        let slot_idx = match self.free_slots.pop() {
+            Some(idx) => idx,
+            None => {
+                self.uri_slots.push(None);
+                self.uri_slots.len() - 1
+            }
+        };
+        self.uri_slots[slot_idx] = Some(UriSlot { uri: Arc::clone(&arc), id, refcount: 1 });
+        self.uri_ids.insert(arc, slot_idx);
+        (slot_idx, id)
     }
 
+    fn bind_named(&mut self, level: u16, prefix: &[u8], value: &[u8], obscured: bool) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.prefix_scopes*2,field.scope_pushes*1,type.Vec*1";
+            scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap";
+            loss: "reader failure, namespace binding error, or declaration/depth limit";
+            fallback: "return read error or mark failed named prefix as obscured until its scope pops";
+            package_loss: "independent";
+        }
+
+        if prefix.is_empty() || prefix == b"xml" || prefix == b"xmlns" {
+            return;
+        }
+        let (state, uri_slot) = if obscured {
+            (PrefixBindingState::Obscured, None)
+        } else if value.is_empty() {
+            (PrefixBindingState::Unbound, None)
+        } else {
+            let (slot_idx, id) = self.intern_uri(value);
+            (PrefixBindingState::Bound(id), Some(slot_idx))
+        };
+        if let Some(stack) = self.prefix_scopes.get_mut(prefix) {
+            stack.push((level, state));
+        } else {
+            self.prefix_scopes.insert(prefix.to_vec(), Vec::from([(level, state)]));
+        }
+        self.scope_pushes.push(ScopedPrefixPush { level, bound_prefix: prefix.to_vec(), uri_slot });
+    }
+
+    fn truncate_to_level(&mut self, level: u16) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.bound_prefix*2,field.free_slots*1,field.prefix_scopes*2,field.scope_pushes*2,field.uri_ids*1,field.uri_slots*2";
+            scope: "scoped binding-time canonical URI and prefix table bounded by element depth and per-element declaration cap";
+            loss: "reader failure, namespace binding error, or declaration/depth limit";
+            fallback: "return read error or mark failed named prefix as obscured until its scope pops";
+            package_loss: "independent";
+        }
+
+        while self.scope_pushes.last().is_some_and(|entry| entry.level > level) {
+            let Some(push) = self.scope_pushes.pop() else {
+                break;
+            };
+            if let Some(stack) = self.prefix_scopes.get_mut(&push.bound_prefix) {
+                stack.pop();
+                if stack.is_empty() {
+                    self.prefix_scopes.remove(&push.bound_prefix);
+                }
+            }
+            if let Some(slot_idx) = push.uri_slot
+                && let Some(slot) = self.uri_slots.get_mut(slot_idx).and_then(Option::as_mut)
+            {
+                slot.refcount -= 1;
+                if slot.refcount == 0
+                    && let Some(removed) = self.uri_slots[slot_idx].take()
+                {
+                    #[cfg(test)]
+                    {
+                        self.uri_work_bytes += removed.uri.len().saturating_mul(2);
+                    }
+                    self.uri_ids.remove(&removed.uri);
+                    self.free_slots.push(slot_idx);
+                }
+            }
+        }
+    }
+
+    fn resolve_attribute<'n>(&self, name: QName<'n>) -> (AttributeNamespace, LocalName<'n>) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.prefix_scopes*1";
+            scope: "one attribute name resolved against the active canonical URI and failed-normalization bindings";
+            loss: "a namespace declaration that failed normalization";
+            fallback: "report the attribute's namespace as Obscured rather than Undeclared";
+            package_loss: "independent";
+        }
+
+        let (local, prefix) = name.decompose();
+        let Some(prefix) = prefix else {
+            return (AttributeNamespace::Unbound, local);
+        };
+        let prefix_bytes = prefix.into_inner();
+        if prefix_bytes == b"xml" {
+            return (AttributeNamespace::Bound(URI_ID_XML), local);
+        }
+        if prefix_bytes == b"xmlns" {
+            return (AttributeNamespace::Bound(URI_ID_XMLNS), local);
+        }
+        if prefix_bytes.is_empty() {
+            return (AttributeNamespace::Undeclared, local);
+        }
+        let ns = match self.prefix_scopes.get(prefix_bytes).and_then(|stack| stack.last()) {
+            Some(&(_, PrefixBindingState::Bound(id))) => AttributeNamespace::Bound(id),
+            Some(&(_, PrefixBindingState::Obscured)) => AttributeNamespace::Obscured,
+            Some(&(_, PrefixBindingState::Unbound)) | None => AttributeNamespace::Undeclared,
+        };
+        (ns, local)
+    }
+}
+
+/// Expand and bind `element`'s XML namespace declarations into `resolver` and `attr_namespaces`
+/// at a new nesting level.
+fn push_namespace_bindings(
+    resolver: &mut NamespaceResolver,
+    attr_namespaces: &mut AttributeNamespaceTable,
+    element: &BytesStart<'_>,
+) -> quick_xml::Result<()> {
     let level = resolver.level().checked_add(1).ok_or_else(|| std::io::Error::other("XML namespace nesting overflow"))?;
     resolver.set_level(level);
     let cap = resolver.max_declarations_per_element();
@@ -99,13 +274,13 @@ fn push_namespace_bindings(
             return Err(NamespaceError::TooManyDeclarations(cap).into());
         }
         count += 1;
-        // Expand each declaration once. Resolving inherited names then borrows the URI
-        // regardless of the size of the original spelling or the number of descendants.
+        // Expand each declaration once. Resolving inherited names then reuses the canonical
+        // binding regardless of the size of the original spelling or the number of descendants.
         // A value that cannot be fully resolved (an entity or character reference that does not
         // expand, bad encoding) is not a namespace. Its spelling is never bound: a prefix becomes
         // unknown in the resolver (so consumers can neither match nor refute a URI with it),
-        // while `obscured_bindings` preserves the failed-normalization cause across inherited
-        // scopes until popped or shadowed by a valid declaration.
+        // while `attr_namespaces` preserves the failed-normalization cause and canonical URI IDs
+        // across inherited scopes until popped or shadowed.
         let normalized = attr.normalized_value(XmlVersion::Implicit1_0);
         let value: &[u8] = match (&normalized, &prefix) {
             (Ok(uri), _) => uri.as_bytes(),
@@ -114,11 +289,7 @@ fn push_namespace_bindings(
         };
         resolver.add(prefix, Namespace(value))?;
         if let PrefixDeclaration::Named(name) = prefix {
-            if normalized.is_err() {
-                obscured_bindings.push(NamedBindingState { level, obscured_prefix: name.to_vec(), obscured: true });
-            } else if is_prefix_obscured(obscured_bindings, name) {
-                obscured_bindings.push(NamedBindingState { level, obscured_prefix: name.to_vec(), obscured: false });
-            }
+            attr_namespaces.bind_named(level, name, value, normalized.is_err());
         }
     }
     Ok(())
@@ -128,25 +299,16 @@ fn push_namespace_bindings(
 pub(crate) struct XmlReader<'a> {
     reader: Reader<&'a [u8]>,
     resolver: NamespaceResolver,
-    obscured_bindings: Vec<NamedBindingState>,
+    attr_namespaces: AttributeNamespaceTable,
     pending_pop: bool,
 }
 
 impl<'a> XmlReader<'a> {
     pub(crate) fn new(text: &'a str) -> Self {
-        observation_contract! {
-            rules: "-";
-            collections: "type.Vec*1";
-            scope: "scoped stack of failed or shadowed named XML namespace declarations, bounded by element depth and per-element declaration cap";
-            loss: "reader failure, namespace binding error, or declaration/depth limit";
-            fallback: "return read error or mark failed named prefix as obscured until its scope pops";
-            package_loss: "independent";
-        }
-
         Self {
             reader: Reader::from_reader(text.as_bytes()),
             resolver: NamespaceResolver::default(),
-            obscured_bindings: Vec::new(),
+            attr_namespaces: AttributeNamespaceTable::new(),
             pending_pop: false,
         }
     }
@@ -155,32 +317,17 @@ impl<'a> XmlReader<'a> {
         &self.resolver
     }
 
-    /// Resolve an attribute name against the active namespace scope, distinguishing a
-    /// prefix whose declaration failed value normalization ([`AttributeNamespace::Obscured`])
-    /// from an undeclared or explicitly unbound prefix ([`AttributeNamespace::Undeclared`]).
-    pub(crate) fn resolve_attribute<'r, 'n>(&'r self, name: QName<'n>) -> (AttributeNamespace<'r>, LocalName<'n>) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.obscured_bindings*1";
-            scope: "one attribute name resolved against the active namespace and failed-normalization bindings";
-            loss: "a namespace declaration that failed normalization";
-            fallback: "report the attribute's namespace as Obscured rather than Undeclared";
-            package_loss: "independent";
-        }
+    #[cfg(test)]
+    pub(crate) fn uri_work_bytes(&self) -> usize {
+        self.attr_namespaces.uri_work_bytes
+    }
 
-        let (res, local) = self.resolver.resolve_attribute(name);
-        let ns = match res {
-            ResolveResult::Unbound => AttributeNamespace::Unbound,
-            ResolveResult::Bound(Namespace(uri)) => AttributeNamespace::Bound(uri),
-            ResolveResult::Unknown(prefix) => {
-                if is_prefix_obscured(&self.obscured_bindings, &prefix) {
-                    AttributeNamespace::Obscured
-                } else {
-                    AttributeNamespace::Undeclared
-                }
-            }
-        };
-        (ns, local)
+    /// Resolve an attribute name against the active namespace scope, returning a binding-time
+    /// canonical URI ID for bound prefixes and distinguishing failed value normalization
+    /// ([`AttributeNamespace::Obscured`]) from undeclared or explicitly unbound prefixes
+    /// ([`AttributeNamespace::Undeclared`]).
+    pub(crate) fn resolve_attribute<'n>(&self, name: QName<'n>) -> (AttributeNamespace, LocalName<'n>) {
+        self.attr_namespaces.resolve_attribute(name)
     }
 
     /// Current nesting depth of the namespace resolver stack.
@@ -188,41 +335,16 @@ impl<'a> XmlReader<'a> {
         self.resolver.level()
     }
 
-    fn truncate_obscured_to_resolver(&mut self) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.obscured_bindings*2";
-            scope: "scoped stack of failed or shadowed named XML namespace declarations, bounded by element depth and per-element declaration cap";
-            loss: "reader failure, namespace binding error, or declaration/depth limit";
-            fallback: "return read error or mark failed named prefix as obscured until its scope pops";
-            package_loss: "independent";
-        }
-
-        let level = self.resolver.level();
-        while self.obscured_bindings.last().is_some_and(|entry| entry.level > level) {
-            self.obscured_bindings.pop();
-        }
-    }
-
     /// Push `element`'s namespace declarations onto [`Self::resolver`] without cloning
     /// inherited bindings.
     pub(crate) fn push_resolver_scope(&mut self, element: &BytesStart<'_>) -> quick_xml::Result<()> {
-        observation_contract! {
-            rules: "-";
-            collections: "field.obscured_bindings*1";
-            scope: "scoped stack of failed or shadowed named XML namespace declarations, bounded by element depth and per-element declaration cap";
-            loss: "reader failure, namespace binding error, or declaration/depth limit";
-            fallback: "return read error or mark failed named prefix as obscured until its scope pops";
-            package_loss: "independent";
-        }
-
-        push_namespace_bindings(&mut self.resolver, &mut self.obscured_bindings, element)
+        push_namespace_bindings(&mut self.resolver, &mut self.attr_namespaces, element)
     }
 
     /// Pop one namespace scope level from [`Self::resolver`].
     pub(crate) fn pop_resolver_scope(&mut self) {
         self.resolver.pop();
-        self.truncate_obscured_to_resolver();
+        self.attr_namespaces.truncate_to_level(self.resolver.level());
     }
 
     /// Pop namespace scope levels until [`Self::resolver_level`] is at most `level`.
@@ -230,7 +352,7 @@ impl<'a> XmlReader<'a> {
         while self.resolver.level() > level {
             self.resolver.pop();
         }
-        self.truncate_obscured_to_resolver();
+        self.attr_namespaces.truncate_to_level(self.resolver.level());
     }
 
     /// Set whether the next [`Self::apply_event`] / [`Self::read_event`] pops the top scope.

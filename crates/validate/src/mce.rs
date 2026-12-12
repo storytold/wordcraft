@@ -555,6 +555,11 @@ impl<'a> MceProjector<'a> {
     }
 
     #[cfg(test)]
+    pub(crate) fn uri_work_bytes(&self) -> usize {
+        self.reader.uri_work_bytes()
+    }
+
+    #[cfg(test)]
     pub(crate) fn process_content_retained_uri_bytes(&self) -> usize {
         observation_contract! {
             rules: "-";
@@ -1528,46 +1533,15 @@ fn record_obscured_local<'a>(local: &'a [u8], first_obscured: &mut Option<&'a [u
     !set.insert(local)
 }
 
-/// Intern a bound attribute's namespace URI within a single skipped element so expanded-name
-/// duplicate detection keys its `HashMap` by `(uri_index, local)` rather than hashing full URI
-/// bytes on every attribute.
-///
-/// Each entry in `seen_uris` stores `(slice, canonical_index)`. Entries where
-/// `entry_position == canonical_index` are the distinct URI values seen on this element; alias
-/// entries (different prefix bindings resolving to the same URI bytes) record their slice so
-/// repeated attributes sharing a prefix resolve in O(1) by pointer equality without re-scanning
-/// URI bytes.
-pub(crate) fn intern_element_uri<'a>(uri: &'a [u8], seen_uris: &mut Vec<(&'a [u8], usize)>) -> usize {
-    observation_contract! {
-        rules: "-";
-        collections: "type.Vec*1";
-        scope: "element-local URI intern table for bound attributes on one element in a skipped MCE subtree";
-        loss: "malformed or duplicate XML attribute";
-        fallback: "return read error and abort streaming";
-        package_loss: "independent";
-    }
-
-    for &(existing, canonical_idx) in seen_uris.iter() {
-        if std::ptr::eq(existing, uri) {
-            return canonical_idx;
-        }
-    }
-    for (pos, &(existing, canonical_idx)) in seen_uris.iter().enumerate() {
-        if pos == canonical_idx && existing == uri {
-            seen_uris.push((uri, canonical_idx));
-            return canonical_idx;
-        }
-    }
-    let idx = seen_uris.len();
-    seen_uris.push((uri, idx));
-    idx
-}
-
 /// Validate attribute syntax, whitespace separation, and uniqueness (both raw QName and
 /// namespace-expanded `(uri, local)` for bound ordinary attributes) on an element in a
 /// skipped subtree, after its namespace bindings are applied to `reader`. Projected
 /// elements are not checked here: their attributes are iterated by `push_scope_attrs`
 /// exactly as before, preserving base error precedence (scope budget before duplicates).
+///
+/// Bound prefixes resolve through [`XmlReader::resolve_attribute`] to canonical URI IDs
+/// assigned at binding time, so this check keys its `HashMap` by `(uri_id, local)` with
+/// no per-element URI scanning, hashing, or pairwise URI byte comparisons.
 ///
 /// When a prefixed attribute's active `xmlns:prefix` binding failed value normalization
 /// (local or inherited, e.g. an unexpanded general entity or malformed character reference)
@@ -1578,7 +1552,7 @@ pub(crate) fn intern_element_uri<'a>(uri: &'a [u8], seen_uris: &mut Vec<(&'a [u8
 fn check_element_attributes(element: &BytesStart<'_>, reader: &XmlReader<'_>) -> quick_xml::Result<SkippedAttrCheck> {
     observation_contract! {
         rules: "-";
-        collections: "type.HashMap*2,type.HashSet*1,type.Vec*1";
+        collections: "type.HashMap*2,type.HashSet*1";
         scope: "expanded-name duplicate attribute check for one element in a skipped MCE subtree";
         loss: "malformed or duplicate XML attribute, or namespace declaration that failed normalization";
         fallback: "return read error and abort streaming; report Unresolved when a failed namespace binding prevents an expanded-name comparison";
@@ -1586,9 +1560,8 @@ fn check_element_attributes(element: &BytesStart<'_>, reader: &XmlReader<'_>) ->
     }
 
     let raw = element.as_ref();
-    let mut first_bound: Option<(&[u8], &[u8], usize)> = None;
-    let mut seen_uris = Vec::new();
-    let mut seen_bound: Option<HashMap<(usize, &[u8]), usize>> = None;
+    let mut first_bound: Option<(u64, &[u8], usize)> = None;
+    let mut seen_bound: Option<HashMap<(u64, &[u8]), usize>> = None;
     let mut first_obscured_local: Option<&[u8]> = None;
     let mut seen_obscured_locals: Option<HashSet<&[u8]>> = None;
     let mut binding_obscured = false;
@@ -1612,25 +1585,22 @@ fn check_element_attributes(element: &BytesStart<'_>, reader: &XmlReader<'_>) ->
                     binding_obscured = true;
                 }
             }
-            AttributeNamespace::Bound(uri) => {
+            AttributeNamespace::Bound(uri_id) => {
                 let key_pos = attr.key.as_ref().as_ptr().addr().saturating_sub(raw.as_ptr().addr());
                 if let Some(map) = seen_bound.as_mut() {
-                    let uri_idx = intern_element_uri(uri, &mut seen_uris);
-                    if let Some(prev_pos) = map.insert((uri_idx, local_bytes), key_pos) {
+                    if let Some(prev_pos) = map.insert((uri_id, local_bytes), key_pos) {
                         return Err(AttrError::Duplicated(key_pos, prev_pos).into());
                     }
-                } else if let Some((first_uri, first_local, first_pos)) = first_bound {
-                    if first_local == local_bytes && (std::ptr::eq(first_uri, uri) || first_uri == uri) {
+                } else if let Some((first_uri_id, first_local, first_pos)) = first_bound {
+                    if first_uri_id == uri_id && first_local == local_bytes {
                         return Err(AttrError::Duplicated(key_pos, first_pos).into());
                     }
-                    seen_uris.push((first_uri, 0));
                     let mut map = HashMap::new();
-                    map.insert((0, first_local), first_pos);
-                    let uri_idx = intern_element_uri(uri, &mut seen_uris);
-                    map.insert((uri_idx, local_bytes), key_pos);
+                    map.insert((first_uri_id, first_local), first_pos);
+                    map.insert((uri_id, local_bytes), key_pos);
                     seen_bound = Some(map);
                 } else {
-                    first_bound = Some((uri, local_bytes, key_pos));
+                    first_bound = Some((uri_id, local_bytes, key_pos));
                 }
             }
         }
