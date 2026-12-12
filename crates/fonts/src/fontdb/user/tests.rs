@@ -367,6 +367,58 @@ fn user_fonts_are_stored_loaded_and_removed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn failed_user_font_deletions_leave_the_remaining_faces_retryable() {
+    let dir = temp_dir("remove-retry");
+    let db = db();
+    db.load_user_fonts(&dir);
+    let regular_bytes = renamed("SourceSans3-Regular.ttf", FAMILY);
+    let regular = db.install_font("Userfont-Regular.ttf", &regular_bytes).unwrap().font;
+    let bold = db.install_font("Userfont-Bold.ttf", &renamed("SourceSans3-Bold.ttf", FAMILY)).unwrap().font;
+    let regular_path = regular.path.as_deref().unwrap();
+    let bold_path = bold.path.as_deref().unwrap();
+    let bold_id = db.face(FAMILY, "Bold").id();
+    let denied = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected removal failure");
+
+    let revision = db.generation();
+    let error = db.remove_user_font_with(FAMILY, |_| Err(denied())).unwrap_err();
+    let UserFontError::RemoveFailed { removed, warning } = error else { panic!("expected removal failure") };
+    assert!(removed.is_empty());
+    assert!(warning.contains(&regular.file) && warning.contains(&bold.file));
+    assert_eq!(db.generation(), revision);
+    assert_eq!(db.user_fonts(), [regular.clone(), bold.clone()]);
+    assert_eq!(db.styles(FAMILY), ["Regular", "Bold"]);
+    assert!(regular_path.is_file() && bold_path.is_file());
+
+    let error = db.remove_user_font_with(FAMILY, |path| if path == bold_path { Err(denied()) } else { std::fs::remove_file(path) }).unwrap_err();
+    let UserFontError::RemoveFailed { removed, warning } = error else { panic!("expected partial removal") };
+    assert_eq!(removed.as_slice(), std::slice::from_ref(&regular));
+    assert!(warning.contains(&bold.file) && !warning.contains(&regular.file));
+    assert_eq!(db.generation(), revision + 1);
+    assert_eq!(db.user_fonts().as_slice(), std::slice::from_ref(&bold));
+    assert_eq!(db.styles(FAMILY), ["Bold"]);
+    assert_eq!(db.face(FAMILY, "Bold").id(), bold_id);
+    assert!(!regular_path.exists() && bold_path.is_file());
+
+    let already_missing = db.install_font("Userfont-Regular.ttf", &regular_bytes).unwrap().font;
+    std::fs::remove_file(already_missing.path.as_deref().unwrap()).unwrap();
+    let removed = db.remove_user_font(FAMILY).unwrap();
+    assert_eq!(removed, [bold.clone(), already_missing]);
+    assert!(!bold_path.exists());
+    assert!(db.user_fonts().is_empty() && !db.has_family(FAMILY));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn removing_a_memory_only_font_does_not_touch_the_file_store() {
+    let db = db();
+    let font = db.install_font("Userfont-Regular.ttf", &renamed("SourceSans3-Regular.ttf", FAMILY)).unwrap().font;
+    assert!(font.path.is_none());
+    let gone = db.remove_user_font_with(FAMILY, |_| panic!("memory-only font removal must not touch disk")).unwrap();
+    assert_eq!(gone, [font]);
+    assert!(db.user_fonts().is_empty());
+}
+
 /// The messages logged while this test binary runs.
 fn logged() -> &'static std::sync::Mutex<Vec<String>> {
     static LOG: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();

@@ -435,6 +435,7 @@ impl WordApp {
         }
         if let Ok(v) = &r {
             self.keep_web_font(id, &params, v);
+            self.refresh_user_fonts(id, v);
         }
         self.after_command(id, r.is_ok() && stroke_history_keeps_view);
         panes::after_comment_command(self, id, r.is_ok());
@@ -450,6 +451,19 @@ impl WordApp {
             "edit.undoTo" if wordcraft_engine::p::u64(params, "count") == Some(1) => self.session.stroke_undo_keeps_selection(),
             "edit.redo" => self.session.stroke_redo_keeps_selection(),
             _ => false,
+        }
+    }
+
+    pub(crate) fn refresh_user_fonts(&self, id: &str, result: &Value) {
+        let Some(refresh) = &self.services.refresh_user_fonts else { return };
+        let has_file = |font: &Value| font["path"].is_string();
+        let changed = match id {
+            "font.add" => has_file(result),
+            "font.remove" => result["removed"].as_array().is_some_and(|fonts| fonts.iter().any(has_file)),
+            _ => false,
+        };
+        if changed {
+            refresh();
         }
     }
 

@@ -805,7 +805,7 @@ fn main() -> eframe::Result {
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         craft::gpu::configure(setup);
     }
-    prefs::load_user_fonts();
+    let has_user_font_dir = prefs::load_user_fonts();
     // Where the root window was last, kept beside the settings; in memory when preferences are off.
     // The settings open with it: a first run imports the old `ui.json`'s window place into it.
     let mut placement = match settings_dir.as_ref().filter(|_| prefs::enabled()) {
@@ -931,7 +931,13 @@ fn main() -> eframe::Result {
             prefs::load_user_dictionary(&mut session, &settings, path);
         }
         let spool = Spool::new(host.jobs_shared().clone());
-        let mut app = WordApp::new(session, services(spool.clone(), intake, nightly)).with_host(host).with_settings(settings.clone());
+        let mut app_services = services(spool.clone(), intake, nightly);
+        if has_user_font_dir {
+            let catalog = craft::font_manager::Catalog::global().clone();
+            let ctx = ctx.clone();
+            app_services.refresh_user_fonts = Some(prefs::user_font_refresh(catalog, move || ctx.request_repaint()));
+        }
+        let mut app = WordApp::new(session, app_services).with_host(host).with_settings(settings.clone());
         // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
         if let Some(state) = &cc.wgpu_render_state {
             let info = state.adapter.get_info();

@@ -955,6 +955,9 @@ fn add_font_imports_every_selected_file() {
     std::fs::write(&bravo, renamed_font("JetBrainsMono-Regular.ttf", "JetBrains Mono", BRAVO)).unwrap();
 
     let (mut a, files) = async_app();
+    let refreshes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = refreshes.clone();
+    a.services.refresh_user_fonts = Some(Box::new(move || seen.set(seen.get() + 1)));
     a.pick_font();
     assert_eq!(request(&files, 0).kind, PickKind::OpenMany, "Add Font is multi-select");
     let paths: Vec<String> = [&alpha, &junk, &bravo].iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -968,6 +971,7 @@ fn add_font_imports_every_selected_file() {
     for f in [ALPHA, BRAVO] {
         a.run("font.remove", json!({"family": f})).unwrap();
     }
+    assert_eq!(refreshes.get(), 0, "memory-only imports and removals never refresh a persistent catalog");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

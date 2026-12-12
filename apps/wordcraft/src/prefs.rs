@@ -8,8 +8,10 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use craft::font_manager::Catalog;
 use craft::settings::{LegacyFile, LoadReport, Location, OpenOptions, SettingsStore, SharedSettings, Source};
 use craft::window::restore::Store;
+use wordcraft_fonts::FontDb;
 use wordcraft_ui_egui::prefs::{Prefs, import_legacy_window, legacy_ui_json_slots};
 
 /// The most of an old `ui.json` read for its window entry; the file is a few kilobytes.
@@ -127,20 +129,212 @@ pub fn load_user_dictionary(session: &mut wordcraft_engine::Session, settings: &
 
 /// Fonts the user added (#582) live in `fonts` in the settings folder: load them, and store fonts
 /// added later there. Runs without preferences neither read nor keep them.
-pub fn load_user_fonts() {
+pub fn load_user_fonts() -> bool {
     if !enabled() {
-        return;
+        return false;
     }
-    let Some(dir) = wordcraft_control_key::settings_dir().map(|d| d.join("fonts")) else { return };
-    let (loaded, skipped) = wordcraft_fonts::FontDb::global().load_user_fonts(&dir);
+    let Some(dir) = wordcraft_control_key::settings_dir().map(|d| d.join("fonts")) else { return false };
+    load_user_fonts_in(dir, FontDb::global(), Catalog::global());
+    true
+}
+
+fn load_user_fonts_in(dir: PathBuf, db: &FontDb, catalog: &Catalog) {
+    let (loaded, skipped) = db.load_user_fonts(&dir);
     if !loaded.is_empty() || !skipped.is_empty() {
         log::info!("user fonts: {} loaded, {} skipped from {}", loaded.len(), skipped.len(), dir.display());
+    }
+    // The picker reads the same private source on its first scan, including a folder that
+    // doesn't exist yet. A link in the folder must not add more directories to the scan.
+    catalog.set_confined_dirs(vec![dir.clone()]);
+    catalog.set_app_dirs(vec![dir]);
+}
+
+/// Scan off the UI thread, with at most one more refresh queued during a scan. Add Font may
+/// finish several files in one turn, and a removal during a scan needs a subsequent scan.
+pub fn user_font_refresh(catalog: std::sync::Arc<Catalog>, wake: impl Fn() + Clone + Send + 'static) -> Box<dyn Fn()> {
+    let (request, pending) = std::sync::mpsc::sync_channel(1);
+    let worker_catalog = catalog.clone();
+    let worker_wake = wake.clone();
+    match std::thread::Builder::new().name("wordcraft-user-fonts".into()).spawn(move || {
+        while pending.recv().is_ok() {
+            worker_catalog.rescan();
+            worker_wake();
+        }
+    }) {
+        Ok(_) => Box::new(move || {
+            let _ = request.try_send(());
+        }),
+        Err(error) => {
+            log::warn!("couldn't start the user font catalog worker: {error}");
+            Box::new(move || {
+                catalog.rescan();
+                wake();
+            })
+        }
     }
 }
 
 #[cfg(test)]
+mod test_fonts;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_picker_catalog_follows_the_private_font_store() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let profile = tempfile::tempdir().unwrap();
+        let other_profile = tempfile::tempdir().unwrap();
+        let font_dir = profile.path().join("fonts");
+        let db = FontDb::with_font_dirs(Vec::new());
+        let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/JetBrainsMono-Regular.ttf");
+        let generated = test_fonts::user_fonts();
+        let user_fonts = generated.each_ref().map(|(family, file, bytes)| (*family, *file, bytes.as_slice()));
+        let (_, file, bytes) = user_fonts[0];
+        std::fs::write(other_profile.path().join(file), bytes).unwrap();
+        let catalog = Arc::new(Catalog::of_files(vec![bundled]));
+        load_user_fonts_in(font_dir.clone(), &db, &catalog);
+        assert_eq!(catalog.family("JetBrains Mono").as_deref(), Some("JetBrains Mono"));
+
+        let (woke, refreshed) = mpsc::channel();
+        let refresh = user_font_refresh(catalog.clone(), move || {
+            let _ = woke.send(());
+        });
+        for (family, file, bytes) in user_fonts {
+            assert_eq!(catalog.family(family), None, "only the selected profile is scanned");
+            let installed = db.install_font(file, bytes).unwrap();
+            assert_eq!(installed.font.path.as_deref(), Some(font_dir.join(file).as_path()));
+            refresh();
+            refreshed.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(catalog.family(family).as_deref(), Some(family), "the shared picker can select the saved family");
+            assert!(!catalog.load_family(family).is_empty(), "the picker can load the saved family for preview");
+            assert_eq!(catalog.family("JetBrains Mono").as_deref(), Some("JetBrains Mono"));
+            assert!(db.install_font(file, bytes).is_err(), "duplicates are still refused");
+        }
+        assert_eq!(std::fs::read_dir(&font_dir).unwrap().count(), 2);
+        drop(refresh);
+
+        let restarted_db = FontDb::with_font_dirs(Vec::new());
+        let restarted_catalog = Arc::new(Catalog::of_files(Vec::new()));
+        load_user_fonts_in(font_dir.clone(), &restarted_db, &restarted_catalog);
+        let (woke, refreshed) = mpsc::channel();
+        let refresh = user_font_refresh(restarted_catalog.clone(), move || {
+            let _ = woke.send(());
+        });
+        for (family, file, _) in user_fonts {
+            assert_eq!(restarted_catalog.family(family).as_deref(), Some(family), "available on first lookup after restart");
+            assert_eq!(restarted_db.remove_user_font(family).unwrap().len(), 1);
+            assert!(!font_dir.join(file).exists());
+            refresh();
+            refreshed.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(restarted_catalog.family(family), None, "the picker drops the removed font");
+        }
+    }
+
+    #[test]
+    fn background_font_commands_refresh_the_profile_picker() {
+        use craft::automation::control::{ControlRequest, Reply};
+        use serde_json::{Value, json};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use wordcraft_ui_egui::{Services, WordApp, control};
+
+        const CHILD: &str = "WORDCRAFT_TEST_BACKGROUND_FONT_COMMANDS";
+        const TEST: &str = "prefs::tests::background_font_commands_refresh_the_profile_picker";
+        // The engine and the real font picker both use process-wide catalogs. Only this test's
+        // process should ever see its temporary profile as their user-font source.
+        if std::env::var_os(CHILD).is_none() {
+            let output =
+                std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", TEST, "--nocapture"]).env(CHILD, "1").output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains(&format!("test {TEST} ... ok")),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let profile = tempfile::tempdir().unwrap();
+        let fonts = profile.path().join("fonts");
+        std::fs::create_dir(&fonts).unwrap();
+        let [(seed_family, seed_file, seed_bytes), (family, file, bytes)] = test_fonts::user_fonts();
+        std::fs::write(fonts.join(seed_file), seed_bytes).unwrap();
+        let input = profile.path().join(file);
+        std::fs::write(&input, bytes).unwrap();
+
+        let db = FontDb::global();
+        assert!(db.user_font_dir().is_none());
+        let catalog = Catalog::global().clone();
+        catalog.set_confined_dirs(vec![fonts.clone()]);
+        catalog.set_app_dirs(vec![fonts.clone()]);
+        catalog.rescan();
+        assert_eq!(catalog.family(seed_family).as_deref(), Some(seed_family), "the profile-backed picker is working");
+        assert_eq!(catalog.family(family), None);
+
+        let (woke, refreshed) = mpsc::channel();
+        let refresh = user_font_refresh(catalog.clone(), move || {
+            let _ = woke.send(());
+        });
+        let refreshes = Rc::new(Cell::new(0));
+        let requested = refreshes.clone();
+        let services = Services {
+            refresh_user_fonts: Some(Box::new(move || {
+                requested.set(requested.get() + 1);
+                refresh();
+            })),
+            ..Services::default()
+        };
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Background")), services);
+        let background = app.session.document_id();
+        app.run("file.new", json!({})).unwrap();
+        let active = app.session.document_id();
+        assert_ne!(active, background);
+        app.run("text.insert", json!({"text": "Foreground"})).unwrap();
+        let ctx = egui::Context::default();
+        let execute = |app: &mut WordApp, command: &str, params: Value| {
+            let (request, _reply) = ControlRequest::new("engine.execute", json!({"doc": background, "command": command, "params": params}));
+            let Reply::Done(reply) = control::handle(app, &ctx, &request) else { panic!("font command must reply immediately") };
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(app.session.document_id(), active);
+            assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body).trim(), "Foreground");
+            reply["result"].clone()
+        };
+
+        let add = json!({"path": input});
+        let remove = json!({"family": family});
+        let stored = fonts.join(file);
+        let added = execute(&mut app, "font.add", add.clone());
+        assert_eq!(added["families"], json!([family]));
+        assert!(added["path"].is_null() && !stored.exists());
+        assert_eq!(catalog.family(family), None);
+        let removed = execute(&mut app, "font.remove", remove.clone());
+        assert_eq!(removed["removed"][0]["families"], json!([family]));
+        assert!(removed["removed"][0]["path"].is_null());
+        assert_eq!(refreshes.get(), 0, "memory-only add and removal leave the picker alone");
+        assert_eq!(catalog.family(seed_family).as_deref(), Some(seed_family));
+
+        load_user_fonts_in(fonts, db, &catalog);
+        let added = execute(&mut app, "font.add", add);
+        assert_eq!(added["path"], json!(stored));
+        assert!(stored.is_file());
+        refreshed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(catalog.family(family).as_deref(), Some(family), "the live picker lists the persisted font");
+        assert!(!catalog.load_family(family).is_empty());
+
+        let removed = execute(&mut app, "font.remove", remove);
+        assert_eq!(removed["removed"][0]["path"], json!(stored));
+        assert!(!stored.exists());
+        refreshed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(catalog.family(family), None, "the live picker forgets the removed font");
+        assert_eq!(catalog.family(seed_family).as_deref(), Some(seed_family));
+        assert_eq!(refreshes.get(), 2);
+    }
 
     /// A store over `dir`, as another WordCraft process opens it.
     fn process(dir: &Path) -> SharedSettings<Prefs> {
