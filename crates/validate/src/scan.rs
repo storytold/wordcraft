@@ -1168,6 +1168,11 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 };
                 scan_attr_refs(part, &attrs, acc);
+                if check_attr_general_refs(part, &attrs, &mut entity_refs, &mut out, acc, |name, acc| {
+                    scan_general_ref(part, name, complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
+                }) {
+                    break;
+                }
                 let was_suppressed = state.alt_depth > 0;
                 let decls = declarations(&attrs);
                 state.declared.push(decls);
@@ -1220,6 +1225,11 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 };
                 scan_attr_refs(part, &attrs, acc);
+                if check_attr_general_refs(part, &attrs, &mut entity_refs, &mut out, acc, |name, acc| {
+                    scan_general_ref(part, name, complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
+                }) {
+                    break;
+                }
                 let was_suppressed = state.alt_depth > 0;
                 let decls = declarations(&attrs);
                 note_unresolved_element(&mut state, &mut id, &decls);
@@ -4935,6 +4945,68 @@ fn scan_general_ref(
         return GeneralRefOutcome::Malformed(format!("undefined entity reference `&{name};`"));
     }
     GeneralRefOutcome::Ok
+}
+
+/// Well-formedness of the references inside attribute values (XML 1.0 §3.1, §4.1): a `&` must start
+/// `&name;`, `&#N;` or `&#xH;`. Named references go through [`scan_general_ref`], the check text content
+/// uses, so an undefined entity is malformed and an unverifiable DOCTYPE subset is noted, as in text.
+/// Numeric references are only checked for syntax here; `scan_attr_refs` reports illegal characters.
+/// Sets `out.malformed` and returns `true` for the first malformed reference.
+fn check_attr_general_refs(
+    part: &str,
+    attrs: &[Attribute],
+    entity_refs: &mut EntityRefNotes,
+    out: &mut PartScan,
+    acc: &mut Acc,
+    mut resolve: impl FnMut(&[u8], &mut Acc) -> GeneralRefOutcome,
+) -> bool {
+    for a in attrs {
+        let value = String::from_utf8_lossy(a.value.as_ref());
+        let mut rest: &str = &value;
+        while let Some(idx) = rest.find('&') {
+            let after = &rest[idx + 1..];
+            let Some(end) = after.find(';') else {
+                out.malformed = Some("a `&` in an attribute value that does not start a reference".to_string());
+                return true;
+            };
+            let body = &after[..end];
+            if !attr_ref_body_ok(body) {
+                out.malformed = Some(format!("a `&` in an attribute value that does not start a valid reference (`&{body};`)"));
+                return true;
+            }
+            if !body.starts_with('#') {
+                match resolve(body.as_bytes(), acc) {
+                    GeneralRefOutcome::Malformed(msg) => {
+                        out.malformed = Some(msg);
+                        return true;
+                    }
+                    GeneralRefOutcome::UnresolvedSubset if !entity_refs.unresolved_subset => {
+                        acc.note(format!(
+                            "{part} uses a named entity reference with an unresolvable DOCTYPE subset; entity declarations could not be verified"
+                        ));
+                        acc.set_incomplete();
+                        entity_refs.unresolved_subset = true;
+                    }
+                    _ => {}
+                }
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    false
+}
+
+/// Whether the text between `&` and `;` is a character reference (`#N`, `#xH`) or an XML name.
+fn attr_ref_body_ok(body: &str) -> bool {
+    if let Some(num) = body.strip_prefix('#') {
+        return match num.strip_prefix('x') {
+            Some(hex) => !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            None => !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()),
+        };
+    }
+    let mut chars = body.chars();
+    let start_ok = chars.next().is_some_and(|c| c == '_' || c == ':' || c.is_alphabetic());
+    start_ok && chars.all(|c| c == '_' || c == ':' || c == '-' || c == '.' || c.is_alphanumeric() || c == '\u{B7}')
 }
 
 /// `XML-INVALID-CHAR` for an illegal character reference inside any attribute value.
