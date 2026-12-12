@@ -16,8 +16,6 @@ use crate::{CmdError, CmdResult, CommandSpec, ColumnBlock, Selection, Session, c
 /// Field targets are names, not style ids. Keep them distinguishable from direct references so a
 /// paragraph using style id `ProjectHeading` cannot make an unrelated style renamed to that same
 /// display name look used (#10127 round-9 review).
-const FIELD_NAME_PREFIX: &str = "\u{0001}field:";
-
 /// A candidate carries both its id and display name so bulk removal can filter by id and report
 /// the captured name without rescanning the stylesheet for every deletion (#10127 review).
 struct StyleCandidate {
@@ -83,7 +81,7 @@ fn collect_control_styles(wrap: &wordcraft_doc::control::ControlWrap, used: &mut
 /// Collect every paragraph/character/table style id actually referenced by content. Walks nested
 /// tables recursively, like the VBA `ScanStory` walking `rng.Paragraphs`.
 /// Walk one block: paragraphs (including runs, marks and objects) and nested table cells.
-fn walk_block(b: &wordcraft_doc::Block, used: &mut BTreeSet<String>) {
+fn walk_block(b: &wordcraft_doc::Block, used: &mut BTreeSet<String>, field_names: &mut BTreeSet<String>) {
     match b {
             Block::Para(p) => {
                 for o in &p.objects {
@@ -106,7 +104,10 @@ fn walk_block(b: &wordcraft_doc::Block, used: &mut BTreeSet<String>) {
                             if fc.name.eq_ignore_ascii_case("STYLEREF") {
                                 let name = styleref::parse(instr).style;
                                 if !name.is_empty() {
-                                    used.insert(format!("{FIELD_NAME_PREFIX}{name}"));
+                                    // Field targets are names, not style ids. Keep them in their
+                                    // own collection: a real id beginning with the marker must
+                                    // never be reinterpreted as a field's style name.
+                                    field_names.insert(name);
                                 }
                             }
                         }
@@ -152,39 +153,40 @@ fn walk_block(b: &wordcraft_doc::Block, used: &mut BTreeSet<String>) {
                     collect_control_styles(&row.controls, used);
                     for cell in &row.cells {
                         collect_control_styles(&cell.controls, used);
-                        walk_blocks(&cell.blocks, used);
+                        walk_blocks(&cell.blocks, used, field_names);
                     }
                 }
             }
     }
 }
 
-fn walk_blocks(blocks: &wordcraft_doc::Blocks, used: &mut BTreeSet<String>) {
+fn walk_blocks(blocks: &wordcraft_doc::Blocks, used: &mut BTreeSet<String>, field_names: &mut BTreeSet<String>) {
     for b in blocks {
-        walk_block(&**b, used);
+        walk_block(&**b, used, field_names);
     }
 }
 
 /// A `Fragment` owns plain `Block`s; document stories and text-box parts store `Arc<Block>`s.
-fn walk_fragment_blocks(blocks: &[wordcraft_doc::Block], used: &mut BTreeSet<String>) {
+fn walk_fragment_blocks(blocks: &[wordcraft_doc::Block], used: &mut BTreeSet<String>, field_names: &mut BTreeSet<String>) {
     for b in blocks {
-        walk_block(b, used);
+        walk_block(b, used, field_names);
     }
 }
 
 /// A saved fragment can reintroduce its style ids on a later Paste or Quick Parts insertion.
-fn collect_fragment_styles(f: &wordcraft_doc::edit::Fragment, used: &mut BTreeSet<String>) {
-    walk_fragment_blocks(&f.blocks, used);
+fn collect_fragment_styles(f: &wordcraft_doc::edit::Fragment, used: &mut BTreeSet<String>, field_names: &mut BTreeSet<String>) {
+    walk_fragment_blocks(&f.blocks, used, field_names);
     for part in f.parts.values() {
-        walk_blocks(&part.blocks, used);
+        walk_blocks(&part.blocks, used, field_names);
     }
 }
 
 pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
     let mut used = BTreeSet::new();
+    let mut field_names = BTreeSet::new();
     for story in stories(s) {
         if let Some(blocks) = s.doc.story(story) {
-            walk_blocks(blocks, &mut used);
+            walk_blocks(blocks, &mut used, &mut field_names);
         }
     }
     // A character style picked with a collapsed caret lives only in `s.pending` until the next
@@ -197,25 +199,25 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
         if !entry.style.is_empty() {
             used.insert(entry.style.clone());
         }
-        walk_blocks(&entry.blocks, &mut used);
+        walk_blocks(&entry.blocks, &mut used, &mut field_names);
     }
     // Session Quick Parts (`insert.quickParts` without `"in":"document"`) and stored clipboard
     // fragments can reintroduce a style id on a later insertion even after all live text moved
     // off it. Scan their blocks and text-box parts with the same walker (#10127 review).
     for f in s.building_blocks.values() {
-        collect_fragment_styles(f, &mut used);
+        collect_fragment_styles(f, &mut used, &mut field_names);
     }
     if let Some(f) = &s.clipboard {
-        collect_fragment_styles(f, &mut used);
+        collect_fragment_styles(f, &mut used, &mut field_names);
     }
     for item in s.clip_history.items() {
-        collect_fragment_styles(&item.fragment, &mut used);
+        collect_fragment_styles(&item.fragment, &mut used, &mut field_names);
     }
     for sep in [&s.doc.footnote_separators, &s.doc.endnote_separators] {
         for blocks in [&sep.separator, &sep.continuation_separator, &sep.continuation_notice]
             .into_iter().flatten()
         {
-            walk_blocks(blocks, &mut used);
+            walk_blocks(blocks, &mut used, &mut field_names);
         }
     }
     // Numbering levels can reference styles for list labels (abstract levels and per-num
@@ -242,9 +244,8 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
     }
     // Resolve only field-name references. Direct paragraph/run/table references were inserted as
     // ids and must not be reinterpreted as another style's display name (#10127 round-9 review).
-    let field_names: Vec<String> = used.iter()
-        .filter_map(|entry| entry.strip_prefix(FIELD_NAME_PREFIX).map(str::to_owned))
-        .collect();
+    // Field names are collected separately, so an id that itself starts with the marker is still
+    // an id (#10127 full-review finding 4897523217).
     for name in field_names {
         // Layout resolves a numeric STYLEREF to the stylesheet definition named `heading N`
         // (or an id `HeadingN`), not to the literal id `1`. Cleanup must retain that same
@@ -763,6 +764,35 @@ mod tests {
         assert_eq!(r["deleted"], json!(1), "{r}");
         assert!(s.doc.styles.get("GhostA").is_none());
         assert!(s.doc.styles.get("GhostB").is_some(), "a style not in the approved list must stay");
+    }
+
+    #[test]
+    fn a_rejected_cleanup_does_not_replace_the_repeat_target() {
+        let mut s = session();
+        s.run("text.insert", &json!({"text": "x"})).unwrap();
+        assert_eq!(s.last_command.as_ref().map(|(id, _)| id.as_str()), Some("text.insert"));
+        let err = s.run("tools.cleanUnusedStyles", &json!({"confirmed": true, "delete": "Ghost"})).unwrap_err().to_string();
+        assert!(err.contains("delete"), "{err}");
+        assert_eq!(s.last_command.as_ref().map(|(id, _)| id.as_str()), Some("text.insert"),
+            "a validation-rejected cleanup must not become F4's target");
+
+        // A successful cleanup still becomes the Repeat target.
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true, "delete": []})).unwrap();
+        assert_eq!(s.last_command.as_ref().map(|(id, _)| id.as_str()), Some("tools.cleanUnusedStyles"));
+    }
+
+    #[test]
+    fn a_direct_id_that_looks_like_a_field_target_is_still_an_id() {
+        let mut s = session();
+        let marker_id = "\u{0001}field:Spare";
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style(marker_id, "Odd", StyleKind::Character));
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("SpareId", "Spare", StyleKind::Paragraph));
+        let p = Paragraph::with_text("x".into(), CharProps { style: Some(marker_id.into()), ..Default::default() });
+        s.doc.body = vec![std::sync::Arc::new(Block::Para(p))];
+
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true, "delete": ["SpareId"]})).unwrap();
+        assert!(s.doc.styles.get(marker_id).is_some(), "the direct id must be treated as a used id, not a field name");
+        assert!(s.doc.styles.get("SpareId").is_none(), "the similarly named unused style must still be deleted");
     }
 
     #[test]

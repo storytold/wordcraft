@@ -288,6 +288,7 @@ impl Session {
         // one is never saved into the recording (#10127 review).
         if result.is_ok() {
             self.note_successful_selection_for_macro(id, params);
+            self.note_successful_cleanup_for_repeat(id, params);
         }
         match &result {
             Ok(_) => self.finish_success(SuccessContext {
@@ -381,9 +382,29 @@ impl Session {
         if record && let Some((_, steps)) = self.recording.as_mut() {
             steps.push((id.to_string(), kept()));
         }
-        if mutates && !template_command && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
+        // `tools.cleanUnusedStyles` validates its allowlist inside the handler, so setting the
+        // Repeat target here would make F4 retry a rejected cleanup instead of the earlier edit
+        // (#10127 full-review finding 4897523212). Its successful handler updates the target.
+        if mutates
+            && !template_command
+            && id != "tools.cleanUnusedStyles"
+            && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat")
+        {
             self.last_command = Some((id.to_string(), kept()));
         }
+    }
+
+    /// Promote a successful cleanup to the Repeat target. A rejected allowlist must leave the
+    /// previous Repeat command in place, but a successful cleanup is still what F4 should redo.
+    fn note_successful_cleanup_for_repeat(&mut self, id: &str, params: &Value) {
+        if id != "tools.cleanUnusedStyles" {
+            return;
+        }
+        let mut kept = params.clone();
+        if let Some(m) = kept.as_object_mut() {
+            m.remove("password");
+        }
+        self.last_command = Some((id.to_string(), kept));
     }
 
     /// A pure selection command such as `tools.selectAllTables` must be recorded only when it
