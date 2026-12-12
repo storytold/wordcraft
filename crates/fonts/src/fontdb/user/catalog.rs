@@ -33,7 +33,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -46,7 +46,8 @@ use super::{MAX_FACES_PER_FILE, MAX_FONT_FILE_BYTES, UserFontError, decode_owned
 pub(super) const CATALOG_FILE: &str = ".catalog.json";
 
 /// Bump when what an entry holds, or how it is worked out, changes.
-const FORMAT: u32 = 2;
+/// Format 2's stamp for −1.25 s would now match a file modified at −0.75 s.
+const FORMAT: u32 = 3;
 
 /// The largest catalogue read (a face takes a few hundred bytes; 1,000 fonts of 256 faces each
 /// would be about 80 MB).
@@ -76,12 +77,23 @@ impl Stamp {
     /// The stamp of the file `meta` describes (`None` where the platform keeps no modification
     /// time: such a file is read and checked at every start).
     pub(super) fn of(meta: &std::fs::Metadata) -> Option<Stamp> {
-        let (secs, nanos) = match meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH) {
+        Self::new(meta.len(), meta.modified().ok()?, identity(meta))
+    }
+
+    fn new(len: u64, modified: SystemTime, (node, changed, changed_nanos): (u64, i64, u32)) -> Option<Stamp> {
+        let (secs, nanos) = match modified.duration_since(UNIX_EPOCH) {
             Ok(d) => (i64::try_from(d.as_secs()).ok()?, d.subsec_nanos()),
-            Err(e) => (i64::try_from(e.duration().as_secs()).ok()?.checked_neg()?, e.duration().subsec_nanos()),
+            Err(e) => {
+                let d = e.duration();
+                let secs = -i64::try_from(d.as_secs()).ok()?;
+                // Count a fraction before `secs` forward from the preceding whole second.
+                match d.subsec_nanos() {
+                    0 => (secs, 0),
+                    nanos => (secs - 1, 1_000_000_000 - nanos),
+                }
+            }
         };
-        let (node, changed, changed_nanos) = identity(meta);
-        Some(Stamp { len: meta.len(), secs, nanos, node, changed, changed_nanos })
+        Some(Stamp { len, secs, nanos, node, changed, changed_nanos })
     }
 
     fn of_path(path: &Path) -> Option<Stamp> {
@@ -515,4 +527,16 @@ impl FontFile {
         self.shared.count_read();
         face_coverage(&self.path, index)
     }
+}
+
+#[test]
+fn opposite_fractional_modification_times_give_different_stamps() {
+    // An in-place rewrite within one file-system clock tick can leave every other field unchanged.
+    let stamp = |time| Stamp::new(100, time, (1, 2, 0)).unwrap();
+    let quarter = Duration::from_millis(250);
+    let before = stamp(UNIX_EPOCH - quarter);
+    let after = stamp(UNIX_EPOCH + quarter);
+    assert_ne!(before, after);
+    assert_eq!(before.secs, stamp(UNIX_EPOCH - Duration::from_secs(1)).secs);
+    assert_eq!(before.nanos + after.nanos, 1_000_000_000);
 }
