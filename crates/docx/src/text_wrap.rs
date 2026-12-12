@@ -2938,7 +2938,7 @@ fn lift_blocks_from_text_tag(t: El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ctx
                     cur_inline.push(Node::El(run_el));
                 }
             }
-            Node::El(inner) => push_nested_inline_node(inner, rtpl, &tag, run_ns_start, ctx, cur_inline),
+            Node::El(inner) => push_nested_inline_node(inner, rtpl, &tag, run_ns_start, ctx, cur_inline, &mut false),
             Node::Pi { .. } | Node::Comment(_) => {}
         }
     }
@@ -2991,6 +2991,7 @@ fn flatten_inline_run(run: El, ctx: &mut NormCtx) -> Vec<Node> {
 
     let mut out: Vec<Node> = Vec::new();
     let mut pending: Vec<El> = Vec::new();
+    let mut seen_para = false;
     for child in children {
         if ctx.budget.exhausted {
             break;
@@ -3001,7 +3002,7 @@ fn flatten_inline_run(run: El, ctx: &mut NormCtx) -> Vec<Node> {
                 ctx.ns.push(&t);
                 let shell_cost = el_shell_cost(&t.name, &t.attrs);
                 let tag = TextTag { name: &t.name, attrs: &t.attrs, shell_cost };
-                flatten_text_children(t.children, &rtpl, &tag, run_ns_start, ctx, &mut out);
+                flatten_text_children(t.children, &rtpl, &tag, run_ns_start, ctx, &mut out, &mut seen_para);
                 ctx.ns.pop();
             }
             Node::El(other) => {
@@ -3021,7 +3022,7 @@ struct InlineFlatten<'a> {
     scope_ns_start: usize,
     ctx: &'a mut NormCtx,
     out: &'a mut Vec<Node>,
-    seen_para: bool,
+    seen_para: &'a mut bool,
 }
 
 impl InlineFlatten<'_> {
@@ -3039,7 +3040,7 @@ impl InlineFlatten<'_> {
                     }
                 }
                 Node::El(p) if self.ctx.ns.w_local_el(&p) == Some("p") => {
-                    if self.seen_para {
+                    if *self.seen_para {
                         let br_name = match self.rtpl.name.split_once(':') {
                             Some((prefix, _)) => format!("{prefix}:br"),
                             None => "br".to_string(),
@@ -3053,7 +3054,7 @@ impl InlineFlatten<'_> {
                         };
                         self.out.push(Node::El(wrapped));
                     }
-                    self.seen_para = true;
+                    *self.seen_para = true;
                     flatten_nested_para(p, self.rtpl, self.tag, self.scope_ns_start, self.ctx, self.out);
                 }
                 Node::El(ac)
@@ -3063,7 +3064,7 @@ impl InlineFlatten<'_> {
                 {
                     self.flatten_mc_block(ac, depth);
                 }
-                Node::El(inner) => push_nested_inline_node(inner, self.rtpl, self.tag, self.scope_ns_start, self.ctx, self.out),
+                Node::El(inner) => push_nested_inline_node(inner, self.rtpl, self.tag, self.scope_ns_start, self.ctx, self.out, self.seen_para),
                 _ => {}
             }
         }
@@ -3083,8 +3084,16 @@ impl InlineFlatten<'_> {
     }
 }
 
-fn flatten_text_children(children: Vec<Node>, rtpl: &RunTemplate, tag: &TextTag<'_>, scope_ns_start: usize, ctx: &mut NormCtx, out: &mut Vec<Node>) {
-    let mut state = InlineFlatten { rtpl, tag, scope_ns_start, ctx, out, seen_para: false };
+fn flatten_text_children(
+    children: Vec<Node>,
+    rtpl: &RunTemplate,
+    tag: &TextTag<'_>,
+    scope_ns_start: usize,
+    ctx: &mut NormCtx,
+    out: &mut Vec<Node>,
+    seen_para: &mut bool,
+) {
+    let mut state = InlineFlatten { rtpl, tag, scope_ns_start, ctx, out, seen_para };
     state.flatten_nodes(children, true, 0);
 }
 
@@ -3117,7 +3126,15 @@ fn flatten_nested_para(p: El, rtpl: &RunTemplate, tag: &TextTag<'_>, scope_ns_st
     ctx.ns.pop();
 }
 
-fn push_nested_inline_node(mut inner: El, rtpl: &RunTemplate, tag: &TextTag<'_>, scope_ns_start: usize, ctx: &mut NormCtx, out: &mut Vec<Node>) {
+fn push_nested_inline_node(
+    mut inner: El,
+    rtpl: &RunTemplate,
+    tag: &TextTag<'_>,
+    scope_ns_start: usize,
+    ctx: &mut NormCtx,
+    out: &mut Vec<Node>,
+    seen_para: &mut bool,
+) {
     if ctx.budget.exhausted {
         return;
     }
@@ -3130,7 +3147,7 @@ fn push_nested_inline_node(mut inner: El, rtpl: &RunTemplate, tag: &TextTag<'_>,
         }
     } else if mc_kind == Some(McBranchKind::RunChild) {
         if mc_run_child_has_wrapped_text(&mut ctx.ns, &inner, 0) {
-            flatten_mc_run_child(inner, rtpl, scope_ns_start, ctx, out, 0);
+            flatten_mc_run_child(inner, rtpl, scope_ns_start, ctx, out, seen_para, 0);
         } else if apply_ns_frames(&mut inner, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget)
             && let Some(wrapped) = wrap_in_run(rtpl, inner, &mut ctx.budget)
         {
@@ -3183,7 +3200,15 @@ fn mc_run_child_has_wrapped_text(ns: &mut NsScope, ac: &El, depth: usize) -> boo
     found
 }
 
-fn flatten_mc_run_child(ac: El, rtpl: &RunTemplate, scope_ns_start: usize, ctx: &mut NormCtx, out: &mut Vec<Node>, depth: usize) {
+fn flatten_mc_run_child(
+    ac: El,
+    rtpl: &RunTemplate,
+    scope_ns_start: usize,
+    ctx: &mut NormCtx,
+    out: &mut Vec<Node>,
+    seen_para: &mut bool,
+    depth: usize,
+) {
     if ctx.budget.exhausted || depth > MAX_DEPTH {
         return;
     }
@@ -3206,7 +3231,7 @@ fn flatten_mc_run_child(ac: El, rtpl: &RunTemplate, scope_ns_start: usize, ctx: 
             {
                 if mc_run_child_has_wrapped_text(&mut ctx.ns, &c, depth + 1) {
                     flush_pending_run(&mut pending, rtpl, &mut ctx.budget, out);
-                    flatten_mc_run_child(c, rtpl, scope_ns_start, ctx, out, depth + 1);
+                    flatten_mc_run_child(c, rtpl, scope_ns_start, ctx, out, seen_para, depth + 1);
                 } else if apply_ns_frames(&mut c, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget) {
                     pending.push(c);
                 }
@@ -3218,7 +3243,7 @@ fn flatten_mc_run_child(ac: El, rtpl: &RunTemplate, scope_ns_start: usize, ctx: 
                 ctx.ns.push(&c);
                 let shell_cost = el_shell_cost(&c.name, &c.attrs);
                 let inner_tag = TextTag { name: &c.name, attrs: &c.attrs, shell_cost };
-                flatten_text_children(c.children, rtpl, &inner_tag, scope_ns_start, ctx, out);
+                flatten_text_children(c.children, rtpl, &inner_tag, scope_ns_start, ctx, out, seen_para);
                 ctx.ns.pop();
             } else if is_run_child_element(&ctx.ns, &c)
                 && apply_ns_frames(&mut c, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget)

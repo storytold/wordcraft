@@ -1303,3 +1303,16 @@ fn wrapped_sdt_with_mc_alternate_content_classifies_block_vs_inline_from_selecte
     let inl_paras: Vec<_> = tbl_inl.rows[0].cells[0].blocks.iter().map(|b| b.as_para().expect("para").plain_text()).collect();
     assert_eq!(inl_paras, vec!["Before inline after"]);
 }
+
+/// In an inline context (such as a hyperlink), two sibling wrapped `<w:t>` elements in the same
+/// run that each contain a `<w:p>` keep a line break between their paragraphs while preserving
+/// each `<w:t>` element's own attributes and namespace scope.
+#[test]
+fn hyperlink_run_with_multiple_wrapped_text_tags_preserves_paragraph_breaks() {
+    let w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    let body = format!(
+        r#"<w:p><w:hyperlink><w:r><w:t xmlns:q="{w_ns}"><q:p><q:r><q:t>A</q:t></q:r></q:p></w:t><w:t xml:space="preserve"><w:p><w:r><w:t> B</w:t></w:r></w:p></w:t></w:r></w:hyperlink></w:p>"#
+    );
+    let d = read(&package(&body)).expect("hyperlink with two wrapped w:t elements must open");
+    assert_eq!(d.plain_text(StoryRef::Body), "A\n B");
+}
