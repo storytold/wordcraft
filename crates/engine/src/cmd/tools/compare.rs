@@ -3090,16 +3090,30 @@ fn output_props(side: &mut SideProps<'_>, t: Option<&Tok<'_>>, fallback: &CharPr
     t.map(|t| side.props_of(t)).unwrap_or_else(|| fallback.clone())
 }
 
+/// Append plain text (dropping any `OBJ` sentinel) at the end of `p` in O(1) amortized time;
+/// callers normalize and touch `p` once after all appends finish.
+fn append_text_segment(p: &mut Paragraph, s: &str, props: &CharProps) {
+    let clean: std::borrow::Cow<'_, str> = if s.contains(OBJ) { s.chars().filter(|c| *c != OBJ).collect::<String>().into() } else { s.into() };
+    if clean.is_empty() {
+        return;
+    }
+    p.text.push_str(&clean);
+    push_run_segment(&mut p.runs, clean.len(), props);
+}
+
+/// Append an inline object at the end of `p` in O(1) amortized time; callers normalize and touch
+/// `p` once after all appends finish.
+fn append_object_segment(p: &mut Paragraph, obj: InlineObject, props: &CharProps) {
+    p.text.push(OBJ);
+    p.objects.push(obj);
+    push_run_segment(&mut p.runs, OBJ.len_utf8(), props);
+}
+
 /// Add a token at the end of `p` with `props`.
 fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
-    let at = p.len();
     match t {
-        Some(Tok::Text { text, .. }) => {
-            let _ = p.insert_text(at, text, props);
-        }
-        Some(Tok::Obj(o, _)) => {
-            let _ = p.insert_object(at, (*o).clone(), props);
-        }
+        Some(Tok::Text { text, .. }) => append_text_segment(p, text, props),
+        Some(Tok::Obj(o, _)) => append_object_segment(p, (*o).clone(), props),
         None => {}
     }
 }
@@ -3142,8 +3156,7 @@ fn put_literal_slice(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, 
             && let Some(slice) = b.text.get(seg_start..seg_end)
         {
             let seg_props = revised_seg_props(props, c, mode);
-            let at = p.len();
-            let _ = p.insert_text(at, slice, &seg_props);
+            append_text_segment(p, slice, &seg_props);
             cursor = seg_end;
         }
     }
@@ -3151,8 +3164,7 @@ fn put_literal_slice(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, 
         && let Some(slice) = b.text.get(cursor..range.end)
     {
         let seg_props = revised_seg_props(props, b_props.mark, mode);
-        let at = p.len();
-        let _ = p.insert_text(at, slice, &seg_props);
+        append_text_segment(p, slice, &seg_props);
     }
 }
 
@@ -3175,8 +3187,7 @@ fn put_revised(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, t: Opt
                     let c = b_props.run_props_at(span.src.start);
                     let seg_props = revised_seg_props(props, c, mode);
                     if let Some(slice) = text.get(span.text.clone()) {
-                        let at = p.len();
-                        let _ = p.insert_text(at, slice, &seg_props);
+                        append_text_segment(p, slice, &seg_props);
                     }
                 } else {
                     put_literal_slice(p, b, b_props, span.src.clone(), props, mode);
@@ -3186,8 +3197,7 @@ fn put_revised(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, t: Opt
         Some(Tok::Obj(o, range)) => {
             let c = b_props.run_props_at(range.start);
             let seg_props = revised_seg_props(props, c, mode);
-            let at = p.len();
-            let _ = p.insert_object(at, (*o).clone(), &seg_props);
+            append_object_segment(p, (*o).clone(), &seg_props);
         }
         _ => put(p, t, props),
     }
@@ -3303,5 +3313,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         }
         k = end;
     }
+    p.normalize();
+    p.touch();
     p
 }

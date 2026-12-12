@@ -3880,3 +3880,29 @@ fn compare_coalesced_deleted_mark_chain_preserves_sections_props_and_content() {
     assert_eq!(cmp_long.doc.body.len(), 1);
     assert_eq!(cmp_long.doc.body[0].as_para().unwrap().len(), chunk.len() * n);
 }
+
+#[test]
+fn combine_many_alternating_deleted_segments_in_single_word_preserves_marks_and_endpoints() {
+    let base = Document::from_text("before");
+    let mut rev = Document::new();
+    rev.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior", "2026-10-15T09:30:00Z"));
+    let n = 4_000usize;
+    let mut p = Paragraph::new();
+    p.text = (0..n).map(|i| if i % 2 == 0 { 'd' } else { 'k' }).collect();
+    p.runs = (0..n).map(|i| wordcraft_doc::para::Run { len: 1, props: CharProps { del: (i % 2 == 0).then_some(0), ..Default::default() } }).collect();
+    rev.body = vec![para_block(p)];
+
+    let tmp_rev = std::env::temp_dir().join(format!("wc-combine-alt-word-{}.wcraft.json", std::process::id()));
+    crate::io::save_path(&tmp_rev, &rev).unwrap();
+    let mut combined = Session::new(base);
+    combined.run("review.combine", &json!({"path": tmp_rev.to_string_lossy(), "author": "Combine", "showIn": "new"})).unwrap();
+    let _ = std::fs::remove_file(&tmp_rev);
+
+    assert_all_revision_indices_valid(&combined.doc);
+    let out_p = combined.doc.body[0].as_para().unwrap();
+    // 1 deleted "before" run + n alternating single-char runs in the replacement hunk.
+    assert_eq!(out_p.runs.len(), n + 1);
+    assert_eq!(accept_all_text(&combined.doc, StoryRef::Body), "k".repeat(n / 2));
+    assert_eq!(reject_all_text(&combined.doc, StoryRef::Body), "before");
+}
+
