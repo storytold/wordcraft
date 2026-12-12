@@ -1610,6 +1610,10 @@ fn standalone_opc(bytes: &[u8], footer: usize, limits: crate::Limits) -> Option<
 
     let mut probe = Acc::with_limits(limits);
     probe.expected_footer = Some(footer);
+    // The probe's report is discarded, including its doctype and XML scans: its shapes must not
+    // be traced as shapes of the input under validation.
+    #[cfg(test)]
+    let _shape_trace_suspension = crate::evidence_audit_tests::suspend_shape_tracing();
     let pkg = load(bytes, &mut probe)?;
     if probe.is_incomplete() || !pkg.content_types_present || pkg.content_types.inventory_invalid || pkg.content_types.malformed_declaration {
         return None;

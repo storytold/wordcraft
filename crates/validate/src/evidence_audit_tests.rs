@@ -546,6 +546,23 @@ fn record_shape(shape: impl FnOnce() -> String) {
     });
 }
 
+/// Shape tracing suspended for the guard's lifetime: shapes emitted under it belong to a
+/// discarded report (an isolated probe load), not to the input under validation. Restores the
+/// caller's trace set on drop; a nested validation that starts its own trace replaces it.
+pub(super) struct ShapeTracingSuspension(Option<HashSet<String>>);
+
+pub(super) fn suspend_shape_tracing() -> ShapeTracingSuspension {
+    ShapeTracingSuspension(EMITTED_SHAPES.with_borrow_mut(|slot| slot.take()))
+}
+
+impl Drop for ShapeTracingSuspension {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            EMITTED_SHAPES.with_borrow_mut(|slot| *slot = self.0.take());
+        }
+    }
+}
+
 pub(super) fn record_default_shape(rule: &RuleSpec) {
     record_shape(|| shape_key(rule.id(), "default"));
 }
@@ -570,6 +587,24 @@ fn validate_fixture_shapes(bytes: &[u8], fixture_path: &Path) -> HashSet<String>
     EMITTED_SHAPES.with_borrow_mut(|slot| *slot = Some(HashSet::new()));
     crate::validate_limited(bytes, crate::Limits::default(), Some(fixture_path));
     EMITTED_SHAPES.with_borrow_mut(|slot| slot.take().expect("fixture validation was traced"))
+}
+
+/// The shapes an isolated trailing-slice probe emits belong to the probe's discarded report,
+/// not to the input under validation: a shape the probe reached must not satisfy a fixture
+/// claim for an input whose own report never carried it.
+#[test]
+fn isolated_probe_shapes_are_not_traced_for_the_whole_input() {
+    let live_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let control = std::fs::read(live_root.join("corpus/calibration/27-dml-integer-control.docx")).unwrap();
+    let no_main = std::fs::read(live_root.join("corpus/calibration/05-no-main.docx")).unwrap();
+    // Positive control: fixture 05 alone exhibits the shape through its reporting accumulator.
+    let alone = validate_fixture_shapes(&no_main, Path::new("corpus/calibration/05-no-main.docx"));
+    assert!(alone.contains("PKG-NO-MAIN::default"), "{alone:?}");
+    // The concatenated input's own report is Incomplete with no PKG-NO-MAIN (the directories
+    // disagree, so absence is suppressed); only the discarded trailing probe reaches the shape.
+    let joined = [control.as_slice(), no_main.as_slice()].concat();
+    let shapes = validate_fixture_shapes(&joined, Path::new("corpus/calibration/27-dml-integer-control.docx"));
+    assert!(!shapes.contains("PKG-NO-MAIN::default"), "{shapes:?}");
 }
 
 fn push_violation(out: &mut Vec<Violation>, rule: &str, variant: &str, invariant: &'static str, message: String) {
