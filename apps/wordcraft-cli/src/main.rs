@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
+use wordcraft_doc::{Document, PartKind, StoryRef};
 use wordcraft_engine::{CmdError, Session};
 
 const USAGE: &str = "\
@@ -29,7 +30,7 @@ USAGE:
                                               if a character can't be drawn or a picture is missing or
                                               undecodable; the report is on stderr, with one JSON line
   wordcraft-cli info <file>                   pages, words, paragraphs, properties (JSON)
-  wordcraft-cli text <file>                   plain text
+  wordcraft-cli text <file> [--include-stories]  plain text; include active headers and footers, their text boxes, and comments with markers
   wordcraft-cli inspect <file>                document structure (JSON)
   wordcraft-cli render <file> <out.png> [--page N] [--scale S] [--strict]
                                               --strict writes nothing and exits 3 if a character on the
@@ -142,6 +143,7 @@ fn text_args<S: AsRef<OsStr>>(raw: &[S]) -> Result<(Vec<String>, Option<PathBuf>
     let cmd = args.first().map(String::as_str).unwrap_or("");
     let specs = match cmd {
         "convert" => CONVERT_OPTIONS,
+        "text" => TEXT_OPTIONS,
         "render" => RENDER_OPTIONS,
         "zotero" => ZOTERO_OPTIONS,
         _ => PASSWORD_OPTIONS,
@@ -221,9 +223,37 @@ fn system_region() -> wordcraft_engine::Region {
 }
 
 /// The body text for `text`: the plain-text export, so list items keep their bullet or number label.
-fn listed_text(doc: &wordcraft_doc::Document) -> Result<String, String> {
+fn listed_text(doc: &Document) -> Result<String, String> {
     let bytes = wordcraft_engine::io::save_bytes("out.txt", doc)?;
     Ok(String::from_utf8_lossy(&bytes).replace("\r\n", "\n"))
+}
+
+fn text_with_stories(doc: &Document, body: &str) -> String {
+    let mut output = format!("[body]\n{body}");
+    for (story, boxes) in doc.header_footer_stories_with_visible_text_boxes() {
+        let StoryRef::Part(id) = story else { continue };
+        let (kind, box_kind) = match doc.parts.get(&id).map(|part| part.kind) {
+            Some(PartKind::Header) => ("header", "header-text-box"),
+            Some(PartKind::Footer) => ("footer", "footer-text-box"),
+            _ => continue,
+        };
+        append_story(&mut output, kind, id, &doc.shown_final_text(story));
+        for story in boxes {
+            if let StoryRef::Part(id) = story {
+                append_story(&mut output, box_kind, id, &doc.shown_final_text(story));
+            }
+        }
+    }
+    for (&id, comment) in &doc.comments {
+        if doc.parts.get(&comment.part).is_some_and(|part| part.kind == PartKind::Comment) {
+            append_story(&mut output, "comment", id, &doc.shown_final_text(StoryRef::Part(comment.part)));
+        }
+    }
+    output
+}
+
+fn append_story(output: &mut String, kind: &str, id: u32, text: &str) {
+    output.push_str(&format!("\n[{kind} {id}]\n{text}"));
 }
 
 /// `--author NAME`: the author recorded on tracked changes and comments (`file.setAuthor`).
@@ -362,6 +392,7 @@ fn automation_roots(
 /// the machine can read from the command line), `--password-file`, or `WORDCRAFT_PASSWORD`.
 const PASSWORD_OPTIONS: &[OptionSpec] =
     &[OptionSpec { name: "--password", takes_value: true }, OptionSpec { name: "--password-file", takes_value: true }];
+const TEXT_OPTIONS: &[OptionSpec] = &[PASSWORD_OPTIONS[0], PASSWORD_OPTIONS[1], OptionSpec { name: "--include-stories", takes_value: false }];
 const CONVERT_OPTIONS: &[OptionSpec] = &[
     OptionSpec { name: "--markup", takes_value: false },
     OptionSpec { name: "--format", takes_value: true },
@@ -766,11 +797,12 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
             write_stdout(|o| writeln!(o, "{info}"))
         }
         "text" => {
-            validate_options("text", &rest, PASSWORD_OPTIONS)?;
-            let paths = positionals(&rest, PASSWORD_OPTIONS);
+            validate_options("text", &rest, TEXT_OPTIONS)?;
+            let paths = positionals(&rest, TEXT_OPTIONS);
             let password = password_from(&rest)?;
             let s = open(paths.first().ok_or_else(missing_argument)?, password.as_deref())?;
-            let text = listed_text(&s.doc)?;
+            let body = listed_text(&s.doc)?;
+            let text = if rest.iter().any(|arg| arg == "--include-stories") { text_with_stories(&s.doc, &body) } else { body };
             write_stdout(|o| writeln!(o, "{text}"))
         }
         "inspect" => {
