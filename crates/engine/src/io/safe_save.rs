@@ -19,19 +19,23 @@ pub(super) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// [`write`], calling `check` once the new bytes are ready, just before they replace (or create)
-/// the destination: an error from it leaves the destination as it was. Returns the new file's
-/// metadata as it was put in place (a rename keeps its size and modified time).
-pub(super) fn write_checked(path: &Path, bytes: &[u8], check: impl FnOnce() -> io::Result<()>) -> io::Result<fs::Metadata> {
-    let permissions = match fs::metadata(path) {
-        Ok(meta) if meta.is_file() => Some(meta.permissions()),
+/// the destination (and again before Windows rename retries): an error from it leaves the
+/// destination as it was. Returns the new file's metadata as it was put in place (a rename keeps
+/// its size and modified time).
+pub(super) fn write_checked(path: &Path, bytes: &[u8], mut check: impl FnMut() -> io::Result<()>) -> io::Result<fs::Metadata> {
+    let existing = match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Some(meta),
         Ok(_) => None,
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
+    let permissions = existing.as_ref().map(fs::Metadata::permissions);
+    check_writable_destination(cfg!(windows), permissions.as_ref(), &mut check)?;
     // A new document gets the usual mode (0666 less the umask); a replaced one keeps its own,
     // and its temporary file stays private until that mode is applied.
     let private = permissions.is_some();
-    let written = replace_with(path, private, check, |file| {
+    let windows_attrs = kept_windows_attributes(existing.as_ref());
+    let written = replace_with_attributes(path, private, windows_attrs, check, |file| {
         file.write_all(bytes)?;
         if let Some(permissions) = permissions {
             keep_permissions(file.set_permissions(permissions))?;
@@ -41,6 +45,38 @@ pub(super) fn write_checked(path: &Path, bytes: &[u8], check: impl FnOnce() -> i
         sync_file(file)
     });
     written.map_err(explain)
+}
+
+/// Mask for Windows `FILE_ATTRIBUTE_HIDDEN` (`0x2`) and `FILE_ATTRIBUTE_SYSTEM` (`0x4`), which
+/// `std::fs::Permissions` does not track and must be passed at file creation (#10034).
+#[cfg(any(windows, test))]
+fn filter_kept_windows_attributes(raw_attributes: u32) -> u32 {
+    const KEPT_ATTRIBUTES: u32 = 0x2 | 0x4;
+    raw_attributes & KEPT_ATTRIBUTES
+}
+
+fn kept_windows_attributes(meta: Option<&fs::Metadata>) -> u32 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.map_or(0, |m| filter_kept_windows_attributes(m.file_attributes()))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+/// On Windows, `Permissions` only tracks `FILE_ATTRIBUTE_READONLY`. Stop before creating a
+/// temporary file if the destination is read-only so `set_permissions` failures on writable
+/// SMB/NAS shares can be tolerated without hiding read-only files (#10034).
+fn check_writable_destination(windows: bool, permissions: Option<&fs::Permissions>, check: &mut impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    if windows && permissions.is_some_and(fs::Permissions::readonly) {
+        check()?;
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "file is read-only"));
+    }
+    Ok(())
 }
 
 /// Flushes `file` to stable storage (`sync_all`). On Apple platforms that is a full flush
@@ -75,10 +111,16 @@ fn full_flush_unsupported(e: &io::Error) -> bool {
 
 /// A folder that keeps no Unix modes refuses to set one with "Operation not supported": a NAS
 /// share mounted by GVFS (`smb://` in the Linux file manager) refuses every mode change (#3003).
-/// There is no mode to keep there, so the save goes on; any other failure still stops it.
+/// On Windows, some SMB/NAS shares refuse `SetFileInformationByHandle` on the fresh temp file
+/// with `PermissionDenied` even though the destination is writable (#10034); read-only files
+/// were already rejected by [`check_writable_destination`]. Any other failure still stops the save.
 fn keep_permissions(set: io::Result<()>) -> io::Result<()> {
+    keep_permissions_on(cfg!(windows), set)
+}
+
+fn keep_permissions_on(windows: bool, set: io::Result<()>) -> io::Result<()> {
     match set {
-        Err(e) if not_supported(&e) => Ok(()),
+        Err(e) if not_supported(&e) || (windows && e.kind() == io::ErrorKind::PermissionDenied) => Ok(()),
         set => set,
     }
 }
@@ -101,13 +143,24 @@ fn not_supported(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::Unsupported || e.raw_os_error().is_some_and(|code| CODES.contains(&code))
 }
 
+#[cfg(test)]
 fn replace_with(
     path: &Path,
     private: bool,
-    check: impl FnOnce() -> io::Result<()>,
+    check: impl FnMut() -> io::Result<()>,
     prepare: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<fs::Metadata> {
-    let mut temp = match Temporary::create(path, private) {
+    replace_with_attributes(path, private, 0, check, prepare)
+}
+
+fn replace_with_attributes(
+    path: &Path,
+    private: bool,
+    windows_attrs: u32,
+    mut check: impl FnMut() -> io::Result<()>,
+    prepare: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<fs::Metadata> {
+    let mut temp = match Temporary::create_with_attributes(path, private, windows_attrs) {
         Ok(temp) => temp,
         // macOS only lets an app write the file picked in the Save panel inside a protected
         // folder (Desktop, Documents, Downloads, iCloud Drive), not a sibling temporary file
@@ -119,8 +172,7 @@ fn replace_with(
         Err(e) => return Err(e),
     };
     prepare(temp.file()?)?;
-    check()?;
-    temp.commit(path)
+    temp.commit(path, &mut check)
 }
 
 /// No temporary file may be created beside `path` (`refused` says why). A file that doesn't exist
@@ -192,6 +244,60 @@ fn explain(e: io::Error) -> io::Error {
     e
 }
 
+fn is_windows_sharing_violation(windows: bool, e: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    windows && matches!(e.raw_os_error(), Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION))
+}
+
+fn is_transient_rename_error(windows: bool, e: &io::Error) -> bool {
+    windows && (e.kind() == io::ErrorKind::PermissionDenied || is_windows_sharing_violation(windows, e))
+}
+
+struct RenameAttempt<'a> {
+    from: &'a Path,
+    to: &'a Path,
+    stop_if_vacant: bool,
+    delays_ms: &'a [u64],
+}
+
+#[derive(Debug)]
+enum RenameFailure {
+    Check { err: io::Error, attempted_rename: bool },
+    DestinationVacant(io::Error),
+    Rename(io::Error),
+}
+
+fn retry_rename_with(
+    attempt: RenameAttempt<'_>,
+    should_retry: impl Fn(&io::Error) -> bool,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+    mut check: impl FnMut() -> io::Result<()>,
+    mut sleep_ms: impl FnMut(u64),
+) -> Result<(), RenameFailure> {
+    let mut delays = attempt.delays_ms.iter().copied();
+    let mut attempted_rename = false;
+    loop {
+        check().map_err(|err| RenameFailure::Check { err, attempted_rename })?;
+        attempted_rename = true;
+        match rename(attempt.from, attempt.to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if attempt.stop_if_vacant && matches!(fs::symlink_metadata(attempt.to), Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound) {
+                    return Err(RenameFailure::DestinationVacant(e));
+                }
+                if should_retry(&e)
+                    && let Some(ms) = delays.next()
+                {
+                    sleep_ms(ms);
+                    continue;
+                }
+                return Err(RenameFailure::Rename(e));
+            }
+        }
+    }
+}
+
 struct Temporary {
     path: PathBuf,
     file: Option<File>,
@@ -201,7 +307,12 @@ struct Temporary {
 impl Temporary {
     /// `private`: create the file readable by its owner only (0600) rather than with the default
     /// mode (0666 less the umask).
+    #[cfg(test)]
     fn create(destination: &Path, private: bool) -> io::Result<Self> {
+        Self::create_with_attributes(destination, private, 0)
+    }
+
+    fn create_with_attributes(destination: &Path, private: bool, windows_attrs: u32) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         if destination.file_name().is_none() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "save destination needs a file name"));
@@ -217,8 +328,15 @@ impl Temporary {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
+            #[cfg(windows)]
+            if windows_attrs != 0 {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.attributes(windows_attrs);
+            }
             #[cfg(not(unix))]
             let _ = private;
+            #[cfg(not(windows))]
+            let _ = windows_attrs;
             match options.open(&path) {
                 Ok(file) => return Ok(Self { path, file: Some(file), committed: false }),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -235,12 +353,77 @@ impl Temporary {
     /// Put the file in place of `destination`; returns its metadata as it went in. It is closed
     /// first, before replacement and before the metadata is read: Windows settles a file's
     /// last-write time only once its writing handles close, and a rename keeps it.
-    fn commit(mut self, destination: &Path) -> io::Result<fs::Metadata> {
+    fn commit(mut self, destination: &Path, check: &mut impl FnMut() -> io::Result<()>) -> io::Result<fs::Metadata> {
         drop(self.file.take());
         let meta = fs::metadata(&self.path)?;
-        fs::rename(&self.path, destination)?;
+        let replacing = fs::symlink_metadata(destination).is_ok();
+        let delays_ms: &[u64] = if cfg!(windows) { &[15, 30, 60] } else { &[] };
+        let attempt = RenameAttempt { from: &self.path, to: destination, stop_if_vacant: replacing, delays_ms };
+        let err = match retry_rename_with(
+            attempt,
+            |e| is_transient_rename_error(cfg!(windows), e),
+            |from, to| fs::rename(from, to),
+            &mut *check,
+            |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+        ) {
+            Ok(()) => {
+                self.committed = true;
+                return Ok(meta);
+            }
+            Err(RenameFailure::Check { err: check_err, attempted_rename }) => {
+                if attempted_rename && replacing && matches!(fs::symlink_metadata(destination), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                    // A prior retryable rename attempt may have removed `destination`, causing
+                    // `check` on retry to refuse installation. Keep the staged copy rather than
+                    // discarding the only complete copy on disk.
+                    self.committed = true;
+                    return Err(io::Error::new(
+                        check_err.kind(),
+                        format!("{check_err}; the file is no longer in its folder, and a complete copy was kept at {}", self.path.display()),
+                    ));
+                }
+                return Err(check_err);
+            }
+            Err(RenameFailure::DestinationVacant(err)) => return self.finish_missing_destination(destination, err, meta, check),
+            Err(RenameFailure::Rename(err)) => err,
+        };
+        if replacing && matches!(fs::symlink_metadata(destination), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            return self.finish_missing_destination(destination, err, meta, check);
+        }
+        Err(err)
+    }
+
+    fn finish_missing_destination(
+        &mut self,
+        destination: &Path,
+        err: io::Error,
+        meta: fs::Metadata,
+        check: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<fs::Metadata> {
         self.committed = true;
-        Ok(meta)
+        if let Err(check_err) = check() {
+            return Err(io::Error::new(
+                check_err.kind(),
+                format!("{check_err}; the file is no longer in its folder, and a complete copy was kept at {}", self.path.display()),
+            ));
+        }
+        match fs::hard_link(&self.path, destination) {
+            Ok(()) => {
+                let _ = fs::remove_file(&self.path);
+                Ok(meta)
+            }
+            Err(install_err) if install_err.kind() == io::ErrorKind::AlreadyExists => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{err}; another file appeared at {} before the save could finish, so it was left unchanged and a complete copy was kept at {}",
+                    destination.display(),
+                    self.path.display()
+                ),
+            )),
+            Err(_) => {
+                let why = format!("The file is no longer in its folder, and a complete copy is at {}.", self.path.display());
+                Err(guided(err, &why))
+            }
+        }
     }
 }
 
@@ -313,9 +496,9 @@ mod tests {
         first.file().unwrap().sync_all().unwrap();
         second.file().unwrap().sync_all().unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"Original bytes.");
-        first.commit(&path).unwrap();
+        first.commit(&path, &mut || Ok(())).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"First complete save.");
-        second.commit(&path).unwrap();
+        second.commit(&path, &mut || Ok(())).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"Second complete save.");
         assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
     }
@@ -561,5 +744,153 @@ mod tests {
         let path = d.0.join("f.bin");
         let file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
         sync_file(&file).unwrap();
+    }
+
+    #[test]
+    fn windows_readonly_precheck_refuses_without_creating_temp_or_clobbering() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Readonly.").unwrap();
+        let writable_perms = fs::metadata(&path).unwrap().permissions();
+        let mut readonly_perms = writable_perms.clone();
+        readonly_perms.set_readonly(true);
+
+        let mut checked = false;
+        let err = check_writable_destination(true, Some(&readonly_perms), &mut || {
+            checked = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(checked);
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let check_err = check_writable_destination(true, Some(&readonly_perms), &mut || Err(io::Error::other("changed on disk"))).unwrap_err();
+        assert!(check_err.to_string().contains("changed on disk"));
+
+        // Non-Windows platforms ignore the Windows read-only flag here (mode checks run on set_permissions).
+        assert!(check_writable_destination(false, Some(&readonly_perms), &mut || Ok(())).is_ok());
+        // Writable files pass on Windows too.
+        assert!(check_writable_destination(true, Some(&writable_perms), &mut || Ok(())).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_readonly_destination_is_refused_before_creating_temp() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original bytes.").unwrap();
+        let orig_perms = fs::metadata(&path).unwrap().permissions();
+        let mut perms = orig_perms.clone();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).unwrap();
+
+        let err = write(&path, b"Attempted overwrite.").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&path).unwrap(), b"Original bytes.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+
+        let _ = fs::set_permissions(&path, orig_perms);
+    }
+
+    #[test]
+    fn windows_writable_destination_tolerates_permission_denied_from_set_permissions() {
+        assert!(keep_permissions_on(true, Err(io::Error::from(io::ErrorKind::PermissionDenied))).is_ok());
+        assert!(keep_permissions_on(true, Err(io::Error::from(io::ErrorKind::Unsupported))).is_ok());
+        assert!(keep_permissions_on(true, Err(io::Error::other("io failure"))).is_err());
+        assert!(keep_permissions_on(false, Err(io::Error::from(io::ErrorKind::PermissionDenied))).is_err());
+        assert_eq!(filter_kept_windows_attributes(0x2 | 0x4 | 0x20 | 0x1), 0x2 | 0x4);
+    }
+
+    #[test]
+    fn rename_retry_recovers_after_transient_windows_errors_and_rechecks_unchanged() {
+        use std::cell::Cell;
+        let d = Scratch::new();
+        let from = d.0.join("staged.tmp");
+        let to = d.target();
+        fs::write(&from, b"New bytes.").unwrap();
+        fs::write(&to, b"Old bytes.").unwrap();
+
+        // Succeeds on the 3rd attempt after two transient Windows errors.
+        let attempts = Cell::new(0usize);
+        let checks = Cell::new(0usize);
+        let mut sleeps = Vec::new();
+        retry_rename_with(
+            RenameAttempt { from: &from, to: &to, stop_if_vacant: true, delays_ms: &[15, 30, 60] },
+            |e| is_transient_rename_error(true, e),
+            |src, dst| {
+                let n = attempts.get();
+                attempts.set(n + 1);
+                if n == 0 {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                } else if n == 1 {
+                    Err(io::Error::from_raw_os_error(32)) // ERROR_SHARING_VIOLATION
+                } else {
+                    fs::rename(src, dst)
+                }
+            },
+            || {
+                checks.set(checks.get() + 1);
+                Ok(())
+            },
+            |ms| sleeps.push(ms),
+        )
+        .unwrap();
+        assert_eq!(attempts.get(), 3);
+        assert_eq!(checks.get(), 3);
+        assert_eq!(sleeps, [15, 30]);
+        assert_eq!(fs::read(&to).unwrap(), b"New bytes.");
+
+        // Aborts retry if check detects concurrent change between attempts.
+        fs::write(&from, b"Newest.").unwrap();
+        let checks = Cell::new(0usize);
+        let err = retry_rename_with(
+            RenameAttempt { from: &from, to: &to, stop_if_vacant: true, delays_ms: &[15, 30, 60] },
+            |e| is_transient_rename_error(true, e),
+            |_, _| Err(io::Error::from_raw_os_error(33)), // ERROR_LOCK_VIOLATION
+            || {
+                let c = checks.get();
+                checks.set(c + 1);
+                if c == 0 { Ok(()) } else { Err(io::Error::other("changed on disk")) }
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, RenameFailure::Check { attempted_rename: true, .. }));
+        assert_eq!(fs::read(&to).unwrap(), b"New bytes.");
+
+        // Non-Windows platforms do not treat Windows sharing/permission errors as transient.
+        assert!(!is_transient_rename_error(false, &io::Error::from(io::ErrorKind::PermissionDenied)));
+        assert!(!is_transient_rename_error(false, &io::Error::from_raw_os_error(32)));
+        assert!(is_transient_rename_error(true, &io::Error::from_raw_os_error(32)));
+        assert!(is_transient_rename_error(true, &io::Error::from_raw_os_error(33)));
+        assert!(!is_transient_rename_error(true, &io::Error::other("other")));
+    }
+
+    #[test]
+    fn vacant_destination_recovery_keeps_staged_copy_when_check_refuses() {
+        let d = Scratch::new();
+        let path = d.target();
+        let mut temp = Temporary::create(&path, true).unwrap();
+        temp.file().unwrap().write_all(b"Complete staged copy.").unwrap();
+        let staged_path = temp.path.clone();
+
+        let err = temp
+            .finish_missing_destination(&path, io::Error::from(io::ErrorKind::PermissionDenied), fs::metadata(&staged_path).unwrap(), &mut || {
+                Err(io::Error::other("changed on disk"))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("no longer in its folder"));
+        assert!(staged_path.exists(), "staged copy must not be discarded when check refuses installation");
+        assert_eq!(fs::read(&staged_path).unwrap(), b"Complete staged copy.");
+
+        // When check passes, hard-linking installs the staged copy and removes the temp name.
+        let mut temp2 = Temporary::create(&path, true).unwrap();
+        temp2.file().unwrap().write_all(b"Recovered copy.").unwrap();
+        let staged_path2 = temp2.path.clone();
+        temp2
+            .finish_missing_destination(&path, io::Error::from(io::ErrorKind::PermissionDenied), fs::metadata(&staged_path2).unwrap(), &mut || Ok(()))
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"Recovered copy.");
+        assert!(!staged_path2.exists());
     }
 }
