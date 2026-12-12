@@ -11,6 +11,7 @@ description = "WordCraft desktop app"
 workspace = true
 
 [dependencies]
+craft-ai-agents.workspace = true
 wordcraft-doc = { workspace = true }
 wordcraft-engine = { workspace = true }
 wordcraft-proof = { workspace = true }
@@ -83,3 +84,7 @@ craft = { workspace = true, features = ["update"] }
 # The nightly Windows identity: an explicit AppUserModelID, so Nightly gets its own taskbar
 # button instead of sharing the stable app's (#16335's rule for the suite).
 winsafe = { version = "=0.0.29", default-features = false, features = ["user", "shell"] }
+
+[features]
+default = ["wingman"]
+wingman = ["wordcraft-doc/wingman", "wordcraft-engine/wingman", "wordcraft-ui-egui/wingman"]

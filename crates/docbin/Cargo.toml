@@ -18,3 +18,6 @@ serde_json = { workspace = true }
 [dev-dependencies]
 wordcraft-doc = { workspace = true, features = ["test-support"] }
 cfb = { workspace = true }
+
+[features]
+wingman = ["wordcraft-doc/wingman"]

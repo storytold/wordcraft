@@ -4,6 +4,7 @@
 //! between the shared `craft-wordmodel` and WordCraft's application document model.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+::core::cfg_select! { craft_wingman => { ::craft_ai_agents::wingman::host!(); } _ => {
 mod fit;
 mod model_bridge;
 
@@ -165,3 +166,4 @@ pub struct Sources {
     pub sources: Vec<wordcraft_doc::Source>,
     pub style: Option<String>,
 }
+}} // wingman:host

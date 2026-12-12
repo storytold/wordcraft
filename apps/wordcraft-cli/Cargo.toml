@@ -28,3 +28,7 @@ wordcraft-fonts = { workspace = true }
 wordcraft-geom = { workspace = true, features = ["image"] }
 image = { workspace = true }
 craft-zip = { workspace = true }
+
+[features]
+default = ["wingman"]
+wingman = ["wordcraft-doc/wingman", "wordcraft-engine/wingman", "wordcraft-mcp/wingman", "wordcraft-render/wingman", "wordcraft-zotero/wingman"]

@@ -26,6 +26,7 @@ macro_rules! tl {
     };
 }
 
+::core::cfg_select! { craft_wingman => { ::craft_ai_agents::wingman::host!(); } _ => {
 pub mod a11y;
 pub mod a11y_pane;
 pub mod backstage;
@@ -626,3 +627,4 @@ mod file_browser;
 mod test_harness;
 #[cfg(test)]
 mod tests;
+}} // wingman:host
