@@ -4,7 +4,11 @@
 
 use craft::keymap::{Chord, Key, Keymap, Mods};
 use craft::menu::{CommandRef, Gate, Item, ItemRole, Layout, LayoutOptions, Menu, MenuBar, MenuRole, ModalRules, NativeMenu, Node, mac_layout};
+use craft::ui::runtime::windows::KeyEquivalent;
+#[cfg(target_os = "macos")]
+use craft::ui::runtime::windows::WindowHost;
 use serde_json::json;
+#[cfg(target_os = "macos")]
 use wordcraft_ui_egui::{WordApp, i18n};
 
 const APP_NAME: &str = "WordCraft";
@@ -27,6 +31,7 @@ const EDIT_ITEMS: [Option<(&str, &str, Option<Chord>)>; 9] = [
 /// Bitmask of enabled states for the 7 commands in [`EDIT_ITEMS`].
 const ALL_EDIT_ENABLED: u8 = (1 << 7) - 1;
 
+#[cfg(target_os = "macos")]
 fn edit_enabled_mask(app: &WordApp, text_editing: bool) -> u8 {
     if text_editing {
         return ALL_EDIT_ENABLED;
@@ -92,10 +97,12 @@ fn layout_with(tr: &dyn Fn(&'static str) -> String, enabled_mask: u8, chords: &[
     layout
 }
 
+#[cfg(target_os = "macos")]
 fn lang(app: &WordApp) -> i18n::Lang {
     i18n::Lang::from_pref(&app.ui.language)
 }
 
+#[cfg(target_os = "macos")]
 fn layout_in(lang: i18n::Lang, enabled_mask: u8, chords: &[Option<Chord>; 7]) -> Layout {
     layout_with(&|s| i18n::tr(lang, s).to_owned(), enabled_mask, chords)
 }
@@ -109,36 +116,48 @@ fn modal_rules() -> ModalRules {
 /// What a focused text field gets for an Edit menu command.
 #[derive(Debug, PartialEq)]
 enum FieldInput {
-    Event(egui::Event),
+    Key(KeyEquivalent),
     Paste,
 }
 
 /// The field input for an Edit menu command, by command id so it does not depend on the item's shortcut.
 fn field_input(id: &str) -> Option<FieldInput> {
-    let key = |key, modifiers| FieldInput::Event(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers });
+    let tap = |mods, key| FieldInput::Key(KeyEquivalent::Tap(Chord::new(mods, key)));
     Some(match id {
-        "edit.cut" => FieldInput::Event(egui::Event::Cut),
-        "edit.copy" => FieldInput::Event(egui::Event::Copy),
+        "edit.cut" => FieldInput::Key(KeyEquivalent::Cut),
+        "edit.copy" => FieldInput::Key(KeyEquivalent::Copy),
         "edit.paste" => FieldInput::Paste,
-        "text.delete" => key(egui::Key::Delete, egui::Modifiers::NONE),
-        "edit.undo" => key(egui::Key::Z, egui::Modifiers::COMMAND),
-        "edit.redo" => key(egui::Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
-        "select.all" => key(egui::Key::A, egui::Modifiers::COMMAND),
+        "text.delete" => tap(Mods::NONE, Key::Delete),
+        "edit.undo" => tap(Mods::CMD, Key::Z),
+        "edit.redo" => tap(Mods { shift: true, ..Mods::CMD }, Key::Z),
+        "select.all" => tap(Mods::CMD, Key::A),
         _ => return None,
     })
 }
 
-fn send_to_field(ctx: &egui::Context, input: FieldInput) {
-    match input {
-        FieldInput::Event(event) => ctx.input_mut(|i| i.events.push(event)),
-        FieldInput::Paste => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
-    }
-    ctx.request_repaint();
+/// Whether a text field has the keys in the window that has them. egui keeps focus per viewport and the menu is
+/// updated in the root one, where a field focused in a document window does not show.
+#[cfg(target_os = "macos")]
+fn typing(ctx: &egui::Context) -> bool {
+    WindowHost::of(ctx).typing()
 }
 
+/// Sends `input` to the window that has the keys, as craft's menu driver sends key equivalents and ⌘V.
+#[cfg(target_os = "macos")]
+fn send_to_field(ctx: &egui::Context, input: FieldInput) {
+    let host = WindowHost::of(ctx);
+    let window = host.key_window();
+    match input {
+        FieldInput::Key(equivalent) => host.key_equivalent(window, equivalent),
+        FieldInput::Paste => ctx.send_viewport_cmd_to(window, egui::ViewportCommand::RequestPaste),
+    }
+    ctx.request_repaint_of(window);
+}
+
+#[cfg(target_os = "macos")]
 pub(super) fn install(ctx: &egui::Context, app: &WordApp) -> Option<NativeMenu> {
     let keymap = craft::ui::runtime::commands::keymap(ctx);
-    let enabled = edit_enabled_mask(app, ctx.egui_wants_keyboard_input());
+    let enabled = edit_enabled_mask(app, typing(ctx));
     let chords = edit_chords(keymap.as_deref());
     let mut menu = craft::menu::mac::install(ctx, &layout_in(lang(app), enabled, &chords).bar);
     if let Some(menu) = &mut menu {
@@ -149,13 +168,14 @@ pub(super) fn install(ctx: &egui::Context, app: &WordApp) -> Option<NativeMenu> 
     menu
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn update(menu: &mut NativeMenu, app: &mut WordApp, ctx: &egui::Context) {
     menu.set_modal_rules(modal_rules());
-    let gate = |app: &mut WordApp| Gate::default().modal(app.dialog_host_mut().shows_modal()).text_editing(ctx.egui_wants_keyboard_input());
+    let gate = |app: &mut WordApp| Gate::default().modal(app.dialog_host_mut().shows_modal()).text_editing(typing(ctx));
     menu.set_gate(gate(app));
     for command in menu.take_clicks(ctx) {
         // Editing commands act on the focused text field, whatever shortcut the item shows.
-        if ctx.egui_wants_keyboard_input()
+        if typing(ctx)
             && let Some(input) = field_input(&command.id)
         {
             send_to_field(ctx, input);
@@ -167,7 +187,7 @@ pub(super) fn update(menu: &mut NativeMenu, app: &mut WordApp, ctx: &egui::Conte
     }
     menu.set_gate(gate(app));
     let lang = lang(app);
-    let enabled = edit_enabled_mask(app, ctx.egui_wants_keyboard_input());
+    let enabled = edit_enabled_mask(app, typing(ctx));
     let keymap = craft::ui::runtime::commands::keymap(ctx);
     let chords = edit_chords(keymap.as_deref());
     for clash in menu.sync_with(&(lang.code(), enabled, chords), || layout_in(lang, enabled, &chords)) {
@@ -274,10 +294,10 @@ mod tests {
     /// Editing commands go to a focused field by command id, also Delete and unbound shortcuts, and other commands do not.
     #[test]
     fn editing_commands_target_the_field_by_id() {
-        assert_eq!(field_input("edit.copy"), Some(FieldInput::Event(egui::Event::Copy)));
-        assert_eq!(field_input("edit.cut"), Some(FieldInput::Event(egui::Event::Cut)));
+        assert_eq!(field_input("edit.copy"), Some(FieldInput::Key(KeyEquivalent::Copy)));
+        assert_eq!(field_input("edit.cut"), Some(FieldInput::Key(KeyEquivalent::Cut)));
         assert_eq!(field_input("edit.paste"), Some(FieldInput::Paste));
-        assert!(matches!(field_input("text.delete"), Some(FieldInput::Event(egui::Event::Key { key: egui::Key::Delete, .. }))));
+        assert_eq!(field_input("text.delete"), Some(FieldInput::Key(KeyEquivalent::Tap(Chord::new(Mods::NONE, Key::Delete)))));
         assert_eq!(field_input("file.save"), None);
     }
 
