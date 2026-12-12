@@ -200,11 +200,26 @@ impl Recorder<'_> {
             if let Some(rev) = prior_style_rid {
                 self.rid = Some(rev);
             }
-            if let Some(Replacement(want)) = self.change_values(b.para.formatting(), a.para.formatting(), &b.para_change, &a.para_change) {
-                a.para_change = want;
+            let para_had = b.para_change.as_ref().map(|c| PropChange { rev: c.rev, old: (c.old.clone(), b.old_numbering_from_base) }).map(Box::new);
+            let para_has = a.para_change.as_ref().map(|c| PropChange { rev: c.rev, old: (c.old.clone(), a.old_numbering_from_base) }).map(Box::new);
+            if let Some(Replacement(want)) =
+                self.change_values((b.para.formatting(), b.numbering_from_base), (a.para.formatting(), a.numbering_from_base), &para_had, &para_has)
+            {
+                match want {
+                    Some(ch) => {
+                        a.old_numbering_from_base = ch.old.1;
+                        a.para_change = PropChange::boxed(ch.rev, ch.old.0);
+                    }
+                    None => {
+                        a.old_numbering_from_base = false;
+                        a.para_change = None;
+                    }
+                }
+                a.para.fmt_change = None;
             }
             if let Some(Replacement(want)) = self.change_values(b.chr.formatting(), a.chr.formatting(), &b.chr_change, &a.chr_change) {
                 a.chr_change = want;
+                a.chr.fmt_change = None;
             }
             if prior_style_rid.is_some() {
                 self.rid = command_rid;
@@ -331,8 +346,9 @@ pub fn para_diff(p: &ParaProps) -> Vec<Value> {
 pub fn style_diffs(st: &Style) -> Vec<(u32, Vec<Value>)> {
     let mut out: Vec<(u32, Vec<Value>)> = Vec::new();
     for (rev, prop, value) in [
-        st.para_change.as_ref().map(|ch| (ch.rev, "para", diff(&ch.old.formatting(), &st.para.formatting()))),
-        st.chr_change.as_ref().map(|ch| (ch.rev, "chr", diff(&ch.old.formatting(), &st.chr.formatting()))),
+        st.para_change.as_ref().map(|ch| (ch.rev, "para", json!(diff(&ch.old.formatting(), &st.para.formatting())))),
+        st.para.num_change.as_ref().map(|nc| (nc.rev, "numbering", json!(nc.original))),
+        st.chr_change.as_ref().map(|ch| (ch.rev, "chr", json!(diff(&ch.old.formatting(), &st.chr.formatting())))),
     ]
     .into_iter()
     .flatten()
@@ -407,6 +423,29 @@ pub fn resolve_para(p: &mut ParaProps, accept: bool) {
     if !accept {
         *p = ch.old.formatting();
     }
+}
+
+/// Accept or reject tracked formatting changes on every style in `sheet`.
+///
+/// When `accept` is `true`, changes are accepted and revised formatting is kept.
+/// When `accept` is `false`, changes are rejected and previous formatting is restored.
+/// In either case, resolution clears `fmt_change` on each style's paragraph and character
+/// properties via [`resolve_para`] and [`resolve_char`].
+pub fn resolve_styles(sheet: &mut StyleSheet, accept: bool) {
+    // Rejecting restores the old side's provenance too: an explicit old list must stay explicit,
+    // while an old level-only list keeps inheriting from the base.
+    let old_provenance: Vec<Option<bool>> = sheet
+        .styles
+        .iter()
+        .map(|s| (!accept && (s.para_change.is_some() || s.para.fmt_change.is_some())).then_some(s.old_numbering_from_base))
+        .collect();
+    for (s, old) in sheet.styles.iter_mut().zip(old_provenance) {
+        resolve_style(s, accept);
+        if let Some(old) = old {
+            s.numbering_from_base = old;
+        }
+    }
+    recompute_inherited_numbering(sheet);
 }
 
 /// Recompute paragraph list numbering for styles that inherit numbering from a based-on style,
@@ -539,22 +578,38 @@ pub fn resolve_cell(c: &mut Cell, accept: bool) {
 
 /// Accept or reject a style definition change.
 pub fn resolve_style(st: &mut Style, accept: bool) {
-    if let Some(ch) = st.para_change.take().filter(|_| !accept) {
+    if let Some(ch) = st.para_change.take().or_else(|| st.para.fmt_change.take()).filter(|_| !accept) {
         st.para = ch.old;
+        st.numbering_from_base = st.old_numbering_from_base;
     }
-    if let Some(ch) = st.chr_change.take().filter(|_| !accept) {
+    st.para.fmt_change = None;
+    st.para.num_change = None;
+    if let Some(ch) = st.chr_change.take().or_else(|| st.chr.fmt_change.take()).filter(|_| !accept) {
         st.chr = ch.old;
     }
+    st.chr.fmt_change = None;
 }
 
 /// Accept or reject one revision's property changes in a style definition (in a file the paragraph
 /// and run properties can carry different revisions).
 pub fn resolve_style_rev(st: &mut Style, rev: u32, accept: bool) {
-    if let Some(ch) = st.para_change.take_if(|ch| ch.rev == rev).filter(|_| !accept) {
+    if let Some(ch) = st.para_change.take_if(|ch| ch.rev == rev).or_else(|| st.para.fmt_change.take_if(|ch| ch.rev == rev)).filter(|_| !accept) {
+        let keep_num_change = st.para.num_change.take().filter(|nc| nc.rev != rev);
         st.para = ch.old;
+        st.para.num_change = keep_num_change;
+        st.numbering_from_base = st.old_numbering_from_base;
     }
-    if let Some(ch) = st.chr_change.take_if(|ch| ch.rev == rev).filter(|_| !accept) {
+    if st.para.fmt_change.as_ref().is_some_and(|ch| ch.rev == rev) {
+        st.para.fmt_change = None;
+    }
+    if st.para.num_change.as_ref().is_some_and(|ch| ch.rev == rev) {
+        st.para.num_change = None;
+    }
+    if let Some(ch) = st.chr_change.take_if(|ch| ch.rev == rev).or_else(|| st.chr.fmt_change.take_if(|ch| ch.rev == rev)).filter(|_| !accept) {
         st.chr = ch.old;
+    }
+    if st.chr.fmt_change.as_ref().is_some_and(|ch| ch.rev == rev) {
+        st.chr.fmt_change = None;
     }
 }
 

@@ -5160,6 +5160,46 @@ fn a_navigated_target_change_can_be_resolved_at_its_anchor() {
     assert!(st.para_change.is_none() && st.chr_change.is_none());
 }
 
+/// #5841: A DOCX style carrying author A's `w:rPrChange` keeps only one change slot (`chr_change`),
+/// so author B's tracked `styles.modify` replaces it and accepting B leaves no stale `chr.fmt_change`.
+#[test]
+fn docx_style_change_replaced_by_second_author_clears_on_accept() {
+    let mut doc = wordcraft_doc::Document::from_text("body");
+    doc.revisions.push(wordcraft_doc::Revision {
+        kind: wordcraft_doc::RevisionKind::Format,
+        author: "Author A".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Some(h) = Arc::make_mut(&mut doc.styles).get_mut("Heading1") {
+        h.chr.italic = Some(true);
+        h.chr_change = wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::CharProps::default());
+    }
+    let path = std::env::temp_dir().join(format!("wc-style-two-authors-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &doc).unwrap();
+    let reopened = crate::io::open_path(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let h0 = reopened.styles.get("Heading1").unwrap();
+    assert!(h0.chr_change.is_some());
+    assert!(h0.chr.fmt_change.is_none(), "DOCX read must not duplicate chr_change into chr.fmt_change");
+
+    let mut s = Session::new(reopened);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    s.author = "Author B".into();
+    run(&mut s, "styles.modify", json!({"style": "Heading1", "chr": {"bold": true}}));
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    run(&mut s, "review.nextChange", json!({}));
+    run(&mut s, "review.accept", json!({}));
+
+    let h1 = s.doc.styles.get("Heading1").unwrap();
+    assert_eq!(h1.chr.bold, Some(true));
+    assert!(h1.chr_change.is_none());
+    assert!(h1.chr.fmt_change.is_none());
+    assert_eq!(run(&mut s, "review.changes", json!({})).as_array().unwrap().len(), 0);
+}
+
 /// #5841: Giving a style an explicit list via `styles.modify` or `list.define` clears `numbering_from_base`.
 #[test]
 fn setting_style_numbering_clears_numbering_from_base() {
@@ -5207,6 +5247,82 @@ fn changing_base_style_list_recomputes_inheriting_styles() {
     run(&mut s, "styles.modify", json!({"style": "Heading1", "para": {"numbering": {"num": other_num, "level": 0}}}));
     let h2 = s.doc.styles.get("Heading2").unwrap();
     assert_eq!(h2.para.numbering, Some(wordcraft_doc::props::NumRef { num: other_num, level: 1 }));
+}
+
+/// #5841: Assigning the same `(num, level)` explicitly to an inheriting style clears `numbering_from_base`.
+/// When Track Formatting is on, `Recorder::styles` must still record the provenance change so
+/// `review.rejectAll` restores inheritance; when tracking is off, the explicit assignment stays explicit.
+#[test]
+fn tracked_provenance_only_style_numbering_edit_is_recorded_and_rejected() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "item"}));
+    {
+        let sheet = Arc::make_mut(&mut s.doc.styles);
+        if let Some(h1) = sheet.get_mut("Heading1") {
+            h1.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 0 });
+            h1.numbering_from_base = false;
+        }
+        if let Some(h2) = sheet.get_mut("Heading2") {
+            h2.based_on = Some("Heading1".into());
+            h2.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 2 });
+            h2.numbering_from_base = true;
+        }
+    }
+
+    // Untracked explicit assignment clears inheritance and stays explicit.
+    run(&mut s, "styles.modify", json!({"style": "Heading2", "para": {"numbering": {"num": 1, "level": 2}}}));
+    assert!(!s.doc.styles.get("Heading2").unwrap().numbering_from_base);
+    assert!(s.doc.styles.get("Heading2").unwrap().para_change.is_none());
+
+    // Restore inheritance, enable tracking, and repeat the same (1, 2) assignment.
+    Arc::make_mut(&mut s.doc.styles).get_mut("Heading2").unwrap().numbering_from_base = true;
+    s.doc.settings.track_changes = true;
+    s.prefs.markup.track_formatting = true;
+    run(&mut s, "styles.modify", json!({"style": "Heading2", "para": {"numbering": {"num": 1, "level": 2}}}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert!(!h2.numbering_from_base);
+    assert!(h2.para_change.is_some(), "provenance-only edit must create a tracked para_change");
+    assert!(h2.old_numbering_from_base, "old provenance must be preserved");
+
+    run(&mut s, "review.rejectAll", json!({}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert!(h2.numbering_from_base, "rejectAll must restore numbering_from_base");
+    assert!(h2.para_change.is_none());
+
+    // Subsequent base edits continue to propagate to Heading2.
+    run(&mut s, "styles.modify", json!({"style": "Heading1", "para": {"numbering": {"num": 9, "level": 0}}}));
+    assert_eq!(s.doc.styles.get("Heading2").unwrap().para.numbering, Some(wordcraft_doc::props::NumRef { num: 9, level: 2 }));
+}
+
+/// #5841: Accept/Reject All skips style resolution and `Arc::make_mut` when no style has a change,
+/// and `recompute_inherited_numbering` resolves thousands of inheriting styles in linear time.
+#[test]
+fn resolve_all_guards_styles_and_recompute_scales_with_many_styles() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "plain"}));
+    let styles_before = Arc::clone(&s.doc.styles);
+    run(&mut s, "review.acceptAll", json!({}));
+    assert!(Arc::ptr_eq(&styles_before, &s.doc.styles), "acceptAll should not clone styles when no style has changes");
+
+    let mut sheet = wordcraft_doc::styles::StyleSheet::builtin();
+    if let Some(h1) = sheet.get_mut("Heading1") {
+        h1.para.numbering = Some(wordcraft_doc::props::NumRef { num: 7, level: 0 });
+        h1.numbering_from_base = false;
+    }
+    for i in 0..2_000usize {
+        sheet.styles.push(wordcraft_doc::styles::Style {
+            id: format!("Inheriting{i}"),
+            name: format!("Inheriting {i}"),
+            kind: wordcraft_doc::styles::StyleKind::Paragraph,
+            based_on: Some("Heading1".into()),
+            para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: 1, level: 1 }), ..Default::default() },
+            numbering_from_base: true,
+            ..Default::default()
+        });
+    }
+    let updated = crate::cmd::fmt_revisions::recompute_inherited_numbering(&mut sheet);
+    assert_eq!(updated.len(), 2_000);
+    assert_eq!(sheet.get("Inheriting1999").unwrap().para.numbering, Some(wordcraft_doc::props::NumRef { num: 7, level: 1 }));
 }
 
 /// #2697 review: every style change sits at the same collapsed anchor, so Accept or Reject of
