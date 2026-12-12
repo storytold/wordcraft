@@ -1,5 +1,4 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 
 use craft::host::{ManualJobs, PickKind, Picked, ScriptedFiles};
 use egui::accesskit::Role;
@@ -125,8 +124,8 @@ fn cancellation_stale_scans_and_failed_children_stay_local() {
     jobs.run_all();
     let root = a.folder_documents.root.as_mut().unwrap();
     root.poll();
-    assert!(matches!(&root.folders.get(&gone).unwrap().listing, ListingState::Ready(Err(_))));
-    assert!(matches!(&root.folders.get(&second.0).unwrap().listing, ListingState::Ready(Ok(_))));
+    assert!(matches!(root.folders.get(&gone).unwrap(), ListingState::Ready(Err(_))));
+    assert!(matches!(root.folders.get(&second.0).unwrap(), ListingState::Ready(Ok(_))));
 }
 
 #[test]
@@ -171,4 +170,113 @@ fn confined_input_cannot_choose_or_use_the_documents_folder() {
 
     assert_eq!(app.folder_documents.root.as_ref().unwrap().path, picked.0);
     assert_eq!(app.session.path, None);
+}
+
+#[test]
+fn supported_entries_have_a_separate_limit_from_scanned_entries() {
+    let temp = Scratch::new();
+    let child = temp.0.join("Chapters");
+    let doc = temp.0.join("Chapter.TXT");
+    fs::create_dir(&child).unwrap();
+    fs::write(&doc, "Chapter").unwrap();
+    for id in 0..=MAX_ENTRIES_PER_FOLDER {
+        fs::write(temp.0.join(format!("Cover{id}.png")), []).unwrap();
+    }
+    let listing = read_folder(&temp.0, &temp.0, None).unwrap();
+    assert_eq!(listing.entries.iter().map(|e| e.path.as_path()).collect::<Vec<_>>(), [child.as_path(), doc.as_path()]);
+    assert_eq!(listing.limit, None);
+
+    let eligible = || Ok(Some(Entry { path: doc.clone(), label: "Chapter.TXT".into(), folder: false }));
+    let skipped = || Ok(None);
+    let mixed = std::iter::repeat_with(skipped).take(MAX_ENTRIES_PER_FOLDER + 1).chain(std::iter::once_with(eligible));
+    let (rows, limit) = collect_entries(mixed).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(limit, None);
+
+    let (rows, limit) = collect_entries(std::iter::repeat_with(eligible).take(MAX_ENTRIES_PER_FOLDER + 1)).unwrap();
+    assert_eq!(rows.len(), MAX_ENTRIES_PER_FOLDER);
+    assert_eq!(limit, Some(ListingLimit::Rows));
+
+    let beyond_scan = std::iter::repeat_with(skipped).take(MAX_SCANNED_PER_FOLDER).chain(std::iter::once_with(eligible));
+    let (rows, limit) = collect_entries(beyond_scan).unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(limit, Some(ListingLimit::Scan));
+}
+
+#[test]
+fn collapsing_evicts_descendants_and_reopening_ignores_an_old_scan() {
+    let temp = Scratch::new();
+    let branch = temp.0.join("Branch");
+    let child = branch.join("Child");
+    fs::create_dir_all(&child).unwrap();
+    let files = Arc::new(ScriptedFiles::held());
+    let jobs = Arc::new(ManualJobs::new());
+    let mut a = app(&files, &jobs);
+    let poll = |a: &mut WordApp| a.folder_documents.root.as_mut().unwrap().poll();
+    a.set_documents_folder(temp.0.clone()).unwrap();
+    assert!(jobs.run_next());
+    poll(&mut a);
+    a.toggle_documents_folder(branch.clone());
+    assert!(jobs.run_next());
+    poll(&mut a);
+    a.toggle_documents_folder(child.clone());
+    assert_eq!(jobs.waiting(), 1);
+
+    a.toggle_documents_folder(branch.clone());
+    assert_eq!(a.folder_documents.root.as_ref().unwrap().folders.len(), 1);
+    a.toggle_documents_folder(branch.clone());
+    assert!(jobs.run_next(), "the discarded child scan delivers first");
+    poll(&mut a);
+    let folders = &a.folder_documents.root.as_ref().unwrap().folders;
+    assert!(!folders.contains_key(&child));
+    assert!(matches!(folders.get(&branch), Some(ListingState::Pending(_))));
+    assert!(jobs.run_next(), "the branch is listed again on reopen");
+    poll(&mut a);
+    let fresh = child.join("Fresh.txt");
+    fs::write(&fresh, "Added after the discarded scan").unwrap();
+    a.toggle_documents_folder(child.clone());
+    jobs.run_all();
+    poll(&mut a);
+    let folders = &a.folder_documents.root.as_ref().unwrap().folders;
+    let Some(ListingState::Ready(Ok(listing))) = folders.get(&child) else {
+        panic!("expected the reopened child listing");
+    };
+    assert_eq!(listing.entries[0].path, fresh);
+}
+
+#[test]
+fn evicted_scans_still_count_until_the_worker_finishes() {
+    let temp = Scratch::new();
+    let branch = temp.0.join("Branch");
+    fs::create_dir(&branch).unwrap();
+    let files = Arc::new(ScriptedFiles::held());
+    let jobs = Arc::new(ManualJobs::new());
+    let mut a = app(&files, &jobs);
+    a.set_documents_folder(temp.0.clone()).unwrap();
+    assert!(jobs.run_next());
+    a.folder_documents.root.as_mut().unwrap().poll();
+
+    for _ in 0..MAX_OPEN_FOLDERS {
+        a.toggle_documents_folder(branch.clone());
+        a.toggle_documents_folder(branch.clone());
+    }
+    a.toggle_documents_folder(branch.clone());
+    assert_eq!(jobs.waiting(), MAX_OPEN_FOLDERS);
+    assert_eq!(a.folder_documents.root.as_ref().unwrap().folders.len(), 1);
+    assert!(a.set_documents_folder(temp.0.clone()).is_err());
+
+    assert!(jobs.run_next());
+    a.toggle_documents_folder(branch.clone());
+    assert_eq!(jobs.waiting(), MAX_OPEN_FOLDERS);
+    assert!(a.folder_documents.root.as_ref().unwrap().folders.contains_key(&branch));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_picked_link_reports_the_link_without_listing_its_target() {
+    let temp = Scratch::new();
+    let outside = Scratch::new();
+    let link = temp.0.join("Link");
+    std::os::unix::fs::symlink(&outside.0, &link).unwrap();
+    assert!(matches!(read_folder(&link, &link, None), Err(ReadError::LinkedRoot)));
 }

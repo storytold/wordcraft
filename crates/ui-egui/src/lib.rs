@@ -593,6 +593,7 @@ pub struct WordApp {
     /// Active gesture id and whether an edit was applied for it ([`undo_marks`]).
     pub(crate) edits_gesture: Option<(craft::behavior::GestureId, bool)>,
     /// The Equation tab's symbol set.
+    pub(crate) documents_pane_open: bool,
     pub(crate) equation_symbol_set: usize,
     /// The gradient variation memory of Format Shape.
     pub(crate) shape_variation: Option<format_shape::Variation>,

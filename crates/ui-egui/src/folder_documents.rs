@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use craft::host::PickRequest;
@@ -17,34 +19,57 @@ use crate::WordApp;
 use crate::file_dialogs::{AfterPick, DOCUMENTS};
 
 const MAX_ENTRIES_PER_FOLDER: usize = 512;
+const MAX_SCANNED_PER_FOLDER: usize = 20_000;
 const MAX_OPEN_FOLDERS: usize = 64;
 
 #[derive(Default)]
 pub(crate) struct FolderDocuments {
     root: Option<Root>,
-    shown: bool,
+    // Jobs whose replies were discarded still count until their scans finish.
+    pending: Arc<AtomicUsize>,
 }
 
 struct Root {
     path: PathBuf,
     canonical: Option<PathBuf>,
-    folders: BTreeMap<PathBuf, Folder>,
-}
-
-struct Folder {
-    expanded: bool,
-    listing: ListingState,
+    folders: BTreeMap<PathBuf, ListingState>,
 }
 
 enum ListingState {
-    Pending(Receiver<io::Result<Listing>>),
-    Ready(io::Result<Listing>),
+    Pending(Receiver<Result<Listing, ReadError>>),
+    Ready(Result<Listing, ReadError>),
+}
+
+#[derive(Debug)]
+enum ReadError {
+    LinkedRoot,
+    Io(io::Error),
+}
+
+impl From<io::Error> for ReadError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+struct ScanSlot(Arc<AtomicUsize>);
+
+impl Drop for ScanSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct Listing {
     canonical_root: PathBuf,
     entries: Vec<Entry>,
-    truncated: bool,
+    limit: Option<ListingLimit>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ListingLimit {
+    Rows,
+    Scan,
 }
 
 struct Entry {
@@ -58,52 +83,46 @@ enum Action {
     Open(PathBuf),
 }
 
-impl FolderDocuments {
-    pub(crate) fn visible(&self) -> bool {
-        self.shown
-    }
-
-    pub(crate) fn hide(&mut self) {
-        self.shown = false;
-    }
-}
-
 impl Root {
     fn poll(&mut self) {
         for (path, folder) in &mut self.folders {
-            let ListingState::Pending(reply) = &folder.listing else { continue };
+            let ListingState::Pending(reply) = folder else { continue };
             let listing = match reply.try_recv() {
                 Ok(listing) => listing,
                 Err(TryRecvError::Empty) => continue,
-                Err(TryRecvError::Disconnected) => Err(io::ErrorKind::Interrupted.into()),
+                Err(TryRecvError::Disconnected) => Err(io::Error::from(io::ErrorKind::Interrupted).into()),
             };
             if *path == self.path {
                 self.canonical = listing.as_ref().ok().map(|value| value.canonical_root.clone());
             }
-            folder.listing = ListingState::Ready(listing);
+            *folder = ListingState::Ready(listing);
         }
     }
 
     fn draw_folder(&self, ui: &mut Ui, path: &Path, action: &mut Option<Action>) {
-        let Some(folder) = self.folders.get(path).filter(|folder| folder.expanded) else { return };
-        let listing = match &folder.listing {
+        let Some(folder) = self.folders.get(path) else { return };
+        let listing = match folder {
             ListingState::Pending(_) => {
                 Text::new(tl!("Loading folder…")).show(ui);
                 return;
             }
-            ListingState::Ready(Err(error)) => {
+            ListingState::Ready(Err(ReadError::LinkedRoot)) => {
+                Text::new(tl!("This folder is a link. Choose the folder itself.")).show(ui);
+                return;
+            }
+            ListingState::Ready(Err(ReadError::Io(error))) => {
                 Text::new(format!("{} {error}", tl!("Could not read this folder."))).show(ui);
                 return;
             }
             ListingState::Ready(Ok(listing)) => listing,
         };
-        if listing.entries.is_empty() {
+        if listing.entries.is_empty() && listing.limit.is_none() {
             Text::new(tl!("No documents or folders.")).show(ui);
         }
         for entry in &listing.entries {
             ui.push_id(&entry.path, |ui| {
                 if entry.folder {
-                    let expanded = self.folders.get(&entry.path).is_some_and(|folder| folder.expanded);
+                    let expanded = self.folders.contains_key(&entry.path);
                     let glyph = DisclosureGlyph::new(if expanded { 1.0 } else { 0.0 });
                     if Button::new(entry.label.clone()).icon(IconSpec::glyph(&glyph)).expanded(expanded).show(ui).clicked() {
                         *action = Some(Action::Toggle(entry.path.clone()));
@@ -116,9 +135,12 @@ impl Root {
                 }
             });
         }
-        if listing.truncated {
-            Text::new(tl!("This folder has more entries than can be shown.")).show(ui);
-        }
+        let notice = match listing.limit {
+            Some(ListingLimit::Rows) => tl!("This folder has more entries than can be shown."),
+            Some(ListingLimit::Scan) => tl!("Only part of this folder was scanned. There may be more documents or folders."),
+            None => return,
+        };
+        Text::new(notice).show(ui);
     }
 }
 
@@ -141,23 +163,31 @@ impl WordApp {
             self.backstage_state.open_error = Some(error.clone());
             return Err(error);
         }
+        let Some(listing) = self.scan_documents_folder(path.clone(), path.clone(), None) else {
+            let error = tl!("Wait for the current folder scans to finish, then try again.").to_string();
+            self.backstage_state.open_error = Some(error.clone());
+            return Err(error);
+        };
         if !self.has_document() {
             self.run("file.new", json!({}))?;
         }
-        let listing = self.scan_documents_folder(path.clone(), path.clone(), None);
-        self.folder_documents =
-            FolderDocuments { root: Some(Root { canonical: None, folders: BTreeMap::from([(path.clone(), listing)]), path }), shown: true };
+        self.folder_documents.root = Some(Root { canonical: None, folders: BTreeMap::from([(path.clone(), listing)]), path });
+        self.documents_pane_open = true;
         self.ui.backstage = false;
         Ok(json!({"open": true}))
     }
 
-    fn scan_documents_folder(&self, root: PathBuf, path: PathBuf, canonical: Option<PathBuf>) -> Folder {
+    fn scan_documents_folder(&self, root: PathBuf, path: PathBuf, canonical: Option<PathBuf>) -> Option<ListingState> {
+        let pending = &self.folder_documents.pending;
+        pending.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| (count < MAX_OPEN_FOLDERS).then_some(count + 1)).ok()?;
+        let slot = ScanSlot(Arc::clone(pending));
         let (send, receive) = mpsc::channel();
         let wake = self.ctx.clone();
         self.host.jobs().spawn(
             "wordcraft-documents-folder",
             Box::new(move || {
                 let result = read_folder(&root, &path, canonical.as_deref());
+                drop(slot);
                 if send.send(result).is_ok()
                     && let Some(ctx) = wake
                 {
@@ -165,7 +195,7 @@ impl WordApp {
                 }
             }),
         );
-        Folder { expanded: true, listing: ListingState::Pending(receive) }
+        Some(ListingState::Pending(receive))
     }
 
     fn toggle_documents_folder(&mut self, path: PathBuf) {
@@ -173,17 +203,20 @@ impl WordApp {
             return;
         }
         let Some(root) = self.folder_documents.root.as_mut() else { return };
-        if let Some(folder) = root.folders.get_mut(&path) {
-            folder.expanded = !folder.expanded;
+        if root.folders.contains_key(&path) {
+            root.folders.retain(|entry, _| !entry.starts_with(&path));
             return;
         }
         let Some(canonical) = root.canonical.clone() else { return };
         if root.folders.len() >= MAX_OPEN_FOLDERS {
-            self.status(tl!("Choose the folder again to clear the list of expanded folders."));
+            self.status(tl!("Collapse a folder before opening another one."));
             return;
         }
         let base = root.path.clone();
-        let listing = self.scan_documents_folder(base, path.clone(), Some(canonical));
+        let Some(listing) = self.scan_documents_folder(base, path.clone(), Some(canonical)) else {
+            self.status(tl!("Wait for the current folder scans to finish, then try again."));
+            return;
+        };
         if let Some(root) = self.folder_documents.root.as_mut() {
             root.folders.insert(path, listing);
         }
@@ -232,17 +265,21 @@ fn local_absolute(path: &Path) -> bool {
     path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
 }
 
-fn plain_metadata(path: &Path) -> io::Result<Metadata> {
-    let meta = fs::symlink_metadata(path)?;
+fn is_link(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return true;
         }
     }
-    if meta.file_type().is_symlink() {
+    meta.file_type().is_symlink()
+}
+
+fn plain_metadata(path: &Path) -> io::Result<Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    if is_link(&meta) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(meta)
@@ -270,35 +307,56 @@ fn supported_document(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| DOCUMENTS.iter().any(|known| known.eq_ignore_ascii_case(ext)))
 }
 
-fn read_folder(root: &Path, path: &Path, canonical: Option<&Path>) -> io::Result<Listing> {
-    if !local_absolute(root) || !plain_metadata(root)?.is_dir() {
-        return Err(io::ErrorKind::PermissionDenied.into());
+fn read_folder(root: &Path, path: &Path, canonical: Option<&Path>) -> Result<Listing, ReadError> {
+    if !local_absolute(root) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+    }
+    let meta = fs::symlink_metadata(root)?;
+    if is_link(&meta) {
+        return Err(ReadError::LinkedRoot);
+    }
+    if !meta.is_dir() {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
     }
     let canonical_root = match canonical {
         Some(root) => root.to_path_buf(),
         None => root.canonicalize()?,
     };
     if !local_absolute(&canonical_root) || !checked_entry(root, &canonical_root, path)?.is_dir() {
-        return Err(io::ErrorKind::PermissionDenied.into());
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
     }
+    let items = fs::read_dir(path)?.map(|item| item.map(listing_entry));
+    let (entries, limit) = collect_entries(items)?;
+    Ok(Listing { canonical_root, entries, limit })
+}
+
+fn listing_entry(item: fs::DirEntry) -> Option<Entry> {
+    let path = item.path();
+    let meta = plain_metadata(&path).ok()?;
+    let folder = meta.is_dir();
+    if !(folder || meta.is_file() && supported_document(&path)) {
+        return None;
+    }
+    let label = item.file_name().into_string().ok()?;
+    Some(Entry { path, label, folder })
+}
+
+fn collect_entries(mut items: impl Iterator<Item = io::Result<Option<Entry>>>) -> io::Result<(Vec<Entry>, Option<ListingLimit>)> {
     let mut entries = Vec::new();
-    let mut truncated = false;
-    for (index, item) in fs::read_dir(path)?.enumerate() {
-        if index == MAX_ENTRIES_PER_FOLDER {
-            truncated = true;
+    let mut limit = None;
+    for item in items.by_ref().take(MAX_SCANNED_PER_FOLDER) {
+        let Some(entry) = item? else { continue };
+        if entries.len() == MAX_ENTRIES_PER_FOLDER {
+            limit = Some(ListingLimit::Rows);
             break;
         }
-        let item = item?;
-        let path = item.path();
-        let Ok(meta) = plain_metadata(&path) else { continue };
-        if (meta.is_dir() || (meta.is_file() && supported_document(&path)))
-            && let Some(label) = item.file_name().to_str().map(str::to_owned)
-        {
-            entries.push(Entry { path, label, folder: meta.is_dir() });
-        }
+        entries.push(entry);
+    }
+    if limit.is_none() && items.next().is_some() {
+        limit = Some(ListingLimit::Scan);
     }
     entries.sort_unstable_by(|a, b| b.folder.cmp(&a.folder).then_with(|| a.label.cmp(&b.label)));
-    Ok(Listing { canonical_root, entries, truncated })
+    Ok((entries, limit))
 }
 
 #[cfg(test)]

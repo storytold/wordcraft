@@ -118,7 +118,7 @@ fn close(app: &mut WordApp, pane: Pane) {
         }
         None if pane == Pane::Proofing => app.spelling_review = None,
         #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-        None if pane == Pane::Documents => app.folder_documents.hide(),
+        None if pane == Pane::Documents => app.documents_pane_open = false,
         None => app.restrict.open = false,
     }
 }
