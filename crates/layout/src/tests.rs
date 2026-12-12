@@ -22990,7 +22990,7 @@ fn a_right_aligned_widthless_body_frame_fits_its_text() {
     assert!(flowing.top > first.top && flowing.top < implicit.top, "the unpositioned frame stays in the body flow: {flowing:?}");
 }
 
-fn right_aligned_widthless_body_frame(text: &str, first_indent: f32) -> DocLayout {
+fn right_aligned_widthless_body_frame(text: &str, first_indent: f32, spacing: Option<f32>) -> DocLayout {
     use wordcraft_doc::props::TextFrame;
 
     crate::test_fonts();
@@ -23000,6 +23000,7 @@ fn right_aligned_widthless_body_frame(text: &str, first_indent: f32) -> DocLayou
     let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
     p.props.bidi = Some(false);
     p.props.indent_first = Some(first_indent);
+    p.runs[0].props.spacing = spacing;
     p.props.frame = Some(TextFrame {
         h_anchor: "page".into(),
         v_anchor: "page".into(),
@@ -23025,7 +23026,7 @@ fn widthless_body_frame_geometry(l: &DocLayout) -> (&crate::para::ParaLayout, f3
 #[test]
 fn a_widthless_body_frame_keeps_a_positive_first_line_indent_without_wrapping() {
     let text = "alpha beta";
-    let l = right_aligned_widthless_body_frame(text, 36.0);
+    let l = right_aligned_widthless_body_frame(text, 36.0, None);
     let start = l.caret(&Pos::body(0, 0)).unwrap();
     let end = l.caret(&Pos::body(0, text.len())).unwrap();
     let (_, frame_x) = widthless_body_frame_geometry(&l);
@@ -23037,13 +23038,28 @@ fn a_widthless_body_frame_keeps_a_positive_first_line_indent_without_wrapping() 
 
 #[test]
 fn a_widthless_body_frame_fits_the_visual_extent_of_a_mixed_bidi_line() {
-    let l = right_aligned_widthless_body_frame("abc אבג", 0.0);
+    let l = right_aligned_widthless_body_frame("abc אבג", 0.0, None);
     let (para, x) = widthless_body_frame_geometry(&l);
     assert_eq!(para.lines.len(), 1, "both runs fit on the same line");
     let line = &para.lines[0];
     assert!(line.vis.iter().any(crate::para::VisCl::is_rtl));
     assert!(line.visual_end_x() > line.end_x() + 1.0, "the logical end is inside the visual line");
     assert!((x + line.visual_end_x() - 432.0).abs() < 0.5, "the visual right edge reaches the page edge");
+}
+
+#[test]
+fn a_widthless_body_frame_measures_both_ends_of_a_negative_advance() {
+    for (spacing, negative) in [(None, false), (Some(-30.0), true)] {
+        // A single RTL letter in an LTR paragraph takes the visual-cluster measurement path.
+        let l = right_aligned_widthless_body_frame("ש", 0.0, spacing);
+        let (para, x) = widthless_body_frame_geometry(&l);
+        assert_eq!(para.lines.len(), 1);
+        let [cluster] = para.lines[0].vis.as_slice() else { panic!("expected one visual cluster") };
+        assert!(cluster.is_rtl() && cluster.w.abs() > 1.0);
+        assert_eq!(cluster.w < 0.0, negative, "cluster advance with spacing {spacing:?}");
+        let width = l.pages[0].w - x;
+        assert!((width - cluster.w.abs()).abs() < 0.5, "the frame width {width} should span the advance {}", cluster.w);
+    }
 }
 
 /// A page-anchored text frame is not content above the paragraph after it: a paragraph with a

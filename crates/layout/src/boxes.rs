@@ -485,8 +485,9 @@ pub(crate) fn natural_width(pl: &ParaLayout) -> f32 {
                 // A logical end caret can sit inside the visual line when its last run reverses.
                 let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
                 for cluster in &line.vis {
-                    left = left.min(cluster.x);
-                    right = right.max(cluster.x + cluster.w);
+                    let end = cluster.x + cluster.w;
+                    left = left.min(cluster.x.min(end));
+                    right = right.max(cluster.x.max(end));
                 }
                 if let Some((_, _, width)) = line.hyphen {
                     let x = line.hyphen_x(width);
