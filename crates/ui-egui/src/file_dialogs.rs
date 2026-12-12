@@ -24,7 +24,7 @@ const MAX_FONTS_PER_PICK: usize = 2000;
 
 /// Picture suffixes shared by native/web choosers, drop dispatch and copied-file paste.
 pub const PICTURES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "wmf", "emf"];
-const DOCUMENTS: &[&str] =
+pub(crate) const DOCUMENTS: &[&str] =
     &["docx", "docm", "dotx", "dotm", "doc", "dot", "odt", "ott", "fodt", "rtf", "txt", "md", "html", "htm", "mht", "mhtml", "tex", "json", "xml"];
 
 /// The file types Open offers, as (label, extensions; `*` is any file): pictures for Insert/Change
@@ -99,6 +99,8 @@ fn interface_path(path: &str) -> String {
 pub(crate) enum AfterPick {
     /// Open the picked document from the window showing `document` ([`WordApp::open_file`]).
     OpenDocument { document: u64 },
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    DocumentsFolder { fallback: bool },
     /// Insert the picked picture, or replace the pending Change Picture target.
     Picture,
     /// Insert the contents of the picked file at the caret.
@@ -256,6 +258,18 @@ impl WordApp {
         match picked {
             Picked::Cancelled => Some(self.finish_pick(d.after, None)),
             Picked::Unavailable(cause) => {
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                if let AfterPick::DocumentsFolder { fallback } = &d.after {
+                    if !*fallback {
+                        return match self.ask_file(PickRequest::folder("documents").fallback(true), AfterPick::DocumentsFolder { fallback: true }) {
+                            Asked::Done(result) => Some(result),
+                            Asked::Pending | Asked::Busy => None,
+                        };
+                    }
+                    let error = craft::dialogs::ui::UnavailableWords::default().sentence(&cause).to_string();
+                    self.backstage_state.open_error = Some(error.clone());
+                    return Some(Err(error));
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 self.status(craft::dialogs::ui::UnavailableWords::default().sentence(&cause));
                 #[cfg(target_arch = "wasm32")]
@@ -263,6 +277,11 @@ impl WordApp {
                 Some(self.finish_pick(d.after, None))
             }
             Picked::Failed(reason) => {
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                if matches!(&d.after, AfterPick::DocumentsFolder { .. }) {
+                    self.backstage_state.open_error = Some(reason.clone());
+                    return Some(Err(reason));
+                }
                 // A plain Save As has no prompt to carry the reason to and Backstage hides the
                 // status bar, so the Save As page says it too.
                 if matches!(d.after, AfterPick::SaveAs { after: AfterSave::Nothing, .. }) {
@@ -271,6 +290,15 @@ impl WordApp {
                     self.status(reason);
                 }
                 Some(self.finish_pick(d.after, None))
+            }
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            Picked::Paths(mut paths) if matches!(&d.after, AfterPick::DocumentsFolder { .. }) => {
+                if paths.len() != 1 {
+                    let error = tl!("Choose one folder.").to_string();
+                    self.backstage_state.open_error = Some(error.clone());
+                    return Some(Err(error));
+                }
+                Some(self.set_documents_folder(paths.remove(0)))
             }
             Picked::Paths(paths) => {
                 let paths = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -415,6 +443,8 @@ impl WordApp {
     /// Do what the dialog was for with the picked path (`None`: the user cancelled).
     pub(crate) fn finish_pick(&mut self, after: AfterPick, picked: Option<String>) -> Result<Value, String> {
         match after {
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            AfterPick::DocumentsFolder { .. } => Ok(json!({"cancelled": true})),
             AfterPick::OpenDocument { document } => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 let r = self.open_file(&path, Some(document));

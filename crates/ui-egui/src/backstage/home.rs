@@ -105,6 +105,10 @@ pub(super) fn open(ui: &mut Ui, app: &mut WordApp) {
     if clicked(&Button::new(label("Browse…")).id_salt("open-browse").show(ui)) {
         let _ = app.run("ui.openFileDialog", json!({}));
     }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    if clicked(&Button::new(label("Open Folder…")).id_salt("open-folder").show(ui)) {
+        app.pick_documents_folder();
+    }
     // Linux and the BSDs (#576): the system dialog needs a file chooser portal or zenity; when it
     // doesn't show up, WordCraft's own browser is always one click away.
     #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]

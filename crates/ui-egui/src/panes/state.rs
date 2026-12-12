@@ -49,6 +49,8 @@ pub fn open(app: &WordApp) -> Vec<Pane> {
     let mut open = [
         (Pane::SmartArtText, smart_art),
         (Pane::Navigation, v.nav_pane),
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        (Pane::Documents, app.folder_documents.visible()),
         (Pane::Clipboard, v.clipboard_pane),
         (Pane::Styles, v.styles_pane),
         (Pane::StyleInspector, v.style_inspector),

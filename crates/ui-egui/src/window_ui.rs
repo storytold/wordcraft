@@ -173,6 +173,8 @@ impl WordApp {
             pass_roots: _,
             capture_token: _,
             file_panel_queue: _,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                folder_documents: _,
             fallback_chooser: _,
             // The current command's origin, set and cleared around it.
             ime_origin: _,
