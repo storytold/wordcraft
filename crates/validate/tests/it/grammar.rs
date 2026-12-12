@@ -323,6 +323,26 @@ fn grammar_process_content_unreadable_selector_withholds_absence() {
 }
 
 #[test]
+fn grammar_process_content_understood_namespace_is_not_unwrapped() {
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:m="{M_NS}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><m:oMath><m:f mc:Ignorable="m" mc:ProcessContent="m:num"><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath></w:p></w:body></w:document>"#
+        ),
+    );
+    // ECMA-376 Part 3 section 9.2: an element is marked unwrapped only
+    // if its namespace is NOT in the application configuration. The m
+    // vocabulary is modelled (understood) by this consumer, so m:num is
+    // never unwrapped even though mc:Ignorable and mc:ProcessContent
+    // name it: it stays an ordinary child of m:f and its m:r is not
+    // promoted to the fraction.
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(grammar_findings(&report).is_empty(), "{:?}", report.findings);
+}
+
+#[test]
 fn grammar_child_not_allowed_fires_as_warning_with_bare_groups_veto_fallback_and_ordinals() {
     // Disallowed w:sectPr inside w:hdr (bare-group type CT_HdrFtr), allowed in w:body.
     let mut d = Doc::minimal();

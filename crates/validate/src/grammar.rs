@@ -1209,21 +1209,25 @@ impl GrammarWalk {
                 _ => {}
             }
         }
-        // Whether this element is a compatibility wrapper: its qualified
-        // name matches a process-content name pair declared by the
-        // in-scope mc:ProcessContent (ECMA-376 Part 3 section 7.3: a pair
-        // whose local part is "*" matches every local name in its
-        // namespace) and its namespace is named by mc:Ignorable, so a
-        // consumer that does not understand it unwraps it and its
-        // children take the nearest non-wrapper ancestor as their
-        // effective parent. A named element whose namespace is not
-        // ignorable (or whose MCE state is unresolved) cannot be resolved
-        // to an effective parent.
+        // Whether this element is a compatibility wrapper, per the
+        // ECMA-376 Part 3 section 9.2 marking rule: it matches a
+        // process-content name pair declared by the in-scope
+        // mc:ProcessContent (section 7.3: a pair whose local part is
+        // "*" matches every local name in its namespace), its namespace
+        // is named by mc:Ignorable, and its namespace is NOT understood
+        // by this consumer (the modelled vocabularies; an element in an
+        // understood namespace is never marked, whatever the attributes
+        // say). A consumer that does not understand a wrapper unwraps
+        // it: its children take the nearest non-wrapper ancestor as
+        // their effective parent. A named element whose namespace is
+        // not ignorable (or whose MCE state is unresolved) cannot be
+        // resolved to an effective parent.
         let ns_uri = ev.ns.map(|b| String::from_utf8_lossy(b).into_owned());
         let exact = ns_uri.as_ref().is_some_and(|ns| process.iter().any(|(pns, pl)| pns == ns && (pl == ev.local || pl == "*")));
         let local_match = process.iter().any(|(_, pl)| pl == ev.local || pl == "*");
         let ignorable_elem = ns_uri.as_ref().is_some_and(|ns| ignorable.contains(ns));
-        let wrapper = exact && ignorable_elem;
+        let understood = prefix_for(ev.ns).is_some();
+        let wrapper = exact && ignorable_elem && !understood;
         // Uncertainty retained independently of successful matches: an
         // element that a lost mc:ProcessContent selector could have
         // named — the local name of a token whose prefix did not
@@ -1235,7 +1239,6 @@ impl GrammarWalk {
         // namespaces (the modelled vocabularies) are exempt: a lost
         // selector naming them could never unwrap them (ECMA-376
         // Part 3 section 9.2, unwrapping condition 2).
-        let understood = prefix_for(ev.ns).is_some();
         let lost_token_candidate = !understood && ignorable_elem && process_unresolved_locals.iter().any(|l| l == ev.local);
         let lost_value_candidate = !understood && process_lost && (ignorable_elem || ignorable_partial);
         let unresolved_candidate =
@@ -1267,17 +1270,25 @@ impl GrammarWalk {
                         ));
                     }
                 }
-                if pg.observe(&child) && !self.cap_noted {
-                    self.cap_noted = true;
-                    acc.note_grammar(format!(
-                        "{part} has an element with more than {UNKNOWN_CAP} distinct unmodelled child names; further unmodelled names were not tracked for grammar"
-                    ));
-                }
-                if let Some(prefix) = prefix_for(ev.ns)
-                    && let Some(display) = prefixed_name(ev.ns, ev.local)
-                    && ((self.scope.allows(prefix) && is_modelled(&display)) || pg.is_known_child(&display))
-                {
-                    judge_child(pg, &display, part, || render_path_with_parent(ancestors, parent_segment, segment), acc);
+                // An unwrapped element is replaced by its content
+                // (ECMA-376 Part 3 section 9.4): it does not itself
+                // appear as a child of the effective parent, so it is
+                // neither observed nor judged there. Its children are
+                // observed and judged against the same effective
+                // parent when they are entered.
+                if !wrapper {
+                    if pg.observe(&child) && !self.cap_noted {
+                        self.cap_noted = true;
+                        acc.note_grammar(format!(
+                            "{part} has an element with more than {UNKNOWN_CAP} distinct unmodelled child names; further unmodelled names were not tracked for grammar"
+                        ));
+                    }
+                    if let Some(prefix) = prefix_for(ev.ns)
+                        && let Some(display) = prefixed_name(ev.ns, ev.local)
+                        && ((self.scope.allows(prefix) && is_modelled(&display)) || pg.is_known_child(&display))
+                    {
+                        judge_child(pg, &display, part, || render_path_with_parent(ancestors, parent_segment, segment), acc);
+                    }
                 }
             }
         }
