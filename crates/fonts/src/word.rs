@@ -60,7 +60,6 @@ pub(crate) const SYMBOL: &[&str] = &["Apple Symbols", "Segoe UI Symbol", "DejaVu
 const KNOWN_SERIFS: &[&str] = &[
     "cambria",
     "cambria math",
-    "georgia",
     "garamond",
     "constantia",
     "baskerville old face",
@@ -179,6 +178,7 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
         "times new roman" | "times" => (TIMES, true),
         "courier new" | "courier" | "consolas" | "lucida console" | "cascadia code" | "cascadia mono" => (MONO, true),
         "symbol" | "wingdings" | "wingdings 2" | "wingdings 3" | "segoe ui symbol" | "webdings" => (SYMBOL, true),
+        "georgia" => (SERIF, false),
         // Serif faces with no open clone of their own: the generic serif list, as for any font.
         _ if KNOWN_SERIFS.contains(&f.as_str()) => (SERIF, false),
         _ if is_mono_name(family) => (MONO, false),
@@ -282,6 +282,30 @@ pub fn symbol_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
     (resolved.substituted || one_em(line_metrics(&resolved.face), resolved.face.upem)).then_some(m)
 }
 
+/// The (ascent, descent) in em of a line in `family` when it isn't installed and a metric twin
+/// with a different hhea line draws it ([`TWIN_LINES`]). The entry of a fallback list that chose
+/// the face counts, not only the first.
+pub fn twin_line(family: &str, resolved: &Resolved) -> Option<(f64, f64)> {
+    twin_line_em(family, &resolved.face.legacy_family, resolved.substituted)
+}
+
+/// Gelasio has Georgia's advance widths, but its hhea line is 1900 / -700 per 2048 where
+/// Georgia's is 1878 / -449. WordCraft takes single line spacing from hhea, so a Georgia line
+/// drawn in Gelasio keeps Georgia's line. (requested, drawn, line in em).
+const TWIN_LINES: &[(&str, &str, (f64, f64))] =
+    &[("Georgia", "Gelasio", (1878.0 / 2048.0, 449.0 / 2048.0)), ("Gelasio", "Georgia", (1900.0 / 2048.0, 700.0 / 2048.0))];
+
+fn twin_line_em(requested: &str, drawn: &str, substituted: bool) -> Option<(f64, f64)> {
+    if !substituted {
+        return None;
+    }
+    let drawn = drawn.trim();
+    requested
+        .split(';')
+        .map(|f| charset_base_family(f.trim()))
+        .find_map(|f| TWIN_LINES.iter().find(|(r, d, _)| f.eq_ignore_ascii_case(r) && drawn.eq_ignore_ascii_case(d)).map(|t| t.2))
+}
+
 /// Is a line's (ascent, descent) one `upem` em tall?
 fn one_em((ascent, descent): (f64, f64), upem: f64) -> bool {
     upem > 0.0 && ((ascent + descent) / upem - 1.0).abs() < 0.005
@@ -307,7 +331,7 @@ pub fn charset_base_family(family: &str) -> &str {
 /// its name only suggests one ("… Mono", "… Serif").
 pub fn has_own_substitutes(family: &str) -> bool {
     let base = charset_base_family(family);
-    has_named_substitutes(base) || KNOWN_SERIFS.contains(&base.to_ascii_lowercase().as_str())
+    has_named_substitutes(base) || KNOWN_SERIFS.contains(&base.to_ascii_lowercase().as_str()) || metric_twins(base).next().is_some()
 }
 
 /// Whether `family` has substitutes of its own ([`has_own_substitutes`]) and one of them is
@@ -318,19 +342,20 @@ pub fn has_installed_substitute(family: &str) -> bool {
 }
 
 /// Fonts made to measure alike (the same advance widths and line height), so text drawn in one
-/// wraps and paginates as in the others: Carlito for Calibri, Caladea for Cambria, Liberation and
-/// Croscore fonts for Arial, Times New Roman and Courier New, the Palatino look-alikes for Palatino
-/// Linotype and Book Antiqua, and Arial and Helvetica (drawn to Helvetica's widths) for one
-/// another. The one list of them: a missing font is drawn in its first installed twin
-/// ([`substitute`]), and text drawn in a twin doesn't change the layout ([`metric_compatible`]).
-/// Not macOS Times or Courier: their advance widths differ from Times New Roman's and Courier
-/// New's.
+/// wraps and paginates as in the others: Carlito for Calibri, Caladea for Cambria, Gelasio for
+/// Georgia (its line taken from Georgia, [`twin_line`]), Liberation and Croscore fonts for Arial,
+/// Times New Roman and Courier New, the Palatino look-alikes for Palatino Linotype and Book
+/// Antiqua, and Arial and Helvetica (drawn to Helvetica's widths) for one another. The one list of
+/// them: a missing font is drawn in its first installed twin ([`substitute`]), and text drawn in a
+/// twin doesn't change the layout ([`metric_compatible`]). Not macOS Times or Courier: their
+/// advance widths differ from Times New Roman's and Courier New's.
 const METRIC_TWINS: &[&[&str]] = &[
     &["Arial", "Liberation Sans", "Helvetica", "Arimo"],
     &["Times New Roman", "Liberation Serif", "Tinos"],
     &["Courier New", "Liberation Mono", "Cousine"],
     &["Calibri", "Carlito"],
     &["Cambria", "Caladea"],
+    &["Georgia", "Gelasio"],
     &["Palatino Linotype", "Palatino", "Book Antiqua", "TeX Gyre Pagella", "P052", "URW Palladio L", "Palladio"],
 ];
 
@@ -930,15 +955,53 @@ mod tests {
     }
 
     #[test]
+    fn georgia_drawn_in_gelasio_keeps_georgias_line() {
+        let georgia = Some((1878.0 / 2048.0, 449.0 / 2048.0));
+        let gelasio = Some((1900.0 / 2048.0, 700.0 / 2048.0));
+        assert_eq!(twin_line_em("Georgia", "Gelasio", true), georgia);
+        assert_eq!(twin_line_em(" georgia ", "Gelasio", true), georgia);
+        assert_eq!(twin_line_em("Missing Face;Georgia", "Gelasio", true), georgia);
+        assert_eq!(twin_line_em("Missing Face;Arial", "Gelasio", true), None);
+        // The other way round, Gelasio drawn in Georgia keeps Gelasio's line.
+        assert_eq!(twin_line_em("Gelasio", "Georgia", true), gelasio);
+        assert_eq!(twin_line_em("Georgia", "Caladea", true), None);
+        assert_eq!(twin_line_em("Georgia", "Gelasio", false), None);
+    }
+
+    #[test]
     fn metric_compatible_substitutes_are_known() {
         assert!(metric_compatible("Calibri", "Carlito"));
         assert!(metric_compatible(" arial ", "Liberation Sans"));
         assert!(metric_compatible("Arial CE", "Helvetica"));
         assert!(metric_compatible("Book Antiqua", "TeX Gyre Pagella"));
+        assert!(metric_compatible("Georgia", "Gelasio"));
+        assert!(!metric_compatible("Georgia", "Caladea"));
         assert!(!metric_compatible("Calibri", "Helvetica Neue"));
         assert!(!metric_compatible("Open Sans", "Carlito"));
         assert!(!metric_compatible("Times New Roman", "Times"));
         assert_eq!(metric_twins("arial").collect::<Vec<_>>(), ["Liberation Sans", "Helvetica", "Arimo"]);
+    }
+
+    #[test]
+    fn georgia_drawn_in_gelasio_is_metric_compatible() {
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.set_system_fallback(false);
+        assert!(!db.has_family("Georgia"));
+        assert!(!db.has_family("Gelasio"));
+
+        assert_eq!(substitutes("Georgia").first(), Some(&"Caladea"));
+        let without_twin = resolve_with_db(&db, "Georgia", false, false);
+        assert!(without_twin.substituted);
+        assert!(substitutes("Georgia").contains(&without_twin.face.family.as_str()), "Georgia → {}", without_twin.face.family);
+        assert!(!metric_compatible("Georgia", &without_twin.face.family), "Georgia → {}", without_twin.face.family);
+        assert_eq!(substitutes("Georgia"), SERIF);
+
+        let source = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf").to_vec();
+        assert_eq!(db.add_document_fonts(vec![(source, "Gelasio".to_owned())]), 1);
+        let with_twin = resolve_with_db(&db, "Georgia", false, false);
+        assert!(with_twin.substituted);
+        assert_eq!(with_twin.face.family, "Gelasio");
+        assert!(metric_compatible("Georgia", &with_twin.face.family));
     }
 
     #[test]
@@ -985,7 +1048,7 @@ mod tests {
             assert!(pos("Palatino") < pos("Caladea") && pos("TeX Gyre Pagella") < pos("Times New Roman"), "{name}");
         }
         // Other serif families are unchanged.
-        assert_eq!(substitutes("Georgia").first(), Some(&"Caladea"));
+        assert_eq!(substitutes("Garamond").first(), Some(&"Caladea"));
         // Charset aliases are the font itself, so they substitute like it.
         assert_eq!(charset_base_family("Times New Roman Cyr"), "Times New Roman");
         assert_eq!(charset_base_family("Arial CYR"), "Arial");

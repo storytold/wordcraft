@@ -348,6 +348,38 @@ fn metric_twins_are_listed_but_flagged_compatible() {
 }
 
 #[test]
+fn georgia_uses_gelasio_when_available_and_serif_fallback_without_it() {
+    let db = wordcraft_fonts::FontDb::global();
+    if db.has_family("Georgia") {
+        return; // Installed here: Georgia itself is drawn.
+    }
+
+    let report = || {
+        let mut s = Session::new(doc_of(vec![para_in("Text", "Georgia")]));
+        let out = s.run("font.missing", &json!({})).unwrap();
+        out["missing"].as_array().unwrap().iter().find(|m| m["font"] == "Georgia").expect("Georgia listed").clone()
+    };
+    let shown_as = |m: &serde_json::Value| m["shownAs"].as_array().unwrap().iter().filter_map(|f| f.as_str().map(str::to_owned)).collect::<Vec<_>>();
+
+    let had_gelasio = db.has_family("Gelasio");
+    if !had_gelasio {
+        let without = report();
+        assert_eq!(without["metricCompatible"], false, "{without}");
+        assert!(!shown_as(&without).iter().any(|f| f == "Gelasio"), "{without}");
+        let drawn = shown_as(&without);
+        assert!(!drawn.is_empty(), "{without}");
+        // Georgia takes the serif chain, not a sans substitute, when Gelasio can't draw it.
+        assert!(drawn.iter().any(|f| f.contains("Serif") || f == "Caladea" || f == "Times" || f == "Tinos" || f == "Liberation Serif"), "{without}");
+    }
+
+    let source = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
+    db.add_document_fonts(vec![(source, "Gelasio".to_owned())]);
+    let with = report();
+    assert_eq!(with["metricCompatible"], true, "{with}");
+    assert!(shown_as(&with).iter().any(|f| f == "Gelasio"), "{with}");
+}
+
+#[test]
 fn a_missing_roman_font_drawn_in_cambria_is_reported() {
     // Word draws a missing font the font table classes as roman in Cambria (#1613): installed or
     // not, Cambria isn't the font the document asks for.
