@@ -1,0 +1,1 @@
+- 2026-12-11 · New document windows wrap to the left or top when the native frame would cross that monitor edge (#8943).
