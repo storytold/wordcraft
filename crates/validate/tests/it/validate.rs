@@ -2025,6 +2025,49 @@ fn num_dangling_conflicted_singletons_are_unknown_in_both_orders() {
     }
 }
 
+/// No-root fallback on an INCOMPLETE manifest: [Content_Types].xml omits
+/// its closing </Types>, and the only numbering candidate is selected by
+/// a Default for its extension. of() withholds Defaults on an incomplete
+/// manifest, and could_be must not consult them either: the unknown is
+/// unexamined discovery ("source discovery was not fully examined"), not
+/// a conflicting declaration that does not exist.
+#[test]
+fn num_dangling_incomplete_manifest_default_is_unexamined_not_conflicted() {
+    let mut d = Doc::minimal();
+    d.set("_rels/.rels", rels_xml(""));
+    let mut types = content_types_xml(&[("abc", CT_NUMBERING)], &[("/word/styles.xml", CT_STYLES)]);
+    let full = types.len();
+    types.truncate(full - "</Types>".len());
+    d.set("[Content_Types].xml", types);
+    d.set(
+        "word/a.abc",
+        format!(
+            r#"<?xml version="1.0"?><w:numbering xmlns:w="{W_NS}"><w:abstractNum w:abstractNumId="0"/><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+        ),
+    );
+    d.set(
+        "word/styles.xml",
+        format!(
+            r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:styleId="ListPara"><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style></w:styles>"#
+        ),
+    );
+    let report = validate(&d);
+    assert!(!has(&report, "NUM-DANGLING"), "{:?}", report.findings);
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n.contains("unknown numbering selection") && n.contains("source discovery was not fully examined")),
+        "notes: {:?}",
+        report.coverage_notes
+    );
+    assert!(
+        !report.coverage_notes.iter().any(|n| n.contains("conflicting content-type declaration")),
+        "notes: {:?}",
+        report.coverage_notes
+    );
+}
+
 /// A conflicted Override pair for docProps/custom.xml establishes no
 /// selection: the duplicate-name check is withheld (with the unknown
 /// note) in both declaration orders, instead of running whenever the

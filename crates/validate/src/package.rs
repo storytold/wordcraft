@@ -137,7 +137,7 @@ impl ContentTypes {
     pub fn could_be(&self, part: &str, ct: &str) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.default_values*1,field.override_values*1";
+            collections: "field.default_values*1,field.incomplete*1,field.override_values*1";
             scope: "declared content type candidates for one package part";
             loss: "unexamined content-type declarations";
             fallback: "withhold absence conclusions that require an established effective type";
@@ -147,6 +147,13 @@ impl ContentTypes {
         let part = part.trim_start_matches('/').to_ascii_lowercase();
         if let Some(values) = self.override_values.get(&part) {
             return values.iter().any(|v| v == ct);
+        }
+        // An unexamined Override can supersede any recorded Default, so on
+        // an incomplete manifest a Default makes nothing possible either
+        // (mirroring `of`): the unknown is unexamined discovery, not a
+        // conflict among declarations that were never fully read.
+        if self.incomplete {
+            return false;
         }
         let Some(ext) = part.rsplit_once('.').map(|(_, e)| e) else { return false };
         self.default_values.get(ext).is_some_and(|values| values.iter().any(|v| v == ct))
