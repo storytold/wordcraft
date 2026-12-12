@@ -610,7 +610,7 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
         count=1,
         flags=re.S,
     ))
-    mutations['undeclared grammar emitter helper']=('grammar.rs', lambda s: s+'\nfn invented_grammar_emit(acc: &mut Acc) { acc.add_grammar("GRAMMAR-ORDER", None, String::new()); }\n')
+    mutations['undeclared grammar emitter helper']=('grammar.rs', lambda s: s+'\nfn invented_grammar_emit(acc: &mut Acc) { acc.add_grammar(&crate::grades::GRAMMAR_ORDER, None, String::new()); }\n')
     mutations['undeclared proven emitter helper']=('lib.rs', lambda s: s+'\nfn invented_proven_emit(acc: &mut Acc) { acc.add_proven("REL-TYPED", None, String::new()); }\n')
     return mutations
 

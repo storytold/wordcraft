@@ -360,6 +360,13 @@ pub(crate) const GRAMMAR_ORDER: RuleSpec = RuleSpec { id: "GRAMMAR-ORDER", sever
 /// parts whenever `w:val` is present. Ships at Warning severity.
 pub(crate) const GRAMMAR_NUMFMT_VALUE: RuleSpec =
     RuleSpec { id: "GRAMMAR-NUMFMT-VALUE", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// The closed set of grammar rule specs [`Acc::add_grammar`] may emit, each
+/// mapped to its sealed [`RuleSpec`]. A spec outside this set is
+/// unregistered for the grammar channel: a hard error in debug/test builds
+/// (via `debug_assert!`) and a non-emission in production, so a mistyped or
+/// foreign rule ID can never reach a report through the grammar emitter.
+pub(crate) const GRAMMAR_SPECS: &[&RuleSpec] =
+    &[&GRAMMAR_REQUIRED_CHILD, &GRAMMAR_CHILD_NOT_ALLOWED, &GRAMMAR_CHILD_TOO_MANY, &GRAMMAR_ORDER, &GRAMMAR_NUMFMT_VALUE];
 /// `MATH-PLACEMENT`: math elements where Word refuses them (MS-OI29500 Part 1 §22.1.2.77/78).
 pub(crate) const MATH_PLACEMENT: RuleSpec = RuleSpec { id: "MATH-PLACEMENT", severity: Severity::Error, evidence: Evidence::MsDocumented };
 /// `COMMENT-RANGE-COUNT`: more than 32,767 comment ranges in the document (MS-OI29500 Part 1
@@ -1071,8 +1078,11 @@ impl Acc {
     /// Record a grammar finding without ever altering the document's verdict:
     /// severity is always [`Severity::Warning`], and reaching the per-rule
     /// finding cap stops recording further findings with an informational note
-    /// instead of setting `Incomplete`.
-    pub(crate) fn add_grammar(&mut self, rule: &'static str, part: Option<String>, message: String) {
+    /// instead of setting `Incomplete`. Only the sealed specs in
+    /// [`GRAMMAR_SPECS`] may emit through here (the same sealing idiom as
+    /// [`Acc::add`]/[`Acc::add_proven`]): an unregistered spec is a hard
+    /// error in debug/test builds and cannot emit in production.
+    pub(crate) fn add_grammar(&mut self, spec: &'static RuleSpec, part: Option<String>, message: String) {
         observation_contract! {
             rules: "-";
             collections: "field.findings*1,field.rule_counts*1";
@@ -1082,8 +1092,14 @@ impl Acc {
             package_loss: "independent";
         }
 
-        let spec = RULES.iter().copied().find(|spec| spec.id() == rule);
-        let evidence = spec.map_or(Evidence::Inferred, |spec| spec.evidence());
+        let registered = GRAMMAR_SPECS
+            .iter()
+            .any(|sealed| sealed.id() == spec.id() && sealed.severity() == spec.severity() && sealed.evidence() == spec.evidence());
+        debug_assert!(registered, "add_grammar called with an unregistered rule spec: {}", spec.id());
+        if !registered {
+            return;
+        }
+        let rule = spec.id();
         let cap = self.limits.findings_per_rule;
         let count = self.rule_counts.entry(rule).or_insert(0);
         if *count >= cap {
@@ -1094,12 +1110,9 @@ impl Acc {
             return;
         }
         *count += 1;
-        self.findings.push(Finding { rule, severity: Severity::Warning, evidence, part, message });
-        if let Some(spec) = spec {
-            let _ = spec;
-            #[cfg(test)]
-            crate::evidence_audit_tests::record_default_shape(spec);
-        }
+        self.findings.push(Finding { rule, severity: Severity::Warning, evidence: spec.evidence(), part, message });
+        #[cfg(test)]
+        crate::evidence_audit_tests::record_default_shape(spec);
     }
 
     /// Record an informational grammar coverage note in an isolated buffer so
@@ -1217,6 +1230,39 @@ impl Acc {
 mod tests {
     use super::*;
     use crate::{Acc, classify_doctype_entry, package, resolve_doctype_cell, scan};
+
+    #[test]
+    fn add_grammar_emits_each_of_the_five_sealed_grammar_specs() {
+        assert_eq!(GRAMMAR_SPECS.len(), 5);
+        for spec in GRAMMAR_SPECS {
+            let mut acc = Acc::default();
+            acc.add_grammar(spec, None, "probe".to_string());
+            let report = acc.finish();
+            assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+            assert_eq!(report.findings[0].rule, spec.id());
+            assert_eq!(report.findings[0].severity, Severity::Warning);
+            assert_eq!(report.findings[0].evidence, spec.evidence());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "unregistered rule spec")]
+    fn add_grammar_rejects_a_mistyped_grammar_id() {
+        // The review's probe: a typo'd ID (GRAMMAR-ORDRE) must be rejected,
+        // not emitted as an Inferred finding with no registered shape.
+        const TYPO: RuleSpec = RuleSpec { id: concat!("GRAMMAR-", "ORDRE"), severity: Severity::Warning, evidence: Evidence::Inferred };
+        let mut acc = Acc::default();
+        acc.add_grammar(&TYPO, None, "probe".to_string());
+    }
+
+    #[test]
+    #[should_panic(expected = "unregistered rule spec")]
+    fn add_grammar_rejects_a_registered_non_grammar_spec() {
+        // Even a spec sealed in RULES cannot spend another rule's count
+        // through the grammar channel.
+        let mut acc = Acc::default();
+        acc.add_grammar(&NUM_DANGLING, None, "probe".to_string());
+    }
 
     fn doctype_roles() -> impl Iterator<Item = DoctypeRole> {
         use DoctypeRole::*;
