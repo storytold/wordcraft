@@ -258,8 +258,19 @@ impl InlineObject {
             _ => None,
         }
     }
-    /// Resize a drawing (a group's members scale with it; a canvas's keep their size and place).
+    /// Resize a drawing (a group's members scale with it; a canvas's keep their size and place). A
+    /// side whose size changes loses a share of the page or a margin it had (`Float::rel_w`,
+    /// `Float::rel_h`), which would otherwise size it instead.
     pub fn set_size(&mut self, nw: f32, nh: f32) {
+        let old = self.frame().map(|(w, h, _)| (w, h));
+        if let (Some((ow, oh)), Some(f)) = (old, self.float_mut()) {
+            if ow != nw {
+                f.rel_w = None;
+            }
+            if oh != nh {
+                f.rel_h = None;
+            }
+        }
         if let InlineObject::Image { w, h, .. }
         | InlineObject::Graphic { w, h, .. }
         | InlineObject::Shape { w, h, .. }
@@ -291,25 +302,47 @@ impl InlineObject {
             _ => None,
         }
     }
-    /// The text box stories this object shows: a text box's, or its group members'.
+    /// The text box stories this object shows: a text box's, or its group members' (nested groups
+    /// included, in member order).
     pub fn text_boxes(&self) -> Vec<u32> {
         match self {
             InlineObject::Shape { story: Some(id), .. } => vec![*id],
-            InlineObject::Group { children, .. } => children.iter().filter_map(|c| c.obj.text_box()).collect(),
+            InlineObject::Group { children, .. } => {
+                let mut out = Vec::new();
+                let mut todo: Vec<&InlineObject> = children.iter().rev().map(|c| &c.obj).collect();
+                while let Some(obj) = todo.pop() {
+                    match obj {
+                        InlineObject::Shape { story: Some(id), .. } => out.push(*id),
+                        InlineObject::Group { children, .. } => {
+                            todo.extend(children.iter().rev().map(|c| &c.obj));
+                        }
+                        _ => {}
+                    }
+                }
+                out
+            }
             _ => Vec::new(),
         }
     }
-    /// The text box story slots of this object and its group members, to repoint.
+    /// The text box story slots of this object and its group members (nested groups included, in
+    /// member order), to repoint.
     pub fn text_box_slots(&mut self) -> Vec<&mut Option<u32>> {
         match self {
             InlineObject::Shape { story, .. } => vec![story],
-            InlineObject::Group { children, .. } => children
-                .iter_mut()
-                .filter_map(|c| match &mut c.obj {
-                    InlineObject::Shape { story, .. } => Some(story),
-                    _ => None,
-                })
-                .collect(),
+            InlineObject::Group { children, .. } => {
+                let mut out = Vec::new();
+                let mut todo: Vec<&mut InlineObject> = children.iter_mut().rev().map(|c| &mut c.obj).collect();
+                while let Some(obj) = todo.pop() {
+                    match obj {
+                        InlineObject::Shape { story, .. } => out.push(story),
+                        InlineObject::Group { children, .. } => {
+                            todo.extend(children.iter_mut().rev().map(|c| &mut c.obj));
+                        }
+                        _ => {}
+                    }
+                }
+                out
+            }
             _ => Vec::new(),
         }
     }
@@ -330,7 +363,12 @@ impl InlineObject {
             .enumerate()
             .filter_map(|(i, c)| {
                 let (cw, chh, _) = c.obj.frame()?;
-                let r = [x + fin(c.x) * sx, y + fin(c.y) * sy, (fin(cw) * sx).clamp(0.0, 4000.0), (fin(chh) * sy).clamp(0.0, 4000.0)];
+                let r = [
+                    x + fin(c.x) * sx,
+                    y + fin(c.y) * sy,
+                    (fin(cw) * sx).clamp(0.0, super::MAX_SHARE_LEN),
+                    (fin(chh) * sy).clamp(0.0, super::MAX_SHARE_LEN),
+                ];
                 (!matches!(c.obj, InlineObject::Group { .. })).then_some((i, r))
             })
             .collect()

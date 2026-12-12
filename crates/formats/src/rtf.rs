@@ -2,9 +2,11 @@
 
 use wordcraft_doc::Document;
 
+use crate::{from_shared, to_shared};
+
 pub fn import(bytes: &[u8]) -> Result<Document, String> {
     let shared = craft_rtf::doc::import(bytes)?;
-    wordcraft_docx::from_shared_model(shared).map_err(|e| e.to_string())
+    from_shared(shared)
 }
 
 pub fn parse(bytes: &[u8]) -> Result<crate::model::Flow, String> {
@@ -12,9 +14,6 @@ pub fn parse(bytes: &[u8]) -> Result<crate::model::Flow, String> {
     Ok(craft_flow::from_doc(&shared))
 }
 
-pub fn export(doc: &Document) -> String {
-    let Ok(shared) = wordcraft_docx::to_shared_model(doc) else {
-        return String::new();
-    };
-    craft_rtf::doc::export(&shared)
+pub fn export(doc: &Document) -> Result<String, String> {
+    Ok(craft_rtf::doc::export(&to_shared(doc)?))
 }

@@ -607,7 +607,7 @@ fn outputs_first_pass_shows_stored_page_references() {
         &d,
         &mut LayoutCache::new(),
         &output,
-        (&std::collections::HashMap::new(), None),
+        (&std::collections::HashMap::new(), None, &Default::default()),
         &totals,
         true,
         (&crate::floats::EarlyFloats::new(), true),
@@ -875,6 +875,70 @@ fn a_roman_page_number_in_the_footer_stays_roman_with_the_page_count_in_the_body
 }
 
 #[test]
+fn a_multiple_spaced_lines_leading_may_run_past_a_footer_above_the_margin() {
+    // A footer reaching above the bottom margin: Word lets the leading of the page's last
+    // 1.5-spaced line run past its top as into the margin, only the text has to fit, whatever the
+    // footer holds. Word for Mac and Windows, a 1.5-spaced 12pt line pushed down by half a point:
+    // it stays while its text ends above the footer (up to 0.4pt above), with a one-line
+    // page-number footer above the margin by 6.6pt and by 28pt, with a four-line footer, and with
+    // an empty exact-height 120pt paragraph. Also when the footer is the first page's own (a title
+    // page footer, the other pages' footer short): the first page's footer counts there.
+    use wordcraft_doc::props::LineSpacing;
+    // (footer lines, their text, the title page's own footer, footer distance from the page bottom)
+    let cases: [(usize, &str, bool, Option<f32>); 4] =
+        [(1, "", false, None), (1, "", true, None), (1, "7", false, Some(72.0)), (4, "Footer line", false, None)];
+    for (lines, text, first, from_bottom) in cases {
+        let mut past_footer = 0;
+        for shift in (0..28).step_by(2) {
+            let mut d = Document::from_text(&"Several words wrap onto many lines of a long paragraph. ".repeat(60));
+            if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(0).map(Arc::make_mut) {
+                p.props.line_spacing = Some(LineSpacing::Multiple(1.5));
+                p.props.space_before = Some(shift as f32);
+                p.props.widow_control = Some(false);
+            }
+            let foot_paras = (0..lines)
+                .map(|_| {
+                    let mut f = Paragraph::with_text(text, Default::default());
+                    if text.is_empty() {
+                        f.props.line_spacing = Some(LineSpacing::Exactly(120.0));
+                    }
+                    para_block(f)
+                })
+                .collect();
+            let id = d.add_part(PartKind::Footer, foot_paras);
+            if let Some(f) = from_bottom {
+                d.last_section.footer = f;
+            }
+            if first {
+                d.last_section.title_page = true;
+                d.last_section.footers.first = Some(id);
+            } else {
+                d.last_section.footers.default = Some(id);
+            }
+            let l = lay(&d);
+            let foot = l.pages[0].body.bottom();
+            let what = format!("footer of {lines} x {text:?}, shift {shift}");
+            assert!(foot < d.last_section.page_h - d.last_section.margin_bottom - 1.0, "{what}: the footer reaches above the margin: {foot}");
+            let Some(Placed::Lines { y, para, l0, l1, .. }) =
+                l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { story: StoryRef::Body, .. }))
+            else {
+                panic!("{what}: no body lines on page 1")
+            };
+            let (first, last, next) = (&para.lines[*l0], &para.lines[*l1 - 1], &para.lines[*l1]);
+            let top = y + last.top - first.top;
+            let text_end = top + (last.baseline - last.top) + last.text_desc;
+            assert!(text_end <= foot + 0.01, "{what}: the last line's text ends at {text_end}, below the footer at {foot}");
+            let next_text_end = top + last.height + (next.baseline - next.top) + next.text_desc;
+            assert!(next_text_end > foot + 0.01, "{what}: the next line's text would end at {next_text_end}, above the footer at {foot}");
+            if top + last.height > foot + 0.01 {
+                past_footer += 1;
+            }
+        }
+        assert!(past_footer > 0, "footer of {lines} x {text:?}: some shift should leave the last line's leading past the footer");
+    }
+}
+
+#[test]
 fn a_page_ends_when_a_multiple_spaced_lines_text_no_longer_fits() {
     // Multiple spacing puts its extra leading below the text, and Word lets that leading of a
     // page's last line run into the bottom margin: a multiple-spaced line stays on the page while
@@ -1102,4 +1166,84 @@ fn a_page_reference_into_nested_text_boxes_stops_where_layout_does() {
     }
     let output = layout(&d, &mut LayoutCache::new(), &LayoutOptions { output_page_refs: true, ..Default::default() });
     assert_eq!(shown_in(&output, 0, StoryRef::Body), ["2", "2", "9"]);
+}
+
+/// Word's exact margins: a negative top (bottom) margin starts (ends) the body at its size from
+/// the page edge even when the header (footer) is taller, and the two overlap (ECMA-376
+/// §17.6.11, `w:pgMar` below zero; DOC `dyaTop` / `dyaBottom`), so the same text fits on fewer
+/// pages. Positive margins stay "at least": a taller header or footer pushes the body.
+#[test]
+fn negative_margins_are_exact_and_let_the_header_and_footer_overlap_the_body() {
+    crate::test_fonts();
+    let make = |top: f32, bottom: f32| {
+        let mut d = Document::from_text(&"Body line\n".repeat(100));
+        d.last_section.page_w = 595.3;
+        d.last_section.page_h = 841.9;
+        d.last_section.margin_top = top;
+        d.last_section.margin_bottom = bottom;
+        d.last_section.header = 36.0;
+        d.last_section.footer = 36.0;
+        let head = d.add_part(PartKind::Header, paras("Header line", 6));
+        let foot = d.add_part(PartKind::Footer, paras("Footer line", 6));
+        d.last_section.headers.default = Some(head);
+        d.last_section.footers.default = Some(foot);
+        let l = lay(&d);
+        let body = extent(&l.pages[0].items, StoryRef::Body).unwrap();
+        let header = extent(&l.pages[0].header, StoryRef::Part(head)).unwrap();
+        let footer = extent(&l.pages[0].footer, StoryRef::Part(foot)).unwrap();
+        (l.pages.len(), body, header, footer)
+    };
+    let (pages, body, header, footer) = make(-60.0, -60.0);
+    assert!(header.1 > 60.0 && footer.0 < 841.9 - 60.0, "the bands reach past the margins: {header:?} {footer:?}");
+    assert!((body.0 - 60.0).abs() < 0.5, "the body starts at the exact top margin, over the header: {body:?}");
+    assert!(
+        body.1 <= 841.9 - 60.0 + 0.01 && body.1 > footer.0,
+        "the body runs down to the exact bottom margin, over the footer: {body:?} {footer:?}"
+    );
+    let (at_least_pages, at_least_body, at_least_header, at_least_footer) = make(60.0, 60.0);
+    assert!(at_least_body.0 >= at_least_header.1 - 0.01 && at_least_body.1 <= at_least_footer.0 + 0.01, "{at_least_body:?}");
+    assert!(pages < at_least_pages, "exact margins: {pages} pages, at least: {at_least_pages}");
+}
+
+#[test]
+fn a_page_keeps_a_multiple_spaced_picture_line_while_the_picture_fits() {
+    // A paragraph holding only a picture, at 1.15 spacing, as the page's last line stays on the
+    // page while the picture itself ends above the bottom margin; the font's descent and the
+    // spacing's leading below it may run into the margin. Only the picture's own extent counts:
+    // ending 1 pt above the margin it stays, reaching past the margin it moves on.
+    crate::test_fonts();
+    use wordcraft_doc::props::LineSpacing;
+    let make = |h: f32| {
+        let mut d = Document::from_text("A line of text\n");
+        for b in &mut d.body {
+            if let wordcraft_doc::Block::Para(p) = Arc::make_mut(b) {
+                p.props.line_spacing = Some(LineSpacing::Multiple(1.15));
+                p.props.space_after = Some(0.0);
+                p.props.space_before = Some(0.0);
+            }
+        }
+        d.insert_object(&Pos::body(1, 0), super::rect_shape(200.0, h, Default::default()), &Default::default()).unwrap();
+        lay(&d)
+    };
+    let bottom = {
+        let s = &Document::from_text("").last_section;
+        s.page_h - s.margin_bottom
+    };
+    // Where the picture's line starts: below the text line, whatever the test font's height.
+    let control = make(10.0);
+    assert_eq!(control.pages.len(), 1);
+    let pic_top = control.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Body, y, para, l0, .. } if para.lines.get(*l0).is_some() => Some(*y),
+            _ => None,
+        })
+        .fold(f32::MIN, f32::max);
+    let room = bottom - pic_top;
+    assert!(room > 500.0, "{room}");
+    let fits = make(room - 1.0);
+    assert_eq!(fits.pages.len(), 1, "a picture ending 1 pt above the margin stays on the page ({room})");
+    let too_tall = make(room + 0.5);
+    assert_eq!(too_tall.pages.len(), 2, "a picture reaching past the margin moves on ({room})");
 }

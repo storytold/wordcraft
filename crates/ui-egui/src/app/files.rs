@@ -1,7 +1,7 @@
 use craft::host::{PickId, Picked};
 use craft::platform::open::{DroppedFile, Intake};
 use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
-use craft::ui::dialog::{DialogId, DialogResult, UnsavedChangesDialog};
+use craft::ui::dialog::{DialogId, DialogResult, HostedUnsavedChangesDialog, UnsavedChangesDialog};
 use craft::ui::shell::embed::CloseDecision;
 
 use super::{AutoSaveBlock, PromptSave, Value, WordApp, file_dialogs, i18n, json, keeps_everything, panes, printing};
@@ -11,6 +11,10 @@ use super::{AutoSaveBlock, PromptSave, Value, WordApp, file_dialogs, i18n, json,
 pub(crate) struct Closing {
     /// Decides, one document at a time, what the operation does next.
     pub guard: CloseGuard<u64>,
+    /// The window owning the current prompt. Quit advances the guard before installing its
+    /// next prompt, so keep that prompt's document binding separately.
+    pub window: u64,
+    pub document: u64,
     /// The command that runs once every document is answered (a quit sets `quit_requested` instead).
     pub then: String,
     /// The held-back command's parameters; Don't Save adds `force` for a close.
@@ -28,29 +32,33 @@ impl WordApp {
 
     /// Feed one answer to the guard and do what it says next. `all` is the prompt's "Apply to All".
     fn apply_close_answer(&mut self, answer: CloseAnswer, all: bool) -> Result<Value, String> {
-        let document = self.session.document_id();
-        match self.closing.as_ref().map(|c| c.guard.current() != Some(&document)) {
-            None => return Err("no Save Changes prompt is open".into()),
-            Some(true) => {
-                self.cancel_closing();
-                return Err("the document the prompt asked about has been replaced".into());
-            }
-            Some(false) => {}
+        let Some((window, document)) = self.closing.as_ref().map(|c| (c.window, c.document)) else {
+            return Err("no Save Changes prompt is open".into());
+        };
+        if !self.activate_close_owner(window, document) {
+            self.cancel_closing();
+            return Err("the document the prompt asked about has been replaced".into());
         }
         if let Some(id) = self.closing.as_mut().and_then(|c| c.prompt.take()) {
-            self.close_prompt(id);
+            self.close_prompt(window, id);
         }
         let step = self.with_guard(|g| if all { g.answer_all(answer) } else { g.answer(answer) });
-        self.drive_guard(step, None)
+        let result = self.drive_guard(step, None);
+        if let Some(active) = self.windows.active() {
+            self.enter_window(active);
+        }
+        result
     }
 
     /// Start a close operation over `documents` (asked in this order) that ends by running `then`
     /// (or, for a quit, by quitting), and ask about the first one.
     pub(crate) fn begin_closing(&mut self, scope: CloseScope, documents: Vec<u64>, then: String, params: Value) -> Result<Value, String> {
-        // PLAN: shell-w6's `run` starts `file.close` and the other held-back commands through this
+        if let Some(result) = self.raise_closing() {
+            return Ok(result);
+        }
         let guard = CloseGuard::new(scope, documents);
         let step = guard.current().copied().map_or(GuardStep::Finished, GuardStep::Ask);
-        self.closing = Some(Closing { guard, then, params, prompt: None });
+        self.closing = Some(Closing { guard, then, params, prompt: None, window: self.windows.shown(), document: self.session.document_id() });
         self.drive_guard(step, None)
     }
 
@@ -68,11 +76,19 @@ impl WordApp {
                 GuardStep::Discard(doc) => {
                     self.discard_for_guard(doc);
                     step = self.with_guard(|g| g.discarded());
+                    self.sync_document();
                 }
                 GuardStep::Save(doc) => {
                     if let Err(e) = self.show_guard_document(doc) {
                         self.cancel_closing();
                         return Err(e);
+                    }
+                    if let Some(comment) = panes::resolved_comment_draft(self)
+                        && let Err(error) = panes::commit_comment(self, comment)
+                    {
+                        // Save cannot write the draft. Leave the window open so the comment can be reopened.
+                        self.cancel_closing();
+                        return Err(error);
                     }
                     // A new document or an import-only Word file: ask where through Save As. The
                     // guard goes on once that has saved, on a later frame (#94).
@@ -114,7 +130,17 @@ impl WordApp {
     }
 
     fn show_guard_document(&mut self, doc: u64) -> Result<(), String> {
-        if doc == self.session.document_id() { Ok(()) } else { self.show_document(doc) }
+        if let Some(window) = self.closing.as_ref().filter(|c| c.document == doc).map(|c| c.window) {
+            if !self.activate_close_owner(window, doc) {
+                return Err("the document the prompt asked about has been replaced".into());
+            }
+            self.focus_window(window);
+            Ok(())
+        } else if doc == self.session.document_id() {
+            Ok(())
+        } else {
+            self.show_document(doc)
+        }
     }
 
     /// Show `doc` and open its Save Changes prompt, with `reason` under the message when the last
@@ -132,9 +158,11 @@ impl WordApp {
             dialog = dialog.reason(reason);
         }
         // PLAN: assumed `WordApp::dialog_host: DialogHost`, the shown window's
-        let id = self.dialog_host.open(dialog);
+        let id = self.dialog_host.open(HostedUnsavedChangesDialog::new(dialog));
         if let Some(closing) = self.closing.as_mut() {
             closing.prompt = Some(id);
+            closing.window = self.windows.shown();
+            closing.document = doc;
         }
         Ok(json!({"pending": "saveChanges"}))
     }
@@ -149,7 +177,6 @@ impl WordApp {
                 self.session.discard_recovery_copy();
             } else {
                 let _ = self.session.close_document(doc);
-                self.sync_document();
             }
         } else if let Some(closing) = self.closing.as_mut() {
             match closing.params.as_object_mut() {
@@ -168,30 +195,81 @@ impl WordApp {
             self.quit_requested = true;
             return Ok(json!({"quit": true}));
         }
+        if !self.activate_close_owner(closing.window, closing.document) {
+            return Err("the document the prompt asked about has been replaced".into());
+        }
         self.execute_held_back(&closing.then, closing.params).map(|r| json!({"done": true, "result": r}))
     }
 
-    /// End the operation without running anything; the prompt closes with it.
-    fn cancel_closing(&mut self) {
-        if let Some(id) = self.closing.take().and_then(|c| c.prompt) {
-            self.close_prompt(id);
+    /// Activate the recorded owner, never an arbitrary view of the same document.
+    fn activate_close_owner(&mut self, window: u64, document: u64) -> bool {
+        if !self.session.is_open(document) || !self.window_has_document(window, document) {
+            return false;
+        }
+        // A caller may have switched the session before following it in the window state.
+        self.enter_window(window) && self.session.switch_document(document).is_ok()
+    }
+
+    /// Consume a repeated close and raise its prompt when its owner still exists. `None`
+    /// permits a new close; either existing outcome consumes this request, so cancelling an
+    /// obsolete operation cannot close an unrelated window or report that it is still pending.
+    pub(crate) fn raise_closing(&mut self) -> Option<Value> {
+        let (window, document) = self.closing.as_ref().map(|c| (c.window, c.document))?;
+        if self.activate_close_owner(window, document) {
+            self.focus_window(window);
+            Some(json!({"done": false, "pending": "close"}))
+        } else {
+            self.cancel_closing();
+            Some(json!({"done": false}))
         }
     }
 
-    /// Close prompt `id` from outside and drop the answer that leaves behind.
-    pub(crate) fn close_prompt(&mut self, id: DialogId) {
-        if let Some(ctx) = self.ctx.clone() {
-            crate::dialogs::chrome::forget_nudge(&ctx, id);
-            self.dialog_host.cancel_by_id(&ctx, id);
+    /// Release obsolete guards before pruning their hosts, even if the shown document did not
+    /// change. Quit can advance to its next document before syncing the one it just discarded.
+    pub(crate) fn reconcile_closing(&mut self) {
+        let obsolete = self.closing.as_ref().is_some_and(|c| {
+            c.guard.current().is_some_and(|doc| !self.session.is_open(*doc) || (*doc == c.document && !self.window_has_document(c.window, *doc)))
+        });
+        if obsolete {
+            self.cancel_closing();
         }
-        let _ = self.dialog_host.take_by_id::<UnsavedChangesDialog>(id);
+    }
+
+    /// End the operation without running anything; its owning window's prompt closes with it.
+    fn cancel_closing(&mut self) {
+        if let Some(closing) = self.closing.take()
+            && let Some(id) = closing.prompt
+        {
+            self.close_prompt(closing.window, id);
+        }
+    }
+
+    fn close_prompt(&mut self, window: u64, id: DialogId) {
+        if let Some(ctx) = &self.ctx {
+            crate::dialogs::chrome::forget_nudge(ctx, id);
+        }
+        // Before the first frame no overlay state has been installed in a context. Remove
+        // the prompt now: a deferred close by its reused id would cancel a retry instead.
+        let ctx = self.ctx.clone().unwrap_or_default();
+        if let Some(host) = self.window_dialog_host_mut(window) {
+            host.cancel_by_id(&ctx, id);
+            let _ = host.take_by_id::<HostedUnsavedChangesDialog>(id);
+        }
+    }
+
+    /// An embedded/full-screen root draws only this logical window. Its old window's question
+    /// must end too, rather than waiting forever in a host that no longer draws.
+    pub(crate) fn reconcile_single_window_close(&mut self, window: u64) {
+        if self.closing.as_ref().is_some_and(|c| c.window != window && c.guard.current() == Some(&c.document)) {
+            self.cancel_closing();
+        }
     }
 
     /// Take the answer of the open Save Changes prompt, if the user gave one. Called every frame
     /// from `logic`.
     pub(crate) fn pump_close_prompt(&mut self) {
-        let Some(id) = self.closing.as_ref().and_then(|c| c.prompt) else { return };
-        let Some(result) = self.dialog_host.take_by_id::<UnsavedChangesDialog>(id) else { return };
+        let Some((window, id)) = self.closing.as_ref().and_then(|c| c.prompt.map(|id| (c.window, id))) else { return };
+        let Some(result) = self.window_dialog_host_mut(window).and_then(|host| host.take_by_id::<HostedUnsavedChangesDialog>(id)) else { return };
         if let Some(ctx) = self.ctx.as_ref() {
             crate::dialogs::chrome::forget_nudge(ctx, id);
         }
@@ -211,14 +289,29 @@ impl WordApp {
     /// Whether the window may close now, for the platform's close request: `Hold` while a close
     /// operation runs or only one window of several closes, else as [`Self::close_requested`].
     pub fn close_decision(&mut self) -> CloseDecision {
-        if self.closing.is_none() && self.closes_a_window() {
+        if self.raise_closing().is_some() {
+            return CloseDecision::Hold;
+        }
+        // Nothing is open, so nothing to ask about (also under a windowless root, whose last document window going is
+        // what asks).
+        if self.session.documents().is_empty() {
+            return CloseDecision::Close;
+        }
+        // A windowless root has no window of its own: its close is a quit (the OS quit, or the last document window
+        // going), never one window's close.
+        if self.ctx.as_ref().is_some_and(craft::ui::runtime::windows::windowless_root) {
+            return if self.close_requested() { CloseDecision::Close } else { CloseDecision::Hold };
+        }
+        if self.closes_a_window() {
             // The root window's close button closes that window alone (File › Close in it, which asks
             // about unsaved changes first); the framework leaves the root's window open on `Hold`, and
             // the root entry moves to the window that stays.
-            let root = self.windows.root_key();
-            self.close_window(root);
-            CloseDecision::Hold
-        } else if self.closing.is_some() {
+            let key = if self.ctx.as_ref().is_some_and(|ctx| craft::ui::runtime::windows::WindowHost::of(ctx).opens_windows()) {
+                self.windows.root_key()
+            } else {
+                self.windows.shown()
+            };
+            self.close_window(key);
             CloseDecision::Hold
         } else if self.close_requested() {
             CloseDecision::Close
@@ -433,7 +526,12 @@ impl WordApp {
             return false;
         }
         if self.quit_requested {
-            return true;
+            // A quit that found nothing unsaved: the close that ends it has committed the focused field's typed text,
+            // which is asked about like any other change (#8790). Once only, so an answered prompt is not asked again.
+            if !(std::mem::take(&mut self.quit_recheck) && self.has_unsaved_documents()) {
+                return true;
+            }
+            self.quit_requested = false;
         }
         // Nothing to save, also with no document open in this window (#1129) and none elsewhere.
         if !self.has_unsaved_documents() {
@@ -462,8 +560,29 @@ impl WordApp {
     /// changes are never discarded unasked: a dirty document closes only with `{"force": true}`
     /// (Don't Save in the prompt passes it).
     pub(super) fn close_document(&mut self, params: &Value) -> Result<Value, String> {
+        if let Some(result) = self.raise_closing() {
+            return Ok(result);
+        }
+        if self.closes_only_its_window("file.close", params) {
+            // `save: true` still writes the document, which stays open in the other windows.
+            if params.get("save").and_then(Value::as_bool) == Some(true)
+                && let Some(pending) = self.save_for_close()?
+            {
+                return Ok(pending);
+            }
+        }
         if self.closes_only_its_window("file.close", params) && self.close_window_only() {
             return Ok(json!({"closed": true, "window": true}));
+        }
+        if params.get("save").and_then(Value::as_bool) == Some(true) {
+            // A comment still being typed refuses before anything is written.
+            if let Some(e) = crate::control::close_refused(self, "file.close", params) {
+                return Err(e.into());
+            }
+            // Automation's `save: true`: write the document, then close it. Never a prompt (spec rule 8).
+            if let Some(pending) = self.save_for_close()? {
+                return Ok(pending);
+            }
         }
         if let Some(e) = crate::control::close_refused(self, "file.close", params) {
             return Err(e.into());
@@ -497,6 +616,24 @@ impl WordApp {
             self.ui.backstage = false;
         }
         Ok(json!({"closed": true}))
+    }
+
+    /// `file.close` with `save: true`: save the shown document if it has unsaved work. `Some` is
+    /// the reply when the save finishes later (the browser's picker). A document with no file
+    /// to write has nowhere to save without asking, so that is an error, not a prompt.
+    fn save_for_close(&mut self) -> Result<Option<Value>, String> {
+        if !self.document_unsaved() {
+            return Ok(None);
+        }
+        if self.session.path.is_none() || self.legacy_word_path() {
+            return Err("the document has no file to save to: use file.saveAs first, or pass {\"force\": true} to discard it".into());
+        }
+        match self.save_for_prompt()? {
+            PromptSave::Saved => Ok(None),
+            // lean: only the browser picker saves later and it has no control channel, so the close is not resumed.
+            PromptSave::Later => Ok(Some(json!({"pending": "save"}))),
+            PromptSave::NotSaved => Err("the document was not saved, so it stays open".into()),
+        }
     }
 
     /// These paths have readers but no writer, so an interactive save needs another format.
@@ -583,7 +720,8 @@ impl WordApp {
     }
 
     /// Why AutoSave can't cover the document, or `None` when it can: it writes only a file the
-    /// user saved to in this session, in a format that keeps everything, and never in the browser
+    /// user saved to in this session or explicitly enabled after opening it from disk. The format
+    /// must keep everything, and AutoSave never writes in the browser
     /// (a page can't write to the user's files; saving there is a download, #176).
     pub fn autosave_block(&self) -> Option<AutoSaveBlock> {
         if self.browser_saves() {
@@ -594,7 +732,8 @@ impl WordApp {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             return Some(AutoSaveBlock::Format { name });
         }
-        if !self.saved_here() {
+        let opened_and_enabled = self.autosave_choice == Some(true) && self.read_from.as_ref() == Some(path);
+        if !self.saved_here() && !opened_and_enabled {
             return Some(AutoSaveBlock::NotSavedHere);
         }
         None
@@ -602,17 +741,30 @@ impl WordApp {
 
     /// Whether AutoSave covers the document: it is on and nothing blocks it ([`Self::autosave_block`]).
     pub fn autosaves(&self) -> bool {
-        self.autosave && self.autosave_block().is_none()
+        self.autosave && self.autosave_choice != Some(false) && self.autosave_block().is_none()
+    }
+
+    /// What the AutoSave switch can't lift: [`Self::autosave_block`], less a file read from disk
+    /// here, which the switch turns on (#3307). A document opened from bytes stays blocked.
+    pub fn autosave_switch_block(&self) -> Option<AutoSaveBlock> {
+        self.autosave_block().filter(|b| *b != AutoSaveBlock::NotSavedHere || self.read_from != self.session.path)
     }
 
     /// `file.autosave` (the AutoSave switch, and scripts): `value` turns AutoSave on or off;
     /// without it, it toggles what the switch shows. Turning it on for a document AutoSave can't
     /// cover is an error that says why, instead of a switch that is on but saves nothing (#196).
+    /// Turning it on for a file only opened here is the go-ahead a save gives (#3307), when the
+    /// document was read from that file; turning it off withdraws the go-ahead for this document.
     pub(super) fn set_autosave(&mut self, params: &Value) -> Result<Value, String> {
-        let on = params.get("value").and_then(Value::as_bool).unwrap_or(!self.autosaves());
-        if on && let Some(block) = self.autosave_block() {
+        let on = match params.get("value") {
+            None => !self.autosaves(),
+            Some(Value::Bool(on)) => *on,
+            Some(_) => return Err("`value` must be true or false".into()),
+        };
+        if on && let Some(block) = self.autosave_switch_block() {
             return Err(block.reason());
         }
+        self.autosave_choice = Some(on);
         self.autosave = on;
         self.session.autosave = on;
         Ok(json!({"value": on}))
@@ -620,12 +772,15 @@ impl WordApp {
 
     /// AutoSave: write a saved document a couple of seconds after the last change. A failure is
     /// shown in the status bar and turns AutoSave off for the file until the user saves it again.
+    /// It never writes over the file once another program has changed it (#7069): that is such a
+    /// failure, and the user decides by saving (or reopening the file).
     pub(crate) fn autosave_tick(&mut self, now: f64) {
         if self.autosaves() && self.session.dirty && now - self.last_autosave > 2500.0 && self.canvas.glide.since_restart_ms(now) > 1500.0 {
             self.last_autosave = now;
-            if let Err(e) = self.session.run("file.save", &json!({})) {
+            if let Err(e) = self.session.run("file.save", &json!({"ifUnchanged": true})) {
                 log::warn!("AutoSave failed: {e}");
                 self.autosave_path = None;
+                self.autosave_choice = None;
                 self.status(i18n::fmt(tl!("AutoSave failed: {error}. Save the document to turn AutoSave back on."), &[("error", &e.to_string())]));
             }
         }

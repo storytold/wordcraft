@@ -312,7 +312,9 @@ fi
 if [[ -z "${CROSS_TARGET:-}" ]]; then
   "$STAGE/usr/bin/wordcraft-cli" --version
 elif [[ -n "${EMULATOR:-}" ]]; then
-  "$EMULATOR" "$STAGE/usr/bin/wordcraft-cli" --version
+  # Set, so the CLI doesn't restart itself to apply it (malloc_tuning, #7914): under user-mode
+  # QEMU without binfmt the kernel can't run the restarted foreign binary, and glibc hands it to /bin/sh.
+  MALLOC_TRIM_THRESHOLD_=131072 "$EMULATOR" "$STAGE/usr/bin/wordcraft-cli" --version
 fi
 echo "==> done"
 ls -lh "$DIST"
