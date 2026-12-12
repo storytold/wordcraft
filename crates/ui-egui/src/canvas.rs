@@ -944,19 +944,41 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                 // This pass's keys and press have moved the caret: follow it, not the one from before the pass.
                 let fresh = app.session.layout();
                 caret_after = fresh.caret_on(&preview_sel(app).unwrap_or(app.session.sel_ends()).focus, app.session.page_hint);
-                if app.canvas.scroll_to_caret
-                    && !held
-                    && let Some(c) = &caret_after
-                {
+                // A selected floating object is drawn where it is placed, which can be far from the paragraph that
+                // anchors it and holds the caret: the follow goes to the object (#9954).
+                // Only an object that is itself the selection: a text selection that runs over one follows its focus.
+                // Looked up only when the view is about to follow: off its page, finding the object reads every page.
+                let follows = app.canvas.scroll_to_caret && !held;
+                let floating = follows
+                    .then(|| crate::objects::selected(app))
+                    .flatten()
+                    .map(|(pos, _)| pos)
+                    .and_then(|pos| fresh.object(&pos, app.session.page_hint))
+                    .filter(|o| o.floating())
+                    .map(|o| {
+                        // What it covers once turned, not its frame before the turn.
+                        let r = o.bounds();
+                        wordcraft_layout::hit::Caret { page: o.page, x: r.x, top: r.y, height: r.h, width: r.w }
+                    });
+                if follows && let Some(c) = &floating.or(caret_after) {
                     match body.pages.iter().find(|p| p.page == c.page) {
                         Some(placed) => {
                             let s = placed.scale as f32;
                             let top_left = placed.to_screen(Point::new(f64::from(c.x), f64::from(c.top)));
-                            let r = Rect::from_min_size(top_left, vec2((c.width * s).max(2.0), c.height * s)).expand2(vec2(40.0, 60.0));
-                            fix.delta = (
-                                overshoot((r.min.x, r.max.x), (body.rect.min.x, body.rect.max.x)),
-                                overshoot((r.min.y, r.max.y), (body.rect.min.y, body.rect.max.y)),
-                            );
+                            let shown = Rect::from_min_size(top_left, vec2((c.width * s).max(2.0), c.height * s));
+                            let r = shown.expand2(vec2(40.0, 60.0));
+                            // An object that shows at all stays where the user has it: one larger than the window
+                            // never fits, and moving the view to its top would take it from under the pointer.
+                            // An object is judged against the view without the ruler strips: under a ruler it does not show.
+                            let within = if floating.is_some() { body.view.rect } else { body.rect };
+                            fix.delta = if floating.is_some() && shown.intersects(within) {
+                                (0.0, 0.0)
+                            } else {
+                                (
+                                    overshoot((r.min.x, r.max.x), (within.min.x, within.max.x)),
+                                    overshoot((r.min.y, r.max.y), (within.min.y, within.max.y)),
+                                )
+                            };
                         }
                         None => {
                             let h = fresh.pages.get(c.page).map_or(1.0, |p| p.h.max(1.0));

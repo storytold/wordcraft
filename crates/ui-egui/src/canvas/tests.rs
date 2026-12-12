@@ -4109,3 +4109,85 @@ fn text_cursor_by_shell_uses_painted_ibeam_only_on_native_windows() {
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Linux).runtime(Runtime::Native)), Cursor::System(BehaviorCursorIcon::Text));
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Web)), Cursor::System(BehaviorCursorIcon::Text));
 }
+
+/// #9954: a picture with text wrapping is anchored to a paragraph that can be far from where it
+/// is drawn. Dragging it, or changing it by a command, leaves the view on the picture: the view
+/// used to go to the anchor paragraph, back up the page.
+#[test]
+fn moving_a_wrapped_picture_keeps_the_view_on_it() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let png = |w, h| {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([200, 30, 30, 255]));
+        let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap();
+        wordcraft_engine::cmd::insert::base64_encode(&png)
+    };
+    // A tall picture, then a second one placed below it. Both wrap, so their anchor paragraphs
+    // stay at the top of the page.
+    a.run("insert.picture", json!({"data": png(40, 50), "width": 320})).unwrap();
+    a.run("arrange.wrap", json!({"wrap": "square"})).unwrap();
+    a.run("select.collapse", json!({"end": true})).unwrap();
+    a.run("text.newParagraph", json!({})).unwrap();
+    a.run("insert.picture", json!({"data": png(40, 20), "width": 200})).unwrap();
+    a.run("arrange.wrap", json!({"wrap": "square"})).unwrap();
+    a.run("arrange.bounds", json!({"page": 0, "x": 100.0, "y": 520.0})).unwrap();
+    let pos = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+    a.run("caret.docStart", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(900.0, 700.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 8);
+    let rect = h.state_mut().session.layout().object(&pos, 0).expect("the second picture is laid out").rect;
+    let view = h.state().canvas.view_rect().expect("the canvas has been shown");
+    // Scroll down to the second picture: the anchor paragraphs are now above the window.
+    let top = page_to_screen(h.state_mut(), 0, rect.x, rect.y).expect("the picture's page is placed").y;
+    // Away from the window's edges, where a drag scrolls the view on purpose.
+    h.state_mut().canvas.view.offset.1 += f64::from(top - view.top()) - 150.0;
+    h.state_mut().canvas.scroll_to_caret = false;
+    steps(&mut h, 8);
+    let before = h.state().canvas.view.offset;
+    let anchor = page_to_screen(h.state_mut(), 0, 80.0, 80.0).expect("the page is placed");
+    assert!(anchor.y < view.top(), "the top of the page, where the anchors are, is out of view");
+
+    // Click it, then drag it a little down and right.
+    let at = page_to_screen(h.state_mut(), 0, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0).unwrap();
+    assert!(at.y + 100.0 < view.bottom() && at.y - 100.0 > view.top(), "the drag stays clear of the edges: {at:?} {view:?}");
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    for e in [egui::Event::PointerMoved(at), button(at, true), button(at, false)] {
+        h.event(e);
+        h.app_frame();
+    }
+    steps(&mut h, 4);
+    assert_eq!(wordcraft_engine::cmd::objects::selected(&h.state().session).map(|o| o.0), Some(pos.clone()), "the click selects the picture");
+    h.event(button(at, true));
+    h.app_frame();
+    for k in 1..=6u8 {
+        h.event(egui::Event::PointerMoved(pos2(at.x + 5.0 * f32::from(k), at.y + 4.0 * f32::from(k))));
+        h.app_frame();
+    }
+    h.event(button(pos2(at.x + 30.0, at.y + 24.0), false));
+    h.app_frame();
+    steps(&mut h, 12);
+    let moved = h.state_mut().session.layout().object(&pos, 0).expect("still there").rect;
+    assert!(moved.y > rect.y && moved.x > rect.x, "the drag moved the picture: {rect:?} -> {moved:?}");
+    assert_eq!(h.state().canvas.view.offset, before, "the view stays on the picture after the drop");
+
+    // A command on the selected picture (the ribbon's, or a key's nudge) keeps the view too.
+    h.state_mut().run("arrange.nudge", json!({"dx": 2.0, "dy": 0.0})).unwrap();
+    steps(&mut h, 10);
+    assert_eq!(h.state().canvas.view.offset, before, "the view stays on the picture after a command");
+
+    // #9966 review: a text selection that runs over the picture is not the picture's selection. It
+    // follows its focus, here in the first paragraph, above the window.
+    let obj = wordcraft_doc::para::OBJ.len_utf8();
+    let end = Pos { off: pos.off + obj, ..pos.clone() };
+    h.state_mut().run("select.range", json!({"anchor": end, "focus": Pos::body(0, obj)})).unwrap();
+    assert!(crate::objects::selected(h.state()).is_none() && !h.state().session.sel.is_collapsed());
+    steps(&mut h, 10);
+    assert!(h.state().canvas.view.offset.1 < before.1, "a text selection over the picture follows its focus up the page");
+}
