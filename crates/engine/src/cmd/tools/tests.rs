@@ -5870,45 +5870,78 @@ fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
 /// paragraph mark), onto/off a carrier with a pending paragraph-mark revision or pending
 /// section-property revision, or onto an earlier carrier emptied by run resolution must fall back
 /// with `"sections"` in `notHonoured` and preserve the original Reject All result.
+#[derive(Debug, PartialEq)]
+struct ResolvedParaDetail {
+    text: String,
+    runs: Vec<(String, CharProps)>,
+    mark: CharProps,
+    props: wordcraft_doc::props::ParaProps,
+    section: Option<wordcraft_doc::section::SectionProps>,
+}
+
+#[derive(Debug, PartialEq)]
+struct ResolvedDocDetail {
+    paras: Vec<ResolvedParaDetail>,
+    last_section: wordcraft_doc::section::SectionProps,
+}
+
+fn resolved_doc_detail(doc: &Document, accept: bool) -> ResolvedDocDetail {
+    let mut s = Session::new(doc.clone());
+    s.run(if accept { "review.acceptAll" } else { "review.rejectAll" }, &json!({})).unwrap();
+    let paras = s
+        .doc
+        .body
+        .iter()
+        .map(|b| {
+            let p = b.as_para().expect("paragraph block");
+            let runs = p.run_ranges().map(|(r, c)| (p.text[r].to_string(), c.clone())).collect();
+            ResolvedParaDetail { text: p.plain_text(), runs, mark: p.mark.clone(), props: p.props.clone(), section: p.section.as_deref().cloned() }
+        })
+        .collect();
+    ResolvedDocDetail { paras, last_section: s.doc.last_section.clone() }
+}
+
+fn make_reloc_test_sec(margin_left: f32) -> wordcraft_doc::section::SectionProps {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let mut sp = SectionProps { margin_left, ..SectionProps::default() };
+    if margin_left >= 90.0 {
+        sp.start = SectionStart::Continuous;
+        sp.gutter = 12.0;
+    }
+    sp
+}
+
+fn assert_fallback_reject_exact(label: &str, lhs: &Document, rhs: &Document) -> (Document, Document, Document) {
+    use section_compare_harness::{roundtrip_docx, run_compare_docs};
+    let (res, marked, lhs_rt, rhs_rt) = run_compare_docs(lhs, rhs, json!({}));
+    let nh = res["notHonoured"].as_array().expect("notHonoured array");
+    assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+    let want_rej = resolved_doc_detail(&lhs_rt, false);
+    for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+        let got_rej = resolved_doc_detail(&base, false);
+        assert_eq!(got_rej, want_rej, "{label} ({mode}): Reject All must match original Reject All (text, runs, mark, props, breaks)");
+    }
+    (marked, lhs_rt, rhs_rt)
+}
+
 #[test]
 fn compare_gate_rejects_pending_revisions_on_carriers_and_split_sources() {
     use section_compare_harness::{assert_endpoints, roundtrip_docx, run_compare_docs};
     use wordcraft_doc::props::PropChange;
-    use wordcraft_doc::section::{SectionProps, SectionStart};
+    use wordcraft_doc::section::SectionProps;
     use wordcraft_doc::{Revision, RevisionKind};
 
-    let make_sec = |margin_left: f32| -> SectionProps {
-        let mut sp = SectionProps { margin_left, ..SectionProps::default() };
-        if margin_left >= 90.0 {
-            sp.start = SectionStart::Continuous;
-            sp.gutter = 12.0;
-        }
-        sp
-    };
-
+    let make_sec = make_reloc_test_sec;
     let para_texts = |doc: &Document| -> Vec<String> { doc.body.iter().map(|b| b.as_para().unwrap().plain_text()).collect() };
-
     let reject_all_texts = |doc: &Document| -> Vec<String> {
         let mut rej = Session::new(doc.clone());
         rej.run("review.rejectAll", &json!({})).unwrap();
         para_texts(&rej.doc)
     };
 
-    let assert_fallback_reject_texts = |label: &str, lhs: &Document, rhs: &Document| -> (Document, Document) {
-        let (res, marked, lhs_rt, rhs_rt) = run_compare_docs(lhs, rhs, json!({}));
-        let nh = res["notHonoured"].as_array().expect("notHonoured array");
-        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
-        let want_rej = reject_all_texts(&lhs_rt);
-        for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
-            let got_rej = reject_all_texts(&base);
-            assert_eq!(got_rej, want_rej, "{label} ({mode}): Reject All paragraphs must match original Reject All");
-        }
-        (marked, rhs_rt)
-    };
-
     // 1. Move break across a paragraph carrying a tracked-inserted run:
     //    [A, P("P" + "x"[ins]), B^54, Z] <-> [A^90, P("P" + "x"[ins]), B, Z].
-    //    Original Reject All removes "x" -> ["A", "P", "B", "Z"].
+    //    Original Reject All removes "x" -> ["A", "P", "B", "Z"] and keeps the original break.
     {
         let build_with_run_ins = |break_on_a: bool| -> Document {
             let mut doc = Document::new();
@@ -5931,8 +5964,8 @@ fn compare_gate_rejects_pending_revisions_on_carriers_and_split_sources() {
         let orig = build_with_run_ins(false);
         let rev = build_with_run_ins(true);
         assert_eq!(reject_all_texts(&orig), vec!["A", "P", "B", "Z"]);
-        assert_fallback_reject_texts("move earlier across tracked-inserted run", &orig, &rev);
-        assert_fallback_reject_texts("move later across tracked-inserted run", &rev, &orig);
+        assert_fallback_reject_exact("move earlier across tracked-inserted run", &orig, &rev);
+        assert_fallback_reject_exact("move later across tracked-inserted run", &rev, &orig);
     }
 
     // 2. Move break across a tracked-inserted paragraph INCLUDING its paragraph mark:
@@ -5960,8 +5993,8 @@ fn compare_gate_rejects_pending_revisions_on_carriers_and_split_sources() {
         let orig = build_with_para_ins(false);
         let rev = build_with_para_ins(true);
         assert_eq!(reject_all_texts(&orig), vec!["A", "B", "Z"]);
-        assert_fallback_reject_texts("move earlier across tracked-inserted paragraph + mark", &orig, &rev);
-        assert_fallback_reject_texts("move later across tracked-inserted paragraph + mark", &rev, &orig);
+        assert_fallback_reject_exact("move earlier across tracked-inserted paragraph + mark", &orig, &rev);
+        assert_fallback_reject_exact("move later across tracked-inserted paragraph + mark", &rev, &orig);
     }
 
     // 3. Earlier carrier with a pending paragraph-mark insertion:
@@ -5986,17 +6019,21 @@ fn compare_gate_rejects_pending_revisions_on_carriers_and_split_sources() {
         rev.last_section = make_sec(108.0);
 
         assert_eq!(reject_all_texts(&orig), vec!["M", "Z"]);
-        assert_fallback_reject_texts("earlier carrier pending mark insertion (forward)", &orig, &rev);
-        assert_fallback_reject_texts("earlier carrier pending mark insertion (reverse)", &rev, &orig);
+        assert_fallback_reject_exact("earlier carrier pending mark insertion (forward)", &orig, &rev);
+        assert_fallback_reject_exact("earlier carrier pending mark insertion (reverse)", &rev, &orig);
     }
 
-    // 4. Earlier carrier emptied by pending run deletion (plain A vs bold M):
-    //    [A("A"[del], plain), M(bold)^54, Z] -> [A("A"[del], plain)^90, Z].
-    //    Must fall back so Accept All keeps A's plain mark rather than M's bold mark.
+    // 4. Earlier carrier emptied by pending RUN-ONLY deletion (plain unmarked mark on A vs bold M):
+    //    [A("A"[del], plain mark), M(bold)^54, Z] -> [A("A"[del], plain mark)^90, Z].
+    //    `a_orig.mark` and `a_rev.mark` carry NO `del` so this isolates run-level emptying rather
+    //    than `para_has_mark_ins_del`. Must fall back so Accept All keeps A's plain mark rather
+    //    than M's bold mark and Reject All restores original text, bold runs/mark on M, and break.
     {
         let mut orig = Document::new();
         orig.revisions.push(Revision::new(RevisionKind::Delete, "Prior", "2026-01-01T00:00:00Z"));
-        let a_orig = Paragraph::with_text("A", CharProps { del: Some(0), ..Default::default() });
+        let mut a_orig = Paragraph::with_text("A", CharProps { del: Some(0), ..Default::default() });
+        a_orig.mark = CharProps::default();
+        assert!(a_orig.mark.del.is_none());
         let bold = CharProps { bold: Some(true), ..Default::default() };
         let mut m = Paragraph::with_text("M", bold.clone());
         m.mark = bold;
@@ -6007,20 +6044,24 @@ fn compare_gate_rejects_pending_revisions_on_carriers_and_split_sources() {
         let mut rev = Document::new();
         rev.revisions.push(Revision::new(RevisionKind::Delete, "Prior", "2026-01-01T00:00:00Z"));
         let mut a_rev = Paragraph::with_text("A", CharProps { del: Some(0), ..Default::default() });
+        a_rev.mark = CharProps::default();
+        assert!(a_rev.mark.del.is_none());
         a_rev.section = Some(Box::new(make_sec(90.0)));
         rev.body = vec![para_block(a_rev), para_block(Paragraph::with_text("Z", CharProps::default()))];
         rev.last_section = make_sec(108.0);
 
-        let (marked, _) = assert_fallback_reject_texts("earlier carrier emptied by run deletion", &orig, &rev);
+        let (marked, _, _) = assert_fallback_reject_exact("earlier carrier emptied by run-only deletion (forward)", &orig, &rev);
         for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
             let mut acc = Session::new(base);
             acc.run("review.acceptAll", &json!({})).unwrap();
             assert_eq!(acc.doc.body[0].as_para().unwrap().mark.bold, None, "emptied carrier ({mode}): Accept All keeps plain mark");
         }
+        assert_fallback_reject_exact("earlier carrier emptied by run-only deletion (reverse)", &rev, &orig);
     }
 
     // 5. Relocated break carrying a pending section-property revision (`w:sectPrChange`) when
-    //    page setup also changes must fall back and preserve Reject All's original pre-revision margin.
+    //    page setup also changes must fall back and preserve Reject All's original pre-revision
+    //    margin on M WITHOUT duplicating a break onto A.
     {
         let mut orig = Document::new();
         orig.revisions.push(Revision::new(RevisionKind::Format, "Prior", "2026-01-01T00:00:00Z"));
@@ -6043,10 +6084,11 @@ fn compare_gate_rejects_pending_revisions_on_carriers_and_split_sources() {
         rev.body = vec![para_block(a_rev), para_block(Paragraph::with_text("Z", CharProps::default()))];
         rev.last_section = make_sec(108.0);
 
-        let (marked, _) = assert_fallback_reject_texts("relocated break pending sectPrChange with setup edit", &orig, &rev);
+        let (marked, _, _) = assert_fallback_reject_exact("relocated break pending sectPrChange with setup edit", &orig, &rev);
         for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
             let mut rej = Session::new(base);
             rej.run("review.rejectAll", &json!({})).unwrap();
+            assert!(rej.doc.body[0].as_para().unwrap().section.is_none(), "relocated pending sectPrChange ({mode}): A has no duplicated break");
             let m_sec = rej.doc.body[1].as_para().unwrap().section.as_deref().expect("M keeps its section break");
             assert_eq!(m_sec.margin_left, 38.0, "relocated pending sectPrChange ({mode}): Reject All restores M's 38 pt");
         }
@@ -6068,7 +6110,7 @@ fn compare_gate_rejects_pending_revisions_on_carriers_and_split_sources() {
         rev.body = vec![para_block(Paragraph::with_text("A", CharProps::default())), para_block(Paragraph::with_text("Z", CharProps::default()))];
         rev.last_section = make_sec(108.0);
 
-        let (marked, _) = assert_fallback_reject_texts("trailing section pending sectPrChange with setup edit", &orig, &rev);
+        let (marked, _, _) = assert_fallback_reject_exact("trailing section pending sectPrChange with setup edit", &orig, &rev);
         for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
             let mut rej = Session::new(base);
             rej.run("review.rejectAll", &json!({})).unwrap();
@@ -6103,7 +6145,12 @@ fn compare_gate_rejects_pending_revisions_on_carriers_and_split_sources() {
         ];
         rev.last_section = make_sec(108.0);
 
-        assert_fallback_reject_texts("split-group revised-only tracked deletion", &orig, &rev);
+        let (marked, _, _) = assert_fallback_reject_exact("split-group revised-only tracked deletion", &orig, &rev);
+        for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+            let acc = resolved_doc_detail(&base, true);
+            let acc_texts: Vec<&str> = acc.paras.iter().map(|p| p.text.as_str()).collect();
+            assert_eq!(acc_texts, vec!["A", "P", "B", "Z"], "revised-only tracked deletion ({mode}): Accept All drops 'y'");
+        }
     }
 
     // Control: revision-free split-group relocation stays admitted and exact on both endpoints.
@@ -6169,6 +6216,259 @@ fn compare_gate_rejects_pending_revisions_on_carriers_and_split_sources() {
             rej.run("review.rejectAll", &json!({})).unwrap();
             assert_eq!(rej.doc.sections()[0].1.margin_left, 38.0, "control pending sectPrChange ({mode}): Reject All restores 38 pt");
         }
+    }
+}
+
+/// #8204 delta closure: original-only run and mark-only revisions on matched split-group text,
+/// a sole pending revision sandwiched between clean split sources, earlier-carrier partial
+/// insertions and `word_diff` mark-format changes, one-sided span foreign mark deletions, and
+/// symmetric admission of revised-only `w:sectPrChange` in both move directions.
+#[test]
+fn compare_gate_preserves_original_revisions_and_revised_section_symmetry() {
+    use section_compare_harness::{assert_endpoints, roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::props::PropChange;
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::{Revision, RevisionKind};
+
+    let make_sec = make_reloc_test_sec;
+    let reject_all_texts = |doc: &Document| -> Vec<String> {
+        let mut rej = Session::new(doc.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        rej.doc.body.iter().map(|b| b.as_para().unwrap().plain_text()).collect()
+    };
+
+    // 8. Item 3 — Original-only run and mark-only revisions on matched split-group paragraphs
+    //    must be preserved across fallback (neither overwritten by `rev`'s unmarked clone nor
+    //    leaking revised-only foreign marks onto a clean original).
+    {
+        // 8a. Original-only run insertion: orig has "P"+"x"[ins], rev has unmarked "Px".
+        let mut orig = Document::new();
+        orig.revisions.push(Revision::new(RevisionKind::Insert, "Prior", "2026-01-01T00:00:00Z"));
+        let mut p_orig = Paragraph::with_text("P", CharProps::default());
+        p_orig.insert_text(1, "x", &CharProps { ins: Some(0), ..Default::default() }).unwrap();
+        let mut b_orig = Paragraph::with_text("B", CharProps::default());
+        b_orig.section = Some(Box::new(make_sec(54.0)));
+        orig.body = vec![
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(p_orig),
+            para_block(b_orig),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+        orig.last_section = make_sec(72.0);
+
+        let mut rev = Document::new();
+        let mut a_rev = Paragraph::with_text("A", CharProps::default());
+        a_rev.section = Some(Box::new(make_sec(90.0)));
+        rev.body = vec![
+            para_block(a_rev),
+            para_block(Paragraph::with_text("Px", CharProps::default())),
+            para_block(Paragraph::with_text("B", CharProps::default())),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+        rev.last_section = make_sec(108.0);
+
+        assert_eq!(reject_all_texts(&orig), vec!["A", "P", "B", "Z"]);
+        let (marked_fwd, orig_rt, _) = assert_fallback_reject_exact("original-only run insertion (forward)", &orig, &rev);
+        for (mode, base) in [("in-memory", marked_fwd.clone()), ("docx-roundtrip", roundtrip_docx(&marked_fwd))] {
+            assert_eq!(resolved_doc_detail(&base, true), resolved_doc_detail(&orig_rt, true), "original-only run insertion ({mode}): Accept All");
+        }
+        let (marked_rev, rev_rt, _) = assert_fallback_reject_exact("revised-only run insertion on matched text (reverse)", &rev, &orig);
+        for (mode, base) in [("in-memory", marked_rev.clone()), ("docx-roundtrip", roundtrip_docx(&marked_rev))] {
+            assert_eq!(resolved_doc_detail(&base, true), resolved_doc_detail(&rev_rt, true), "revised-only run insertion ({mode}): Accept All");
+        }
+
+        // 8b. Original-only mark-only insertion (runs clean, only `p.mark.ins` set):
+        //     orig Reject All joins "P" and "B" into "PB"^54; reverse must NOT wrongly join.
+        let mut orig_mi = Document::new();
+        orig_mi.revisions.push(Revision::new(RevisionKind::Insert, "Prior", "2026-01-01T00:00:00Z"));
+        let mut p_mi = Paragraph::with_text("P", CharProps::default());
+        p_mi.mark.ins = Some(0);
+        let mut b_mi = Paragraph::with_text("B", CharProps::default());
+        b_mi.section = Some(Box::new(make_sec(54.0)));
+        orig_mi.body = vec![
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(p_mi),
+            para_block(b_mi),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+        orig_mi.last_section = make_sec(72.0);
+
+        let mut rev_clean = Document::new();
+        let mut a_rc = Paragraph::with_text("A", CharProps::default());
+        a_rc.section = Some(Box::new(make_sec(90.0)));
+        rev_clean.body = vec![
+            para_block(a_rc),
+            para_block(Paragraph::with_text("P", CharProps::default())),
+            para_block(Paragraph::with_text("B", CharProps::default())),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+        rev_clean.last_section = make_sec(108.0);
+
+        assert_eq!(reject_all_texts(&orig_mi), vec!["A", "PB", "Z"]);
+        let (marked_mi, orig_mi_rt, _) = assert_fallback_reject_exact("original-only mark-only insertion (forward)", &orig_mi, &rev_clean);
+        for (mode, base) in [("in-memory", marked_mi.clone()), ("docx-roundtrip", roundtrip_docx(&marked_mi))] {
+            assert_eq!(
+                resolved_doc_detail(&base, true),
+                resolved_doc_detail(&orig_mi_rt, true),
+                "original-only mark-only insertion ({mode}): Accept All"
+            );
+        }
+        let (marked_mi_rev, rev_rc_rt, _) = assert_fallback_reject_exact("revised-only mark-only insertion (reverse)", &rev_clean, &orig_mi);
+        for (mode, base) in [("in-memory", marked_mi_rev.clone()), ("docx-roundtrip", roundtrip_docx(&marked_mi_rev))] {
+            assert_eq!(
+                resolved_doc_detail(&base, true),
+                resolved_doc_detail(&rev_rc_rt, true),
+                "revised-only mark-only insertion ({mode}): Accept All"
+            );
+        }
+
+        // 8c. Original-only mark-only deletion (runs clean, only `p.mark.del` set):
+        //     orig Accept All joins "P" and "B" into "PB"^54; reverse must NOT wrongly join.
+        let mut orig_md = Document::new();
+        orig_md.revisions.push(Revision::new(RevisionKind::Delete, "Prior", "2026-01-01T00:00:00Z"));
+        let mut p_md = Paragraph::with_text("P", CharProps::default());
+        p_md.mark.del = Some(0);
+        let mut b_md = Paragraph::with_text("B", CharProps::default());
+        b_md.section = Some(Box::new(make_sec(54.0)));
+        orig_md.body = vec![
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(p_md),
+            para_block(b_md),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+        orig_md.last_section = make_sec(72.0);
+
+        let (marked_md, orig_md_rt, _) = assert_fallback_reject_exact("original-only mark-only deletion (forward)", &orig_md, &rev_clean);
+        for (mode, base) in [("in-memory", marked_md.clone()), ("docx-roundtrip", roundtrip_docx(&marked_md))] {
+            assert_eq!(
+                resolved_doc_detail(&base, true),
+                resolved_doc_detail(&orig_md_rt, true),
+                "original-only mark-only deletion ({mode}): Accept All"
+            );
+        }
+        let (marked_md_rev, rev_rc_rt2, _) = assert_fallback_reject_exact("revised-only mark-only deletion (reverse)", &rev_clean, &orig_md);
+        for (mode, base) in [("in-memory", marked_md_rev.clone()), ("docx-roundtrip", roundtrip_docx(&marked_md_rev))] {
+            assert_eq!(
+                resolved_doc_detail(&base, true),
+                resolved_doc_detail(&rev_rc_rt2, true),
+                "revised-only mark-only deletion ({mode}): Accept All"
+            );
+        }
+    }
+
+    // 9. Sole pending revision sandwiched between two clean split-group sources:
+    //    [A, Clean1, P("P"+"x"[ins]), Clean2, B^54, Z] <-> [A^90, Clean1, P("Px"), Clean2, B, Z].
+    {
+        let mut orig = Document::new();
+        orig.revisions.push(Revision::new(RevisionKind::Insert, "Prior", "2026-01-01T00:00:00Z"));
+        let mut dirty = Paragraph::with_text("P", CharProps::default());
+        dirty.insert_text(1, "x", &CharProps { ins: Some(0), ..Default::default() }).unwrap();
+        let mut b_orig = Paragraph::with_text("B", CharProps::default());
+        b_orig.section = Some(Box::new(make_sec(54.0)));
+        orig.body = vec![
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(Paragraph::with_text("Clean1", CharProps::default())),
+            para_block(dirty),
+            para_block(Paragraph::with_text("Clean2", CharProps::default())),
+            para_block(b_orig),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+        orig.last_section = make_sec(72.0);
+
+        let mut rev = Document::new();
+        let mut a_rev = Paragraph::with_text("A", CharProps::default());
+        a_rev.section = Some(Box::new(make_sec(90.0)));
+        rev.body = vec![
+            para_block(a_rev),
+            para_block(Paragraph::with_text("Clean1", CharProps::default())),
+            para_block(Paragraph::with_text("Px", CharProps::default())),
+            para_block(Paragraph::with_text("Clean2", CharProps::default())),
+            para_block(Paragraph::with_text("B", CharProps::default())),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+        rev.last_section = make_sec(108.0);
+
+        assert_fallback_reject_exact("sole pending revision between two clean split sources (forward)", &orig, &rev);
+        assert_fallback_reject_exact("sole pending revision between two clean split sources (reverse)", &rev, &orig);
+    }
+
+    // 10. Item 4 — Earlier carrier (`lo`) pending revisions must fall back and preserve original
+    //     revisions:
+    //     10a: partial tracked insertion on earlier carrier (`"A" + "x"[ins]` vs `"Ax"^90`).
+    //     10b: `word_diff` stripping a pending mark-format change on earlier carrier
+    //          (`"A1"` with `mark.fmt_change = bold` vs `"A2"^90`).
+    {
+        // 10a. Partial tracked insertion on earlier carrier.
+        let mut orig = Document::new();
+        orig.revisions.push(Revision::new(RevisionKind::Insert, "Prior", "2026-01-01T00:00:00Z"));
+        let mut a_orig = Paragraph::with_text("A", CharProps::default());
+        a_orig.insert_text(1, "x", &CharProps { ins: Some(0), ..Default::default() }).unwrap();
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.section = Some(Box::new(make_sec(54.0)));
+        orig.body = vec![para_block(a_orig), para_block(m), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = make_sec(72.0);
+
+        let mut rev = Document::new();
+        let mut a_rev = Paragraph::with_text("Ax", CharProps::default());
+        a_rev.section = Some(Box::new(make_sec(90.0)));
+        rev.body = vec![para_block(a_rev), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = make_sec(108.0);
+
+        assert_eq!(reject_all_texts(&orig), vec!["A", "M", "Z"]);
+        assert_fallback_reject_exact("earlier carrier partial tracked insertion (forward)", &orig, &rev);
+        assert_fallback_reject_exact("earlier carrier partial tracked insertion (reverse)", &rev, &orig);
+
+        // 10b. `word_diff` on earlier carrier with pending mark-format change (`bold -> plain`).
+        let mut orig_mf = Document::new();
+        orig_mf.revisions.push(Revision::new(RevisionKind::Format, "Prior", "2026-01-01T00:00:00Z"));
+        let mut a_mf = Paragraph::with_text("A1", CharProps::default());
+        a_mf.mark.fmt_change = PropChange::boxed(0, CharProps { bold: Some(true), ..Default::default() });
+        let mut m_mf = Paragraph::with_text("M", CharProps::default());
+        m_mf.section = Some(Box::new(make_sec(54.0)));
+        orig_mf.body = vec![para_block(a_mf), para_block(m_mf), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig_mf.last_section = make_sec(72.0);
+
+        let mut rev_mf = Document::new();
+        let mut a_rev_mf = Paragraph::with_text("A2", CharProps::default());
+        a_rev_mf.section = Some(Box::new(make_sec(90.0)));
+        rev_mf.body = vec![para_block(a_rev_mf), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev_mf.last_section = make_sec(108.0);
+
+        let (marked_mf, _, _) = assert_fallback_reject_exact("earlier carrier word_diff pending mark fmt_change (forward)", &orig_mf, &rev_mf);
+        for (mode, base) in [("in-memory", marked_mf.clone()), ("docx-roundtrip", roundtrip_docx(&marked_mf))] {
+            let acc = resolved_doc_detail(&base, true);
+            assert_eq!(acc.paras[0].text, "A2", "earlier carrier mark fmt_change ({mode}): Accept All keeps revised text");
+            assert_eq!(acc.paras[0].mark.bold, None, "earlier carrier mark fmt_change ({mode}): Accept All keeps plain mark");
+        }
+        assert_fallback_reject_exact("earlier carrier word_diff pending mark fmt_change (reverse)", &rev_mf, &orig_mf);
+    }
+
+    // 11. Item 5 — One-sided span bypass (`needs_split_groups == false`): moving a break later
+    //     across a newly inserted revised paragraph carrying a foreign `mark.del` (no original
+    //     paragraphs between A and M) must fall back with `"sections"` in `notHonoured` rather
+    //     than silently clearing the foreign mark deletion and changing Accept All.
+    {
+        let mut orig = Document::new();
+        let mut a_orig = Paragraph::with_text("A", CharProps::default());
+        a_orig.section = Some(Box::new(make_sec(54.0)));
+        orig.body = vec![para_block(a_orig), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = make_sec(72.0);
+
+        let mut rev = Document::new();
+        rev.revisions.push(Revision::new(RevisionKind::Delete, "Prior", "2026-01-01T00:00:00Z"));
+        let mut p_rev = Paragraph::with_text("P", CharProps::default());
+        p_rev.mark.del = Some(0);
+        let mut m_rev = Paragraph::with_text("M", CharProps::default());
+        m_rev.section = Some(Box::new(make_sec(90.0)));
+        rev.body = vec![
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(p_rev),
+            para_block(m_rev),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+        rev.last_section = make_sec(108.0);
+
+        assert_fallback_reject_exact("one-sided span bypass with foreign mark deletion", &orig, &rev);
     }
 
     // Control 3 (Item 1 symmetry): a revised-only pending `w:sectPrChange` is admitted symmetrically
