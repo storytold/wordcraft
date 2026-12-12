@@ -31,6 +31,7 @@ mod revision_checks;
 mod similar;
 mod table_sort;
 mod typing;
+mod unbold_pasted;
 mod wordart;
 
 /// True, after saying so on stderr, when this build lacks the Language data the proofing tests
