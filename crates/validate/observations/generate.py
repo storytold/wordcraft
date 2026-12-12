@@ -374,9 +374,41 @@ def declarations(sources):
     reader_contracts = json.loads((Path(__file__).parent / 'reader-contracts.json').read_text())
     allowed_readers = Counter(json.dumps(r, sort_keys=True) for r in reader_contracts['readers'])
     actual_readers = Counter(json.dumps(r, sort_keys=True) for f in recognized.values() for r in f['readers'])
+    allowed_by_type = {}
+    for allowed in reader_contracts['readers']:
+        allowed_by_type.setdefault(allowed['type'], []).append(allowed)
+
+    def reader_change(reader):
+        """Name the concrete difference for a reader the contract does not allow."""
+        candidates = allowed_by_type.get(reader['type'], [])
+        if not candidates:
+            return None
+        same_derive = [c for c in candidates if c.get('derive') == reader.get('derive')]
+        if not same_derive:
+            derives = ', '.join(sorted({c.get('derive', '') for c in candidates}))
+            return f"derive {reader.get('derive')} is not allowed (allowed: {derives})"
+        expected = same_derive[0].get('shape', {}).get('struct')
+        actual = reader.get('shape', {}).get('struct')
+        if not isinstance(expected, list) or not isinstance(actual, list):
+            return None
+        def keyed(fields):
+            # Tuple fields carry no name: key them by position so they cannot collide on None.
+            return {(f.get('name') if f.get('name') is not None else f'#{i}'): f['type']
+                    for i, f in enumerate(fields)}
+        want = keyed(expected)
+        got = keyed(actual)
+        changes = [f"+ {n}: {got[n]}" for n in sorted(set(got) - set(want))]
+        changes += [f"- {n}: {want[n]}" for n in sorted(set(want) - set(got))]
+        changes += [f"~ {n}: {want[n]} -> {got[n]}" for n in sorted(set(want) & set(got)) if want[n] != got[n]]
+        return "DTO field shape changed: " + ", ".join(changes) if changes else None
+
     for record in actual_readers - allowed_readers:
         reader = json.loads(record)
-        errors.append(f"{reader['type']}: unauthorized reader derive {reader['derive']} or changed representation/DTO field shape")
+        detail = reader_change(reader)
+        if detail:
+            errors.append(f"{reader['type']}: {detail}")
+        else:
+            errors.append(f"{reader['type']}: unauthorized reader derive {reader['derive']} or changed representation/DTO field shape")
     FIELDS.update(f for file in recognized.values() for f in file['collection_fields'])
     enum_variants = [v for file in recognized.values() for v in file['enum_variants']]
     field_key=frozenset(FIELDS); variant_key=tuple(enum_variants); rule_key=tuple(sorted(known_rules))
