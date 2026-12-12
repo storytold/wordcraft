@@ -13,6 +13,7 @@ use crate::{
     mce::{
         BudgetLimit, IGNORABLE_KEPT, IGNORABLE_STRIP_MEASURED, IgnorableAction, IgnorableScopeStatus, MceProjector, ProjectedEvent,
         REQUIRES_SUPPORTED, REQUIRES_UNSUPPORTED_MEASURED, RequiresSupport, UnresolvedReason, classify_ignorable, classify_requires,
+        intern_element_uri,
     },
     xml::{XmlReader, resolve_element},
 };
@@ -2471,4 +2472,111 @@ fn projector_rejects_literal_lt_in_skipped_attribute_values() {
             Step::End(NS_W.to_string(), "p".to_string()),
         ]
     );
+}
+
+#[test]
+fn projector_duplicate_expanded_name_interns_long_inherited_uris() {
+    // Long inherited URIs (64 KiB) across many skipped elements and many bound attributes per
+    // element must intern URIs element-locally instead of hashing full URI bytes on every
+    // attribute insert, while preserving exact duplicate-expanded-name semantics.
+    let pad = "u".repeat(64 * 1024);
+    let uri_a = format!("urn:example:a:{pad}");
+    let uri_b = format!("urn:example:b:{pad}");
+
+    // 1. Amplification shape: 200 skipped elements x 200 bound attrs (100 p:* + 100 q:* aliased
+    //    to uri_a, plus r:id under distinct uri_b) projects cleanly.
+    let mut attrs = String::new();
+    for j in 0..100 {
+        attrs.push_str(&format!(r#" p:a{j}="1" q:b{j}="2""#));
+    }
+    attrs.push_str(r#" r:a0="3""#);
+    let mut amp_xml = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="{uri_a}" xmlns:q="{uri_a}" xmlns:r="{uri_b}" xmlns:s="{uri_b}"><mc:AlternateContent><mc:Choice Requires="mac">"#
+    );
+    for _ in 0..200 {
+        amp_xml.push_str("<x");
+        amp_xml.push_str(&attrs);
+        amp_xml.push_str("/>");
+    }
+    amp_xml.push_str("</mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>");
+    assert_eq!(
+        project(&amp_xml).expect("distinct local names and distinct long URIs must stay Clean"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Empty(NS_W.to_string(), "ok".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+
+    // 2. Duplicate checks under long inherited URIs:
+    //    - same prefix twice (`p:id="1" p:id="2"`),
+    //    - two prefixes bound to same URI on 2-attr fast path (`p:id` + `q:id`),
+    //    - two prefixes bound to same URI on 3+-attr HashMap path (`p:a0`, `q:b0`, `q:a0`),
+    //    - second distinct URI alias duplicate (`p:id`, `r:id`, `s:id` -> `r:id`/`s:id` collide
+    //      while `p:id`/`r:id` do not).
+    let same_prefix_twice = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="{uri_a}"><mc:AlternateContent><mc:Choice Requires="mac"><x p:id="1" p:id="2"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let alias_two_attr = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="{uri_a}" xmlns:q="{uri_a}"><mc:AlternateContent><mc:Choice Requires="mac"><x p:id="1" q:id="2"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let alias_hashmap_path = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="{uri_a}" xmlns:q="{uri_a}"><mc:AlternateContent><mc:Choice Requires="mac"><x p:a0="1" q:b0="2" q:a0="3"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let second_uri_alias_dup = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="{uri_a}" xmlns:q="{uri_a}" xmlns:r="{uri_b}" xmlns:s="{uri_b}"><mc:AlternateContent><mc:Choice Requires="mac"><x p:id="1" q:other="2" r:id="3" s:id="4"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    for (label, xml) in [
+        ("same prefix twice", same_prefix_twice),
+        ("alias 2-attr fast path", alias_two_attr),
+        ("alias HashMap path", alias_hashmap_path),
+        ("second distinct URI alias duplicate", second_uri_alias_dup),
+    ] {
+        let mut p = MceProjector::new(&xml);
+        assert!(matches!(p.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+        assert!(matches!(p.next_event(), Err(XmlError::InvalidAttr(AttrError::Duplicated(_, _)))), "{label} must reject duplicate expanded name");
+    }
+
+    // 3. Distinct long URIs with identical local names (`p:id`, `r:id`) are NOT flagged.
+    let distinct_uris = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="{uri_a}" xmlns:r="{uri_b}"><mc:AlternateContent><mc:Choice Requires="mac"><x p:id="1" r:id="2" p:other="3" r:other="4"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    assert_eq!(
+        project(&distinct_uris).expect("distinct long URIs must not be flagged"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Empty(NS_W.to_string(), "ok".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn intern_element_uri_maps_equal_uris_to_same_index_and_reuses_slice_pointers() {
+    let uri_a1 = b"urn:example:alpha".to_vec();
+    let uri_a2 = b"urn:example:alpha".to_vec();
+    let uri_b1 = b"urn:example:beta".to_vec();
+    let uri_b2 = b"urn:example:beta".to_vec();
+    assert!(!std::ptr::eq(uri_a1.as_slice(), uri_a2.as_slice()));
+    assert!(!std::ptr::eq(uri_b1.as_slice(), uri_b2.as_slice()));
+
+    let mut seen_uris = Vec::new();
+    let idx_a1 = intern_element_uri(&uri_a1, &mut seen_uris);
+    let idx_a2 = intern_element_uri(&uri_a2, &mut seen_uris);
+    let idx_b1 = intern_element_uri(&uri_b1, &mut seen_uris);
+    let idx_b2 = intern_element_uri(&uri_b2, &mut seen_uris);
+
+    assert_eq!(idx_a1, idx_a2, "equal URI bytes at different addresses must share a canonical index");
+    assert_ne!(idx_a1, idx_b1, "distinct URIs must map to distinct indices");
+    assert_eq!(idx_b1, idx_b2, "second distinct URI alias must share its canonical index");
+    assert_eq!(seen_uris.len(), 4);
+
+    // Repeating the same slices must reuse existing entries via pointer equality without growing.
+    for _ in 0..32 {
+        assert_eq!(intern_element_uri(&uri_a1, &mut seen_uris), idx_a1);
+        assert_eq!(intern_element_uri(&uri_a2, &mut seen_uris), idx_a1);
+        assert_eq!(intern_element_uri(&uri_b1, &mut seen_uris), idx_b1);
+        assert_eq!(intern_element_uri(&uri_b2, &mut seen_uris), idx_b1);
+    }
+    assert_eq!(seen_uris.len(), 4);
 }
