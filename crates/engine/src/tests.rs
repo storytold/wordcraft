@@ -9399,6 +9399,10 @@ fn zoom_after_one_page_keeps_single_column() {
     run(&mut s, "view.pageWidth", json!({}));
     run(&mut s, "view.sideToSide", json!({}));
     assert!(!s.view.single_column);
+    run(&mut s, "view.vertical", json!({}));
+    assert!(s.view.single_column);
+    run(&mut s, "view.zoom", json!({"value": 50}));
+    assert!(s.view.fit.is_empty() && s.view.single_column);
 }
 
 /// Issue #995: One Page is saved with the document (`w:zoom`, like Word) and restored when it is
