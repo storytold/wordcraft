@@ -1800,3 +1800,30 @@ fn empty_heading_endpoint_does_not_split_an_inline_paste() {
     let right_style = d.para(StoryRef::Body, &Path::top(1)).unwrap().props.style.as_deref();
     assert_ne!(right_style, Some("Heading2"), "the tail keeps the destination style");
 }
+
+/// Heading+table pasted at the end of the only paragraph creates the paragraph after the table;
+/// its mark is new, so the reported bounds must cover it. A pre-existing following paragraph
+/// stays outside (CodeRabbit on #10122).
+#[test]
+fn tracked_heading_table_paste_at_end_tracks_the_created_tail_paragraph() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = Fragment {
+        blocks: vec![Block::Para(src.para(StoryRef::Body, &Path::top(0)).unwrap().clone()), Block::Table(Table::new(1, 1, 100.0))],
+        includes_paragraph_boundary: true,
+        ..Default::default()
+    };
+
+    let mut only = doc(&["target"]);
+    only.settings.track_changes = true;
+    let (end, breaks, _) = only.insert_fragment_with_breaks(&Pos::body(0, 6), &frag).unwrap();
+    let (from, to) = breaks.unwrap();
+    assert!(to > end.path.last(), "the created tail paragraph is inside the new-break bounds");
+    assert_eq!(from, 1);
+
+    let mut with_next = doc(&["target", "next"]);
+    with_next.settings.track_changes = true;
+    let (end, breaks, _) = with_next.insert_fragment_with_breaks(&Pos::body(0, 6), &frag).unwrap();
+    let (_, to) = breaks.unwrap();
+    assert_eq!(to, end.path.last(), "an existing following paragraph stays untracked");
+}

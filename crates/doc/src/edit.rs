@@ -1937,11 +1937,14 @@ impl Document {
         // That paragraph can be the destination's original paragraph, so its mark must stay out
         // of the inserted-break range; only the pasted blocks own new marks.
         let ends_with_table = fragment_ends_with_table_at(frag, pos);
+        // Pasting at the end of the last paragraph makes the paragraph after the table, so its
+        // mark is new and belongs in the bounds. An existing following paragraph stays out.
+        let creates_tail = ends_with_table && !at_start && at_end && self.para(pos.story, &pos.path.with_last(pos.path.last() + 1)).is_none();
         let end = self.insert_fragment(pos, frag)?;
         let breaks = if structural && self.settings.track_changes && pos.story == end.story && pos.path.parent() == end.path.parent() {
             let from = if at_start || !at_end { pos.path.last() } else { pos.path.last() + 1 };
             let to = if ends_with_table {
-                end.path.last()
+                end.path.last() + usize::from(creates_tail)
             } else if at_start || at_end {
                 end.path.last() + 1
             } else {
