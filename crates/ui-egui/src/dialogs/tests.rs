@@ -2272,6 +2272,7 @@ fn every_dialog_name_opens_its_dialog_or_none() {
         "pageBorders",
         "shading",
         "defineList",
+        "defineListStyle",
         "trackChangesOptions",
         "link",
         "pasteSpecial",
