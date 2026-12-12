@@ -252,18 +252,44 @@ fn collect_fallback_text(ns: &mut NsScope, el: &El) -> String {
 struct MaybeWipe {
     bytes: Vec<u8>,
     wipe: bool,
+    #[cfg(test)]
+    observer: Option<WipeObserver>,
 }
 
 impl MaybeWipe {
     fn new(bytes: Vec<u8>, wipe: bool) -> Self {
-        Self { bytes, wipe }
+        Self {
+            bytes,
+            wipe,
+            #[cfg(test)]
+            observer: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_observer(bytes: Vec<u8>, wipe: bool, observer: Option<WipeObserver>) -> Self {
+        Self { bytes, wipe, observer }
+    }
+
+    fn into_unwiped(mut self) -> Vec<u8> {
+        debug_assert!(!self.wipe);
+        std::mem::take(&mut self.bytes)
     }
 }
 
 impl Drop for MaybeWipe {
     fn drop(&mut self) {
         if self.wipe {
-            self.bytes.zeroize();
+            #[cfg(test)]
+            if let Some(obs) = &self.observer {
+                obs(WipePhase::BeforeDrop, &self.bytes);
+            }
+            wipe_vec_bytes(&mut self.bytes);
+            #[cfg(test)]
+            if let Some(obs) = &self.observer {
+                obs(WipePhase::AfterDrop, &self.bytes);
+            }
+            self.bytes.clear();
         }
     }
 }
@@ -445,7 +471,7 @@ fn normalize_package_into<W: std::io::Write + std::io::Seek>(
             continue;
         };
         let data = MaybeWipe::new(raw, wipe);
-        if might_have_element_inside_text_tag(&data.bytes) {
+        if might_have_element_inside_text_tag_wipe(&data.bytes, wipe) {
             candidates.insert(i);
         }
     }
@@ -470,8 +496,7 @@ fn normalize_package_into<W: std::io::Write + std::io::Seek>(
         let remaining = pkg_limits.max_total.checked_sub(written_total)?;
         if candidates.contains(&i) {
             let data = MaybeWipe::new(src.read_virtual_index(i, pkg_limits.max_part).ok()??, wipe);
-            if let Some(fixed) = normalize_xml_into_budget(&data.bytes, &mut budget, pkg_limits.max_part, pkg_limits.max_attrs_total) {
-                let fixed = MaybeWipe::new(fixed, wipe);
+            if let Some(fixed) = normalize_xml_into_budget_guarded(&data.bytes, &mut budget, pkg_limits.max_part, pkg_limits.max_attrs_total, wipe) {
                 let len = fixed.bytes.len() as u64;
                 if len > pkg_limits.max_part || len > remaining {
                     return None;
@@ -545,7 +570,30 @@ pub(crate) fn normalize_xml(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn normalize_xml_into_budget(bytes: &[u8], budget: &mut Budget, max_part: u64, max_attrs_total: usize) -> Option<Vec<u8>> {
-    if budget.exhausted || bytes.len() as u64 > max_part || !might_have_element_inside_text_tag(bytes) {
+    normalize_xml_into_budget_guarded(bytes, budget, max_part, max_attrs_total, false).map(MaybeWipe::into_unwiped)
+}
+
+fn normalize_xml_into_budget_guarded(bytes: &[u8], budget: &mut Budget, max_part: u64, max_attrs_total: usize, wipe: bool) -> Option<MaybeWipe> {
+    normalize_xml_into_budget_inner(
+        bytes,
+        budget,
+        max_part,
+        max_attrs_total,
+        wipe,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn normalize_xml_into_budget_inner(
+    bytes: &[u8],
+    budget: &mut Budget,
+    max_part: u64,
+    max_attrs_total: usize,
+    wipe: bool,
+    #[cfg(test)] observer: Option<WipeObserver>,
+) -> Option<MaybeWipe> {
+    if budget.exhausted || bytes.len() as u64 > max_part || !might_have_element_inside_text_tag_wipe(bytes, wipe) {
         return None;
     }
     let mut root = parse_options_for_limit(max_part, max_attrs_total).parse(bytes).ok()?;
@@ -558,8 +606,11 @@ fn normalize_xml_into_budget(bytes: &[u8], budget: &mut Budget, max_part: u64, m
     }
     let mut w = Writer::document();
     w.tree(&root);
-    let out = w.finish().into_bytes();
-    if out.len() as u64 > max_part {
+    #[cfg(test)]
+    let out = MaybeWipe::with_observer(w.finish().into_bytes(), wipe, observer);
+    #[cfg(not(test))]
+    let out = MaybeWipe::new(w.finish().into_bytes(), wipe);
+    if out.bytes.len() as u64 > max_part {
         budget.fail();
         return None;
     }
@@ -1615,9 +1666,19 @@ fn discover_story_parts(
 /// open tag is followed by a nested `<...>` markup construct other than its closing tag, a comment,
 /// CDATA, or a processing instruction. Comments, CDATA sections, and processing instructions are
 /// skipped as lexical units so literal `<` or quotes inside them never disrupt the scan.
+#[cfg(test)]
 fn might_have_element_inside_text_tag(raw: &[u8]) -> bool {
-    let utf8 = craft_xml::to_utf8(raw);
-    might_have_element_inside_text_tag_utf8(utf8.as_ref())
+    might_have_element_inside_text_tag_wipe(raw, false)
+}
+
+fn might_have_element_inside_text_tag_wipe(raw: &[u8], wipe: bool) -> bool {
+    match craft_xml::to_utf8(raw) {
+        std::borrow::Cow::Borrowed(b) => might_have_element_inside_text_tag_utf8(b),
+        std::borrow::Cow::Owned(v) => {
+            let guarded = MaybeWipe::new(v, wipe);
+            might_have_element_inside_text_tag_utf8(&guarded.bytes)
+        }
+    }
 }
 
 fn might_have_element_inside_text_tag_utf8(b: &[u8]) -> bool {
@@ -3490,6 +3551,69 @@ mod tests {
         assert_eq!(final_buf.as_ptr(), live_ptr, "into_zeroizing must transfer final allocation without reallocating");
         assert_eq!(&final_buf[..sentinel.len()], sentinel);
         assert_eq!(&final_buf[sentinel.len()..], padding.as_slice());
+    }
+
+    #[test]
+    fn encrypted_story_serialization_over_max_part_zeroizes_output_before_fallback() {
+        use std::cell::Cell;
+
+        let sentinel = "ENCRYPTED_SERIALIZED_STORY_SENTINEL";
+        let doc = format!(
+            r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>{sentinel}<w:tab/>A<w:tab/>B</w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let fixed_doc = normalize_xml(doc.as_bytes()).expect("story normalizes");
+        let fixed_len = fixed_doc.len();
+        assert!(fixed_len > doc.len(), "normalization expands story bytes");
+        let tight_part_cap = (fixed_len - 1) as u64;
+        assert!(doc.len() as u64 <= tight_part_cap, "input fits before repair");
+
+        let before_len = Rc::new(Cell::new(0usize));
+        let saw_sentinel = Rc::new(Cell::new(false));
+        let wiped_on_drop = Rc::new(Cell::new(false));
+        let drop_wipes = Rc::new(Cell::new(0usize));
+        let observer: WipeObserver = {
+            let before_len = Rc::clone(&before_len);
+            let saw_sentinel = Rc::clone(&saw_sentinel);
+            let wiped_on_drop = Rc::clone(&wiped_on_drop);
+            let drop_wipes = Rc::clone(&drop_wipes);
+            Rc::new(move |phase, bytes| match phase {
+                WipePhase::BeforeDrop => {
+                    before_len.set(bytes.len());
+                    if bytes.windows(sentinel.len()).any(|w| w == sentinel.as_bytes()) {
+                        saw_sentinel.set(true);
+                    }
+                }
+                WipePhase::AfterDrop => {
+                    drop_wipes.set(drop_wipes.get() + 1);
+                    let expected = before_len.get();
+                    if expected == fixed_len && bytes.len() == expected && bytes.iter().all(|&b| b == 0) {
+                        wiped_on_drop.set(true);
+                    }
+                }
+                WipePhase::BeforeGrow | WipePhase::AfterGrow => {}
+            })
+        };
+
+        let mut budget = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+        let res = normalize_xml_into_budget_inner(doc.as_bytes(), &mut budget, tight_part_cap, MAX_ATTRS_TOTAL, true, Some(observer));
+        assert!(res.is_none(), "serialized story exceeding max_part must return None");
+        assert!(budget.exhausted, "post-serialization max_part breach must mark budget exhausted");
+        assert_eq!(drop_wipes.get(), 1, "MaybeWipe::drop must wipe serialized output before returning None");
+        assert!(saw_sentinel.get(), "serialized output buffer must hold the plaintext sentinel before wipe");
+        assert!(wiped_on_drop.get(), "MaybeWipe::drop must overwrite all serialized bytes with zeros");
+
+        // Full encrypted package path falls back cleanly when max_part is exceeded post-serialization,
+        // and succeeds once max_part fits the serialized output.
+        let root_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let mut zw = ZipWriter::new();
+        zw.add("_rels/.rels", root_rels, Compression::Deflated).expect("rels");
+        zw.add("word/document.xml", doc.as_bytes(), Compression::Deflated).expect("doc");
+        let zip = zw.finish().expect("zip");
+
+        let tight = PackageLimits { max_part: tight_part_cap, ..PackageLimits::DEFAULT };
+        assert!(normalize_package_encrypted_with_limits(&zip, tight).is_none());
+        let roomy = PackageLimits { max_part: fixed_len as u64, ..PackageLimits::DEFAULT };
+        assert!(normalize_package_encrypted_with_limits(&zip, roomy).is_some());
     }
 
     #[test]
