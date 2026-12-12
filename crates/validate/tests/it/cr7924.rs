@@ -672,6 +672,36 @@ fn a_footer_copy_in_the_trailing_comment_does_not_shadow_the_real_footer() {
     }
 }
 
+/// A stub-prefixed archive is one archive: its spans abut after the prefix, so its footer owns
+/// its declared comment exactly as a zero-based footer's does. Archive bytes inside that comment
+/// are comment content, not a second archive after it; a real archive after the comment is still
+/// reported, at the external boundary.
+#[test]
+fn a_stub_prefixed_archive_owns_its_comment() {
+    let stubbed = shaped(Doc::minimal(), STUBBED);
+    let eocd = stubbed[stubbed.len() - 22..].to_vec();
+    for (label, comment) in [
+        ("footer then archive", [eocd.as_slice(), stubbed.as_slice()].concat()),
+        ("archive twice", [stubbed.as_slice(), stubbed.as_slice()].concat()),
+        ("ordinary note", b"note".to_vec()),
+    ] {
+        let report = validate_bytes(&with_comment(stubbed.clone(), &comment));
+        assert!(!concatenated(&report), "{label}: {report:?}");
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+    }
+    let comment = [eocd.as_slice(), stubbed.as_slice()].concat();
+    let commented = with_comment(stubbed.clone(), &comment);
+    let boundary = commented.len();
+    let ordinary = Doc::minimal().build();
+    let report = validate_bytes(&[commented.as_slice(), ordinary.as_slice()].concat());
+    assert!(concatenated(&report), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    assert!(
+        report.findings.iter().any(|f| f.rule == "PKG-CONCATENATED" && f.message.contains(&boundary.to_string())),
+        "the finding must name the external boundary {boundary}: {report:?}"
+    );
+}
+
 #[test]
 fn archives_in_the_comment_of_a_disk_inconsistent_footer_are_still_probed() {
     let ordinary = Doc::minimal().build();

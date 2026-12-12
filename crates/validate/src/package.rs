@@ -1044,7 +1044,7 @@ fn check_concatenated_archives(bytes: &[u8], readable: bool, acc: &mut Acc) {
         // Only a footer verified as an archive's own may anchor its declared comment. A record stored in
         // entry data can pass the cheap preflight and must not hide a later real footer.
         let first_count = match walks.footer(bytes, footer, acc.limits.entries) {
-            Footer::Verified(count) => {
+            Footer::Verified(count) | Footer::PrefixAnchored(count) => {
                 if comment != 0 && boundary <= bytes.len() {
                     comment_end = boundary;
                 }
@@ -1259,6 +1259,10 @@ enum Footer {
     /// The records are consistent with the bytes but do not prove the archive's extent (a prepended stub,
     /// unresolved ZIP64 fields). It can warrant an isolated-load attempt but never skips input.
     Unanchored(u64),
+    /// The records describe one contiguous archive whose entries abut from the end of a stub prefix
+    /// to the directory: the archive is genuine, so the footer owns its declared comment, but its
+    /// extent does not begin at byte zero.
+    PrefixAnchored(u64),
     Rejected,
 }
 
@@ -1269,7 +1273,7 @@ enum Footer {
 fn verify_footer(bytes: &[u8], footer: usize, limit: usize) -> Footer {
     observation_contract! {
         rules: "-";
-        collections: "type.Vec*2";
+        collections: "field.first*1,type.Vec*2";
         scope: "entry-budgeted central records of one candidate footer";
         loss: "a directory larger than the entry budget, or records that do not describe the preceding bytes";
         fallback: "reject the footer, or leave it undecided so the caller records incomplete coverage";
@@ -1360,11 +1364,13 @@ fn verify_footer(bytes: &[u8], footer: usize, limit: usize) -> Footer {
             None => return Footer::Rejected,
         }
     }
-    // Entries must abut from offset zero to the directory. Otherwise the records are consistent but the
-    // archive's extent is unproven (a prepended stub, or ZIP64 fields that could not be resolved).
+    // Entries must abut to the directory from the archive's first entry: byte zero for an ordinary
+    // archive, or the end of a stub prefix. Otherwise the records are consistent but the archive's
+    // extent is unproven (gaps between entries, or ZIP64 fields that could not be resolved).
     if identified {
         spans.sort_unstable();
-        let (mut cursor, mut lengths) = (0, 0u32);
+        let base = spans.first().map_or(0, |span| span.0);
+        let (mut cursor, mut lengths) = (base, 0u32);
         for (local, end, next_lengths) in spans {
             // The gap is empty, or exactly one validated descriptor.
             if local < cursor || (local != cursor && !descriptor_fits(lengths, local - cursor)) {
@@ -1376,7 +1382,7 @@ fn verify_footer(bytes: &[u8], footer: usize, limit: usize) -> Footer {
         if start < cursor || (start != cursor && !descriptor_fits(lengths, start - cursor)) {
             return Footer::Unanchored(count);
         }
-        Footer::Verified(count)
+        if base == 0 { Footer::Verified(count) } else { Footer::PrefixAnchored(count) }
     } else {
         Footer::Unanchored(count)
     }
