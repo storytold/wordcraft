@@ -1263,3 +1263,27 @@ fn a_move_into_a_multi_paragraph_placeholder_takes_the_original_from_where_it_we
     let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
     assert!(r.content_start().off <= eq[0] && eq[0] < r.end.off, "{:?}", p.text);
 }
+
+/// An equation in a table deeper than the paragraph walk can't be found again after an earlier
+/// drop: the move is refused and the document stays as it was. A copy leaves it alone, so it
+/// still goes through.
+#[test]
+fn a_move_from_below_the_paragraph_walk_is_refused() {
+    let mut s = session();
+    // Text long enough that a misplaced deletion of the original would land in it.
+    s.run("text.insert", &json!({"text": "hello world\r"})).unwrap();
+    for _ in 0..wordcraft_doc::PARA_WALK_DEPTH + 1 {
+        s.run("table.quick", &json!({"rows": 1, "cols": 1})).unwrap();
+    }
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    let at = s.math.as_ref().unwrap().at.clone();
+    assert!(at.path.depth() > wordcraft_doc::PARA_WALK_DEPTH);
+    assert!(!s.doc.para_paths(at.story).contains(&at.path), "the source is below the walk");
+    let (before, editing) = (s.doc.clone(), s.math.clone());
+    assert!(s.run("equation.moveTo", &json!({"to": Pos::body(0, 0)})).is_err());
+    assert_eq!(s.doc, before);
+    assert_eq!(s.math, editing);
+    s.run("equation.moveTo", &json!({"to": Pos::body(0, 0), "copy": true})).unwrap();
+    assert!(matches!(s.doc.para_at(&Pos::body(0, 0)).unwrap().object_at(0), Some(InlineObject::Equation { .. })));
+    assert!(matches!(s.doc.para_at(&at).unwrap().object_at(at.off), Some(InlineObject::Equation { .. })), "the original stays");
+}
