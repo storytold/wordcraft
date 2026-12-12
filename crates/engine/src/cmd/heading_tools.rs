@@ -1233,7 +1233,12 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
 
     // Record this call's actual writes, stamped with the owning document, for a later repeat.
     // On a replay `written` already contains the guarded paths, so a no-op keeps the record.
-    s.heading_applied.insert(doc, crate::session::HeadingApplied { map_sig: sig, paths: written });
+    // Publish a fresh immutable record; undo/redo/snapshot checkpoints share it via `Arc` until
+    // the next apply replaces it (#10126 review, finding 4897526043).
+    s.heading_applied.insert(
+        doc,
+        std::sync::Arc::new(crate::session::HeadingApplied { map_sig: sig, paths: written }),
+    );
     s.status = format!("Heading styles applied: {new_headings} new, {releveled} releveled, {set_body} body");
     Ok(json!({
         "newHeadings": new_headings,
@@ -1363,9 +1368,12 @@ fn clean_manual_numbering(s: &mut Session, _v: &Value) -> CmdResult {
         checked += 1;
         // Only live text identifies a prefix: tracked-deleted digits were already accepted away.
         let Some((prefix, end, live_len)) = live_prefix(p) else { continue };
-        // The guard must use the same live projection as the parser: a stored paragraph can be
-        // longer because the remaining text is already tracked-deleted.
-        if end == 0 || end >= live_len {
+        // The whole-paragraph guard compares the live prefix length with the live text length.
+        // `end` is a stored offset and grows past `live_len` when tracked-deleted text precedes
+        // the surviving suffix: `1.x1 S` (x deleted) has live text `1.1 S`, a four-byte live
+        // prefix and a stored endpoint of five. Comparing `end` would skip it although `S`
+        // remains (#10126 review). `end` stays the deletion span's stored endpoint below.
+        if prefix.bytes == 0 || prefix.bytes >= live_len {
             continue;
         }
         spans.push((
@@ -1520,6 +1528,27 @@ mod tests {
         assert_eq!(style(&s, 1), "Heading2");
         let after: Vec<String> = s.doc.styles.styles.iter().map(|st| st.id.clone()).collect();
         assert_eq!(before, after, "no style was created");
+    }
+
+    #[test]
+    fn cleanup_strips_the_live_prefix_before_a_tracked_deleted_char() {
+        // `1.x1 S` with `x` tracked deleted has live text `1.1 S`: a four-byte live prefix but a
+        // five-byte stored endpoint. The whole-paragraph guard must compare the live prefix to
+        // the live text, not the stored endpoint to it, so `S` survives and the prefix is removed
+        // (#10126 review, finding 4897526039).
+        let mut s = session("1.x1 S");
+        if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut s.doc.body[0]) {
+            p.props.style = Some("Heading2".into());
+            p.runs.clear();
+            p.runs.push(wordcraft_doc::para::Run { len: 2, props: wordcraft_doc::props::CharProps::default() }); // "1."
+            p.runs.push(wordcraft_doc::para::Run { len: 1, props: wordcraft_doc::props::CharProps { del: Some(1), ..Default::default() } }); // "x"
+            p.runs.push(wordcraft_doc::para::Run { len: 3, props: wordcraft_doc::props::CharProps::default() }); // "1 S"
+        }
+        s.doc.settings.track_changes = true;
+        let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
+        assert_eq!(r["cleaned"], json!(1), "the prefix before the deleted char is removed: {r}");
+        assert!(texts(&s)[0].ends_with('S'), "the live suffix must remain: {:?}", texts(&s));
+        assert!(texts(&s)[0].contains('x'), "the tracked-deleted char stays stored: {:?}", texts(&s));
     }
 
     #[test]
@@ -2253,6 +2282,61 @@ mod tests {
 
         s.run("edit.repeat", &json!({})).unwrap();
         assert_eq!(style(&s, 0), "Heading1", "repeat after restore re-applies the map");
+    }
+
+    #[test]
+    fn version_restore_drops_stale_provenance_before_repeat() {
+        // Reproduce finding 4897526034: save a version with Normal `1.1 Scope`, apply a
+        // `Heading1 -> keep` map (which infers Heading2 from the prefix and records the path),
+        // restore the version, then Repeat. `file.versions` is registered pure and keeps the
+        // document id, so without invalidation the stale path matches and Repeat reports the
+        // restored Normal paragraph as unchanged instead of applying Heading2.
+        let mut s = session("1.1 Scope");
+        let map = json!({"map": [{"styleId": "Heading1", "target": "keep"}]});
+        s.run("file.versions", &json!({"save": "normal"})).unwrap();
+        s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(style(&s, 0), "Heading2", "the map infers Heading2 from the 1.1 prefix");
+        assert!(!s.heading_applied.is_empty(), "apply recorded its provenance");
+
+        // Restore the saved Normal body: same document id, paragraph Normal again.
+        s.run("file.versions", &json!({"restore": 0})).unwrap();
+        assert_eq!(style(&s, 0), "Normal", "restore brought the pre-apply body back");
+        assert!(s.heading_applied.is_empty(), "the stale paths must not survive the body swap");
+
+        // `file.versions` is pure, so repeat still replays the last apply. It must re-apply
+        // instead of treating the restored Normal paragraph as an already-written product.
+        s.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&s, 0), "Heading2", "repeat re-applies the inferred heading to the restored paragraph");
+    }
+
+    #[test]
+    fn set_text_body_swap_drops_stale_provenance() {
+        // Finding 4897526034's second case: `document.setText` replaces A's body under the same
+        // id, the user applies the same map in B (making that apply the last Repeat command), then
+        // returns to A. A's stale paths would make the replay skip A's now-Normal paragraph.
+        let mut s = session("1.1 Scope");
+        let map = json!({"map": [{"styleId": "Normal", "target": "h1"}]});
+        let a = s.document_id();
+        // A: apply the map, recording provenance at path 0.
+        s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(style(&s, 0), "Heading1");
+        assert!(!s.heading_applied.is_empty());
+
+        // A's body is replaced by setText (same id): its stale provenance must be dropped.
+        s.run("document.setText", &json!({"text": "1.1 Scope"})).unwrap();
+        assert_eq!(s.document_id(), a, "setText keeps the document id");
+        assert!(s.heading_applied.is_empty(), "the replaced body has no provenance");
+
+        // Apply the same map in B so Repeat replays the map, not setText.
+        let b = s.add_document(Document::from_text("1.1 Other"));
+        s.activate(b).unwrap();
+        s.run("tools.applyHeadingStyles", &map).unwrap();
+
+        // Back to A: replay must re-apply rather than skip A's Normal paragraph via stale paths.
+        s.activate(a).unwrap();
+        assert_eq!(style(&s, 0), "Normal", "A is back to its replaced Normal body");
+        s.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&s, 0), "Heading1", "repeat re-applies to the restored body A");
     }
 
     #[test]

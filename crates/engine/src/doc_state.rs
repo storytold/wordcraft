@@ -233,7 +233,7 @@ pub(super) struct Undo {
     /// before the step (so Repeat re-applies an undone write); Redo restores the state after it
     /// (so Repeat keeps the application). Only this document's entry travels with an undo step:
     /// undo stacks are per document, while the provenance table is session-wide (#10126 review).
-    pub(super) heading_applied: Option<crate::session::HeadingApplied>,
+    pub(super) heading_applied: Option<crate::session::SharedHeadingApplied>,
 }
 
 /// The number of edit locations Go Back cycles through (Word: four).
