@@ -712,6 +712,20 @@ fn style_applied(s: &Session, p: &wordcraft_doc::Paragraph, id: &str, body_id: O
         && !numbering_needs_clear(s, p, id, body_id)
 }
 
+/// Style ids this map writes a *heading* to. A paragraph already carrying one of these is a
+/// finished product of the map (its own or a previous application): prefix inference must not
+/// re-derive a different heading level from its `1.1` marker (#10126 round-2 review). Body targets
+/// are deliberately excluded — an existing body paragraph in a partial map still needs prefix
+/// inference, so only heading targets get this no-op treatment.
+fn heading_target_styles(map: &BTreeMap<String, Target>, cache: &[Option<String>; 10]) -> BTreeSet<String> {
+    map.values()
+        .filter_map(|t| match t {
+            Target::Heading(level) => cache[*level as usize].clone(),
+            Target::Body | Target::Keep => None,
+        })
+        .collect()
+}
+
 /// Validate every target the command would apply before changing any paragraph. Format-only
 /// protection does not run a protected-region post-check, so a locked style would otherwise be
 /// changed silently.
@@ -754,6 +768,13 @@ fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bo
             continue;
         }
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+        // A paragraph already carrying a heading style this map would write is a no-op in Apply
+        // (the `heading_target_styles` guard skips it), so preflight must not derive a *different*
+        // heading from its prefix and reject the whole map over a lock Apply never writes
+        // (#10126 round-2 review).
+        if use_map && heading_target_styles(map, &cache).contains(&paragraph_style_id(s, p)) {
+            continue;
+        }
         let mapped = if use_map { map.get(&paragraph_style_id(s, p)).copied() } else { None };
         // A style absent from the map (including an empty `map: []`) still falls through to the
         // numbering-prefix path in apply_heading_styles, so validate the derived target too.
@@ -1053,22 +1074,14 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
     }
     check_locked_targets(s, &map, use_map)?;
 
-    // Styles this map produces. `edit.repeat` replays the exact params, including an explicit map,
-    // so a paragraph already mapped to Heading1 is no longer keyed by Normal: without this guard
-    // it falls through to the `None` arm and its `1.1` prefix re-promotes it to Heading2, undoing
-    // the person's approved Heading1 on repeat. A paragraph whose current style is one of the map's
-    // own targets is therefore treated as already applied (#10126 current-head review).
-    let map_target_styles: BTreeSet<String> = if use_map {
-        map.values()
-            .filter_map(|t| match t {
-                Target::Heading(level) => cache[*level as usize].clone(),
-                Target::Body => body_id.clone(),
-                Target::Keep => None,
-            })
-            .collect()
-    } else {
-        BTreeSet::new()
-    };
+    // Heading styles this map writes. `edit.repeat` replays the exact params, including an explicit
+    // map, so a paragraph already mapped to Heading1 is no longer keyed by Normal: without this
+    // guard it falls through to the `None` arm and its `1.1` prefix re-promotes it to Heading2,
+    // undoing the person's approved Heading1. Only *heading* targets are no-ops: an existing body
+    // paragraph still needs prefix inference even when it happens to be a `-> body` destination,
+    // otherwise `Heading1 -> body` skips `1.1 Scope` and loses its Heading2 promotion
+    // (#10126 round-2 review). Shared with preflight via the same helper.
+    let applied_headings = if use_map { heading_target_styles(&map, &cache) } else { BTreeSet::new() };
 
     let paths = s.doc.para_paths(StoryRef::Body);
     let field_paths = field_path_set(s);
@@ -1131,10 +1144,12 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
                     continue;
                 }
                 None => {
-                    // A paragraph already carrying one of this map's target styles is its own
+                    // A paragraph already carrying a heading style this map writes is its own
                     // product (the normal repeat case): leave it as the person approved instead
-                    // of re-promoting from its numbering prefix (#10126 current-head review).
-                    if map_target_styles.contains(&id) {
+                    // of re-promoting from its numbering prefix. Body targets are excluded: an
+                    // existing body paragraph must still be inferred from its prefix
+                    // (#10126 round-2 review).
+                    if applied_headings.contains(&id) {
                         unchanged += 1;
                         continue;
                     }
@@ -1205,7 +1220,17 @@ fn empty_rendered_number_paths(s: &Session) -> BTreeSet<Path> {
         }
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
         section_ended = p.section.is_some();
-        let Some(n) = automatic_numbering(s, &p.props) else { continue };
+        // Advance the counter for *every* effective list participant before deciding whether its
+        // label is usable. A `none` level with an empty template renders nothing, so
+        // `automatic_numbering` returns None for it — but layout still counts it and restarts the
+        // deeper levels. Skipping it here predicts the wrong label for later paragraphs and lets
+        // cleanup delete their only manual number (#10126 round-2 review; reset at
+        // crates/doc/src/numbering.rs). Paragraphs with a literal template keep a non-empty label
+        // and stay out of `empty`; non-participants have no numbering and are skipped entirely.
+        let Some(n) = s.doc.styles.resolve_para(&p.props).numbering else { continue };
+        if n.num == 0 || s.doc.numbering.level(n.num, n.level).is_none() {
+            continue;
+        }
         let Some((label, def)) = counters.next_label(&s.doc.numbering, n.num, n.level) else { continue };
         if def.format == NumFormat::Bullet {
             continue;
@@ -1992,6 +2017,55 @@ mod tests {
         let repeated = s.run("edit.repeat", &json!({})).unwrap();
         assert_eq!(repeated["unchanged"], json!(1), "repeat must see the paragraph as already mapped: {repeated}");
         assert_eq!(style(&s, 0), "Heading1", "repeat must not demote the approved Heading1 to Heading2");
+    }
+
+    #[test]
+    fn body_target_does_not_skip_prefix_inference_for_an_existing_body_paragraph() {
+        // `Heading1 -> body` maps Normal as the body destination, but an existing Normal paragraph
+        // is not a product of this map: it must still be inferred from its `1.1` prefix and become
+        // Heading2. The old guard keyed on destination-style membership and skipped it
+        // (#10126 round-2 review). Partial maps omit styles on purpose and keep inference.
+        let mut s = session("1.1 Scope");
+        let map = json!({"map": [{"styleId": "Heading1", "target": "body"}]});
+        s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(style(&s, 0), "Heading2", "an existing body paragraph still gets prefix inference");
+    }
+
+    #[test]
+    fn preflight_does_not_reject_for_a_heading_target_paragraph_that_apply_skips() {
+        // With protection on and Heading2 locked, `Normal -> h1` plus an existing Heading1 `1.1
+        // Scope`: Apply skips that Heading1 (already a heading target) and writes nothing to it.
+        // Preflight used to derive Heading2 from its prefix and reject the whole map over a lock
+        // Apply would never touch (#10126 round-2 review).
+        let mut s = session("第一章 概述\n1.1 Scope");
+        std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Heading2").unwrap().locked = true;
+        s.doc.settings.protect_formatting = true;
+        s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.style = Some("Heading1".into());
+        let map = json!({"map": [{"styleId": "Normal", "target": "h1"}]});
+        let r = s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(style(&s, 0), "Heading1", "the Normal paragraph is promoted");
+        assert_eq!(style(&s, 1), "Heading1", "the existing Heading1 is left alone, not rejected");
+        assert_eq!(r["newHeadings"], json!(1), "{r}");
+    }
+
+    #[test]
+    fn cleanup_advances_counters_for_none_participants_before_filtering() {
+        // level 0 is `none` with an empty template (renders nothing); level 1 is upperRoman with
+        // start 0 (renders `roman(0) == ""`). Three Normal paragraphs at levels 1,0,1: layout counts
+        // the middle participant and restarts level 1, so the last label is empty and its manual
+        // `1.1 ` is the only number. If the scan skips the middle participant, it mispredicts `I`
+        // and cleanup deletes the last prefix (#10126 round-2 review).
+        let mut s = session("1.1 Zero\n1.1 Middle\n1.1 Scope");
+        let num = s.run("list.define", &json!({"levels": [
+            {"format": "none", "text": "", "start": 1},
+            {"format": "upperRoman", "text": "%2", "start": 0}
+        ], "apply": false})).unwrap()["num"].as_u64().unwrap() as u32;
+        for (i, level) in [1u8, 0, 1].into_iter().enumerate() {
+            s.doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.numbering =
+                Some(wordcraft_doc::props::NumRef { num, level });
+        }
+        let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
+        assert_eq!(texts(&s)[2], "1.1 Scope", "last paragraph's only manual number is kept: {r}");
     }
 
     #[test]
