@@ -308,13 +308,18 @@ fn apply_rule(families: &mut Vec<String>, rule: &FamilyRule) -> bool {
     for (mode, raw_targets) in &rule.edits {
         match mode {
             EditMode::Assign => {
-                if let Some(pos) = idx
-                    && pos < families.len()
-                {
-                    let limit = MAX_CANDIDATE_FAMILIES.saturating_sub(pos);
-                    let targets = take_targets(raw_targets, None, limit);
+                if let Some(pos) = idx {
+                    if pos < families.len() {
+                        let limit = MAX_CANDIDATE_FAMILIES.saturating_sub(pos);
+                        let targets = take_targets(raw_targets, None, limit);
+                        if !targets.is_empty() {
+                            families.splice(pos..=pos, targets);
+                        }
+                    }
+                } else {
+                    let targets = take_targets(raw_targets, None, MAX_CANDIDATE_FAMILIES);
                     if !targets.is_empty() {
-                        families.splice(pos..=pos, targets);
+                        *families = targets;
                     }
                 }
             }
@@ -1095,6 +1100,21 @@ mod tests {
         let fc = FontconfigAliases::from_xml(replace_xml, true);
         assert_eq!(fc.reachable_targets("Brand Replace", true), vec!["Missing One", "Inter", "Source Serif 4"]);
         assert_eq!(fc.resolve_user("Brand Replace", |f| f == "Inter" || f == "Source Serif 4").as_deref(), Some("Inter"));
+
+        // 2b. `assign_replace` followed by `assign` in the same rule replaces the whole list once
+        //     the matched position has been cleared (`libfontconfig` semantics).
+        let replace_assign_xml = r#"
+        <fontconfig>
+          <match target="pattern">
+            <test name="family"><string>Brand Replace Assign</string></test>
+            <edit name="family" mode="assign_replace"><string>Inter</string></edit>
+            <edit name="family" mode="assign"><string>Source Serif 4</string></edit>
+          </match>
+        </fontconfig>
+        "#;
+        let fc = FontconfigAliases::from_xml(replace_assign_xml, true);
+        assert_eq!(fc.reachable_targets("Brand Replace Assign", true), vec!["Source Serif 4"]);
+        assert_eq!(fc.resolve_user("Brand Replace Assign", |f| f == "Inter" || f == "Source Serif 4").as_deref(), Some("Source Serif 4"));
 
         // 3. Assigning a generic (`serif`) removes `Brand Sans` from the pattern so a later match
         //    on `Brand Sans` does not fire; generic-only defaults still emit no concrete target.
