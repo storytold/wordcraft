@@ -950,11 +950,17 @@ impl Document {
     /// Bookmark names in the body and the footnotes, endnotes and text boxes it shows
     /// ([`Self::counted_stories`], body first, nested stories after their anchors), in
     /// that order. Headers, footers and comments are excluded: they repeat on many pages
-    /// or have no page, so a bookmark there has no single destination. A name used in
-    /// more than one story appears once per story, body first, so a first-wins lookup
-    /// prefers the body.
+    /// or have no page, so a bookmark there has no single destination. The hidden own
+    /// text of a linked text box chain's followers is skipped too: only the head's story
+    /// is drawn, in every box of the chain. A name used in more than one story appears
+    /// once per story, body first, so a first-wins lookup prefers the body.
     pub fn story_bookmarks(&self) -> Vec<(String, Pos)> {
-        self.counted_stories().into_iter().flat_map(|story| self.bookmarks_in(story)).collect()
+        let followers: std::collections::BTreeSet<u32> = self.text_box_chains().into_iter().flat_map(|c| c.into_iter().skip(1)).collect();
+        self.counted_stories()
+            .into_iter()
+            .filter(|story| !matches!(story, StoryRef::Part(id) if followers.contains(id)))
+            .flat_map(|story| self.bookmarks_in(story))
+            .collect()
     }
 
     fn bookmarks_in(&self, story: StoryRef) -> Vec<(String, Pos)> {
