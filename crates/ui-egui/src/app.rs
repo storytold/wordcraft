@@ -278,8 +278,12 @@ impl WordApp {
             let roots = self.pass_roots.take();
             wordcraft_engine::file_access::confine(roots.as_ref(), || self.run_fired(&ctx, &out));
             self.canvas.take_focus_after_pass(&ctx);
-            self.native_scale = theme::usable_scale(ctx.native_pixels_per_point().unwrap_or(1.0));
-            if let Some(native) = ctx.native_pixels_per_point()
+            // The zoom is context-wide but the display scale is per window: read it from the active
+            // document window. The windowless root has no window, so it reports none (#8853).
+            let active = self.active_viewport();
+            let native_now = ctx.input_for(active, |i| i.viewport().native_pixels_per_point).or_else(|| ctx.native_pixels_per_point());
+            self.native_scale = theme::usable_scale(native_now.unwrap_or(1.0));
+            if let Some(native) = native_now
                 && let Some(old) = self.legacy_interface_size.take()
             {
                 self.ui.interface_size = theme::migrate_legacy_interface_size(old, native);
