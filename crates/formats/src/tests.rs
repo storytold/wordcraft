@@ -1418,3 +1418,41 @@ fn odt_list_item_later_paragraphs_stay_in_the_item() {
     assert!(one < still && still < two, "{html}");
     assert!(html[one..still].matches("</li>").count() == 0, "later paragraph left item 1: {html}");
 }
+
+#[test]
+fn unnamed_default_font_exports_as_times_new_roman_in_rtf_and_odt() {
+    let mut doc = Document::from_text("Plain text");
+    doc.styles = std::sync::Arc::new(wordcraft_doc::StyleSheet::empty());
+
+    let first_font = |d: &Document| -> (String, String) {
+        let p = d.body.iter().find_map(|b| b.as_para()).expect("a paragraph");
+        let run = p.runs.first().map(|r| r.props.clone()).unwrap_or_default();
+        let c = d.styles.resolve_char(p.props.style.as_deref(), &run);
+        (c.font, c.font_cs)
+    };
+    let tnr = wordcraft_doc::styles::UNNAMED_FONT.to_string();
+    assert_eq!(first_font(&doc), (tnr.clone(), tnr.clone()));
+
+    let rtf_bytes = export("rtf", &doc).unwrap().unwrap();
+    let rtf_str = String::from_utf8_lossy(&rtf_bytes);
+    assert!(rtf_str.contains("Times New Roman"), "RTF should name Times New Roman: {rtf_str}");
+    assert!(!rtf_str.contains("Aptos"), "RTF must not fall back to Aptos: {rtf_str}");
+    let rtf_back = import("rtf", &rtf_bytes).unwrap().unwrap();
+    assert_eq!(first_font(&rtf_back), (tnr.clone(), tnr.clone()), "reopened RTF");
+
+    for ext in ["odt", "fodt"] {
+        let odt_bytes = export(ext, &doc).unwrap().unwrap();
+        let odt_back = import(ext, &odt_bytes).unwrap().unwrap();
+        assert_eq!(first_font(&odt_back), (tnr.clone(), tnr.clone()), "reopened {ext}");
+    }
+
+    // A new document names its own default font (Inter) and keeps it through RTF/ODT export.
+    let new_doc = Document::from_text("Plain text");
+    let body_font = wordcraft_doc::styles::BODY_FONT.to_string();
+    assert_eq!(first_font(&new_doc), (body_font.clone(), body_font.clone()));
+    for ext in ["rtf", "odt", "fodt"] {
+        let bytes = export(ext, &new_doc).unwrap().unwrap();
+        let back = import(ext, &bytes).unwrap().unwrap();
+        assert_eq!(first_font(&back), (body_font.clone(), body_font.clone()), "new doc {ext}");
+    }
+}
