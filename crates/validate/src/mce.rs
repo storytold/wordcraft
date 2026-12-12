@@ -1559,6 +1559,11 @@ fn check_element_attributes(element: &BytesStart<'_>, reader: &XmlReader<'_>) ->
     for attr_res in element.attributes() {
         let attr = attr_res?;
         check_attribute_whitespace(raw, &attr)?;
+        for &b in attr.value.as_ref() {
+            if b == b'<' {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "literal '<' in XML attribute value").into());
+            }
+        }
         if attr.key.as_namespace_binding().is_some() {
             continue;
         }
