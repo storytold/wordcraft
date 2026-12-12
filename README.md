@@ -165,6 +165,17 @@ wordcraft-cli run --template sample \
 wordcraft-cli run --script job.json                 # the same from a file: commands, then save to docx and pdf
 ```
 
+To start every Heading 1 on a new page, pass camelCase paragraph properties to `styles.modify`.
+Spacing is in points, and omitted properties keep their existing values.
+
+```sh
+wordcraft-cli run --file book.docx \
+  --cmd 'styles.modify={"style":"Heading1","para":{"spaceBefore":12,"pageBreakBefore":true}}' \
+  --save out.docx
+```
+
+See [character and paragraph properties](docs/mcp.md#character-and-paragraph-properties) for the supported field names.
+
 `convert --strict` (a `.pdf` or `.png` output only) and `render --strict` (a PNG of one page) refuse a silently incomplete render: they exit 3
 and write nothing if the output would draw a character no font has (an empty box) or leave out a
 picture. Exit codes are 0 (written), 1 (unreadable input, usage error, or `--strict` with another
@@ -205,15 +216,21 @@ Web: `cd apps/wordcraft-web && trunk serve`, then open <http://127.0.0.1:8771/?s
 
 WordCraft was designed to be driven by people *and* by AI agents.
 
+Build the CLI (`cargo build --release -p wordcraft-cli`) and register it with your agent tool as a
+stdio MCP server, by the absolute path of the binary (the build doesn't put it on `PATH`):
+
 ```sh
-claude mcp add wordcraft -- wordcraft-cli mcp                  # headless documents
-# confine the agent to folders: wordcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
-wordcraft --control 7981 &                                     # or drive the running app…
-claude mcp add wordcraft-app -- wordcraft-cli mcp --connect 127.0.0.1:7981
+# in the open window, after File › Options › Agents › Let AI agents use this window: its agent folder as both roots
+/abs/path/target/release/wordcraft-cli mcp --automation-read-root ~/Documents/ArtCraft/Agents/WordCraft --automation-write-root ~/Documents/ArtCraft/Agents/WordCraft
+# headless documents; the agent reads only inside the first folder and writes only inside the second
+/abs/path/target/release/wordcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
 ```
 
+The server needs both roots and refuses to start without them. It sends calls to the open window
+only when the roots are WordCraft's agent folders, where the window lets agents read and write.
+
 Tools include `list_commands`, `execute`, `batch`, `type_text`, `select_text`, `inspect_document`,
-`render_page`, `save_document`, and, with a running app, `screenshot`, `click` and `key`. Agents
+`render_page` and `save_document`. Agents
 can check their work through `inspect_document` without screenshots. See [docs/mcp.md](docs/mcp.md)
 and the [control protocol](docs/control-protocol.md). Macros record any sequence of commands and
 play it back (`tools.recordMacro`, `tools.macros`).
@@ -281,7 +298,8 @@ into `%LOCALAPPDATA%\Programs\ArtCraft\WordCraft`, and needs no administrator ri
 and asks for an administrator. Install only one copy: a copy for another scope is refused, so
 uninstall first to change who WordCraft is installed for. Installers and executables are code-signed.
 
-**If the app doesn't open on Windows:** the desktop app initializes only DirectX 12 by default.
+**If the app doesn't open on Windows:** on 64-bit builds with a usable DirectX 12 GPU, the
+desktop app initializes only DirectX 12 by default.
 Letting wgpu also create an OpenGL instance can crash some graphics drivers (AMD's
 `atio6axx.dll`) before the window appears, so the app would flash in Task Manager and quit.
 `WGPU_BACKEND` overrides the default for troubleshooting (for example `dx12` or `vulkan`). In
@@ -384,9 +402,12 @@ emerge --ask app-office/wordcraft-bin
 
 ### FreeBSD
 
+Prebuilt FreeBSD release archives target FreeBSD 15.1 or newer; FreeBSD 14.x is not supported by these builds.
+
 | Build | File |
 |---|---|
 | x86_64 | `wordcraft-<ver>-freebsd-x86_64.tar.gz` |
+| aarch64 | `wordcraft-<ver>-freebsd-aarch64.tar.gz` |
 
 ### Web (WebAssembly)
 
@@ -418,6 +439,13 @@ stand on its own.
 | <img src="https://raw.githubusercontent.com/storytold/texturecraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.texturecraft.png" alt="" width="32" height="32"> | **TextureCraft** | 3D texture painting | [GitHub](https://github.com/storytold/texturecraft) | [Website](https://getartcraft.com/apps/texturecraft) |
 | <img src="https://raw.githubusercontent.com/storytold/craft-anything/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.craft-anything.png" alt="" width="32" height="32"> | **Craft Anything** | See how any software works, then build your own | [GitHub](https://github.com/storytold/craft-anything) | [Website](https://getartcraft.com/apps/craft-anything) |
 | <img src="https://raw.githubusercontent.com/tangency-labs/solidcraft/main/assets/icons/app/linux/exports/hicolor/64x64/apps/io.tangencylabs.solidcraft.png" alt="" width="32" height="32"> | **SolidCraft** | Parametric 3D CAD by Tangency Labs (community app) | [GitHub](https://github.com/tangency-labs/solidcraft) | |
+| <img src="https://raw.githubusercontent.com/storytold/anicraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.anicraft.png" alt="" width="32" height="32"> | **AniCraft** | 2D vector animation | [GitHub: AniCraft](https://github.com/storytold/anicraft) | [Website](https://getartcraft.com/apps/anicraft) |
+|  | **ArtCraft** | AI-assisted image and video creation | [GitHub: ArtCraft](https://github.com/storytold/artcraft) | [Website](https://getartcraft.com/) |
+| <img src="https://raw.githubusercontent.com/storytold/craft-launcher/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.artcraft-launcher.png" alt="" width="32" height="32"> | **ArtCraft Launcher** | Discover and install Craft apps | [GitHub: ArtCraft Launcher](https://github.com/storytold/craft-launcher) | [Releases](https://github.com/storytold/craft-launcher/releases) |
+| <img src="https://raw.githubusercontent.com/storytold/fontcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.fontcraft.png" alt="" width="32" height="32"> | **FontCraft** | Browse, compare and manage fonts | [GitHub: FontCraft](https://github.com/storytold/fontcraft) |  |
+| <img src="https://raw.githubusercontent.com/storytold/loopcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.loopcraft.png" alt="" width="32" height="32"> | **LoopCraft** | Beats, patterns and songs | [GitHub: LoopCraft](https://github.com/storytold/loopcraft) |  |
+| <img src="https://raw.githubusercontent.com/storytold/materialcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.materialcraft.png" alt="" width="32" height="32"> | **MaterialCraft** | Procedural materials | [GitHub: MaterialCraft](https://github.com/storytold/materialcraft) | [Website](https://getartcraft.com/apps/materialcraft) |
+| <img src="https://raw.githubusercontent.com/storytold/stencilcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.stencilcraft.png" alt="" width="32" height="32"> | **StencilCraft** | Stencil design and cutting preparation | [GitHub: StencilCraft](https://github.com/storytold/stencilcraft) |  |
 
 And [**ArtCraft**](https://getartcraft.com/) itself, our AI image and video studio for artists who want real control.
 
