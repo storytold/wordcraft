@@ -1191,8 +1191,7 @@ fn finish_flat_data_end(
                 }
             } else if frag.len() as u64 <= pkg_limits.max_part && might_have_element_inside_text_tag_utf8(frag) {
                 let xml_data_ns = hoisted_ns_frame_from_raw_tag(src.get(p.xml_data_tag_range.clone()).unwrap_or_default());
-                p.pending_span =
-                    Some(PendingFlatSpan::Xml { range: start..end_pos, xml_data_ns, xml_data_hoist: popped_hoist, preserve_space });
+                p.pending_span = Some(PendingFlatSpan::Xml { range: start..end_pos, xml_data_ns, xml_data_hoist: popped_hoist, preserve_space });
             }
         }
     } else if let Some(start) = p.binary_data_start.take()
@@ -3783,9 +3782,7 @@ mod tests {
         use std::cell::Cell;
 
         let sentinel = "ENCRYPTED_SERIALIZED_STORY_SENTINEL";
-        let doc = format!(
-            r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>{sentinel}<w:tab/>A<w:tab/>B</w:t></w:r></w:p>{DOC_CLOSE}"#
-        );
+        let doc = format!(r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>{sentinel}<w:tab/>A<w:tab/>B</w:t></w:r></w:p>{DOC_CLOSE}"#);
         let fixed_doc = normalize_xml(doc.as_bytes()).expect("story normalizes");
         let fixed_len = fixed_doc.len();
         assert!(fixed_len > doc.len(), "normalization expands story bytes");
