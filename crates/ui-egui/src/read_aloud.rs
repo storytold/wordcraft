@@ -14,9 +14,9 @@ use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::dialog::Dialog;
 use craft::ui::display::{Shade, Text};
+use craft::ui::form::{FieldDecimals, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
 use craft::ui::notices::Notice;
-use craft::ui::value_drag::Slider;
 use egui::{Align2, Ui, vec2};
 use serde_json::json;
 use wordcraft_engine::speech::{MAX_RATE, MIN_RATE, State};
@@ -80,6 +80,22 @@ fn reads_shown_document(app: &WordApp) -> bool {
     app.session.read_aloud.document == Some(app.session.document_id())
 }
 
+/// The player and Options show the same rate. Apply the committed value so dragging the
+/// slider previews the speed without restarting the current sentence on every movement.
+pub(crate) fn speed_control(ui: &mut Ui, rate: f32) -> Option<f64> {
+    SliderField::new(tl!("Speed"), Bind::given(f64::from(rate)), f64::from(MIN_RATE)..=f64::from(MAX_RATE))
+        .step(0.05)
+        .field_decimals(FieldDecimals::Fixed(2))
+        .layout(SliderFieldLayout::Inline)
+        .short(true)
+        .unit(tl!("×"))
+        .show(ui)
+        .edit
+        .events
+        .committed()
+        .copied()
+}
+
 /// The player: a modeless dialog shown each pass from the body of the window it belongs to, while
 /// the reading is open. It borrows the app, so the dialog host cannot own it.
 // PLAN: assumed caller (app-hub, `app/frame.rs:142`) passes the window body's Ui.
@@ -136,19 +152,11 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
             };
             Text::new(what).shade(Shade::Muted).role(TypeRole::Caption).show(ui);
         });
-        // Speed: sent when the drag is committed, so dragging doesn't restart the sentence.
-        let mut rate = f64::from(app.session.read_aloud.rate());
         Row::new().show(ui, |ui, _| {
-            let value_text = format!("{rate:.2}×");
-            let slider = Slider::new(Bind::bound(&mut rate), f64::from(MIN_RATE)..=f64::from(MAX_RATE))
-                .label(tl!("Speed"))
-                .step(0.05)
-                .value_text(value_text)
-                .show(ui);
-            if let Some(value) = slider.events.committed() {
-                run = Some(("readAloud.speed", json!({"value": *value})));
+            if let Some(value) = speed_control(ui, app.session.read_aloud.rate()) {
+                run = Some(("readAloud.speed", json!({"value": value})));
             }
-            if Button::new(tl!("1×")).tooltip(tl!("Normal speed")).show(ui).clicked() {
+            if Button::new(tl!("Normal speed")).show(ui).clicked() {
                 run = Some(("readAloud.speed", json!({"value": 1.0})));
             }
         });
@@ -193,6 +201,33 @@ mod tests {
             },
             app,
         )
+    }
+
+    #[test]
+    fn player_commits_a_dragged_speed_on_release() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.session.read_aloud.open = true;
+        let mut h = harness(app);
+        h.run_steps(4);
+        let track = h.get_by_role_and_label(Role::Slider, "Speed").rect();
+        let at = |fraction| track.lerp_inside(vec2(fraction, 0.5));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        // Normal speed starts one fifth of the way from 0.5× to 3×.
+        h.event(egui::Event::PointerMoved(at(0.2)));
+        h.event(button(at(0.2), true));
+        h.step();
+        for fraction in [0.35, 0.5, 0.65, 0.8] {
+            h.event(egui::Event::PointerMoved(at(fraction)));
+            h.step();
+        }
+        assert_eq!(h.state().session.read_aloud.rate(), 1.0, "dragging should not restart speech");
+        h.event(button(at(0.8), false));
+        h.run_steps(4);
+        assert!(h.state().session.read_aloud.rate() > 2.0);
+        assert_eq!(h.state().ui.read_aloud_rate, h.state().session.read_aloud.rate());
+        h.get_by_role_and_label(Role::Button, "Normal speed").click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.read_aloud.rate(), 1.0);
     }
 
     /// #1885: The Read Aloud player opens as a modeless dialog and closes from its title bar close action.
