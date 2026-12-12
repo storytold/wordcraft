@@ -4285,11 +4285,20 @@ fn deliberately_expand_ignorable_entities(raw: &[u8], decls: &BTreeMap<String, S
                     };
                     out.push(char::from_u32(code)?);
                 } else {
-                    let replacement = decls.get(name).filter(|text| text.find(['&', '<']).is_none())?;
+                    let replacement = decls.get(name)?;
                     // Test the bound against the borrowed replacement before
-                    // copying it: a large replacement is never appended only
-                    // to be rejected by the length check below.
-                    if out.len() > 8192usize.saturating_sub(replacement.len()) {
+                    // spending any per-byte work on it: a replacement that
+                    // cannot fit yields no value whatever its content, so
+                    // neither the plain-text scan below nor the copy is
+                    // spent on it, only to be rejected by the length check
+                    // after the loop. The sum is compared, not the
+                    // difference: with an empty output the saturating
+                    // difference of an oversized replacement is zero, and
+                    // 0 > 0 let the copy through.
+                    if out.len().saturating_add(replacement.len()) > 8192 {
+                        return None;
+                    }
+                    if replacement.find(['&', '<']).is_some() {
                         return None;
                     }
                     out.push_str(replacement);
@@ -6112,6 +6121,36 @@ mod tests {
         // A replacement containing markup is not plain text and yields no value.
         decls.insert("markup".to_string(), "<w:p/>".to_string());
         assert_eq!(deliberately_expand_ignorable_entities(b"&markup;", &decls), None);
+    }
+
+    #[test]
+    fn deliberately_expand_ignorable_entities_checks_the_bound_before_copying() {
+        let mut decls = BTreeMap::new();
+        decls.insert("exact".to_string(), "x".repeat(8192));
+        decls.insert("over".to_string(), "x".repeat(8193));
+        // Exactly at the bound the replacement is delivered; one byte over, no value.
+        assert_eq!(deliberately_expand_ignorable_entities(b"&exact;", &decls).map(|v| v.len()), Some(8192));
+        assert_eq!(deliberately_expand_ignorable_entities(b"&over;", &decls), None);
+        // A preceding literal counts toward the same bound.
+        assert_eq!(deliberately_expand_ignorable_entities(b"a&exact;", &decls), None);
+
+        // The return value cannot distinguish a guard that runs before the
+        // copy from one that copies and only then rejects: both return
+        // None (with an empty output the old guard compared 0 > 0 and still
+        // appended an oversized replacement). The pin is therefore the
+        // codebase's timing idiom: with an 8 MiB replacement, a
+        // copy-then-reject path moves 32 GiB over 4,000 calls, while the
+        // pre-copy guard returns immediately.
+        decls.insert("huge".to_string(), "x".repeat(8 * 1024 * 1024));
+        let start = std::time::Instant::now();
+        for _ in 0..4_000 {
+            assert_eq!(deliberately_expand_ignorable_entities(b"&huge;", &decls), None);
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "oversized replacements were copied before rejection: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
