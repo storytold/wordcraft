@@ -21,13 +21,13 @@ pub(super) fn ranges(app: &WordApp, layout: &DocLayout) -> Vec<(usize, wordcraft
     let native = &session.sel.focus;
     let Some(native_para) = session.doc.para_at(native) else { return Vec::new() };
     let is_start = |object: &InlineObject| matches!(object, InlineObject::CommentStart { id: marker } if *marker == id);
-    if !native_para.object_at(native.off).is_some_and(&is_start) {
+    if !native_para.object_at(native.off).is_some_and(is_start) {
         return Vec::new();
     }
     let doc = page_doc(app);
     let (start, para) = if std::ptr::eq(doc, &session.doc) {
         (native.clone(), native_para)
-    } else if let Some(para) = doc.para_at(native).filter(|para| para.object_at(native.off).is_some_and(&is_start)) {
+    } else if let Some(para) = doc.para_at(native).filter(|para| para.object_at(native.off).is_some_and(is_start)) {
         (native.clone(), para)
     } else {
         // A command preview can move the anchor and leave its own caret elsewhere.
