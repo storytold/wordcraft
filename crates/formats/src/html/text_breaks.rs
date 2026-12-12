@@ -41,12 +41,16 @@ pub fn keep_text_breaks<'a>(html: &'a str, text: &str) -> Cow<'a, str> {
         };
         let at = from + at;
         // At most as many line feeds as the plain text has in the gap: more are the page's source.
-        let mut kept = (usize::MAX, 0);
+        // `feeds` is sorted by gap, so the plain text's feeds are counted once per gap.
+        let mut kept = (usize::MAX, 0, 0); // (gap, feeds the plain text has there, kept so far)
         for (gap, range) in run.feeds {
-            let first = text.feeds.partition_point(|f| f.0 < at + gap);
-            let have = text.feeds.get(first..).map_or(0, |r| r.iter().take_while(|f| f.0 == at + gap).count());
-            kept = if kept.0 == gap { (gap, kept.1 + 1) } else { (gap, 1) };
-            if kept.1 <= have {
+            if kept.0 != gap {
+                let first = text.feeds.partition_point(|f| f.0 < at + gap);
+                let have = text.feeds.get(first..).map_or(0, |r| r.iter().take_while(|f| f.0 == at + gap).count());
+                kept = (gap, have, 0);
+            }
+            if kept.2 < kept.1 {
+                kept.2 += 1;
                 breaks.push(range);
             }
         }
