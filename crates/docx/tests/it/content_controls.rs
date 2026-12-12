@@ -1201,3 +1201,44 @@ fn flat_opc_binary_story_with_ignored_nested_elements_repairs_wrapped_text() {
     let d = wordcraft_docx::read_xml(flat.as_bytes()).expect("Flat OPC binary story with nested element must open");
     assert_eq!(d.plain_text(StoryRef::Body), "Split binary story");
 }
+
+/// A Flat OPC `pkg:part` without any payload element does not reserve its part name, so a later
+/// `pkg:part` with the same name is still repaired; an explicit empty `<pkg:xmlData/>` still
+/// reserves the name because the unpacker stores it as an empty part.
+#[test]
+fn flat_opc_dataless_part_does_not_shadow_later_story_while_empty_xmldata_still_reserves_name() {
+    let doc_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>"#;
+    let doc_xml = format!(
+        r#"<w:document {NS} xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rIdH1"/></w:sectPr></w:body></w:document>"#,
+        p(&t("Second part recovered"))
+    );
+    let hdr_xml = format!(r#"<w:hdr {NS}><w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p></w:hdr>"#, p(&t("Shadowed header")));
+
+    let flat = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+  <pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">
+    <pkg:xmlData>{ROOT_RELS}</pkg:xmlData>
+  </pkg:part>
+  <pkg:part pkg:name="/word/_rels/document.xml.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">
+    <pkg:xmlData>{doc_rels}</pkg:xmlData>
+  </pkg:part>
+  <pkg:part pkg:name="/word/document.xml" pkg:contentType="application/xml"/>
+  <pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">
+    <pkg:xmlData>{doc_xml}</pkg:xmlData>
+  </pkg:part>
+  <pkg:part pkg:name="/word/header1.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml">
+    <pkg:xmlData/>
+  </pkg:part>
+  <pkg:part pkg:name="/word/header1.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml">
+    <pkg:xmlData>{hdr_xml}</pkg:xmlData>
+  </pkg:part>
+</pkg:package>"#
+    );
+
+    let d = wordcraft_docx::read_xml(flat.as_bytes()).expect("Flat OPC must open");
+    assert_eq!(d.plain_text(StoryRef::Body), "Second part recovered");
+    if let Some(hid) = d.last_section.headers.default {
+        assert_eq!(d.plain_text(StoryRef::Part(hid)), "", "explicit empty xmlData must reserve header1.xml");
+    }
+}

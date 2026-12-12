@@ -761,7 +761,9 @@ enum PendingFlatSpan {
 }
 
 struct FlatPartState {
+    norm: String,
     key: String,
+    is_story_ct: bool,
     keep: bool,
     xml_data_start: Option<usize>,
     binary_data_start: Option<usize>,
@@ -1171,21 +1173,19 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                             return None;
                         }
                         if is_pkg_name(&ns, &name, "part") {
-                            let (key, keep) = match attrs_local(&attrs, "name").map(normalize_opc_path).filter(|n| !n.is_empty()) {
+                            let (norm, key) = match attrs_local(&attrs, "name").map(normalize_opc_path).filter(|n| !n.is_empty()) {
                                 Some(norm) => {
                                     let key = norm.to_ascii_lowercase();
-                                    // First part with a given name wins, matching `craft_docx::flat::store`.
-                                    let keep = seen.insert(key.clone());
-                                    if keep && attrs_local(&attrs, "contentType").is_some_and(is_story_content_type) {
-                                        ct_stories.push(norm);
-                                    }
-                                    (key, keep)
+                                    (norm, key)
                                 }
-                                None => (String::new(), false),
+                                None => (String::new(), String::new()),
                             };
+                            let is_story_ct = attrs_local(&attrs, "contentType").is_some_and(is_story_content_type);
                             cur_part = Some(FlatPartState {
+                                norm,
                                 key,
-                                keep,
+                                is_story_ct,
+                                keep: false,
                                 xml_data_start: None,
                                 binary_data_start: None,
                                 binary_repair_range: None,
@@ -1199,23 +1199,38 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                         }
                     }
                     3 => {
-                        // Mirror `craft_docx::flat::unpack_within`: once a non-empty `pkg:xmlData`
-                        // ends, `p.data` is cleared so subsequent `pkg:xmlData`/`pkg:binaryData`
-                        // siblings in the same `pkg:part` are still charged before `store` drops
-                        // the duplicate name. Repair selection stays restricted to the first payload.
+                        // Mirror `craft_docx::flat::unpack_within`: a part name is reserved in
+                        // `store` only when a payload (`pkg:xmlData` or `pkg:binaryData`) is
+                        // present, so a data-less `<pkg:part/>` does not shadow a later part with
+                        // the same name. Once a non-empty `pkg:xmlData` ends, `p.data` is cleared
+                        // so subsequent sibling payloads in the same `pkg:part` are still charged
+                        // before `store` drops the duplicate name; repair selection stays
+                        // restricted to the first payload.
                         if let Some(p) = cur_part.as_mut()
                             && !p.binary_active
                             && p.xml_data_start.is_none()
                         {
-                            if is_pkg_name(&ns, &name, "xmlData") {
-                                p.first_payload_active = !p.got_data;
-                                p.got_data = true;
-                                p.xml_data_start = Some(span.end);
-                            } else if is_pkg_name(&ns, &name, "binaryData") {
-                                p.first_payload_active = !p.got_data;
-                                p.got_data = true;
-                                p.binary_data_start = Some(span.end);
-                                p.binary_active = true;
+                            let is_xml = is_pkg_name(&ns, &name, "xmlData");
+                            let is_bin = !is_xml && is_pkg_name(&ns, &name, "binaryData");
+                            if is_xml || is_bin {
+                                if !p.got_data {
+                                    p.got_data = true;
+                                    p.first_payload_active = true;
+                                    if !p.key.is_empty() && seen.insert(p.key.clone()) {
+                                        p.keep = true;
+                                        if p.is_story_ct {
+                                            ct_stories.push(std::mem::take(&mut p.norm));
+                                        }
+                                    }
+                                } else {
+                                    p.first_payload_active = false;
+                                }
+                                if is_xml {
+                                    p.xml_data_start = Some(span.end);
+                                } else {
+                                    p.binary_data_start = Some(span.end);
+                                    p.binary_active = true;
+                                }
                             }
                         }
                     }
