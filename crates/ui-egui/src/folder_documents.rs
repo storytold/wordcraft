@@ -220,16 +220,14 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
 }
 
 fn local_absolute(path: &Path) -> bool {
-    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
-        return false;
-    }
     #[cfg(windows)]
-    return matches!(
+    if !matches!(
         path.components().next(),
         Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
-    );
-    #[cfg(not(windows))]
-    true
+    ) {
+        return false;
+    }
+    path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
 }
 
 fn plain_metadata(path: &Path) -> io::Result<Metadata> {
