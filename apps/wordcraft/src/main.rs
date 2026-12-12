@@ -23,6 +23,8 @@ mod launch_profile;
 #[cfg(target_os = "macos")]
 mod native_menu;
 mod nightly_session;
+#[cfg(target_os = "macos")]
+mod panel_menu;
 mod prefs;
 mod process_identity;
 mod profile_root;
@@ -58,6 +60,10 @@ struct App {
     app: WordApp,
     #[cfg(target_os = "macos")]
     native_menu: Option<craft::menu::NativeMenu>,
+    #[cfg(target_os = "macos")]
+    panel_menu: panel_menu::PanelMenu,
+    #[cfg(target_os = "macos")]
+    file_service: Arc<FileService>,
     /// The native panels behind the file service the app reaches through `Host::files`.
     panels: FilePanels,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -93,7 +99,7 @@ impl App {
         if let Some(menu) = &mut self.native_menu {
             native_menu::update(menu, &mut self.app, ctx);
         }
-        self.pump_file_panels(frame);
+        self.pump_file_panels(ctx, frame);
         // A quit that waits for nothing (the documents are answered for) closes the root window.
         if self.app.quit_requested && !self.app.printing.busy() {
             WindowHost::of(ctx).act(egui::ViewportId::ROOT, WindowAction::Close);
@@ -109,10 +115,10 @@ impl App {
             embed::before_ui(ui.ctx(), frame);
         }
         self.app.ui(ui);
-        self.pump_file_panels(frame);
+        self.pump_file_panels(ui.ctx(), frame);
     }
 
-    fn pump_file_panels(&mut self, frame: Option<&eframe::Frame>) {
+    fn pump_file_panels(&mut self, _ctx: &egui::Context, frame: Option<&eframe::Frame>) {
         #[cfg(target_os = "macos")]
         if let Some(owner) = self.app.file_panel_owner() {
             let window = self.app.window_viewport(owner).and_then(|viewport| self.dialog_windows.get(viewport));
@@ -126,6 +132,7 @@ impl App {
             } else {
                 self.panels.pump_with(self.app.dialog_host_mut(), None::<&winit::window::Window>);
             }
+            self.sync_panel_menu(_ctx);
             return;
         }
         #[cfg(target_os = "linux")]
@@ -150,6 +157,21 @@ impl App {
             return;
         }
         self.panels.pump_with(self.app.dialog_host_mut(), frame);
+        #[cfg(target_os = "macos")]
+        self.sync_panel_menu(_ctx);
+    }
+
+    /// macOS: the panel's Edit menu while an Open or Save panel or its sheet is the key window.
+    #[cfg(target_os = "macos")]
+    fn sync_panel_menu(&mut self, ctx: &egui::Context) {
+        use craft::host::Files as _;
+
+        let pending = self.file_service.pending_pick().is_some();
+        self.panel_menu.sync(pending);
+        if pending {
+            // A native panel can become key between egui frames.
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
     }
 
     /// Everything that must happen before the process ends, whichever way the window closes.
@@ -896,10 +918,11 @@ fn main() -> eframe::Result {
         // The interface language: the saved choice, else the system's.
         let lang = wordcraft_ui_egui::i18n::Lang::from_pref(&settings.lock().get().language);
         let (file_service, panels) = FileService::new(Wake::new(wake.clone()));
+        let file_service = Arc::new(file_service);
         let host = Arc::new(
             Host::builder(wordcraft_ui_egui::APP)
                 .i18n(wordcraft_ui_egui::i18n::catalogs())
-                .files(Arc::new(file_service))
+                .files(file_service.clone())
                 .settings(Arc::new(settings.clone()))
                 .lang(lang.craft_lang())
                 .build(),
@@ -1051,6 +1074,10 @@ fn main() -> eframe::Result {
         Ok(Box::new(App {
             #[cfg(target_os = "macos")]
             native_menu: native_menu::install(&ctx, &app),
+            #[cfg(target_os = "macos")]
+            panel_menu: panel_menu::PanelMenu::default(),
+            #[cfg(target_os = "macos")]
+            file_service,
             app,
             panels,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1247,13 +1274,14 @@ mod smoke {
             // The test finds the prompt's button in the AccessKit tree, which egui builds only once AccessKit is on
             // (a screen reader turns it on in the app; `Frames::over` keeps the context's own options).
             ctx.enable_accesskit();
-            let (files, panels) = FileService::new(Wake::new(|| {}));
+            let (file_service, panels) = FileService::new(Wake::new(|| {}));
+            let file_service = Arc::new(file_service);
             let (settings, _) = prefs::open(false, &mut Store::in_memory());
             let lang = wordcraft_ui_egui::i18n::Lang::from_pref(&settings.lock().get().language);
             let host = Arc::new(
                 Host::builder(wordcraft_ui_egui::APP)
                     .i18n(wordcraft_ui_egui::i18n::catalogs())
-                    .files(Arc::new(files))
+                    .files(file_service.clone())
                     .settings(Arc::new(settings.clone()))
                     .lang(lang.craft_lang())
                     .build(),
@@ -1273,6 +1301,10 @@ mod smoke {
                 app: App {
                     #[cfg(target_os = "macos")]
                     native_menu: None,
+                    #[cfg(target_os = "macos")]
+                    panel_menu: panel_menu::PanelMenu::default(),
+                    #[cfg(target_os = "macos")]
+                    file_service,
                     app,
                     panels,
                     #[cfg(any(target_os = "macos", target_os = "linux"))]

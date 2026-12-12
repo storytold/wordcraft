@@ -61,6 +61,10 @@ winresource = "0.1"
 # kAEOpenDocuments Apple event, which winit doesn't handle (#27).
 craft = { workspace = true, features = ["platform-apple-events", "menu"] }
 winit = { version = "0.30", default-features = false }
+# Native edit shortcuts for the macOS Open and Save panels.
+muda = { version = "0.21", default-features = false }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSMenu", "NSWindow", "NSPanel", "NSSavePanel"] }
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["x11"] }
@@ -83,3 +87,11 @@ craft = { workspace = true, features = ["update"] }
 # The nightly Windows identity: an explicit AppUserModelID, so Nightly gets its own taskbar
 # button instead of sharing the stable app's (#16335's rule for the suite).
 winsafe = { version = "=0.0.29", default-features = false, features = ["user", "shell"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# Inspect the native menu and panel types in mac_panel_menu_appkit.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSMenuItem", "NSColorPanel"] }
+
+[[test]]
+name = "mac_panel_menu_appkit"
+harness = false
