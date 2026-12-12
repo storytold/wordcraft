@@ -176,6 +176,15 @@ impl eframe::App for App {
     /// Hands the app what the runtime gathered since the last frame (fired commands) and the
     /// runtime the input the app gives back, before any pass of the frame runs.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // egui enables `show_unaligned` by default in debug builds, painting an orange "Unaligned"
+        // over any widget whose rect lands on a fractional pixel. The ribbon's tab-change slide
+        // offsets its row by a fraction, so switching tabs left-to-right sprinkles those warnings
+        // over the toolbar. They are a developer hint, not interface text: turn them off once.
+        // Release builds have no DebugOptions at all, and the overlay is off there by default.
+        #[cfg(debug_assertions)]
+        static NO_UNALIGNED: std::sync::Once = std::sync::Once::new();
+        #[cfg(debug_assertions)]
+        NO_UNALIGNED.call_once(|| ctx.all_styles_mut(|s| s.debug.show_unaligned = false));
         // Once per frame, before any pass; the files stay in `raw` for the runtime's own reading.
         let files = dropped_files(raw);
         if !files.is_empty() {
