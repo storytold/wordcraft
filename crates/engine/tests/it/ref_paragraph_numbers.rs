@@ -201,7 +201,8 @@ fn relative_number_keeps_context_already_in_the_target_label() {
     assert_eq!(got, ["1.1.1", "1.1.1", "1.1.1"]);
 }
 
-/// Cached values of unsupported switches, missing targets and locked fields are not replaced with paragraph text.
+/// Cached values of unsupported switches, missing targets and locked fields are not replaced with
+/// paragraph text. `\t` is supported (#7272): `REF _Root \n \t` on scheme 1's `%1.` shows `1`.
 #[test]
 fn unsupported_or_unresolvable_numeric_refs_preserve_their_cache() {
     let body = [
@@ -224,7 +225,9 @@ fn unsupported_or_unresolvable_numeric_refs_preserve_their_cache() {
     let mut s = open(&body);
     let before = fields(&s);
     s.run("references.updateFields", &json!({"all":true})).unwrap();
-    assert_eq!(fields(&s), before);
+    let mut want = before.clone();
+    want[1].1 = "1".into();
+    assert_eq!(fields(&s), want);
 }
 
 /// Updating, undoing and saving keep the field instructions and their numeric results intact.

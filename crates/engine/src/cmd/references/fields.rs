@@ -469,13 +469,13 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
                         if has_switch(instr, 'p') {
                             None
                         } else if let Some(sw) = ['w', 'r', 'n'].into_iter().find(|c| has_switch(instr, *c)) {
-                            if has_switch(instr, 'd') || has_switch(instr, 't') {
-                                continue; // Preserve cached results for unsupported delimiter/text switches.
+                            if has_switch(instr, 'd') {
+                                continue; // Preserve cached results for the unsupported delimiter switch.
                             }
                             let numbers = numbers.get_or_insert_with(|| para_numbers(&s.doc));
                             let from = (story == StoryRef::Body).then_some(&path);
                             let paths = bookmark_paths.get_or_insert_with(|| body_bookmark_paths(&s.doc));
-                            paths.get(target).and_then(|tp| ref_number(numbers, tp, from, sw))
+                            paths.get(target).and_then(|tp| ref_number(numbers, tp, from, sw, has_switch(instr, 't')))
                         } else {
                             bookmark_text(&s.doc, target).or_else(|| {
                                 let key = target.to_lowercase();

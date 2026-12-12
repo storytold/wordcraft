@@ -1233,6 +1233,178 @@ fn full_context_ref_keeps_an_ancestor_when_the_label_contains_literal_percent_ze
     }
 }
 
+/// #7272: a numbered REF carrying `\t` (suppress non-numbers) updates like the same REF without
+/// it, showing only the numbers of the bookmarked paragraph's label (`Item 1` → `1`); `\d`
+/// still keeps the stored result.
+#[test]
+fn numbered_ref_with_t_switch_updates_and_suppresses_non_numbers() {
+    use std::sync::Arc;
+    use wordcraft_doc::numbering::Level;
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::{Document, ListKind};
+
+    // The bookmarked numbered paragraph's label is `Item 1`.
+    {
+        let mut doc = Document::from_text("First item\nRefs ");
+        let numbering = Arc::make_mut(&mut doc.numbering);
+        let num = numbering.add_list(ListKind::Numbered);
+        numbering.nums[0].level_overrides = vec![(0, Level { text: "Item %1".into(), ..Default::default() })];
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
+        let mut s = Session::new(doc);
+        s.run("select.text", &json!({"text": "First item"})).unwrap();
+        s.run("insert.bookmark", &json!({"name": "Mark"})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        for instr in [r"REF Mark \n", r"REF Mark \n \t", r"REF Mark \w \t", r"REF Mark \r \t", r"REF Mark \w", r"REF Mark \r", r"REF Mark \w \d /"] {
+            s.run("insert.field", &json!({"instr": instr})).unwrap();
+            s.run("text.insert", &json!({"text": " "})).unwrap();
+        }
+        let refs = stale_last_paragraph(&mut s, "stale");
+        update_fields(&mut s).unwrap();
+        assert_eq!(
+            results_in(&s.doc, &refs),
+            ["Item 1", "1", "1", "1", "Item 1", "Item 1", "stale"],
+            "\\n, \\n\\t, \\w\\t, \\r\\t, \\w, \\r, \\w\\d/ on label `Item 1`"
+        );
+    }
+    // A numeric-only label also refreshes with `\t` present, and shows the same number without it.
+    {
+        let mut doc = Document::from_text("Only number\nRefs ");
+        let numbering = Arc::make_mut(&mut doc.numbering);
+        let num = numbering.add_list(ListKind::Numbered);
+        numbering.nums[0].level_overrides = vec![(0, Level { text: "%1.".into(), ..Default::default() })];
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
+        let mut s = Session::new(doc);
+        s.run("select.text", &json!({"text": "Only number"})).unwrap();
+        s.run("insert.bookmark", &json!({"name": "NumMark"})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        for instr in [r"REF NumMark \n \t", r"REF NumMark \w \t", r"REF NumMark \n"] {
+            s.run("insert.field", &json!({"instr": instr})).unwrap();
+            s.run("text.insert", &json!({"text": " "})).unwrap();
+        }
+        let refs = stale_last_paragraph(&mut s, "stale");
+        update_fields(&mut s).unwrap();
+        assert_eq!(results_in(&s.doc, &refs), ["1", "1", "1"], "numeric-only label `1.`");
+    }
+}
+
+/// `\t` suppression searches each label part for the formatted values as that label itself
+/// renders them: legal numbering (every level in decimal) follows the `legal` flag of the
+/// level whose template the label is, so an ancestor part and the own part can render the same
+/// counter differently (`Chapter 1.` with `(a)`, or `Chapter a.` with `(1)`). Suppressing a
+/// part with the other part's rendering would find no number in it and keep its whole label
+/// (`Chapter 1(a)` / `Chapter a(1)`).
+#[test]
+fn ref_t_suppression_uses_each_labels_own_legal_rendering() {
+    use std::sync::Arc;
+    use wordcraft_doc::numbering::Level;
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::section::NumFormat;
+    use wordcraft_doc::{Document, ListKind};
+
+    // (ancestor level legal, own level legal, `\n\t` result, `\w\t` result)
+    for (ancestor_legal, own_legal, plain, full) in [(true, false, "(a)", "1(a)"), (false, true, "(1)", "a(1)")] {
+        let mut doc = Document::from_text("Parent\nTarget\nRefs ");
+        let numbering = Arc::make_mut(&mut doc.numbering);
+        let num = numbering.add_list(ListKind::Numbered);
+        numbering.nums[0].level_overrides = vec![
+            (0, Level { format: NumFormat::LowerLetter, text: "Chapter %1.".into(), legal: ancestor_legal, ..Default::default() }),
+            (1, Level { format: NumFormat::LowerLetter, text: "(%2)".into(), legal: own_legal, ..Default::default() }),
+        ];
+        for level in 0..=1u8 {
+            doc.para_mut(StoryRef::Body, &Path::top(usize::from(level))).unwrap().props.numbering = Some(NumRef { num, level });
+        }
+        let mut s = Session::new(doc);
+        s.run("select.text", &json!({"text": "Target"})).unwrap();
+        s.run("insert.bookmark", &json!({"name": "Mark"})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        for instr in [r"REF Mark \n \t", r"REF Mark \w \t"] {
+            s.run("insert.field", &json!({"instr": instr})).unwrap();
+            s.run("text.insert", &json!({"text": " "})).unwrap();
+        }
+        let refs = stale_last_paragraph(&mut s, "stale");
+        update_fields(&mut s).unwrap();
+        assert_eq!(results_in(&s.doc, &refs), [plain, full], "ancestor legal {ancestor_legal}, own legal {own_legal}");
+    }
+}
+
+/// #7272: a bullet level shown in a legal label renders in decimal there (the doc counter's
+/// label rendering converts every non-`none`, non-`decimalZero` placeholder to decimal under a
+/// legal label), so `\t` suppression keeps its value: `Item 1.2` → `1.2`. Without legal, the
+/// bullet placeholder renders empty (`Item .2`) and suppression keeps only the `.2` the label
+/// actually shows.
+#[test]
+fn ref_t_suppression_retains_a_bullet_level_a_legal_label_renders_decimal() {
+    use std::sync::Arc;
+    use wordcraft_doc::numbering::Level;
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::section::NumFormat;
+    use wordcraft_doc::{Document, ListKind};
+
+    for (legal, want) in [(true, "1.2"), (false, ".2")] {
+        let mut doc = Document::from_text("Parent\nTarget\nRefs ");
+        let numbering = Arc::make_mut(&mut doc.numbering);
+        let num = numbering.add_list(ListKind::Numbered);
+        numbering.nums[0].level_overrides = vec![
+            (0, Level { format: NumFormat::Bullet, text: "\u{2022}".into(), ..Default::default() }),
+            (1, Level { format: NumFormat::Decimal, text: "Item %1.%2".into(), start: 2, legal, ..Default::default() }),
+        ];
+        for level in 0..=1u8 {
+            doc.para_mut(StoryRef::Body, &Path::top(usize::from(level))).unwrap().props.numbering = Some(NumRef { num, level });
+        }
+        let mut s = Session::new(doc);
+        s.run("select.text", &json!({"text": "Target"})).unwrap();
+        s.run("insert.bookmark", &json!({"name": "Mark"})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        for instr in [r"REF Mark \n \t", r"REF Mark \w \t"] {
+            s.run("insert.field", &json!({"instr": instr})).unwrap();
+            s.run("text.insert", &json!({"text": " "})).unwrap();
+        }
+        let refs = stale_last_paragraph(&mut s, "stale");
+        update_fields(&mut s).unwrap();
+        assert_eq!(results_in(&s.doc, &refs), [want, want], "legal {legal}");
+    }
+}
+
+/// #7272: two instances of one abstract list overriding the ancestor level differently share
+/// the counter cache's ancestor label (rendered by the first instance, `Chapter a.`), so a
+/// descendant of the second instance suppresses that cached prefix with the first instance's
+/// formatted value (`a`), not its own recomputation (`1`, which the cached label does not
+/// show). The unsuppressed `\w` still shows the shared cached label whole, as before.
+#[test]
+fn ref_t_suppression_uses_the_cached_ancestors_rendered_numbers() {
+    use std::sync::Arc;
+    use wordcraft_doc::numbering::Level;
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::section::NumFormat;
+    use wordcraft_doc::{Document, ListKind};
+
+    let mut doc = Document::from_text("Parent\nTarget\nRefs ");
+    let numbering = Arc::make_mut(&mut doc.numbering);
+    let first = numbering.add_list(ListKind::Numbered);
+    numbering.nums[0].level_overrides = vec![(0, Level { format: NumFormat::LowerLetter, text: "Chapter %1.".into(), ..Default::default() })];
+    let mut second = numbering.num(first).unwrap().clone();
+    second.id = first + 1;
+    second.level_overrides = vec![
+        (0, Level { format: NumFormat::Decimal, text: "Part %1.".into(), ..Default::default() }),
+        (1, Level { format: NumFormat::LowerLetter, text: "(%2)".into(), ..Default::default() }),
+    ];
+    let second_id = second.id;
+    numbering.nums.push(second);
+    doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(NumRef { num: first, level: 0 });
+    doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.numbering = Some(NumRef { num: second_id, level: 1 });
+    let mut s = Session::new(doc);
+    s.run("select.text", &json!({"text": "Target"})).unwrap();
+    s.run("insert.bookmark", &json!({"name": "Mark"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    for instr in [r"REF Mark \n \t", r"REF Mark \w \t", r"REF Mark \w"] {
+        s.run("insert.field", &json!({"instr": instr})).unwrap();
+        s.run("text.insert", &json!({"text": " "})).unwrap();
+    }
+    let refs = stale_last_paragraph(&mut s, "stale");
+    update_fields(&mut s).unwrap();
+    assert_eq!(results_in(&s.doc, &refs), ["(a)", "a(a)", "Chapter a(a)"]);
+}
+
 /// A REF showing the bookmarked paragraph's number (`\r`, `\n`, `\w`), which output doesn't
 /// compute, keeps its stored number when printed or exported rather than show the paragraph's
 /// text; a plain REF to the same bookmark is filled in.
