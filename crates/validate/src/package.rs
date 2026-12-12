@@ -1003,80 +1003,68 @@ struct CentralDirectory<'a> {
     truncated: bool,
 }
 
-/// Whether a prefix-anchored footer's declared comment is really its own.
-enum Claim {
-    /// No enclosing layout disputes the comment: the footer owns it.
-    Honored,
-    /// A verified enclosing layout contains the claimant: the record is
-    /// embedded in an enclosing entry, and its declared comment is that
-    /// entry's data, not a comment at all.
-    Embedded,
-    /// A rival extent overlaps the claim but cannot be resolved within the
-    /// walk budget: ownership stays undecided and the scan reports it rather
-    /// than silently awarding or denying the comment.
-    Contested,
+/// A forward-only cursor over the EOCD signature starts of one input. The
+/// scan's overlap queries arrive with non-decreasing lower bounds (its
+/// candidate footers move forward), so all queries together advance the
+/// cursor once across the input: checking whether a declared comment holds a
+/// footer-like record costs one pass in total, never a rescan per footer.
+struct SigStarts<'a> {
+    bytes: &'a [u8],
+    /// The first signature start at or after the last query's lower bound,
+    /// once found; later queries reuse it while it stays in range.
+    pending: Option<usize>,
+    /// No signature start exists at or after the point the cursor reached.
+    drained: bool,
+    /// Scanning resumes at this offset when no start is pending.
+    resume: usize,
 }
 
-/// Adjudicate a prefix-anchored footer's claim to the bytes between its record
-/// and `boundary`. Prefix anchoring proves the claimant's entries tile up to
-/// their directory, but never that the bytes before them are a stub: a
-/// one-member archive stored inside an enclosing entry — in a local extra
-/// field, or in a stored part's data — is prefix-anchored too, and its
-/// declared comment can run across the enclosing archive's real footer. The
-/// claim stands only when no rival footer in the claimed span describes a
-/// different directory whose entries provably start at or before the
-/// claimant's: such a rival is an enclosing layout, and a verified enclosing
-/// layout takes precedence over an embedded claim however far the inner
-/// comment runs. A rival describing the SAME directory is the claimant's own
-/// footer copied into its comment, which the archive-copy construction
-/// established as the claimant's to own.
-fn prefix_claim(bytes: &[u8], footer: usize, boundary: usize, walks: &mut FooterWalks, limit: usize) -> Claim {
-    let claimant = directory_at(bytes, footer);
-    let mut contested = false;
-    let mut at = footer + 22;
-    while at + 22 <= boundary {
-        if u32_at(bytes, at) == Some(0x0605_4B50) {
-            match walks.footer(bytes, at, limit) {
-                Footer::Verified(_) | Footer::PrefixAnchored(_) => {
-                    let rival = directory_at(bytes, at);
-                    if rival != claimant {
-                        match (
-                            claimant.and_then(|(start, count)| directory_base(bytes, start, count)),
-                            rival.and_then(|(start, count)| directory_base(bytes, start, count)),
-                        ) {
-                            (Some(_), None) => contested = true,
-                            (Some(own), Some(base)) if base <= own => return Claim::Embedded,
-                            (Some(own), Some(base)) if own < base && base <= footer => contested = true,
-                            _ => {}
-                        }
-                    }
-                }
-                Footer::Undecided(_) => contested = true,
-                Footer::Unanchored(_) => {
-                    // An unanchored rival proves no extent of its own; only a
-                    // declared directory base at or before the claimant's
-                    // footer could still enclose it, and walking cannot
-                    // resolve that either way.
-                    if let Some((start, count)) = directory_at(bytes, at)
-                        && let Some(base) = directory_base(bytes, start, count)
-                        && base <= footer
-                    {
-                        contested = true;
-                    }
-                }
-                Footer::Rejected => {}
-            }
-        }
-        at += 1;
+impl<'a> SigStarts<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pending: None, drained: false, resume: 0 }
     }
-    if contested { Claim::Contested } else { Claim::Honored }
+
+    /// Whether a 22-byte EOCD record starts in `[lo, hi)`: a signature at
+    /// `at` with the whole record in bounds (`at + 22 <= len`).
+    fn any_in(&mut self, lo: usize, hi: usize) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.bytes*2";
+            scope: "one forward pass over the input's EOCD signature starts, shared by every overlap query of the scan";
+            loss: "none; a signature start is only ever reported, never owned";
+            fallback: "report a start only when the pass reaches it in bounds";
+            package_loss: "independent";
+        }
+
+        if let Some(at) = self.pending {
+            if at >= lo {
+                return at < hi;
+            }
+            // The pending start is behind this query; resume after it.
+            self.pending = None;
+            self.resume = at + 1;
+        }
+        if self.drained {
+            return false;
+        }
+        let mut at = self.resume.max(lo);
+        while at + 22 <= self.bytes.len() {
+            if u32_at(self.bytes, at) == Some(0x0605_4B50) {
+                self.pending = Some(at);
+                return at < hi;
+            }
+            at += 1;
+        }
+        self.drained = true;
+        false
+    }
 }
 
 /// Look for an EOCD whose comment ends immediately before another local header.
 fn check_concatenated_archives(bytes: &[u8], readable: bool, acc: &mut Acc) {
     observation_contract! {
         rules: "PKG-CONCATENATED";
-        collections: "field.entries*5,field.first*1";
+        collections: "field.entries*4,field.first*1";
         scope: "input-budgeted EOCD scan respecting declared comments and at most two candidate archive splits";
         loss: "split budget, an unsupported boundary layout, or incomplete isolated package loading";
         fallback: "report incomplete coverage for unresolved candidate boundaries";
@@ -1092,10 +1080,11 @@ fn check_concatenated_archives(bytes: &[u8], readable: bool, acc: &mut Acc) {
     }
     let mut remaining = CANDIDATE_LIMIT;
     let mut unresolved = false;
-    let mut comment_end = 0;
+    let mut blocked_end = 0;
+    let mut sig_starts = SigStarts::new(bytes);
     let mut walks = FooterWalks::new(acc.limits.entries);
     for (footer, byte) in bytes.iter().enumerate() {
-        if footer < comment_end || *byte != b'P' || u32_at(bytes, footer) != Some(0x0605_4B50) {
+        if footer < blocked_end || *byte != b'P' || u32_at(bytes, footer) != Some(0x0605_4B50) {
             continue;
         }
         let Some(comment) = u16_at(bytes, footer + 20) else {
@@ -1106,43 +1095,38 @@ fn check_concatenated_archives(bytes: &[u8], readable: bool, acc: &mut Acc) {
         // so a later footer-like record that ends the input keeps the boundary in play, as for the first archive.
         let header_follows = u32_at(bytes, boundary) == Some(0x0403_4B50);
         let stub_candidate = !header_follows && boundary < bytes.len() && exact_ends.first().is_some_and(|&last| last >= boundary);
-        // Without a comment the footer cannot anchor anything, and its walk only matters when something follows.
-        if comment == 0 && !header_follows && !stub_candidate {
+        // Comment ownership is never adjudicated. A declared comment that itself holds an EOCD
+        // signature start makes the boundary unresolvable: the record inside the comment cannot be
+        // told apart from a footer the comment hides, so no split is certified from this footer or
+        // from any record starting inside its comment span, and the boundary is reported
+        // unresolved below. A comment holding no signature start hides no candidate — the scan
+        // only ever reacts to signature starts — so nothing is skipped for it either.
+        let in_bounds_comment = comment != 0 && boundary <= bytes.len();
+        let overlaps_eocd = in_bounds_comment && sig_starts.any_in(footer + 22, boundary);
+        // A footer whose comment holds no footer-like record anchors nothing when nothing follows
+        // it, and its walk only matters when something follows.
+        if !overlaps_eocd && !header_follows && !stub_candidate {
             continue;
         }
-        // Only a footer verified as an archive's own may anchor its declared comment. A record stored in
-        // entry data can pass the cheap preflight and must not hide a later real footer.
         let first_count = match walks.footer(bytes, footer, acc.limits.entries) {
-            Footer::Verified(count) => {
-                if comment != 0 && boundary <= bytes.len() {
-                    comment_end = boundary;
-                }
-                Some(count)
-            }
-            Footer::PrefixAnchored(count) => {
-                // Prefix anchoring proves the entries tile to their directory,
-                // not that the bytes before them are a stub: the record could
-                // be embedded in an enclosing entry, its declared comment
-                // covering the enclosing archive's real footer. The claim to
-                // the comment is provisional until prefix_claim adjudicates
-                // it: an embedded claim must not skip the enclosing footer,
-                // and a contested claim is reported, not silently awarded.
-                // Either way the footer still counts for the split below.
-                if comment != 0 && boundary <= bytes.len() {
-                    match prefix_claim(bytes, footer, boundary, &mut walks, acc.limits.entries) {
-                        Claim::Honored => comment_end = boundary,
-                        Claim::Embedded => {}
-                        Claim::Contested => unresolved = true,
-                    }
+            Footer::Verified(count) | Footer::PrefixAnchored(count) | Footer::Unanchored(count) => {
+                if overlaps_eocd {
+                    unresolved = true;
+                    blocked_end = blocked_end.max(boundary);
+                    continue;
                 }
                 Some(count)
             }
             Footer::Undecided(count) => {
                 // Too large to walk within the entry budget: neither trusted nor dismissed.
-                unresolved |= comment != 0 && boundary <= bytes.len();
+                if overlaps_eocd {
+                    unresolved = true;
+                    blocked_end = blocked_end.max(boundary);
+                    continue;
+                }
+                unresolved |= in_bounds_comment;
                 Some(count)
             }
-            Footer::Unanchored(count) => Some(count),
             Footer::Rejected => None,
         };
         if !header_follows && !stub_candidate {
@@ -1604,33 +1588,6 @@ fn local_compressed(extra: &[u8], uncompressed: u32, compressed: u32) -> Option<
 /// Size is deliberately ignored, matching the existing directory walk's count-driven policy.
 fn archive_count_at(bytes: &[u8], footer: usize) -> Option<u64> {
     directory_at(bytes, footer).map(|(_, count)| count)
-}
-
-/// The lowest local-header offset a directory's records resolve to: the base
-/// the archive's entries provably start from. Lighter than a footer walk — no
-/// abutment or identification is checked — so a rival footer's extent can be
-/// compared against a claimant's without proving the rival outright. `None`
-/// when any record's fields cannot be read or resolved.
-fn directory_base(bytes: &[u8], start: usize, count: u64) -> Option<usize> {
-    let mut base: Option<usize> = None;
-    let mut at = start;
-    for _ in 0..count {
-        if u32_at(bytes, at) != Some(0x0201_4B50) {
-            return None;
-        }
-        let compressed = u32_at(bytes, at + 20)?;
-        let uncompressed = u32_at(bytes, at + 24)?;
-        let name_len = usize::from(u16_at(bytes, at + 28)?);
-        let extra_len = usize::from(u16_at(bytes, at + 30)?);
-        let comment_len = usize::from(u16_at(bytes, at + 32)?);
-        let offset = u32_at(bytes, at + 42)?;
-        let extra = bytes.get(at + 46 + name_len..at + 46 + name_len + extra_len)?;
-        let (_, _, local) = central_fields(extra, uncompressed, compressed, offset)?;
-        let local = usize::try_from(local).ok()?;
-        base = Some(base.map_or(local, |lowest: usize| lowest.min(local)));
-        at = at.checked_add(46 + name_len + extra_len + comment_len)?;
-    }
-    base
 }
 
 /// True when the footer is a ZIP32 record whose this-disk count differs from its total or whose disk numbers
