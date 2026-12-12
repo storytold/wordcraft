@@ -596,8 +596,14 @@ fn collapsed_table_cell_rects(
     layout: &DocLayout,
     doc: &wordcraft_doc::Document,
     segments: &[(Pos, Pos)],
+    table_paragraphs: bool,
 ) -> Vec<(usize, wordcraft_geom::Rect)> {
     let mut out = Vec::new();
+    // A collapsed caret inside a cell (plain column selection) has a segment here too, but no
+    // cell contents are selected: only `tools.selectAllTables` should paint full-cell geometry.
+    if !table_paragraphs {
+        return out;
+    }
     for (a, b) in segments {
         if a != b {
             continue;
@@ -608,16 +614,22 @@ fn collapsed_table_cell_rects(
             continue;
         }
         for (pi, page) in layout.pages.iter().enumerate() {
-            for item in &page.items {
-                if let Placed::Cell { rect, table: placed_table, row: placed_row, cell: placed_cell, story, covered: false, .. } = item
-                    && *story == a.story
-                    && *placed_table == table
-                    && *placed_row == row
-                    && *placed_cell == cell
-                {
-                    out.push((pi, *rect));
+            // Header/footer cells are placed in their own vectors, outside `page.items`.
+            let mut collect = |placed: &[Placed]| {
+                for item in placed {
+                    if let Placed::Cell { rect, table: placed_table, row: placed_row, cell: placed_cell, story, covered: false, .. } = item
+                        && *story == a.story
+                        && *placed_table == table
+                        && *placed_row == row
+                        && *placed_cell == cell
+                    {
+                        out.push((pi, *rect));
+                    }
                 }
-            }
+            };
+            collect(&page.items);
+            collect(&page.header);
+            collect(&page.footer);
         }
     }
     out
@@ -641,7 +653,8 @@ fn selection_page_rects(app: &mut WordApp, layout: &DocLayout) -> Vec<(usize, wo
             }
         }
     } else if let Some(segs) = app.session.column_segments() {
-        collapsed_table_cell_rects(layout, &app.session.doc, segs)
+        let table_paragraphs = app.session.column.as_ref().is_some_and(|c| c.table_paragraphs);
+        collapsed_table_cell_rects(layout, &app.session.doc, segs, table_paragraphs)
     } else {
         Vec::new()
     }
@@ -664,7 +677,8 @@ fn live_selection_screen_rects(app: &mut WordApp, pages: &[PlacedPage]) -> Vec<R
             }
         }
     } else if let Some(segs) = app.session.column_segments() {
-        collapsed_table_cell_rects(&layout, &app.session.doc, segs)
+        let table_paragraphs = app.session.column.as_ref().is_some_and(|c| c.table_paragraphs);
+        collapsed_table_cell_rects(&layout, &app.session.doc, segs, table_paragraphs)
     } else {
         Vec::new()
     };
