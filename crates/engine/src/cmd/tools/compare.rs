@@ -1431,7 +1431,13 @@ fn strip_row_props(r: &wordcraft_doc::props::RowProps) -> wordcraft_doc::props::
 
 /// Strip revision bookkeeping and structural merge fields from cell properties.
 fn strip_cell_props(c: &wordcraft_doc::props::CellProps) -> wordcraft_doc::props::CellProps {
-    wordcraft_doc::props::CellProps { fmt_change: None, span: 0, vmerge: wordcraft_doc::props::VMerge::None, ..c.clone() }
+    wordcraft_doc::props::CellProps {
+        fmt_change: None,
+        merge_change: None,
+        span: 0,
+        vmerge: wordcraft_doc::props::VMerge::None,
+        ..c.clone()
+    }
 }
 
 /// Build a formatting [`wordcraft_doc::props::PropChange`] when formatting tracking is active and
@@ -1488,6 +1494,7 @@ fn diff_table(
         rb.props.fmt_change = record_prop_change(doc, ctx, strip_row_props(&ra.props), &rb.props);
         for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
             cb.props.fmt_change = None;
+            cb.props.merge_change = None;
             cb.props.fmt_change = record_cell_change(doc, ctx, &ca.props, &cb.props);
             if ca.blocks != cb.blocks {
                 cb.blocks = diff_blocks(doc, &ca.blocks, &cb.blocks, ctx, depth + 1);

@@ -5349,6 +5349,70 @@ fn compare_clears_revised_prior_revisions_on_matched_paragraph() {
     assert_eq!(p_acc.props.align, Some(Align::Center));
 }
 
+/// Endpoint equivalence (#5570 item 3): a revised cell carrying a foreign `merge_change` (e.g. a
+/// pending split at revision 0) on the `diff_table` media-difference path must have its foreign
+/// `merge_change` cleared and must not trigger a spurious `fmt_change` or bind to Compare's Insert
+/// revision.
+#[test]
+fn compare_diff_table_clears_foreign_cell_merge_change() {
+    use wordcraft_doc::props::{CellMergeChange, CellPicture, MergeMark};
+    use wordcraft_doc::table::{Cell, Row, Table};
+
+    let make_doc = |pic: &[u8], with_split: bool| -> Document {
+        let mut d = Document::from_text("x");
+        let media = d.add_media(pic.to_vec(), "png");
+        let mut c0 = Cell::with_text("Pic");
+        c0.props.picture = Some(Box::new(CellPicture { media, size: [10.0, 10.0], ..Default::default() }));
+        let mut c1 = Cell::with_text("Other");
+        if with_split {
+            c1.props.merge_change = Some(CellMergeChange { rev: 0, v_merge: None, v_merge_orig: Some(MergeMark::Restart) });
+            d.revisions.push(wordcraft_doc::Revision {
+                kind: RevisionKind::Format,
+                author: "RevisedPrior".into(),
+                date: "2020-01-01T00:00:00Z".into(),
+                date_utc: None,
+                move_name: None,
+            });
+        }
+        let t = Table {
+            grid: vec![100.0, 100.0],
+            rows: vec![Row { cells: vec![c0, c1], ..Default::default() }],
+            ..Default::default()
+        };
+        d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+        d
+    };
+
+    let orig = make_doc(b"pic-orig", false);
+    let rev = make_doc(b"pic-rev", true);
+    let mut direct_rej = Session::new(orig.clone());
+    direct_rej.run("review.rejectAll", &json!({})).unwrap();
+    let mut direct_acc = Session::new(rev.clone());
+    direct_acc.run("review.acceptAll", &json!({})).unwrap();
+
+    let (s, r) = compare_saved_json("diff_table_merge_change", orig, &rev, json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 1, "only the cell picture change counts, not foreign merge_change: {r}");
+    let t = s.doc.body[0].as_table().unwrap();
+    assert!(t.rows[0].cells[1].props.merge_change.is_none(), "foreign merge_change cleared in diff_table");
+    assert!(t.rows[0].cells[1].props.fmt_change.is_none(), "no spurious fmt_change recorded for foreign merge_change");
+
+    let mut cmp_acc = Session::new(s.doc.clone());
+    cmp_acc.run("review.acceptAll", &json!({})).unwrap();
+    let pic_bytes = |d: &Document| {
+        let key = &d.body[0].as_table().unwrap().rows[0].cells[0].props.picture.as_ref().unwrap().media;
+        d.media.get(key).map(|b| (**b).clone())
+    };
+    assert_eq!(pic_bytes(&cmp_acc.doc), pic_bytes(&direct_acc.doc));
+    assert!(cmp_acc.doc.revisions.is_empty());
+    assert!(cmp_acc.doc.body[0].as_table().unwrap().rows[0].cells[1].props.merge_change.is_none());
+
+    let mut cmp_rej = Session::new(s.doc.clone());
+    cmp_rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(pic_bytes(&cmp_rej.doc), pic_bytes(&direct_rej.doc));
+    assert!(cmp_rej.doc.revisions.is_empty());
+    assert!(cmp_rej.doc.body[0].as_table().unwrap().rows[0].cells[1].props.merge_change.is_none());
+}
+
 /// A pre-existing revised-side `run.ins = Some(0)` must not collide with Compare's own `Insert`
 /// revision at index 0 (`own_insert` check in `Recorder::para`) and suppress recording a real
 /// formatting difference on the same run.
