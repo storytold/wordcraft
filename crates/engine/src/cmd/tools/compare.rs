@@ -10,7 +10,8 @@ use wordcraft_doc::para::OBJ;
 pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
 
 /// What Compare / Combine compares (the More >> settings of Word's dialog).
-struct CompareOptions {
+#[derive(Default)]
+pub(super) struct CompareOptions {
     /// Differences only in letter case count as changes.
     case: bool,
     /// Differences only in white space count as changes.
@@ -2128,4 +2129,146 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         }
     }
     p
+}
+
+/// Alignment step within a run of changed blocks.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RunPair {
+    Diff(usize, usize),
+    Del(usize),
+    Ins(usize),
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+const MAX_RUN_ALIGN_CELLS: usize = 1_000_000;
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn section_incompatible(a: &Paragraph, b: &Paragraph, opts: &CompareOptions, plain_revised: bool) -> bool {
+    !plain_revised && opts.formatting && a.section.is_some() != b.section.is_some()
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn positional_fallback(n: usize, m: usize, old_b: &[Arc<Block>], new_b: &[Arc<Block>], opts: &CompareOptions, plain_rev: bool) -> Vec<RunPair> {
+    let mut pairs = Vec::with_capacity(n.max(m));
+    for x in 0..n.max(m) {
+        match (old_b.get(x), new_b.get(x)) {
+            (Some(a), Some(b)) if matches!((&**a, &**b), (Block::Para(pa), Block::Para(pb)) if !section_incompatible(pa, pb, opts, plain_rev)) => {
+                pairs.push(RunPair::Diff(x, x));
+            }
+            _ => {
+                if x < n {
+                    pairs.push(RunPair::Del(x));
+                }
+                if x < m {
+                    pairs.push(RunPair::Ins(x));
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// Pairs blocks in an edited run between exact matches using bounded similarity DP,
+/// falling back to positional pairing when limits or budgets are exceeded.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn align_block_run(
+    old_blocks: &[Arc<Block>],
+    new_blocks: &[Arc<Block>],
+    opts: &CompareOptions,
+    plain_revised: bool,
+    budget: &mut u64,
+    mut score_para: impl FnMut(usize, &Paragraph, usize, &Paragraph, &mut u64) -> Option<u32>,
+) -> Vec<RunPair> {
+    let (n, m) = (old_blocks.len(), new_blocks.len());
+    if n == 0 {
+        return (0..m).map(RunPair::Ins).collect();
+    }
+    if m == 0 {
+        return (0..n).map(RunPair::Del).collect();
+    }
+    if n == 1 && m == 1 {
+        return match (old_blocks.first().map(|x| &**x), new_blocks.first().map(|x| &**x)) {
+            (Some(Block::Para(pa)), Some(Block::Para(pb))) if !section_incompatible(pa, pb, opts, plain_revised) => vec![RunPair::Diff(0, 0)],
+            _ => vec![RunPair::Del(0), RunPair::Ins(0)],
+        };
+    }
+    if n.saturating_mul(m) > MAX_RUN_ALIGN_CELLS {
+        return positional_fallback(n, m, old_blocks, new_blocks, opts, plain_revised);
+    }
+    let Some(scores) = compute_align_scores(old_blocks, new_blocks, opts, plain_revised, budget, &mut score_para) else {
+        return positional_fallback(n, m, old_blocks, new_blocks, opts, plain_revised);
+    };
+    dp_align_from_scores(&scores, old_blocks, new_blocks, opts, plain_revised)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn dp_align_from_scores(scores: &[u32], old_b: &[Arc<Block>], new_b: &[Arc<Block>], opts: &CompareOptions, plain_rev: bool) -> Vec<RunPair> {
+    let (n, m) = (old_b.len(), new_b.len());
+    let stride = m.saturating_add(1);
+    let mut dp = vec![0u32; n.saturating_add(1).saturating_mul(stride)];
+    for u in 0..n {
+        for v in 0..m {
+            let mut best = dp[u * stride + v + 1].max(dp[(u + 1) * stride + v]);
+            let score = scores[u * m + v];
+            if score > 0 {
+                best = best.max(dp[u * stride + v].saturating_add(score));
+            }
+            dp[(u + 1) * stride + v + 1] = best;
+        }
+    }
+    if dp[n * stride + m] == 0 && n == m {
+        return positional_fallback(n, m, old_b, new_b, opts, plain_rev);
+    }
+    backtrack_align_dp(scores, &dp, n, m)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn compute_align_scores(
+    old_b: &[Arc<Block>],
+    new_b: &[Arc<Block>],
+    opts: &CompareOptions,
+    plain_rev: bool,
+    budget: &mut u64,
+    score_para: &mut impl FnMut(usize, &Paragraph, usize, &Paragraph, &mut u64) -> Option<u32>,
+) -> Option<Vec<u32>> {
+    let (n, m) = (old_b.len(), new_b.len());
+    let mut scores = vec![0u32; n.saturating_mul(m)];
+    for (u, ob) in old_b.iter().enumerate() {
+        let Block::Para(pa) = &**ob else { continue };
+        for (v, nb) in new_b.iter().enumerate() {
+            let Block::Para(pb) = &**nb else { continue };
+            if section_incompatible(pa, pb, opts, plain_rev) {
+                continue;
+            }
+            scores[u * m + v] = score_para(u, pa, v, pb, budget)?;
+        }
+    }
+    Some(scores)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn backtrack_align_dp(scores: &[u32], dp: &[u32], n: usize, m: usize) -> Vec<RunPair> {
+    let stride = m.saturating_add(1);
+    let mut pairs = Vec::with_capacity(n.max(m));
+    let (mut u, mut v) = (n, m);
+    while u > 0 || v > 0 {
+        let cur = dp[u * stride + v];
+        let ps = if u > 0 && v > 0 { scores[(u - 1) * m + v - 1] } else { 0 };
+        if u > 0 && v > 0 && ps > 0 && cur == dp[(u - 1) * stride + v - 1].saturating_add(ps) {
+            pairs.push(RunPair::Diff(u - 1, v - 1));
+            u -= 1;
+            v -= 1;
+        } else if v > 0 && (u == 0 || cur == dp[u * stride + v - 1]) {
+            pairs.push(RunPair::Ins(v - 1));
+            v -= 1;
+        } else if u > 0 {
+            pairs.push(RunPair::Del(u - 1));
+            u -= 1;
+        } else {
+            break;
+        }
+    }
+    pairs.reverse();
+    pairs
 }
