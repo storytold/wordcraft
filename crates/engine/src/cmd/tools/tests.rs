@@ -5413,6 +5413,57 @@ fn compare_diff_table_clears_foreign_cell_merge_change() {
     assert!(cmp_rej.doc.body[0].as_table().unwrap().rows[0].cells[1].props.merge_change.is_none());
 }
 
+/// Regression (#5570 item 5): structural row grid offsets (`grid_before`/`w_before`/`grid_after`/
+/// `w_after`) must also be excluded from row snapshots on the `diff_table` media-difference path.
+#[test]
+fn compare_diff_table_excludes_row_grid_offsets_from_row_revisions() {
+    use wordcraft_doc::props::{CellPicture, RowProps};
+    use wordcraft_doc::table::{Cell, Row, Table};
+
+    let make_doc = |pic: &[u8], w_before: Option<f32>, cant_split: bool| -> Document {
+        let mut d = Document::from_text("x");
+        let media = d.add_media(pic.to_vec(), "png");
+        let mut c0 = Cell::with_text("Pic");
+        c0.props.picture = Some(Box::new(CellPicture { media, size: [10.0, 10.0], ..Default::default() }));
+        let t = Table {
+            grid: vec![100.0, 100.0],
+            rows: vec![Row {
+                props: RowProps { grid_before: 1, w_before, cant_split, ..Default::default() },
+                cells: vec![c0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+        d
+    };
+
+    // 1. Only w_before (100 -> 80) + cell picture change: only 1 change (cell picture), no row fmt_change.
+    let (s1, r1) = compare_saved_json("diff_table_w_before_only", make_doc(b"orig", Some(100.0), false), &make_doc(b"rev", Some(80.0), false), json!({"author": "Comparer"}));
+    assert_eq!(r1["changes"], 1, "w_before change must not emit a spurious row revision: {r1}");
+    let row1 = &s1.doc.body[0].as_table().unwrap().rows[0];
+    assert!(row1.props.fmt_change.is_none(), "no w:trPrChange recorded for w_before on diff_table path");
+    assert_eq!(row1.props.grid_before, 1, "live grid_before preserved");
+    assert_eq!(row1.props.w_before, Some(80.0), "live w_before preserved");
+
+    // 2. Real row formatting change (`cant_split`) alongside w_before (100 -> 80) + cell picture:
+    //    row snapshot excludes structural widths and Reject keeps live offsets.
+    let (mut s2, r2) = compare_saved_json("diff_table_w_before_fmt", make_doc(b"orig", Some(100.0), false), &make_doc(b"rev", Some(80.0), true), json!({"author": "Comparer"}));
+    assert_eq!(r2["changes"], 2, "cell picture + cant_split = 2 changes: {r2}");
+    let row2 = &s2.doc.body[0].as_table().unwrap().rows[0];
+    let ch = row2.props.fmt_change.as_ref().expect("cant_split recorded w:trPrChange");
+    assert_eq!(ch.old.grid_before, 0, "snapshot excludes grid_before");
+    assert_eq!(ch.old.w_before, None, "snapshot excludes w_before");
+    let diff = crate::cmd::fmt_revisions::row_diff(&row2.props);
+    assert!(diff.iter().any(|d| d["prop"] == "cantSplit"));
+    assert!(diff.iter().all(|d| !matches!(d["prop"].as_str(), Some("gridBefore" | "wBefore" | "gridAfter" | "wAfter"))));
+
+    s2.run("review.rejectAll", &json!({})).unwrap();
+    let rej_row = &s2.doc.body[0].as_table().unwrap().rows[0];
+    assert!(!rej_row.props.cant_split);
+    assert_eq!(rej_row.props.grid_before, 1);
+    assert_eq!(rej_row.props.w_before, Some(80.0));
+}
 /// A pre-existing revised-side `run.ins = Some(0)` must not collide with Compare's own `Insert`
 /// revision at index 0 (`own_insert` check in `Recorder::para`) and suppress recording a real
 /// formatting difference on the same run.
