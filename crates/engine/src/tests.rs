@@ -18022,6 +18022,27 @@ fn an_if_unchanged_save_leaves_a_file_another_program_changed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #10091: Save as Template keeps the document's password, so a protected document is not put on
+/// disk in the clear as a template.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_protected_document_is_saved_as_an_encrypted_template() {
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("wordcraft-10091-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = crate::Session::new(wordcraft_doc::Document::from_text("Quarterly numbers"));
+    s.run("file.encrypt", &json!({"password": "hunter2"})).unwrap();
+    for name in ["memo.dotx", "memo.dotm"] {
+        let path = dir.join(name);
+        s.run("file.saveTemplate", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert!(wordcraft_docx::is_encrypted(&std::fs::read(&path).unwrap()), "{name} is written encrypted");
+        let (opened, encrypted) = crate::io::open_path_with(&path, Some("hunter2")).unwrap();
+        assert!(encrypted, "{name} reopens as an encrypted template");
+        assert_eq!(opened.plain_text(StoryRef::Body), "Quarterly numbers", "{name} retains the document text");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #9865: a template saved over the document's own file is the file now, so AutoSave goes on
 /// from it instead of taking WordCraft's own write for another program's.
 #[test]
