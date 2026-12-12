@@ -1322,7 +1322,13 @@ fn empty_rendered_number_paths(s: &Session) -> BTreeSet<Path> {
         // A label equals the template's literal text only when every `%N` placeholder rendered
         // empty. That covers the Roman start-0 case (`%1` -> "", `%1.` -> ".") while keeping
         // generated symbols like Chicago's `*` and literal templates like `RESPONSE:` out.
-        if has_placeholder(&def.text) && label == template_literal(&def.text) {
+        // Both scans must use the same 64-character prefix the renderer expands
+        // (`render_label` take(MAX_LEVEL_TEXT), numbering.rs): native JSON loading can preserve a
+        // template longer than 64 characters, and comparing the untruncated literal against the
+        // truncated rendered label misclassifies the paragraph as non-empty (#10126 review,
+        // finding 4898000346).
+        let rendered: String = def.text.chars().take(64).collect();
+        if has_placeholder(&rendered) && label == template_literal(&rendered) {
             empty.insert(path);
         }
     }
@@ -1651,6 +1657,28 @@ mod tests {
             assert_eq!(r["cleaned"], json!(1), "template {template:?}: {r}");
             assert_eq!(texts(&s), ["1.1 Zero", "One"], "template {template:?}: keep the prefix whose list renders no number");
         }
+    }
+
+    #[test]
+    fn cleanup_clamps_a_long_template_to_the_renderer_limit_before_the_empty_check() {
+        // Native JSON loading preserves templates longer than 64 characters, but `render_label`
+        // expands only the first 64 (`MAX_LEVEL_TEXT`, numbering.rs). A `upperRoman` list starting
+        // at 0 with `%1` followed by 63 periods renders 62 periods; the literal of the untruncated
+        // template would be 63 periods and fail the empty-label comparison, so cleanup would strip
+        // the paragraph's only (`1.1 `) number (#10126 review, finding 4898000346).
+        let template = format!("%1{}", ".".repeat(63));
+        let mut s = session("1.1 Scope");
+        let num = s.run("list.define", &json!({"levels": [{"format": "upperRoman", "text": "%1", "start": 0}], "apply": false})).unwrap()["num"].as_u64().unwrap() as u32;
+        // Simulate a native-loaded long template by injecting the full text into the level
+        // override (list.define itself clamps to 64).
+        let numbering = std::sync::Arc::make_mut(&mut s.doc.numbering);
+        if let Some(n) = numbering.nums.iter_mut().find(|n| n.id == num) {
+            n.level_overrides.push((0, wordcraft_doc::numbering::Level { format: wordcraft_doc::section::NumFormat::UpperRoman, text: template, start: 0, ..Default::default() }));
+        }
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+        let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
+        assert_eq!(r["cleaned"], json!(0), "the long template renders no number, so the manual prefix is not redundant: {r}");
+        assert_eq!(texts(&s), ["1.1 Scope"], "the manual prefix must be kept");
     }
 
     #[test]
