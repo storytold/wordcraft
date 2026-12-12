@@ -1,0 +1,1 @@
+- 2026-12-11 · Nightly releases its profile lock when the session ends, even if a child process still holds a copy of the file descriptor (#8369).
