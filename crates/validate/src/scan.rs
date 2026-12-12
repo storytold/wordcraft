@@ -1816,7 +1816,7 @@ fn note_withheld(state: &State, part: &str, acc: &mut Acc) {
 fn mark_block_content(state: &mut State, id: &ElemId, attrs: &[Attribute], own_on_stack: bool) {
     observation_contract! {
         rules: "-";
-        collections: "field.frames*2,field.tc_binding_ends*3";
+        collections: "field.frames*2,field.ns_values*1,field.tc_binding_ends*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1833,21 +1833,25 @@ fn mark_block_content(state: &mut State, id: &ElemId, attrs: &[Attribute], own_o
     if id.unresolved {
         // It may be a paragraph or a table (by its local name): the cell has block
         // content whose terminal kind is a candidate, keyed by the namespace
-        // binding in effect for its prefix.
-        let binding = cell_binding_key(state, id, attrs, own_on_stack);
-        if let Some(f) = state.frames.last_mut().filter(|f| f.is_tc) {
-            f.tc_has_block = true;
-            f.tc_unresolved_candidate = true;
-            match binding {
-                Some(key) => {
-                    if let Some(slot) = f.tc_binding_ends.iter_mut().find(|(k, _)| *k == key) {
-                        slot.1 = end;
-                    } else {
-                        f.tc_binding_ends.push((key, end));
-                    }
+        // binding in effect for its prefix. Only the immediately enclosing
+        // frame can consume the candidate, so it is checked before the
+        // binding is resolved: the resolution searches the declaration
+        // scopes and is wasted on any other parent. The key is borrowed for
+        // the slot comparison and owned only when a new slot is inserted.
+        let Some(f) = state.frames.last_mut().filter(|f| f.is_tc) else {
+            return;
+        };
+        f.tc_has_block = true;
+        f.tc_unresolved_candidate = true;
+        match cell_binding_key(&state.ns_values, id, attrs, own_on_stack) {
+            Some(key) => {
+                if let Some(slot) = f.tc_binding_ends.iter_mut().find(|(k, _)| k[..] == key[..]) {
+                    slot.1 = end;
+                } else {
+                    f.tc_binding_ends.push((key.into_owned(), end));
                 }
-                None => f.tc_end = f.tc_end.with_unresolved_block(end),
             }
+            None => f.tc_end = f.tc_end.with_unresolved_block(end),
         }
         return;
     }
@@ -1867,10 +1871,10 @@ fn mark_block_content(state: &mut State, id: &ElemId, attrs: &[Attribute], own_o
 /// raw value its ancestors carry. A divergent own redeclaration starts a
 /// candidate of its own (reported as no key, folding into the cell's base
 /// track); a prefix declared nowhere keys by its own name.
-fn cell_binding_key(state: &State, id: &ElemId, attrs: &[Attribute], own_on_stack: bool) -> Option<Vec<u8>> {
+fn cell_binding_key<'a>(ns_values: &'a [Vec<(String, Vec<u8>)>], id: &'a ElemId<'a>, attrs: &'a [Attribute<'a>], own_on_stack: bool) -> Option<Cow<'a, [u8]>> {
     observation_contract! {
         rules: "-";
-        collections: "field.ns_values*3,type.Vec*1";
+        collections: "field.ns_values*1,type.Vec*2";
         scope: "one unresolved element and the namespace declarations in scope for it";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1893,11 +1897,11 @@ fn cell_binding_key(state: &State, id: &ElemId, attrs: &[Attribute], own_on_stac
         })
         .find(|(p, _)| *p == prefix.as_bytes())
         .map(|(_, v)| v);
-    let scopes = if own_on_stack { &state.ns_values[..state.ns_values.len().saturating_sub(1)] } else { &state.ns_values[..] };
+    let scopes = if own_on_stack { &ns_values[..ns_values.len().saturating_sub(1)] } else { ns_values };
     let ancestor = scopes.iter().rev().find_map(|scope| scope.iter().find(|(p, _)| p == prefix).map(|(_, v)| v));
     match own {
         Some(value) if Some(&value[..]) != ancestor.map(|v| &v[..]) => None,
-        _ => Some(ancestor.cloned().or_else(|| own.map(|v| v.to_vec())).unwrap_or_else(|| prefix.as_bytes().to_vec())),
+        _ => Some(ancestor.map(|v| Cow::Borrowed(&v[..])).or_else(|| own.map(|v| Cow::Borrowed(&v[..]))).unwrap_or(Cow::Borrowed(prefix.as_bytes()))),
     }
 }
 
