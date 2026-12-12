@@ -3,17 +3,23 @@
 
 use std::sync::Arc;
 
+use craft::behavior::{SelectionChange, keyed};
 use craft::font_manager::Catalog;
 use craft::font_manager::picker::FontPickerSettings;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::patterns::form_dialogs::{DialogFields, FormDialog, HostedParamDialog, Param, ParamDialog, ParamKind};
+use craft::ui::pickers::Select;
+use craft::ui::runtime::env::UnitKind;
+use craft::ui::sections::Section;
+use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::{NumberField, TextField};
 use egui::{Context, Ui};
 use serde_json::{Value, json};
+use wordcraft_geom::Unit;
 
 use super::host::{DialogHooks, Settle, open_with, run_as_one_step};
 use super::styles::{ManageStylesDialog, label};
@@ -35,6 +41,22 @@ pub(crate) struct ModifyStyleForm {
     color: String,
     before: f64,
     after: f64,
+    /// Paragraph alignment (`left`, `center`, `right`, `justify`, or `distribute`).
+    align: String,
+    /// Left indent in points.
+    left: f64,
+    /// Right indent in points.
+    right: f64,
+    /// First-line indent in points (negative = hanging).
+    first: f64,
+    /// True if this is a character style (paragraph formatting hidden).
+    is_char: bool,
+    /// True if the style resolves to right-to-left paragraph direction.
+    bidi: bool,
+    /// Current tab index: 0 Font, 1 Paragraph.
+    tab: u8,
+    /// Interface measurement unit for length fields.
+    unit: Unit,
     /// "New documents based on this template": OK also saves the style in the Normal template
     /// (`styles.setDefault`, #4237); off, the change is this document's only.
     new_documents: bool,
@@ -54,6 +76,8 @@ impl ModifyStyleForm {
             },
         );
         let rp = app.session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some(id.into()), ..Default::default() });
+        let is_char = st.kind == wordcraft_doc::StyleKind::Character;
+        let (left, right) = rp.visual_indents();
         let form = ModifyStyleForm {
             id: id.into(),
             name: st.name.clone(),
@@ -67,6 +91,14 @@ impl ModifyStyleForm {
             },
             before: f64::from(rp.space_before),
             after: f64::from(rp.space_after),
+            align: format!("{:?}", rp.align.visual(rp.bidi)).to_lowercase(),
+            left: f64::from(left),
+            right: f64::from(right),
+            first: f64::from(rp.indent_first),
+            is_char,
+            bidi: rp.bidi,
+            tab: 0,
+            unit: app.session.units(),
             new_documents: false,
             start: None,
         };
@@ -97,11 +129,42 @@ impl ModifyStyleForm {
             chr.insert("color".into(), c);
         }
         let mut para = serde_json::Map::new();
-        if w.is_none_or(|w| (self.before - w.before).abs() > 1e-3) {
-            para.insert("spaceBefore".into(), json!(self.before));
-        }
-        if w.is_none_or(|w| (self.after - w.after).abs() > 1e-3) {
-            para.insert("spaceAfter".into(), json!(self.after));
+        if !self.is_char {
+            if w.is_none_or(|w| w.align != self.align) {
+                let logical_align = if self.bidi {
+                    match self.align.as_str() {
+                        "left" => "right",
+                        "right" => "left",
+                        other => other,
+                    }
+                } else {
+                    self.align.as_str()
+                };
+                para.insert("align".into(), json!(logical_align));
+            }
+            let (left_key, left_chars, right_key, right_chars) = if self.bidi {
+                ("indentRight", "indentRightChars", "indentLeft", "indentLeftChars")
+            } else {
+                ("indentLeft", "indentLeftChars", "indentRight", "indentRightChars")
+            };
+            if w.is_none_or(|w| (self.left - w.left).abs() > 1e-3) {
+                para.insert(left_key.into(), json!(self.left));
+                para.insert(left_chars.into(), json!(0.0));
+            }
+            if w.is_none_or(|w| (self.right - w.right).abs() > 1e-3) {
+                para.insert(right_key.into(), json!(self.right));
+                para.insert(right_chars.into(), json!(0.0));
+            }
+            if w.is_none_or(|w| (self.first - w.first).abs() > 1e-3) {
+                para.insert("indentFirst".into(), json!(self.first));
+                para.insert("indentFirstChars".into(), json!(0.0));
+            }
+            if w.is_none_or(|w| (self.before - w.before).abs() > 1e-3) {
+                para.insert("spaceBefore".into(), json!(self.before));
+            }
+            if w.is_none_or(|w| (self.after - w.after).abs() > 1e-3) {
+                para.insert("spaceAfter".into(), json!(self.after));
+            }
         }
         (name_changed, chr, para)
     }
@@ -195,35 +258,105 @@ fn modify_hooks() -> DialogHooks {
     DialogHooks { prepare: Some(modify_prepare), settle: modify_settle }
 }
 
+/// Alignment choices on the Paragraph tab of Modify Style, preserving `"distribute"` (as
+/// `"Distributed"`) or any unknown alignment already on the style.
+pub(super) fn alignment_entries(current: &str) -> Vec<Entry<String>> {
+    let aligns = [("left", tl!("Left")), ("center", tl!("Center")), ("right", tl!("Right")), ("justify", tl!("Justify"))];
+    let mut entries: Vec<Entry<String>> = aligns.iter().map(|(k, l)| Entry::new((*k).to_string(), label(*l))).collect();
+    if current == "distribute" {
+        entries.push(Entry::new("distribute".to_string(), label(tl!("Distributed"))));
+    } else if !aligns.iter().any(|(k, _)| *k == current) && !current.is_empty() {
+        entries.push(Entry::new(current.to_string(), label(current)));
+    }
+    entries
+}
+
+/// Draws the Modify Style dialog body: Name, Font/Paragraph tabs for paragraph styles, and formatting fields.
 fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, settings: &mut FontPickerSettings, requests: &mut Vec<Request>) {
     Field::new(label(tl!("Name:"))).show(ui, |ui, _| TextField::new(label(tl!("Name:")), Bind::bound(&mut form.name)).show(ui));
-    let actions = [label(tl!("Add Font…"))];
-    Field::new(label(tl!("Font:"))).show(ui, |ui, _| {
-        let mut out =
-            crate::widgets::font_picker(label(tl!("Font:")), Bind::bound(&mut form.font), catalog, Bind::bound(settings), &actions, None).show(ui);
-        crate::widgets::font_box::name_picked_face(&mut out, &mut form.font, catalog);
-        if out.action == Some(0) {
-            requests.push(Request::AddFont);
+    if !form.is_char {
+        let pages = [0u8, 1u8];
+        let out = TabStrip::new(label(tl!("Modify Style"))).kind(TabKind::Text).shown(form.tab).natural_height(true).show_items(
+            ui,
+            &keyed(&pages, |t: &u8| *t),
+            &mut |t, _| Tab::new(label(if *t == 0 { tl!("Font") } else { tl!("Paragraph") })),
+        );
+        for event in out.response.events {
+            if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
+                && let Some(t) = keys.last()
+            {
+                form.tab = *t;
+            }
         }
-    });
-    // The form keeps a number; a cleared box leaves the value as it was.
-    let (mut size, mut before, mut after) = (Some(form.size), Some(form.before), Some(form.after));
-    Field::new(label(tl!("Size:")))
-        .show(ui, |ui, _| NumberField::new(label(tl!("Size:")), Bind::bound(&mut size)).range(1.0..=1638.0).step(0.5).show(ui));
-    Field::new(label(tl!("Color:"))).show(ui, |ui, _| TextField::new(label(tl!("Color:")), Bind::bound(&mut form.color)).show(ui));
-    Field::new(label(tl!("Space before/after:"))).show(ui, |ui, _| {
-        Row::new().show(ui, |ui, _| {
-            NumberField::new(label(tl!("Space before")), Bind::bound(&mut before)).range(0.0..=1584.0).id_salt("before").show(ui);
-            NumberField::new(label(tl!("Space after")), Bind::bound(&mut after)).range(0.0..=1584.0).id_salt("after").show(ui);
-        });
-    });
-    form.size = size.unwrap_or(form.size);
-    form.before = before.unwrap_or(form.before);
-    form.after = after.unwrap_or(form.after);
-    Row::new().show(ui, |ui, _| {
-        Checkbox::new(Bind::bound(&mut form.bold)).label(label(tl!("Bold"))).id_salt("bold").show(ui);
-        Checkbox::new(Bind::bound(&mut form.italic)).label(label(tl!("Italic"))).id_salt("italic").show(ui);
-    });
+    }
+    match if form.is_char { 0 } else { form.tab } {
+        0 => {
+            let actions = [label(tl!("Add Font…"))];
+            Field::new(label(tl!("Font:"))).show(ui, |ui, _| {
+                let mut out =
+                    crate::widgets::font_picker(label(tl!("Font:")), Bind::bound(&mut form.font), catalog, Bind::bound(settings), &actions, None)
+                        .show(ui);
+                crate::widgets::font_box::name_picked_face(&mut out, &mut form.font, catalog);
+                if out.action == Some(0) {
+                    requests.push(Request::AddFont);
+                }
+            });
+            // The form keeps a number; a cleared box leaves the value as it was.
+            let mut size = Some(form.size);
+            Field::new(label(tl!("Size:")))
+                .show(ui, |ui, _| NumberField::new(label(tl!("Size:")), Bind::bound(&mut size)).range(1.0..=1638.0).step(0.5).show(ui));
+            Field::new(label(tl!("Color:"))).show(ui, |ui, _| TextField::new(label(tl!("Color:")), Bind::bound(&mut form.color)).show(ui));
+            form.size = size.unwrap_or(form.size);
+            Row::new().show(ui, |ui, _| {
+                Checkbox::new(Bind::bound(&mut form.bold)).label(label(tl!("Bold"))).id_salt("bold").show(ui);
+                Checkbox::new(Bind::bound(&mut form.italic)).label(label(tl!("Italic"))).id_salt("italic").show(ui);
+            });
+        }
+        1 => {
+            Field::new(label(tl!("Alignment:"))).show(ui, |ui, _| {
+                let entries = alignment_entries(&form.align);
+                if let Some(a) = Select::new(label(tl!("Alignment:")), Bind::given(form.align.clone()), &entries).show(ui).value().cloned() {
+                    form.align = a;
+                }
+            });
+            let lengths = crate::options::lengths(form.unit);
+            let (mut left, mut right, mut first) = (Some(form.left), Some(form.right), Some(form.first));
+            Section::fixed(label(tl!("Indentation"))).show(ui, |ui, _| {
+                Field::new(label(tl!("Left:"))).show(ui, |ui, _| {
+                    NumberField::length(label(tl!("Left:")), Bind::bound(&mut left), lengths).range(-792.0..=1584.0).id_salt("left").show(ui);
+                });
+                Field::new(label(tl!("Right:"))).show(ui, |ui, _| {
+                    NumberField::length(label(tl!("Right:")), Bind::bound(&mut right), lengths).range(-792.0..=1584.0).id_salt("right").show(ui);
+                });
+                Field::new(label(tl!("First line:"))).show(ui, |ui, _| {
+                    NumberField::length(label(tl!("First line:")), Bind::bound(&mut first), lengths).range(-792.0..=1584.0).id_salt("first").show(ui);
+                });
+            });
+            form.left = left.unwrap_or(form.left);
+            form.right = right.unwrap_or(form.right);
+            form.first = first.unwrap_or(form.first);
+            let (mut before, mut after) = (Some(form.before), Some(form.after));
+            Section::fixed(label(tl!("Spacing"))).show(ui, |ui, _| {
+                Field::new(label(tl!("Before:"))).show(ui, |ui, _| {
+                    NumberField::new(label(tl!("Before:")), Bind::bound(&mut before))
+                        .unit_kind(UnitKind::Points)
+                        .range(0.0..=1584.0)
+                        .id_salt("before")
+                        .show(ui);
+                });
+                Field::new(label(tl!("After:"))).show(ui, |ui, _| {
+                    NumberField::new(label(tl!("After:")), Bind::bound(&mut after))
+                        .unit_kind(UnitKind::Points)
+                        .range(0.0..=1584.0)
+                        .id_salt("after")
+                        .show(ui);
+                });
+            });
+            form.before = before.unwrap_or(form.before);
+            form.after = after.unwrap_or(form.after);
+        }
+        _ => {}
+    }
     Checkbox::new(Bind::bound(&mut form.new_documents)).label(label(tl!("New documents based on this template"))).id_salt("newDocuments").show(ui);
 }
 
@@ -269,10 +402,20 @@ impl StackDialog for ModifyStyleDialog {
             "font" => f.font = value.as_str().ok_or_else(wrong)?.to_string(),
             "color" => f.color = value.as_str().ok_or_else(wrong)?.to_string(),
             "size" => f.size = value.as_f64().ok_or_else(wrong)?,
+            "before" | "after" | "align" | "left" | "right" | "first" if f.is_char => return Err(wrong()),
             "before" => f.before = value.as_f64().ok_or_else(wrong)?,
             "after" => f.after = value.as_f64().ok_or_else(wrong)?,
             "bold" => f.bold = value.as_bool().ok_or_else(wrong)?,
             "italic" => f.italic = value.as_bool().ok_or_else(wrong)?,
+            "align" => f.align = value.as_str().ok_or_else(wrong)?.to_string(),
+            "left" => f.left = value.as_f64().ok_or_else(wrong)?,
+            "right" => f.right = value.as_f64().ok_or_else(wrong)?,
+            "first" => f.first = value.as_f64().ok_or_else(wrong)?,
+            "tab" => {
+                // Only the tabs the dialog draws: Font (0), and Paragraph (1) for paragraph styles.
+                let tab = value.as_u64().and_then(|t| u8::try_from(t).ok()).filter(|&t| t == 0 || (t == 1 && !f.is_char)).ok_or_else(wrong)?;
+                f.tab = tab;
+            }
             "newDocuments" => f.new_documents = value.as_bool().ok_or_else(wrong)?,
             _ => return Err(format!("unknown field {field}")),
         }
@@ -281,9 +424,23 @@ impl StackDialog for ModifyStyleDialog {
 
     fn json_fields(&self) -> Option<Value> {
         let f = &self.form;
-        Some(
-            json!({"name": f.name, "font": f.font, "size": f.size, "color": f.color, "bold": f.bold, "italic": f.italic, "before": f.before, "after": f.after, "newDocuments": f.new_documents}),
-        )
+        Some(json!({
+            "name": f.name,
+            "font": f.font,
+            "size": f.size,
+            "color": f.color,
+            "bold": f.bold,
+            "italic": f.italic,
+            "before": f.before,
+            "after": f.after,
+            "align": f.align,
+            "left": f.left,
+            "right": f.right,
+            "first": f.first,
+            "isChar": f.is_char,
+            "tab": f.tab,
+            "newDocuments": f.new_documents,
+        }))
     }
 }
 
@@ -447,5 +604,57 @@ mod tests {
         a.run("styles.modify", form.params("Calibri")).unwrap();
         let st = a.session.doc.styles.get("Strong").expect("Strong");
         assert_eq!((st.chr.italic, st.chr.size), (Some(true), Some(30.0)), "the size set meanwhile stays");
+    }
+
+    #[test]
+    fn modify_style_clears_only_edited_indent_chars_override() {
+        let mut a = app();
+        a.run(
+            "styles.modify",
+            json!({
+                "style": "Heading1",
+                "para": {"indentLeftChars": 2.0, "indentRightChars": 1.5, "indentFirstChars": 1.0}
+            }),
+        )
+        .unwrap();
+        let mut form = ModifyStyleForm::read(&a, "Heading1").expect("Heading1");
+        form.left = 36.0;
+        let params = form.params("Calibri");
+        assert_eq!(params["para"]["indentLeft"], json!(36.0));
+        assert_eq!(params["para"]["indentLeftChars"], json!(0.0));
+        assert!(params["para"].get("indentRightChars").is_none());
+        assert!(params["para"].get("indentFirstChars").is_none());
+
+        a.run("styles.modify", params).unwrap();
+        let st = a.session.doc.styles.get("Heading1").expect("Heading1");
+        assert_eq!(st.para.indent_left, Some(36.0));
+        assert_eq!(st.para.indent_left_chars, Some(0.0));
+        assert_eq!(st.para.indent_right_chars, Some(1.5));
+        assert_eq!(st.para.indent_first_chars, Some(1.0));
+    }
+
+    #[test]
+    fn modify_style_rtl_reads_visual_and_submits_logical() {
+        let mut a = app();
+        a.run(
+            "styles.modify",
+            json!({
+                "style": "Heading1",
+                "para": {"bidi": true, "align": "left", "indentLeft": 18.0, "indentRight": 36.0, "indentRightChars": 2.0}
+            }),
+        )
+        .unwrap();
+        let mut form = ModifyStyleForm::read(&a, "Heading1").expect("Heading1");
+        assert_eq!(form.align, "right", "visual alignment swaps left->right for RTL");
+        assert_eq!((form.left, form.right), (40.0, 18.0), "visual_indents swaps left and right for RTL");
+
+        form.align = "left".into();
+        form.left = 54.0;
+        let params = form.params("Calibri");
+        assert_eq!(params["para"]["align"], json!("right"), "visual left submits logical right for RTL");
+        assert_eq!(params["para"]["indentRight"], json!(54.0), "visual left submits logical indentRight for RTL");
+        assert_eq!(params["para"]["indentRightChars"], json!(0.0));
+        assert!(params["para"].get("indentLeft").is_none(), "unedited visual right leaves logical indentLeft alone");
+        assert!(params["para"].get("indentLeftChars").is_none());
     }
 }

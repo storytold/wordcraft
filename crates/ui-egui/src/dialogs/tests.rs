@@ -3125,6 +3125,83 @@ fn manage_styles_opens_on_caret_style() {
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
 }
 
+/// #5833: Modify Style rejects a tab it does not draw and keeps the previous selection.
+#[test]
+fn modify_style_rejects_unsupported_tab() {
+    let mut h = app_harness(app_with("Body text."));
+    crate::test_harness::frames(&mut h, 2);
+    let try_tab = |h: &mut egui_kittest::Harness<'_, WordApp>, id: DialogId, tab: Json| {
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.set_json_field(&ctx, id, "tab", tab)
+    };
+
+    let id = open_named(&mut h, "modifyStyle", json!({"style": "FootnoteText"}));
+    assert!(try_tab(&mut h, id, json!(1)).is_ok());
+    assert_eq!(fields_of(h.state(), "modifyStyle")["tab"], json!(1));
+    for bad in [json!(2), json!(255), json!(-1), json!("1")] {
+        assert!(try_tab(&mut h, id, bad.clone()).is_err(), "{bad} is refused");
+        assert_eq!(fields_of(h.state(), "modifyStyle")["tab"], json!(1), "a refused tab keeps Paragraph selected");
+    }
+    let ctx = h.ctx.clone();
+    close_all(h.state_mut(), &ctx);
+    h.run_steps(2);
+
+    let id = open_named(&mut h, "modifyStyle", json!({"style": "FootnoteReference"}));
+    assert!(try_tab(&mut h, id, json!(1)).is_err(), "a character style has no Paragraph tab");
+    assert_eq!(fields_of(h.state(), "modifyStyle")["tab"], json!(0), "the Font tab stays selected");
+    assert!(try_tab(&mut h, id, json!(0)).is_ok());
+}
+
+#[test]
+fn modify_style_rejects_paragraph_fields_for_char_styles() {
+    let mut h = app_harness(app_with("Body text."));
+    crate::test_harness::frames(&mut h, 2);
+    let try_field = |h: &mut egui_kittest::Harness<'_, WordApp>, id: DialogId, field: &str, val: Json| {
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.set_json_field(&ctx, id, field, val)
+    };
+
+    let id = open_named(&mut h, "modifyStyle", json!({"style": "FootnoteReference"}));
+    for (field, val) in [
+        ("before", json!(6.0)),
+        ("after", json!(6.0)),
+        ("align", json!("center")),
+        ("left", json!(18.0)),
+        ("right", json!(18.0)),
+        ("first", json!(18.0)),
+    ] {
+        assert!(try_field(&mut h, id, field, val).is_err(), "{field} must be rejected on character styles");
+    }
+    let ctx = h.ctx.clone();
+    close_all(h.state_mut(), &ctx);
+    h.run_steps(2);
+
+    let id = open_named(&mut h, "modifyStyle", json!({"style": "FootnoteText"}));
+    for (field, val) in [
+        ("before", json!(6.0)),
+        ("after", json!(6.0)),
+        ("align", json!("center")),
+        ("left", json!(18.0)),
+        ("right", json!(18.0)),
+        ("first", json!(18.0)),
+    ] {
+        assert!(try_field(&mut h, id, field, val).is_ok(), "{field} must be editable on paragraph styles");
+    }
+}
+
+/// #5833: a style aligned `distribute` shows the translated `Distributed` label rather than raw `"distribute"`.
+#[test]
+fn modify_style_displays_distributed_alignment_label() {
+    use craft::ui::contract::Entry;
+
+    let dist_entries = super::style_forms::alignment_entries("distribute");
+    let dist_entry = dist_entries.iter().find(|e| e.value().map(String::as_str) == Some("distribute")).expect("distribute entry present");
+    assert_eq!(dist_entry, &Entry::new("distribute".to_string(), super::styles::label(tl!("Distributed"))));
+
+    let left_entries = super::style_forms::alignment_entries("left");
+    assert!(left_entries.iter().all(|e| e.value().map(String::as_str) != Some("distribute")));
+}
+
 /// #5833: opening Modify Style and clicking OK with no edits preserves the style's own properties
 /// without saving unedited values, so derived styles continue inheriting updates from their base style.
 #[test]
