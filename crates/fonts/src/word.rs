@@ -313,8 +313,13 @@ pub fn has_own_substitutes(family: &str) -> bool {
 /// Whether `family` has substitutes of its own ([`has_own_substitutes`]) and one of them is
 /// installed, so [`resolve`] draws it in a face chosen for it rather than the generic fallback.
 pub fn has_installed_substitute(family: &str) -> bool {
+    has_installed_substitute_in(FontDb::global(), family)
+}
+
+/// [`has_installed_substitute`] against `db`.
+pub fn has_installed_substitute_in(db: &FontDb, family: &str) -> bool {
     let base = charset_base_family(family);
-    has_own_substitutes(base) && substitute(FontDb::global(), base).is_some()
+    has_own_substitutes(base) && substitute(db, base).is_some()
 }
 
 /// Fonts made to measure alike (the same advance widths and line height), so text drawn in one
@@ -502,28 +507,29 @@ struct ListClass {
     named: bool,
 }
 
+/// Shared cache for pure string-based fallback-list classifications.
+fn list_class_cache() -> &'static Mutex<HashMap<(u64, usize), (String, ListClass)>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u64, usize), (String, ListClass)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// [`ListClass`] of the semicolon-separated `family`, memoised by its text.
 fn list_class(family: &str) -> ListClass {
     let key = family_list_key(family);
-    let generation = FontDb::global().generation();
     {
-        let mut c = fallback_list_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if c.generation != generation {
-            *c = FallbackListMemo { generation, ..Default::default() };
-        } else if let Some((cached, class)) = c.classes.get(&key)
+        let c = list_class_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached, class)) = c.get(&key)
             && cached == family
         {
             return *class;
         }
     }
     let class = ListClass { thai: classify_thai(family), named: classify_named(family) };
-    let mut c = fallback_list_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if c.generation == generation {
-        if c.classes.len() >= FAMILY_CACHE_MAX {
-            c.classes.clear();
-        }
-        c.classes.insert(key, (family.to_string(), class));
+    let mut c = list_class_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if c.len() >= FAMILY_CACHE_MAX {
+        c.clear();
     }
+    c.insert(key, (family.to_string(), class));
     class
 }
 
@@ -620,7 +626,6 @@ struct FallbackListMemo {
     probed: HashMap<String, bool>,
     lists: HashMap<(u64, usize), (String, FamilyResolution)>,
     long_resolved: HashMap<(u64, usize, bool, bool), (String, Resolved)>,
-    classes: HashMap<(u64, usize), (String, ListClass)>,
 }
 
 /// Shared cache for fallback-list resolutions and candidate availability checks.
@@ -639,10 +644,21 @@ fn family_list_key(family: &str) -> (u64, usize) {
 
 /// Whether `cand` is an installed family in `db`, using the memoised family set and bounded
 /// direct catalog probes so long fallback lists do not rescan the font catalog for every candidate.
-fn candidate_has_family(db: &FontDb, cand: &str, direct_probes: &mut usize) -> bool {
+fn candidate_has_family(db: &FontDb, local_families: Option<&std::collections::HashSet<String>>, cand: &str, direct_probes: &mut usize) -> bool {
     let cand = cand.trim();
     if cand.is_empty() || cand.len() > FAMILY_KEY_MAX {
         return false;
+    }
+    if let Some(local) = local_families {
+        let lower = cand.to_ascii_lowercase();
+        if local.contains(&lower) || db.is_loaded(cand) {
+            return true;
+        }
+        if *direct_probes == 0 {
+            return false;
+        }
+        *direct_probes -= 1;
+        return db.has_family(cand);
     }
     let generation = db.generation();
     let lower = cand.to_ascii_lowercase();
@@ -679,7 +695,10 @@ fn candidate_has_family(db: &FontDb, cand: &str, direct_probes: &mut usize) -> b
 type FamilyResolution = (String, bool, Option<&'static str>);
 
 /// Memoize the chosen family with the core candidate responsible for any substitution.
-fn remember_list_resolution(generation: u64, key: (u64, usize), family: &str, result: FamilyResolution) -> FamilyResolution {
+fn remember_list_resolution(db: &FontDb, generation: u64, key: (u64, usize), family: &str, result: FamilyResolution) -> FamilyResolution {
+    if !db.is_global() {
+        return result;
+    }
     let mut c = fallback_list_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if c.generation == generation {
         if c.lists.len() >= FAMILY_CACHE_MAX {
@@ -703,9 +722,10 @@ fn resolve_family(db: &FontDb, family: &str) -> FamilyResolution {
         };
     }
 
+    let use_cache = db.is_global();
     let generation = db.generation();
     let list_key = family_list_key(family);
-    {
+    if use_cache {
         let mut c = fallback_list_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if c.generation != generation {
             *c = FallbackListMemo { generation, ..Default::default() };
@@ -716,8 +736,10 @@ fn resolve_family(db: &FontDb, family: &str) -> FamilyResolution {
         }
     }
 
-    let result = resolve_fallback_list(db, family, |candidate, probes| candidate_has_family(db, candidate, probes));
-    remember_list_resolution(generation, list_key, family, result)
+    let local_families =
+        (!use_cache).then(|| db.families().into_iter().map(|f| f.to_ascii_lowercase()).collect::<std::collections::HashSet<String>>());
+    let result = resolve_fallback_list(db, family, |candidate, probes| candidate_has_family(db, local_families.as_ref(), candidate, probes));
+    remember_list_resolution(db, generation, list_key, family, result)
 }
 
 fn resolve_fallback_list(db: &FontDb, family: &str, has_family: impl Fn(&str, &mut usize) -> bool) -> FamilyResolution {
@@ -775,6 +797,15 @@ fn resolve_fallback_list(db: &FontDb, family: &str, has_family: impl Fn(&str, &m
 
     let core = candidates.first().and_then(|candidate| core_metric_font(candidate));
     (crate::FALLBACK_FAMILY.to_string(), true, core)
+}
+
+/// Resolve `family` with bold/italic against `db`. Uses the global memoisation cache when
+/// `db` is [`FontDb::global`].
+pub fn resolve_in(db: &FontDb, family: &str, bold: bool, italic: bool) -> Resolved {
+    if db.is_global() {
+        return resolve(family, bold, italic);
+    }
+    resolve_with_db(db, family, bold, italic)
 }
 
 /// Resolve `family` with bold/italic to a face (memoised until user fonts are added or removed,
@@ -1375,7 +1406,7 @@ mod tests {
         // Both are memoised by list text: a second ask answers without rescanning, and a list
         // whose text differs only after the key's hash is not mistaken for the cached one.
         assert!(is_thai_family(&thai_list) && !is_thai_family(&named_list));
-        let cached = fallback_list_cache().lock().unwrap_or_else(|e| e.into_inner()).classes.len();
+        let cached = list_class_cache().lock().unwrap_or_else(|e| e.into_inner()).len();
         assert!(cached >= 2, "{cached} lists classified");
     }
 
@@ -1442,5 +1473,19 @@ mod tests {
         {
             assert_eq!(substitutes(charset_base_family(sans)), SANS, "{sans} should keep SANS");
         }
+    }
+
+    /// A private `FontDb` still resolves an installed family after more than
+    /// `MAX_DIRECT_CANDIDATE_PROBES` absent candidates in a fallback list.
+    #[test]
+    fn private_db_resolves_installed_family_past_probe_budget() {
+        let db = FontDb::test_fonts();
+        let mut candidates: Vec<String> = (0..MAX_DIRECT_CANDIDATE_PROBES + 8).map(|i| format!("MissingPrivateCandidate{i}")).collect();
+        candidates.push("Source Serif 4".to_string());
+        let list = candidates.join(";");
+
+        let r = resolve_in(&db, &list, false, false);
+        assert!(!r.substituted);
+        assert_eq!(r.face.family, "Source Serif 4");
     }
 }

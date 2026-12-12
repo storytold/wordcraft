@@ -1,7 +1,7 @@
 use super::bidi::{Dir, bidi_levels, strong_rtl, visual_order};
 use super::chars::{
-    SegKey, caps_expands, context_digit_dirs, draws_something, is_khmer, is_mark, is_numeral_digit, ligature_features, lookup_family,
-    lookup_script_family, remap_range, reported_font_name, thai_run_face, upper_char,
+    SegKey, caps_expands, context_digit_dirs, draws_something, is_khmer, is_mark, is_numeral_digit, ligature_features, lookup_family_in,
+    lookup_script_family_in, remap_range, reported_font_name, thai_run_face_in, upper_char,
 };
 use super::grid::east_asian;
 use super::model::{ClKind, Cluster, Enclosed, Glyph, ParaEnv, RubyLayout, StyleRun, SymbolRun};
@@ -11,6 +11,7 @@ use wordcraft_fonts::{ShapeContext, word};
 
 pub(super) struct Builder<'a> {
     pub(super) env: &'a ParaEnv<'a>,
+    pub(super) db: &'a wordcraft_fonts::FontDb,
     pub(super) styles: Vec<StyleRun>,
     /// Hash of a style's format → (index in `styles`, small caps), see `style`.
     pub(super) style_index: std::collections::HashMap<u64, Vec<(u32, bool)>>,
@@ -122,11 +123,23 @@ pub(crate) fn cluster_face(
     bold: bool,
     italic: bool,
 ) -> Option<FaceRef> {
+    cluster_face_in(wordcraft_fonts::FontDb::global(), cluster, current, run_face, primary, bold, italic)
+}
+
+fn cluster_face_in(
+    db: &wordcraft_fonts::FontDb,
+    cluster: &str,
+    current: FaceRef,
+    run_face: Option<FaceRef>,
+    primary: FaceRef,
+    bold: bool,
+    italic: bool,
+) -> Option<FaceRef> {
     if let Some(f) = run_face.into_iter().chain([primary]).filter(|f| f.id() != current.id()).find(|f| draws_all(*f, cluster)) {
         return Some(f);
     }
     let chars: Vec<char> = cluster.chars().filter(|c| draws_something(*c)).collect();
-    wordcraft_fonts::FontDb::global().fallback_for_run(&chars, primary.id(), bold, italic).map(|f| FaceRef::of(&f))
+    db.fallback_for_run(&chars, primary.id(), bold, italic).map(|f| FaceRef::of(&f))
 }
 
 impl<'a> Builder<'a> {
@@ -141,7 +154,7 @@ impl<'a> Builder<'a> {
 
     fn segment_keys(&self, input: SegmentInput<'_>) -> Vec<(usize, usize, SegKey)> {
         let SegmentInput { text, rc, rc_cs, primary, primary_cs, primary_ea, run_face, ea_face, sym, levels, lbase, use_levels, context } = input;
-        let show = |c: char| sym.map_or(c, |m| m.show(c));
+        let show = |c: char| sym.map_or(c, |m| m.show(self.db, c));
         let mut seg_start = 0;
         let mut cur: Option<SegKey> = None;
         let mut segs = Vec::new();
@@ -181,7 +194,7 @@ impl<'a> Builder<'a> {
                             let all: String = std::iter::once(b).chain(marks).inspect(|_| crate::work::steps(1)).collect();
                             if draws_all(current, &all) {
                                 with_base = true;
-                            } else if let Some(f) = cluster_face(&all, current, run_face, primary, bold, italic) {
+                            } else if let Some(f) = cluster_face_in(self.db, &all, current, run_face, primary, bold, italic) {
                                 // The character goes to that face with its marks.
                                 if at > seg_start {
                                     segs.push((seg_start, at, k));
@@ -210,7 +223,7 @@ impl<'a> Builder<'a> {
                 _ if primary.covers(dc) || c.is_whitespace() || c.is_control() || c == SOFT_HYPHEN => None,
                 (None, Some(SegKey { face: Some(face), .. })) if face.covers(dc) => Some(face),
                 _ if !complex && ea_face.is_some() && crate::kinsoku::is_east_asian(c) => ea_face,
-                _ => wordcraft_fonts::FontDb::global().fallback_styled(dc, primary.id(), bold, italic).map(|f| FaceRef::of(&f)),
+                _ => self.db.fallback_styled(dc, primary.id(), bold, italic).map(|f| FaceRef::of(&f)),
             };
             // A mark is set like the character it belongs to, as for `complex`: in small capitals at
             // that character's size, even when the run's font already draws the mark, so the two
@@ -241,7 +254,7 @@ impl<'a> Builder<'a> {
 
     /// Style index for a resolved char in `face` (caps-scaled `size` override for small caps).
     pub(super) fn style(&mut self, rc: &Arc<ResolvedChar>, face_override: Option<FaceRef>, small: bool) -> u32 {
-        let r = wordcraft_fonts::word::resolve(lookup_family(self.env.doc, &rc.font), rc.bold, rc.italic);
+        let r = wordcraft_fonts::word::resolve_in(self.db, lookup_family_in(self.db, self.env.doc, &rc.font), rc.bold, rc.italic);
         let face = face_override.unwrap_or(r.face);
         // The display list reads every run's format (link target, strike kind, underline colour,
         // baseline shift…) from its StyleRun, so runs share one only when their formats are equal.
@@ -421,20 +434,20 @@ impl<'a> Builder<'a> {
         // Complex-script characters (Persian, Arabic…) use the run's complex-script font, size,
         // bold and italic.
         let rc_cs: Option<Arc<ResolvedChar>> = text.chars().any(|c| rc.uses_complex(c)).then(|| Arc::new(rc.complex()));
-        let family = lookup_family(self.env.doc, &rc.font);
-        let resolved = wordcraft_fonts::word::resolve(family, rc.bold, rc.italic);
+        let family = lookup_family_in(self.db, self.env.doc, &rc.font);
+        let resolved = wordcraft_fonts::word::resolve_in(self.db, family, rc.bold, rc.italic);
         // The requested font is missing when it was substituted, or when another family stands in
         // for it: its font table alternate (#2702), which may itself be installed.
         let requested_missing = resolved.substituted || !family.eq_ignore_ascii_case(&rc.font);
         let primary = resolved.face;
         // Symbol-font characters are laid out as their Unicode equivalents.
         let sym = SymbolRun::of(&rc.font, &resolved);
-        let show = |c: char| sym.map_or(c, |m| m.show(c));
+        let show = |c: char| sym.map_or(c, |m| m.show(self.db, c));
         // A font isn't installed when it was substituted, or looked up as a missing roman font or
         // its font table alternate (#2702).
         let resolved_cs = rc_cs.as_ref().map(|r| {
-            let family = lookup_script_family(self.env.doc, &r.font);
-            let resolved = wordcraft_fonts::word::resolve(family, r.bold, r.italic);
+            let family = lookup_script_family_in(self.db, self.env.doc, &r.font);
+            let resolved = wordcraft_fonts::word::resolve_in(self.db, family, r.bold, r.italic);
             let missing = resolved.substituted || !family.eq_ignore_ascii_case(&r.font);
             (resolved.face, missing, metric_notice(&r.font, family, resolved, missing))
         });
@@ -444,8 +457,8 @@ impl<'a> Builder<'a> {
         // installed and has them.
         let wanted_ea =
             super::chars::east_asian_font(self.env.doc, rc).filter(|f| !f.eq_ignore_ascii_case(&rc.font) && text.chars().any(east_asian)).map(|f| {
-                let family = lookup_script_family(self.env.doc, f);
-                let resolved = wordcraft_fonts::word::resolve(family, rc.bold, rc.italic);
+                let family = lookup_script_family_in(self.db, self.env.doc, f);
+                let resolved = wordcraft_fonts::word::resolve_in(self.db, family, rc.bold, rc.italic);
                 let missing = resolved.substituted || !family.eq_ignore_ascii_case(f);
                 (f, resolved, missing, metric_notice(f, family, resolved, missing))
             });
@@ -461,7 +474,7 @@ impl<'a> Builder<'a> {
         // A missing Thai font: one face for the run's Thai and Latin text (#1549). A run with its
         // own complex-script font keeps that font for the Thai letters.
         let run_face: Option<FaceRef> = if primary_cs.is_none_or(|f| f.id() == primary.id()) {
-            thai_run_face(&rc.font, requested_missing, primary, text, rc.bold, rc.italic)
+            thai_run_face_in(self.db, &rc.font, requested_missing, primary, text, rc.bold, rc.italic)
         } else {
             None
         };
@@ -475,11 +488,7 @@ impl<'a> Builder<'a> {
                 .chars()
                 .filter(|c| crate::kinsoku::is_east_asian(*c) && !primary.covers(*c) && !c.is_whitespace() && !c.is_control() && *c != SOFT_HYPHEN)
                 .collect();
-            if ea.is_empty() {
-                None
-            } else {
-                wordcraft_fonts::FontDb::global().fallback_for_run(&ea, primary.id(), rc.bold, rc.italic).map(|f| FaceRef::of(&f))
-            }
+            if ea.is_empty() { None } else { self.db.fallback_for_run(&ea, primary.id(), rc.bold, rc.italic).map(|f| FaceRef::of(&f)) }
         };
         let segs = self.segment_keys(SegmentInput {
             text,

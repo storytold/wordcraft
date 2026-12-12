@@ -585,7 +585,7 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
     // A bullet no installed font can draw would come from whatever icon font has its
     // private-use code (Font Awesome's Twitter logo at U+F081, #1683): it shows the level's
     // default bullet instead.
-    let fixed = undrawable_bullet(text, lvl, &rc)
+    let fixed = undrawable_bullet(b.db, text, lvl, &rc)
         .then(|| wordcraft_doc::numbering::default_bullet(usize::from(rp.numbering.map_or(0, |n| n.level))).to_string());
     let text: &str = fixed.as_deref().unwrap_or(text);
     // A Symbol/Wingdings bullet (U+F0B7…) is drawn as its Unicode equivalent when the font
@@ -691,14 +691,14 @@ fn shown_text(cx: &Cx) -> Option<String> {
 /// Each run's end byte and the installed East Asian font (`w:eastAsiaTheme` over `w:eastAsia`)
 /// it resolves to, `None` when none is resolved or it isn't installed. Empty when `wanted` is
 /// false or the text is ASCII, which has no East Asian characters to look the fonts up for.
-fn installed_east_asian_fonts(cx: &Cx, wanted: bool) -> Vec<(usize, Option<wordcraft_fonts::FaceRef>)> {
+fn installed_east_asian_fonts(cx: &Cx, db: &wordcraft_fonts::FontDb, wanted: bool) -> Vec<(usize, Option<wordcraft_fonts::FaceRef>)> {
     if !wanted || cx.p.text.is_ascii() {
         return Vec::new();
     }
     cx.p.run_ranges()
         .map(|(range, props)| {
             let rc = cx.res.char(props);
-            let face = super::chars::east_asian_font(cx.env.doc, &rc).map(|f| wordcraft_fonts::word::resolve(f, rc.bold, rc.italic));
+            let face = super::chars::east_asian_font(cx.env.doc, &rc).map(|f| wordcraft_fonts::word::resolve_in(db, f, rc.bold, rc.italic));
             (range.end, face.filter(|r| !r.substituted).map(|r| r.face))
         })
         .collect()
@@ -708,12 +708,18 @@ fn installed_east_asian_fonts(cx: &Cx, wanted: bool) -> Vec<(usize, Option<wordc
 pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     #[cfg(test)]
     crate::test_fonts();
+    layout_para_in(p, env, wordcraft_fonts::FontDb::global())
+}
+
+/// Lay out one paragraph against `db`.
+pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts::FontDb) -> ParaLayout {
     let doc = env.doc;
     let rp = paragraph_props(p, env);
     let res = Resolver { doc, style: p.props.style.as_deref(), table: env.table.map(|t| &t.chr) };
     let levels = bidi_levels(&p.text, rp.bidi);
     let b = Builder {
         env,
+        db,
         styles: Vec::new(),
         style_index: Default::default(),
         glyphs: Vec::new(),
@@ -740,7 +746,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     let auto_space = if rp.snap_to_grid && env.grid.snap_all && env.grid.chars.is_some() {
         Vec::new()
     } else {
-        let ea = installed_east_asian_fonts(&cx, rp.auto_space_de || rp.auto_space_dn);
+        let ea = installed_east_asian_fonts(&cx, db, rp.auto_space_de || rp.auto_space_dn);
         // Runs come in order, so their ends rise: the run holding `at` is a binary search away.
         let ea_lacks = |at: usize, c: char| {
             ea.get(ea.partition_point(|(end, _)| *end <= at)).and_then(|(_, face)| *face).is_some_and(|f: wordcraft_fonts::FaceRef| !f.covers(c))

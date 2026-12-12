@@ -153,17 +153,29 @@ pub(super) const MISSING_SANS_FONT: &str = "Calibri";
 /// draw it per rule 4, but we draw it in the bundled Inter (docs/adr/0002-inter-default-font.md). Rules 2 and 4 also skip a fallback list
 /// (`Liberation Sans;Arial`, #5843), which its own candidates draw.
 pub(super) fn lookup_family<'f>(doc: &'f Document, font: &'f str) -> &'f str {
-    lookup(doc, font, true)
+    lookup_family_in(wordcraft_fonts::FontDb::global(), doc, font)
+}
+
+#[cfg(test)]
+/// The family to look a run's East Asian (`w:eastAsia`) or complex-script (`w:cs`) font up as:
+/// rules 1 and 3 of [`lookup_family`], not the core fonts of rule 2 nor the Calibri of rule 4,
+/// which have no CJK; a missing one keeps its name, and the script's own fallback draws it.
+pub(super) fn lookup_script_family<'f>(doc: &'f Document, font: &'f str) -> &'f str {
+    lookup_script_family_in(wordcraft_fonts::FontDb::global(), doc, font)
+}
+
+pub(super) fn lookup_family_in<'f>(db: &wordcraft_fonts::FontDb, doc: &'f Document, font: &'f str) -> &'f str {
+    lookup_in(db, doc, font, true)
 }
 
 /// The family to look a run's East Asian (`w:eastAsia`) or complex-script (`w:cs`) font up as:
 /// rules 1 and 3 of [`lookup_family`], not the core fonts of rule 2 nor the Calibri of rule 4,
 /// which have no CJK; a missing one keeps its name, and the script's own fallback draws it.
-pub(super) fn lookup_script_family<'f>(doc: &'f Document, font: &'f str) -> &'f str {
-    lookup(doc, font, false)
+pub(super) fn lookup_script_family_in<'f>(db: &wordcraft_fonts::FontDb, doc: &'f Document, font: &'f str) -> &'f str {
+    lookup_in(db, doc, font, false)
 }
 
-fn lookup<'f>(doc: &'f Document, font: &'f str, run_font: bool) -> &'f str {
+fn lookup_in<'f>(db: &wordcraft_fonts::FontDb, doc: &'f Document, font: &'f str, run_font: bool) -> &'f str {
     let settings = &doc.settings;
     // A fallback list (`Liberation Serif;Times New Roman`) is in a class when one of its
     // candidates is.
@@ -175,16 +187,15 @@ fn lookup<'f>(doc: &'f Document, font: &'f str, run_font: bool) -> &'f str {
     if alternate.is_none() && !roman && (!run_font || font.trim().is_empty()) {
         return font;
     }
-    let db = wordcraft_fonts::FontDb::global();
     let installed = |f: &str| db.has_family(f) || db.has_family(wordcraft_fonts::word::charset_base_family(f));
     // A fallback list is there when one of its candidates is.
-    let missing = if font.contains(';') { wordcraft_fonts::word::resolve(font, false, false).substituted } else { !installed(font) };
+    let missing = if font.contains(';') { wordcraft_fonts::word::resolve_in(db, font, false, false).substituted } else { !installed(font) };
     if !missing {
         return font;
     }
     // Calibri has no list of its own because the generic sans list is its (Carlito first).
     let drawable =
-        |f: &&str| !f.is_empty() && (installed(f) || wordcraft_fonts::word::has_installed_substitute(f) || f.eq_ignore_ascii_case("Calibri"));
+        |f: &&str| !f.is_empty() && (installed(f) || wordcraft_fonts::word::has_installed_substitute_in(db, f) || f.eq_ignore_ascii_case("Calibri"));
     // ECMA-376 calls the alternate a comma-separated list, but Word reads the whole value as one
     // name (MS-OE376 2.1.264), so a value with a comma names a font that isn't there.
     if let Some(alt) = alternate.map(str::trim).filter(drawable) {
@@ -232,7 +243,20 @@ fn core_font_named_by(font: &str) -> Option<&'static str> {
 /// table alternate, #2702), and its stand-in `primary` lacks some of the run's Thai or Latin
 /// characters; then the first face covering all of them, if one does. Other families keep Latin
 /// text in their own substitute, as Word does.
+#[cfg(test)]
 pub(crate) fn thai_run_face(font: &str, substituted: bool, primary: FaceRef, text: &str, bold: bool, italic: bool) -> Option<FaceRef> {
+    thai_run_face_in(wordcraft_fonts::FontDb::global(), font, substituted, primary, text, bold, italic)
+}
+
+pub(crate) fn thai_run_face_in(
+    db: &wordcraft_fonts::FontDb,
+    font: &str,
+    substituted: bool,
+    primary: FaceRef,
+    text: &str,
+    bold: bool,
+    italic: bool,
+) -> Option<FaceRef> {
     if !substituted || !wordcraft_fonts::word::is_thai_family(font) {
         return None;
     }
@@ -240,7 +264,7 @@ pub(crate) fn thai_run_face(font: &str, substituted: bool, primary: FaceRef, tex
     if run.iter().all(|c| primary.covers(*c)) {
         return None;
     }
-    wordcraft_fonts::FontDb::global().fallback_for_run(&run, primary.id(), bold, italic).map(|f| FaceRef::of(&f))
+    db.fallback_for_run(&run, primary.id(), bold, italic).map(|f| FaceRef::of(&f))
 }
 
 /// Text a Thai substitute draws: Thai letters, digits and signs (฿), and Latin letters, digits
