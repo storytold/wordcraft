@@ -273,38 +273,42 @@ fn diff_notes(
     }
 }
 
+/// Clears tracked revision metadata from a paragraph so foreign revision indices from `revised`
+/// never leak into the comparison result document.
+fn strip_para_revisions(p: &mut Paragraph) {
+    let mut changed = false;
+    for r in &mut p.runs {
+        if r.props.ins.take().is_some() {
+            changed = true;
+        }
+        if r.props.del.take().is_some() {
+            changed = true;
+        }
+        if r.props.fmt_change.take().is_some() {
+            changed = true;
+        }
+    }
+    changed |= p.mark.ins.take().is_some();
+    changed |= p.mark.del.take().is_some();
+    changed |= p.mark.fmt_change.take().is_some();
+    changed |= p.props.fmt_change.take().is_some();
+    changed |= p.props.num_change.take().is_some();
+    if let Some(sect) = p.section.as_deref_mut() {
+        changed |= sect.fmt_change.take().is_some();
+    }
+    if changed {
+        p.normalize();
+        p.touch();
+    }
+}
+
 /// Clears tracked revision metadata from a block tree so foreign revision indices from `revised`
 /// never leak into the comparison result document.
 fn strip_block_revisions(b: &mut Block) {
     let mut stack = vec![b];
     while let Some(block) = stack.pop() {
         match block {
-            Block::Para(p) => {
-                let mut changed = false;
-                for r in &mut p.runs {
-                    if r.props.ins.take().is_some() {
-                        changed = true;
-                    }
-                    if r.props.del.take().is_some() {
-                        changed = true;
-                    }
-                    if r.props.fmt_change.take().is_some() {
-                        changed = true;
-                    }
-                }
-                changed |= p.mark.ins.take().is_some();
-                changed |= p.mark.del.take().is_some();
-                changed |= p.mark.fmt_change.take().is_some();
-                changed |= p.props.fmt_change.take().is_some();
-                changed |= p.props.num_change.take().is_some();
-                if let Some(sect) = p.section.as_deref_mut() {
-                    changed |= sect.fmt_change.take().is_some();
-                }
-                if changed {
-                    p.normalize();
-                    p.touch();
-                }
-            }
+            Block::Para(p) => strip_para_revisions(p),
             Block::Table(t) => {
                 t.props.fmt_change = None;
                 for row in &mut t.rows {
@@ -417,10 +421,14 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
                         let mut p = pb.clone();
+                        // `revised.revisions` is not imported into `doc.revisions`, so source
+                        // revision marks must be cleared before formatting comparison or output.
+                        strip_para_revisions(&mut p);
                         if ctx.opts.formatting && pa.text == pb.text {
                             let before = doc.revisions.len();
+                            let before_rev = p.rev;
                             crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date);
-                            if doc.revisions.len() > before || p != *pb {
+                            if doc.revisions.len() > before || p.rev != before_rev {
                                 ctx.changes = ctx.changes.saturating_add(1);
                             }
                         }
@@ -1853,6 +1861,15 @@ fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &Inl
     let mut o = o.clone();
     for story in o.text_box_slots() {
         *story = None;
+    }
+    // A field with a visible result compares by what it shows: Word keeps an edited field code
+    // that shows the same result as the revised document's, unmarked (#6271). A field without a
+    // result (an XE index entry, a TC entry) shows nothing, so its code is all there is to
+    // compare: a changed entry stays a tracked change that Reject can undo.
+    if let InlineObject::Field { instr, result, .. } = &mut o
+        && !result.is_empty()
+    {
+        instr.clear();
     }
     Key::Obj(Box::new(o), texts)
 }
