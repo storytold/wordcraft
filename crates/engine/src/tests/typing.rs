@@ -334,6 +334,143 @@ fn shift_tab_and_tab_change_list_levels() {
 }
 
 #[test]
+fn tab_at_the_start_of_a_bullet_item_indents_to_nested_levels() {
+    let mut s = typed("* One\nTwo");
+    s.sel = crate::Selection::caret(Pos::body(1, 0));
+    typ(&mut s, "\t");
+    assert_eq!(paras(&s), vec![para("One", Some(0)), para("Two", Some(1))]);
+    typ(&mut s, "\t");
+    assert_eq!(paras(&s), vec![para("One", Some(0)), para("Two", Some(2))]);
+    // Shift+Tab promotes back, and Undo reverts the last Tab step.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(paras(&s), vec![para("One", Some(0)), para("Two", Some(1))]);
+    run(&mut s, "text.backTab", json!({}));
+    assert_eq!(paras(&s), vec![para("One", Some(0)), para("Two", Some(0))]);
+
+    // Bullets whose numbering comes from a paragraph style also demote at the start of the item.
+    let mut s = style_inherited_list(wordcraft_doc::numbering::ListKind::Bullet, false);
+    let levels = |s: &Session| -> Vec<Option<u8>> {
+        s.doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .map(|p| s.doc.styles.resolve_para(&p.props).numbering.filter(|n| n.num != 0).map(|n| n.level))
+            .collect()
+    };
+    s.sel = crate::Selection::caret(Pos::body(1, 0));
+    typ(&mut s, "\t");
+    assert_eq!(levels(&s), [Some(0), Some(1)]);
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().text, "Beta");
+
+    // An explicit num=0 override still suppresses style numbering and inserts a literal tab.
+    s.doc.para_mut(StoryRef::Body, &Pos::body(0, 0).path).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num: 0, level: 0 });
+    s.sel = crate::Selection::caret(Pos::body(0, 2));
+    typ(&mut s, "\t");
+    assert_eq!(levels(&s), [None, Some(1)]);
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "Al\tpha");
+
+    // Non-bullet numbering (direct or style-inherited) still inserts a tab when caret is not at offset 0.
+    let mut s = style_inherited_list(wordcraft_doc::numbering::ListKind::Numbered, false);
+    s.sel = crate::Selection::caret(Pos::body(1, 2));
+    typ(&mut s, "\t");
+    assert_eq!(levels(&s), [Some(0), Some(0)]);
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().text, "Be\tta");
+
+    // Under formatting-only protection, style-inherited bullets insert a literal tab instead of writing direct numbering,
+    // while Tab at offset 0 of a directly numbered/bulleted item still demotes its level.
+    let mut s = style_inherited_list(wordcraft_doc::numbering::ListKind::Bullet, false);
+    run(&mut s, "review.restrict", json!({"mode": "none", "formatting": true}));
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    typ(&mut s, "\t");
+    assert_eq!(levels(&s), [Some(0), Some(0)]);
+    assert!(s.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.is_none());
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "\tAlpha");
+
+    let mut s_num = typed("1. One\nTwo");
+    run(&mut s_num, "review.restrict", json!({"mode": "none", "formatting": true}));
+    s_num.sel = crate::Selection::caret(Pos::body(1, 0));
+    typ(&mut s_num, "\t");
+    assert_eq!(paras(&s_num), vec![para("One", Some(0)), para("Two", Some(1))]);
+
+    let mut s_bul = typed("* One\nTwo");
+    run(&mut s_bul, "review.restrict", json!({"mode": "none", "formatting": true}));
+    s_bul.sel = crate::Selection::caret(Pos::body(1, 0));
+    typ(&mut s_bul, "\t");
+    assert_eq!(paras(&s_bul), vec![para("One", Some(0)), para("Two", Some(1))]);
+}
+
+#[test]
+fn tab_inside_a_bullet_item_types_a_tab() {
+    // At the end of the item: a tab character, and the item keeps its level.
+    let s = typed("* Acme Corp\t2019");
+    assert_eq!(paras(&s), vec![para("Acme Corp\t2019", Some(0))]);
+
+    // In the middle of the item.
+    let mut s = typed("* Acme Corp");
+    s.sel = crate::Selection::caret(Pos::body(0, 4));
+    typ(&mut s, "\t");
+    assert_eq!(paras(&s), vec![para("Acme\t Corp", Some(0))]);
+
+    // At the last level the tab is still typed.
+    let mut s = typed("* Acme");
+    let n = s.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.unwrap();
+    s.doc.para_mut(StoryRef::Body, &Pos::body(0, 0).path).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num: n.num, level: 8 });
+    s.sel = crate::Selection::caret(Pos::body(0, 4));
+    typ(&mut s, "\t");
+    assert_eq!(paras(&s), vec![para("Acme\t", Some(8))]);
+
+    // A bullet whose numbering comes from its paragraph style.
+    let mut s = style_inherited_list(wordcraft_doc::numbering::ListKind::Bullet, false);
+    s.sel = crate::Selection::caret(Pos::body(1, 2));
+    typ(&mut s, "\t");
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().text, "Be\tta");
+    assert!(s.doc.para_at(&Pos::body(1, 0)).unwrap().props.numbering.is_none());
+}
+
+#[test]
+fn tab_in_bullet_item_refuses_locked_content_control() {
+    let mut s = typed("* One\nTwo");
+    let w = wordcraft_doc::para::OBJ.len_utf8();
+    run(&mut s, "select.range", json!({"anchor": {"story": "body", "path": [1], "off": 0}, "focus": {"story": "body", "path": [1], "off": 3}}));
+    run(&mut s, "developer.richText", json!({"tag": "locked"}));
+    run(&mut s, "developer.properties", json!({"control": "locked", "lockEdit": true}));
+    let before = s.doc.clone();
+    // Caret inside the locked bulleted paragraph (both mid-word and at offset 0).
+    for off in [w + 2, 0] {
+        s.sel = crate::Selection::caret(Pos::body(1, off));
+        assert!(s.run("text.tab", &json!({})).is_err(), "Tab at offset {off} must be refused inside locked content");
+        assert_eq!(s.doc, before, "locked paragraph numbering must remain unchanged");
+    }
+
+    // Inline locked control around part of a list item must not block Tab outside the control.
+    let mut s_num = typed("1. One\nTwo three");
+    run(&mut s_num, "select.range", json!({"anchor": {"story": "body", "path": [1], "off": 4}, "focus": {"story": "body", "path": [1], "off": 9}}));
+    run(&mut s_num, "developer.richText", json!({"tag": "locked"}));
+    run(&mut s_num, "developer.properties", json!({"control": "locked", "lockEdit": true}));
+    s_num.sel = crate::Selection::caret(Pos::body(1, 0));
+    typ(&mut s_num, "\t");
+    assert_eq!(
+        s_num.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path(vec![1])).and_then(|p| p.props.numbering).map(|n| n.level),
+        Some(1)
+    );
+
+    let mut s_bul = typed("* One\nTwo three");
+    run(&mut s_bul, "select.range", json!({"anchor": {"story": "body", "path": [1], "off": 4}, "focus": {"story": "body", "path": [1], "off": 9}}));
+    run(&mut s_bul, "developer.richText", json!({"tag": "locked"}));
+    run(&mut s_bul, "developer.properties", json!({"control": "locked", "lockEdit": true}));
+    let bul_before = s_bul.doc.clone();
+    s_bul.sel = crate::Selection::caret(Pos::body(1, 4 + w + 2));
+    assert!(s_bul.run("text.tab", &json!({})).is_err(), "Tab inside inline locked control must be refused");
+    assert_eq!(s_bul.doc, bul_before);
+    s_bul.sel = crate::Selection::caret(Pos::body(1, 0));
+    typ(&mut s_bul, "\t");
+    assert_eq!(
+        s_bul.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path(vec![1])).and_then(|p| p.props.numbering).map(|n| n.level),
+        Some(1)
+    );
+}
+
+#[test]
 fn backspace_at_the_start_of_an_item_removes_the_number_then_the_indent() {
     let mut s = typed("* One\nTwo");
     run(&mut s, "caret.home", json!({}));
