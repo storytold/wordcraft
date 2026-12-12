@@ -566,6 +566,31 @@ fn autocorrect_replacement_list_follows_the_texts_language() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "So I think ");
 }
 
+/// #8082: with "Capitalize standalone English i to I" off, mid-sentence "i" stays lowercase
+/// while other built-in replacements still apply — in untagged and explicit-English text alike.
+#[test]
+fn cap_pronoun_i_off_keeps_mid_sentence_i_lowercase() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"capPronounI": false}));
+    typ(&mut s, "ala i kot teh ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Ala i kot the ");
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "en-GB", "default": true}));
+    run(&mut s, "tools.autocorrect", json!({"capPronounI": false}));
+    typ(&mut s, "ala i kot teh ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Ala i kot the ");
+}
+
+/// #8082: the pref gates only the built-in "i" replacement, not sentence capitalization —
+/// a paragraph-initial "i" still capitalizes via Cap Sentences when it is off.
+#[test]
+fn cap_pronoun_i_off_still_capitalizes_sentence_initial_i() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"capPronounI": false}));
+    typ(&mut s, "i think ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "I think ");
+}
+
 #[test]
 fn autocorrect_options_change_what_typing_does() {
     let mut s = s();

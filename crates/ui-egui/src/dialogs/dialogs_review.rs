@@ -370,6 +370,7 @@ impl AutoCorrectForm {
             "capSentences": o.cap_sentences,
             "capCells": o.cap_cells,
             "capDays": o.cap_days,
+            "capPronounI": o.cap_pronoun_i,
             "capsLock": o.caps_lock,
             "smartQuotes": o.smart_quotes,
             "fractions": o.fractions,
@@ -502,6 +503,9 @@ impl AutoCorrectForm {
             .label(Label::from(tl!("Correct accidental usage of cAPS LOCK key").to_string()))
             .show(ui);
         Checkbox::new(Bind::bound(&mut self.options.replace_text)).label(Label::from(tl!("Replace text as you type").to_string())).show(ui);
+        Checkbox::new(Bind::bound(&mut self.options.cap_pronoun_i))
+            .label(Label::from(tl!("Capitalize standalone English i to I").to_string()))
+            .show(ui);
         Row::new().show(ui, |ui, _| {
             Field::new(Label::from(tl!("Replace:").to_string())).show(ui, |ui, _| {
                 TextField::new(Label::from(tl!("Replace:").to_string()), Bind::bound(&mut self.from)).show(ui);
@@ -693,6 +697,28 @@ mod tests {
         let mut d = app("");
         d.apply_prefs(serde_json::from_value(v).unwrap());
         assert_eq!(d.session.prefs.autocorrect.entries, vec![("ok".to_string(), "fine".to_string())]);
+    }
+
+    /// #8082: "Capitalize standalone English i to I" off round-trips through `tools.autocorrect`
+    /// and the saved prefs (and gates the built-in "i" only); saved prefs predating the key
+    /// load as true.
+    #[test]
+    fn cap_pronoun_i_persists_and_old_prefs_load_as_true() {
+        let mut a = app("");
+        let result = a.run("tools.autocorrect", json!({"capPronounI": false})).unwrap();
+        assert_eq!(result["capPronounI"], json!(false));
+        assert!(!a.session.prefs.autocorrect.cap_pronoun_i);
+        let saved = serde_json::to_string(&a.prefs()).unwrap();
+        let mut b = app("");
+        b.apply_prefs(serde_json::from_str(&saved).unwrap());
+        assert!(!b.session.prefs.autocorrect.cap_pronoun_i);
+        assert_eq!(b.session.prefs.autocorrect.replacement_in("i", true), None);
+        assert_eq!(b.session.prefs.autocorrect.replacement_in("teh", true).as_deref(), Some("the"));
+        let mut v: Value = serde_json::from_str(&saved).unwrap();
+        v["editing"]["autocorrect"].as_object_mut().unwrap().remove("capPronounI");
+        let mut c = app("");
+        c.apply_prefs(serde_json::from_value(v).unwrap());
+        assert!(c.session.prefs.autocorrect.cap_pronoun_i, "prefs without the key load as true");
     }
 
     /// #2848 through the real dialog: tick "Add a period with double-space" on the AutoFormat As
