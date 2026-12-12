@@ -77,6 +77,11 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("edit.cut", "Cut", LINKED_CLIPBOARD_LOCATION, cut).key("Mod+X").when(has_sel),
         CommandSpec::new("edit.copy", "Copy", LINKED_CLIPBOARD_LOCATION, copy).key("Mod+C / Mod+Insert").pure().when(has_sel),
+        // A shape picked inside a drawing canvas has no Markdown form; the export would see the
+        // whole canvas, or only its paragraph's marks (`# ` in a heading).
+        CommandSpec::new("edit.copyMarkdown", "Copy as Markdown", "Home › Clipboard", copy_markdown).pure().when(|s| {
+            if super::canvas::selected_member(s).is_some() { Some("a shape inside a drawing canvas has no Markdown form") } else { has_sel(s) }
+        }),
         // Word's Spike (Ctrl+F3, Ctrl+Shift+F3; ⌘ on the Mac): the AutoText entry "Spike", so Quick
         // Parts and AutoText insert it without emptying it, as in Word.
         CommandSpec::new("edit.spike", "Spike", "Editing", spike).key("Mod+F3").when(has_text_sel),
@@ -198,6 +203,18 @@ fn copy(s: &mut Session, _: &Value) -> CmdResult {
 
 /// Copy, `whole` being the table the selection covers whole, if it does.
 fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
+    let Some(f) = copied_fragment(s, whole) else { return Ok(json!({"text": ""})) };
+    let text = f.clipboard_text();
+    let r = copy_result(s, f, text)?;
+    if let Some(f) = &s.clipboard {
+        s.clip_history.push(f, &s.clipboard_text);
+    }
+    Ok(r)
+}
+
+/// What Copy takes from the selection, `whole` being the table it covers whole, if it does;
+/// `None` when nothing is selected.
+fn copied_fragment(s: &Session, whole: Option<&Path>) -> Option<Fragment> {
     let (a, b) = s.sel.ordered();
     // Whole table cells selected copy as a table, even empty ones (their selection has no
     // length): the whole table, or a table of just the selected rows or cells (#1744).
@@ -206,17 +223,49 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
         (None, Some(r)) => s.doc.copy_table_cells(r.story, &r.table, r.rows, r.cols),
         (None, None) => None,
     };
-    let f = match table {
-        Some(f) => f,
-        None if a == b => return Ok(json!({"text": ""})),
-        None => s.doc.copy_range(&a, &b),
-    };
-    let text = f.clipboard_text();
-    let r = copy_result(s, f, text)?;
-    if let Some(f) = &s.clipboard {
-        s.clip_history.push(f, &s.clipboard_text);
+    match table {
+        Some(f) => Some(f),
+        None if a == b => None,
+        None => Some(s.doc.copy_range(&a, &b)),
     }
-    Ok(r)
+}
+
+/// Copy as Markdown (#7155): what Copy would take, exported as Markdown and put on the clipboard
+/// as its only text, with no HTML or RTF, so every program pastes the Markdown source. A paste
+/// back into WordCraft inserts that source too.
+fn copy_markdown(s: &mut Session, _: &Value) -> CmdResult {
+    // A block (column) selection copies its rows, as Copy does; whole cells copy as a table.
+    let f = match s.column_segments() {
+        Some(segs) if s.cell_range().is_none() => Some(super::column::fragment(s, segs).0),
+        _ => copied_fragment(s, super::table::selected_table(s).as_ref()),
+    };
+    let Some(f) = f else { return Ok(json!({"text": ""})) };
+    let mut d = f.to_document();
+    d.styles = s.doc.styles.clone();
+    // The list paragraphs' numbering refers to the source's list definitions; without them
+    // the export writes them as plain paragraphs, with no bullets or numbers.
+    d.numbering = s.doc.numbering.clone();
+    if d.media.is_empty() {
+        d.media = s.doc.media.clone();
+    }
+    let md = wordcraft_formats::markdown::export(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as Markdown: {e}")))?;
+    // Nothing to paste (an empty export, or one of only blank lines) is refused, and the
+    // clipboard keeps what it held.
+    if md.trim().is_empty() {
+        return Err(CmdError::Failed("the selection has nothing Markdown can show".into()));
+    }
+    // One text for the fragment, the history and the system clipboard, so a paste of the
+    // clipboard's text is recognised as this copy and pastes the same as the engine's own paste.
+    let plain = Fragment::from_text(md.trim_end_matches(['\r', '\n']));
+    let md = plain.clipboard_text();
+    s.clip_history.push(&plain, &md);
+    s.clipboard_text = md.clone();
+    s.clipboard = Some(plain);
+    // Plain text: a paste takes the document's own styles, not those of an earlier copy.
+    s.clipboard_styles = None;
+    s.clipboard_html.clear();
+    s.clipboard_rtf.clear();
+    Ok(json!({"text": md}))
 }
 
 /// What Copy and Cut return: the clipboard's text, and the copy as HTML (equations as MathML,

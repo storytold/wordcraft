@@ -393,8 +393,9 @@ impl WordApp {
         self.interrupt_ime_after_replacement(body_epoch, math_session, composing_before);
         // Copy and Cut put what they took on the system clipboard, whichever control ran them
         // (the ribbon, a context menu, the native menu, or the Cmd+C/X event). Only the key event
-        // used to write it, so a Cut button deleted the words without copying them.
-        if matches!(id, "edit.copy" | "edit.cut")
+        // used to write it, so a Cut button deleted the words without copying them. Copy as
+        // Markdown returns its text alone, so only the text goes there (#7155).
+        if matches!(id, "edit.copy" | "edit.cut" | "edit.copyMarkdown")
             && let Ok(v) = &r
             && let Some(ctx) = &ctx
         {

@@ -224,6 +224,12 @@ pub(super) fn delete_cell_segments(s: &mut Session) -> Result<(), CmdError> {
 
 /// Copy: one paragraph per block row (formatting kept); the plain text joins rows with newlines.
 fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
+    let (f, text) = fragment(s, segs);
+    super::edit::copy_result(s, f, text)
+}
+
+/// The block rows as Copy takes them: the fragment, and its plain text.
+pub(super) fn fragment(s: &Session, segs: &[(Pos, Pos)]) -> (Fragment, String) {
     let mut blocks = Vec::new();
     let mut parts = std::collections::BTreeMap::new();
     let mut rows = Vec::new();
@@ -246,8 +252,7 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     }
     let text = rows.join("\n");
     let media = s.doc.media_of_blocks(&blocks);
-    let f = Fragment::new(blocks, parts, media);
-    super::edit::copy_result(s, f, text)
+    (Fragment::new(blocks, parts, media), text)
 }
 
 /// Delete each row's piece (bottom up, so earlier positions stay valid) and leave the caret at

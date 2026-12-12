@@ -2787,6 +2787,77 @@ fn copy_exports_style_inherited_paragraph_shading_to_clipboard_html() {
     assert_eq!(p.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)));
 }
 
+/// Copy as Markdown (#7155) puts the selection's Markdown source on the clipboard as its only
+/// text, so a paste gives the source, not the formatted copy; a selection with nothing Markdown
+/// can show is refused and the clipboard keeps what it held.
+#[test]
+fn copy_as_markdown_puts_the_markdown_source_on_the_clipboard() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Title\nplain bold\n\nend"}));
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "para.style", json!({"style": "Heading1"}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 1, "off": 6}, "focus": {"block": 1, "off": 10}}));
+    run(&mut s, "format.bold", json!({}));
+    // An ordinary copy first, so the formatted flavours are on the clipboard.
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 1, "off": 10}}));
+    run(&mut s, "edit.copy", json!({}));
+    assert!(!s.clipboard_html.is_empty() && !s.clipboard_rtf.is_empty());
+
+    let r = run(&mut s, "edit.copyMarkdown", json!({}));
+    let md = r["text"].as_str().unwrap_or_default().to_string();
+    assert!(md.lines().any(|l| l.starts_with("# ") && l.contains("Title")), "the heading keeps its mark: {md}");
+    assert!(md.contains("**bold**"), "bold keeps its marks: {md}");
+    assert!(r.get("html").is_none() && r.get("rtf").is_none(), "{r}");
+    assert!(s.clipboard_html.is_empty() && s.clipboard_rtf.is_empty(), "the formatted flavours are gone");
+
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    assert!(text(&s).contains("**bold**") && text(&s).contains("# Title"), "{}", text(&s));
+    // The app pastes the system clipboard's text: it is this copy, and pastes the same.
+    let pasted = text(&s);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({"text": md}));
+    assert_eq!(text(&s), pasted, "the clipboard's text pastes as the engine's own paste does");
+
+    // Only the empty paragraph: nothing to copy, and the Markdown stays on the clipboard.
+    run(&mut s, "select.range", json!({"anchor": {"block": 2, "off": 0}, "focus": {"block": 3, "off": 0}}));
+    assert!(s.run("edit.copyMarkdown", &json!({})).is_err());
+    assert_eq!(s.clipboard_text, md);
+    // A shape picked inside a drawing canvas has no Markdown form, even in a heading, whose
+    // paragraph alone would export as `# `: refused, and the clipboard keeps what it held.
+    let mut c = self::s();
+    run(&mut c, "para.style", json!({"style": "Heading1"}));
+    run(&mut c, "insert.canvas", json!({"width": 200, "height": 100}));
+    run(&mut c, "insert.shape", json!({"kind": "rectangle", "width": 50, "height": 30}));
+    run(&mut c, "select.objects", json!({"index": 0}));
+    run(&mut c, "select.member", json!({"index": 0}));
+    assert!(crate::cmd::canvas::selected_member(&c).is_some());
+    let held = c.clipboard_text.clone();
+    assert!(c.run("edit.copyMarkdown", &json!({})).is_err());
+    assert_eq!(c.clipboard_text, held);
+
+    // A block selection copies its rows alone, as Copy does.
+    let mut s = column_doc();
+    run(&mut s, "select.column", json!({"anchor": Pos::body(0, 2), "focus": Pos::body(2, 4)}));
+    let md = run(&mut s, "edit.copyMarkdown", json!({}))["text"].as_str().unwrap_or_default().to_string();
+    assert!(md.matches("cd").count() == 3 && !md.contains('a') && !md.contains('e'), "{md}");
+
+    // Bulleted and numbered lists keep their markers: the copy carries the list definitions.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "dot one\ndot two\nstep one\nstep two"}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 1, "off": 7}}));
+    run(&mut s, "para.bullets", json!({}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 2, "off": 0}, "focus": {"block": 3, "off": 8}}));
+    run(&mut s, "para.numbering", json!({}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 3, "off": 8}}));
+    let md = run(&mut s, "edit.copyMarkdown", json!({}))["text"].as_str().unwrap_or_default().to_string();
+    let marked = |item: &str| md.lines().find(|l| l.contains(item)).is_some_and(|l| l.trim_start() != item);
+    assert!(["dot one", "dot two", "step one", "step two"].iter().all(|i| marked(i)), "every item keeps a list marker: {md}");
+    let numbered = |item: &str| md.lines().find(|l| l.contains(item)).is_some_and(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit()));
+    assert!(numbered("step one") && !numbered("dot one"), "numbered items are numbered, bullets are not: {md}");
+}
+
 /// Pasting a single inline-highlighted word into the middle of an unshaded paragraph keeps run
 /// shading on that word alone and leaves the destination paragraph unshaded (#6157).
 #[test]
