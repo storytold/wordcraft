@@ -163,6 +163,31 @@ fn latin_text_keeps_its_digits_spaces_and_punctuation_in_order() {
     }
 }
 
+const MIXED_HEBREW_AND_LATIN: &str = "אני חושב שה-timing לא טוב";
+
+#[test]
+fn rtl_boundary_neutrals_keep_their_unicode_order_next_to_plain_latin() {
+    crate::test_fonts();
+    let s = MIXED_HEBREW_AND_LATIN;
+    for text in [s, "שה(timing) לא", "שה high-speed לא", "שה\u{202a}-timing\u{202c} לא"] {
+        assert_eq!(bidi_levels(text, true), unicode_levels(text, true), "{text:?}");
+    }
+    assert_eq!(bidi_levels(s, false), unicode_levels(s, false));
+
+    let dash = s.find('-').unwrap();
+    let latin_end = dash + "-timing".len();
+    let preceding_hebrew = s[..dash].char_indices().next_back().unwrap().0;
+    let rtl = lay(&doc_of(&[(s, true)]));
+    let x = |off| cluster_x(&rtl, 0, off);
+    assert!(x(latin_end - 1) < x(dash) && x(dash) < x(preceding_hebrew));
+
+    let mut ltr_doc = doc_of(&[(s, false)]);
+    let start = Pos::body(0, 0);
+    ltr_doc.format_paragraphs(&start, &start, &|p| p.bidi = Some(false)).unwrap();
+    let ltr = lay(&ltr_doc);
+    assert!(cluster_x(&ltr, 0, dash) < cluster_x(&ltr, 0, dash + 1));
+}
+
 /// UAX #9 levels with no adjustment.
 fn unicode_levels(text: &str, rtl: bool) -> Vec<u8> {
     let level = if rtl { unicode_bidi::Level::rtl() } else { unicode_bidi::Level::ltr() };
@@ -222,7 +247,13 @@ fn numbers_and_latin_inside_persian_keep_their_order() {
 #[test]
 fn caret_and_hit_agree_in_bidi_text() {
     crate::test_fonts();
-    for (s, rtl) in [("سلام world ۱۲۳", true), ("Hello سلام دنیا end", false), ("کتاب «WordCraft» (نسخه ۲)", true)] {
+    for (s, rtl) in [
+        ("سلام world ۱۲۳", true),
+        ("Hello سلام دنیا end", false),
+        ("کتاب «WordCraft» (نسخه ۲)", true),
+        (MIXED_HEBREW_AND_LATIN, true),
+        (MIXED_HEBREW_AND_LATIN, false),
+    ] {
         let d = doc_of(&[(s, rtl)]);
         let l = lay(&d);
         let (pl, _) = first_line(&l, 0);
