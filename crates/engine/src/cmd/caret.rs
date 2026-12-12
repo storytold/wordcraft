@@ -438,6 +438,7 @@ fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
             if dir < 0 { s.doc.start_of(from.story) } else { s.doc.end_of(from.story) }
         }
     };
+    let to = around_merge(s, &l, &from, to, dir);
     if let Some(c) = l.caret_on(&to, s.page_hint) {
         s.set_page_hint(c.page);
     }
@@ -445,6 +446,84 @@ fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     apply(s, to, ext);
     s.goal_x = gx;
     sel_result(s)
+}
+
+/// Up and Down across a vertical merge. The layout answers by where lines stand, which next to a
+/// merged cell is a line in the cell beside it. A merged cell is one cell: Down from it goes to
+/// the cell below the whole merge, in the same grid column, and Up from that cell goes back to the
+/// merged cell. `to` is the layout's answer, kept unless it lies in another cell of the same
+/// table, in a row the merge covers.
+fn around_merge(s: &Session, l: &wordcraft_layout::DocLayout, from: &Pos, to: Pos, dir: i32) -> Pos {
+    use wordcraft_doc::{Block, Path};
+    if from.story != to.story {
+        return to;
+    }
+    let (a, b) = (&from.path.0, &to.path.0);
+    // The table the two are in, as the index in both paths of its block: the first step (block,
+    // row, cell) at which they are in different cells of the same table.
+    let differ = |k: &usize| {
+        let k = *k;
+        a.get(k + 2).is_some() && b.get(k + 2).is_some() && a[k] == b[k] && (a[k + 1] != b[k + 1] || a[k + 2] != b[k + 2])
+    };
+    let Some(k) = (0..a.len().min(b.len())).step_by(3).find(differ) else { return to };
+    if a[..k] != b[..k] {
+        return to;
+    }
+    let Some(mut blocks) = s.doc.story(from.story) else { return to };
+    for step in a[..k].chunks(3) {
+        let [block, row, cell] = step else { return to };
+        let Some(Block::Table(t)) = blocks.get(*block as usize).map(|x| &**x) else { return to };
+        let Some(cell) = t.rows.get(*row as usize).and_then(|r| r.cells.get(*cell as usize)) else { return to };
+        blocks = &cell.blocks;
+    }
+    let Some(Block::Table(table)) = blocks.get(a[k] as usize).map(|x| &**x) else { return to };
+    let (row, cell) = (a[k + 1] as usize, a[k + 2] as usize);
+    let landed = (b[k + 1] as usize, b[k + 2] as usize);
+    let column = table.grid_col(row, cell);
+    // The merge in question: the one the caret leaves going down, or the one just above the cell it
+    // leaves going up. Its first row, how many rows it runs, and its cell there.
+    let (top, rows, merged) = if dir > 0 {
+        let Some((top, rows)) = table.vertical_extent(row, cell) else { return to };
+        (top, rows, table.cell_at_grid(top, column).unwrap_or(cell))
+    } else {
+        let Some(above) = row.checked_sub(1).and_then(|u| table.cell_at_grid(u, column)) else { return to };
+        let Some((top, rows)) = table.vertical_extent(row - 1, above) else { return to };
+        (top, rows, table.cell_at_grid(top, column).unwrap_or(above))
+    };
+    if rows < 2 || landed.0 < top || landed.0 >= top + rows || landed == (top, merged) {
+        return to;
+    }
+    // The paragraphs of the cell at (row, cell) of that table, in order.
+    let prefix = a[..=k].to_vec();
+    let all = s.doc.para_paths(from.story);
+    let paragraphs = |row: usize, cell: usize| -> Vec<&Path> {
+        let mut cell_path = prefix.clone();
+        cell_path.extend([row as u32, cell as u32]);
+        all.iter().filter(|q| q.0.starts_with(&cell_path) && !s.doc.in_covered_cell(from.story, q)).collect()
+    };
+    let target = if dir > 0 {
+        let below = top + rows;
+        match table.cell_at_grid(below, column) {
+            Some(c) => paragraphs(below, c).first().map(|q| (*q).clone()),
+            // Nothing below the merge: leave the table, to the first paragraph after it.
+            None => {
+                let last = all.iter().rev().find(|q| q.0.starts_with(&prefix));
+                last.and_then(|last| all.iter().find(|q| *q > last && !q.0.starts_with(&prefix) && !s.doc.in_covered_cell(from.story, q)).cloned())
+            }
+        }
+    } else {
+        paragraphs(top, merged).last().map(|q| (*q).clone())
+    };
+    match target {
+        Some(path) => {
+            // The offset at the goal column, as the layout picks it, not the source's character offset.
+            let at_goal = s.goal_x.and_then(|x| l.offset_at_goal(from.story, &path, x, dir < 0));
+            let off = s.doc.para(from.story, &path).map_or(0, |p| p.clamp(at_goal.unwrap_or(from.off)));
+            Pos { story: from.story, path, off }
+        }
+        None if dir > 0 && table.cell_at_grid(top + rows, column).is_none() => from.clone(),
+        None => to,
+    }
 }
 
 fn line(s: &mut Session, v: &Value, home: bool) -> CmdResult {

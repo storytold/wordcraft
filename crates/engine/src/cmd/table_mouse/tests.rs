@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use wordcraft_doc::Block;
 use wordcraft_doc::props::Align;
 
 fn table_session(rows: usize, cols: usize) -> Session {
@@ -764,4 +765,186 @@ fn a_click_below_a_floating_table_goes_to_the_text_not_its_cells() {
     assert_eq!(at(&mut s, last.x + last.w / 2.0, last.bottom() - 1.0), cell_pos(&s, 2, 2).path, "low in C3");
     s.run("caret.docEnd", &json!({})).unwrap();
     assert_eq!(s.sel.focus.path, after, "Ctrl+End");
+}
+
+/// A 4 x 3 table whose first two columns are merged down over rows 0 and 1, so that row 1 holds the
+/// two covered cells (0 and 1) and then its one visible cell (2). Each visible cell has its place
+/// as text.
+fn two_merged_columns() -> Session {
+    let mut s = table_session(4, 3);
+    let at = table_path(&s);
+    {
+        let t = s.doc.table_mut(StoryRef::Body, &at).unwrap();
+        t.merge(0, 1, 0, 0);
+        t.merge(0, 1, 1, 1);
+    }
+    let t = first_table(&s);
+    for (r, row) in t.rows.iter().enumerate() {
+        for (c, cell) in row.cells.iter().enumerate() {
+            if cell.props.vmerge != wordcraft_doc::props::VMerge::Continue {
+                s.sel = Selection::caret(cell_pos(&s, r, c));
+                s.run("text.insert", &json!({"text": format!("R{r}-{c}")})).unwrap();
+            }
+        }
+    }
+    s
+}
+
+/// The (row, cell) the caret is in after `command` from the start of cell (row, cell).
+fn cell_after(s: &mut Session, (row, cell): (usize, usize), command: &str) -> (u32, u32) {
+    s.sel = Selection::caret(cell_pos(s, row, cell));
+    s.run(command, &json!({})).unwrap();
+    let path = &s.sel.focus.path.0;
+    (path[1], path[2])
+}
+
+#[test]
+fn down_from_a_merged_cell_leaves_the_merge() {
+    let mut s = two_merged_columns();
+    assert_eq!(cell_after(&mut s, (0, 0), "caret.down"), (2, 0));
+    assert_eq!(cell_after(&mut s, (0, 1), "caret.down"), (2, 1));
+}
+
+#[test]
+fn up_from_the_cell_below_a_merge_goes_into_it() {
+    let mut s = two_merged_columns();
+    assert_eq!(cell_after(&mut s, (2, 0), "caret.up"), (0, 0));
+    assert_eq!(cell_after(&mut s, (2, 1), "caret.up"), (0, 1));
+}
+
+#[test]
+fn left_from_the_cell_beside_a_merge_stops_in_the_merged_cell() {
+    let mut s = two_merged_columns();
+    assert_eq!(cell_after(&mut s, (1, 2), "caret.left"), (0, 1), "not in the covered cell between them");
+}
+
+#[test]
+fn paragraph_moves_pass_over_the_cells_a_merge_covers() {
+    let mut s = two_merged_columns();
+    assert_eq!(cell_after(&mut s, (1, 2), "caret.paraUp"), (0, 1));
+    assert_eq!(cell_after(&mut s, (0, 1), "caret.paraDown"), (0, 2));
+    // From the last visible cell of the first row, the next is the one beside the merge below it.
+    assert_eq!(cell_after(&mut s, (0, 2), "caret.paraDown"), (1, 2));
+}
+
+#[test]
+fn right_from_the_end_of_a_merged_cell_goes_to_the_next_visible_cell() {
+    let mut s = two_merged_columns();
+    let end = Pos { off: "R0-1".len(), ..cell_pos(&s, 0, 1) };
+    s.sel = Selection::caret(end);
+    s.run("caret.right", &json!({})).unwrap();
+    let path = &s.sel.focus.path.0;
+    assert_eq!((path[1], path[2]), (0, 2));
+}
+
+fn paragraph(text: &str) -> wordcraft_doc::Paragraph {
+    let mut p = wordcraft_doc::Paragraph::default();
+    p.insert_text(0, text, &Default::default()).unwrap();
+    p
+}
+
+/// A 3 x 2 table whose first column's rows `from..=to` are merged; every cell not covered holds
+/// the text "cell {row} {column}".
+fn merged_column_session(from: usize, to: usize) -> Session {
+    let mut s = table_session(3, 2);
+    let at = table_path(&s);
+    s.doc.table_mut(StoryRef::Body, &at).unwrap().merge(from, to, 0, 0);
+    let t = first_table(&s);
+    for (r, row) in t.rows.iter().enumerate() {
+        for (c, cell) in row.cells.iter().enumerate() {
+            if cell.props.vmerge != wordcraft_doc::props::VMerge::Continue {
+                s.sel = Selection::caret(cell_pos(&s, r, c));
+                s.run("text.insert", &json!({"text": format!("cell {r} {c}")})).unwrap();
+            }
+        }
+    }
+    s
+}
+
+#[test]
+fn down_into_a_cell_that_starts_with_a_nested_table_lands_in_its_first_paragraph() {
+    let mut s = merged_column_session(0, 1);
+    let cell = cell_pos(&s, 2, 0).path;
+    // A table before the paragraph of the cell below the merge, with one cell holding text.
+    let mut nested = Table::new(1, 1, 50.0);
+    nested.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(paragraph("inner"))];
+    s.doc.insert_block(StoryRef::Body, &cell, Block::Table(nested)).unwrap();
+    s.sel = Selection::caret(cell_pos(&s, 0, 0));
+    s.run("caret.down", &json!({})).unwrap();
+    let inner = Path(vec![cell.0[0], 2, 0, 0, 0, 0, 0]);
+    assert_eq!(s.sel.focus.path, inner, "the first paragraph of the cell, in document order");
+}
+
+#[test]
+fn up_and_down_across_a_merge_keep_the_horizontal_position() {
+    let mut s = merged_column_session(0, 1);
+    // The merged cell's paragraph is indented, the one below it is not.
+    let merged = cell_pos(&s, 0, 0).path;
+    s.doc.para_mut(StoryRef::Body, &merged).unwrap().props.indent_left = Some(20.0);
+    let x_of = |s: &mut Session, p: &Pos| s.layout().caret_on(p, 0).unwrap().x;
+    let from = cell_pos(&s, 0, 0);
+    let before = x_of(&mut s, &from);
+    s.sel = Selection::caret(from);
+    s.run("caret.down", &json!({})).unwrap();
+    let below = cell_pos(&s, 2, 0);
+    assert_eq!(s.sel.focus.path, below.path);
+    let one_char = x_of(&mut s, &Pos { off: 1, ..below.clone() }) - x_of(&mut s, &below);
+    let focus = s.sel.focus.clone();
+    let after = x_of(&mut s, &focus);
+    assert!((after - before).abs() <= one_char, "down: the caret stays in its column ({before} -> {after})");
+    // And back up: the column of the cell below, in the indented paragraph.
+    let before = after;
+    s.run("caret.up", &json!({})).unwrap();
+    assert_eq!(s.sel.focus.path, merged);
+    let focus = s.sel.focus.clone();
+    let after = x_of(&mut s, &focus);
+    assert!((after - before).abs() <= one_char, "up: the caret stays in its column ({before} -> {after})");
+}
+
+#[test]
+fn down_from_a_merge_at_the_last_row_leaves_the_table() {
+    let mut s = merged_column_session(1, 2);
+    let after = Path(vec![table_path(&s).0[0] + 1]);
+    s.doc.insert_block(StoryRef::Body, &after, Block::Para(paragraph("after"))).unwrap();
+    s.sel = Selection::caret(cell_pos(&s, 1, 0));
+    s.run("caret.down", &json!({})).unwrap();
+    assert!(!s.doc.in_covered_cell(StoryRef::Body, &s.sel.focus.path));
+    assert_eq!(s.sel.focus.path.0.len(), 1, "in the body, not in a cell of the table: {:?}", s.sel.focus.path);
+}
+
+#[test]
+fn up_into_a_merged_cell_that_ends_with_a_merged_nested_table_lands_in_a_visible_cell() {
+    let mut s = merged_column_session(0, 1);
+    let cell = cell_pos(&s, 0, 0).path;
+    let at = table_path(&s);
+    let mut nested = Table::new(2, 1, 50.0);
+    nested.merge(0, 1, 0, 0);
+    s.doc.table_mut(StoryRef::Body, &at).unwrap().rows[0].cells[0].blocks = vec![std::sync::Arc::new(Block::Table(nested))];
+    s.sel = Selection::caret(cell_pos(&s, 2, 0));
+    s.run("caret.up", &json!({})).unwrap();
+    let focus = &s.sel.focus.path;
+    assert!(focus.0.starts_with(&cell.0[..3]), "in the merged cell: {focus:?}");
+    assert!(!s.doc.in_covered_cell(StoryRef::Body, focus), "in a cell that shows: {focus:?}");
+}
+
+#[test]
+fn down_from_a_nested_merge_at_its_last_row_skips_the_cells_an_outer_merge_covers() {
+    // An outer table of two rows, merged, whose first cell ends with a nested table; the next
+    // paragraph in document order is in the outer cell the merge covers.
+    let mut s = table_session(2, 1);
+    let at = table_path(&s);
+    let mut nested = Table::new(3, 2, 50.0);
+    nested.merge(1, 2, 0, 0);
+    {
+        let outer = s.doc.table_mut(StoryRef::Body, &at).unwrap();
+        outer.merge(0, 1, 0, 0);
+        outer.rows[0].cells[0].blocks = vec![std::sync::Arc::new(Block::Table(nested))];
+    }
+    let mut inner = at.0.clone();
+    inner.extend([0, 0, 0, 1, 0, 0]);
+    assert!(s.doc.para(StoryRef::Body, &Path(inner.clone())).is_some(), "the start is a paragraph: {inner:?}");
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path(inner), off: 0 });
+    s.run("caret.down", &json!({})).unwrap();
+    let focus = &s.sel.focus.path;
+    assert!(!s.doc.in_covered_cell(StoryRef::Body, focus), "in a cell that shows: {focus:?}");
 }

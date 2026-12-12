@@ -314,16 +314,66 @@ impl Document {
         None
     }
 
-    /// The next / previous paragraph path in document order.
+    /// The next / previous paragraph path in document order. A cell that a merged cell above covers
+    /// is not a place to stop at: it is the merged cell, which has the text. Going back from the
+    /// cell after one, the previous paragraph is the merged cell's last.
     pub fn next_para(&self, s: StoryRef, path: &Path) -> Option<Path> {
         let all = self.para_paths(s);
         let i = all.binary_search(path).ok()?;
-        all.get(i + 1).cloned()
+        all.get(i + 1..)?.iter().find(|q| !self.in_covered_cell(s, q)).cloned()
     }
     pub fn prev_para(&self, s: StoryRef, path: &Path) -> Option<Path> {
         let all = self.para_paths(s);
         let i = all.binary_search(path).ok()?;
-        i.checked_sub(1).and_then(|j| all.get(j).cloned())
+        let before = all.get(..i)?.last()?;
+        match self.merged_cell_over(s, before) {
+            Some(merged) => {
+                all.iter().rev().find(|q| q.0.len() > merged.0.len() && q.0.starts_with(&merged.0) && !self.in_covered_cell(s, q)).cloned()
+            }
+            None => Some(before.clone()),
+        }
+    }
+
+    /// For a paragraph in a cell that a vertical merge continues, the path of the merged cell (a
+    /// path to a cell, `[.., block, row, cell]`, without its paragraphs); None elsewhere.
+    fn merged_cell_over(&self, s: StoryRef, path: &Path) -> Option<Path> {
+        let mut blocks = self.story(s)?;
+        let steps = &path.0;
+        let mut at = 0;
+        loop {
+            let Block::Table(t) = &**blocks.get(*steps.get(at)? as usize)? else { return None };
+            let (row, cell) = (*steps.get(at + 1)? as usize, *steps.get(at + 2)? as usize);
+            let here = t.rows.get(row)?.cells.get(cell)?;
+            if here.props.vmerge == crate::props::VMerge::Continue {
+                let (top, _) = t.vertical_extent(row, cell)?;
+                let merged = t.cell_at_grid(top, t.grid_col(row, cell))?;
+                let mut out = steps[..=at].to_vec();
+                out.extend([top as u32, merged as u32]);
+                return Some(Path(out));
+            }
+            blocks = &here.blocks;
+            at += 3;
+        }
+    }
+
+    /// Whether the paragraph at `path` is in a cell a vertical merge continues, at any depth of
+    /// nesting.
+    pub fn in_covered_cell(&self, s: StoryRef, path: &Path) -> bool {
+        let Some(mut blocks) = self.story(s) else { return false };
+        let steps = &path.0;
+        let mut at = 0;
+        while at < steps.len() {
+            let Some(Block::Table(t)) = blocks.get(steps[at] as usize).map(|b| &**b) else { return false };
+            let Some(cell) = steps.get(at + 1).zip(steps.get(at + 2)).and_then(|(r, c)| t.rows.get(*r as usize)?.cells.get(*c as usize)) else {
+                return false;
+            };
+            if cell.props.vmerge == crate::props::VMerge::Continue {
+                return true;
+            }
+            blocks = &cell.blocks;
+            at += 3;
+        }
+        false
     }
 
     /// Clamp a position into the document (valid path, char boundary).
