@@ -8790,6 +8790,7 @@ name = "wordcraft-fonts"
 version = "0.21.0"
 dependencies = [
  "brotli-decompressor 5.0.3",
+ "craft-font-catalog",
  "harfrust 0.15.0",
  "kurbo",
  "log",

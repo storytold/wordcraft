@@ -193,6 +193,18 @@ pub struct Settings {
     /// Hide grammar errors in this document only (`w:hideGrammaticalErrors`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hide_grammar_errors: bool,
+    /// Embed the fonts the document uses in the file it is saved as (`w:embedTrueTypeFonts`,
+    /// ECMA-376 §17.15.1.40): a reader without the fonts draws the text in a like one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub embed_true_type_fonts: bool,
+    /// Embed the common system fonts too (`w:embedSystemFonts`, §17.15.1.41): off, the fonts
+    /// every system has are left out of the file.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub embed_system_fonts: bool,
+    /// Embed only the characters the document uses of each font (`w:saveSubsetFonts`,
+    /// §17.15.1.74): the fonts are written in full for now, but the setting is kept.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub save_subset_fonts: bool,
     /// The document was opened from ODF: the standard's rules that differ from Word's apply as
     /// it is laid out.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -369,6 +381,9 @@ impl Default for Settings {
             remove_date_time: false,
             hide_spelling_errors: false,
             hide_grammar_errors: false,
+            embed_true_type_fonts: false,
+            embed_system_fonts: false,
+            save_subset_fonts: false,
             odf: None,
         }
     }

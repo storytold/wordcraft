@@ -13,6 +13,8 @@ workspace = true
 test-support = []
 
 [dependencies]
+# The font's licence (`fsType`), for the fonts a document may embed.
+craft-font-catalog = { workspace = true }
 kurbo = { workspace = true }
 skrifa = { workspace = true }
 harfrust = { workspace = true }

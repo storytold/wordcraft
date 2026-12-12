@@ -5683,6 +5683,38 @@ fn privacy_options_strip_names_and_dates_from_the_saved_docx_only() {
     assert!(!s.doc.settings.remove_personal_info);
 }
 
+/// The font embedding settings (#6329): they are kept on save, and changing them is a document
+/// change like any other.
+#[test]
+fn font_embedding_settings_are_kept_and_undoable() {
+    let mut s = s();
+    assert_eq!(run(&mut s, "file.fontEmbedding", json!({})), json!({"embedFonts": false, "embedSystemFonts": false, "saveSubsetFonts": false}));
+    let on = run(&mut s, "file.embedFonts", json!({"embedFonts": true, "embedSystemFonts": true, "saveSubsetFonts": true}));
+    assert_eq!(on, json!({"embedFonts": true, "embedSystemFonts": true, "saveSubsetFonts": true}));
+    // Kept on save.
+    let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    assert!(back.settings.embed_true_type_fonts && back.settings.embed_system_fonts && back.settings.save_subset_fonts);
+    // Undoable like any document change.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.doc.settings.embed_true_type_fonts);
+}
+
+/// Reading the font embedding settings changes nothing, and a protected document refuses to have
+/// them changed.
+#[test]
+fn reading_the_font_embedding_settings_is_side_effect_free() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Draft"}));
+    s.dirty = false;
+    let undo = s.undo_depth();
+    assert!(s.run("file.embedFonts", &json!({})).is_err(), "without a setting it is refused, not a silent edit");
+    assert!(s.run("file.embedFonts", &json!({"embedFonts": "yes"})).is_err());
+    assert_eq!(s.undo_depth(), undo, "no undo step");
+    assert!(!s.dirty, "no unsaved changes");
+    s.doc.settings.protection = Some("readOnly".into());
+    assert!(s.run("file.embedFonts", &json!({"embedFonts": true})).is_err(), "a protected document refuses");
+}
+
 /// Reading the privacy settings changes nothing: no undo step, no unsaved changes, and it works
 /// on a protected document. `file.privacyOptions` without a setting is refused, not a silent edit.
 #[test]
