@@ -31,6 +31,8 @@ Stable releases still come only from `refs/heads/release`.
 Local packaging: `packaging/macos/package.sh --arch universal`, `packaging/windows/package.ps1`,
 `packaging/linux/package.sh` (then `packaging/linux/flatpak-bundle.sh` for the Flatpak), `packaging/web/package.sh`.
 
+Local notarization can use `APPLE_KEYCHAIN_PROFILE` with a real `MACOS_SIGN_IDENTITY`. The profile replaces `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID` for submission and failure-log requests; the three-variable form remains supported.
+
 A scheduled dry run runs on `main` nightly at 03:00 UTC. It builds every release target except
 macOS, without signing, entering the `release` environment, pushing Flatpak images or making a
 draft release. Manual dispatch uses the normal release path (`dry-run` is false).
@@ -91,3 +93,9 @@ as yourself: a release published with the workflow's `GITHUB_TOKEN` fires no `re
 the job fails, rerun it, or run the Release workflow by hand on `release` with `flatpak-oci-tag`
 set to the tag (`v1.2.3`). The staged images expire with the run's artifacts (90 days by default),
 so publish before then, or push to `release` again to rebuild the draft.
+
+## Revision history
+
+| Date | Impact | Change |
+|---|---|---|
+| 2026-11-05 | trivial | PR #5266: macOS notarization accepts a Keychain profile for submit and rejection logs, with legacy authentication retained. Synthetic authentication controls; no new Apple notarization run. |
