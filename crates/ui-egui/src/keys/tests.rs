@@ -1576,3 +1576,24 @@ fn the_paste_event_text_guards_against_a_stale_clipboard() {
     let state = run(&mut h, "format.state", json!({}));
     assert_ne!(state.get("bold").and_then(serde_json::Value::as_bool), Some(true), "{state}");
 }
+
+/// A browser image copy (URL as text, an `<img>` fragment and a bitmap) pasted with Ctrl+V: the paste
+/// event carries the clipboard's own text, which only detects a stale clipboard, so the picture still
+/// wins over the URL.
+#[test]
+fn ctrl_v_with_text_beside_an_image_pastes_the_picture() {
+    let url = "https://example.test/picture.png";
+    let mut h = alt_frame_app();
+    offer(
+        &h,
+        vec![
+            ClipItem::Image(std::sync::Arc::new(egui::ColorImage::from_rgba_unmultiplied([4, 4], &[200u8; 4 * 4 * 4]))),
+            ClipItem::Html(format!(r#"<img src="{url}">"#).into()),
+            ClipItem::Text(url.into()),
+        ],
+    );
+    batch_frame(&mut h, vec![egui::Event::Paste(url.into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(pictures(h.state_mut()), 1, "the bitmap is pasted");
+    assert!(!body(h.state()).contains(url), "the URL is not inserted as text");
+}

@@ -100,6 +100,10 @@ pub(crate) enum PasteFill {
     Handled(Result<Value, String>),
 }
 
+/// Internal `edit.paste` param: the text of the platform's paste event, used by [`fill`] only to detect
+/// a clipboard that changed since the event. `fill` removes it; it is never explicit paste content.
+pub(crate) const PASTE_EVENT_TEXT: &str = "pasteEventText";
+
 /// Add what the system clipboard holds to a paste command's params: its text (the ribbon and
 /// context-menu Paste send none), its HTML and RTF, and for Paste Special its picture. Params a
 /// caller already gave are kept. For ordinary desktop Paste, unusable rich formats may leave
@@ -108,15 +112,30 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     if !is_paste(id) {
         return PasteFill::Continue;
     }
-    let (Some(clip), Some(o)) = (handle(app), params.as_object_mut()) else { return PasteFill::Continue };
+    let Some(o) = params.as_object_mut() else { return PasteFill::Continue };
+    // Taken out first so the internal key never reaches the engine, whatever happens below.
+    let event_text = o.remove(PASTE_EVENT_TEXT).and_then(|v| v.as_str().map(|t| t.replace("\r\n", "\n")));
+    let Some(clip) = handle(app) else {
+        // No clipboard to read: the event's text is all there is to paste.
+        if let Some(t) = event_text
+            && !o.contains_key("text")
+        {
+            o.insert("text".into(), Value::String(t));
+        }
+        return PasteFill::Continue;
+    };
     let explicit = ["text", "html", "rtf", "picture"].iter().any(|k| o.contains_key(*k));
-    if let Some(event_text) = o.get("text").and_then(Value::as_str).map(|t| t.replace("\r\n", "\n")) {
+    if let Some(event_text) = event_text {
         let live_text = clip.read_text().ok().flatten().map(|t| t.replace("\r\n", "\n"));
         if live_text.as_deref() != Some(event_text.as_str()) {
             // The clipboard changed (e.g. an external tool restored the prior clipboard) after
-            // `Event::Paste` captured `text`: do not attach stale HTML/RTF/ownership from it.
+            // `Event::Paste` captured its text: paste that text and attach nothing stale (HTML,
+            // RTF, ownership, pictures) from the clipboard.
             if !o.contains_key("privateClipboard") {
                 o.insert("privateClipboard".into(), Value::Bool(false));
+            }
+            if !o.contains_key("text") {
+                o.insert("text".into(), Value::String(event_text));
             }
             return PasteFill::Continue;
         }
@@ -715,7 +734,7 @@ mod tests {
         let rtf = Flavor::new(RTF, br"{\rtf1\ansi {\b old restored}}".to_vec());
         for id in ["edit.paste", "edit.pasteMerge"] {
             let mut a = app_holding(&[Flavor::text("old restored"), html.clone(), rtf.clone()]);
-            a.run(id, json!({"text": "dictated text"})).unwrap();
+            a.run(id, json!({"pasteEventText": "dictated text"})).unwrap();
             assert_eq!(first_para(&a), "dictated text", "{id}");
             assert!(!bold_at(&a, 0), "{id}");
         }
@@ -728,7 +747,7 @@ mod tests {
         a2.run("edit.copy", json!({})).unwrap();
         assert!(a2.clipboard_published);
         a2.run("caret.docEnd", json!({})).unwrap();
-        a2.run("edit.paste", json!({"text": "dictated text"})).unwrap();
+        a2.run("edit.paste", json!({"pasteEventText": "dictated text"})).unwrap();
         assert_eq!(first_para(&a2), "own copydictated text");
     }
 }

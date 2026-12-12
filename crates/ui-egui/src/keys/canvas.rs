@@ -616,8 +616,10 @@ fn move_input(app: &mut WordApp, mv: NavMove, m: MoveMods) {
     }
 }
 
-/// `pasted` is the text of the platform's paste event (`ToolPass::pasted`), so `fill` can tell a
-/// clipboard changed since the event (X11 external-tool paste) from the one it captured (#6940).
+/// `pasted` is the text of the platform's paste event (`ToolPass::pasted`). It goes to `fill` under the
+/// internal `pasteEventText` key, only so `fill` can tell a clipboard changed since the event (X11
+/// external-tool paste) from the one it captured (#6940); it is not explicit paste content, so pictures
+/// and rich formats on a matching clipboard still win over the text.
 fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand, pasted: Option<&str>) {
     match cmd {
         // The chord runs only what the greyed button would (`command_enabled`): with nothing selected, and for Cut
@@ -636,7 +638,7 @@ fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand, pasted
             }
         }
         EditCommand::Paste => {
-            let params = pasted.filter(|t| !t.is_empty()).map_or_else(|| json!({}), |t| json!({"text": t}));
+            let params = pasted.filter(|t| !t.is_empty()).map_or_else(|| json!({}), |t| json!({crate::system_clipboard::PASTE_EVENT_TEXT: t}));
             let _ = app.run("edit.paste", params);
         }
         EditCommand::SelectAll => {
