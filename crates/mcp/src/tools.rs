@@ -103,7 +103,7 @@ fn listed_tools() -> Value {
                 json!({
                     "values": {"type": "array", "description": "Rows of cells (text, numbers or booleans)", "items": {"type": "array", "items": {"type": ["string", "number", "boolean", "null"]}}},
                     "header": {"type": "boolean", "description": "First row is a header row that repeats on each page"},
-                    "style": s("Table style name (default GridTable1Light)")
+                    "style": s("Table style name (GridTable1Light if present, otherwise the standard insert-table style)")
                 }),
                 &["values"]
             )),

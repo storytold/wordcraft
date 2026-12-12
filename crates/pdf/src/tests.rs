@@ -2007,6 +2007,8 @@ fn bookmark_destination_is_the_page_of_its_start() {
         at: (0, 0),
         links: Vec::new(),
         last_link: None,
+        picture_link_at: HashMap::new(),
+        figure_links: Vec::new(),
         bookmarks: std::cell::OnceCell::new(),
     };
     let (page, x, y) = ex.bookmark("target").unwrap();
@@ -3583,6 +3585,118 @@ fn pdf_inline_picture_links_use_the_drawn_rectangles() {
     assert!(no_links.pages()[0].raw().get::<Array>(b"Annots").is_none_or(|a| a.iter::<Dict>().next().is_none()));
 }
 
+/// A linked inline picture's Link structure element holds the picture's Figure and the
+/// annotation's OBJR, so the link and the picture are read as one (#10017).
+#[test]
+fn a_linked_picture_figure_is_inside_its_link_element() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+
+    let mut doc = Document::new();
+    let media = doc.add_media(png(), "png");
+    let mut p = Paragraph::with_text("See ", CharProps::default());
+    let img = InlineObject::Image {
+        media,
+        w: 90.,
+        h: 45.,
+        alt: "Test picture".into(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    p.insert_object(p.len(), img, &CharProps { link: Some("https://example.com/picture".into()), ..Default::default() }).unwrap();
+    doc.body = vec![para_block(p)];
+
+    let bytes = export(&doc, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let annots = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("page Annots");
+    let annot = annots.iter::<Dict>().next().expect("picture link annotation");
+    let annot_id = format!("{:?}", annot.obj_id().expect("indirect annotation"));
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+
+    fn kids<'a>(dict: &Dict<'a>) -> Vec<Object<'a>> {
+        match (dict.get::<Array>(b"K"), dict.get::<Dict>(b"K")) {
+            (Some(k), _) => k.iter::<Object>().collect(),
+            (None, Some(d)) => vec![Object::Dict(d)],
+            _ => Vec::new(),
+        }
+    }
+    fn has_figure(dict: &Dict) -> bool {
+        kids(dict).into_iter().any(|o| match o {
+            Object::Dict(d) => d.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Figure") || has_figure(&d),
+            _ => false,
+        })
+    }
+    /// Each Link element: (its OBJR's annotation, whether a Figure is inside it).
+    fn links(dict: &Dict, out: &mut Vec<(Option<String>, bool)>) {
+        if dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link") {
+            let objr = kids(dict).into_iter().find_map(|o| match o {
+                Object::Dict(d) if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") => {
+                    d.get::<Dict>(b"Obj").and_then(|o| o.obj_id()).map(|id| format!("{id:?}"))
+                }
+                _ => None,
+            });
+            out.push((objr, has_figure(dict)));
+        }
+        for o in kids(dict) {
+            if let Object::Dict(d) = o {
+                links(&d, out);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    links(&tree, &mut found);
+    assert!(
+        found.iter().any(|(objr, figure)| objr.as_deref() == Some(annot_id.as_str()) && *figure),
+        "the picture's Link ({annot_id}) holds no Figure: {found:?}"
+    );
+    assert!(found.iter().all(|(_, figure)| *figure), "a Link holding only its annotation: {found:?}");
+}
+
+/// A floating picture's link becomes an annotation over the picture as drawn, as an inline
+/// picture's does (#10018).
+#[test]
+fn pdf_floating_picture_link_covers_the_drawn_picture() {
+    use hayro_syntax::object::{Array, Dict, String as PdfString};
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+
+    let mut doc = Document::new();
+    let media = doc.add_media(png(), "png");
+    let target = "https://example.com/floating-picture";
+    let mut p = Paragraph::with_text("Anchor", CharProps::default());
+    let img = InlineObject::Image {
+        media,
+        w: 120.0,
+        h: 60.0,
+        alt: "Test picture".into(),
+        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 200.0, y: 300.0, ..Default::default() },
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    p.insert_object(0, img, &CharProps { link: Some(target.into()), ..Default::default() }).unwrap();
+    doc.body = vec![para_block(p)];
+    let bytes = export(&doc, &PdfOptions::default()).unwrap();
+    let drawn = pdf_drawn_images(&bytes);
+    assert_eq!(drawn.len(), 1);
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let links: Vec<_> = pdf.pages()[0]
+        .raw()
+        .get::<Array>(b"Annots")
+        .into_iter()
+        .flat_map(|a| a.iter::<Dict>().collect::<Vec<_>>())
+        .map(|annot| {
+            let uri = annot.get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
+            let rect: Vec<_> = annot.get::<Array>(b"Rect").unwrap().iter::<f32>().map(f64::from).collect();
+            (String::from_utf8_lossy(uri.as_ref()).into_owned(), kurbo::Rect::new(rect[0], rect[1], rect[2], rect[3]))
+        })
+        .collect();
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].0, target);
+    assert!(same_box(links[0].1, drawn[0].2), "{:?} {:?}", links[0], drawn[0]);
+}
+
 #[test]
 fn only_safe_link_targets_become_annotations() {
     use hayro_syntax::object::{Array, Dict, String as PdfString};
@@ -4394,6 +4508,148 @@ fn a_merge_across_a_split_table_spans_only_its_own_part() {
     let raw = String::from_utf8_lossy(&bytes);
     assert_eq!(raw.matches("/RowSpan").count(), 1, "the first part keeps its span over the row that breaks");
     assert!(raw.contains("/RowSpan 2"), "a span doesn't reach past its part's rows");
+}
+
+/// When a row breaks across pages and header or footer links split the table into parts, the
+/// second Table part's TR still emits empty TD cells for columns that finished on page 1 so the
+/// continuing cells stay in their columns (#10164).
+#[test]
+fn a_row_breaking_across_pages_keeps_its_column_positions() {
+    use hayro_syntax::object::{Dict, Name, Object};
+    use wordcraft_doc::props::{RowProps, VMerge};
+    use wordcraft_doc::{Cell, Row};
+
+    fn kids<'a>(d: &Dict<'a>) -> Vec<Dict<'a>> {
+        match d.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+            Some(Object::Dict(d)) => vec![d],
+            _ => Vec::new(),
+        }
+    }
+    fn role(d: &Dict<'_>) -> String {
+        d.get::<Name>(b"S").map(|s| s.as_str().to_string()).unwrap_or_default()
+    }
+    fn collect_tables<'a>(d: &Dict<'a>, out: &mut Vec<Dict<'a>>) {
+        if role(d) == "Table" {
+            out.push(d.clone());
+            return;
+        }
+        for k in kids(d) {
+            collect_tables(&k, out);
+        }
+    }
+    fn has_content(d: &Dict<'_>) -> bool {
+        match d.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Object>().next().is_some(),
+            Some(_) => true,
+            None => false,
+        }
+    }
+    fn attr_i32(d: &Dict<'_>, key: &[u8]) -> Option<i32> {
+        match d.get::<Object>(b"A") {
+            Some(Object::Dict(a)) => a.get::<i32>(key),
+            Some(Object::Array(arr)) => arr.iter::<Dict>().find_map(|a| a.get::<i32>(key)),
+            _ => None,
+        }
+    }
+
+    let mut tall = Cell::with_text("");
+    tall.blocks = (0..50).map(|i| para_block(Paragraph::with_text(&format!("Line {i}"), CharProps::default()))).collect();
+
+    // 1. 3-column table with repeated header row and a breaking body row whose 3rd column continues.
+    let mut d = two_page_table([vec![Cell::with_text("x")], vec![Cell::with_text("y")]], true);
+    if let Some(Block::Table(t)) = d.body.first_mut().map(Arc::make_mut) {
+        t.grid = vec![140.0, 140.0, 140.0];
+        t.rows = vec![
+            Row {
+                props: RowProps { header: true, ..Default::default() },
+                cells: vec![Cell::with_text("H1"), Cell::with_text("H2"), Cell::with_text("H3")],
+                ..Default::default()
+            },
+            Row { cells: vec![Cell::with_text("A"), Cell::with_text("B"), tall.clone()], ..Default::default() },
+        ];
+    }
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    assert_eq!(pdf.pages().len(), 2, "the third column breaks onto page 2");
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let struct_tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+    let mut tables = Vec::new();
+    collect_tables(&struct_tree, &mut tables);
+    assert_eq!(tables.len(), 2, "header/footer links split the table into two Table elements");
+
+    let part2_rows = kids(&tables[1]);
+    assert_eq!(part2_rows.len(), 2, "part 2 has repeated header row and continued body row");
+    let part2_header_cells = kids(&part2_rows[0]);
+    assert_eq!(part2_header_cells.iter().map(role).collect::<Vec<_>>(), vec!["TH", "TH", "TH"]);
+    let part2_body_cells = kids(&part2_rows[1]);
+    assert_eq!(part2_body_cells.iter().map(role).collect::<Vec<_>>(), vec!["TD", "TD", "TD"]);
+    assert!(!has_content(&part2_body_cells[0]), "column 1 finished on page 1 so its placeholder TD is empty");
+    assert!(!has_content(&part2_body_cells[1]), "column 2 finished on page 1 so its placeholder TD is empty");
+    assert!(has_content(&part2_body_cells[2]), "column 3 holds the continued text in the 3rd TD");
+
+    // 2. A VMerge::Continue cell whose Restart was on page 1 gets a placeholder TD in part 2
+    // (not covered in part 2) while staying omitted in part 1.
+    let mut merged_start = Cell::with_text("M");
+    merged_start.props.vmerge = VMerge::Restart;
+    let mut merged_cont = Cell::with_text("");
+    merged_cont.props.vmerge = VMerge::Continue;
+
+    let mut d2 = two_page_table([vec![Cell::with_text("x")], vec![Cell::with_text("y")]], true);
+    if let Some(Block::Table(t)) = d2.body.first_mut().map(Arc::make_mut) {
+        t.grid = vec![130.0, 130.0, 130.0];
+        t.rows = vec![
+            Row { cells: vec![merged_start, Cell::with_text("Top1"), Cell::with_text("Top2")], ..Default::default() },
+            Row { cells: vec![merged_cont, Cell::with_text("Mid"), tall], ..Default::default() },
+        ];
+    }
+    let bytes2 = export(&d2, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf2 = hayro_syntax::Pdf::new(bytes2).unwrap();
+    assert_eq!(pdf2.pages().len(), 2, "the merged row breaks onto page 2");
+    let root2 = pdf2.xref().get::<Dict>(pdf2.xref().root_id()).unwrap();
+    let struct_tree2 = root2.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+    let mut tables2 = Vec::new();
+    collect_tables(&struct_tree2, &mut tables2);
+    assert_eq!(tables2.len(), 2);
+
+    let p1_rows = kids(&tables2[0]);
+    assert_eq!(p1_rows.len(), 2);
+    // In part 1, row 0's col 0 has RowSpan 2 covering row 1's col 0, so row 1 has 2 TDs.
+    assert_eq!(attr_i32(&kids(&p1_rows[0])[0], b"RowSpan"), Some(2));
+    assert_eq!(kids(&p1_rows[1]).len(), 2);
+
+    let p2_rows = kids(&tables2[1]);
+    assert_eq!(p2_rows.len(), 1);
+    // In part 2, row 0 is absent, so row 1's col 0 is not covered and needs an empty TD before col 1 and col 2.
+    let p2_cells = kids(&p2_rows[0]);
+    assert_eq!(p2_cells.len(), 3);
+    assert!(!has_content(&p2_cells[0]));
+    assert!(!has_content(&p2_cells[1]));
+    assert!(has_content(&p2_cells[2]));
+
+    // 3. A spanned cell that finishes on page 1 keeps its ColSpan on its part-2 placeholder TD.
+    let mut span_col = Cell::with_text("Wide");
+    span_col.props.span = 2;
+    let mut d3 = two_page_table([vec![Cell::with_text("x")], vec![Cell::with_text("y")]], true);
+    if let Some(Block::Table(t)) = d3.body.first_mut().map(Arc::make_mut) {
+        t.grid = vec![120.0, 120.0, 120.0];
+        let mut tall3 = Cell::with_text("");
+        tall3.blocks = (0..50).map(|i| para_block(Paragraph::with_text(&format!("Line {i}"), CharProps::default()))).collect();
+        t.rows = vec![Row { cells: vec![span_col, tall3], ..Default::default() }];
+    }
+    let bytes3 = export(&d3, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf3 = hayro_syntax::Pdf::new(bytes3).unwrap();
+    assert_eq!(pdf3.pages().len(), 2);
+    let root3 = pdf3.xref().get::<Dict>(pdf3.xref().root_id()).unwrap();
+    let struct_tree3 = root3.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+    let mut tables3 = Vec::new();
+    collect_tables(&struct_tree3, &mut tables3);
+    assert_eq!(tables3.len(), 2);
+    let p2_span_cells = kids(&kids(&tables3[1])[0]);
+    assert_eq!(p2_span_cells.len(), 2);
+    assert_eq!(attr_i32(&p2_span_cells[0], b"ColSpan"), Some(2));
+    assert!(!has_content(&p2_span_cells[0]));
+    assert!(has_content(&p2_span_cells[1]));
 }
 
 /// Neighbouring table cells carrying the same link URL keep separate Link elements, MCIDs, and

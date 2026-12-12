@@ -90,15 +90,26 @@ fn default_bindings(shortcut: &str) -> impl Iterator<Item = Binding> + '_ {
     shortcut.split(" / ").filter(|piece| !piece.is_empty()).filter_map(|piece| Binding::parse(piece).ok())
 }
 
-/// The page view's canvas zoom chords (Ctrl+=, Ctrl++, Ctrl+-, Ctrl+0, Ctrl+1) are Word's Subscript,
-/// Superscript, optional hyphen and paragraph spacing chords; the page zooms with Ctrl+wheel and the
-/// View tab, as the old app did, so the canvas's defaults are dropped and the app's bindings take the keys.
+/// The page view's canvas zoom and momentary-tool chords (Ctrl+=, Ctrl++, Ctrl+-, Ctrl+0, Ctrl+1,
+/// Space, Ctrl/Cmd+Space, Alt+Space) are Word's Subscript, Superscript, optional hyphen, paragraph
+/// spacing, typing and Clear Formatting (`format.resetChar`) chords; the page zooms with Ctrl+wheel
+/// and the View tab, as the old app did, so the canvas's defaults are dropped and the app's
+/// bindings take the keys.
 fn with_word_chords(catalog: AppCatalog) -> AppCatalog {
-    use craft::ui::canvas::ViewCommands;
+    use craft::ui::canvas::{MomentaryCommands, ViewCommands};
     use craft::ui::runtime::commands::CommandSet as _;
-    [ViewCommands::ZoomIn, ViewCommands::ZoomOut, ViewCommands::FitOnScreen, ViewCommands::ActualPixels]
-        .into_iter()
-        .fold(catalog, |catalog, command| catalog.replace_defaults(command.id(), Vec::new()))
+    [
+        ViewCommands::ZoomIn.id(),
+        ViewCommands::ZoomOut.id(),
+        ViewCommands::FitOnScreen.id(),
+        ViewCommands::ActualPixels.id(),
+        MomentaryCommands::Hand.id(),
+        MomentaryCommands::ZoomIn.id(),
+        MomentaryCommands::ZoomOut.id(),
+        MomentaryCommands::RotateView.id(),
+    ]
+    .into_iter()
+    .fold(catalog, |catalog, id| catalog.replace_defaults(id, Vec::new()))
 }
 
 /// Precomputed command references, translated hints, and last gate results for
@@ -402,6 +413,7 @@ impl WordApp {
             let id = fired.command.id.as_str();
             let params = if fired.command.params.is_null() { json!({}) } else { fired.command.params.clone() };
             let from_key = fired.source == FireSource::Key;
+            let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
 
             let (id, params) = if id == "edit.pasteFormat" && from_key { self.paste_format_command(ctx, fired.mods, params) } else { (id, params) };
             if from_key && id != "edit.pasteFormat" {
@@ -430,10 +442,11 @@ impl WordApp {
             if from_key && result.is_ok() {
                 crate::announce::after_shortcut(self, id, ctx);
             }
+            let took_comment_focus = empty_comment && result.is_ok();
             if let Err(error) = result {
                 log::debug!("command {id}: {error}");
             }
-            if !from_key && !id.starts_with("ui.") {
+            if !from_key && !id.starts_with("ui.") && !took_comment_focus {
                 self.canvas.focus_page(ctx);
             }
             if painter_release.is_some()
