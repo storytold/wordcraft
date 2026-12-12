@@ -505,6 +505,46 @@ mod tests {
     }
 
     #[test]
+    fn georgia_and_gelasio_keep_name_when_metric_twin_is_installed() {
+        let _font_db_guard = crate::FONT_DB_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::test_fonts();
+        let db = wordcraft_fonts::FontDb::global();
+        let had_georgia = db.has_family("Georgia");
+        let had_gelasio = db.has_family("Gelasio");
+
+        let mut modern = Document::new();
+        modern.settings.modern_fonts = vec!["Georgia".into(), "Gelasio".into()];
+        if !had_georgia && !had_gelasio {
+            assert_eq!(lookup_family(&modern, "Georgia"), MISSING_SANS_FONT);
+            assert_eq!(lookup_family(&modern, "Gelasio"), MISSING_SANS_FONT);
+        }
+
+        let source = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
+
+        if !had_georgia {
+            let added_gelasio = !had_gelasio && db.add_document_fonts(vec![(source.clone(), "Gelasio".to_owned())]) > 0;
+            assert!(db.has_family("Gelasio"));
+            assert!(!db.has_family("Georgia"));
+            let georgia = lookup_family(&modern, "Georgia");
+            if added_gelasio {
+                db.remove_document_fonts(&["Gelasio"]);
+            }
+            assert_eq!(georgia, "Georgia");
+        }
+
+        if !had_gelasio {
+            let added_georgia = !had_georgia && db.add_document_fonts(vec![(source, "Georgia".to_owned())]) > 0;
+            assert!(db.has_family("Georgia"));
+            assert!(!db.has_family("Gelasio"));
+            let gelasio = lookup_family(&modern, "Gelasio");
+            if added_georgia {
+                db.remove_document_fonts(&["Georgia"]);
+            }
+            assert_eq!(gelasio, "Gelasio");
+        }
+    }
+
+    #[test]
     fn a_missing_font_not_classed_roman_is_looked_up_as_calibri() {
         // Measured in Word for Windows 16.0.20625: a run font that isn't installed and has no
         // alternate it can draw is drawn in Calibri whether the font table classes it as swiss,

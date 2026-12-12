@@ -241,7 +241,8 @@ impl<'a> Builder<'a> {
 
     /// Style index for a resolved char in `face` (caps-scaled `size` override for small caps).
     pub(super) fn style(&mut self, rc: &Arc<ResolvedChar>, face_override: Option<FaceRef>, small: bool) -> u32 {
-        let r = wordcraft_fonts::word::resolve(lookup_family(self.env.doc, &rc.font), rc.bold, rc.italic);
+        let family = lookup_family(self.env.doc, &rc.font);
+        let r = wordcraft_fonts::word::resolve(family, rc.bold, rc.italic);
         let face = face_override.unwrap_or(r.face);
         // The display list reads every run's format (link target, strike kind, underline colour,
         // baseline shift…) from its StyleRun, so runs share one only when their formats are equal.
@@ -270,8 +271,18 @@ impl<'a> Builder<'a> {
         // (16 pt → 13, 14 → 11, 12 → 9.5, #7062).
         let size = if small { (rc.draw_size() * 0.8 * 2.0).round() / 2.0 } else { rc.draw_size() };
         // A symbol font that isn't installed, or is installed one em tall (Apple's Symbol), takes
-        // the height Word gives it.
-        let (a, d) = match wordcraft_fonts::word::symbol_line(&rc.font, &r) {
+        // the height Word gives it; so does a metric twin whose own hhea line differs. Only text
+        // drawn in the requested font's resolved face, not a fallback face, takes the twin's line.
+        let twin = || {
+            if face.id() != r.face.id() {
+                return None;
+            }
+            wordcraft_fonts::word::twin_line(family, &r).or_else(|| {
+                let asked = wordcraft_fonts::word::Resolved { substituted: r.substituted || !family.eq_ignore_ascii_case(&rc.font), ..r };
+                wordcraft_fonts::word::twin_line(&rc.font, &asked)
+            })
+        };
+        let (a, d) = match wordcraft_fonts::word::symbol_line(&rc.font, &r).or_else(twin) {
             Some((a, d)) => (a * face.upem, d * face.upem),
             // A character Times New Roman or its metric twin lacks: the twin lacks more than
             // Times New Roman ("‒", "₽" in Liberation Serif), so the line is as tall as the run's
