@@ -1099,6 +1099,11 @@ fn check_concatenated_archives(bytes: &[u8], readable: bool, acc: &mut Acc) {
                 next = plausible(at + 1, &mut walks);
                 continue;
             }
+            // No trailing load remains: a further candidate cannot certify, so stop retrying the
+            // slice instead of repeating refused work; the boundary stays unresolved below.
+            if first != second && walks.loads_left == 0 {
+                break;
+            }
             // The claim is that the second archive is complete, so its package relationships must have been read
             // cleanly whichever way it was loaded. Identical slices share one load.
             let second_rels = if first == second { first_rels } else { standalone_trailing(second, last, acc.limits, &mut walks) };
@@ -1138,6 +1143,9 @@ struct FooterWalks {
     loads_left: usize,
     /// Package loads of a trailing slice performed so far in this scan.
     loads: usize,
+    /// Bounded views of a trailing slice built so far in this scan. Building a view copies the
+    /// slice, so it is part of the attempt the load allowance pays for, not a prelude to it.
+    views: usize,
     /// (directory start, record count) -> the footer position walked from and its outcome. A walk that
     /// found the directory consistent holds for any later footer, since a later footer only adds room.
     walked_footers: HashMap<(usize, u64), (usize, Footer)>,
@@ -1154,7 +1162,7 @@ impl FooterWalks {
             package_loss: "independent";
         }
 
-        Self { budget: entries.saturating_mul(4), spent: false, loads_left: TRAILING_LOADS, loads: 0, walked_footers: HashMap::new() }
+        Self { budget: entries.saturating_mul(4), spent: false, loads_left: TRAILING_LOADS, loads: 0, views: 0, walked_footers: HashMap::new() }
     }
 
     /// Spend `cost` units of the scan-wide budget; false (and `spent`) when it is exhausted.
@@ -1572,11 +1580,17 @@ fn standalone_trailing(bytes: &[u8], footer: usize, limits: crate::Limits, walks
     if !proven {
         return walks.load_trailing(bytes, footer, limits);
     }
+    // Reserve the load before allocating the view: the copy is part of the attempt the allowance
+    // pays for, so a refused charge must not already have built it.
+    if !walks.charge_load() {
+        return None;
+    }
     let mut view = bytes.get(..footer + 22)?.to_vec();
+    walks.views += 1;
     view.get_mut(footer + 20..footer + 22)?.fill(0);
     // Shortening moves find_eocd's scan window, so the bounded view is not a strict superset of what the whole
     // slice accepts: a view that does not certify defers to the whole-slice load.
-    match walks.load_trailing(&view, footer, limits) {
+    match standalone_opc(&view, footer, limits) {
         Some(true) => Some(true),
         _ => walks.load_trailing(bytes, footer, limits),
     }

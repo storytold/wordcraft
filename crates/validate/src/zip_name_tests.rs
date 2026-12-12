@@ -210,4 +210,57 @@ mod trailing_budget {
         assert!(concatenated(&report), "{report:?}");
         assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
     }
+    /// A proven footer is read through a bounded view, and building that view is part of the
+    /// attempt the load allowance pays for: once the allowance is spent, a further proven
+    /// candidate is refused before any view is built or load performed.
+    #[test]
+    fn proven_footer_views_stop_when_the_load_allowance_is_spent() {
+        // Loads but certifies nothing: the package relationships part carries trailing text,
+        // so each attempt spends the bounded-view load and then the whole-slice load.
+        let mut doc = Doc::minimal();
+        doc.set("_rels/.rels", [crate::resolution_tests::common::package_rels_xml(), b"trailing text".to_vec()].concat());
+        let bad = doc.build();
+        let trailing = with_comment(bad.clone(), b"note");
+        let footer = bad.len() - 22;
+        let limits = Limits::default();
+        let mut walks = FooterWalks::new(limits.entries);
+        for _ in 0..TRAILING_LOADS / 2 {
+            assert_eq!(standalone_trailing(&trailing, footer, limits, &mut walks), Some(false));
+        }
+        assert_eq!(walks.loads, TRAILING_LOADS);
+        assert_eq!(walks.views, TRAILING_LOADS / 2);
+        // The allowance is spent: the next proven candidate is refused outright.
+        assert_eq!(standalone_trailing(&trailing, footer, limits, &mut walks), None);
+        assert_eq!(walks.loads, TRAILING_LOADS, "a refused attempt performs no load");
+        assert_eq!(walks.views, TRAILING_LOADS / 2, "a refused attempt builds no view");
+        assert!(walks.spent);
+    }
+
+    /// A chain of full-count footer copies in the trailing archive's comment: every copy's
+    /// directory verifies, so each is a proven candidate, but the archive has no main and no
+    /// candidate can certify. The shared allowance bounds the work; the boundary is reported
+    /// unresolved, never passed and never certified.
+    #[test]
+    fn full_count_footer_copies_in_a_comment_stay_unresolved_within_the_allowance() {
+        let ordinary = Doc::minimal().build();
+        let mut mainless_doc = Doc::minimal();
+        mainless_doc.set("_rels/.rels", crate::resolution_tests::common::rels_xml(""));
+        let mainless = mainless_doc.build();
+        let real_count = u16::from_le_bytes(mainless[mainless.len() - 12..mainless.len() - 10].try_into().unwrap());
+        let lookalike = footer_copy_with_count(&mainless, real_count);
+        let copies = 12;
+        // Each copy's own comment runs to the end of the slice, so every one is an exact-end candidate.
+        let chain: Vec<u8> = (0..copies)
+            .flat_map(|at| {
+                let mut copy = lookalike.clone();
+                copy[20..22].copy_from_slice(&u16::try_from((copies - 1 - at) * 22).unwrap().to_le_bytes());
+                copy
+            })
+            .collect();
+        let second = with_comment(mainless, &chain);
+        let report = validate_bytes_limited(&[ordinary.as_slice(), second.as_slice()].concat(), Limits::default());
+        assert!(!concatenated(&report), "{report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(report.coverage_notes.iter().any(|n| n.contains(NOTE)), "{report:?}");
+    }
 }
