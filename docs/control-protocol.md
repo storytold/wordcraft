@@ -1,6 +1,6 @@
 # Control protocol
 
-> **Last updated:** 2026-12-09 · with the suite's `AI-MCP` flag `wordcraft-cli mcp` sends no `agentRoots`; a request without them is confined to the agent folders. Earlier: `wordcraft-cli mcp` reaches the agent link with the agent folders as both roots; the agent link serves without the suite's `AI-MCP` flag while File › Options › Agents › Let AI agents use this window is on; agents are set up with `wordcraft-cli mcp` ([MCP server](mcp.md)). Earlier: the window's agent link (#8415); `--connect` is deprecated. Earlier: The methods as the control channel answers them since the craft framework port (#7101): `ui.type`, `ui.click` with `hold`, `ui.release`, the `command` modifier, wheel units `points` and `lines`, the screenshot reply's `base64`, the methods the table was missing, and an idle connection closing after 30 s. Earlier: `wordcraft-cli mcp --connect` was refused (#7124). Earlier: The control channel authenticates once per connection with a token (`auth`), replacing the per-request key. Earlier: Correct the force-close request envelope and document the optional command search parameter; command behavior unchanged. #6146: scroll speed preferences (`ui.scrollSpeed`, `ui.touchpadScrollSpeed`); #6159: refuse ui.screenshot on secondary document windows and support root window selection with view.switchWindows.
+> **Last updated:** 2026-12-11 · `ui.screenshot` captures the active window when several documents are open (#7838). Earlier (2026-12-09): with the suite's `AI-MCP` flag `wordcraft-cli mcp` sends no `agentRoots`; a request without them is confined to the agent folders. Earlier: `wordcraft-cli mcp` reaches the agent link with the agent folders as both roots; the agent link serves without the suite's `AI-MCP` flag while File › Options › Agents › Let AI agents use this window is on; agents are set up with `wordcraft-cli mcp` ([MCP server](mcp.md)). Earlier: the window's agent link (#8415); `--connect` is deprecated. Earlier: The methods as the control channel answers them since the craft framework port (#7101): `ui.type`, `ui.click` with `hold`, `ui.release`, the `command` modifier, wheel units `points` and `lines`, the screenshot reply's `base64`, the methods the table was missing, and an idle connection closing after 30 s. Earlier: `wordcraft-cli mcp --connect` was refused (#7124). Earlier: The control channel authenticates once per connection with a token (`auth`), replacing the per-request key. Earlier: Correct the force-close request envelope and document the optional command search parameter; command behavior unchanged. #6146: scroll speed preferences (`ui.scrollSpeed`, `ui.touchpadScrollSpeed`); #6159: refuse ui.screenshot on secondary document windows and support root window selection with view.switchWindows.
 
 Start the app with a control port: `wordcraft --control 7981` (or `WORDCRAFT_CONTROL_PORT=7981`).
 A missing or invalid port after `--control` (not 1–65535) prints an error and exits with status 2.
@@ -128,9 +128,8 @@ places this window and another one in the left and right halves and turns on Syn
 Scrolling, `view.syncScroll {value?}` turns that on or off, and `view.switchWindows {id?, window?}`
 lists documents and switches documents or windows. For Side by Side, `window` is an id from
 `ui.inspect` → `windows.others` and is optional when only one other window is open. For Switch
-Windows, `window` is an open window's key. A secondary-window screenshot refusal can include
-the root window key in the suggested `view.switchWindows` command. The
-commands are disabled where there is one window (web, CLI, MCP without the app). Wayland doesn't
+Windows, `window` is an open window's key. The commands are disabled where there is one
+window (web, CLI, MCP without the app). Wayland doesn't
 let apps move windows, so there Arrange All and Side by Side only resize.
 
 ## Methods
@@ -152,7 +151,7 @@ let apps move windows, so there Arrange All and Side by Side only resize.
 | `ui.ime` | `preedit` with `cursor?` (`[start, end]` in its characters), or `commit` | input-method composition: the text being composed, or the text it commits |
 | `ui.capsLock` | `on` (`true` or `false`; `null` returns it to the keyboard's own state) | Caps Lock for the input that follows |
 | `ui.drop` | `paths`, `hover_only?`, `x?`, `y?`, `coordinates?`, `page?`, `control?` | files dropped on the window there (where the pointer is without `x`, `y` and `control`), as from a file manager; `hover_only` only holds them over it |
-| `ui.screenshot` | `path?`, `region?` (`[x0, y0, x1, y1]` in points) | PNG of the window (or of `region`) in the root viewport: written to `path` (a `.png` file), or without one returned in the reply as `base64`, with `mime`, `width`, `height` and `pixels_per_point`. Capturing a secondary document window is not supported by the viewport renderer; select the root window with `view.switchWindows {"window": root}` first |
+| `ui.screenshot` | `path?`, `region?` (`[x0, y0, x1, y1]` in points) | PNG of the active window (or of `region`), written to `path` (a `.png` file) or returned as `base64` with `mime`, `width`, `height` and `pixels_per_point` |
 | `ui.render` | `path?`, `page?` (1-based), `scale?`, `doc?` | PNG of a page, rendered by the engine: written to `path`, or without one returned as base64 `png` in the reply (never a fixed name in the shared temporary folder) |
 | `ui.parity` | — | feature-catalog parity |
 | `ui.resize` | `width`, `height` | asks for that window content size in points; sizes that aren't positive and finite are refused, the rest are clamped to the app's minimum (600 × 480, #5886) and to the largest surface the GPU can draw (at most 16384; that limit wins over the minimum), and the reply's `width` and `height` are the size asked for |
@@ -237,13 +236,9 @@ Input and window methods go to the active window, the one focused last: `ui.clic
 `ui.screenshot` (a PNG of that window), `ui.inspect` (its size), `ui.resize` and `ui.focus`. To
 work in another window, make its document active first with `view.switchWindows {"id": n}`.
 
-`ui.screenshot` is the exception when multiple document windows are open: the desktop renderer
-captures only the window in the root viewport (the first window opened, until that window closes and
-another is adopted in its place). While the active window is a secondary document window in a separate
-native viewport, `ui.screenshot` returns an error directing the caller to select the root window
-instead of hanging for 8 seconds and timing out. Select the root window with
-`view.switchWindows {"window": root}` and request the capture again. The error gives the root
-window key when it is available.
+Wait for the `ui.screenshot` reply before switching documents. If another document becomes
+active while a capture is queued, the request can fail. Select the intended window again with
+`view.switchWindows {"window": n}` and retry the capture.
 
 The `CharProps` and `ParaProps` that `format.set`, `para.set` and `styles.modify` take, and the
 `para` of `table.newStyle` / `table.modifyStyle`, are listed in
