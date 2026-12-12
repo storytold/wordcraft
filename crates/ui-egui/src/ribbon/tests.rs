@@ -1014,66 +1014,127 @@ fn accept_and_reject_buttons_move_to_the_next_change() {
 /// `trackedChanges` protection on Accept/Reject while keeping Previous/Next enabled.
 #[test]
 fn review_changes_buttons_follow_has_changes() {
-    use egui::accesskit::Role;
-
     let mut s = Session::new(wordcraft_doc::Document::from_text("Plain text"));
     s.view.proofing = false;
     s.author = "Ana".into();
     let app = WordApp::new(s, crate::Services::default());
     let mut h = tab_harness(app, "Review");
 
-    // Review has two Previous/Next pairs: Comments first, Changes second.
-    let states = |h: &Harness| {
-        let disabled = |name: &str| {
-            h.query_all(By::new().role(Role::Button).label(name))
-                .next()
-                .unwrap_or_else(|| panic!("button {name} not found"))
-                .accesskit_node()
-                .is_disabled()
-        };
-        let prev: Vec<_> = h.query_all(By::new().role(Role::Button).label("Previous")).collect();
-        let next: Vec<_> = h.query_all(By::new().role(Role::Button).label("Next")).collect();
-        assert_eq!(prev.len(), 2, "Comments and Changes each have a Previous button");
-        assert_eq!(next.len(), 2, "Comments and Changes each have a Next button");
-        (
-            disabled("Accept"),
-            disabled("Accept options"),
-            disabled("Reject"),
-            disabled("Reject options"),
-            prev[1].accesskit_node().is_disabled(),
-            next[1].accesskit_node().is_disabled(),
-        )
-    };
-
-    assert_eq!(states(&h), (true, true, true, true, true, true), "clean document disables all Changes controls");
+    assert_eq!(review_changes_disabled_states(&h), (true, true, true, true, true, true), "clean document disables all Changes controls");
 
     h.state_mut().run("review.trackChanges", json!({"value": true})).unwrap();
     crate::test_harness::frames(&mut h, 2);
-    assert_eq!(states(&h), (true, true, true, true, true, true), "enabling Track Changes alone keeps Changes controls disabled");
+    assert_eq!(
+        review_changes_disabled_states(&h),
+        (true, true, true, true, true, true),
+        "enabling Track Changes alone keeps Changes controls disabled"
+    );
 
     h.state_mut().run("text.insert", json!({"text": "New "})).unwrap();
     crate::test_harness::frames(&mut h, 2);
-    assert_eq!(states(&h), (false, false, false, false, false, false), "a tracked insertion enables all Changes controls");
+    assert_eq!(review_changes_disabled_states(&h), (false, false, false, false, false, false), "a tracked insertion enables all Changes controls");
 
     // Accept the sole tracked change through the ribbon button.
     h.state_mut().run("caret.docStart", json!({})).unwrap();
     crate::test_harness::frames(&mut h, 1);
     click_button(&mut h, "Accept");
     assert_eq!(tracked_changes(h.state_mut()), 0);
-    assert_eq!(states(&h), (true, true, true, true, true, true), "resolving the last change disables all Changes controls");
+    assert_eq!(review_changes_disabled_states(&h), (true, true, true, true, true, true), "resolving the last change disables all Changes controls");
 
     // Undo brings the tracked change back and re-enables the controls.
     h.state_mut().run("edit.undo", json!({})).unwrap();
     crate::test_harness::frames(&mut h, 2);
-    assert_eq!(states(&h), (false, false, false, false, false, false), "Undo re-enables Changes controls");
+    assert_eq!(review_changes_disabled_states(&h), (false, false, false, false, false, false), "Undo re-enables Changes controls");
 
     // Under trackedChanges protection, Accept/Reject disable via command state while Previous/Next stay enabled.
     h.state_mut().session.doc.settings.protection = Some("trackedChanges".into());
     crate::test_harness::frames(&mut h, 2);
     assert_eq!(
-        states(&h),
+        review_changes_disabled_states(&h),
         (true, true, true, true, false, false),
         "trackedChanges protection disables Accept/Reject while keeping Previous/Next enabled"
+    );
+}
+
+fn review_changes_disabled_states(h: &Harness) -> (bool, bool, bool, bool, bool, bool) {
+    use egui::accesskit::Role;
+
+    let disabled = |name: &str| {
+        h.query_all(By::new().role(Role::Button).label(name))
+            .next()
+            .unwrap_or_else(|| panic!("button {name} not found"))
+            .accesskit_node()
+            .is_disabled()
+    };
+    let prev: Vec<_> = h.query_all(By::new().role(Role::Button).label("Previous")).collect();
+    let next: Vec<_> = h.query_all(By::new().role(Role::Button).label("Next")).collect();
+    assert_eq!(prev.len(), 2, "Comments and Changes each have a Previous button");
+    assert_eq!(next.len(), 2, "Comments and Changes each have a Next button");
+    (
+        disabled("Accept"),
+        disabled("Accept options"),
+        disabled("Reject"),
+        disabled("Reject options"),
+        prev[1].accesskit_node().is_disabled(),
+        next[1].accesskit_node().is_disabled(),
+    )
+}
+
+/// Header-only tracked changes keep Accept/Reject (and their dropdown options) enabled while
+/// body-navigation Previous/Next stay disabled, and all disable after Accept All.
+#[test]
+fn review_changes_buttons_enable_accept_reject_for_header_only_changes() {
+    use wordcraft_doc::{Path, Pos, StoryRef};
+
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Clean body"));
+    s.view.proofing = false;
+    s.author = "Ana".into();
+    let hdr = s.run("insert.header", &json!({"text": "Header"})).unwrap()["story"].as_u64().unwrap() as u32;
+    let app = WordApp::new(s, crate::Services::default());
+    let mut h = tab_harness(app, "Review");
+
+    assert_eq!(review_changes_disabled_states(&h), (true, true, true, true, true, true), "clean body and header disable all Changes controls");
+
+    h.state_mut().run("review.trackChanges", json!({"value": true})).unwrap();
+    h.state_mut().run("caret.set", json!({"pos": Pos::new(StoryRef::Part(hdr), Path::top(0), 0)})).unwrap();
+    h.state_mut().run("text.insert", json!({"text": "New "})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(
+        review_changes_disabled_states(&h),
+        (false, false, false, false, true, true),
+        "header-only change enables Accept/Reject and their options while keeping Previous/Next disabled"
+    );
+
+    h.state_mut().run("review.acceptAll", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(review_changes_disabled_states(&h), (true, true, true, true, true, true), "Accept All disables all Changes controls");
+}
+
+/// A standalone `props.num_change` (without `fmt_change`) enables all four Review › Changes
+/// controls and disables them once resolved.
+#[test]
+fn review_changes_buttons_enable_for_standalone_num_change() {
+    use wordcraft_doc::props::NumChange;
+    use wordcraft_doc::{Path, Revision, RevisionKind, StoryRef};
+
+    let mut d = wordcraft_doc::Document::from_text("List item");
+    d.revisions.push(Revision::new(RevisionKind::Format, "Ana", ""));
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.num_change = Some(Box::new(NumChange { rev: 0, original: "1.".into() }));
+    p.touch();
+
+    let mut s = Session::new(d);
+    s.view.proofing = false;
+    let app = WordApp::new(s, crate::Services::default());
+    let mut h = tab_harness(app, "Review");
+
+    assert_eq!(review_changes_disabled_states(&h), (false, false, false, false, false, false), "standalone num_change enables all Changes controls");
+
+    click_button(&mut h, "Accept");
+    assert_eq!(
+        review_changes_disabled_states(&h),
+        (true, true, true, true, true, true),
+        "resolving standalone num_change disables all Changes controls"
     );
 }
 

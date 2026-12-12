@@ -16,8 +16,8 @@ pub use proofing::thesaurus_word;
 
 pub(crate) use changes::ReviewTarget;
 pub use changes::{
-    DELETION_TEXT_CHARS, DeletionBalloon, deletion_balloons, format_changes, has_changes, has_deletions, has_format_changes, move_changes,
-    tracking_json,
+    DELETION_TEXT_CHARS, DeletionBalloon, deletion_balloons, format_changes, has_changes, has_deletions, has_format_changes, has_resolvable_changes,
+    move_changes, tracking_json,
 };
 use changes::{list_changes, nav_change, resolve_all_then, resolve_sel_then, tracking_options};
 pub use comments::{comment_list, comment_range_at_caret, discussion_root, resolve_comment_target};

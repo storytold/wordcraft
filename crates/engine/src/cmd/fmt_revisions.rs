@@ -32,7 +32,7 @@ fn records(id: &str) -> bool {
 }
 
 /// Tables nested deeper than this aren't compared (hostile documents).
-const MAX_DEPTH: usize = 16;
+pub(crate) const MAX_DEPTH: usize = 16;
 
 /// A paragraph's, table's or cell's tracked formatting change, if it carries one.
 type Slot<T> = Option<Box<PropChange<T>>>;
