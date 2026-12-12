@@ -2,6 +2,8 @@ mod comment_ids;
 mod content_controls;
 mod date_fields;
 mod macro_packages;
+#[cfg(not(target_arch = "wasm32"))]
+mod markdown_kept;
 mod odt_charts;
 mod odt_fields;
 mod odt_forms;

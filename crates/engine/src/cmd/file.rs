@@ -289,8 +289,7 @@ fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
     // as `data`.
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let max = u64::try_from(super::md_source::MAX_SOURCE_BYTES).unwrap_or(u64::MAX).saturating_add(1);
-        crate::io::read_file_head(path, max).map(|bytes| super::md_source::FileText::from_bytes(&bytes)).unwrap_or_default()
+        super::md_source::FileText::from_file(path)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -468,16 +467,22 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let exact = super::md_source::text_to_save(s, &path, opts.markup);
     let rewritten = exact.is_none() && !s.md_file.is_empty() && super::md_source::is_markdown_file(&path);
     let doc = copy.as_ref().unwrap_or(&s.doc);
+    // Written out again, it keeps the file's front matter and comments (#9455).
+    let carried = match &exact {
+        None if !opts.markup => super::md_source::rewrite(s, doc, &path),
+        _ => None,
+    };
     let mut metric_font_notices = None;
-    let written = match &exact {
-        Some(text) => crate::io::save_text_path_checked(&path, text, unchanged),
-        None if p::bool(v, "metricFontNotices") == Some(true) && path.to_string_lossy().to_ascii_lowercase().ends_with(".pdf") => {
+    let written = match (&exact, &carried) {
+        (Some(text), _) | (None, Some(Ok(text))) => crate::io::save_text_path_checked(&path, text, unchanged),
+        (None, Some(Err(e))) => Err(e.clone()),
+        (None, None) if p::bool(v, "metricFontNotices") == Some(true) && path.to_string_lossy().to_ascii_lowercase().ends_with(".pdf") => {
             crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged).map(|(stamp, notices)| {
                 metric_font_notices = Some(notices);
                 stamp
             })
         }
-        None => crate::io::save_path_checked(&path, doc, password, &opts, unchanged),
+        (None, None) => crate::io::save_path_checked(&path, doc, password, &opts, unchanged),
     };
     let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
     if written.is_err() || as_copy {
@@ -508,7 +513,10 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         s.dirty = false;
         s.relayout();
         // What the file holds now.
-        s.md_file = super::md_source::FileText::saved(exact.filter(|_| super::md_source::is_markdown_file(&path)));
+        s.md_file = match (exact, carried) {
+            (None, Some(Ok(text))) => super::md_source::FileText::rewritten(text),
+            (exact, _) => super::md_source::FileText::saved(exact.filter(|_| super::md_source::is_markdown_file(&path))),
+        };
     }
     result["rewritten"] = json!(rewritten);
     Ok(result)
