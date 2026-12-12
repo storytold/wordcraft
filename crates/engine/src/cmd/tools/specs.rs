@@ -20,7 +20,13 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("edit.repeat", "Repeat", "Quick Access Toolbar", |s, _| {
             let Some((id, params)) = s.last_command.clone() else { return Err(CmdError::Failed("nothing to repeat".into())) };
-            s.run(&id, &params)
+            // Let the replayed handler distinguish a replay from a first call: apply-heading
+            // styles uses this to keep paragraphs an earlier application already changed from
+            // being re-promoted by their numbering prefix (#10126 round-4 review).
+            s.replaying = true;
+            let out = s.run(&id, &params);
+            s.replaying = false;
+            out
         })
         .key("F4")
         .pure(),

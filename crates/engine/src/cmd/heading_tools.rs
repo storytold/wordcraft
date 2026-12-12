@@ -774,8 +774,12 @@ fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bo
         // a different heading from its prefix and reject the whole map over a lock Apply never
         // writes. Only skip when there is no explicit row: Apply still processes explicit rows and
         // clears their numbering override, so their lock checks must stay (#10126 round-3 review).
+        // Only an `edit.repeat` replay skips a heading-target paragraph: on a first call it is a
+        // real prefix-inferred write (an existing `1.1 Scope` Heading1 -> Heading2), so its derived
+        // target must still get the lock check below (#10126 round-4 review).
         if mapped.is_none()
             && use_map
+            && s.replaying
             && heading_target_styles(map, &cache).contains(&paragraph_style_id(s, p))
         {
             continue;
@@ -1085,7 +1089,13 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
     // paragraph still needs prefix inference even when it happens to be a `-> body` destination,
     // otherwise `Heading1 -> body` skips `1.1 Scope` and loses its Heading2 promotion
     // (#10126 round-2 review). Shared with preflight via the same helper.
-    let applied_headings = if use_map { heading_target_styles(&map, &cache) } else { BTreeSet::new() };
+    // The no-op guard is only for paragraphs an *earlier application* of this map changed — i.e.
+    // an `edit.repeat` replay. On a first call, a paragraph that already carries a heading style
+    // the map writes was in the document independently and must still get prefix inference (an
+    // existing `1.1 Scope` Heading1 becomes Heading2), even though its style id is a heading
+    // target (#10126 round-4 review). `Session::replaying` is set by the Repeat handler around the
+    // nested replay, so it is true here only for that path.
+    let applied_headings = if use_map && s.replaying { heading_target_styles(&map, &cache) } else { BTreeSet::new() };
 
     let paths = s.doc.para_paths(StoryRef::Body);
     let field_paths = field_path_set(s);
@@ -2036,20 +2046,32 @@ mod tests {
     }
 
     #[test]
-    fn preflight_does_not_reject_for_a_heading_target_paragraph_that_apply_skips() {
-        // With protection on and Heading2 locked, `Normal -> h1` plus an existing Heading1 `1.1
-        // Scope`: Apply skips that Heading1 (already a heading target) and writes nothing to it.
-        // Preflight used to derive Heading2 from its prefix and reject the whole map over a lock
-        // Apply would never touch (#10126 round-2 review).
+    fn preflight_checks_the_lock_of_a_first_call_prefix_promotion() {
+        // On a first call, `Normal -> h1` plus an existing Heading1 `1.1 Scope` really writes
+        // Heading2 through prefix inference (#10126 round-4 review), so with Heading2 locked the
+        // whole map must be rejected rather than silently skipping a write Apply would perform.
         let mut s = session("第一章 概述\n1.1 Scope");
         std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Heading2").unwrap().locked = true;
         s.doc.settings.protect_formatting = true;
         s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.style = Some("Heading1".into());
         let map = json!({"map": [{"styleId": "Normal", "target": "h1"}]});
-        let r = s.run("tools.applyHeadingStyles", &map).unwrap();
-        assert_eq!(style(&s, 0), "Heading1", "the Normal paragraph is promoted");
-        assert_eq!(style(&s, 1), "Heading1", "the existing Heading1 is left alone, not rejected");
-        assert_eq!(r["newHeadings"], json!(1), "{r}");
+        let err = s.run("tools.applyHeadingStyles", &map).unwrap_err().to_string();
+        assert!(err.contains("locked"), "{err}");
+        assert_eq!(style(&s, 0), "Normal", "a rejected map writes nothing");
+        assert_eq!(style(&s, 1), "Heading1", "the existing Heading1 is unchanged");
+    }
+
+    #[test]
+    fn repeat_skips_the_prefix_promotion_of_a_paragraph_it_already_changed() {
+        // After the first map application a paragraph is a product of that map: an `edit.repeat`
+        // replay must not read its `1.1` prefix and re-promote it away from the approved Heading1
+        // (the no-op guard is replay-only after the round-4 fix).
+        let mut s = session("1.1 Scope");
+        let map = json!({"map": [{"styleId": "Normal", "target": "h1"}]});
+        s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(style(&s, 0), "Heading1");
+        s.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&s, 0), "Heading1", "repeat must not demote the approved Heading1 to Heading2");
     }
 
     #[test]
@@ -2068,6 +2090,19 @@ mod tests {
         let err = s.run("tools.applyHeadingStyles", &map).unwrap_err().to_string();
         assert!(err.contains("locked"), "{err}");
         assert_eq!(s.doc.para(StoryRef::Body, &i).unwrap().props.outline_level, Some(0), "no write");
+    }
+
+    #[test]
+    fn first_call_promotes_an_existing_heading_paragraph_from_its_prefix() {
+        // `Normal -> h1` on its first call must still infer `1.1 Scope` for a Heading1 paragraph
+        // that was already in the document: unlike an `edit.repeat` replay, this paragraph was not
+        // produced by a previous application of this map, so the applied-heading no-op guard must
+        // not suppress prefix inference (#10126 round-4 review).
+        let mut s = session("第一章 概述\n1.1 Scope");
+        s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.style = Some("Heading1".into());
+        let map = json!({"map": [{"styleId": "Normal", "target": "h1"}]});
+        s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(style(&s, 1), "Heading2", "an existing Heading1 with a 1.1 prefix is inferred on the first call");
     }
 
     #[test]

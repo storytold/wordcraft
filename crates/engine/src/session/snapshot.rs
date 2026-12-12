@@ -135,6 +135,7 @@ impl Session {
             md_file: _,
             picture_looks: _,
             last_command: _,
+            replaying: _,
             recording: _,
             macros: _,
             versions: _,

@@ -278,6 +278,7 @@ impl Session {
             windows: _,
             status: _,
             last_command: _,
+            replaying: _,
             recording: _,
             macros: _,
             building_blocks: _,

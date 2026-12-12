@@ -213,6 +213,9 @@ pub struct Session {
     pub picture_looks: std::collections::HashMap<String, crate::cmd::objects::PictureLook>,
     /// Last mutating command (Repeat).
     pub last_command: Option<(String, Value)>,
+    /// Set by `edit.repeat` just before it replays the last mutating command, so a handler can
+    /// tell a replay from a first call. Consumed by the handler it is meant for (#10126 review).
+    pub replaying: bool,
     /// Macro being recorded: (name, steps).
     pub recording: Option<(String, Vec<(String, Value)>)>,
     pub macros: std::collections::BTreeMap<String, Vec<(String, Value)>>,

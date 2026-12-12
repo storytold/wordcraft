@@ -156,6 +156,7 @@ impl Session {
             md_file,
             picture_looks,
             last_command: None,
+            replaying: false,
             recording: None,
             macros: Default::default(),
             versions,
