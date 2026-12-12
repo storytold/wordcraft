@@ -276,14 +276,50 @@ fn grammar_process_content_wrapper_unwraps_for_required_child() {
     // (e) Wildcard control: a pair declared for a DIFFERENT namespace
     // ("y:*" with y bound to urn:other2) does not match x:wrap in
     // urn:other, so nothing unwraps and the numerator is still missing.
-    let report = validate(&mc_doc(
-        r#"xmlns:y="urn:other2" mc:Ignorable="x" mc:ProcessContent="y:*""#,
-        &format!("<x:wrap>{num}</x:wrap>{den}"),
-    ));
+    let report = validate(&mc_doc(r#"xmlns:y="urn:other2" mc:Ignorable="x" mc:ProcessContent="y:*""#, &format!("<x:wrap>{num}</x:wrap>{den}")));
     assert_eq!(report.verdict, Verdict::Pass);
     let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert!(hits[0].message.contains("m:num"), "{:?}", hits[0]);
+}
+
+#[test]
+fn grammar_process_content_unreadable_selector_withholds_absence() {
+    let mc_doc = |f_attrs: &str, inner: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:m="{M_NS}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="urn:other"><w:body><w:p><m:oMath><m:f {f_attrs}>{inner}</m:f></m:oMath></w:p></w:body></w:document>"#
+            ),
+        );
+        d
+    };
+    let num = "<m:num><m:r><m:t>1</m:t></m:r></m:num>";
+    let den = "<m:den><m:r><m:t>2</m:t></m:r></m:den>";
+    let inner = format!("<x:wrap>{num}</x:wrap>{den}");
+    let mce_note =
+        |report: &Report| report.coverage_notes.iter().any(|n| n.contains("mc:ProcessContent") && n.contains("required-child checks are incomplete"));
+
+    // (a) The ProcessContent value padded past the 8192-byte delivery
+    // bound (leading whitespace is conformant, ECMA-376 Part 3 section
+    // 7.3): the declared pair set is lost entirely, so whether x:wrap is
+    // a wrapper cannot be established. The absence claim is withheld and
+    // the gap is disclosed on the grammar channel.
+    let padded = format!("{}x:wrap", " ".repeat(8200));
+    let report = validate(&mc_doc(&format!(r#"mc:Ignorable="x" mc:ProcessContent="{padded}""#), &inner));
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{:?}", report.findings);
+    assert!(mce_note(&report), "{:?}", report.coverage_notes);
+
+    // (b) A token whose prefix is unbound ("q:wrap", q never declared):
+    // the pair is lost, but its local name is retained, so an element
+    // that could be the named wrapper still blocks the absence claim and
+    // the gap is disclosed.
+    let report = validate(&mc_doc(r#"mc:Ignorable="x" mc:ProcessContent="q:wrap""#, &inner));
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{:?}", report.findings);
+    assert!(mce_note(&report), "{:?}", report.coverage_notes);
 }
 
 #[test]

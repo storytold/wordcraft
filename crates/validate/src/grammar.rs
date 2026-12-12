@@ -855,6 +855,17 @@ pub(crate) struct McCompat<'a> {
     /// An `mc:Ignorable`/`mc:ProcessContent` attribute was present but
     /// unreadable, or one of its tokens could not be resolved.
     pub unresolved: bool,
+    /// Local names of `mc:ProcessContent` tokens whose prefix could not
+    /// be resolved: the pair is lost, but the local name is retained so
+    /// an element that could be the named wrapper still withholds
+    /// absence claims.
+    pub process_unresolved_locals: &'a [String],
+    /// The `mc:ProcessContent` value could not be delivered at all (or
+    /// the attribute's own prefix was unresolved): the declared pair set
+    /// is lost entirely.
+    pub process_lost: bool,
+    /// The `mc:Ignorable` namespace set may be incomplete.
+    pub ignorable_partial: bool,
 }
 
 /// Inputs describing one XML start or empty element for [`GrammarWalk`].
@@ -894,6 +905,15 @@ struct WalkFrame {
     /// The merged MCE state for this element's children is unresolved
     /// (an MCE attribute could not be delivered or resolved).
     mce_unresolved: bool,
+    /// Local names of `mc:ProcessContent` tokens in effect for this
+    /// element's children whose prefix could not be resolved.
+    mce_process_unresolved_locals: Vec<String>,
+    /// An `mc:ProcessContent` value in effect for this element's
+    /// children could not be delivered at all.
+    mce_process_lost: bool,
+    /// The `mc:Ignorable` set in effect for this element's children may
+    /// be incomplete.
+    mce_ignorable_partial: bool,
 }
 
 impl WalkFrame {
@@ -948,6 +968,9 @@ struct Entered {
     ignorable: Vec<String>,
     process: Vec<(String, String)>,
     unresolved: bool,
+    process_unresolved_locals: Vec<String>,
+    process_lost: bool,
+    ignorable_partial: bool,
 }
 
 /// Per-part streaming grammar walk, inactive (zero work) when the part has no
@@ -1115,7 +1138,7 @@ impl GrammarWalk {
     fn enter_element(&mut self, ev: &ElementEvent<'_>, part: &str, segment: &str, acc: &mut Acc) -> Entered {
         observation_contract! {
             rules: "-";
-            collections: "field.fallback_noted*1,field.ignorable_ns*1,field.mce_ignorable*1,field.mce_process*1,field.frames*9,field.process*1,type.Vec*4";
+            collections: "field.fallback_noted*1,field.ignorable_ns*1,field.mce_ignorable*1,field.mce_process*1,field.mce_process_unresolved_locals*1,field.frames*9,field.process*1,field.process_unresolved_locals*1,type.Vec*6";
             scope: "streaming grammar evaluation for one XML start/empty event";
             loss: "DTD internal subset (taint forces lower-bound ordinals and ATTLIST suppresses all grammar checks), suppressed mc:AlternateContent subtrees, unresolved namespaces, undeliverable w:val values, unresolved-prefix val attributes, or >32 unmodelled child names";
             fallback: "records distinct isolated informational grammar notes for DTD taint, undeliverable values, unresolved attribute identity, and an mc:ProcessContent element whose effective parent could not be resolved, propagates parent lower-bound uncertainty for DTD taint, mc:AlternateContent, and unresolved-namespace children, enforces finite limits for explicitly declared cross-namespace child slots while leaving child subtrees out of scope, never calls set_incomplete(), emits Warning only";
@@ -1129,10 +1152,16 @@ impl GrammarWalk {
         let mut ignorable: Vec<String> = Vec::new();
         let mut process: Vec<(String, String)> = Vec::new();
         let mut unresolved = ev.mc.unresolved;
+        let mut process_unresolved_locals: Vec<String> = Vec::new();
+        let mut process_lost = ev.mc.process_lost;
+        let mut ignorable_partial = ev.mc.ignorable_partial;
         if let Some(parent) = self.frames.last() {
             ignorable.clone_from(&parent.mce_ignorable);
             process.clone_from(&parent.mce_process);
             unresolved = unresolved || parent.mce_unresolved;
+            process_unresolved_locals.clone_from(&parent.mce_process_unresolved_locals);
+            process_lost = process_lost || parent.mce_process_lost;
+            ignorable_partial = ignorable_partial || parent.mce_ignorable_partial;
         }
         for ns in ev.mc.ignorable_ns {
             if !ignorable.contains(ns) {
@@ -1144,8 +1173,22 @@ impl GrammarWalk {
                 process.push(pair.clone());
             }
         }
+        for local in ev.mc.process_unresolved_locals {
+            if !process_unresolved_locals.contains(local) {
+                process_unresolved_locals.push(local.clone());
+            }
+        }
         if ev.suppressed || self.is_attlist_tainted() {
-            return Entered { grammar: None, wrapper: false, ignorable, process, unresolved };
+            return Entered {
+                grammar: None,
+                wrapper: false,
+                ignorable,
+                process,
+                unresolved,
+                process_unresolved_locals,
+                process_lost,
+                ignorable_partial,
+            };
         }
         if self.scope == GrammarScope::Wml && ev.ns == Some(NS_W.as_bytes()) && ev.local == "numFmt" {
             match judge_num_fmt(ev.numfmt_val, part, || render_path(&self.frames, segment), acc) {
@@ -1177,13 +1220,26 @@ impl GrammarWalk {
         // ignorable (or whose MCE state is unresolved) cannot be resolved
         // to an effective parent.
         let ns_uri = ev.ns.map(|b| String::from_utf8_lossy(b).into_owned());
-        let exact = ns_uri
-            .as_ref()
-            .is_some_and(|ns| process.iter().any(|(pns, pl)| pns == ns && (pl == ev.local || pl == "*")));
+        let exact = ns_uri.as_ref().is_some_and(|ns| process.iter().any(|(pns, pl)| pns == ns && (pl == ev.local || pl == "*")));
         let local_match = process.iter().any(|(_, pl)| pl == ev.local || pl == "*");
         let ignorable_elem = ns_uri.as_ref().is_some_and(|ns| ignorable.contains(ns));
         let wrapper = exact && ignorable_elem;
-        let unresolved_candidate = !wrapper && ((exact && !ignorable_elem) || (unresolved && local_match));
+        // Uncertainty retained independently of successful matches: an
+        // element that a lost mc:ProcessContent selector could have
+        // named — the local name of a token whose prefix did not
+        // resolve, or, when the whole value was undeliverable, any
+        // element in an ignorable namespace (or in any namespace while
+        // the mc:Ignorable set itself is incomplete) — cannot be
+        // classified as wrapper or non-wrapper, so the effective
+        // parent's child set is incomplete. Elements in understood
+        // namespaces (the modelled vocabularies) are exempt: a lost
+        // selector naming them could never unwrap them (ECMA-376
+        // Part 3 section 9.2, unwrapping condition 2).
+        let understood = prefix_for(ev.ns).is_some();
+        let lost_token_candidate = !understood && ignorable_elem && process_unresolved_locals.iter().any(|l| l == ev.local);
+        let lost_value_candidate = !understood && process_lost && (ignorable_elem || ignorable_partial);
+        let unresolved_candidate =
+            !wrapper && ((exact && !ignorable_elem) || (unresolved && local_match) || lost_token_candidate || lost_value_candidate);
         let child = display_name(ev.ns, ev.local, ev.ns_unknown);
         if let Some(parent) = self.frames.last_mut() {
             if ev.is_alt {
@@ -1240,14 +1296,14 @@ impl GrammarWalk {
         {
             acc.note_grammar(format!("grammar model for {} in {part} could not be selected by parent context; cardinality not checked", f.name()));
         }
-        Entered { grammar: opened.frame, wrapper, ignorable, process, unresolved }
+        Entered { grammar: opened.frame, wrapper, ignorable, process, unresolved, process_unresolved_locals, process_lost, ignorable_partial }
     }
 
     /// Process a start tag (`Event::Start`).
     pub(crate) fn open(&mut self, ev: &ElementEvent<'_>, part: &str, acc: &mut Acc) {
         observation_contract! {
             rules: "-";
-            collections: "field.ignorable*1,field.frames*1,field.process*1,type.HashMap*1,type.Vec*1";
+            collections: "field.ignorable*1,field.frames*1,field.process*1,field.process_unresolved_locals*1,type.HashMap*1,type.Vec*1";
             scope: "push one XML start-element frame onto the per-part grammar stack";
             loss: "inactive/conflicting scope or ATTLIST-tainted DOCTYPE is a no-op";
             fallback: "suppressed subtrees keep stack balance without emitting grammar findings";
@@ -1271,6 +1327,9 @@ impl GrammarWalk {
             mce_ignorable: entered.ignorable,
             mce_process: entered.process,
             mce_unresolved: entered.unresolved,
+            mce_process_unresolved_locals: entered.process_unresolved_locals,
+            mce_process_lost: entered.process_lost,
+            mce_ignorable_partial: entered.ignorable_partial,
         });
     }
 

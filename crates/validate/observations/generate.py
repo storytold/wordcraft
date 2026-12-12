@@ -329,9 +329,11 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
         # Static generated ECMA-376 content-model slices, not observed definition sets.
         ('grammar.rs', 'variant_has_parent', 'v.contexts'),
         ('grammar.rs', 'judge_num_fmt', 'NUM_FMT_VALUES'),
-        # Bounded MCE scope state (Ignorable URIs / ProcessContent pairs), not an observed definition set.
+        # Bounded MCE scope state (Ignorable URIs / ProcessContent pairs and
+        # retained lost-token locals), not an observed definition set.
         ('grammar.rs', 'enter_element', 'ignorable'),
         ('grammar.rs', 'enter_element', 'process'),
+        ('grammar.rs', 'enter_element', 'process_unresolved_locals'),
         ('scan.rs', 'build_mc_data', 'data.ignorable_ns'),
         ('scan.rs', 'build_mc_data', 'data.process'),
     }
