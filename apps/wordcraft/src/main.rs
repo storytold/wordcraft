@@ -803,7 +803,15 @@ fn main() -> eframe::Result {
     // Before eframe creates the wgpu instance: the backends, power preference, shader compiler and
     // the GPU that drives the screen (#603, #2652, #5199).
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
-        craft::gpu::configure(setup);
+        let default_descriptor = std::sync::Arc::clone(&setup.device_descriptor);
+
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut descriptor = default_descriptor(adapter);
+
+            descriptor.required_limits = descriptor.required_limits.or_worse_values_from(&adapter.limits());
+
+            descriptor
+        });
     }
     prefs::load_user_fonts();
     // Where the root window was last, kept beside the settings; in memory when preferences are off.
