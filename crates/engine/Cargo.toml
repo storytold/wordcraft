@@ -47,6 +47,8 @@ getrandom = { workspace = true }
 # Language packs (CP4.3): downloaded, verified and unpacked by the suite's font store.
 craft-font-store = { workspace = true }
 craft-font-catalog = { workspace = true }
+# Remote `<img src="http(s)://...">` in HTML clipboard payloads (#3292); already in Cargo.lock (via craft-font-store).
+ureq = "3.5"
 # The local time zone's offset for Insert ▸ Date & Time and date fields (#1707); the web asks the browser's Date.
 chrono = { workspace = true, features = ["clock"] }
 

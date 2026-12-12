@@ -208,6 +208,12 @@ const BLOCKQUOTE_INDENT: f32 = 36.0;
 /// an inch each side, rather than in the (centred, italic) Quote style. Opening an .html file keeps
 /// `<blockquote>` as Quote, so HTML round-trips.
 fn import_html(html: &str) -> Result<Document, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut doc = {
+        let images = RemoteImages::new(source_url(html));
+        wordcraft_formats::html::import_with(html_fragment(html), &|src| images.load(src))?
+    };
+    #[cfg(target_arch = "wasm32")]
     let mut doc = wordcraft_formats::html::import(html_fragment(html))?;
     let (left, right) = blockquote_margins(html);
     for b in &mut doc.body {
@@ -282,6 +288,128 @@ pub fn html_fragment(html: &str) -> &str {
         return frag;
     }
     html.find('<').and_then(|i| html.get(i..)).unwrap_or("")
+}
+
+/// `SourceURL:` from a Windows "HTML Format" (CF_HTML) clipboard header, if present.
+#[cfg(not(target_arch = "wasm32"))]
+fn source_url(html: &str) -> Option<&str> {
+    if !html.starts_with("Version:") {
+        return None;
+    }
+    let header_end = html.find('<').unwrap_or(html.len());
+    let header = html.get(..header_end)?;
+    let at = header.find("SourceURL:")?.checked_add("SourceURL:".len())?;
+    let url = header.get(at..)?.split(['\r', '\n']).next()?.trim();
+    (!url.is_empty()).then_some(url)
+}
+
+/// Resolve an HTML `<img src>` to an `http://` or `https://` URL, using `base` (e.g. CF_HTML
+/// `SourceURL`) for relative or protocol-relative references. Non-HTTP schemes (`data:`, `file:`,
+/// etc.) return `None`.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_remote_url(src: &str, base: Option<&str>) -> Option<String> {
+    let src = src.trim();
+    if src.is_empty() {
+        return None;
+    }
+    let lower = src.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(src.to_string());
+    }
+    if src.starts_with("//") {
+        let scheme = if base.is_some_and(|b| b.trim_start().to_ascii_lowercase().starts_with("http://")) { "http:" } else { "https:" };
+        return Some(format!("{scheme}{src}"));
+    }
+    // Reject any other explicit scheme (`data:`, `file:`, `javascript:`, ...).
+    let before_delim = src.split(['/', '?', '#']).next().unwrap_or("");
+    if before_delim.contains(':') {
+        return None;
+    }
+    let base = base?.trim();
+    let base_lower = base.to_ascii_lowercase();
+    if !base_lower.starts_with("http://") && !base_lower.starts_with("https://") {
+        return None;
+    }
+    let scheme_end = base.find("://")? + 3;
+    let after_scheme = base.get(scheme_end..)?;
+    let (authority, path_and_rest) = match after_scheme.find('/') {
+        Some(i) => (&base[..scheme_end + i], &after_scheme[i..]),
+        None => (base, "/"),
+    };
+    if src.starts_with('/') {
+        return Some(format!("{authority}{src}"));
+    }
+    let path = path_and_rest.split(['?', '#']).next().unwrap_or("/");
+    let dir = match path.rfind('/') {
+        Some(i) => &path[..=i],
+        None => "/",
+    };
+    Some(format!("{authority}{dir}{src}"))
+}
+
+/// Bounded HTTP/HTTPS image fetcher for pasted HTML fragments (#3292).
+#[cfg(not(target_arch = "wasm32"))]
+struct RemoteImages {
+    agent: ureq::Agent,
+    base: Option<String>,
+    left: std::cell::Cell<u64>,
+    fetches: std::cell::Cell<usize>,
+    cache: std::cell::RefCell<std::collections::HashMap<String, Option<Arc<Vec<u8>>>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RemoteImages {
+    const MAX_FILE: u64 = 32 << 20;
+    const BUDGET: u64 = 128 << 20;
+    const MAX_IMAGES: usize = 64;
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn new(base: Option<&str>) -> Self {
+        let config = ureq::Agent::config_builder().timeout_global(Some(Self::TIMEOUT)).max_redirects(5).http_status_as_error(false).build();
+        Self {
+            agent: config.into(),
+            base: base.map(str::to_string),
+            left: std::cell::Cell::new(Self::BUDGET),
+            fetches: std::cell::Cell::new(0),
+            cache: Default::default(),
+        }
+    }
+
+    fn charge(&self, n: usize) -> Option<()> {
+        let left = self.left.get().checked_sub(n as u64);
+        self.left.set(left.unwrap_or(0));
+        left.map(|_| ())
+    }
+
+    fn load(&self, src: &str) -> Option<Arc<Vec<u8>>> {
+        let url = resolve_remote_url(src, self.base.as_deref())?;
+        if let Some(cached) = self.cache.borrow().get(&url) {
+            let data = cached.as_ref()?.clone();
+            self.charge(data.len())?;
+            return Some(data);
+        }
+        if self.fetches.get() >= Self::MAX_IMAGES {
+            return None;
+        }
+        self.fetches.set(self.fetches.get() + 1);
+        let data = self.fetch(&url).map(Arc::new);
+        self.cache.borrow_mut().insert(url, data.clone());
+        data
+    }
+
+    fn fetch(&self, url: &str) -> Option<Vec<u8>> {
+        let limit = Self::MAX_FILE.min(self.left.get());
+        if limit == 0 {
+            return None;
+        }
+        let mut resp = self.agent.get(url).call().ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.body_mut().with_config().limit(limit).read_to_vec().ok()?;
+        self.charge(bytes.len())?;
+        Some(bytes)
+    }
 }
 
 /// Whether an imported document has anything to paste: text, a table, or a picture it carries.
