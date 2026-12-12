@@ -10207,6 +10207,33 @@ fn table_style_parts_format_every_table_using_the_style() {
 }
 
 #[test]
+fn save_bytes_exports_the_current_document_without_marking_it_saved() {
+    let mut session = s();
+    run(&mut session, "text.insert", json!({"text": "Unsaved notes"}));
+    let before = session.doc.clone();
+    let id = session.document_id();
+    assert!(session.document_dirty(id));
+
+    for (params, name) in [(json!({}), "snapshot.docx"), (json!({"format": "txt"}), "snapshot.txt")] {
+        let response = run(&mut session, "file.saveBytes", params);
+        let bytes = crate::cmd::insert::base64_decode(response["data"].as_str().unwrap()).unwrap();
+        assert_eq!(response["bytes"].as_u64(), Some(bytes.len() as u64));
+        let (snapshot, _) = crate::io::open_bytes_with(name, &bytes, None).unwrap();
+        assert_eq!(snapshot.plain_text(StoryRef::Body), "Unsaved notes");
+    }
+    assert_eq!(session.doc, before);
+    assert!(session.document_dirty(id));
+    assert!(session.path.is_none());
+    assert!(session.run("file.saveBytes", &json!({"format": 1})).is_err());
+    let strict_docx = session.run("file.saveBytes", &json!({"strict": true}));
+    assert!(matches!(strict_docx, Err(crate::CmdError::Params(_))));
+
+    let strict_pdf = run(&mut session, "file.saveBytes", json!({"format": "pdf", "strict": true}));
+    let pdf_bytes = crate::cmd::insert::base64_decode(strict_pdf["data"].as_str().unwrap()).unwrap();
+    assert!(pdf_bytes.starts_with(b"%PDF-"));
+}
+
+#[test]
 fn page_and_table_gridlines_toggle_independently() {
     // #69: View › Gridlines (the page drawing grid) and Table Layout › View Gridlines (table cell
     // outlines) are separate view switches; neither touches the document or the undo stack.

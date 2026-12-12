@@ -98,6 +98,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"path"?: string (required with `copy`), "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "metricFontNotices"?: bool (for a native PDF save, include the output's [core family, drawn family] pairs in the result), "copy"?: bool (write a copy at `path`, as File › Export does: the document keeps its own file, unsaved changes and save stamps; not with `password`), "ifUnchanged"?: bool (AutoSave: refuse, writing nothing, if the document's own file was changed or removed by another program since it was opened or saved here)}"#)
             .pure(),
         CommandSpec::new("file.saveAs", "Save As", "File", save_as).key(super::mac_or("F12 / Mod+Shift+S", "F12 / Alt+F2")).params(r#"{"path": string, "password"?: string, "markup"?: bool, "format"?: string (as file.save), "strict"?: bool (as file.save), "copy"?: bool (as file.save)}"#).pure(),
+        CommandSpec::new("file.saveBytes", "Get Document Bytes", "Automation", save_bytes)
+            .params(r#"{"format"?: string (output extension, default docx; png returns the first page), "markup"?: bool, "strict"?: bool (PDF or PNG only)} → {"data": base64, "bytes": n}"#)
+            .pure(),
         // Pure: the password must not land in Repeat or a recorded macro, and it isn't an edit
         // to undo; it marks the document as changed itself.
         CommandSpec::new("file.encrypt", "Encrypt with Password", "File › Info › Protect Document", encrypt)
@@ -209,6 +212,29 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"text": string}"#),
     ]
+}
+
+/// Serializes a snapshot for the caller without choosing a destination or recording a save.
+fn save_bytes(s: &mut Session, v: &Value) -> CmdResult {
+    let format = match v.get("format").filter(|format| !format.is_null()) {
+        None => "docx",
+        Some(format) => format.as_str().ok_or_else(|| CmdError::Params("`format` must be a file extension".into()))?,
+    };
+    if format.is_empty() || format.len() > 16 || !format.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return Err(CmdError::Params("`format` must be a file extension".into()));
+    }
+    let name = format!("document.{format}");
+    check_keeps_password(s, &name).map_err(CmdError::Params)?;
+    let opts = export_options(s, v);
+    check_strict_output(opts.strict, &name)?;
+    let bytes = if let Some(text) = super::md_source::text_to_save(s, std::path::Path::new(&name), opts.markup) {
+        text.into_bytes()
+    } else {
+        let copy = super::insert::saved_copy(s);
+        let password = s.password.as_ref().map(crate::io::Password::as_str);
+        crate::io::save_bytes_with(&name, copy.as_ref().unwrap_or(&s.doc), password, &opts).map_err(CmdError::Failed)?
+    };
+    Ok(json!({"data": super::insert::base64_encode(&bytes), "bytes": bytes.len()}))
 }
 
 /// The document's privacy settings, as `file.privacy` and `file.privacyOptions` return them.
