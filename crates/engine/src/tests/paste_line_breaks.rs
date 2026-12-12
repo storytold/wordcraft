@@ -66,3 +66,17 @@ fn html_source_copied_as_text_is_not_its_own_plain_text() {
     s.run("edit.pasteSpecial", &json!({"as": "html", "text": "<p>\nwrapped\nsource\n</p>"})).unwrap();
     assert_eq!(s.doc.plain_text(StoryRef::Body), "wrapped source");
 }
+
+#[test]
+fn extra_line_feeds_in_the_source_do_not_become_blank_lines() {
+    let html = "<a class=\"b\">Title one</a>\n\n\n  <a class=\"b\">Title two</a>";
+    assert_eq!(pasted("edit.paste", "Title one\nTitle two", html), "Title one\nTitle two");
+}
+
+#[test]
+fn crlf_in_the_html_is_one_break() {
+    let styled = "<p style=\"white-space:pre-wrap\">kept\r\nline</p>";
+    assert_eq!(pasted("edit.paste", "kept\r\nline", styled), "kept\nline");
+    let plain = "<p class=\"t\">kept\r\nline</p>";
+    assert_eq!(pasted("edit.paste", "kept\r\nline", plain), "kept\nline");
+}

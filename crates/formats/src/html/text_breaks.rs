@@ -40,7 +40,16 @@ pub fn keep_text_breaks<'a>(html: &'a str, text: &str) -> Cow<'a, str> {
             continue;
         };
         let at = from + at;
-        breaks.extend(run.feeds.into_iter().filter(|(gap, _)| text.feeds.binary_search_by_key(&(at + gap), |f| f.0).is_ok()).map(|(_, range)| range));
+        // At most as many line feeds as the plain text has in the gap: more are the page's source.
+        let mut kept = (usize::MAX, 0);
+        for (gap, range) in run.feeds {
+            let first = text.feeds.partition_point(|f| f.0 < at + gap);
+            let have = text.feeds.get(first..).map_or(0, |r| r.iter().take_while(|f| f.0 == at + gap).count());
+            kept = if kept.0 == gap { (gap, kept.1 + 1) } else { (gap, 1) };
+            if kept.1 <= have {
+                breaks.push(range);
+            }
+        }
         // The space after the run's last word also starts the next run.
         from = at + run.words.len() - 1;
     }
@@ -66,11 +75,13 @@ struct Words {
     feeds: Vec<(usize, Range<usize>)>,
     /// Line feeds since the last word.
     pending: Vec<Range<usize>>,
+    /// The `\r` just before this character, to go with a `\n` that follows it.
+    cr: Option<Range<usize>>,
 }
 
 impl Words {
     fn new() -> Words {
-        Words { words: " ".into(), feeds: Vec::new(), pending: Vec::new() }
+        Words { words: " ".into(), feeds: Vec::new(), pending: Vec::new(), cr: None }
     }
 
     fn of_text(text: &str) -> Words {
@@ -83,7 +94,17 @@ impl Words {
 
     /// Add a character found at `at` in the source.
     fn push(&mut self, c: char, at: Range<usize>) {
+        // A `\r\n` is one line feed: its range takes in the `\r`, or the importer would make a
+        // second break of it.
+        let cr = self.cr.take();
         if c.is_whitespace() {
+            let at = match cr {
+                Some(r) if c == '\n' && r.end == at.start => r.start..at.end,
+                _ => at,
+            };
+            if c == '\r' {
+                self.cr = Some(at.clone());
+            }
             if c == '\n' && !self.is_empty() {
                 self.pending.push(at);
             }
