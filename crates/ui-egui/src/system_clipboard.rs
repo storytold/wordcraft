@@ -142,6 +142,11 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     }
     let merge_bitmap = id == "edit.pasteMerge" && !explicit && !owned;
     if (ordinary || merge_bitmap) && o.get("text").is_none() && o.get("html").is_none() && !o.contains_key("rtf") {
+        // `insert.picture` doesn't leave an equation being edited the way the paste commands do
+        // (the caret sits at its start), so leave it first: the picture lands after it.
+        if app.session.math.is_some() {
+            let _ = app.run("equation.exit", serde_json::json!({}));
+        }
         return paste_picture::paste(app, true).map_or(PasteFill::Continue, PasteFill::Handled);
     }
     if ordinary {
@@ -628,6 +633,22 @@ mod tests {
         let r = special_target.run("edit.pasteSpecial", json!({"as": "picture"})).unwrap();
         assert_eq!(r["pastedAs"], "picture");
         assert_eq!(special_target.session.doc.media.len(), 1);
+    }
+
+    /// A picture pasted or merged while an equation is being edited lands after the equation,
+    /// as pasted text does, not before it where the caret sits.
+    #[test]
+    fn bitmap_paste_and_merge_during_equation_editing_land_after_the_equation() {
+        for id in ["edit.paste", "edit.pasteMerge"] {
+            let mut a = app_holding(&[rgba8(4, 3, 200)]);
+            a.run("insert.equation", json!({"linear": "abc"})).unwrap();
+            let equation = a.session.math.as_ref().expect("the equation is being edited").at.clone();
+            a.run(id, json!({})).unwrap();
+            assert!(a.session.math.is_none(), "{id} leaves the equation");
+            assert_eq!(a.session.doc.media.len(), 1, "{id} inserts the picture");
+            let picture = a.session.sel.anchor.off.min(a.session.sel.focus.off);
+            assert!(a.session.sel.anchor.path == equation.path && picture > equation.off, "{id}: picture before the equation");
+        }
     }
 
     /// After our own copy the paste keeps the fragment, not the clipboard's bitmap.
