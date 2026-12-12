@@ -74,7 +74,10 @@ pub(crate) enum AfterPick {
     /// selection the picker opened with, if there was one: a caret move while it is
     /// open drops the block, so the corners alone would read as a stream selection
     /// and the insert would delete text outside the rectangle (#8843 review).
-    TextFromFile { document: u64, sel: wordcraft_engine::Selection, column: Option<wordcraft_engine::ColumnBlock> },
+    /// `column_mode` is captured with it: switching the mode on while the picker
+    /// waits must not make the restored stream selection extend on the next caret
+    /// move, and switching it off must not lose a mode the pick opened with.
+    TextFromFile { document: u64, sel: wordcraft_engine::Selection, column: Option<Box<wordcraft_engine::ColumnBlock>>, column_mode: bool },
     /// Save the document there, then carry on.
     SaveAs { after: AfterSave, document: u64 },
     /// Save a copy there in this format (`pdf`, `docx`, `png`…).
@@ -408,7 +411,7 @@ impl WordApp {
                 }
                 self.run("insert.object", json!({"path": path}))
             }
-            AfterPick::TextFromFile { document, sel, column } => {
+            AfterPick::TextFromFile { document, sel, column, column_mode } => {
                 // The picker was asynchronous: only insert if the document that asked
                 // for it is still the one open (#4769), and put the caret back where it
                 // was when the user asked for a file, clamped to the document as it is
@@ -420,7 +423,7 @@ impl WordApp {
                 if !self.has_document() || self.session.document_id() != document {
                     return Ok(json!({"cancelled": true}));
                 }
-                self.restore_captured_selection(&sel, &column);
+                self.restore_captured_selection(&sel, &column, column_mode);
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 self.run("insert.textFromFile", json!({"path": path}))
             }
@@ -686,10 +689,19 @@ impl WordApp {
     /// trusts a block whose corners are the selection, so a block from another
     /// selection stays inert. A block made while the picker was open is dropped
     /// here, so a stream or caret selection captured at the pick is not treated
-    /// as a block when the picker closes.
-    pub(crate) fn restore_captured_selection(&mut self, sel: &wordcraft_engine::Selection, column: &Option<wordcraft_engine::ColumnBlock>) {
+    /// as a block when the picker closes. Column mode is restored with the block:
+    /// it is separate state, and leaving an interim mode on would make the next
+    /// caret move extend the restored selection. A mode whose block no longer
+    /// matches the clamped selection is dropped with the block.
+    pub(crate) fn restore_captured_selection(
+        &mut self,
+        sel: &wordcraft_engine::Selection,
+        column: &Option<Box<wordcraft_engine::ColumnBlock>>,
+        column_mode: bool,
+    ) {
         self.session.sel = wordcraft_engine::Selection { anchor: self.session.doc.clamp(&sel.anchor), focus: self.session.doc.clamp(&sel.focus) };
-        self.session.column = column.as_ref().filter(|c| c.sel == self.session.sel).cloned();
+        self.session.column = column.as_deref().filter(|c| c.sel == self.session.sel).cloned();
+        self.session.column_mode = column_mode && self.session.column.is_some();
     }
 
     /// Insert › Text › Object › Text from File: ask for a document and insert it at
@@ -699,9 +711,10 @@ impl WordApp {
     pub(crate) fn pick_text_from_file(&mut self) -> Asked {
         let document = self.session.document_id();
         let sel = self.session.sel.clone();
-        let column = self.session.column.clone();
+        let column = self.session.column.clone().map(Box::new);
+        let column_mode = self.session.column_mode;
         let req = with_open_filters(PickRequest::open("textFromFile"), "textFromFile");
-        self.ask_file(req, AfterPick::TextFromFile { document, sel, column })
+        self.ask_file(req, AfterPick::TextFromFile { document, sel, column, column_mode })
     }
 
     /// Pick one or more font files to add (Add Font…; web: it arrives through the inbox).
