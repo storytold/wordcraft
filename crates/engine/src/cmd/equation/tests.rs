@@ -1063,6 +1063,9 @@ fn the_grip_moves_the_equation_where_it_is_dropped() {
     let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
     assert_eq!(p.text.matches(OBJ).count(), 2, "{:?}", p.text);
     assert_eq!(s.math.as_ref().map(|m| m.at.off), Some(8));
+    // The original stays as a tracked deletion and the new one is a tracked insertion.
+    assert!(p.runs.iter().any(|r| r.props.del.is_some()), "no deletion mark: {:?}", p.runs);
+    assert!(p.runs.iter().any(|r| r.props.ins.is_some()), "no insertion mark: {:?}", p.runs);
 }
 
 /// Tracked, an equation the author inserted is removed outright when it moves, so a drop further
@@ -1286,4 +1289,70 @@ fn a_move_from_below_the_paragraph_walk_is_refused() {
     s.run("equation.moveTo", &json!({"to": Pos::body(0, 0), "copy": true})).unwrap();
     assert!(matches!(s.doc.para_at(&Pos::body(0, 0)).unwrap().object_at(0), Some(InlineObject::Equation { .. })));
     assert!(matches!(s.doc.para_at(&at).unwrap().object_at(at.off), Some(InlineObject::Equation { .. })), "the original stays");
+}
+
+/// "Name: [control showing its placeholder with an equation typed into it] tail words": the
+/// equation sits inside the placeholder, as `insert.equation` doesn't replace it.
+fn equation_inside_a_showing_placeholder() -> Session {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "Name: "})).unwrap();
+    s.run("developer.plainText", &json!({"tag": "name"})).unwrap();
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    assert!(r.control.showing_placeholder);
+    s.sel = Selection::caret(Pos { off: r.end.off + OBJ.len_utf8(), ..r.end.clone() });
+    s.run("text.insert", &json!({"text": " tail words"})).unwrap();
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    assert!(r.control.showing_placeholder);
+    // A click inside the placeholder, then the equation shortcut.
+    s.sel = Selection::caret(Pos { off: r.content_start().off + 4, ..r.content_start() });
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    assert!(r.control.showing_placeholder, "the control still shows its placeholder");
+    assert_eq!(equation_offsets(&s).len(), 1);
+    s
+}
+
+/// An equation inside a placeholder that the drop replaces is gone with it: the move must not
+/// then delete "the original" at its old offset, which holds other text. The landed equation
+/// (moved or copied) is the only one, and the text around the control stays whole.
+#[test]
+fn a_move_inside_its_own_placeholder_deletes_nothing_else() {
+    for copy in [false, true] {
+        for forward in [false, true] {
+            let mut s = equation_inside_a_showing_placeholder();
+            let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+            let eq = equation_offsets(&s)[0];
+            s.sel = Selection::caret(Pos::body(0, eq));
+            s.run("equation.edit", &json!({})).unwrap();
+            let to = if forward { Pos { off: r.end.off, ..r.end.clone() } } else { r.content_start() };
+            s.run("equation.moveTo", &json!({"to": to, "copy": copy})).unwrap();
+            let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+            let ctx = format!("copy={copy} forward={forward}: {:?}", p.text);
+            assert!(p.text.starts_with("Name: "), "{ctx}");
+            assert!(p.text.ends_with(" tail words"), "{ctx}");
+            let eqs = equation_offsets(&s);
+            assert_eq!(eqs.len(), 1, "{ctx}");
+            assert_eq!(s.math.as_ref().map(|m| m.at.off), Some(eqs[0]), "{ctx}");
+            let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+            assert!(!r.control.showing_placeholder, "{ctx}");
+            assert!(r.content_start().off <= eqs[0] && eqs[0] < r.end.off, "{ctx}");
+            // The paragraph is the text, the control's two markers, the equation and the tail.
+            assert_eq!(p.text.chars().count(), "Name: ".chars().count() + 2 + 1 + " tail words".chars().count(), "{ctx}");
+        }
+    }
+}
+
+/// A drop position that isn't a listed paragraph is refused, even one that would pass the
+/// self-drop check.
+#[test]
+fn a_drop_on_an_unlisted_path_is_refused() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "ab"})).unwrap();
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    let before = s.doc.clone();
+    let to: Pos = serde_json::from_value(json!({"story": s.sel.focus.story, "path": [], "off": 0})).unwrap();
+    assert!(s.run("equation.moveTo", &json!({"to": to})).is_err());
+    assert_eq!(s.doc, before);
+    assert!(s.math.is_some());
 }

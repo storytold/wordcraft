@@ -373,12 +373,14 @@ fn move_equation(s: &mut Session, v: &Value) -> CmdResult {
         .or_else(|| equation_at_caret(s))
         .ok_or_else(|| CmdError::Disabled("no equation at the caret".into()))?;
     let n = OBJ.len_utf8();
+    // `to` must be a real, listed paragraph: `{"path": []}` and the like are refused before
+    // anything is compared against the original.
+    if s.doc.para_at(&to).is_none_or(|p| to.off > p.len() || !p.text.is_char_boundary(to.off)) || !s.doc.para_paths(to.story).contains(&to.path) {
+        return Err(CmdError::Params("`to` is not a position in the document".into()));
+    }
     let same_para = to.story == at.story && to.path == at.path;
     if same_para && to.off >= at.off && to.off <= at.off + n {
         return result(s);
-    }
-    if s.doc.para_at(&to).is_none_or(|p| to.off > p.len() || !p.text.is_char_boundary(to.off)) {
-        return Err(CmdError::Params("`to` is not a position in the document".into()));
     }
     let inner = s.math.as_ref().map(|m| m.pos.clone()).unwrap_or_default();
     let session = match s.math.as_ref().map(|m| m.session) {
@@ -406,6 +408,13 @@ fn move_equation(s: &mut Session, v: &Value) -> CmdResult {
     } else {
         None
     };
+    // `insert.equation` doesn't replace a placeholder, so the original can sit inside the
+    // placeholder the drop replaces: the insert (which selects the whole showing placeholder)
+    // then removes it, and nothing is left to delete. A copy lands as the placeholder's content.
+    let replaced_original = s
+        .doc
+        .control_at(&to)
+        .is_some_and(|r| r.control.showing_placeholder && r.control.lock.can_edit() && r.control.kind.takes_typing() && r.contains(&at));
     // The copy goes in first (tracked, as a paste would), then the original comes out.
     s.math = None;
     s.sel = Selection::caret(to.clone());
@@ -414,7 +423,7 @@ fn move_equation(s: &mut Session, v: &Value) -> CmdResult {
     // right before the caret it leaves, and the original moved by what its paragraph changed by.
     let caret = s.sel.focus.clone();
     let mut new_at = Pos { off: caret.off.saturating_sub(n), ..caret };
-    if !copy {
+    if !copy && !replaced_original {
         let mut from = at.clone();
         if let Some((paras_after, text_after)) = source_from_end {
             let paths = s.doc.para_paths(at.story);
@@ -422,6 +431,10 @@ fn move_equation(s: &mut Session, v: &Value) -> CmdResult {
                 from.path = path.clone();
                 from.off = len_at(s, &from).saturating_sub(text_after);
             }
+        }
+        // Never delete unrelated text: what is at `from` must be the equation that moved.
+        if !matches!(s.doc.para_at(&from).and_then(|p| p.object_at(from.off)), Some(InlineObject::Equation { .. })) {
+            return Err(CmdError::Failed("the equation moved by the drop wasn't found again".into()));
         }
         s.sel = Selection { anchor: from.clone(), focus: Pos { off: from.off + n, ..from.clone() } };
         let before = len_at(s, &from);

@@ -16,7 +16,8 @@ use serde_json::json;
 
 use super::{DocLayout, WordApp};
 
-/// The grip: it takes the press and does nothing, so a press on it stays in the equation.
+/// The grip: a press on it keeps the equation open; dragging it moves the equation to where it is
+/// dropped (Ctrl or Option copies), and a click selects the equation.
 const GRIP: PartKey = PartKey::new("grip");
 /// The options strip: its click asks for the equation menu.
 const STRIP: PartKey = PartKey::new("strip");
@@ -230,8 +231,16 @@ impl Component for EquationFrameControl<'_> {
 /// asks for the equation menu in this pass; the caller opens the menu.
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &PageBody<'_>) -> Option<Pos2> {
     let m = app.session.math.clone()?;
-    let bx = layout.equation_box(&m.at, app.session.page_hint)?;
-    let page = body.pages.iter().find(|p| p.page == bx.page)?;
+    let shown = layout.equation_box(&m.at, app.session.page_hint).and_then(|bx| body.pages.iter().find(|p| p.page == bx.page).map(|page| (bx, page)));
+    let Some((bx, page)) = shown else {
+        // The equation's page scrolled out of view mid-drag: the grip no longer sees the release,
+        // so once the button is up say why nothing moved instead of dropping the move silently.
+        if app.canvas.eq_grip.is_some() && !ui.input(|i| i.pointer.any_down()) {
+            app.canvas.eq_grip = None;
+            app.status(tl!("The equation wasn't moved: its page scrolled out of view. Drag it again."));
+        }
+        return None;
+    };
     let argument = if m.pos.path.is_empty() {
         None
     } else {
@@ -266,8 +275,13 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
                 if g.moved {
                     // The drop is where the pointer let go, which may be later than the last move.
                     let to = super::input::page_of(body.pages, pos).and_then(|(p, x, y)| layout.hit(p, x, y, m.at.story));
-                    if let Some(to) = to {
-                        let _ = app.run("equation.moveTo", json!({"to": to, "copy": copy}));
+                    match to {
+                        Some(to) => {
+                            if let Err(e) = app.run("equation.moveTo", json!({"to": to, "copy": copy})) {
+                                app.status(e);
+                            }
+                        }
+                        None => app.status(tl!("The equation wasn't moved: drop it on the text of a page.")),
                     }
                 } else if click {
                     let _ = app.run("equation.exit", json!({"before": true}));
