@@ -25,6 +25,8 @@
 //! its own; a press in a text box member's text puts the caret there. The canvas itself is
 //! picked where no member is.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use craft::behavior::geometry::{BoxAllow, BoxRules, BoxState, ScaleRule, SnapKind, SnapOptions, SnapSuspend, SnapTarget};
@@ -70,8 +72,10 @@ struct Drop {
 
 /// The object drawn alone over its rotated bounds, made once a move starts.
 struct Preview {
-    /// The bits of the pixels-per-page-point it was drawn at, which with the object names its texture.
+    /// The pixels-per-page-point bits used by the turn preview cache.
     scale_bits: u32,
+    /// The raster identifies the drag texture even if another object takes this anchor.
+    image_hash: u64,
     image: Arc<egui::ColorImage>,
 }
 
@@ -705,7 +709,7 @@ impl ObjectGesture {
         if let (Some(pv), Some(ctx)) = (&self.preview, app.ctx.as_ref())
             && let Some(pp) = placed(body, self.to_page)
         {
-            let tex = TextureCache::texture(ctx, ("object-drag", object.pos(), pv.scale_bits), || (*pv.image).clone());
+            let tex = TextureCache::texture(ctx, ("object-drag", pv.image_hash), || (*pv.image).clone());
             // A turned object's pixels fill its rotated bounds, which move with it.
             let r = preview_bounds(object);
             let moved = wordcraft_geom::Rect::new(r.x + self.rect.x - self.start.x, r.y + self.rect.y - self.start.y, r.w, r.h);
@@ -1047,8 +1051,12 @@ fn preview(app: &WordApp, layout: &DocLayout, o: &ObjectHit, scale: f32, body: &
         return None;
     }
     let size = [img.width as usize, img.height as usize];
-    let image = egui::ColorImage::from_rgba_unmultiplied(size, &img.to_straight());
-    Some(Preview { scale_bits: px.to_bits(), image: Arc::new(image) })
+    let pixels = img.to_straight();
+    let mut hash = DefaultHasher::new();
+    size.hash(&mut hash);
+    hash.write(&pixels);
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
+    Some(Preview { scale_bits: px.to_bits(), image_hash: hash.finish(), image: Arc::new(image) })
 }
 
 /// Commit a finished move as one command.
