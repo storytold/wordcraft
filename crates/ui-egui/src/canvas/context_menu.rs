@@ -197,6 +197,7 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
     }
     item(app, ui, "Font…", "ui.dialog", json!({"name": "font"}));
     item(app, ui, "Paragraph…", "ui.dialog", json!({"name": "paragraph"}));
+    item(app, ui, "Reset Character Formatting", "format.resetChar", json!({}));
     item(app, ui, "Link…", "ui.dialog", json!({"name": "link"}));
     item(app, ui, "New Comment", "review.newComment", json!({}));
     if !wordcraft_engine::cmd::fields::selected(&app.session).is_empty() {
