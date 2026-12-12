@@ -318,7 +318,7 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
                 .first()
                 .map(|s| (s.width, s.height))
         } else {
-            plan.pages.first().and_then(|&page| lay.pages.get(page)).map(|p| (p.w, p.h))
+            plan.pages.first().and_then(|&page| lay.pages.get(page)).map(|p| (p.w - p.markup, p.h))
         };
         let is_landscape = if mode != wordcraft_engine::print::Imposition::Single {
             sheet.is_some_and(|(w, h)| w > h)

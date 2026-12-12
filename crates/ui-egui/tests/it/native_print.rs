@@ -408,6 +408,51 @@ fn native_print_requests_the_documents_own_paper() {
     assert_eq!(media(fake.last_options()), ["iso_a4_210x297mm"]);
 }
 
+/// Native 1-up jobs with Print Markup subtract the balloon area when requesting the document's paper (#8505).
+#[test]
+fn native_print_with_markup_requests_the_documents_own_paper() {
+    let fake = Fake::accepting();
+    let media = |options: Vec<(String, String)>| options.into_iter().filter(|(k, _)| k == "media").map(|(_, v)| v).collect::<Vec<_>>();
+    let media_box = |bytes: &[u8]| {
+        let raw = String::from_utf8_lossy(bytes).into_owned();
+        let n: Vec<f32> =
+            raw.split("/MediaBox[").nth(1).and_then(|r| r.split(']').next()).unwrap().split_whitespace().map(|n| n.parse().unwrap()).collect();
+        (n[2].round(), n[3].round())
+    };
+    let finish = |app: &mut WordApp| {
+        app.printing.poll(&egui::Context::default());
+        app.poll_printing(&egui::Context::default());
+    };
+
+    for explicit_override in [false, true] {
+        let mut app = app_over(&fake);
+        app.run("text.insert", json!({"text": "A5 form"})).unwrap();
+        app.run("layout.size", json!({"name": "A5"})).unwrap();
+        app.run("select.text", json!({"text": "A5"})).unwrap();
+        app.run("review.newComment", json!({"text": "Check this size"})).unwrap();
+        app.session.prefs.print_markup = !explicit_override;
+        app.session.prefs.markup.comments = true;
+
+        let marked = app.session.export_layout_with(true);
+        let plain = app.session.export_layout_with(false);
+        assert!(marked.pages[0].markup > 0.0 && marked.pages[0].w > plain.pages[0].w, "comment balloons widen the markup layout");
+
+        choose_queue(&mut app, json!({}));
+        let params = if explicit_override { json!({"markup": true}) } else { json!({}) };
+        app.run("ui.printSubmit", params).unwrap();
+        assert_eq!(media(fake.last_options()), ["iso_a5_148x210mm"]);
+        assert_eq!(media_box(&fake.last_pdf()), (plain.pages[0].w.round(), plain.pages[0].h.round()));
+        finish(&mut app);
+
+        app.run("ui.printSubmit", json!({"paper": "A4", "markup": true})).unwrap();
+        assert_eq!(media(fake.last_options()), ["iso_a4_210x297mm"]);
+        finish(&mut app);
+
+        app.run("ui.printSubmit", json!({"markup": false})).unwrap();
+        assert_eq!(media(fake.last_options()), ["iso_a5_148x210mm"]);
+    }
+}
+
 /// Native copies stay in the spooler; booklet pairing and padding happen once in its PDF.
 #[test]
 fn native_booklet_uses_landscape_sheets_without_multiplying_copies() {
