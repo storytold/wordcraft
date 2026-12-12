@@ -242,6 +242,16 @@ const PORTUGUESE: DateNames = DateNames {
     default_time: "h:mm am/pm",
 };
 
+/// Italian (observed names, as Word writes them in date fields): lower-case names, `MMM` = `nov`,
+/// `ddd` = `mar`, and `dd/MM/yyyy` for a field without a picture.
+const ITALIAN: DateNames = DateNames {
+    months: ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"],
+    months_short: ["gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic"],
+    days: ["giovedì", "venerdì", "sabato", "domenica", "lunedì", "martedì", "mercoledì"],
+    days_short: ["gio", "ven", "sab", "dom", "lun", "mar", "mer"],
+    default: "dd/MM/yyyy",
+};
+
 /// German (Word's Windows NLS forms): `MMMM` = `März`, `MMM` = `Mrz`, `ddd` = `Fr` (two
 /// letters), and `dd.MM.yyyy` for a field without a picture. Covers de-DE, de-CH and bare `de`.
 const GERMAN: DateNames = DateNames {
@@ -272,6 +282,8 @@ fn date_names(lang: Option<&str>) -> &'static DateNames {
     let primary = subtags.next().unwrap_or("");
     if primary.eq_ignore_ascii_case("pt") {
         &PORTUGUESE
+    } else if primary.eq_ignore_ascii_case("it") {
+        &ITALIAN
     } else if primary.eq_ignore_ascii_case("de") {
         // Austria keeps `Jänner` / `Jän`; Germany and Switzerland keep `Januar` / `Jan`.
         if subtags.any(|region| region.eq_ignore_ascii_case("AT")) { &GERMAN_AUSTRIA } else { &GERMAN }
