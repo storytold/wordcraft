@@ -3988,13 +3988,14 @@ fn the_author_is_left_out_when_personal_information_is_removed() {
     assert!(!raw(&d).contains("Ada Writer"), "the creator stays out of the PDF");
 }
 
-/// A page with text and three pictures that don't draw: garbage, a PNG cut off in its data and a
+/// A page with text and three pictures that don't draw: garbage, a PNG cut off before its data and a
 /// metafile that is only its header. The export is the same bytes as before strict export
 /// existed (#6005): each is a grey box, and the rest of the page is untouched.
 #[test]
 fn undecodable_pictures_keep_their_grey_box_bytes() {
     let mut whole = png();
-    let cut = whole.len() - 24;
+    // Cut off before its image data, so no row decodes (one cut later draws the rows it has).
+    let cut = whole.windows(4).position(|w| w == b"IDAT").unwrap() + 4;
     whole.truncate(cut);
     let mut d = Document::new();
     d.core.created = "2024-01-02T03:04:05Z".into();
@@ -4957,4 +4958,36 @@ fn devanagari_prebase_vowels_extract_in_logical_order() {
     assert!(text.contains("हिंदी"), "{text:?}");
     assert!(text.contains("नमस्ते"), "{text:?}");
     assert_eq!(text.trim(), "किताब दिन हिंदी नमस्ते");
+}
+
+/// A PNG cut off halfway through its image data (no CRC, no `IEND`), as some generators write
+/// them: Word draws the rows that decode and below them black, or nothing when the picture has
+/// transparency. The PDF embeds that picture, not a grey box.
+#[test]
+fn a_truncated_png_draws_the_rows_it_has() {
+    let mut seed = 0x2545_f491u32;
+    let mut noise = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        (seed >> 24) as u8 | 1
+    };
+    let pixels: Vec<u8> = (0..32 * 32).map(|_| noise()).collect();
+    let at = |x: u32, y: u32| pixels[(y * 32 + x) as usize];
+    let cut = |img: image::DynamicImage| {
+        let png = wordcraft_geom::picture::encode_format(&img, image::ImageFormat::Png).unwrap();
+        let i = png.windows(4).position(|w| w == b"IDAT").unwrap();
+        let len = u32::from_be_bytes(png[i - 4..i].try_into().unwrap()) as usize;
+        png[..i + 4 + len / 2].to_vec()
+    };
+    let gray = cut(image::GrayImage::from_fn(32, 32, |x, y| image::Luma([at(x, y)])).into());
+    let rgba = cut(image::RgbaImage::from_fn(32, 32, |x, y| image::Rgba([at(x, y), 9, 9, 200])).into());
+    let v = at(3, 0);
+    for (png, top, below) in [(gray, [v, v, v, 255], [0, 0, 0, 255]), (rgba, [v, 9, 9, 200], [0; 4])] {
+        let img = wordcraft_geom::picture::decode_for_drawing(&png, wordcraft_geom::MAX_DECODED_BYTES, 100).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (32, 32));
+        assert_eq!(img.get_pixel(3, 0).0, top, "the rows that decode are drawn");
+        assert_eq!(img.get_pixel(3, 31).0, below, "the rows past the end are filled as Word fills them");
+        assert!(load_image(&Arc::new(png), PicFx::default()).is_some(), "the PDF gets the picture");
+    }
 }
