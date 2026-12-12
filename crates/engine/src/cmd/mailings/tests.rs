@@ -263,6 +263,21 @@ fn merge_fields_reject_ambiguous_underscore_fallback_in_either_column_order() {
     }
 }
 
+#[test]
+fn merge_rules_read_unquoted_numbers() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "Age\n17\n18\n21"})).unwrap();
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    s.run("insert.field", &json!({"instr": r#"IF { MERGEFIELD Age } >=18 "Adult" "Minor""#})).unwrap();
+    s.run("mailings.first", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Minor");
+    s.run("mailings.next", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Adult");
+    s.run("insert.field", &json!({"instr": "SKIPIF { MERGEFIELD Age } = 21"})).unwrap();
+    s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Minor\nAdult");
+}
+
 /// An IF, NEXTIF or SKIPIF compares the tested merge field after its capitalization switch.
 #[test]
 fn rule_conditions_apply_the_tested_fields_capitalization_switch() {

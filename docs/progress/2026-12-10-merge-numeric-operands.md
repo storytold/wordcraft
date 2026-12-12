@@ -1,0 +1,1 @@
+- 2026-12-10 · Imported IF, NEXTIF and SKIPIF fields compare a recipient value with a bare number correctly. Readiness estimates unchanged.
