@@ -55,11 +55,11 @@ fn a_long_word_right_after_a_picture_starts_on_the_pictures_line() {
     // picture.doc (Apache POI): a 225 pt picture, then a 1,000-letter word. Word fills the rest of
     // the picture's line with the word's first letters and goes on mid-word on the next line.
     let got = lines(&"qwertyuiop".repeat(60), &[(0, 200.0, 50.0)], Some(400.0));
-    // 200 pt beside the picture holds 34 letters; a full 400 pt line 68 or 69 (the letters differ
+    // 200 pt beside the picture holds 31 letters; a full 400 pt line 61 or 62 (the letters differ
     // in width), and the last line takes the rest of the 600.
     let lens: Vec<_> = got.iter().map(|l| l.len()).collect();
-    assert_eq!(lens, [35, 69, 69, 69, 69, 69, 69, 68, 69, 15], "{got:?}");
-    assert_eq!(got[0], format!("O{}", "T".repeat(34)));
+    assert_eq!(lens, [32, 61, 62, 62, 62, 62, 61, 61, 62, 62, 14], "{got:?}");
+    assert_eq!(got[0], format!("O{}", "T".repeat(31)));
     assert!(got[1..].iter().all(|l| l.chars().all(|c| c == 'T')), "{got:?}");
 }
 
@@ -140,7 +140,21 @@ fn clusters(pattern: &str) -> Vec<para::Cluster> {
                 '_' => (para::ClKind::Space, 3.0, 0.0),
                 _ => (para::ClKind::Text, 6.0, 0.0),
             };
-            para::Cluster { start: i, end: i + 1, adv, kind, style: 0, g0: 0, g1: 0, break_after: true, obj_h, obj_d: 0.0, dot: false }
+            para::Cluster {
+                start: i,
+                end: i + 1,
+                adv,
+                kind,
+                style: 0,
+                g0: 0,
+                g1: 0,
+                break_after: true,
+                obj_h,
+                obj_d: 0.0,
+                dot: false,
+                kern: 0.0,
+                font_notice: 0,
+            }
         })
         .collect()
 }
