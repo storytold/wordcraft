@@ -343,6 +343,30 @@ fn grammar_process_content_understood_namespace_is_not_unwrapped() {
 }
 
 #[test]
+fn grammar_process_content_too_many_path_includes_wrapper_segment() {
+    let mut d = Doc::minimal();
+    let num = "<m:num><m:r><m:t>1</m:t></m:r></m:num>";
+    let den = "<m:den><m:r><m:t>2</m:t></m:r></m:den>";
+    d.set(
+        "word/document.xml",
+        format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:m="{M_NS}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="urn:other"><w:body><w:p><m:oMath><m:f mc:Ignorable="x" mc:ProcessContent="x:wrap">{num}<x:wrap>{num}</x:wrap>{den}</m:f></m:oMath></w:p></w:body></w:document>"#
+        ),
+    );
+    // The second numerator arrives through the unwrapped x:wrap, so the
+    // count correctly reaches two and GRAMMAR-CHILD-TOO-MANY fires at
+    // the crossing occurrence. The rendered path must identify that
+    // occurrence in the physical tree (as every other path rendered
+    // from the frame stack does), not collapse it onto the first,
+    // direct numerator.
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    let hits = rule_findings(&report, "GRAMMAR-CHILD-TOO-MANY");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].message.contains("m:f[1]/{urn:other}wrap[1]/m:num[1]"), "{:?}", hits[0]);
+}
+
+#[test]
 fn grammar_child_not_allowed_fires_as_warning_with_bare_groups_veto_fallback_and_ordinals() {
     // Disallowed w:sectPr inside w:hdr (bare-group type CT_HdrFtr), allowed in w:body.
     let mut d = Doc::minimal();
