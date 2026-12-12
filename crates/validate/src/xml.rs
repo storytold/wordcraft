@@ -301,6 +301,10 @@ pub(crate) struct XmlReader<'a> {
     resolver: NamespaceResolver,
     attr_namespaces: AttributeNamespaceTable,
     pending_pop: bool,
+    /// Whether [`Self::resolver`] is proven to be synchronized with the underlying cursor:
+    /// `true` while every read has succeeded through the synchronized `read_event*` methods
+    /// with no raw cursor advances or manual resolver/pending-pop mutations.
+    synchronized: bool,
 }
 
 impl<'a> XmlReader<'a> {
@@ -310,11 +314,18 @@ impl<'a> XmlReader<'a> {
             resolver: NamespaceResolver::default(),
             attr_namespaces: AttributeNamespaceTable::new(),
             pending_pop: false,
+            synchronized: true,
         }
     }
 
     pub(crate) fn resolver(&self) -> &NamespaceResolver {
         &self.resolver
+    }
+
+    /// Whether [`Self::resolver`] is proven to match the underlying XML cursor (no raw reads,
+    /// manual resolver mutations, or failed reads have occurred).
+    pub(crate) fn is_synchronized(&self) -> bool {
+        self.synchronized
     }
 
     #[cfg(test)]
@@ -335,20 +346,42 @@ impl<'a> XmlReader<'a> {
         self.resolver.level()
     }
 
-    /// Push `element`'s namespace declarations onto [`Self::resolver`] without cloning
-    /// inherited bindings.
-    pub(crate) fn push_resolver_scope(&mut self, element: &BytesStart<'_>) -> quick_xml::Result<()> {
+    fn push_resolver_scope_inner(&mut self, element: &BytesStart<'_>) -> quick_xml::Result<()> {
         push_namespace_bindings(&mut self.resolver, &mut self.attr_namespaces, element)
     }
 
-    /// Pop one namespace scope level from [`Self::resolver`].
-    pub(crate) fn pop_resolver_scope(&mut self) {
+    fn pop_resolver_scope_inner(&mut self) {
         self.resolver.pop();
         self.attr_namespaces.truncate_to_level(self.resolver.level());
     }
 
-    /// Pop namespace scope levels until [`Self::resolver_level`] is at most `level`.
+    /// Apply any deferred scope pop from the previously read `Event::Empty` or `Event::End`
+    /// without advancing the XML cursor or breaking reader synchronization.
+    pub(crate) fn flush_pending_pop(&mut self) {
+        if self.pending_pop {
+            self.pop_resolver_scope_inner();
+            self.pending_pop = false;
+        }
+    }
+
+    /// Push `element`'s namespace declarations onto [`Self::resolver`] without cloning
+    /// inherited bindings. Marks the reader unsynchronized (ineligible for adoption).
+    pub(crate) fn push_resolver_scope(&mut self, element: &BytesStart<'_>) -> quick_xml::Result<()> {
+        self.synchronized = false;
+        self.push_resolver_scope_inner(element)
+    }
+
+    /// Pop one namespace scope level from [`Self::resolver`]. Marks the reader unsynchronized
+    /// (ineligible for adoption).
+    pub(crate) fn pop_resolver_scope(&mut self) {
+        self.synchronized = false;
+        self.pop_resolver_scope_inner();
+    }
+
+    /// Pop namespace scope levels until [`Self::resolver_level`] is at most `level`. Marks the
+    /// reader unsynchronized (ineligible for adoption).
     pub(crate) fn pop_resolver_to(&mut self, level: u16) {
+        self.synchronized = false;
         while self.resolver.level() > level {
             self.resolver.pop();
         }
@@ -356,24 +389,27 @@ impl<'a> XmlReader<'a> {
     }
 
     /// Set whether the next [`Self::apply_event`] / [`Self::read_event`] pops the top scope.
+    /// Marks the reader unsynchronized (ineligible for adoption).
     pub(crate) fn set_pending_pop(&mut self, pending: bool) {
+        self.synchronized = false;
         self.pending_pop = pending;
     }
 
     /// Read the next zero-copy XML event from the underlying reader without updating
     /// [`Self::resolver`]. Call [`Self::apply_event`] when advancing the active namespace
-    /// scope to this event.
+    /// scope to this event. Marks the reader unsynchronized (ineligible for adoption).
     pub(crate) fn read_raw_event(&mut self) -> quick_xml::Result<Event<'a>> {
+        self.synchronized = false;
         self.reader.read_event()
     }
 
-    /// Apply namespace scope transitions for a previously read event.
+    /// Apply namespace scope transitions for a previously read event. Marks the reader
+    /// unsynchronized (ineligible for adoption) because the caller supplies `event` directly.
     pub(crate) fn apply_event(&mut self, event: &Event<'_>) -> quick_xml::Result<()> {
-        if self.pending_pop {
-            self.pop_resolver_scope();
-        }
+        self.synchronized = false;
+        self.flush_pending_pop();
         if let Event::Start(e) | Event::Empty(e) = event {
-            self.push_resolver_scope(e)?;
+            self.push_resolver_scope_inner(e)?;
         }
         self.pending_pop = matches!(event, Event::Empty(_) | Event::End(_));
         Ok(())
@@ -382,12 +418,19 @@ impl<'a> XmlReader<'a> {
     /// Read the next XML event directly borrowing from the input slice (zero-copy),
     /// maintaining in-scope namespace declarations in [`Self::resolver`].
     pub(crate) fn read_event(&mut self) -> quick_xml::Result<Event<'a>> {
-        if self.pending_pop {
-            self.pop_resolver_scope();
-        }
-        let event = self.reader.read_event()?;
-        if let Event::Start(e) | Event::Empty(e) = &event {
-            self.push_resolver_scope(e)?;
+        self.flush_pending_pop();
+        let event = match self.reader.read_event() {
+            Ok(event) => event,
+            Err(err) => {
+                self.synchronized = false;
+                return Err(err);
+            }
+        };
+        if let Event::Start(e) | Event::Empty(e) = &event
+            && let Err(err) = self.push_resolver_scope_inner(e)
+        {
+            self.synchronized = false;
+            return Err(err);
         }
         self.pending_pop = matches!(event, Event::Empty(_) | Event::End(_));
         Ok(event)
@@ -403,12 +446,19 @@ impl<'a> XmlReader<'a> {
             package_loss: "independent";
         }
 
-        if self.pending_pop {
-            self.pop_resolver_scope();
-        }
-        let event = self.reader.read_event_into(buf)?;
-        if let Event::Start(e) | Event::Empty(e) = &event {
-            self.push_resolver_scope(e)?;
+        self.flush_pending_pop();
+        let event = match self.reader.read_event_into(buf) {
+            Ok(event) => event,
+            Err(err) => {
+                self.synchronized = false;
+                return Err(err);
+            }
+        };
+        if let Event::Start(e) | Event::Empty(e) = &event
+            && let Err(err) = self.push_resolver_scope_inner(e)
+        {
+            self.synchronized = false;
+            return Err(err);
         }
         self.pending_pop = matches!(event, Event::Empty(_) | Event::End(_));
         Ok(event)
