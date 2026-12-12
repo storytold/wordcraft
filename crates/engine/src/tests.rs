@@ -5393,6 +5393,52 @@ fn tracked_delete_keeps_another_authors_deletion() {
 }
 
 #[test]
+fn tracked_forward_delete_steps_over_retained_characters() {
+    let original = "Ha\u{301}rbór";
+    for markup in ["allMarkup", "noMarkup"] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "review.markup", json!({"value": markup}));
+        run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 1}}));
+
+        // The first Delete consumes the whole combining sequence, and each further Delete
+        // proceeds to the next character even though the marked text stays in the document.
+        for (before_caret, visible) in [("Ha\u{301}", "Hrbór"), ("Ha\u{301}r", "Hbór"), ("Ha\u{301}rb", "Hór")] {
+            run(&mut s, "text.delete", json!({}));
+            assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, before_caret.len())), "{markup}");
+            assert_eq!(text(&s), original, "{markup}");
+            assert_eq!(run(&mut s, "document.text", json!({}))["text"], visible, "{markup}");
+        }
+
+        let deleted = s.doc.clone();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "Ha\u{301}r".len())));
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], "Hbór");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "Ha\u{301}rb".len())));
+        assert_eq!(s.doc, deleted);
+    }
+}
+
+#[test]
+fn tracked_forward_delete_advances_only_over_the_part_of_a_cluster_that_stays() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Hab"));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 2}}));
+    run(&mut s, "text.insert", json!({"text": "\u{301}x"}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 1}}));
+
+    // The inserted accent is part of the original a's cluster. Deleting that cluster marks a,
+    // removes the current author's accent, and leaves the caret before the author's x.
+    for (offset, stored, visible) in [(2, "Haxb", "Hxb"), (2, "Hab", "Hb"), (3, "Hab", "H")] {
+        run(&mut s, "text.delete", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, offset)));
+        assert_eq!(text(&s), stored);
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], visible);
+    }
+}
+
+#[test]
 fn tracked_split_gives_the_new_paragraph_mark_to_its_author() {
     // Ben presses Enter at the end of Ana's insertion, and in the middle of it.
     for off in [None, Some(8)] {
