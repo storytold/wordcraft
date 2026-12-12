@@ -831,7 +831,7 @@ impl<'a> MceProjector<'a> {
     ) -> quick_xml::Result<Option<ProjectedEvent<'a>>> {
         observation_contract! {
             rules: "-";
-            collections: "field.frames*5";
+            collections: "field.frames*4";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
@@ -852,7 +852,7 @@ impl<'a> MceProjector<'a> {
         let scope = self.snapshot();
         let parent_is_alt = self.frames.last().is_some_and(|f| f.kind == FrameKind::AlternateContent);
         if parent_is_alt {
-            if let Err(err) = check_alt_child_attributes(&element) {
+            if let Err(err) = check_wrapper_attributes(&element) {
                 self.abort_stream(pre_open_level);
                 return Err(err);
             }
@@ -907,15 +907,7 @@ impl<'a> MceProjector<'a> {
                 }
                 Ok(None)
             }
-            ElementOutcome::PushFrame(kind) => {
-                if is_empty {
-                    self.restore_scope(scope);
-                } else {
-                    self.open_depth += 1;
-                    self.frames.push(Frame { kind, scope });
-                }
-                Ok(None)
-            }
+            ElementOutcome::PushFrame(kind) => self.push_wrapper_frame(&element, kind, scope, is_empty, pre_open_level, parent_is_alt),
             ElementOutcome::Unresolved(reason) => {
                 if let Err(err) = check_element_attributes(&element, &self.reader) {
                     self.abort_open(scope, pre_open_level);
@@ -937,6 +929,43 @@ impl<'a> MceProjector<'a> {
                 Ok(Some(ProjectedEvent::BudgetExceeded(limit)))
             }
         }
+    }
+
+    fn push_wrapper_frame(
+        &mut self,
+        element: &BytesStart<'_>,
+        kind: FrameKind,
+        scope: ScopeSnapshot,
+        is_empty: bool,
+        pre_open_level: u16,
+        parent_is_alt: bool,
+    ) -> quick_xml::Result<Option<ProjectedEvent<'a>>> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.alt_stack*1,field.frames*1";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        // Direct children of `mc:AlternateContent` (`SelectedBranch`) were already checked by
+        // `check_wrapper_attributes` before branch classification; check `AlternateContent` and
+        // `ProcessContentUnwrap` wrappers here so no swallowed wrapper passes a literal `<`.
+        if !parent_is_alt && let Err(err) = check_wrapper_attributes(element) {
+            if kind == FrameKind::AlternateContent && !is_empty {
+                self.alt_stack.pop();
+            }
+            self.abort_open(scope, pre_open_level);
+            return Err(err);
+        }
+        if is_empty {
+            self.restore_scope(scope);
+        } else {
+            self.open_depth += 1;
+            self.frames.push(Frame { kind, scope });
+        }
+        Ok(None)
     }
 
     /// Handle an element inside a skipped subtree: validate its attributes, track the
@@ -1491,15 +1520,27 @@ fn check_attribute_whitespace(raw: &[u8], attr: &quick_xml::events::attributes::
     Ok(())
 }
 
-/// Validate attribute syntax on a direct child of `mc:AlternateContent` (an `mc:Choice` or
-/// `mc:Fallback` wrapper) whose attributes are not otherwise iterated by `push_scope_attrs`:
-/// surface `quick-xml`'s own attribute-iterator errors before branch classification. Once
-/// the outcome is known, skipped and withheld opening tags also run the stricter whitespace
-/// and expanded-name checks in [`check_element_attributes`], while selected branch wrappers
-/// keep iterator-only (`quick-xml`) base behaviour.
-fn check_alt_child_attributes(element: &BytesStart<'_>) -> quick_xml::Result<()> {
+/// Reject raw literal `<` bytes in an XML attribute value (XML 1.0 §3.1 `AttValue` forbids
+/// literal `<` under either quote style; escaped forms such as `&lt;`, `&#60;`, and `&#x3C;`
+/// contain no raw `b'<'` byte).
+fn check_attribute_literal_lt(attr: &quick_xml::events::attributes::Attribute<'_>) -> quick_xml::Result<()> {
+    for &b in attr.value.as_ref() {
+        if b == b'<' {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "literal '<' in XML attribute value").into());
+        }
+    }
+    Ok(())
+}
+
+/// Validate attribute syntax and reject literal `<` in attribute values on non-emitted MCE
+/// wrappers (`mc:AlternateContent`, selected `mc:Choice` / `mc:Fallback`, and
+/// `mc:ProcessContent`-unwrapped elements) whose opening tags are swallowed by the projector.
+/// Skipped and withheld opening tags also run the stricter whitespace and expanded-name checks
+/// in [`check_element_attributes`].
+fn check_wrapper_attributes(element: &BytesStart<'_>) -> quick_xml::Result<()> {
     for attr_res in element.attributes() {
-        attr_res?;
+        let attr = attr_res?;
+        check_attribute_literal_lt(&attr)?;
     }
     Ok(())
 }
@@ -1577,11 +1618,7 @@ fn check_element_attributes(element: &BytesStart<'_>, reader: &XmlReader<'_>) ->
     for attr_res in element.attributes() {
         let attr = attr_res?;
         check_attribute_whitespace(raw, &attr)?;
-        for &b in attr.value.as_ref() {
-            if b == b'<' {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "literal '<' in XML attribute value").into());
-            }
-        }
+        check_attribute_literal_lt(&attr)?;
         if attr.key.as_namespace_binding().is_some() {
             continue;
         }
