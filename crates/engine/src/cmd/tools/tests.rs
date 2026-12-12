@@ -3505,6 +3505,2344 @@ fn language_document_scope_is_refused_under_protection() {
     }
 }
 
+/// #8146: Inside the structural gate (table-free single relocated break with text-only section
+/// parts), Compare emits a single merged break paired structurally (without any header content
+/// search) so both Accept All and Reject All reproduce their endpoint's exact section count,
+/// boundaries, page setup, and headers — both in-memory and after DOCX round-trip — without
+/// flagging `"sections"` in `notHonoured`.
+#[test]
+fn compare_relocated_section_break_does_not_duplicate_on_reject_or_accept() {
+    use section_compare_harness::{Item::*, assert_endpoints, build_doc, run_compare_docs};
+
+    for (tag, tail_hdr) in [("explicit-tail-hdr", Some("Sec 2 Hdr")), ("linked-tail-hdr", None)] {
+        let doc_a = build_doc(&[Para("Before", None), Para("Middle", Some((54.0, Some("Sec 1 Hdr")))), Para("After", None)], (72.0, tail_hdr));
+        let doc_b = build_doc(&[Para("Before", Some((90.0, Some("Sec 1 Hdr")))), Para("After", None)], (108.0, tail_hdr));
+
+        // Filed shape (table-free): [Before, Middle(break), After] -> [Before(break), After]
+        let (res_fwd, marked_fwd, orig_rt, rev_rt) = run_compare_docs(&doc_a, &doc_b, json!({}));
+        assert!(
+            !res_fwd["notHonoured"].as_array().unwrap().iter().any(|v| v == "sections"),
+            "filed ({tag}): gated relocation must not flag sections in notHonoured"
+        );
+        let marked_breaks: Vec<usize> = marked_fwd.body.iter().enumerate().filter_map(|(i, b)| b.as_para()?.section.as_ref().map(|_| i)).collect();
+        assert_eq!(marked_breaks, vec![1], "filed ({tag}): single break stays on Middle");
+        assert_endpoints(&format!("filed ({tag})"), &marked_fwd, &rev_rt, &orig_rt);
+
+        // Reverse shape (table-free): [Before(break), After] -> [Before, Middle(break), After]
+        let (res_rev, marked_rev, orig_rt2, rev_rt2) = run_compare_docs(&doc_b, &doc_a, json!({}));
+        assert!(
+            !res_rev["notHonoured"].as_array().unwrap().iter().any(|v| v == "sections"),
+            "reverse ({tag}): gated relocation must not flag sections in notHonoured"
+        );
+        let marked_breaks: Vec<usize> = marked_rev.body.iter().enumerate().filter_map(|(i, b)| b.as_para()?.section.as_ref().map(|_| i)).collect();
+        assert_eq!(marked_breaks, vec![1], "reverse ({tag}): single break sits on Middle");
+        assert_endpoints(&format!("reverse ({tag})"), &marked_rev, &rev_rt2, &orig_rt2);
+    }
+}
+
+/// #8146: A non-moving section break (same paragraph carries the break on both sides, whether
+/// unchanged or content-edited) keeps exact endpoints in both directions, including page setup
+/// changes on either section.
+#[test]
+fn compare_non_moving_section_break_endpoints_exact() {
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::table::{Cell, Row, Table};
+
+    let make_table =
+        || Arc::new(Block::Table(Table { rows: vec![Row { cells: vec![Cell::with_text("Cell")], ..Default::default() }], ..Default::default() }));
+
+    for (orig_before_text, rev_before_text) in [("Before", "Before"), ("Before original", "Before revised")] {
+        let mut orig = Document::new();
+        orig.body.clear();
+        let mut b_orig = Paragraph::with_text(orig_before_text, CharProps::default());
+        b_orig.section = Some(Box::new(SectionProps { margin_left: 54.0, ..SectionProps::default() }));
+        orig.body.push(para_block(b_orig));
+        orig.body.push(make_table());
+        orig.body.push(para_block(Paragraph::with_text("After", CharProps::default())));
+        orig.last_section = SectionProps { margin_left: 72.0, ..SectionProps::default() };
+
+        let mut rev = Document::new();
+        rev.body.clear();
+        let mut b_rev = Paragraph::with_text(rev_before_text, CharProps::default());
+        b_rev.section = Some(Box::new(SectionProps { margin_left: 90.0, ..SectionProps::default() }));
+        rev.body.push(para_block(b_rev));
+        rev.body.push(make_table());
+        rev.body.push(para_block(Paragraph::with_text("After", CharProps::default())));
+        rev.last_section = SectionProps { margin_left: 108.0, ..SectionProps::default() };
+
+        let rev_path = std::env::temp_dir().join(format!("wc-8146-same-{}-{}.docx", orig_before_text.len(), std::process::id()));
+        crate::io::save_path(&rev_path, &rev).unwrap();
+
+        let mut s = Session::new(orig.clone());
+        s.run("review.compare", &json!({"path": rev_path.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_file(&rev_path);
+
+        assert_eq!(s.doc.sections().len(), 2, "{orig_before_text} -> {rev_before_text}: marked has 2 sections");
+
+        let mut acc = Session::new(s.doc.clone());
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(acc.doc.sections().len(), 2);
+        assert_eq!(acc.doc.sections()[0].0, 0);
+        assert_eq!(acc.doc.sections()[0].1.margin_left, 90.0);
+        assert_eq!(acc.doc.sections()[1].1.margin_left, 108.0);
+        assert_eq!(acc.doc.body[0].as_para().unwrap().plain_text(), rev_before_text);
+
+        let mut rej = Session::new(s.doc.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(rej.doc.sections().len(), 2);
+        assert_eq!(rej.doc.sections()[0].0, 0);
+        assert_eq!(rej.doc.sections()[0].1.margin_left, 54.0);
+        assert_eq!(rej.doc.sections()[1].1.margin_left, 72.0);
+        assert_eq!(rej.doc.body[0].as_para().unwrap().plain_text(), orig_before_text);
+    }
+}
+
+/// Fixture builder and structural endpoint comparator for `#8146` section-break compare tests.
+mod section_compare_harness {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use serde_json::{Value, json};
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    use wordcraft_doc::table::{Cell, Row, Table};
+    use wordcraft_doc::{Block, CharProps, Document, Paragraph, PartKind};
+
+    use crate::Session;
+
+    static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Clone, Copy)]
+    pub enum Item<'a> {
+        Para(&'a str, Option<(f32, Option<&'a str>)>),
+        Table,
+    }
+
+    pub fn make_section(doc: &mut Document, margin_left: f32, header: Option<&str>) -> SectionProps {
+        let mut sp = SectionProps { margin_left, ..SectionProps::default() };
+        if margin_left >= 90.0 {
+            sp.start = SectionStart::Continuous;
+            sp.gutter = 12.0;
+        }
+        if let Some(h) = header {
+            let id = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text(h, CharProps::default())))]);
+            sp.headers.default = Some(id);
+        }
+        sp
+    }
+
+    pub fn build_doc(items: &[Item<'_>], tail: (f32, Option<&str>)) -> Document {
+        let mut doc = Document::new();
+        doc.body.clear();
+        for item in items {
+            match *item {
+                Item::Para(text, sec) => {
+                    let mut p = Paragraph::with_text(text, CharProps::default());
+                    if let Some((m, hdr)) = sec {
+                        p.section = Some(Box::new(make_section(&mut doc, m, hdr)));
+                    }
+                    doc.body.push(Arc::new(Block::Para(p)));
+                }
+                Item::Table => {
+                    doc.body.push(Arc::new(Block::Table(Table {
+                        rows: vec![Row { cells: vec![Cell::with_text("cell")], ..Default::default() }],
+                        ..Default::default()
+                    })));
+                }
+            }
+        }
+        doc.last_section = make_section(&mut doc, tail.0, tail.1);
+        doc
+    }
+
+    pub fn roundtrip_docx(doc: &Document) -> Document {
+        let bytes = crate::io::save_bytes("t.docx", doc).unwrap();
+        crate::io::open_bytes("t.docx", &bytes).unwrap()
+    }
+
+    #[derive(Debug, PartialEq)]
+    pub struct DocSnapshot {
+        pub blocks: Vec<Option<String>>,
+        pub sections: Vec<(usize, SectionProps, [Option<String>; 3], [Option<String>; 3])>,
+    }
+
+    fn part_slot_text(doc: &Document, id: Option<u32>) -> Option<String> {
+        let id = id?;
+        let part = doc.parts.get(&id)?;
+        Some(part.blocks.iter().filter_map(|b| b.as_para()).map(|p| p.plain_text()).collect::<Vec<_>>().join("\n"))
+    }
+
+    pub fn snapshot(doc: &Document) -> DocSnapshot {
+        let blocks = doc
+            .body
+            .iter()
+            .map(|b| match &**b {
+                Block::Para(p) => Some(p.plain_text()),
+                Block::Table(_) => None,
+            })
+            .collect();
+        let sections = doc
+            .sections()
+            .into_iter()
+            .map(|(end, sp)| {
+                let hdrs = [part_slot_text(doc, sp.headers.default), part_slot_text(doc, sp.headers.first), part_slot_text(doc, sp.headers.even)];
+                let ftrs = [part_slot_text(doc, sp.footers.default), part_slot_text(doc, sp.footers.first), part_slot_text(doc, sp.footers.even)];
+                let clean = SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..sp.clone() };
+                (end, clean, hdrs, ftrs)
+            })
+            .collect();
+        DocSnapshot { blocks, sections }
+    }
+
+    /// Run `review.compare` on DOCX-reopened copies of `orig` and `rev` with extra JSON options,
+    /// returning `(compare_result, marked_doc, orig_reopened, rev_reopened)`.
+    pub fn run_compare_docs(orig: &Document, rev: &Document, extra: Value) -> (Value, Document, Document, Document) {
+        let orig_rt = roundtrip_docx(orig);
+        let rev_rt = roundtrip_docx(rev);
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let rev_path = std::env::temp_dir().join(format!("wc-8146-fix-{}-{seq}.docx", std::process::id()));
+        crate::io::save_path(&rev_path, &rev_rt).unwrap();
+
+        let mut params = extra;
+        params["path"] = json!(rev_path.to_string_lossy());
+
+        let mut s = Session::new(orig_rt.clone());
+        let res = s.run("review.compare", &params).unwrap();
+        let _ = std::fs::remove_file(&rev_path);
+        (res, s.doc, orig_rt, rev_rt)
+    }
+
+    /// Assert that Accept All equals `expect_accept` and Reject All equals `expect_reject`, both
+    /// in-memory and after saving/reopening the marked DOCX.
+    pub fn assert_endpoints(label: &str, marked: &Document, expect_accept: &Document, expect_reject: &Document) {
+        let want_acc = snapshot(expect_accept);
+        let want_rej = snapshot(expect_reject);
+        let reopened = roundtrip_docx(marked);
+        for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base.clone());
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            assert_eq!(snapshot(&acc.doc), want_acc, "{label} ({mode}): acceptAll mismatch");
+
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            assert_eq!(snapshot(&rej.doc), want_rej, "{label} ({mode}): rejectAll mismatch");
+        }
+    }
+}
+
+/// #8146 Step 4 (inside the gate): single-break relocations without tables and with text-only
+/// section parts resolve to exact Accept All and Reject All endpoints (both in-memory and after
+/// DOCX round-trip) using the unmodified base resolver and structural pairing alone, without
+/// flagging `"sections"` in `notHonoured`.
+#[test]
+fn compare_gated_single_break_relocations_exact() {
+    use section_compare_harness::{Item::*, assert_endpoints, build_doc, run_compare_docs};
+
+    let cases: Vec<(&str, Document, Document)> = vec![
+        // Single-break moves earlier/later between matched paragraphs (linked tail).
+        (
+            "move earlier adjacent linked tail",
+            build_doc(&[Para("A", None), Para("B", Some((54.0, Some("S")))), Para("Z", None)], (72.0, None)),
+            build_doc(&[Para("A", Some((90.0, Some("S")))), Para("B", None), Para("Z", None)], (108.0, None)),
+        ),
+        (
+            "move later adjacent linked tail",
+            build_doc(&[Para("A", Some((54.0, Some("S")))), Para("B", None), Para("Z", None)], (72.0, None)),
+            build_doc(&[Para("A", None), Para("B", Some((90.0, Some("S")))), Para("Z", None)], (108.0, None)),
+        ),
+        // Non-adjacent moves across an intervening paragraph (explicit and linked tails).
+        (
+            "move earlier across paragraph",
+            build_doc(&[Para("A", None), Para("P", None), Para("B", Some((54.0, Some("S")))), Para("Z", None)], (72.0, None)),
+            build_doc(&[Para("A", Some((90.0, Some("S")))), Para("P", None), Para("B", None), Para("Z", None)], (108.0, None)),
+        ),
+        (
+            "move later across paragraph",
+            build_doc(&[Para("A", Some((54.0, Some("S")))), Para("P", None), Para("B", None), Para("Z", None)], (72.0, Some("Tail"))),
+            build_doc(&[Para("A", None), Para("P", None), Para("B", Some((90.0, Some("S")))), Para("Z", None)], (108.0, Some("Tail"))),
+        ),
+        // Multi-deleted / multi-inserted carriers with one relocated break.
+        (
+            "move earlier with extra deleted para before carrier",
+            build_doc(&[Para("A", None), Para("D1", None), Para("M", Some((54.0, Some("H")))), Para("Z", None)], (72.0, None)),
+            build_doc(&[Para("A", Some((90.0, Some("H")))), Para("Z", None)], (108.0, None)),
+        ),
+        (
+            "move later with extra inserted para before carrier",
+            build_doc(&[Para("A", Some((54.0, Some("H")))), Para("Z", None)], (72.0, None)),
+            build_doc(&[Para("A", None), Para("I1", None), Para("M", Some((90.0, Some("H")))), Para("Z", None)], (108.0, None)),
+        ),
+        // Partial paired source without tables (both directions).
+        (
+            "partial paired source move earlier",
+            build_doc(&[Para("Anchor", None), Para("shared tail", Some((54.0, Some("H")))), Para("Z", None)], (72.0, None)),
+            build_doc(&[Para("Anchor", Some((90.0, Some("H")))), Para("shared remnant", None), Para("Z", None)], (108.0, None)),
+        ),
+        (
+            "partial paired source move later",
+            build_doc(&[Para("Anchor", Some((54.0, Some("H")))), Para("shared remnant", None), Para("Z", None)], (72.0, None)),
+            build_doc(&[Para("Anchor", None), Para("shared tail", Some((90.0, Some("H")))), Para("Z", None)], (108.0, None)),
+        ),
+    ];
+
+    for (label, orig, rev) in cases {
+        let (res, marked, orig_rt, rev_rt) = run_compare_docs(&orig, &rev, json!({}));
+        assert!(
+            !res["notHonoured"].as_array().unwrap().iter().any(|v| v == "sections"),
+            "{label}: gate-eligible relocation must not report sections in notHonoured"
+        );
+        assert!(res["changes"].as_u64().unwrap() >= 1, "{label}: relocation counts as a change");
+        assert_endpoints(label, &marked, &rev_rt, &orig_rt);
+    }
+}
+
+/// #8146 Step 4 (outside the gate): every condition outside the single-break, table-free,
+/// text-only section gate skips reconciliation completely (leaving body and `last_section`
+/// byte-identical to base `aaaeff2b`) and flags `"sections"` in `notHonoured`.
+#[test]
+fn compare_outside_section_gate_falls_back_to_base_and_flags_partial() {
+    use section_compare_harness::{Item::*, build_doc, run_compare_docs};
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::para::{InlineObject, ShapeKind};
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    use wordcraft_doc::table::{Cell, Row, Table};
+
+    let set_hdr = |doc: &mut Document, idx: usize, hid: u32| {
+        if let Some(Block::Para(p)) = doc.body.get_mut(idx).map(Arc::make_mut)
+            && let Some(sec) = p.section.as_deref_mut()
+        {
+            sec.headers.default = Some(hid);
+        }
+    };
+
+    let assert_outside = |label: &str, orig: &Document, rev: &Document| -> (Value, Document) {
+        let (res, marked, _, _) = run_compare_docs(orig, rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: outside-gate comparison must flag `sections` in notHonoured (got {nh:?})");
+        // Base `aaaeff2b` did not compare `last_section`, so its margin must remain original.
+        assert_eq!(marked.last_section.margin_left, orig.last_section.margin_left, "{label}: last_section stays untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change like base");
+        (res, marked)
+    };
+
+    // 1. Table in document body (filed #8146 shape with Table and its reverse).
+    let with_tbl_orig =
+        build_doc(&[Para("Before", None), Para("Middle", Some((54.0, Some("Sec 1 Hdr")))), Table, Para("After", None)], (72.0, Some("Sec 2 Hdr")));
+    let with_tbl_rev = build_doc(&[Para("Before", Some((90.0, Some("Sec 1 Hdr")))), Table, Para("After", None)], (108.0, Some("Sec 2 Hdr")));
+    let (_, marked_tbl) = assert_outside("table in body (filed)", &with_tbl_orig, &with_tbl_rev);
+    // Base `aaaeff2b` left both Before (cloned from revised) and Middle (deleted) with breaks.
+    let tbl_breaks: Vec<usize> = marked_tbl.body.iter().enumerate().filter_map(|(i, b)| b.as_para()?.section.as_ref().map(|_| i)).collect();
+    assert_eq!(tbl_breaks, vec![0, 1], "table in body falls back to base diff without reconciliation");
+    assert_outside("table in body (reverse)", &with_tbl_rev, &with_tbl_orig);
+
+    // 2. Picture in header of affected section (original side, revised side, and inherited).
+    let png_1x1: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF,
+        0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let add_pic_header = |doc: &mut Document| -> u32 {
+        doc.media.insert("image1.png".into(), Arc::new(png_1x1.clone()));
+        let mut p = Paragraph::with_text("Hdr", CharProps::default());
+        p.insert_object(
+            p.len(),
+            InlineObject::Image {
+                media: "image1.png".into(),
+                w: 12.0,
+                h: 12.0,
+                alt: String::new(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        doc.add_part(PartKind::Header, vec![para_block(p)])
+    };
+    {
+        let mut orig = build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Z", None)], (72.0, None));
+        let h_pic = add_pic_header(&mut orig);
+        set_hdr(&mut orig, 1, h_pic);
+        let rev = build_doc(&[Para("A", Some((90.0, Some("Hdr")))), Para("Z", None)], (108.0, None));
+        assert_outside("picture header in original", &orig, &rev);
+        assert_outside("picture header in revised", &rev, &orig);
+    }
+    // Table inside header part of affected section.
+    {
+        let mut orig = build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Z", None)], (72.0, None));
+        let h_tbl = orig.add_part(
+            PartKind::Header,
+            vec![Arc::new(Block::Table(Table { rows: vec![Row { cells: vec![Cell::with_text("c")], ..Default::default() }], ..Default::default() }))],
+        );
+        set_hdr(&mut orig, 1, h_tbl);
+        let rev = build_doc(&[Para("A", Some((90.0, Some("c")))), Para("Z", None)], (108.0, None));
+        assert_outside("table in header part", &orig, &rev);
+    }
+    // Text box inside header part of affected section.
+    {
+        let mut orig = build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Z", None)], (72.0, None));
+        let tb_id = orig.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("Box", CharProps::default()))]);
+        let mut p = Paragraph::with_text("Hdr", CharProps::default());
+        p.insert_object(
+            p.len(),
+            InlineObject::Shape {
+                kind: ShapeKind::TextBox,
+                w: 72.0,
+                h: 36.0,
+                fill: None,
+                stroke: None,
+                stroke_width: 1.0,
+                float: Default::default(),
+                story: Some(tb_id),
+                freeform: None,
+                effects: Default::default(),
+                extra: Default::default(),
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        let h_tb = orig.add_part(PartKind::Header, vec![para_block(p)]);
+        set_hdr(&mut orig, 1, h_tb);
+        let rev = build_doc(&[Para("A", Some((90.0, Some("Hdr")))), Para("Z", None)], (108.0, None));
+        assert_outside("text box in header part", &orig, &rev);
+    }
+
+    // 3. Multi-break re-homing and relocation crossing another section break.
+    assert_outside(
+        "multi-delete two boundaries",
+        &build_doc(&[Para("A", None), Para("M", Some((54.0, Some("Keep")))), Para("N", Some((62.0, Some("Drop")))), Para("Z", None)], (72.0, None)),
+        &build_doc(&[Para("A", Some((90.0, Some("Keep")))), Para("Z", None)], (108.0, None)),
+    );
+    assert_outside(
+        "two separate relocated breaks",
+        &build_doc(&[Para("A", None), Para("B", Some((54.0, None))), Para("C", None), Para("D", Some((62.0, None))), Para("Z", None)], (72.0, None)),
+        &build_doc(&[Para("A", Some((90.0, None))), Para("B", None), Para("C", Some((96.0, None))), Para("D", None), Para("Z", None)], (108.0, None)),
+    );
+    assert_outside(
+        "relocation crossing intervening section break",
+        &build_doc(&[Para("A", None), Para("P", Some((54.0, None))), Para("B", Some((62.0, None))), Para("Z", None)], (72.0, None)),
+        &build_doc(&[Para("A", Some((90.0, None))), Para("P", Some((54.0, None))), Para("B", None), Para("Z", None)], (108.0, None)),
+    );
+
+    // 4. Genuine section removal and genuine section addition.
+    assert_outside(
+        "genuine removal from matched para",
+        &build_doc(&[Para("A", Some((54.0, Some("H")))), Para("Z", None)], (72.0, None)),
+        &build_doc(&[Para("A", None), Para("Z", None)], (108.0, None)),
+    );
+    assert_outside(
+        "genuine removal via deleted carrier",
+        &build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Z", None)], (72.0, None)),
+        &build_doc(&[Para("A", None), Para("Z", None)], (108.0, None)),
+    );
+    assert_outside(
+        "genuine addition onto matched para",
+        &build_doc(&[Para("A", None), Para("Z", None)], (72.0, None)),
+        &build_doc(&[Para("A", Some((54.0, None))), Para("Z", None)], (108.0, None)),
+    );
+    assert_outside(
+        "genuine addition via inserted carrier",
+        &build_doc(&[Para("A", None), Para("Z", None)], (72.0, None)),
+        &build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Z", None)], (108.0, None)),
+    );
+
+    // 5. Empty earlier carrier and split-group relocation at story end.
+    assert_outside(
+        "empty earlier carrier relocation",
+        &build_doc(&[Para("", None), Para("M", Some((54.0, None))), Para("Z", None)], (72.0, None)),
+        &build_doc(&[Para("", Some((90.0, None))), Para("Z", None)], (108.0, None)),
+    );
+    assert_outside(
+        "matched-to-matched relocation at story end",
+        &build_doc(&[Para("A", None), Para("B", Some((54.0, None)))], (72.0, None)),
+        &build_doc(&[Para("A", Some((90.0, None))), Para("B", None)], (108.0, None)),
+    );
+    // Inherited picture header via link-to-previous on the relocated section.
+    {
+        let mut orig = Document::new();
+        orig.body.clear();
+        let h_pic = add_pic_header(&mut orig);
+        let mut f = Paragraph::with_text("F", CharProps::default());
+        f.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_pic), ..Default::default() }, ..Default::default() }));
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.section = Some(Box::new(SectionProps { margin_left: 54.0, ..Default::default() })); // linked to F's picture header
+        orig.body = vec![
+            para_block(f),
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(m),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+        orig.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+
+        let mut rev = Document::new();
+        rev.body.clear();
+        let r_pic = add_pic_header(&mut rev);
+        let mut f = Paragraph::with_text("F", CharProps::default());
+        f.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(r_pic), ..Default::default() }, ..Default::default() }));
+        let mut a = Paragraph::with_text("A", CharProps::default());
+        a.section = Some(Box::new(SectionProps { margin_left: 90.0, ..Default::default() }));
+        rev.body = vec![para_block(f), para_block(a), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = SectionProps { margin_left: 108.0, ..Default::default() };
+
+        assert_outside("inherited picture header via link-to-previous", &orig, &rev);
+    }
+}
+
+/// #8146 findings 5 & 6: with `formatting: false`, section-only setup or break differences report
+/// zero changes, emit no structural marks, and leave the original section state untouched at both
+/// Accept All and Reject All.
+#[test]
+fn compare_formatting_false_leaves_sections_unchanged_with_zero_changes() {
+    use section_compare_harness::{Item::*, assert_endpoints, build_doc, run_compare_docs};
+
+    let cases: Vec<(&str, Document, Document)> = vec![
+        ("final setup only", build_doc(&[Para("A", None)], (72.0, None)), build_doc(&[Para("A", None)], (108.0, None))),
+        (
+            "matched and final setup",
+            build_doc(&[Para("A", Some((54.0, None))), Para("Z", None)], (72.0, None)),
+            build_doc(&[Para("A", Some((90.0, None))), Para("Z", None)], (108.0, None)),
+        ),
+        (
+            "add break",
+            build_doc(&[Para("A", None), Para("Z", None)], (72.0, None)),
+            build_doc(&[Para("A", Some((54.0, None))), Para("Z", None)], (72.0, None)),
+        ),
+        (
+            "remove break",
+            build_doc(&[Para("A", Some((54.0, None))), Para("Z", None)], (72.0, None)),
+            build_doc(&[Para("A", None), Para("Z", None)], (72.0, None)),
+        ),
+        (
+            "move break",
+            build_doc(&[Para("A", Some((54.0, None))), Para("B", None), Para("Z", None)], (72.0, None)),
+            build_doc(&[Para("A", None), Para("B", Some((54.0, None))), Para("Z", None)], (72.0, None)),
+        ),
+    ];
+
+    for (label, orig, rev) in cases {
+        let (res, marked, orig_rt, _) = run_compare_docs(&orig, &rev, json!({"formatting": false}));
+        assert_eq!(res["changes"], 0, "{label}: formatting:false must report zero changes");
+        assert!(
+            marked.body.iter().filter_map(|b| b.as_para()).all(|p| p.mark.ins.is_none() && p.mark.del.is_none()),
+            "{label}: formatting:false must not emit structural paragraph marks"
+        );
+        assert_endpoints(label, &marked, &orig_rt, &orig_rt);
+    }
+}
+
+/// #8146 finding 7: repeated changed sections reuse a single cached formatting revision slot even
+/// when the original document already carries a long revision history, keeping endpoints exact.
+#[test]
+fn compare_many_changed_sections_reuses_single_format_revision_slot() {
+    use wordcraft_doc::section::SectionProps;
+
+    const SECTIONS: usize = 64;
+    let mut orig = Document::new();
+    orig.body.clear();
+    let mut rev = Document::new();
+    rev.body.clear();
+    for i in 0..SECTIONS {
+        let label = format!("Carrier {i}");
+        let mut po = Paragraph::with_text(&label, CharProps::default());
+        po.section = Some(Box::new(SectionProps { margin_left: 54.0, ..SectionProps::default() }));
+        orig.body.push(para_block(po));
+
+        let mut pr = Paragraph::with_text(&label, CharProps::default());
+        pr.section = Some(Box::new(SectionProps { margin_left: 90.0, ..SectionProps::default() }));
+        rev.body.push(para_block(pr));
+    }
+    orig.body.push(para_block(Paragraph::with_text("Tail", CharProps::default())));
+    rev.body.push(para_block(Paragraph::with_text("Tail", CharProps::default())));
+    orig.last_section = SectionProps { margin_left: 72.0, ..SectionProps::default() };
+    rev.last_section = SectionProps { margin_left: 108.0, ..SectionProps::default() };
+
+    // Seed a large revision table of unrelated records before comparing.
+    for i in 0..200 {
+        orig.revisions.push(wordcraft_doc::Revision {
+            kind: RevisionKind::Insert,
+            author: format!("Prior {i}"),
+            date: "2020-01-01T00:00:00Z".into(),
+            date_utc: None,
+            move_name: None,
+        });
+    }
+    let before_revs = orig.revisions.len();
+
+    let rev_path = std::env::temp_dir().join(format!("wc-8146-cache-{}.docx", std::process::id()));
+    crate::io::save_path(&rev_path, &rev).unwrap();
+    let mut s = Session::new(orig.clone());
+    s.run("review.compare", &json!({"path": rev_path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&rev_path);
+
+    // Compare appends Insert, Delete, and exactly one Format revision reused by all sections.
+    assert_eq!(s.doc.revisions.len(), before_revs + 3, "single Format revision shared across all changed sections");
+    let fmt_revs: Vec<u32> = s.doc.sections().into_iter().filter_map(|(_, sp)| sp.fmt_change.as_ref().map(|c| c.rev)).collect();
+    assert_eq!(fmt_revs.len(), SECTIONS + 1);
+    assert!(fmt_revs.iter().all(|&r| r == fmt_revs[0]), "all changed sections share one format revision slot");
+
+    let mut acc = Session::new(s.doc.clone());
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    assert!(acc.doc.sections().iter().take(SECTIONS).all(|(_, sp)| sp.margin_left == 90.0));
+    assert_eq!(acc.doc.last_section.margin_left, 108.0);
+
+    let mut rej = Session::new(s.doc);
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    assert!(rej.doc.sections().iter().take(SECTIONS).all(|(_, sp)| sp.margin_left == 54.0));
+    assert_eq!(rej.doc.last_section.margin_left, 72.0);
+}
+
+/// #8146 finding 9: comparing a document to itself preserves pending intermediate and trailing
+/// section formatting revisions (`w:sectPrChange`).
+#[test]
+fn compare_self_preserves_pending_intermediate_and_trailing_section_revisions() {
+    use section_compare_harness::{roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::props::PropChange;
+    use wordcraft_doc::section::SectionProps;
+
+    let mut doc = Document::new();
+    doc.body.clear();
+    doc.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "Reviewer".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        date_utc: None,
+        move_name: None,
+    });
+    let mut a = Paragraph::with_text("A", CharProps::default());
+    a.section = Some(Box::new(SectionProps {
+        margin_left: 54.0,
+        fmt_change: PropChange::boxed(0, SectionProps { margin_left: 38.0, ..SectionProps::default() }),
+        ..SectionProps::default()
+    }));
+    doc.body.push(para_block(a));
+    doc.body.push(para_block(Paragraph::with_text("Z", CharProps::default())));
+    doc.last_section = SectionProps {
+        margin_left: 72.0,
+        fmt_change: PropChange::boxed(0, SectionProps { margin_left: 42.0, ..SectionProps::default() }),
+        ..SectionProps::default()
+    };
+
+    let (res, marked, _, _) = run_compare_docs(&doc, &doc, json!({}));
+    assert_eq!(res["changes"], 0, "self-comparison reports zero new changes");
+
+    let reopened = roundtrip_docx(&marked);
+    for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+        let mut acc = Session::new(base.clone());
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(acc.doc.sections()[0].1.margin_left, 54.0, "{mode}: accept keeps 54");
+        assert_eq!(acc.doc.last_section.margin_left, 72.0, "{mode}: accept keeps 72");
+
+        let mut rej = Session::new(base);
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(rej.doc.sections()[0].1.margin_left, 38.0, "{mode}: reject restores pending intermediate 38");
+        assert_eq!(rej.doc.last_section.margin_left, 42.0, "{mode}: reject restores pending trailing 42");
+    }
+}
+
+/// #8146 Step 4 (structural pairing without content search): inside the gate, an earlier
+/// unchanged section and a single relocated break keep their exact original part IDs — both when
+/// headers share text with different formatting (plain vs bold) AND when two sections own separate
+/// byte-identical header parts (no coupling: editing the relocated section's header after Accept
+/// does not alter the earlier section's header, and the linked tail stays linked).
+#[test]
+fn compare_gated_structural_pairing_preserves_independent_headers() {
+    use section_compare_harness::{assert_endpoints, roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+
+    let add_hdr = |doc: &mut Document, text: &str, bold: bool| -> u32 {
+        let props = CharProps { bold: bold.then_some(true), ..CharProps::default() };
+        doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text(text, props))])
+    };
+    let hdr_info = |doc: &Document, id: Option<u32>| -> Option<(String, Option<bool>)> {
+        let p = doc.parts.get(&id?)?.blocks.first()?.as_para()?;
+        let bold = p.runs.first().and_then(|r| r.props.bold);
+        Some((p.plain_text(), bold))
+    };
+
+    // Case 1: F^plain · A · B^bold · Z -> F^plain · A^bold · B · Z (same text "Letter", linked tail).
+    // Case 2: F^bold1 · A · B^bold2 · Z -> F^bold1 · A^bold2 · B · Z (byte-identical independent parts).
+    for (label, f_bold) in [("plain vs bold", false), ("byte-identical independent parts", true)] {
+        let mut orig = Document::new();
+        orig.body.clear();
+        let h_f = add_hdr(&mut orig, "Letter", f_bold);
+        let h_b = add_hdr(&mut orig, "Letter", true);
+        let mut f = Paragraph::with_text("F", CharProps::default());
+        f.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_f), ..Default::default() }, ..Default::default() }));
+        let mut b = Paragraph::with_text("B", CharProps::default());
+        b.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_b), ..Default::default() }, ..Default::default() }));
+        orig.body = vec![
+            para_block(f),
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(b),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+
+        let mut rev = Document::new();
+        rev.body.clear();
+        let r_f = add_hdr(&mut rev, "Letter", f_bold);
+        let r_a = add_hdr(&mut rev, "Letter", true);
+        let mut f = Paragraph::with_text("F", CharProps::default());
+        f.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(r_f), ..Default::default() }, ..Default::default() }));
+        let mut a = Paragraph::with_text("A", CharProps::default());
+        a.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(r_a), ..Default::default() }, ..Default::default() }));
+        rev.body = vec![
+            para_block(f),
+            para_block(a),
+            para_block(Paragraph::with_text("B", CharProps::default())),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+
+        let (res, marked, orig_rt, rev_rt) = run_compare_docs(&orig, &rev, json!({}));
+        assert!(!res["notHonoured"].as_array().unwrap().iter().any(|v| v == "sections"), "{label}: gated");
+        assert_endpoints(label, &marked, &rev_rt, &orig_rt);
+
+        let reopened = roundtrip_docx(&marked);
+        for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base.clone());
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            let secs = acc.doc.sections();
+            assert_eq!(secs.len(), 3, "{label} ({mode}) accept: 3 sections");
+            let id_f = secs[0].1.headers.default.expect("F header");
+            let id_a = secs[1].1.headers.default.expect("A header");
+            assert_ne!(id_f, id_a, "{label} ({mode}) accept: F and A keep distinct independent header parts");
+            assert_eq!(hdr_info(&acc.doc, Some(id_f)), Some(("Letter".into(), f_bold.then_some(true))));
+            assert_eq!(hdr_info(&acc.doc, Some(id_a)), Some(("Letter".into(), Some(true))));
+            assert_eq!(secs[2].1.headers.default, None, "{label} ({mode}) accept: tail stays linked");
+
+            // Coupling check: editing A's header part must not alter F's header.
+            if let Some(part) = acc.doc.parts.get_mut(&id_a) {
+                part.blocks = vec![para_block(Paragraph::with_text("Edited", CharProps::default()))];
+            }
+            assert_eq!(hdr_info(&acc.doc, Some(id_f)).map(|(t, _)| t).as_deref(), Some("Letter"), "{label} ({mode}): F stays uncoupled");
+            assert_eq!(hdr_info(&acc.doc, Some(id_a)).map(|(t, _)| t).as_deref(), Some("Edited"), "{label} ({mode}): A reflects edit");
+
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            let secs = rej.doc.sections();
+            assert_eq!(secs.len(), 3, "{label} ({mode}) reject: 3 sections");
+            let id_f = secs[0].1.headers.default.expect("F header");
+            let id_b = secs[1].1.headers.default.expect("B header");
+            assert_ne!(id_f, id_b, "{label} ({mode}) reject: F and B keep distinct independent header parts");
+            assert_eq!(secs[2].1.headers.default, None, "{label} ({mode}) reject: tail stays linked");
+        }
+    }
+}
+
+/// #8146 fix-round 2 (item 2, Surface A — High regression): accepting an ordinary tracked deletion
+/// of an empty paragraph carrying a section break preserves all six header/footer slots (default,
+/// first, even) on the following linked section, both with and without an earlier section, via
+/// both `review.acceptAll` and caret `review.accept`, in-memory and after DOCX round-trip.
+#[test]
+fn ordinary_tracked_section_break_deletion_preserves_inherited_headers_and_footers() {
+    use section_compare_harness::roundtrip_docx;
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+
+    let populate_slots = |doc: &mut Document, prefix: &str| -> (HeaderSet, HeaderSet) {
+        let mut add =
+            |kind: PartKind, tag: &str| doc.add_part(kind, vec![para_block(Paragraph::with_text(&format!("{prefix}-{tag}"), CharProps::default()))]);
+        let headers = HeaderSet {
+            default: Some(add(PartKind::Header, "H-def")),
+            first: Some(add(PartKind::Header, "H-first")),
+            even: Some(add(PartKind::Header, "H-even")),
+        };
+        let footers = HeaderSet {
+            default: Some(add(PartKind::Footer, "F-def")),
+            first: Some(add(PartKind::Footer, "F-first")),
+            even: Some(add(PartKind::Footer, "F-even")),
+        };
+        (headers, footers)
+    };
+    let slot_texts = |doc: &Document, set: HeaderSet| -> [Option<String>; 3] {
+        let get = |id: Option<u32>| id.and_then(|i| doc.parts.get(&i)).and_then(|p| p.blocks.first()?.as_para().map(|p| p.plain_text()));
+        [get(set.default), get(set.first), get(set.even)]
+    };
+
+    for with_earlier in [false, true] {
+        let mut doc = Document::new();
+        doc.body.clear();
+        let earlier_slots = with_earlier.then(|| populate_slots(&mut doc, "Earlier"));
+        let (keep_h, keep_f) = populate_slots(&mut doc, "Keep");
+
+        if let Some((eh, ef)) = earlier_slots {
+            let mut e = Paragraph::with_text("Earlier", CharProps::default());
+            e.section = Some(Box::new(SectionProps { headers: eh, footers: ef, ..Default::default() }));
+            doc.body.push(para_block(e));
+        }
+        let mut carrier = Paragraph::new();
+        carrier.section = Some(Box::new(SectionProps { headers: keep_h, footers: keep_f, ..Default::default() }));
+        doc.body.push(para_block(carrier));
+        doc.body.push(para_block(Paragraph::with_text("Z", CharProps::default())));
+        doc.last_section = SectionProps::default(); // linked to previous
+
+        let del_block = usize::from(with_earlier);
+        let mut s = Session::new(doc);
+        s.run("review.trackChanges", &json!({"on": true})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": del_block, "off": 0}, "focus": {"block": del_block + 1, "off": 0}})).unwrap();
+        s.run("text.delete", &json!({})).unwrap();
+        assert!(s.doc.body[del_block].as_para().unwrap().mark.del.is_some(), "tracked delete marked the empty carrier");
+
+        let reopened = roundtrip_docx(&s.doc);
+        let want_h = [Some("Keep-H-def".into()), Some("Keep-H-first".into()), Some("Keep-H-even".into())];
+        let want_f = [Some("Keep-F-def".into()), Some("Keep-F-first".into()), Some("Keep-F-even".into())];
+        for (mode, base) in [("in-memory", s.doc.clone()), ("docx-roundtrip", reopened)] {
+            for cmd in ["review.acceptAll", "review.accept"] {
+                let mut acc = Session::new(base.clone());
+                if cmd == "review.accept" {
+                    acc.run("caret.set", &json!({"pos": {"block": del_block, "off": 0}})).unwrap();
+                }
+                acc.run(cmd, &json!({})).unwrap();
+                assert_eq!(acc.doc.body.len(), usize::from(with_earlier) + 1, "with_earlier={with_earlier} ({mode}, {cmd}): Z remains");
+                assert_eq!(acc.doc.body.last().unwrap().as_para().unwrap().plain_text(), "Z");
+                assert_eq!(slot_texts(&acc.doc, acc.doc.last_section.headers), want_h, "with_earlier={with_earlier} ({mode}, {cmd}): Z keeps KeepH");
+                assert_eq!(slot_texts(&acc.doc, acc.doc.last_section.footers), want_f, "with_earlier={with_earlier} ({mode}, {cmd}): Z keeps KeepF");
+            }
+
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            assert_eq!(rej.doc.body.len(), usize::from(with_earlier) + 2, "with_earlier={with_earlier} ({mode}): reject restores carrier");
+            assert_eq!(rej.doc.last_section.headers, HeaderSet::default(), "with_earlier={with_earlier} ({mode}): Z stays linked on reject");
+            assert_eq!(rej.doc.last_section.footers, HeaderSet::default(), "with_earlier={with_earlier} ({mode}): Z stays linked on reject");
+        }
+    }
+}
+
+/// An ordinary whole-mark revision removes a trailing empty paragraph when another paragraph remains.
+/// Before or between tables the blank survives and retains its formatting.
+#[test]
+fn ordinary_whole_mark_blanks_are_removed_only_at_container_end_in_these_layouts() {
+    use section_compare_harness::roundtrip_docx;
+    use wordcraft_doc::table::{Cell, Row, Table};
+    use wordcraft_doc::{PartKind, Revision};
+
+    let tbl = || Arc::new(Block::Table(Table { rows: vec![Row { cells: vec![Cell::with_text("c")], ..Default::default() }], ..Default::default() }));
+    let marked_blank = |is_del: bool| -> Arc<Block> {
+        let mut p = Paragraph::new();
+        p.mark.bold = Some(true);
+        if is_del {
+            p.mark.del = Some(0);
+        } else {
+            p.mark.ins = Some(0);
+        }
+        para_block(p)
+    };
+    let make_rev = |is_del: bool| Revision {
+        kind: if is_del { RevisionKind::Delete } else { RevisionKind::Insert },
+        author: "Tester".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        date_utc: None,
+        move_name: None,
+    };
+
+    // Direct `remove_empty_para` guard: removes only when another paragraph follows.
+    {
+        let mut doc = Document::new();
+        doc.body = vec![para_block(Paragraph::with_text("P", CharProps::default())), para_block(Paragraph::new())];
+        let mut s = Session::new(doc);
+        assert!(!crate::cmd::remove_empty_para(&mut s, StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap());
+
+        let mut doc = Document::new();
+        doc.body = vec![para_block(Paragraph::new()), tbl(), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        let mut s = Session::new(doc);
+        assert!(!crate::cmd::remove_empty_para(&mut s, StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap());
+
+        let mut doc = Document::new();
+        doc.body = vec![para_block(Paragraph::new()), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        let mut s = Session::new(doc);
+        assert!(crate::cmd::remove_empty_para(&mut s, StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap());
+        assert_eq!(s.doc.body.len(), 1);
+    }
+
+    // End-of-story, before-table, and between-tables placements across body, header, and table cell.
+    for (is_del, cmd) in [(true, "review.acceptAll"), (false, "review.rejectAll")] {
+        let layouts: Vec<(&str, Vec<Arc<Block>>, usize)> = vec![
+            ("trailing blank", vec![para_block(Paragraph::with_text("P", CharProps::default())), marked_blank(is_del)], 1),
+            ("before table", vec![marked_blank(is_del), tbl(), para_block(Paragraph::with_text("Z", CharProps::default()))], 0),
+            ("between tables", vec![tbl(), marked_blank(is_del), tbl(), para_block(Paragraph::with_text("Z", CharProps::default()))], 1),
+        ];
+        for (name, blocks, blank_idx) in layouts {
+            let remove_trailing = name == "trailing blank";
+            let expected_len = blocks.len() - usize::from(remove_trailing);
+
+            // 1. Body story.
+            let mut body_doc = Document::new();
+            body_doc.revisions.push(make_rev(is_del));
+            body_doc.body = blocks.clone();
+            for (mode, base) in [("in-memory", body_doc.clone()), ("docx-roundtrip", roundtrip_docx(&body_doc))] {
+                let mut s = Session::new(base);
+                s.run(cmd, &json!({})).unwrap();
+                assert_eq!(s.doc.body.len(), expected_len, "body {name} ({mode}, {cmd}): expected block count");
+                if remove_trailing {
+                    let p = s.doc.body[0].as_para().unwrap();
+                    assert_eq!(p.plain_text(), "P", "body {name} ({mode}, {cmd}): preceding paragraph survives");
+                } else {
+                    let bp = s.doc.body[blank_idx].as_para().unwrap();
+                    assert!(bp.is_empty() && bp.mark.bold == Some(true), "body {name} ({mode}, {cmd}): blank keeps bold mark");
+                }
+            }
+
+            // 2. Header story.
+            let mut hdr_doc = Document::new();
+            hdr_doc.revisions.push(make_rev(is_del));
+            let hid = hdr_doc.add_part(PartKind::Header, blocks.clone());
+            hdr_doc.last_section.headers.default = Some(hid);
+            for (mode, base) in [("in-memory", hdr_doc.clone()), ("docx-roundtrip", roundtrip_docx(&hdr_doc))] {
+                let mut s = Session::new(base);
+                s.run(cmd, &json!({})).unwrap();
+                let cur_hid = s.doc.last_section.headers.default.unwrap();
+                let hblocks = &s.doc.parts[&cur_hid].blocks;
+                assert_eq!(hblocks.len(), expected_len, "header {name} ({mode}, {cmd}): expected block count");
+                if remove_trailing {
+                    let p = hblocks[0].as_para().unwrap();
+                    assert_eq!(p.plain_text(), "P", "header {name} ({mode}, {cmd}): preceding paragraph survives");
+                } else {
+                    let bp = hblocks[blank_idx].as_para().unwrap();
+                    assert!(bp.is_empty() && bp.mark.bold == Some(true), "header {name} ({mode}, {cmd}): blank keeps bold mark");
+                }
+            }
+
+            // 3. Table cell.
+            let mut cell_doc = Document::new();
+            cell_doc.revisions.push(make_rev(is_del));
+            cell_doc.body = vec![
+                Arc::new(Block::Table(Table {
+                    rows: vec![Row { cells: vec![Cell { blocks: blocks.clone(), ..Default::default() }], ..Default::default() }],
+                    ..Default::default()
+                })),
+                para_block(Paragraph::with_text("After", CharProps::default())),
+            ];
+            for (mode, base) in [("in-memory", cell_doc.clone()), ("docx-roundtrip", roundtrip_docx(&cell_doc))] {
+                let mut s = Session::new(base);
+                s.run(cmd, &json!({})).unwrap();
+                let Block::Table(t) = &*s.doc.body[0] else { panic!("expected table") };
+                let cblocks = &t.rows[0].cells[0].blocks;
+                assert_eq!(cblocks.len(), expected_len, "cell {name} ({mode}, {cmd}): expected block count");
+                if remove_trailing {
+                    let p = cblocks[0].as_para().unwrap();
+                    assert_eq!(p.plain_text(), "P", "cell {name} ({mode}, {cmd}): preceding paragraph survives");
+                } else {
+                    let bp = cblocks[blank_idx].as_para().unwrap();
+                    assert!(bp.is_empty() && bp.mark.bold == Some(true), "cell {name} ({mode}, {cmd}): blank keeps bold mark");
+                }
+            }
+        }
+    }
+}
+
+/// #8146 fix-round 2 (item 4, Surface C): accepting an ordinary tracked deletion of bold text
+/// in a paragraph with a plain mark preserves bold typing format in a fresh session (matching
+/// direct edit and base `aaaeff2b`).
+#[test]
+fn ordinary_tracked_delete_accept_preserves_typing_format_on_emptied_para() {
+    use section_compare_harness::roundtrip_docx;
+
+    let mut p = Paragraph::with_text("x", CharProps { bold: Some(true), ..CharProps::default() });
+    p.mark = CharProps::default();
+    let mut doc = Document::new();
+    doc.body = vec![para_block(p)];
+    assert_eq!(doc.body[0].as_para().unwrap().mark.bold, None);
+
+    let mut s = Session::new(doc);
+    s.run("review.trackChanges", &json!({"on": true})).unwrap();
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 1}})).unwrap();
+    s.run("text.delete", &json!({})).unwrap();
+
+    let reopened = roundtrip_docx(&s.doc);
+    for (mode, base) in [("in-memory", s.doc.clone()), ("docx-roundtrip", reopened)] {
+        let mut acc = Session::new(base);
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert!(acc.doc.body[0].as_para().unwrap().is_empty(), "{mode}: para emptied");
+
+        // Fresh session clears transient typing state, relying on `para.mark`.
+        let mut fresh = Session::new(acc.doc);
+        fresh.run("text.insert", &json!({"text": "y"})).unwrap();
+        let p = fresh.doc.body[0].as_para().unwrap();
+        assert_eq!(p.plain_text(), "y");
+        assert_eq!(p.runs[0].props.bold, Some(true), "{mode}: newly typed text stays bold like direct delete");
+    }
+}
+
+/// #8146 Step 1 (ordinary-review compatibility after reverting `changes.rs` to base `aaaeff2b`):
+/// rejecting an inserted empty sectioned paragraph transfers its donor headers/footers to the
+/// following section, accepting/rejecting a marked sectioned empty paragraph before a table or at
+/// body end preserves that paragraph and its section, and accepting a same-part deleted donor
+/// materializes the donor onto the following linked section — matching base `aaaeff2b` exactly.
+#[test]
+fn ordinary_review_sectioned_empty_para_behaviors_match_base() {
+    use section_compare_harness::roundtrip_docx;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    use wordcraft_doc::table::{Cell, Row, Table};
+    use wordcraft_doc::{PartKind, Revision};
+
+    let tbl = || Arc::new(Block::Table(Table { rows: vec![Row { cells: vec![Cell::with_text("c")], ..Default::default() }], ..Default::default() }));
+    let slot_texts = |doc: &Document, set: HeaderSet| -> [Option<String>; 3] {
+        let get = |id: Option<u32>| id.and_then(|i| doc.parts.get(&i)).and_then(|p| p.blocks.first()?.as_para().map(|p| p.plain_text()));
+        [get(set.default), get(set.first), get(set.even)]
+    };
+    let populate = |doc: &mut Document, tag: &str| -> (HeaderSet, HeaderSet) {
+        let mut add =
+            |kind: PartKind, s: &str| doc.add_part(kind, vec![para_block(Paragraph::with_text(&format!("{tag}-{s}"), CharProps::default()))]);
+        (
+            HeaderSet {
+                default: Some(add(PartKind::Header, "Hd")),
+                first: Some(add(PartKind::Header, "Hf")),
+                even: Some(add(PartKind::Header, "He")),
+            },
+            HeaderSet {
+                default: Some(add(PartKind::Footer, "Fd")),
+                first: Some(add(PartKind::Footer, "Ff")),
+                even: Some(add(PartKind::Footer, "Fe")),
+            },
+        )
+    };
+
+    // 1. Rejecting an inserted empty sectioned paragraph transfers all 6 slots to Z.
+    {
+        let mut doc = Document::new();
+        doc.body.clear();
+        doc.revisions.push(Revision {
+            kind: RevisionKind::Insert,
+            author: "A".into(),
+            date: "2026-01-01T00:00:00Z".into(),
+            date_utc: None,
+            move_name: None,
+        });
+        let (kh, kf) = populate(&mut doc, "Keep");
+        let mut blank = Paragraph::new();
+        blank.mark.ins = Some(0);
+        blank.section = Some(Box::new(SectionProps { margin_left: 54.0, headers: kh, footers: kf, ..Default::default() }));
+        doc.body = vec![para_block(blank), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        doc.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+
+        for (mode, base) in [("in-memory", doc.clone()), ("docx-roundtrip", roundtrip_docx(&doc))] {
+            let mut s = Session::new(base);
+            s.run("review.rejectAll", &json!({})).unwrap();
+            assert_eq!(s.doc.body.len(), 1, "reject inserted carrier ({mode}): Z remains");
+            assert_eq!(
+                slot_texts(&s.doc, s.doc.last_section.headers),
+                [Some("Keep-Hd".into()), Some("Keep-Hf".into()), Some("Keep-He".into())],
+                "reject inserted carrier ({mode}): Z inherits Keep headers"
+            );
+            assert_eq!(
+                slot_texts(&s.doc, s.doc.last_section.footers),
+                [Some("Keep-Fd".into()), Some("Keep-Ff".into()), Some("Keep-Fe".into())],
+                "reject inserted carrier ({mode}): Z inherits Keep footers"
+            );
+        }
+    }
+
+    // 2. Deleted empty sectioned paragraph before table or at body end survives Accept (base rule).
+    for (name, at_end) in [("before table", false), ("at body end", true)] {
+        let mut doc = Document::new();
+        doc.body.clear();
+        doc.revisions.push(Revision {
+            kind: RevisionKind::Delete,
+            author: "A".into(),
+            date: "2026-01-01T00:00:00Z".into(),
+            date_utc: None,
+            move_name: None,
+        });
+        let (kh, kf) = populate(&mut doc, "Keep");
+        let mut blank = Paragraph::new();
+        blank.mark.del = Some(0);
+        blank.section = Some(Box::new(SectionProps { margin_left: 54.0, headers: kh, footers: kf, ..Default::default() }));
+        doc.body = if at_end {
+            vec![para_block(Paragraph::with_text("P", CharProps::default())), para_block(blank)]
+        } else {
+            vec![para_block(blank), tbl(), para_block(Paragraph::with_text("Z", CharProps::default()))]
+        };
+        doc.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+        let expected_len = doc.body.len();
+        let blank_idx = usize::from(at_end);
+
+        for (mode, base) in [("in-memory", doc.clone()), ("docx-roundtrip", roundtrip_docx(&doc))] {
+            let mut s = Session::new(base);
+            s.run("review.acceptAll", &json!({})).unwrap();
+            assert_eq!(s.doc.body.len(), expected_len, "{name} ({mode}): blank survives like base");
+            let sec = s.doc.body[blank_idx].as_para().unwrap().section.as_deref().expect("section survives");
+            assert_eq!(sec.margin_left, 54.0, "{name} ({mode}): 54pt setup preserved");
+            assert_eq!(slot_texts(&s.doc, sec.headers)[0].as_deref(), Some("Keep-Hd"));
+        }
+    }
+
+    // 3. Same-part donor `E^Keep · ∅^Keep · Z` materializes Keep onto Z on Accept (base rule).
+    {
+        let mut doc = Document::new();
+        doc.body.clear();
+        doc.revisions.push(Revision {
+            kind: RevisionKind::Delete,
+            author: "A".into(),
+            date: "2026-01-01T00:00:00Z".into(),
+            date_utc: None,
+            move_name: None,
+        });
+        let (kh, kf) = populate(&mut doc, "Keep");
+        let mut e = Paragraph::with_text("E", CharProps::default());
+        e.section = Some(Box::new(SectionProps { headers: kh, footers: kf, ..Default::default() }));
+        let mut blank = Paragraph::new();
+        blank.mark.del = Some(0);
+        blank.section = Some(Box::new(SectionProps { headers: kh, footers: kf, ..Default::default() }));
+        doc.body = vec![para_block(e), para_block(blank), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        doc.last_section = SectionProps::default();
+
+        let mut s = Session::new(doc);
+        s.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(s.doc.body.len(), 2);
+        assert!(s.doc.last_section.headers.default.is_some(), "base materializes donor onto Z");
+        assert!(s.doc.last_section.footers.default.is_some(), "base materializes footer donor onto Z");
+    }
+}
+
+/// #8146 gate completion (admission 1 — High): any header/footer removal, addition, content edit,
+/// tail-header removal, or re-homing/aliasing (including selecting an existing shared header part
+/// or merging two byte-identical independent parts into one shared part) falls back to base output
+/// and reports `"sections"` in `notHonoured`, preserving base-exact Accept where base was exact.
+#[test]
+fn compare_gate_rejects_header_footer_assignment_and_content_changes() {
+    use section_compare_harness::{Item::*, build_doc, roundtrip_docx, run_compare_docs, snapshot};
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+
+    let assert_fallback = |label: &str, orig: &Document, rev: &Document| -> (Value, Document, Document, Document) {
+        let (res, marked, orig_rt, rev_rt) = run_compare_docs(orig, rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+        assert_eq!(marked.last_section.margin_left, orig_rt.last_section.margin_left, "{label}: last_section stays untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change like base");
+        (res, marked, orig_rt, rev_rt)
+    };
+
+    // 1a. Genuinely removed header on moved break: A · M^54@H · Z /72 -> A^90 · Z /108.
+    {
+        let orig = build_doc(&[Para("A", None), Para("M", Some((54.0, Some("H")))), Para("Z", None)], (72.0, None));
+        let rev = build_doc(&[Para("A", Some((90.0, None))), Para("Z", None)], (108.0, None));
+        let (_, marked, _, _) = assert_fallback("removed header on moved break", &orig, &rev);
+        let breaks: Vec<usize> = marked.body.iter().enumerate().filter_map(|(i, b)| b.as_para()?.section.as_ref().map(|_| i)).collect();
+        assert_eq!(breaks, vec![0, 1], "removed header falls back to base break layout");
+        let mut acc = Session::new(marked);
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(acc.doc.body[0].as_para().unwrap().section.as_deref().unwrap().headers.default, None, "base Accept does not keep removed H on A");
+    }
+
+    // 1b. Genuinely added header on moved break: A · M^54 · Z /72 -> A^90@H · Z /108.
+    {
+        let orig = build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Z", None)], (72.0, None));
+        let rev = build_doc(&[Para("A", Some((90.0, Some("H")))), Para("Z", None)], (108.0, None));
+        let (_, marked, _, _) = assert_fallback("added header on moved break", &orig, &rev);
+        let breaks: Vec<usize> = marked.body.iter().enumerate().filter_map(|(i, b)| b.as_para()?.section.as_ref().map(|_| i)).collect();
+        assert_eq!(breaks, vec![0, 1], "added header falls back to base break layout");
+    }
+
+    // 1c. Header content change on moved break: A · M^54@old · Z /72 -> A^90@new · Z /108.
+    {
+        let orig = build_doc(&[Para("A", None), Para("M", Some((54.0, Some("old")))), Para("Z", None)], (72.0, None));
+        let rev = build_doc(&[Para("A", Some((90.0, Some("new")))), Para("Z", None)], (108.0, None));
+        let (_, marked, _, _) = assert_fallback("changed header content", &orig, &rev);
+        let breaks: Vec<usize> = marked.body.iter().enumerate().filter_map(|(i, b)| b.as_para()?.section.as_ref().map(|_| i)).collect();
+        assert_eq!(breaks, vec![0, 1], "header content change falls back to base break layout");
+    }
+
+    // 1d. Tail-header removal while moved header stays identical: A · M^54@S · Z /72@Tail -> A^90@S · Z /108.
+    {
+        let orig = build_doc(&[Para("A", None), Para("M", Some((54.0, Some("S")))), Para("Z", None)], (72.0, Some("Tail")));
+        let rev = build_doc(&[Para("A", Some((90.0, Some("S")))), Para("Z", None)], (108.0, None));
+        let (_, marked, _, _) = assert_fallback("tail header removal", &orig, &rev);
+        let breaks: Vec<usize> = marked.body.iter().enumerate().filter_map(|(i, b)| b.as_para()?.section.as_ref().map(|_| i)).collect();
+        assert_eq!(breaks, vec![0, 1], "tail header removal falls back to base break layout");
+    }
+
+    // 1e. Matched-paragraph header removal: A · B^54@H · Z /72 -> A^54 · B · Z /72.
+    // Base Accept reproduces revised exactly (A has 54pt break with no explicit header).
+    {
+        let orig = build_doc(&[Para("A", None), Para("B", Some((54.0, Some("H")))), Para("Z", None)], (72.0, None));
+        let rev = build_doc(&[Para("A", Some((54.0, None))), Para("B", None), Para("Z", None)], (72.0, None));
+        let (res, marked, _, rev_rt) = assert_fallback("matched-para header removal", &orig, &rev);
+        assert_eq!(res["changes"], 0, "matched-para removal falls back to base zero-change diff");
+        let reopened = roundtrip_docx(&marked);
+        for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base);
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            assert_eq!(snapshot(&acc.doc), snapshot(&rev_rt), "matched-para removal ({mode}): base-exact Accept preserved");
+        }
+    }
+
+    // Helper building a header paragraph "Letter" with optional bold second character ("e").
+    let add_letter_hdr = |doc: &mut Document, bold_e: bool| -> u32 {
+        let mut p = Paragraph::with_text("Letter", CharProps::default());
+        if bold_e {
+            p.format(1, 2, &|c| c.bold = Some(true)).unwrap();
+        }
+        doc.add_part(PartKind::Header, vec![para_block(p)])
+    };
+
+    // 1f & 1g. Selecting F's existing shared header for moved break A:
+    // - Case 1f (reuse-bold): F^54@bold · A · B^54@plain · Z /72 -> F^54@bold · A^54@(shared F) · B · Z /72.
+    // - Case 1g (byte-identical independent parts becoming shared):
+    //   F^54@bold1 · A · B^54@bold2 · Z /72 -> F^54@bold1 · A^54@(shared F) · B · Z /72.
+    for (label, b_bold) in [("existing shared bold over plain", false), ("byte-identical independent parts becoming shared", true)] {
+        let mut orig = Document::new();
+        orig.body.clear();
+        let h_f = add_letter_hdr(&mut orig, true);
+        let h_b = add_letter_hdr(&mut orig, b_bold);
+        let mut f = Paragraph::with_text("F", CharProps::default());
+        f.section =
+            Some(Box::new(SectionProps { margin_left: 54.0, headers: HeaderSet { default: Some(h_f), ..Default::default() }, ..Default::default() }));
+        let mut b = Paragraph::with_text("B", CharProps::default());
+        b.section =
+            Some(Box::new(SectionProps { margin_left: 54.0, headers: HeaderSet { default: Some(h_b), ..Default::default() }, ..Default::default() }));
+        orig.body = vec![
+            para_block(f),
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(b),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+
+        let mut rev = Document::new();
+        rev.body.clear();
+        let r_f = add_letter_hdr(&mut rev, true);
+        let mut f = Paragraph::with_text("F", CharProps::default());
+        f.section =
+            Some(Box::new(SectionProps { margin_left: 54.0, headers: HeaderSet { default: Some(r_f), ..Default::default() }, ..Default::default() }));
+        let mut a = Paragraph::with_text("A", CharProps::default());
+        a.section =
+            Some(Box::new(SectionProps { margin_left: 54.0, headers: HeaderSet { default: Some(r_f), ..Default::default() }, ..Default::default() }));
+        rev.body = vec![
+            para_block(f),
+            para_block(a),
+            para_block(Paragraph::with_text("B", CharProps::default())),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+
+        let (_, marked, _, rev_rt) = assert_fallback(label, &orig, &rev);
+        let reopened = roundtrip_docx(&marked);
+        for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base);
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            assert_eq!(snapshot(&acc.doc), snapshot(&rev_rt), "{label} ({mode}): base-exact Accept preserved");
+            let secs = acc.doc.sections();
+            let id_f = secs[0].1.headers.default.expect("F header");
+            let id_a = secs[1].1.headers.default.expect("A header");
+            assert_eq!(id_f, id_a, "{label} ({mode}): Accept preserves shared alias to F's part");
+            let a_para = acc.doc.parts[&id_a].blocks[0].as_para().unwrap();
+            assert_eq!(a_para.props_of_char(1).bold, Some(true), "{label} ({mode}): A displays bold 'e' from shared part");
+            assert_eq!(secs[2].1.headers.default, None, "{label} ({mode}): tail stays linked");
+        }
+    }
+
+    // 1h. Shared part split into two independent parts on relocation falls back.
+    {
+        let mut orig = Document::new();
+        orig.body.clear();
+        let h_shared = add_letter_hdr(&mut orig, true);
+        let mut f = Paragraph::with_text("F", CharProps::default());
+        f.section = Some(Box::new(SectionProps {
+            margin_left: 54.0,
+            headers: HeaderSet { default: Some(h_shared), ..Default::default() },
+            ..Default::default()
+        }));
+        let mut b = Paragraph::with_text("B", CharProps::default());
+        b.section = Some(Box::new(SectionProps {
+            margin_left: 54.0,
+            headers: HeaderSet { default: Some(h_shared), ..Default::default() },
+            ..Default::default()
+        }));
+        orig.body = vec![
+            para_block(f),
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(b),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+
+        let mut rev = Document::new();
+        rev.body.clear();
+        let r_f = add_letter_hdr(&mut rev, true);
+        let r_a = add_letter_hdr(&mut rev, true);
+        let mut f = Paragraph::with_text("F", CharProps::default());
+        f.section =
+            Some(Box::new(SectionProps { margin_left: 54.0, headers: HeaderSet { default: Some(r_f), ..Default::default() }, ..Default::default() }));
+        let mut a = Paragraph::with_text("A", CharProps::default());
+        a.section =
+            Some(Box::new(SectionProps { margin_left: 90.0, headers: HeaderSet { default: Some(r_a), ..Default::default() }, ..Default::default() }));
+        rev.body = vec![
+            para_block(f),
+            para_block(a),
+            para_block(Paragraph::with_text("B", CharProps::default())),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+
+        assert_fallback("shared header split into independent copies", &orig, &rev);
+    }
+}
+
+/// #8146 gate completion (admission 2 — Medium): the non-text section-part scan is document-wide;
+/// a picture (or other non-text content) in an unrelated section's header or footer falls back to
+/// base output and flags `"sections"` in `notHonoured` even when the moved section explicitly owns
+/// a text-only header.
+#[test]
+fn compare_gate_rejects_unrelated_section_non_text_part() {
+    use section_compare_harness::run_compare_docs;
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::para::InlineObject;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+
+    let png_1x1: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF,
+        0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let add_pic_part = |doc: &mut Document, kind: PartKind| -> u32 {
+        doc.media.insert("red.png".into(), Arc::new(png_1x1.clone()));
+        let mut p = Paragraph::with_text("Logo", CharProps::default());
+        p.insert_object(
+            p.len(),
+            InlineObject::Image {
+                media: "red.png".into(),
+                w: 24.0,
+                h: 24.0,
+                alt: String::new(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        doc.add_part(kind, vec![para_block(p)])
+    };
+
+    // Unrelated earlier section F owns a picture header (and then a picture footer), while the
+    // moved section explicitly owns text-only header "S" so neither inherits F's picture.
+    for (label, in_footer) in [("picture in unrelated earlier header", false), ("picture in unrelated earlier footer", true)] {
+        let build_side = |moved_to_a: bool| -> Document {
+            let mut doc = Document::new();
+            doc.body.clear();
+            let pic_id = add_pic_part(&mut doc, if in_footer { PartKind::Footer } else { PartKind::Header });
+            let s_id = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("S", CharProps::default()))]);
+            let mut f_sec = SectionProps { margin_left: 40.0, ..Default::default() };
+            if in_footer {
+                f_sec.footers.default = Some(pic_id);
+            } else {
+                f_sec.headers.default = Some(pic_id);
+            }
+            let mut f = Paragraph::with_text("F", CharProps::default());
+            f.section = Some(Box::new(f_sec));
+
+            let moved_sec = SectionProps {
+                margin_left: if moved_to_a { 90.0 } else { 54.0 },
+                headers: HeaderSet { default: Some(s_id), ..Default::default() },
+                ..Default::default()
+            };
+            if moved_to_a {
+                let mut a = Paragraph::with_text("A", CharProps::default());
+                a.section = Some(Box::new(moved_sec));
+                doc.body = vec![para_block(f), para_block(a), para_block(Paragraph::with_text("Z", CharProps::default()))];
+                doc.last_section = SectionProps { margin_left: 108.0, ..Default::default() };
+            } else {
+                let mut m = Paragraph::with_text("M", CharProps::default());
+                m.section = Some(Box::new(moved_sec));
+                doc.body = vec![
+                    para_block(f),
+                    para_block(Paragraph::with_text("A", CharProps::default())),
+                    para_block(m),
+                    para_block(Paragraph::with_text("Z", CharProps::default())),
+                ];
+                doc.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+            }
+            doc
+        };
+
+        let orig = build_side(false);
+        let rev = build_side(true);
+        let (res, marked, orig_rt, _) = run_compare_docs(&orig, &rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured");
+        assert_eq!(res["changes"], 1, "{label}: matches base single-change count (no section rewrite)");
+        assert_eq!(marked.last_section.margin_left, orig_rt.last_section.margin_left, "{label}: last_section untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change");
+        let breaks: Vec<usize> = marked.body.iter().enumerate().filter_map(|(i, b)| b.as_para()?.section.as_ref().map(|_| i)).collect();
+        assert_eq!(breaks, vec![0, 1, 2], "{label}: matches base break positions");
+    }
+}
+
+/// #8146 gate completion (admission 3 — Medium, finding 8 in-gate): an empty carrier with
+/// non-default paragraph-mark formatting on either endpoint (or an empty non-join carrier paired
+/// with non-default run formatting whose deletion would overwrite its mark) falls back to base
+/// output and reports `"sections"` in `notHonoured`.
+#[test]
+fn compare_gate_rejects_styled_empty_carrier() {
+    use section_compare_harness::run_compare_docs;
+    use wordcraft_doc::props::{Align, ParaProps};
+    use wordcraft_doc::section::SectionProps;
+
+    let assert_fallback = |label: &str, orig: &Document, rev: &Document| {
+        let (res, marked, orig_rt, _) = run_compare_docs(orig, rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+        assert_eq!(marked.last_section.margin_left, orig_rt.last_section.margin_left, "{label}: last_section untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change");
+    };
+
+    // 3a. Empty-to-text relocation and reverse with centered paragraph and bold mark on both sides
+    // (plain visible "A" run).
+    {
+        let mut orig = Document::new();
+        let mut empty = Paragraph::new();
+        empty.props = ParaProps { align: Some(Align::Center), ..Default::default() };
+        empty.mark = CharProps { bold: Some(true), ..Default::default() };
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.section = Some(Box::new(SectionProps { margin_left: 54.0, ..Default::default() }));
+        orig.body = vec![para_block(empty), para_block(m), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+
+        let mut rev = Document::new();
+        let mut a = Paragraph::with_text("A", CharProps::default());
+        a.props = ParaProps { align: Some(Align::Center), ..Default::default() };
+        a.mark = CharProps { bold: Some(true), ..Default::default() };
+        a.section = Some(Box::new(SectionProps { margin_left: 90.0, ..Default::default() }));
+        rev.body = vec![para_block(a), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = SectionProps { margin_left: 108.0, ..Default::default() };
+
+        assert_fallback("styled empty-to-text relocation (forward)", &orig, &rev);
+        assert_fallback("styled empty-to-text relocation (reverse)", &rev, &orig);
+    }
+
+    // 3b. Styled empty `hi` carrier: A · ∅^54(bold mark) · Z /72 -> A^90 · Z /108 and reverse.
+    {
+        let mut orig = Document::new();
+        let mut empty_hi = Paragraph::new();
+        empty_hi.mark = CharProps { bold: Some(true), ..Default::default() };
+        empty_hi.section = Some(Box::new(SectionProps { margin_left: 54.0, ..Default::default() }));
+        orig.body = vec![
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(empty_hi),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+        orig.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+
+        let mut rev = Document::new();
+        let mut a = Paragraph::with_text("A", CharProps::default());
+        a.section = Some(Box::new(SectionProps { margin_left: 90.0, ..Default::default() }));
+        rev.body = vec![para_block(a), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = SectionProps { margin_left: 108.0, ..Default::default() };
+
+        assert_fallback("styled empty hi carrier (forward)", &orig, &rev);
+        assert_fallback("styled empty hi carrier (reverse)", &rev, &orig);
+    }
+
+    // 3c. Empty `lo` carrier with default mark paired with bold visible run (whose deletion on
+    // Reject/Accept would overwrite the default mark with bold).
+    {
+        let mut orig = Document::new();
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.section = Some(Box::new(SectionProps { margin_left: 54.0, ..Default::default() }));
+        orig.body = vec![para_block(Paragraph::new()), para_block(m), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+
+        let mut rev = Document::new();
+        let mut a = Paragraph::with_text("A", CharProps { bold: Some(true), ..Default::default() });
+        a.mark = CharProps::default();
+        a.section = Some(Box::new(SectionProps { margin_left: 90.0, ..Default::default() }));
+        rev.body = vec![para_block(a), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = SectionProps { margin_left: 108.0, ..Default::default() };
+
+        assert_fallback("default-mark empty carrier paired with bold run (forward)", &orig, &rev);
+        assert_fallback("default-mark empty carrier paired with bold run (reverse)", &rev, &orig);
+    }
+}
+
+/// #8146 gate completion (admission 4 — Medium, finding 2 in-gate): any involvement of the
+/// terminal paragraph in the comparison's changes (deleted terminal paragraph, inserted terminal
+/// paragraph, edited terminal paragraph, or relocation reaching the terminal paragraph) falls back
+/// to base output and reports `"sections"` in `notHonoured`.
+#[test]
+fn compare_gate_rejects_terminal_paragraph_involvement() {
+    use section_compare_harness::{Item::*, build_doc, run_compare_docs};
+
+    let cases: Vec<(&str, Document, Document)> = vec![
+        (
+            "deleted terminal paragraph",
+            build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Z", None), Para("Last", None)], (72.0, None)),
+            build_doc(&[Para("A", Some((90.0, None))), Para("Z", None)], (108.0, None)),
+        ),
+        (
+            "inserted terminal paragraph",
+            build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Z", None)], (72.0, None)),
+            build_doc(&[Para("A", Some((90.0, None))), Para("Z", None), Para("Last", None)], (108.0, None)),
+        ),
+        (
+            "edited terminal paragraph",
+            build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Mid", None), Para("Z", None)], (72.0, None)),
+            build_doc(&[Para("A", Some((90.0, None))), Para("Mid", None), Para("Last", None)], (108.0, None)),
+        ),
+        (
+            "relocation reaching terminal paragraph (non-split)",
+            build_doc(&[Para("A", None), Para("M", Some((54.0, None)))], (72.0, None)),
+            build_doc(&[Para("A", Some((90.0, None)))], (108.0, None)),
+        ),
+    ];
+
+    for (label, orig, rev) in cases {
+        let (res, marked, orig_rt, _) = run_compare_docs(&orig, &rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+        assert_eq!(marked.last_section.margin_left, orig_rt.last_section.margin_left, "{label}: last_section untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change");
+        let breaks: Vec<usize> = marked.body.iter().enumerate().filter_map(|(i, b)| b.as_para()?.section.as_ref().map(|_| i)).collect();
+        assert_eq!(breaks, vec![0, 1], "{label}: matches base break positions");
+    }
+}
+
+/// #8146 gate completion (just-inside neighbours): removing each disqualifying element leaves the
+/// relocation admitted (no `"sections"` in `notHonoured`) with exact Accept All and Reject All
+/// endpoints both in-memory and after DOCX round-trip.
+#[test]
+fn compare_gate_admits_just_inside_neighbours_exact() {
+    use section_compare_harness::{Item::*, assert_endpoints, build_doc, roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::props::{Align, ParaProps};
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+
+    let assert_admitted = |label: &str, orig: &Document, rev: &Document| -> (Document, Document, Document) {
+        let (res, marked, orig_rt, rev_rt) = run_compare_docs(orig, rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(!nh.iter().any(|v| v == "sections"), "{label}: just-inside neighbour must be admitted without `sections` flag (got {nh:?})");
+        assert_endpoints(label, &marked, &rev_rt, &orig_rt);
+        (marked, orig_rt, rev_rt)
+    };
+
+    // 1 & 2 neighbour: relocation with an unrelated earlier section whose header is text-only and
+    // unchanged on both sides (both directions).
+    {
+        let orig = build_doc(
+            &[Para("F", Some((40.0, Some("Unrelated")))), Para("A", None), Para("M", Some((54.0, Some("S")))), Para("Z", None)],
+            (72.0, None),
+        );
+        let rev = build_doc(&[Para("F", Some((40.0, Some("Unrelated")))), Para("A", Some((90.0, Some("S")))), Para("Z", None)], (108.0, None));
+        assert_admitted("unrelated text-only unchanged header (forward)", &orig, &rev);
+        assert_admitted("unrelated text-only unchanged header (reverse)", &rev, &orig);
+    }
+
+    // 1 neighbour (shared header staying shared): F and moved break both share the same text-only
+    // part on both sides, preserving sharing across Accept and Reject.
+    {
+        let build_shared = |moved_to_a: bool| -> Document {
+            let mut doc = Document::new();
+            doc.body.clear();
+            let shared_id = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Shared", CharProps::default()))]);
+            let mut f = Paragraph::with_text("F", CharProps::default());
+            f.section = Some(Box::new(SectionProps {
+                margin_left: 54.0,
+                headers: HeaderSet { default: Some(shared_id), ..Default::default() },
+                ..Default::default()
+            }));
+            let moved_sec = SectionProps {
+                margin_left: if moved_to_a { 90.0 } else { 54.0 },
+                headers: HeaderSet { default: Some(shared_id), ..Default::default() },
+                ..Default::default()
+            };
+            if moved_to_a {
+                let mut a = Paragraph::with_text("A", CharProps::default());
+                a.section = Some(Box::new(moved_sec));
+                doc.body = vec![
+                    para_block(f),
+                    para_block(a),
+                    para_block(Paragraph::with_text("B", CharProps::default())),
+                    para_block(Paragraph::with_text("Z", CharProps::default())),
+                ];
+                doc.last_section = SectionProps { margin_left: 108.0, ..Default::default() };
+            } else {
+                let mut b = Paragraph::with_text("B", CharProps::default());
+                b.section = Some(Box::new(moved_sec));
+                doc.body = vec![
+                    para_block(f),
+                    para_block(Paragraph::with_text("A", CharProps::default())),
+                    para_block(b),
+                    para_block(Paragraph::with_text("Z", CharProps::default())),
+                ];
+                doc.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+            }
+            doc
+        };
+        let (marked, _, _) = assert_admitted("shared header staying shared", &build_shared(false), &build_shared(true));
+        for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+            let mut acc = Session::new(base.clone());
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            assert_eq!(acc.doc.sections()[0].1.headers.default, acc.doc.sections()[1].1.headers.default, "shared stays shared on Accept ({mode})");
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            assert_eq!(rej.doc.sections()[0].1.headers.default, rej.doc.sections()[1].1.headers.default, "shared stays shared on Reject ({mode})");
+        }
+    }
+
+    // 3 neighbour: empty non-join carrier with default mark and plain run on opposite side (both
+    // directions), preserving paragraph centering and default mark on both endpoints.
+    {
+        let mut orig = Document::new();
+        let mut empty = Paragraph::new();
+        empty.props = ParaProps { align: Some(Align::Center), ..Default::default() };
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.props = ParaProps { align: Some(Align::Center), ..Default::default() };
+        m.section = Some(Box::new(SectionProps { margin_left: 54.0, ..Default::default() }));
+        orig.body = vec![para_block(empty), para_block(m), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+
+        let mut rev = Document::new();
+        let mut a = Paragraph::with_text("A", CharProps::default());
+        a.props = ParaProps { align: Some(Align::Center), ..Default::default() };
+        a.section = Some(Box::new(SectionProps { margin_left: 90.0, ..Default::default() }));
+        rev.body = vec![para_block(a), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = SectionProps { margin_left: 108.0, ..Default::default() };
+
+        for (label, lhs, rhs, expect_empty_on_accept) in
+            [("default-mark empty-to-text (forward)", &orig, &rev, false), ("default-mark empty-to-text (reverse)", &rev, &orig, true)]
+        {
+            let (marked, _, _) = assert_admitted(label, lhs, rhs);
+            for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+                let mut s = Session::new(base);
+                s.run(if expect_empty_on_accept { "review.acceptAll" } else { "review.rejectAll" }, &json!({})).unwrap();
+                let p0 = s.doc.body[0].as_para().unwrap();
+                assert!(p0.is_empty(), "{label} ({mode}): empty carrier restored");
+                assert_eq!(p0.props.align, Some(Align::Center), "{label} ({mode}): centering preserved");
+                assert!(p0.mark.is_empty(), "{label} ({mode}): default mark preserved");
+            }
+        }
+    }
+
+    // 4 neighbour: unchanged terminal paragraph (with extra unchanged Last, or with a non-terminal
+    // deleted/inserted paragraph before unchanged terminal Z).
+    assert_admitted(
+        "unchanged terminal Last present on both sides",
+        &build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Z", None), Para("Last", None)], (72.0, None)),
+        &build_doc(&[Para("A", Some((90.0, None))), Para("Z", None), Para("Last", None)], (108.0, None)),
+    );
+    assert_admitted(
+        "non-terminal deleted paragraph before unchanged terminal Z",
+        &build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Extra", None), Para("Z", None)], (72.0, None)),
+        &build_doc(&[Para("A", Some((90.0, None))), Para("Z", None)], (108.0, None)),
+    );
+    assert_admitted(
+        "non-terminal inserted paragraph before unchanged terminal Z",
+        &build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Z", None)], (72.0, None)),
+        &build_doc(&[Para("A", Some((90.0, None))), Para("Extra", None), Para("Z", None)], (108.0, None)),
+    );
+}
+
+/// #8146 gate predicate correction (Fix 1 — High): the terminal-paragraph equality check compares
+/// the terminal paragraph's section header/footer slots modulo the document-local part-ID bijection
+/// already established by predicate 1, while still checking text, formatting, section setup, and
+/// revision state. Reordering `w:headerReference` elements in DOCX XML permutes local part IDs on
+/// import without changing header identity or sharing, and must remain admitted and exact in both
+/// directions (in-memory and reopened), along with both single-variable controls.
+#[test]
+fn compare_gate_terminal_para_respects_section_part_id_bijection() {
+    use section_compare_harness::{assert_endpoints, roundtrip_docx};
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::section::{HeaderSet, SectionProps, SectionStart};
+
+    let swap_first_two_header_refs = |docx_bytes: &[u8]| -> Vec<u8> {
+        let mut zip = craft_zip::Archive::open(docx_bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+        let names: Vec<String> = zip.names().map(|n| n.into_owned()).collect();
+        let mut out = craft_zip::Writer::new();
+        let mut swapped = false;
+        for name in names {
+            let mut buf = zip.read(&name, 16 << 20).unwrap().unwrap();
+            if name == "word/document.xml" {
+                let xml = String::from_utf8(buf).unwrap();
+                let first_start = xml.find("<w:headerReference ").expect("first headerReference");
+                let first_end = xml[first_start..].find("/>").expect("first headerReference end") + first_start + 2;
+                let second_start = first_end;
+                assert!(xml[second_start..].starts_with("<w:headerReference "), "expected adjacent second headerReference in {xml}");
+                let second_end = xml[second_start..].find("/>").expect("second headerReference end") + second_start + 2;
+                let mut reordered = String::with_capacity(xml.len());
+                reordered.push_str(&xml[..first_start]);
+                reordered.push_str(&xml[second_start..second_end]);
+                reordered.push_str(&xml[first_start..first_end]);
+                reordered.push_str(&xml[second_end..]);
+                assert_ne!(reordered, xml, "swapping headerReference elements must change document.xml");
+                buf = reordered.into_bytes();
+                swapped = true;
+            }
+            out.add(&name, &buf, craft_zip::Compression::Deflated).unwrap();
+        }
+        assert!(swapped, "word/document.xml must be present");
+        out.finish().unwrap()
+    };
+
+    let build_side = |moved_to_a: bool, z_margin: Option<f32>| -> Vec<u8> {
+        let mut doc = Document::new();
+        doc.body.clear();
+        let mut bold_hdr = Paragraph::with_text("Letter", CharProps::default());
+        bold_hdr.format(1, 2, &|c| c.bold = Some(true)).unwrap();
+        let h_bold = doc.add_part(PartKind::Header, vec![para_block(bold_hdr)]);
+        let mut italic_hdr = Paragraph::with_text("Letter", CharProps::default());
+        italic_hdr.format(1, 2, &|c| c.italic = Some(true)).unwrap();
+        let h_italic = doc.add_part(PartKind::Header, vec![para_block(italic_hdr)]);
+
+        let moved_sec = SectionProps {
+            margin_left: if moved_to_a { 90.0 } else { 54.0 },
+            start: if moved_to_a { SectionStart::Continuous } else { SectionStart::NextPage },
+            gutter: if moved_to_a { 12.0 } else { 0.0 },
+            headers: HeaderSet { default: Some(h_bold), first: Some(h_italic), even: None },
+            ..Default::default()
+        };
+        let mut z = Paragraph::with_text("Z", CharProps::default());
+        if let Some(zm) = z_margin {
+            z.section = Some(Box::new(SectionProps {
+                margin_left: zm,
+                headers: HeaderSet { default: Some(h_italic), ..Default::default() },
+                ..Default::default()
+            }));
+        }
+        if moved_to_a {
+            let mut a = Paragraph::with_text("A", CharProps::default());
+            a.section = Some(Box::new(moved_sec));
+            doc.body = vec![para_block(a), para_block(Paragraph::with_text("B", CharProps::default())), para_block(z)];
+            doc.last_section = SectionProps { margin_left: 108.0, start: SectionStart::Continuous, gutter: 12.0, ..Default::default() };
+        } else {
+            let mut b = Paragraph::with_text("B", CharProps::default());
+            b.section = Some(Box::new(moved_sec));
+            doc.body = vec![para_block(Paragraph::with_text("A", CharProps::default())), para_block(b), para_block(z)];
+            doc.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+        }
+        crate::io::save_bytes("t.docx", &doc).unwrap()
+    };
+
+    let compare_raw = |tag: &str, lhs_bytes: &[u8], rhs_bytes: &[u8]| -> (Value, Document, Document, Document) {
+        let lhs_doc = crate::io::open_bytes("lhs.docx", lhs_bytes).unwrap();
+        let rhs_doc = crate::io::open_bytes("rhs.docx", rhs_bytes).unwrap();
+        let rhs_path = std::env::temp_dir().join(format!("wc-8146-perm-{tag}-{}.docx", std::process::id()));
+        std::fs::write(&rhs_path, rhs_bytes).unwrap();
+        let mut s = Session::new(lhs_doc.clone());
+        let res = s.run("review.compare", &json!({"path": rhs_path.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_file(&rhs_path);
+        (res, s.doc, lhs_doc, rhs_doc)
+    };
+
+    let assert_header_shapes = |label: &str, doc: &Document, has_z_section: bool| {
+        let secs = doc.sections();
+        let expected_secs = if has_z_section { 3 } else { 2 };
+        assert_eq!(secs.len(), expected_secs, "{label}: section count");
+        let moved_def = secs[0].1.headers.default.expect("moved default header");
+        let moved_first = secs[0].1.headers.first.expect("moved first header");
+        assert_ne!(moved_def, moved_first, "{label}: moved default and first are distinct parts");
+        let def_p = doc.parts[&moved_def].blocks[0].as_para().unwrap();
+        assert_eq!(def_p.props_of_char(1).bold, Some(true), "{label}: moved default header has bold 'e'");
+        assert_ne!(def_p.props_of_char(1).italic, Some(true), "{label}: moved default header is not italic");
+        let first_p = doc.parts[&moved_first].blocks[0].as_para().unwrap();
+        assert_eq!(first_p.props_of_char(1).italic, Some(true), "{label}: moved first header has italic 'e'");
+        assert_ne!(first_p.props_of_char(1).bold, Some(true), "{label}: moved first header is not bold");
+        if has_z_section {
+            let z_def = secs[1].1.headers.default.expect("Z default header");
+            assert_eq!(z_def, moved_first, "{label}: Z shares the italic header part with moved first");
+            assert_eq!(secs[2].1.headers.default, None, "{label}: trailing section stays linked");
+        } else {
+            assert_eq!(secs[1].1.headers.default, None, "{label}: trailing section stays linked");
+        }
+    };
+
+    // 1. Reproducer: permuted w:headerReference order with stationary Z^54 sharing the italic part.
+    let orig_z = build_side(false, Some(54.0));
+    let rev_z_same_order = build_side(true, Some(54.0));
+    let rev_z_permuted = swap_first_two_header_refs(&rev_z_same_order);
+
+    // Confirm import actually permutes the document-local IDs (default, first) and Z's default ID.
+    let orig_z_doc = crate::io::open_bytes("orig.docx", &orig_z).unwrap();
+    let rev_z_perm_doc = crate::io::open_bytes("rev.docx", &rev_z_permuted).unwrap();
+    let o_secs = orig_z_doc.sections();
+    let r_secs = rev_z_perm_doc.sections();
+    assert_eq!(o_secs[0].1.headers.default, r_secs[0].1.headers.first, "DOCX import must permute moved default/first IDs");
+    assert_eq!(o_secs[0].1.headers.first, r_secs[0].1.headers.default, "DOCX import must permute moved first/default IDs");
+    assert_ne!(o_secs[1].1.headers.default, r_secs[1].1.headers.default, "Z default header must have permuted local IDs");
+
+    for (label, tag, lhs, rhs, has_z) in [
+        ("permuted Z^54 forward", "perm-z-fwd", &orig_z, &rev_z_permuted, true),
+        ("permuted Z^54 reverse", "perm-z-rev", &rev_z_permuted, &orig_z, true),
+        // Control 1: same XML order on both sides.
+        ("same-order Z^54 forward", "same-z-fwd", &orig_z, &rev_z_same_order, true),
+        ("same-order Z^54 reverse", "same-z-rev", &rev_z_same_order, &orig_z, true),
+    ] {
+        let (res, marked, lhs_doc, rhs_doc) = compare_raw(tag, lhs, rhs);
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(!nh.iter().any(|v| v == "sections"), "{label}: must be admitted without `sections` flag (got {nh:?})");
+        assert_endpoints(label, &marked, &rhs_doc, &lhs_doc);
+        let reopened = roundtrip_docx(&marked);
+        for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base.clone());
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            assert_header_shapes(&format!("{label} ({mode}) accept"), &acc.doc, has_z);
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            assert_header_shapes(&format!("{label} ({mode}) reject"), &rej.doc, has_z);
+        }
+    }
+
+    // Control 2: permuted IDs with Z's stationary section break removed (both directions).
+    let orig_plain_z = build_side(false, None);
+    let rev_plain_z_permuted = swap_first_two_header_refs(&build_side(true, None));
+    for (label, tag, lhs, rhs) in [
+        ("permuted plain-Z forward", "perm-noz-fwd", &orig_plain_z, &rev_plain_z_permuted),
+        ("permuted plain-Z reverse", "perm-noz-rev", &rev_plain_z_permuted, &orig_plain_z),
+    ] {
+        let (res, marked, lhs_doc, rhs_doc) = compare_raw(tag, lhs, rhs);
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(!nh.iter().any(|v| v == "sections"), "{label}: must be admitted without `sections` flag (got {nh:?})");
+        assert_endpoints(label, &marked, &rhs_doc, &lhs_doc);
+        let reopened = roundtrip_docx(&marked);
+        for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base.clone());
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            assert_header_shapes(&format!("{label} ({mode}) accept"), &acc.doc, false);
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            assert_header_shapes(&format!("{label} ({mode}) reject"), &rej.doc, false);
+        }
+    }
+
+    // Negative control: changing Z's stationary page setup (54pt -> 60pt) must still fall back.
+    let rev_z_changed_setup = swap_first_two_header_refs(&build_side(true, Some(60.0)));
+    let (res, marked, orig_doc, _) = compare_raw("perm-z-setup", &orig_z, &rev_z_changed_setup);
+    let nh = res["notHonoured"].as_array().expect("notHonoured array");
+    assert!(nh.iter().any(|v| v == "sections"), "changed terminal section setup must still flag `sections` (got {nh:?})");
+    assert_eq!(marked.last_section.margin_left, orig_doc.last_section.margin_left, "fallback leaves last_section untouched");
+    assert!(marked.last_section.fmt_change.is_none(), "fallback adds no last_section fmt_change");
+}
+
+/// #8146 gate predicate correction (Fix 2 — Medium): an empty↔text transition at the relocation
+/// carrier must fall back at word level when the non-empty side contains a mixed-formatting token
+/// (whose mid-token formatting `word_diff` would drop), while keeping character-level comparison
+/// on the same files, separate-token mixed formatting (space before the bold run), and uniform
+/// tokens admitted and exact in both directions.
+#[test]
+fn compare_gate_empty_to_text_rejects_mixed_formatting_tokens() {
+    use section_compare_harness::{assert_endpoints, roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::props::{Align, ParaProps};
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+
+    let build_empty_side = || -> Document {
+        let mut orig = Document::new();
+        let mut empty = Paragraph::new();
+        empty.props = ParaProps { align: Some(Align::Center), ..Default::default() };
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.props = ParaProps { align: Some(Align::Center), ..Default::default() };
+        m.section = Some(Box::new(SectionProps { margin_left: 54.0, ..Default::default() }));
+        orig.body = vec![para_block(empty), para_block(m), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+        orig
+    };
+
+    let build_text_side = |text: &str, bold_range: Option<(usize, usize)>| -> Document {
+        let mut rev = Document::new();
+        let mut p = Paragraph::with_text(text, CharProps::default());
+        if let Some((a, b)) = bold_range {
+            p.format(a, b, &|c| c.bold = Some(true)).unwrap();
+        }
+        p.mark = CharProps::default();
+        p.props = ParaProps { align: Some(Align::Center), ..Default::default() };
+        p.section = Some(Box::new(SectionProps { margin_left: 90.0, start: SectionStart::Continuous, gutter: 12.0, ..Default::default() }));
+        rev.body = vec![para_block(p), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = SectionProps { margin_left: 108.0, start: SectionStart::Continuous, gutter: 12.0, ..Default::default() };
+        rev
+    };
+
+    let assert_fallback = |label: &str, lhs: &Document, rhs: &Document| {
+        let (res, marked, lhs_rt, _) = run_compare_docs(lhs, rhs, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+        assert_eq!(marked.last_section.margin_left, lhs_rt.last_section.margin_left, "{label}: last_section untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change");
+    };
+
+    let assert_admitted_runs =
+        |label: &str, lhs: &Document, rhs: &Document, opts: Value, empty_on_accept: bool, expected_runs: &[(&str, Option<bool>)]| {
+            let (res, marked, lhs_rt, rhs_rt) = run_compare_docs(lhs, rhs, opts);
+            let nh = res["notHonoured"].as_array().expect("notHonoured array");
+            assert!(!nh.iter().any(|v| v == "sections"), "{label}: must be admitted without `sections` flag (got {nh:?})");
+            assert_endpoints(label, &marked, &rhs_rt, &lhs_rt);
+            let reopened = roundtrip_docx(&marked);
+            for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+                let mut acc = Session::new(base.clone());
+                acc.run("review.acceptAll", &json!({})).unwrap();
+                let mut rej = Session::new(base);
+                rej.run("review.rejectAll", &json!({})).unwrap();
+                let (empty_doc, text_doc) = if empty_on_accept { (&acc.doc, &rej.doc) } else { (&rej.doc, &acc.doc) };
+
+                let ep = empty_doc.body[0].as_para().unwrap();
+                assert!(ep.is_empty(), "{label} ({mode}): blank endpoint is empty");
+                assert_eq!(ep.props.align, Some(Align::Center), "{label} ({mode}): blank endpoint stays centered");
+                assert!(ep.mark.is_empty(), "{label} ({mode}): blank endpoint keeps default mark");
+
+                let tp = text_doc.body[0].as_para().unwrap();
+                assert_eq!(tp.props.align, Some(Align::Center), "{label} ({mode}): text endpoint stays centered");
+                assert!(tp.mark.is_empty(), "{label} ({mode}): text endpoint keeps default mark");
+                let actual_runs: Vec<(&str, Option<bool>)> = tp.run_ranges().map(|(r, c)| (&tp.text[r], c.bold)).collect();
+                assert_eq!(actual_runs, expected_runs, "{label} ({mode}): text endpoint run formatting mismatch");
+            }
+        };
+
+    let empty_doc = build_empty_side();
+
+    // Reproducer: ∅ · M^54 · Z /72 -> AB^90 · Z /108 with plain A and bold B in one word (word level).
+    let ab_mid_bold = build_text_side("AB", Some((1, 2)));
+    assert_fallback("empty -> AB (bold B) word-level forward", &empty_doc, &ab_mid_bold);
+    assert_fallback("AB (bold B) -> empty word-level reverse", &ab_mid_bold, &empty_doc);
+
+    // Mixed formatting in a later word ("A BC" with C bold) must also fall back at word level.
+    let a_bc_mid_bold = build_text_side("A BC", Some((3, 4)));
+    assert_fallback("empty -> A BC (bold C) word-level forward", &empty_doc, &a_bc_mid_bold);
+    assert_fallback("A BC (bold C) -> empty word-level reverse", &a_bc_mid_bold, &empty_doc);
+
+    // Control 1: character-level compare on the exact same AB (bold B) files stays admitted and exact.
+    assert_admitted_runs(
+        "empty -> AB (bold B) char-level forward",
+        &empty_doc,
+        &ab_mid_bold,
+        json!({"level": "character"}),
+        false,
+        &[("A", None), ("B", Some(true))],
+    );
+    assert_admitted_runs(
+        "AB (bold B) -> empty char-level reverse",
+        &ab_mid_bold,
+        &empty_doc,
+        json!({"level": "character"}),
+        true,
+        &[("A", None), ("B", Some(true))],
+    );
+
+    // Control 2: space before the bold run ("A B" with plain "A " and bold "B") stays admitted at word level.
+    let a_space_bold_b = build_text_side("A B", Some((2, 3)));
+    assert_admitted_runs(
+        "empty -> A B (bold B) word-level forward",
+        &empty_doc,
+        &a_space_bold_b,
+        json!({}),
+        false,
+        &[("A ", None), ("B", Some(true))],
+    );
+    assert_admitted_runs(
+        "A B (bold B) -> empty word-level reverse",
+        &a_space_bold_b,
+        &empty_doc,
+        json!({}),
+        true,
+        &[("A ", None), ("B", Some(true))],
+    );
+
+    // Control 3: uniform-formatting token ("AB" all plain) stays admitted at word level.
+    let ab_plain = build_text_side("AB", None);
+    assert_admitted_runs("empty -> AB (plain) word-level forward", &empty_doc, &ab_plain, json!({}), false, &[("AB", None)]);
+    assert_admitted_runs("AB (plain) -> empty word-level reverse", &ab_plain, &empty_doc, json!({}), true, &[("AB", None)]);
+}
+
+/// #8146 gate predicate correction (Finding 1): the mixed-formatting-token check applies to BOTH
+/// earlier carrier paragraphs at the comparison's effective diff granularity (including when both
+/// earlier carriers are non-empty, and when `level: "character"` degrades to word level past
+/// `MAX_CHAR_DIFF`). Word-level edits that would flatten mid-token character formatting fall back
+/// to base output with `"sections"` in `notHonoured`, while character-level comparison (within the
+/// limit) and token-boundary formatting stay admitted with lossless per-run formatting at both
+/// Accept All and Reject All endpoints (in-memory and reopened DOCX).
+#[test]
+fn compare_gate_two_non_empty_carriers_mixed_formatting_tokens() {
+    use section_compare_harness::{assert_endpoints, roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+
+    let build_orig = |text: &str, bold_range: Option<(usize, usize)>| -> Document {
+        let mut doc = Document::new();
+        let mut a = Paragraph::with_text(text, CharProps::default());
+        if let Some((start, end)) = bold_range {
+            a.format(start, end, &|c| c.bold = Some(true)).unwrap();
+        }
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.section = Some(Box::new(SectionProps { margin_left: 54.0, ..Default::default() }));
+        doc.body = vec![para_block(a), para_block(m), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        doc.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+        doc
+    };
+
+    let build_rev = |text: &str, bold_range: Option<(usize, usize)>, italic_range: Option<(usize, usize)>| -> Document {
+        let mut doc = Document::new();
+        let mut a = Paragraph::with_text(text, CharProps::default());
+        if let Some((start, end)) = bold_range {
+            a.format(start, end, &|c| c.bold = Some(true)).unwrap();
+        }
+        if let Some((start, end)) = italic_range {
+            a.format(start, end, &|c| c.italic = Some(true)).unwrap();
+        }
+        a.section = Some(Box::new(SectionProps { margin_left: 90.0, start: SectionStart::Continuous, gutter: 12.0, ..Default::default() }));
+        doc.body = vec![para_block(a), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        doc.last_section = SectionProps { margin_left: 108.0, start: SectionStart::Continuous, gutter: 12.0, ..Default::default() };
+        doc
+    };
+
+    let assert_fallback = |label: &str, lhs: &Document, rhs: &Document, opts: Value, expect_level_flag: bool| {
+        let (res, marked, lhs_rt, _) = run_compare_docs(lhs, rhs, opts);
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+        if expect_level_flag {
+            assert!(nh.iter().any(|v| v == "level"), "{label}: must also flag `level` in notHonoured (got {nh:?})");
+        }
+        assert_eq!(marked.last_section.margin_left, lhs_rt.last_section.margin_left, "{label}: last_section untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change");
+    };
+
+    let assert_admitted_both_runs = |label: &str,
+                                     lhs: &Document,
+                                     rhs: &Document,
+                                     opts: Value,
+                                     expected_accept_runs: &[(&str, Option<bool>, Option<bool>)],
+                                     expected_reject_runs: &[(&str, Option<bool>, Option<bool>)]| {
+        let (res, marked, lhs_rt, rhs_rt) = run_compare_docs(lhs, rhs, opts);
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(!nh.iter().any(|v| v == "sections"), "{label}: must be admitted without `sections` flag (got {nh:?})");
+        assert_endpoints(label, &marked, &rhs_rt, &lhs_rt);
+        let reopened = roundtrip_docx(&marked);
+        for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base.clone());
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            let ap = acc.doc.body[0].as_para().unwrap();
+            let acc_runs: Vec<(&str, Option<bool>, Option<bool>)> = ap.run_ranges().map(|(r, c)| (&ap.text[r], c.bold, c.italic)).collect();
+            assert_eq!(acc_runs, expected_accept_runs, "{label} ({mode}): Accept All run formatting mismatch");
+
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            let rp = rej.doc.body[0].as_para().unwrap();
+            let rej_runs: Vec<(&str, Option<bool>, Option<bool>)> = rp.run_ranges().map(|(r, c)| (&rp.text[r], c.bold, c.italic)).collect();
+            assert_eq!(rej_runs, expected_reject_runs, "{label} ({mode}): Reject All run formatting mismatch");
+        }
+    };
+
+    // 1. Both carriers non-empty; mixed formatting on one side ("AB" plain A / bold B vs plain "AX").
+    let orig_ab_bold = build_orig("AB", Some((1, 2)));
+    let rev_ax_plain = build_rev("AX", None, None);
+    assert_fallback("AB(bold B) -> AX(plain) word-level forward", &orig_ab_bold, &rev_ax_plain, json!({}), false);
+    assert_fallback("AX(plain) -> AB(bold B) word-level reverse", &rev_ax_plain, &orig_ab_bold, json!({}), false);
+
+    // 2. Both carriers non-empty; mixed formatting on BOTH sides ("AB" bold B vs "AX" italic X).
+    let rev_ax_italic = build_rev("AX", None, Some((1, 2)));
+    assert_fallback("AB(bold B) -> AX(italic X) word-level forward", &orig_ab_bold, &rev_ax_italic, json!({}), false);
+    assert_fallback("AX(italic X) -> AB(bold B) word-level reverse", &rev_ax_italic, &orig_ab_bold, json!({}), false);
+
+    // 3. Mixed-formatting token in an unedited word of an edited paragraph ("AB foo" vs "AB bar").
+    let orig_ab_foo = build_orig("AB foo", Some((1, 2)));
+    let rev_ab_bar = build_rev("AB bar", Some((1, 2)), None);
+    assert_fallback("AB(bold B) foo -> AB(bold B) bar word-level forward", &orig_ab_foo, &rev_ab_bar, json!({}), false);
+    assert_fallback("AB(bold B) bar -> AB(bold B) foo word-level reverse", &rev_ab_bar, &orig_ab_foo, json!({}), false);
+
+    // 4. Effective granularity check: `level: "character"` degrades to word level past MAX_CHAR_DIFF
+    //    (2000 chars), so mixed-formatting token on a >2000-char earlier carrier (or paired with a
+    //    >2000-char opposite carrier) must fall back.
+    let long_tail = "x".repeat(2001);
+    let orig_long = build_orig(&format!("AB {long_tail}"), Some((1, 2)));
+    let rev_long = build_rev(&format!("AX {long_tail}"), None, None);
+    assert_fallback("over-limit char-level forward", &orig_long, &rev_long, json!({"level": "character"}), true);
+    assert_fallback("over-limit char-level reverse", &rev_long, &orig_long, json!({"level": "character"}), true);
+    assert_fallback("cross-side over-limit char-level forward", &orig_ab_bold, &rev_long, json!({"level": "character"}), true);
+    assert_fallback("cross-side over-limit char-level reverse", &rev_long, &orig_ab_bold, json!({"level": "character"}), true);
+
+    // Control 1: character-level compare on the exact same two-non-empty mixed-formatting docs
+    // stays admitted with lossless formatting at BOTH endpoints (both directions).
+    assert_admitted_both_runs(
+        "AB(bold B) -> AX(italic X) char-level forward",
+        &orig_ab_bold,
+        &rev_ax_italic,
+        json!({"level": "character"}),
+        &[("A", None, None), ("X", None, Some(true))],
+        &[("A", None, None), ("B", Some(true), None)],
+    );
+    assert_admitted_both_runs(
+        "AX(italic X) -> AB(bold B) char-level reverse",
+        &rev_ax_italic,
+        &orig_ab_bold,
+        json!({"level": "character"}),
+        &[("A", None, None), ("B", Some(true), None)],
+        &[("A", None, None), ("X", None, Some(true))],
+    );
+
+    // Control 2: word-level compare stays admitted and lossless when formatting changes lie on
+    // token boundaries ("A B" plain "A " + bold "B" vs "A X" plain "A " + italic "X").
+    let orig_a_space_b = build_orig("A B", Some((2, 3)));
+    let rev_a_space_x = build_rev("A X", None, Some((2, 3)));
+    assert_admitted_both_runs(
+        "A B(bold B) -> A X(italic X) word-level forward",
+        &orig_a_space_b,
+        &rev_a_space_x,
+        json!({}),
+        &[("A ", None, None), ("X", None, Some(true))],
+        &[("A ", None, None), ("B", Some(true), None)],
+    );
+    assert_admitted_both_runs(
+        "A X(italic X) -> A B(bold B) word-level reverse",
+        &rev_a_space_x,
+        &orig_a_space_b,
+        json!({}),
+        &[("A ", None, None), ("B", Some(true), None)],
+        &[("A ", None, None), ("X", None, Some(true))],
+    );
+}
+
+/// #8146 gate predicate correction (Finding 2): single-break relocation requires the original and
+/// revised break-carrier paragraphs to have matching paragraph formatting properties and no
+/// pre-existing paragraph-property or numbering revisions. Differing carrier properties (alignment,
+/// spacing, or pre-existing `pPrChange`) fall back to base output with `"sections"` in
+/// `notHonoured` in both directions (non-split, split-group, and empty-to-text), while matching
+/// non-default carrier paragraph properties stay admitted and exact at both endpoints.
+#[test]
+fn compare_gate_relocated_carrier_paragraph_properties() {
+    use section_compare_harness::{assert_endpoints, roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::props::{Align, ParaProps, PropChange};
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    use wordcraft_doc::{Revision, RevisionKind};
+
+    let build_doc_props = |paras: &[(&str, ParaProps, Option<f32>)], tail_margin: f32| -> Document {
+        let mut doc = Document::new();
+        doc.body.clear();
+        for (text, props, sec_margin) in paras {
+            let mut p = if text.is_empty() { Paragraph::new() } else { Paragraph::with_text(text, CharProps::default()) };
+            p.props = props.clone();
+            if let Some(m) = *sec_margin {
+                let mut sp = SectionProps { margin_left: m, ..Default::default() };
+                if m >= 90.0 {
+                    sp.start = SectionStart::Continuous;
+                    sp.gutter = 12.0;
+                }
+                p.section = Some(Box::new(sp));
+            }
+            doc.body.push(para_block(p));
+        }
+        let mut tail = SectionProps { margin_left: tail_margin, ..Default::default() };
+        if tail_margin >= 90.0 {
+            tail.start = SectionStart::Continuous;
+            tail.gutter = 12.0;
+        }
+        doc.last_section = tail;
+        doc
+    };
+
+    let assert_fallback = |label: &str, lhs: &Document, rhs: &Document| {
+        let (res, marked, lhs_rt, _) = run_compare_docs(lhs, rhs, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+        assert_eq!(marked.last_section.margin_left, lhs_rt.last_section.margin_left, "{label}: last_section untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change");
+    };
+
+    let assert_admitted_props = |label: &str, lhs: &Document, rhs: &Document| {
+        let (res, marked, lhs_rt, rhs_rt) = run_compare_docs(lhs, rhs, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(!nh.iter().any(|v| v == "sections"), "{label}: must be admitted without `sections` flag (got {nh:?})");
+        assert_endpoints(label, &marked, &rhs_rt, &lhs_rt);
+        let reopened = roundtrip_docx(&marked);
+        for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base.clone());
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            let acc_props: Vec<ParaProps> = acc.doc.body.iter().map(|b| b.as_para().unwrap().props.formatting()).collect();
+            let want_acc_props: Vec<ParaProps> = rhs_rt.body.iter().map(|b| b.as_para().unwrap().props.formatting()).collect();
+            assert_eq!(acc_props, want_acc_props, "{label} ({mode}): Accept All paragraph properties mismatch");
+
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            let rej_props: Vec<ParaProps> = rej.doc.body.iter().map(|b| b.as_para().unwrap().props.formatting()).collect();
+            let want_rej_props: Vec<ParaProps> = lhs_rt.body.iter().map(|b| b.as_para().unwrap().props.formatting()).collect();
+            assert_eq!(rej_props, want_rej_props, "{label} ({mode}): Reject All paragraph properties mismatch");
+        }
+    };
+
+    let default_p = ParaProps::default();
+    let center_p = ParaProps { align: Some(Align::Center), ..Default::default() };
+    let right_p = ParaProps { align: Some(Align::Right), ..Default::default() };
+    let spaced_p = ParaProps { space_before: Some(12.0), ..Default::default() };
+
+    // 1. Non-split alignment mismatch between orig carrier ("M", default) and rev carrier ("A", center).
+    {
+        let orig = build_doc_props(&[("A", center_p.clone(), None), ("M", default_p.clone(), Some(54.0)), ("Z", default_p.clone(), None)], 72.0);
+        let rev = build_doc_props(&[("A", center_p.clone(), Some(90.0)), ("Z", default_p.clone(), None)], 108.0);
+        assert_fallback("non-split alignment mismatch forward", &orig, &rev);
+        assert_fallback("non-split alignment mismatch reverse", &rev, &orig);
+    }
+
+    // 2. Split-group alignment mismatch ("B" survives; orig carrier "B" is right, rev carrier "A" is center).
+    {
+        let orig = build_doc_props(&[("A", default_p.clone(), None), ("B", right_p.clone(), Some(54.0)), ("Z", default_p.clone(), None)], 72.0);
+        let rev = build_doc_props(&[("A", center_p.clone(), Some(90.0)), ("B", right_p.clone(), None), ("Z", default_p.clone(), None)], 108.0);
+        assert_fallback("split-group alignment mismatch forward", &orig, &rev);
+        assert_fallback("split-group alignment mismatch reverse", &rev, &orig);
+    }
+
+    // 3. Empty-to-text carrier alignment mismatch (moved from admitted to fallback by Finding 2):
+    //    ∅(Center) · M(Default)^54 · Z /72 <-> A(Center)^90 · Z /108.
+    {
+        let orig = build_doc_props(&[("", center_p.clone(), None), ("M", default_p.clone(), Some(54.0)), ("Z", default_p.clone(), None)], 72.0);
+        let rev = build_doc_props(&[("A", center_p.clone(), Some(90.0)), ("Z", default_p.clone(), None)], 108.0);
+        assert_fallback("empty-to-text carrier alignment mismatch forward", &orig, &rev);
+        assert_fallback("empty-to-text carrier alignment mismatch reverse", &rev, &orig);
+    }
+
+    // 4. Non-alignment paragraph property mismatch (space_before on orig carrier only).
+    {
+        let orig = build_doc_props(&[("A", default_p.clone(), None), ("M", spaced_p.clone(), Some(54.0)), ("Z", default_p.clone(), None)], 72.0);
+        let rev = build_doc_props(&[("A", default_p.clone(), Some(90.0)), ("Z", default_p.clone(), None)], 108.0);
+        assert_fallback("spacing mismatch forward", &orig, &rev);
+        assert_fallback("spacing mismatch reverse", &rev, &orig);
+    }
+
+    // 5. Pre-existing paragraph-property revision (`pPrChange`) on a break carrier falls back even
+    //    when both carriers' visible `formatting()` match.
+    {
+        let mut orig = build_doc_props(&[("A", center_p.clone(), None), ("M", center_p.clone(), Some(54.0)), ("Z", default_p.clone(), None)], 72.0);
+        orig.revisions.push(Revision::new(RevisionKind::Format, "Prior", "2026-01-01T00:00:00Z"));
+        if let Block::Para(m) = std::sync::Arc::make_mut(&mut orig.body[1]) {
+            m.props.fmt_change = PropChange::boxed(0, default_p.clone());
+        }
+        let rev = build_doc_props(&[("A", center_p.clone(), Some(90.0)), ("Z", default_p.clone(), None)], 108.0);
+        assert_fallback("pre-existing pPrChange on orig carrier forward", &orig, &rev);
+        assert_fallback("pre-existing pPrChange on rev carrier reverse", &rev, &orig);
+    }
+
+    // Control 1: matching non-default paragraph properties on both break carriers stay admitted
+    // and exact on both endpoints (non-split and split-group, both directions).
+    {
+        let orig = build_doc_props(&[("A", center_p.clone(), None), ("M", center_p.clone(), Some(54.0)), ("Z", default_p.clone(), None)], 72.0);
+        let rev = build_doc_props(&[("A", center_p.clone(), Some(90.0)), ("Z", default_p.clone(), None)], 108.0);
+        assert_admitted_props("matching non-split center carriers forward", &orig, &rev);
+        assert_admitted_props("matching non-split center carriers reverse", &rev, &orig);
+    }
+    {
+        let orig = build_doc_props(&[("A", center_p.clone(), None), ("B", center_p.clone(), Some(54.0)), ("Z", default_p.clone(), None)], 72.0);
+        let rev = build_doc_props(&[("A", center_p.clone(), Some(90.0)), ("B", right_p.clone(), None), ("Z", default_p.clone(), None)], 108.0);
+        assert_admitted_props("matching split-group center carriers forward", &orig, &rev);
+        assert_admitted_props("matching split-group center carriers reverse", &rev, &orig);
+    }
+
+    // Control 2: `lo_orig` has different alignment (default) from `lo_rev` (center) while the two
+    // break carriers ("M" in orig and "A" in rev) both have matching center alignment — stays
+    // admitted and exact on both endpoints.
+    {
+        let orig = build_doc_props(&[("A", default_p.clone(), None), ("M", center_p.clone(), Some(54.0)), ("Z", default_p.clone(), None)], 72.0);
+        let rev = build_doc_props(&[("A", center_p.clone(), Some(90.0)), ("Z", default_p.clone(), None)], 108.0);
+        assert_admitted_props("lo_orig differs while both break carriers match forward", &orig, &rev);
+        assert_admitted_props("lo_rev differs while both break carriers match reverse", &rev, &orig);
+    }
+}
+
+/// CodeRabbit thread 4783882435: stationary section breaks (and trailing `last_section`) whose
+/// header/footer assignments or contents differ cannot be represented losslessly by `fmt_change`
+/// (`resolve_section` preserves `headers`/`footers` across both Accept and Reject). They must fall
+/// back to base output and report `"sections"` in `notHonoured` (so removed headers on stationary
+/// `Op::Same` breaks are reflected after Accept All rather than being overwritten by
+/// `merge_section`), while stationary breaks with identical headers/footers remain admitted and
+/// exact at both endpoints.
+#[test]
+fn compare_stationary_section_header_footer_changes_fall_back_and_flag_sections() {
+    use section_compare_harness::{Item::*, assert_endpoints, build_doc, roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+
+    let assert_fallback = |label: &str, orig: &Document, rev: &Document| -> (Value, Document, Document, Document) {
+        let (res, marked, orig_rt, rev_rt) = run_compare_docs(orig, rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+        assert_eq!(marked.last_section.margin_left, orig_rt.last_section.margin_left, "{label}: last_section stays untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change like base");
+        (res, marked, orig_rt, rev_rt)
+    };
+
+    // 1. Stationary break, removed header, unchanged page setup: A^54@H · Z /72 -> A^54 · Z /72.
+    //    Accept All must reflect the removed header (headers.default == None) both in-memory and
+    //    after DOCX round-trip.
+    {
+        let orig = build_doc(&[Para("A", Some((54.0, Some("H")))), Para("Z", None)], (72.0, None));
+        let rev = build_doc(&[Para("A", Some((54.0, None))), Para("Z", None)], (72.0, None));
+        let (_, marked, _, _) = assert_fallback("stationary removed header (same setup)", &orig, &rev);
+        for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+            let mut acc = Session::new(base);
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            let sec = acc.doc.body[0].as_para().unwrap().section.as_deref().expect("stationary break present");
+            assert_eq!(sec.headers.default, None, "stationary removed header ({mode}): Accept All reflects removed header");
+        }
+    }
+
+    // 2. Stationary break, removed header, changed page setup: A^54@H · Z /72 -> A^90 · Z /108.
+    {
+        let orig = build_doc(&[Para("A", Some((54.0, Some("H")))), Para("Z", None)], (72.0, None));
+        let rev = build_doc(&[Para("A", Some((90.0, None))), Para("Z", None)], (108.0, None));
+        let (_, marked, _, _) = assert_fallback("stationary removed header (changed setup)", &orig, &rev);
+        for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+            let mut acc = Session::new(base);
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            let sec = acc.doc.body[0].as_para().unwrap().section.as_deref().expect("stationary break present");
+            assert_eq!(sec.headers.default, None, "stationary removed header changed setup ({mode}): Accept All reflects removed header");
+            assert_eq!(sec.margin_left, 90.0, "stationary removed header changed setup ({mode}): Accept All keeps revised margin");
+        }
+    }
+
+    // 3. Stationary break, removed footer: A^54@Ftr · Z /72 -> A^54 · Z /72.
+    {
+        let mut orig = Document::new();
+        let fid = orig.add_part(PartKind::Footer, vec![para_block(Paragraph::with_text("Ftr", CharProps::default()))]);
+        let mut a_orig = Paragraph::with_text("A", CharProps::default());
+        a_orig.section =
+            Some(Box::new(SectionProps { margin_left: 54.0, footers: HeaderSet { default: Some(fid), ..Default::default() }, ..Default::default() }));
+        orig.body = vec![para_block(a_orig), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+
+        let rev = build_doc(&[Para("A", Some((54.0, None))), Para("Z", None)], (72.0, None));
+        let (_, marked, _, _) = assert_fallback("stationary removed footer", &orig, &rev);
+        for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+            let mut acc = Session::new(base);
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            let sec = acc.doc.body[0].as_para().unwrap().section.as_deref().expect("stationary break present");
+            assert_eq!(sec.footers.default, None, "stationary removed footer ({mode}): Accept All reflects removed footer");
+        }
+    }
+
+    // 4. Stationary break: added header, edited header content, and tail-header removal.
+    {
+        let orig_no_hdr = build_doc(&[Para("A", Some((54.0, None))), Para("Z", None)], (72.0, None));
+        let rev_add_hdr = build_doc(&[Para("A", Some((90.0, Some("New")))), Para("Z", None)], (108.0, None));
+        assert_fallback("stationary added header", &orig_no_hdr, &rev_add_hdr);
+
+        let orig_old_hdr = build_doc(&[Para("A", Some((54.0, Some("Old")))), Para("Z", None)], (72.0, None));
+        assert_fallback("stationary edited header content", &orig_old_hdr, &rev_add_hdr);
+
+        let orig_tail_hdr = build_doc(&[Para("A", Some((54.0, Some("Same")))), Para("Z", None)], (72.0, Some("Tail")));
+        let rev_no_tail = build_doc(&[Para("A", Some((90.0, Some("Same")))), Para("Z", None)], (108.0, None));
+        assert_fallback("stationary intermediate same with tail header removed", &orig_tail_hdr, &rev_no_tail);
+    }
+
+    // 5. Single-section document (`last_section` only): removed header falls back and flags `"sections"`.
+    {
+        let orig = build_doc(&[Para("Z", None)], (72.0, Some("Tail")));
+        let rev = build_doc(&[Para("Z", None)], (108.0, None));
+        assert_fallback("single-section last_section removed header", &orig, &rev);
+    }
+
+    // Control 1: stationary break with identical headers and changed page setup stays admitted
+    // (no `"sections"` in `notHonoured`) with exact Accept All and Reject All endpoints.
+    {
+        let orig = build_doc(&[Para("A", Some((54.0, Some("Keep")))), Para("Z", None)], (72.0, Some("Tail")));
+        let rev = build_doc(&[Para("A", Some((90.0, Some("Keep")))), Para("Z", None)], (108.0, Some("Tail")));
+        let (res, marked, orig_rt, rev_rt) = run_compare_docs(&orig, &rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(!nh.iter().any(|v| v == "sections"), "stationary identical headers must not flag `sections` (got {nh:?})");
+        assert_endpoints("stationary identical headers changed setup", &marked, &rev_rt, &orig_rt);
+    }
+
+    // Control 2: `formatting: false` with removed header on stationary break leaves original
+    // section untouched, reports zero changes, and does not flag `"sections"`.
+    {
+        let orig = build_doc(&[Para("A", Some((54.0, Some("H")))), Para("Z", None)], (72.0, None));
+        let rev = build_doc(&[Para("A", Some((90.0, None))), Para("Z", None)], (108.0, None));
+        let (res, marked, orig_rt, _) = run_compare_docs(&orig, &rev, json!({"formatting": false}));
+        assert_eq!(res["changes"], 0, "formatting:false must report zero changes");
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(!nh.iter().any(|v| v == "sections"), "formatting:false must not flag `sections` (got {nh:?})");
+        assert_endpoints("stationary formatting:false", &marked, &orig_rt, &orig_rt);
+    }
+}
+
 /// Verifies that paired CJK paragraphs diff by character by default when within MAX_CHAR_DIFF.
 #[test]
 fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
@@ -3524,4 +5862,485 @@ fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
     assert!(runs.iter().any(|(t, ins, _)| *t == "四" && ins.is_some()), "四 must be marked as inserted");
     assert!(runs.iter().any(|(t, ins, del)| t.contains("会议改到周") && ins.is_none() && del.is_none()));
     assert!(runs.iter().any(|(t, ins, del)| t.contains("下午。") && ins.is_none() && del.is_none()));
+}
+
+/// #8204: The relocation gate and section-merge paths must not overwrite pending revisions on
+/// either break carrier, any split-group source paragraph, or a section whose setup changes.
+/// Moving a break across a tracked insertion (both run-only and full-paragraph including the
+/// paragraph mark), onto/off a carrier with a pending paragraph-mark revision or pending
+/// section-property revision, or onto an earlier carrier emptied by run resolution must fall back
+/// with `"sections"` in `notHonoured` and preserve the original Reject All result.
+#[derive(Debug, PartialEq)]
+struct ResolvedParaDetail {
+    text: String,
+    runs: Vec<(String, CharProps)>,
+    mark: CharProps,
+    props: wordcraft_doc::props::ParaProps,
+    section: Option<wordcraft_doc::section::SectionProps>,
+}
+
+#[derive(Debug, PartialEq)]
+struct ResolvedDocDetail {
+    paras: Vec<ResolvedParaDetail>,
+    last_section: wordcraft_doc::section::SectionProps,
+}
+
+fn resolved_doc_detail(doc: &Document, accept: bool) -> ResolvedDocDetail {
+    let mut s = Session::new(doc.clone());
+    s.run(if accept { "review.acceptAll" } else { "review.rejectAll" }, &json!({})).unwrap();
+    let paras = s
+        .doc
+        .body
+        .iter()
+        .map(|b| {
+            let p = b.as_para().expect("paragraph block");
+            let runs = p.run_ranges().map(|(r, c)| (p.text[r].to_string(), c.clone())).collect();
+            ResolvedParaDetail { text: p.plain_text(), runs, mark: p.mark.clone(), props: p.props.clone(), section: p.section.as_deref().cloned() }
+        })
+        .collect();
+    ResolvedDocDetail { paras, last_section: s.doc.last_section.clone() }
+}
+
+fn make_reloc_test_sec(margin_left: f32) -> wordcraft_doc::section::SectionProps {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let mut sp = SectionProps { margin_left, ..SectionProps::default() };
+    if margin_left >= 90.0 {
+        sp.start = SectionStart::Continuous;
+        sp.gutter = 12.0;
+    }
+    sp
+}
+
+fn assert_fallback_reject_exact(label: &str, lhs: &Document, rhs: &Document) -> (Document, Document, Document) {
+    use section_compare_harness::{roundtrip_docx, run_compare_docs};
+    let (res, marked, lhs_rt, rhs_rt) = run_compare_docs(lhs, rhs, json!({}));
+    let nh = res["notHonoured"].as_array().expect("notHonoured array");
+    assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+    let want_rej = resolved_doc_detail(&lhs_rt, false);
+    for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+        let got_rej = resolved_doc_detail(&base, false);
+        assert_eq!(got_rej, want_rej, "{label} ({mode}): Reject All must match original Reject All (text, runs, mark, props, breaks)");
+    }
+    (marked, lhs_rt, rhs_rt)
+}
+
+#[test]
+fn compare_gate_rejects_pending_revisions_on_carriers_and_split_sources() {
+    use section_compare_harness::{assert_endpoints, roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::props::PropChange;
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::{Revision, RevisionKind};
+
+    let make_sec = make_reloc_test_sec;
+    let para_texts = |doc: &Document| -> Vec<String> { doc.body.iter().map(|b| b.as_para().unwrap().plain_text()).collect() };
+    let reject_all_texts = |doc: &Document| -> Vec<String> {
+        let mut rej = Session::new(doc.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        para_texts(&rej.doc)
+    };
+
+    // 1. Move break across a paragraph carrying a tracked-inserted run:
+    //    [A, P("P" + "x"[ins]), B^54, Z] <-> [A^90, P("P" + "x"[ins]), B, Z].
+    //    Original Reject All removes "x" -> ["A", "P", "B", "Z"] and keeps the original break.
+    {
+        let build_with_run_ins = |break_on_a: bool| -> Document {
+            let mut doc = Document::new();
+            doc.body.clear();
+            doc.revisions.push(Revision::new(RevisionKind::Insert, "Prior", "2026-01-01T00:00:00Z"));
+            let mut a = Paragraph::with_text("A", CharProps::default());
+            if break_on_a {
+                a.section = Some(Box::new(make_sec(90.0)));
+            }
+            let mut p = Paragraph::with_text("P", CharProps::default());
+            p.insert_text(1, "x", &CharProps { ins: Some(0), ..Default::default() }).unwrap();
+            let mut b = Paragraph::with_text("B", CharProps::default());
+            if !break_on_a {
+                b.section = Some(Box::new(make_sec(54.0)));
+            }
+            doc.body = vec![para_block(a), para_block(p), para_block(b), para_block(Paragraph::with_text("Z", CharProps::default()))];
+            doc.last_section = make_sec(if break_on_a { 108.0 } else { 72.0 });
+            doc
+        };
+        let orig = build_with_run_ins(false);
+        let rev = build_with_run_ins(true);
+        assert_eq!(reject_all_texts(&orig), vec!["A", "P", "B", "Z"]);
+        assert_fallback_reject_exact("move earlier across tracked-inserted run", &orig, &rev);
+        assert_fallback_reject_exact("move later across tracked-inserted run", &rev, &orig);
+    }
+
+    // 2. Move break across a tracked-inserted paragraph INCLUDING its paragraph mark:
+    //    [A, P("P"[ins], mark.ins), B^54, Z] <-> [A^90, P("P"[ins], mark.ins), B, Z].
+    //    Original Reject All removes BOTH "P" and its paragraph mark -> ["A", "B", "Z"].
+    {
+        let build_with_para_ins = |break_on_a: bool| -> Document {
+            let mut doc = Document::new();
+            doc.body.clear();
+            doc.revisions.push(Revision::new(RevisionKind::Insert, "Prior", "2026-01-01T00:00:00Z"));
+            let mut a = Paragraph::with_text("A", CharProps::default());
+            if break_on_a {
+                a.section = Some(Box::new(make_sec(90.0)));
+            }
+            let mut p = Paragraph::with_text("P", CharProps { ins: Some(0), ..Default::default() });
+            p.mark.ins = Some(0);
+            let mut b = Paragraph::with_text("B", CharProps::default());
+            if !break_on_a {
+                b.section = Some(Box::new(make_sec(54.0)));
+            }
+            doc.body = vec![para_block(a), para_block(p), para_block(b), para_block(Paragraph::with_text("Z", CharProps::default()))];
+            doc.last_section = make_sec(if break_on_a { 108.0 } else { 72.0 });
+            doc
+        };
+        let orig = build_with_para_ins(false);
+        let rev = build_with_para_ins(true);
+        assert_eq!(reject_all_texts(&orig), vec!["A", "B", "Z"]);
+        assert_fallback_reject_exact("move earlier across tracked-inserted paragraph + mark", &orig, &rev);
+        assert_fallback_reject_exact("move later across tracked-inserted paragraph + mark", &rev, &orig);
+    }
+
+    // 3. Earlier carrier with a pending paragraph-mark insertion:
+    //    [A("A"[ins], mark.ins), M^54, Z] <-> [A("A"[ins], mark.ins)^90, Z].
+    //    Original Reject All removes A and its paragraph mark -> ["M", "Z"] (forward) / ["Z"] (reverse).
+    {
+        let mut orig = Document::new();
+        orig.revisions.push(Revision::new(RevisionKind::Insert, "Prior", "2026-01-01T00:00:00Z"));
+        let mut a_orig = Paragraph::with_text("A", CharProps { ins: Some(0), ..Default::default() });
+        a_orig.mark.ins = Some(0);
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.section = Some(Box::new(make_sec(54.0)));
+        orig.body = vec![para_block(a_orig), para_block(m), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = make_sec(72.0);
+
+        let mut rev = Document::new();
+        rev.revisions.push(Revision::new(RevisionKind::Insert, "Prior", "2026-01-01T00:00:00Z"));
+        let mut a_rev = Paragraph::with_text("A", CharProps { ins: Some(0), ..Default::default() });
+        a_rev.mark.ins = Some(0);
+        a_rev.section = Some(Box::new(make_sec(90.0)));
+        rev.body = vec![para_block(a_rev), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = make_sec(108.0);
+
+        assert_eq!(reject_all_texts(&orig), vec!["M", "Z"]);
+        assert_fallback_reject_exact("earlier carrier pending mark insertion (forward)", &orig, &rev);
+        assert_fallback_reject_exact("earlier carrier pending mark insertion (reverse)", &rev, &orig);
+    }
+
+    // 4. Earlier carrier emptied by pending RUN-ONLY deletion (plain unmarked mark on A vs bold M):
+    //    [A("A"[del], plain mark), M(bold)^54, Z] -> [A("A"[del], plain mark)^90, Z].
+    //    `a_orig.mark` and `a_rev.mark` carry NO `del` so this isolates run-level emptying rather
+    //    than `para_has_mark_ins_del`. Must fall back so Accept All keeps A's plain mark rather
+    //    than M's bold mark and Reject All restores original text, bold runs/mark on M, and break.
+    {
+        let mut orig = Document::new();
+        orig.revisions.push(Revision::new(RevisionKind::Delete, "Prior", "2026-01-01T00:00:00Z"));
+        let mut a_orig = Paragraph::with_text("A", CharProps { del: Some(0), ..Default::default() });
+        a_orig.mark = CharProps::default();
+        assert!(a_orig.mark.del.is_none());
+        let bold = CharProps { bold: Some(true), ..Default::default() };
+        let mut m = Paragraph::with_text("M", bold.clone());
+        m.mark = bold;
+        m.section = Some(Box::new(make_sec(54.0)));
+        orig.body = vec![para_block(a_orig), para_block(m), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = make_sec(72.0);
+
+        let mut rev = Document::new();
+        rev.revisions.push(Revision::new(RevisionKind::Delete, "Prior", "2026-01-01T00:00:00Z"));
+        let mut a_rev = Paragraph::with_text("A", CharProps { del: Some(0), ..Default::default() });
+        a_rev.mark = CharProps::default();
+        assert!(a_rev.mark.del.is_none());
+        a_rev.section = Some(Box::new(make_sec(90.0)));
+        rev.body = vec![para_block(a_rev), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = make_sec(108.0);
+
+        let (marked, _, _) = assert_fallback_reject_exact("earlier carrier emptied by run-only deletion (forward)", &orig, &rev);
+        for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+            let mut acc = Session::new(base);
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            assert_eq!(acc.doc.body[0].as_para().unwrap().mark.bold, None, "emptied carrier ({mode}): Accept All keeps plain mark");
+        }
+        assert_fallback_reject_exact("earlier carrier emptied by run-only deletion (reverse)", &rev, &orig);
+    }
+
+    // 5. Relocated break carrying a pending section-property revision (`w:sectPrChange`) when
+    //    page setup also changes must fall back and preserve Reject All's original pre-revision
+    //    margin on M WITHOUT duplicating a break onto A.
+    {
+        let mut orig = Document::new();
+        orig.revisions.push(Revision::new(RevisionKind::Format, "Prior", "2026-01-01T00:00:00Z"));
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.section = Some(Box::new(SectionProps {
+            margin_left: 54.0,
+            fmt_change: PropChange::boxed(0, SectionProps { margin_left: 38.0, ..SectionProps::default() }),
+            ..SectionProps::default()
+        }));
+        orig.body = vec![
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(m),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+        orig.last_section = make_sec(72.0);
+
+        let mut rev = Document::new();
+        let mut a_rev = Paragraph::with_text("A", CharProps::default());
+        a_rev.section = Some(Box::new(make_sec(90.0)));
+        rev.body = vec![para_block(a_rev), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = make_sec(108.0);
+
+        let (marked, _, _) = assert_fallback_reject_exact("relocated break pending sectPrChange with setup edit", &orig, &rev);
+        for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            assert!(rej.doc.body[0].as_para().unwrap().section.is_none(), "relocated pending sectPrChange ({mode}): A has no duplicated break");
+            let m_sec = rej.doc.body[1].as_para().unwrap().section.as_deref().expect("M keeps its section break");
+            assert_eq!(m_sec.margin_left, 38.0, "relocated pending sectPrChange ({mode}): Reject All restores M's 38 pt");
+        }
+    }
+
+    // 6. Trailing section carrying a pending section-property revision when trailing setup changes
+    //    must preserve the existing revision and report `"sections"` in `notHonoured`.
+    {
+        let mut orig = Document::new();
+        orig.revisions.push(Revision::new(RevisionKind::Format, "Prior", "2026-01-01T00:00:00Z"));
+        orig.body = vec![para_block(Paragraph::with_text("A", CharProps::default())), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = SectionProps {
+            margin_left: 72.0,
+            fmt_change: PropChange::boxed(0, SectionProps { margin_left: 42.0, ..SectionProps::default() }),
+            ..SectionProps::default()
+        };
+
+        let mut rev = Document::new();
+        rev.body = vec![para_block(Paragraph::with_text("A", CharProps::default())), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = make_sec(108.0);
+
+        let (marked, _, _) = assert_fallback_reject_exact("trailing section pending sectPrChange with setup edit", &orig, &rev);
+        for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            assert_eq!(rej.doc.last_section.margin_left, 42.0, "trailing pending sectPrChange ({mode}): Reject All restores 42 pt");
+        }
+    }
+
+    // 7. Split-group revised-only paragraph carrying a tracked deletion falls back so
+    //    `strip_block_revisions` does not clear the deletion and cause Accept All to keep it.
+    {
+        let mut orig = Document::new();
+        let mut b_orig = Paragraph::with_text("B", CharProps::default());
+        b_orig.section = Some(Box::new(make_sec(54.0)));
+        orig.body = vec![
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(b_orig),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+        orig.last_section = make_sec(72.0);
+
+        let mut rev = Document::new();
+        rev.revisions.push(Revision::new(RevisionKind::Delete, "Prior", "2026-01-01T00:00:00Z"));
+        let mut a_rev = Paragraph::with_text("A", CharProps::default());
+        a_rev.section = Some(Box::new(make_sec(90.0)));
+        let mut p_rev = Paragraph::with_text("P", CharProps::default());
+        p_rev.insert_text(1, "y", &CharProps { del: Some(0), ..Default::default() }).unwrap();
+        rev.body = vec![
+            para_block(a_rev),
+            para_block(p_rev),
+            para_block(Paragraph::with_text("B", CharProps::default())),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+        rev.last_section = make_sec(108.0);
+
+        let (marked, _, _) = assert_fallback_reject_exact("split-group revised-only tracked deletion", &orig, &rev);
+        for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+            let acc = resolved_doc_detail(&base, true);
+            let acc_texts: Vec<&str> = acc.paras.iter().map(|p| p.text.as_str()).collect();
+            assert_eq!(acc_texts, vec!["A", "P", "B", "Z"], "revised-only tracked deletion ({mode}): Accept All drops 'y'");
+        }
+    }
+
+    // Control: revision-free split-group relocation stays admitted and exact on both endpoints.
+    {
+        let build_clean = |break_on_a: bool| -> Document {
+            let mut doc = Document::new();
+            let mut a = Paragraph::with_text("A", CharProps::default());
+            if break_on_a {
+                a.section = Some(Box::new(make_sec(90.0)));
+            }
+            let p = Paragraph::with_text("P", CharProps::default());
+            let mut b = Paragraph::with_text("B", CharProps::default());
+            if !break_on_a {
+                b.section = Some(Box::new(make_sec(54.0)));
+            }
+            doc.body = vec![para_block(a), para_block(p), para_block(b), para_block(Paragraph::with_text("Z", CharProps::default()))];
+            doc.last_section = make_sec(if break_on_a { 108.0 } else { 72.0 });
+            doc
+        };
+        let orig = build_clean(false);
+        let rev = build_clean(true);
+        for (label, lhs, rhs) in [("clean split forward", &orig, &rev), ("clean split reverse", &rev, &orig)] {
+            let (res, marked, lhs_rt, rhs_rt) = run_compare_docs(lhs, rhs, json!({}));
+            let nh = res["notHonoured"].as_array().expect("notHonoured array");
+            assert!(!nh.iter().any(|v| v == "sections"), "{label}: clean split must remain admitted (got {nh:?})");
+            assert_endpoints(label, &marked, &rhs_rt, &lhs_rt);
+        }
+    }
+
+    // Control 2: relocated break with a pending `w:sectPrChange` when page setup does NOT change
+    // preserves the pending revision without overwriting it and remains admitted.
+    {
+        let mut orig = Document::new();
+        orig.revisions.push(Revision::new(RevisionKind::Format, "Prior", "2026-01-01T00:00:00Z"));
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.section = Some(Box::new(SectionProps {
+            margin_left: 54.0,
+            fmt_change: PropChange::boxed(0, SectionProps { margin_left: 38.0, ..SectionProps::default() }),
+            ..SectionProps::default()
+        }));
+        orig.body = vec![
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(m),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+        orig.last_section = make_sec(72.0);
+
+        let mut rev = Document::new();
+        let mut a_rev = Paragraph::with_text("A", CharProps::default());
+        a_rev.section = Some(Box::new(make_sec(54.0)));
+        rev.body = vec![para_block(a_rev), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = make_sec(72.0);
+
+        let (res, marked, _, _) = run_compare_docs(&orig, &rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(!nh.iter().any(|v| v == "sections"), "unchanged-setup pending sectPrChange must stay admitted (got {nh:?})");
+        for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+            let mut acc = Session::new(base.clone());
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            assert_eq!(acc.doc.sections()[0].1.margin_left, 54.0, "control pending sectPrChange ({mode}): Accept All keeps 54 pt");
+
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            assert_eq!(rej.doc.sections()[0].1.margin_left, 38.0, "control pending sectPrChange ({mode}): Reject All restores 38 pt");
+        }
+    }
+}
+
+/// #8204 delta closure: earlier-carrier partial tracked insertions (gate + section-break
+/// restoration), one-sided span foreign mark deletions, and symmetric admission of revised-only
+/// `w:sectPrChange` in both move directions.
+#[test]
+fn compare_gate_preserves_original_revisions_and_revised_section_symmetry() {
+    use section_compare_harness::{assert_endpoints, roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::props::PropChange;
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::{Revision, RevisionKind};
+
+    let make_sec = make_reloc_test_sec;
+
+    // 10a. Earlier carrier (`lo`) partial tracked insertion (`"A" + "x"[ins]` vs `"Ax"^90`)
+    //      must fall back with `"sections"` in `notHonoured` and restore original section breaks
+    //      on Reject All in both directions.
+    {
+        let mut orig = Document::new();
+        orig.revisions.push(Revision::new(RevisionKind::Insert, "Prior", "2026-01-01T00:00:00Z"));
+        let mut a_orig = Paragraph::with_text("A", CharProps::default());
+        a_orig.insert_text(1, "x", &CharProps { ins: Some(0), ..Default::default() }).unwrap();
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.section = Some(Box::new(make_sec(54.0)));
+        orig.body = vec![para_block(a_orig), para_block(m), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = make_sec(72.0);
+
+        let mut rev = Document::new();
+        let mut a_rev = Paragraph::with_text("Ax", CharProps::default());
+        a_rev.section = Some(Box::new(make_sec(90.0)));
+        rev.body = vec![para_block(a_rev), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = make_sec(108.0);
+
+        let assert_fallback_sections = |label: &str, lhs: &Document, rhs: &Document| {
+            let (res, marked, lhs_rt, _) = run_compare_docs(lhs, rhs, json!({}));
+            let nh = res["notHonoured"].as_array().expect("notHonoured array");
+            assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+            let want_rej = resolved_doc_detail(&lhs_rt, false);
+            let want_secs: Vec<_> = want_rej.paras.iter().map(|p| p.section.clone()).collect();
+            for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+                let got_rej = resolved_doc_detail(&base, false);
+                let got_secs: Vec<_> = got_rej.paras.iter().map(|p| p.section.clone()).collect();
+                assert_eq!(got_secs, want_secs, "{label} ({mode}): Reject All must preserve original section breaks");
+                assert_eq!(got_rej.last_section, want_rej.last_section, "{label} ({mode}): Reject All must preserve original last_section");
+            }
+        };
+        assert_fallback_sections("earlier carrier partial tracked insertion (forward)", &orig, &rev);
+        assert_fallback_sections("earlier carrier partial tracked insertion (reverse)", &rev, &orig);
+    }
+
+    // 11. Item 5 — One-sided span bypass (`needs_split_groups == false`): moving a break later
+    //     across a newly inserted revised paragraph carrying a foreign `mark.del` (no original
+    //     paragraphs between A and M) must fall back with `"sections"` in `notHonoured` rather
+    //     than silently clearing the foreign mark deletion and changing Accept All.
+    {
+        let mut orig = Document::new();
+        let mut a_orig = Paragraph::with_text("A", CharProps::default());
+        a_orig.section = Some(Box::new(make_sec(54.0)));
+        orig.body = vec![para_block(a_orig), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = make_sec(72.0);
+
+        let mut rev = Document::new();
+        rev.revisions.push(Revision::new(RevisionKind::Delete, "Prior", "2026-01-01T00:00:00Z"));
+        let mut p_rev = Paragraph::with_text("P", CharProps::default());
+        p_rev.mark.del = Some(0);
+        let mut m_rev = Paragraph::with_text("M", CharProps::default());
+        m_rev.section = Some(Box::new(make_sec(90.0)));
+        rev.body = vec![
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(p_rev),
+            para_block(m_rev),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+        rev.last_section = make_sec(108.0);
+
+        assert_fallback_reject_exact("one-sided span bypass with foreign mark deletion", &orig, &rev);
+    }
+
+    // Control 3 (Item 1 symmetry): a revised-only pending `w:sectPrChange` is admitted symmetrically
+    // in both directions (B->A and A->B), whether visible page setup changes or stays identical,
+    // matching base: Accept All keeps the revised visible setup and Reject All restores the
+    // original's 54 pt break on its original carrier.
+    for (tag, rev_margin) in [("same visible margin", 54.0_f32), ("changed visible margin", 90.0_f32)] {
+        let build_clean_break = |break_on_a: bool| -> Document {
+            let mut doc = Document::new();
+            let mut a = Paragraph::with_text("A", CharProps::default());
+            let mut b = Paragraph::with_text("B", CharProps::default());
+            if break_on_a {
+                a.section = Some(Box::new(make_sec(54.0)));
+            } else {
+                b.section = Some(Box::new(make_sec(54.0)));
+            }
+            doc.body = vec![para_block(a), para_block(b), para_block(Paragraph::with_text("Z", CharProps::default()))];
+            doc.last_section = make_sec(72.0);
+            doc
+        };
+        let build_rev_sect_change = |break_on_a: bool| -> Document {
+            let mut doc = Document::new();
+            doc.revisions.push(Revision::new(RevisionKind::Format, "Prior", "2026-01-01T00:00:00Z"));
+            let mut a = Paragraph::with_text("A", CharProps::default());
+            let mut b = Paragraph::with_text("B", CharProps::default());
+            let mut sp = make_sec(rev_margin);
+            sp.fmt_change = PropChange::boxed(0, SectionProps { margin_left: 38.0, ..SectionProps::default() });
+            if break_on_a {
+                a.section = Some(Box::new(sp));
+            } else {
+                b.section = Some(Box::new(sp));
+            }
+            doc.body = vec![para_block(a), para_block(b), para_block(Paragraph::with_text("Z", CharProps::default()))];
+            doc.last_section = make_sec(if rev_margin >= 90.0 { 108.0 } else { 72.0 });
+            doc
+        };
+
+        let cases = [
+            (format!("revised-only sectPrChange B->A ({tag})"), build_clean_break(false), build_rev_sect_change(true)),
+            (format!("revised-only sectPrChange A->B ({tag})"), build_clean_break(true), build_rev_sect_change(false)),
+        ];
+        for (label, orig, rev) in cases {
+            let (res, marked, orig_rt, rev_rt) = run_compare_docs(&orig, &rev, json!({}));
+            let nh = res["notHonoured"].as_array().expect("notHonoured array");
+            assert!(!nh.iter().any(|v| v == "sections"), "{label}: must be admitted symmetrically (got {nh:?})");
+            let mut want_acc = Session::new(rev_rt);
+            want_acc.run("review.acceptAll", &json!({})).unwrap();
+            assert_endpoints(&label, &marked, &want_acc.doc, &orig_rt);
+        }
+    }
 }
