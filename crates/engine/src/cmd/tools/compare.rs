@@ -42,7 +42,14 @@ struct DiffCtx<'a> {
     budget: &'a mut u64,
     char_fallbacks: &'a mut usize,
     table_fallbacks: &'a mut usize,
+    /// Count of section comparisons that fell back or could not be represented (controls
+    /// `"sections"` in `"notHonoured"`).
     section_fallbacks: &'a mut usize,
+    /// Set by body section-break fallbacks whose structural or header/footer state makes
+    /// trailing `last_section` comparison unsafe. Kept separate from `section_fallbacks` so a
+    /// per-section pending revision on an intermediate break does not suppress comparing an
+    /// independent trailing section.
+    skip_last_section: bool,
     changes: usize,
     plain_revised: bool,
 }
@@ -158,11 +165,12 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
             char_fallbacks: &mut char_fallbacks,
             table_fallbacks: &mut table_fallbacks,
             section_fallbacks: &mut section_fallbacks,
+            skip_last_section: false,
             changes: 0,
             plain_revised,
         };
         let out = diff_body_blocks(&mut s.doc, &old, &new, &revised, &mut ctx);
-        if *ctx.section_fallbacks == 0 {
+        if !ctx.skip_last_section {
             compare_last_section(&mut s.doc, &revised, &mut ctx);
         }
         if compare_notes {
@@ -486,7 +494,7 @@ fn strip_section(s: &wordcraft_doc::SectionProps) -> wordcraft_doc::SectionProps
 /// page setups are equal, the original section (including any pre-existing `fmt_change`) is kept
 /// unchanged. When the original section already carries a pending `fmt_change` and the setups
 /// differ, preserve the existing revision untouched and increment `ctx.section_fallbacks` so
-/// `"sections"` is reported in `"notHonoured"`.
+/// `"sections"` is reported in `"notHonoured"` without setting `ctx.skip_last_section`.
 fn merge_section(
     doc: &mut Document,
     ctx: &mut DiffCtx<'_>,
@@ -1151,13 +1159,14 @@ fn apply_gated_relocation(
 ///   their original section breaks with no structural marks or change-count bumps.
 /// - When all intermediate breaks stay on their exact same matched paragraphs, merge page-setup
 ///   differences via `merge_section` only if all sections' header/footer assignments and contents
-///   match via [`headers_and_footers_identical`]; otherwise fall back to base `out` untouched and
-///   increment `ctx.section_fallbacks` so `"sections"` is reported in `"notHonoured"`.
+///   match via [`headers_and_footers_identical`]; otherwise fall back to base `out` untouched,
+///   increment `ctx.section_fallbacks` so `"sections"` is reported in `"notHonoured"`, and set
+///   `ctx.skip_last_section` so trailing-section comparison is skipped.
 /// - When structural section-break differences exist, run reconciliation ONLY if
 ///   [`check_relocation_gate`] passes (pairing the single deleted and inserted break structurally,
 ///   with no content-equality header search). Outside the gate, return `out` untouched (byte-
-///   identical to base) and increment `ctx.section_fallbacks` so `"sections"` is reported in
-///   `"notHonoured"`.
+///   identical to base), increment `ctx.section_fallbacks` so `"sections"` is reported in
+///   `"notHonoured"`, and set `ctx.skip_last_section`.
 fn reconcile_section_breaks(
     doc: &mut Document,
     old: &[Arc<Block>],
@@ -1212,6 +1221,7 @@ fn reconcile_section_breaks(
         let rev_sections = document_sections(new, &revised.last_section);
         if headers_and_footers_identical(&doc.parts, &orig_sections, &revised.parts, &rev_sections).is_none() {
             *ctx.section_fallbacks = ctx.section_fallbacks.saturating_add(1);
+            ctx.skip_last_section = true;
             return out;
         }
         merge_matched_sections(doc, &mut out, origins, None, ctx);
@@ -1236,6 +1246,7 @@ fn reconcile_section_breaks(
             // Outside the structural gate: return `out` untouched (byte-identical to base) and
             // flag partial section coverage via `notHonoured`.
             *ctx.section_fallbacks = ctx.section_fallbacks.saturating_add(1);
+            ctx.skip_last_section = true;
         }
         GateOutcome::FallbackPreserveOrig => {
             // Structurally eligible relocation declined due to pending revisions: restore original
@@ -1243,6 +1254,7 @@ fn reconcile_section_breaks(
             // paragraphs) before flagging `"sections"` in `notHonoured`.
             restore_orig_sections_on_fallback(&mut out, origins);
             *ctx.section_fallbacks = ctx.section_fallbacks.saturating_add(1);
+            ctx.skip_last_section = true;
         }
     }
     out
