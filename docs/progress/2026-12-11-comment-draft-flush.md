@@ -1,0 +1,1 @@
+- 2026-12-11 · The window and control channel share the rules for posting comment drafts and keeping refused edits in background documents (#9400).
