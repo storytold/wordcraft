@@ -935,7 +935,9 @@ pub(crate) fn doctype_in_prolog(text: &str) -> Option<DoctypeForm> {
 
 /// Whether the DOCTYPE declaration the reader delivered sits in the envelope the
 /// prolog check recognizes: the exact `<!DOCTYPE` keyword at the prolog position,
-/// and nothing but XML whitespace after the internal subset's closing bracket.
+/// a header carrying a single root-element Name (and at most an external
+/// identifier) before the subset, and nothing but XML whitespace after the
+/// internal subset's closing bracket.
 /// The subset parser stops at the last bracket and would ignore a suffix, and the
 /// declaration inventory's completeness says nothing about the envelope, so the
 /// AlternateContent refutation may draw on the subset only when this holds.
@@ -971,6 +973,9 @@ fn doctype_envelope_recognized(text: &str, decl: &[u8]) -> bool {
                     i += 1;
                 }
                 b'[' => {
+                    if depth == 0 && !doctype_header_recognized(&decl[..i]) {
+                        return false;
+                    }
                     depth += 1;
                     i += 1;
                 }
@@ -991,6 +996,24 @@ fn doctype_envelope_recognized(text: &str, decl: &[u8]) -> bool {
     // No internal subset (or an unterminated one): the subset's own completeness
     // gate already leaves the refutation nothing established to draw on.
     true
+}
+
+/// Whether the text before the internal subset's opening bracket is the header
+/// the envelope recognizes: optional XML whitespace, a single XML Name (the root
+/// element), an optional external identifier, and nothing else (XML 1.0,
+/// production 28). A missing name, a non-name, or junk after the name means the
+/// declaration the reader delivered is not the declaration it appears to be.
+fn doctype_header_recognized(header: &str) -> bool {
+    let header = header.trim_matches(xml_space);
+    if header.is_empty() {
+        return false;
+    }
+    let name_end = header.find(xml_space).unwrap_or(header.len());
+    if !craft_xml::is_name(&header[..name_end]) {
+        return false;
+    }
+    let tail = header[name_end..].trim_start_matches(xml_space);
+    tail.is_empty() || external_id_only(tail).is_some()
 }
 
 fn xml_space(ch: char) -> bool {
@@ -6151,6 +6174,22 @@ mod tests {
         branch_zero_pair[len as usize - 1].1 = 1;
         assert!(paths_conflict(&a, &branch_zero_pair), "branch 0 in either occurrence does not excuse a collision");
         assert!(start.elapsed() < std::time::Duration::from_secs(1), "deep path comparison took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn doctype_envelope_requires_a_single_name_header() {
+        let recognized = |decl: &str| {
+            let text = format!("<!DOCTYPE{decl}><w:document/>");
+            doctype_envelope_recognized(&text, decl.as_bytes())
+        };
+        // One root name, with or without an external identifier, then the subset.
+        assert!(recognized(r#" w:document [<!ENTITY n "urn:other">]"#));
+        assert!(recognized(r#" w:document SYSTEM "urn:sys" [<!ENTITY n "urn:other">]"#));
+        assert!(recognized(r#" w:document PUBLIC "-//X//DTD//EN" "urn:sys" [<!ENTITY n "urn:other">]"#));
+        // No name, a non-name, or junk after the name is not the declared envelope.
+        assert!(!recognized(r#" [<!ENTITY n "urn:other">]"#));
+        assert!(!recognized(r#" 123 [<!ENTITY n "urn:other">]"#));
+        assert!(!recognized(r#" w:document extra [<!ENTITY n "urn:other">]"#));
     }
 
     #[test]

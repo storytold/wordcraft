@@ -161,6 +161,74 @@ fn case3_malformed_doctype_envelopes_do_not_establish_the_binding() {
 }
 
 #[test]
+fn case3_doctype_header_must_carry_a_single_root_name() {
+    // XML 1.0 production 28: a DOCTYPE declaration carries one root-element Name, an
+    // optional external identifier, and then the internal subset. A header with no
+    // name, a non-name, or junk after the name is not the declaration it appears to
+    // be, so its subset establishes nothing and the wrapper keeps the unresolved
+    // treatment (MC note present, both wrapped checks suppressed).
+    let build = |dtd: &str| {
+        let mut doc = Doc::minimal();
+        doc.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0"?>{dtd}<w:document {NS}><w:body><w:tbl><w:tr><w:tc><x:AlternateContent xmlns:x="&n;"><x:Fallback><w:p><w:hyperlink r:id="rAbsent"/></w:p></x:Fallback></x:AlternateContent></w:tc></w:tr></w:tbl></w:body></w:document>"#
+            ),
+        );
+        validate_bytes(&doc.build())
+    };
+    for dtd in [
+        // No root name at all.
+        r#"<!DOCTYPE [<!ENTITY n "urn:other">]>"#,
+        // Junk between the root name and the subset.
+        r#"<!DOCTYPE w:document extra [<!ENTITY n "urn:other">]>"#,
+        // A root "name" that is not an XML Name.
+        r#"<!DOCTYPE 123 [<!ENTITY n "urn:other">]>"#,
+    ] {
+        let report = build(dtd);
+        assert!(has_mc_note(&report), "{dtd}: {report:?}");
+        assert!(!has_rule(&report, "STRUCT-TC-NO-P"), "{dtd}: {report:?}");
+        assert!(!has_rule(&report, "REL-REF-MISSING"), "{dtd}: {report:?}");
+    }
+}
+
+#[test]
+fn case3_recognized_doctype_envelopes_still_establish_the_binding() {
+    // The envelope gate must not over-tighten: legitimate declarations keep supplying
+    // the subset's expansions, so a foreign entity-spelled wrapper is still refuted
+    // (no MC note, both wrapped checks fire).
+    let build = |dtd: &str| {
+        let mut doc = Doc::minimal();
+        doc.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0"?>{dtd}<w:document {NS}><w:body><w:tbl><w:tr><w:tc><x:AlternateContent xmlns:x="&n;"><x:Fallback><w:p><w:hyperlink r:id="rAbsent"/></w:p></x:Fallback></x:AlternateContent></w:tc></w:tr></w:tbl></w:body></w:document>"#
+            ),
+        );
+        validate_bytes(&doc.build())
+    };
+    for dtd in [
+        // The plain internal-subset form.
+        r#"<!DOCTYPE w:document [<!ENTITY n "urn:other">]>"#,
+        // A quoted `]` inside the entity literal is not the subset's close.
+        r#"<!DOCTYPE w:document [<!ENTITY n "urn:]other">]>"#,
+        // Brackets inside a subset comment are not envelope brackets.
+        r#"<!DOCTYPE w:document [<!-- [ ] --><!ENTITY n "urn:other">]>"#,
+        // Brackets inside a subset processing instruction are not envelope brackets.
+        r#"<!DOCTYPE w:document [<?pi [ ] ?><!ENTITY n "urn:other">]>"#,
+        // XML whitespace may sit between the subset's close and the declaration's end.
+        r#"<!DOCTYPE w:document [<!ENTITY n "urn:other">] >"#,
+        // A prolog comment after the declaration does not disturb the envelope.
+        r#"<!DOCTYPE w:document [<!ENTITY n "urn:other">]><!-- prolog -->"#,
+    ] {
+        let report = build(dtd);
+        assert!(!has_mc_note(&report), "{dtd}: {report:?}");
+        assert!(has_rule(&report, "STRUCT-TC-NO-P"), "{dtd}: {report:?}");
+        assert!(has_rule(&report, "REL-REF-MISSING"), "{dtd}: {report:?}");
+    }
+}
+
+#[test]
 fn case3_malformed_prefixes_do_not_borrow_the_default_declaration() {
     // The resolver spells an unresolved default namespace and a malformed explicit
     // prefix with the same empty string. Only a genuinely unprefixed name may borrow
