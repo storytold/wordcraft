@@ -519,36 +519,15 @@ impl<'a> Flow<'a> {
     }
 
     /// `before`, the space before the paragraph, with the previous paragraph (`prev`) taken into account.
-    fn merge_gap(&self, ctx: &Ctx, pb: &mut PageBuilder, mut before: f32, prev: (String, bool, f32, bool, bool)) -> f32 {
-        let (style, ctxl, mut after, after_auto, listed) = prev;
-        let rp = &self.pl.rp;
-        // Contextual spacing suppresses each paragraph's own side of the gap.
-        if style == rp.style {
-            if ctxl {
-                pb.y -= after;
-                before = (before - after).max(0.0);
-                after = 0.0;
-            }
-            if rp.contextual_spacing {
-                before = 0.0;
-            }
-        }
-        // Automatic spacing: none between two list items (as in an HTML list; measured in Word:
-        // any two items, of one list or two, at any level).
-        if listed && self.label.is_some() {
-            if after_auto {
-                pb.y -= after;
-                after = 0.0;
-            }
-            if rp.before_auto {
-                before = 0.0;
-            }
-        }
-        // The space between two paragraphs is the larger of the first's space after and the
-        // second's space before, not their sum.
-        if before > 0.0 && after > 0.0 && !ctx.doc.settings.sum_paragraph_spacing {
-            before = (before - after).max(0.0);
-        }
+    fn merge_gap(&self, ctx: &Ctx, pb: &mut PageBuilder, before: f32, prev: (String, bool, f32, bool, bool)) -> f32 {
+        let (after, before) = paragraph_gap(
+            ctx.doc.settings.sum_paragraph_spacing,
+            before,
+            &self.pl.rp,
+            self.label.is_some(),
+            (&prev.0, prev.1, prev.2, prev.3, prev.4),
+        );
+        pb.y -= prev.2 - after;
         before
     }
 
@@ -565,22 +544,43 @@ impl<'a> Flow<'a> {
                 line.end == LineEnd::PageBreak && self.pl.lines.last().is_some_and(|mark| only_markers(self.p, mark.start..mark.stop))
             });
         let height = self.pl.height + rooms.top + if break_mark { 0.0 } else { rooms.bottom };
-        // It fits by itself where its last line does, that line's leading past its text in the bottom
-        // margin (Word moves a kept double-spaced caption whose text ends above the margin).
-        let own = self.pl.lines.last().map_or(height, |l| height - l.height + fit_height(pb, l, rp, pb.notes.is_empty()));
-        if !(rp.keep_lines || (rp.keep_next && pb.y + own <= pb.bottom + 0.01)) {
+        // The last line on the page may leave its leading in the bottom margin, as `fit_height`
+        // lets it when that line is placed: this paragraph's own, or that of the last line kept
+        // with it. Not when this paragraph brings a footnote: placed, it puts the note area
+        // under the lines that follow, which then need their whole height.
+        let at_margin = pb.at_margin()
+            && pb.notes.is_empty()
+            && (pb.web || !has_lookahead_footnote(ctx.doc, self.p, &self.pl, self.pl.lines.len().saturating_sub(1)));
+        let own_leading = match (rp.line_spacing, self.pl.lines.last()) {
+            (wordcraft_doc::props::LineSpacing::Multiple(m), Some(l)) if m > 1.0 && at_margin && rooms.bottom == 0.0 => leading_below(l),
+            _ => 0.0,
+        };
+        if !(rp.keep_lines || (rp.keep_next && pb.y + height - own_leading <= pb.bottom + 0.01)) {
             return before;
         }
         // A paragraph closing a section that the next one starts on a new page keeps with
         // nothing: what follows is not on this page (Word ignores Keep with next there; measured for a next-page break, odd and even by analogy).
         let closes_page = pb.next_starts_page && self.p.section.is_some();
+        // Lookahead already includes the next paragraph's before-space. Adjust it to the same
+        // collapsed, contextual or automatic gap that actual placement will leave between them.
         // A table starts below the paragraph's space after.
-        let gap = if matches!(ctx.doc.body.get(self.block + 1).map(|b| &**b), Some(Block::Table(_))) { rp.space_after } else { 0.0 };
+        let gap = match ctx.doc.body.get(self.block + 1).map(|b| &**b) {
+            Some(Block::Para(_)) => kept_gap_adjustment(ctx, self.block, rp, self.label.is_some()),
+            Some(Block::Table(_)) => rp.space_after,
+            _ => 0.0,
+        };
+        let (next, leading) = if rp.keep_next && !closes_page {
+            next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone(), pb.web)
+        } else {
+            (0.0, 0.0)
+        };
+        // A terminal keep-with-next (or one closing the page) has no successor height or leading
+        // to reserve. Like ordinary placement, it can leave its own eligible leading in the bottom margin.
         let need = height
-            + if rp.keep_next && !closes_page {
-                gap + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone())
+            + if rp.keep_next && !closes_page && ctx.doc.body.get(self.block.saturating_add(1)).is_some() {
+                gap + next - if at_margin { leading } else { 0.0 }
             } else {
-                0.0
+                -own_leading
             };
         // (Against the whole column: balanced columns grow to hold it.)
         // With the 0.01 pt of slack the other fit checks take. Balancing from Word 2013's layout
@@ -757,7 +757,7 @@ impl<'a> Flow<'a> {
         let tail = last.top + last.height - first.top + rooms.bottom;
         let need = tail
             + gap_after(ctx, self.block, rp, self.label.is_some())
-            + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone());
+            + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone(), pb.web).0;
         // A need no column can hold is left alone, as `keep_together` leaves it.
         if pb.y + need <= pb.bottom + 0.01 || need > column + 0.01 {
             return fit.l1;
@@ -1072,9 +1072,15 @@ fn fit_height(pb: &PageBuilder, l: &para::Line, rp: &wordcraft_doc::resolve::Res
     let at_margin = pb.at_margin();
     match rp.line_spacing {
         // The text (or a taller picture) ends `leading` above the line's bottom.
-        wordcraft_doc::props::LineSpacing::Multiple(m) if m > 1.0 && at_margin && free => (l.height - l.leading).clamp(0.0, l.height),
+        wordcraft_doc::props::LineSpacing::Multiple(m) if m > 1.0 && at_margin && free => l.height - leading_below(l),
         _ => l.height,
     }
+}
+
+/// The leading of a multiple-spaced line below its text: what `fit_height` lets run into the
+/// bottom margin.
+fn leading_below(l: &para::Line) -> f32 {
+    l.leading.clamp(0.0, l.height)
 }
 
 /// Notes too long for the rest of the page continue on the next one: the line still fits if the
@@ -1325,6 +1331,70 @@ fn mirror_shift(rp: &wordcraft_doc::resolve::ResolvedPara, number: u32, web: boo
     right - left
 }
 
+/// The after-space retained from the previous paragraph and the before-space applied to this
+/// one. Placement and keep-with-next lookahead must use the same spacing rules.
+fn paragraph_gap(
+    sum: bool,
+    mut before: f32,
+    rp: &wordcraft_doc::resolve::ResolvedPara,
+    listed: bool,
+    (style, contextual, mut after, after_auto, previous_listed): (&str, bool, f32, bool, bool),
+) -> (f32, f32) {
+    if style == rp.style.as_str() {
+        if contextual {
+            before = (before - after).max(0.0);
+            after = 0.0;
+        }
+        if rp.contextual_spacing {
+            before = 0.0;
+        }
+    }
+    // Automatic spacing disappears between list items, including different lists or levels.
+    if previous_listed && listed {
+        if after_auto {
+            after = 0.0;
+        }
+        if rp.before_auto {
+            before = 0.0;
+        }
+    }
+    if before > 0.0 && after > 0.0 && !sum {
+        before = (before - after).max(0.0);
+    }
+    (after, before)
+}
+
+/// Replace the next paragraph's before-space as `next_first_line` counts it
+/// (`space_before_ahead`) with the effective gap on both sides. The adjustment may be negative
+/// when spacing is suppressed. Non-paragraph boundaries keep the existing chained after-space
+/// contract.
+fn kept_gap_adjustment(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::ResolvedPara, listed: bool) -> f32 {
+    let Some(Block::Para(next)) = ctx.doc.body.get(block + 1).map(|b| &**b) else { return rp.space_after };
+    let next_rp = ctx.doc.styles.resolve_para(&next.props);
+    let (after, before) = paragraph_gap(
+        ctx.doc.settings.sum_paragraph_spacing,
+        next_rp.space_before,
+        &next_rp,
+        ctx.has_label(next),
+        (&rp.style, rp.contextual_spacing, rp.space_after, rp.after_auto, listed),
+    );
+    after + before - space_before_ahead(ctx, block, next, &next_rp)
+}
+
+/// The space before the paragraph after body paragraph `block` (`next`, resolved as `rp`) that
+/// `next_first_line` counts: none when contextual spacing or automatic spacing between list
+/// items drops it (#9208).
+fn space_before_ahead(ctx: &Ctx, block: usize, next: &Paragraph, rp: &wordcraft_doc::resolve::ResolvedPara) -> f32 {
+    let dropped = ctx.doc.body.get(block).is_some_and(|b| match &**b {
+        Block::Para(prev) => {
+            let prp = ctx.doc.styles.resolve_para(&prev.props);
+            (rp.style == prp.style && rp.contextual_spacing) || (rp.before_auto && ctx.has_label(prev) && ctx.has_label(next))
+        }
+        _ => false,
+    });
+    if dropped { 0.0 } else { rp.space_before }
+}
+
 /// The space after body paragraph `block` (resolved as `rp`) that is really left below it: none
 /// when contextual spacing or automatic spacing between list items drops it before the next
 /// paragraph. Same tests as the spacing between paragraphs in `place_para_in_flow`: contextual
@@ -1372,8 +1442,9 @@ fn gap_after(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::ResolvedPara,
 /// of it under keep lines together — or all of it and what it keeps with in turn when it is
 /// kept with the next too (a chain moves together in Word). Word carries a kept heading over
 /// when the paragraph after it cannot start on the page (#966). `new_page`: the next section starts
-/// on a new page, so the chain ends at the paragraph closing this one.
-fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_page: bool, counters: &mut Counters) -> f32 {
+/// on a new page, so the chain ends at the paragraph closing this one. With it, the leading below the
+/// text of the last of those lines, which may run into the bottom margin (`fit_height`).
+fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_page: bool, counters: &mut Counters, web: bool) -> (f32, f32) {
     // Where the paragraph at `block` ends a section, the lists that start over after a section
     // break do before the next one counts, as when it is placed (#7382).
     if let Some(Block::Para(prev)) = ctx.doc.body.get(block).map(|b| &**b)
@@ -1387,6 +1458,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
             let rp = ctx.doc.styles.resolve_para(&p.props);
             let label =
                 p.props.numbering.or(rp.numbering).filter(|n| n.num != 0).and_then(|n| counters.next_label_indexed(&ctx.numbering, n.num, n.level));
+            let listed = label.is_some();
             let pl = match ctx.para_ahead(p, width, label.clone()) {
                 Some(pl) => pl,
                 None => {
@@ -1417,21 +1489,16 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
             // Its border room, unless it joins the paragraph before (or after) in one box.
             let own = Edges::own(&pl, 0, pl.lines.len());
             let top = if joined(ctx.doc, &ctx.doc.body, block + 1, Some(block), None) { 0.0 } else { own.top };
-            // Contextual spacing and automatic spacing between list items drop this paragraph's space before (#9208).
-            let prev_para = ctx.doc.body.get(block).and_then(|b| match &**b {
-                Block::Para(prev) => Some(prev),
-                _ => None,
-            });
-            let dropped_before = prev_para.is_some_and(|prev| {
-                let prp = ctx.doc.styles.resolve_para(&prev.props);
-                (pl.rp.style == prp.style && pl.rp.contextual_spacing) || (pl.rp.before_auto && ctx.has_label(prev) && ctx.has_label(p))
-            });
-            let space_before = if dropped_before { 0.0 } else { pl.rp.space_before };
+            let space_before = space_before_ahead(ctx, block, p, &pl.rp);
             // The paragraph closing the section, when the next section starts a new page, keeps
             // with nothing on this page (Word ignores its Keep with next).
             if pl.rp.keep_next && depth < 8 && !(new_page && p.section.is_some()) {
                 let bottom = if joined(ctx.doc, &ctx.doc.body, block + 1, Some(block + 2), None) { 0.0 } else { own.bottom };
-                space_before + top + pl.height + bottom + pl.rp.space_after + next_first_line(ctx, block + 1, width, depth + 1, new_page, counters)
+                let (next, leading) = next_first_line(ctx, block + 1, width, depth + 1, new_page, counters, web);
+                let gap = kept_gap_adjustment(ctx, block + 1, &pl.rp, listed);
+                // Any note in the kept prefix removes the margin-leading allowance too.
+                let leading = if !web && has_lookahead_footnote(ctx.doc, p, &pl, pl.lines.len().saturating_sub(1)) { 0.0 } else { leading };
+                (space_before + top + pl.height + bottom + gap + next, leading)
             } else {
                 // The room this one needs to start on the page with the kept paragraph before
                 // it (#966).
@@ -1439,16 +1506,29 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
                     (Some(first), Some(last)) => last.top + last.height - first.top,
                     _ => 0.0,
                 };
-                space_before
-                    + top
-                    + if pl.rp.keep_lines {
-                        pl.height
-                    } else if pl.rp.widow_control && pl.lines.len() >= 2 {
-                        // Neither split of three lines is allowed (`settled_end`).
-                        to(if pl.lines.len() == 3 { 2 } else { 1 })
-                    } else {
-                        to(0)
+                let last = if pl.rp.keep_lines {
+                    pl.lines.len().saturating_sub(1)
+                } else if pl.rp.widow_control && pl.lines.len() >= 2 {
+                    // Neither split of three lines is allowed (`settled_end`).
+                    if pl.lines.len() == 3 { 2 } else { 1 }
+                } else {
+                    0
+                };
+                // A page or column break ends the lines on this page and skips widow control
+                // (`ends_page`, `settled_end`): only the lines up to it need the room.
+                let last = if pl.rp.keep_lines || web { last } else { last_before_break(&pl.lines, last) };
+                let need = if pl.rp.keep_lines { pl.height } else { to(last) };
+                // Placement requires the full line height when its candidate range has notes;
+                // only note-free multiple-spacing leading may extend into the bottom margin.
+                let leading = match (pl.rp.line_spacing, pl.lines.get(last)) {
+                    (wordcraft_doc::props::LineSpacing::Multiple(m), Some(l))
+                        if m > 1.0 && (web || !has_lookahead_footnote(ctx.doc, p, &pl, last)) =>
+                    {
+                        leading_below(l)
                     }
+                    _ => 0.0,
+                };
+                (space_before + top + need, leading)
             }
         }
         Some(Block::Table(t)) if t.props.float.is_none() => {
@@ -1457,11 +1537,27 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
             let live = std::mem::replace(&mut ctx.counters, counters.clone());
             let need = table_start_need(ctx, t, block + 1, width);
             ctx.counters = live;
-            need
+            (need, 0.0)
         }
-        Some(Block::Table(_)) => 24.0,
-        None => 0.0,
+        Some(Block::Table(_)) => (24.0, 0.0),
+        None => (0.0, 0.0),
     }
+}
+
+/// The last of `lines` through `last` that a page or column break leaves on the page: the first
+/// line ending in such a break, or `last` when none of them does (and when there are no lines).
+fn last_before_break(lines: &[para::Line], last: usize) -> usize {
+    lines.iter().take(last.saturating_add(1)).position(|l| matches!(l.end, LineEnd::PageBreak | LineEnd::ColumnBreak)).unwrap_or(last)
+}
+
+/// Whether the looked-ahead lines through `last` bring a footnote onto the page, including
+/// references inside inline text boxes. Endnotes do not occupy the page's footnote area.
+fn has_lookahead_footnote(doc: &Document, p: &Paragraph, pl: &ParaLayout, last: usize) -> bool {
+    pl.lines.first().zip(pl.lines.get(last)).is_some_and(|(first, last)| {
+        para_notes(doc, p, pl)
+            .iter()
+            .any(|(ci, id)| *ci >= first.c0 && *ci < last.c1 && doc.parts.get(id).is_some_and(|part| part.kind == wordcraft_doc::PartKind::Footnote))
+    })
 }
 
 #[cfg(test)]
@@ -1478,7 +1574,7 @@ mod tests {
         let room = |doc: &Document| {
             let mut reserved = None;
             crate::pass::with_flow_page(doc, |ctx, pb| {
-                reserved = Some(next_first_line(ctx, 0, pb.col_w(), 0, false, &mut ctx.counters.clone()));
+                reserved = Some(next_first_line(ctx, 0, pb.col_w(), 0, false, &mut ctx.counters.clone(), false).0);
             });
             reserved.expect("the flow page was measured")
         };
@@ -1527,15 +1623,24 @@ mod tests {
             ctx.next_label(doc.body[0].as_para().unwrap());
             let live = ctx.counters.values(&ctx.doc.numbering, num);
             let mut ahead = ctx.counters.clone();
-            next_first_line(ctx, 0, pb.col_w(), 0, false, &mut ahead);
+            next_first_line(ctx, 0, pb.col_w(), 0, false, &mut ahead, false);
             // "Two" counted again from 1 in the look-ahead.
             assert_eq!(ahead.values(&ctx.doc.numbering, num).unwrap()[0], 1);
             assert_eq!(ctx.counters.values(&ctx.doc.numbering, num), live, "the live counters are untouched");
             // From "Two", the table is measured with the look-ahead's counters and gives them back.
             let mut ahead = ctx.counters.clone();
-            next_first_line(ctx, 1, pb.col_w(), 0, false, &mut ahead);
+            next_first_line(ctx, 1, pb.col_w(), 0, false, &mut ahead, false);
             assert_eq!(ctx.counters.values(&ctx.doc.numbering, num), live, "the live counters are put back");
         });
+    }
+
+    #[test]
+    fn the_break_lookahead_reads_no_lines_of_a_paragraph_without_any() {
+        // A kept paragraph's lookahead into a next paragraph with no lines must not index into
+        // them: it keeps the widow-control count it was given.
+        for last in [0, 1, 2] {
+            assert_eq!(last_before_break(&[], last), last);
+        }
     }
 
     #[test]
