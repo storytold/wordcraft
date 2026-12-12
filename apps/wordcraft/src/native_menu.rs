@@ -109,8 +109,11 @@ fn layout_in(lang: i18n::Lang, enabled_mask: u8, chords: &[Option<Chord>; 7]) ->
 
 /// Commands that still run from the application menu while a modal dialog is open: `ui.quit` asks
 /// about unsaved documents through `WordApp::quit`, matching the built-in Quit item and the Dock.
-fn modal_rules() -> ModalRules {
-    ModalRules::default().in_dialogs(["ui.quit"])
+/// While a dialog's text field has focus (`typing`), the Edit commands that [`field_input`] sends to
+/// the field stay enabled too; document actions stay blocked. The revision differs per state so craft applies the change.
+fn modal_rules(typing: bool) -> ModalRules {
+    let edit = EDIT_ITEMS.into_iter().flatten().map(|(id, ..)| id).filter(|id| typing && field_input(id).is_some());
+    ModalRules::default().in_dialogs(std::iter::once("ui.quit").chain(edit)).with_revision(u64::from(typing))
 }
 
 /// What a focused text field gets for an Edit menu command.
@@ -161,7 +164,7 @@ pub(super) fn install(ctx: &egui::Context, app: &WordApp) -> Option<NativeMenu> 
     let chords = edit_chords(keymap.as_deref());
     let mut menu = craft::menu::mac::install(ctx, &layout_in(lang(app), enabled, &chords).bar);
     if let Some(menu) = &mut menu {
-        menu.set_modal_rules(modal_rules());
+        menu.set_modal_rules(modal_rules(typing(ctx)));
     } else {
         log::warn!("the WordCraft application menu could not be installed");
     }
@@ -170,14 +173,13 @@ pub(super) fn install(ctx: &egui::Context, app: &WordApp) -> Option<NativeMenu> 
 
 #[cfg(target_os = "macos")]
 pub(super) fn update(menu: &mut NativeMenu, app: &mut WordApp, ctx: &egui::Context) {
-    menu.set_modal_rules(modal_rules());
-    let gate = |app: &mut WordApp| Gate::default().modal(app.dialog_host_mut().shows_modal()).text_editing(typing(ctx));
+    let typing = typing(ctx);
+    menu.set_modal_rules(modal_rules(typing));
+    let gate = |app: &mut WordApp| Gate::default().modal(app.dialog_host_mut().shows_modal()).text_editing(typing);
     menu.set_gate(gate(app));
     for command in menu.take_clicks(ctx) {
         // Editing commands act on the focused text field, whatever shortcut the item shows.
-        if typing(ctx)
-            && let Some(input) = field_input(&command.id)
-        {
+        if typing && let Some(input) = field_input(&command.id) {
             send_to_field(ctx, input);
             continue;
         }
@@ -187,7 +189,7 @@ pub(super) fn update(menu: &mut NativeMenu, app: &mut WordApp, ctx: &egui::Conte
     }
     menu.set_gate(gate(app));
     let lang = lang(app);
-    let enabled = edit_enabled_mask(app, typing(ctx));
+    let enabled = edit_enabled_mask(app, typing);
     let keymap = craft::ui::runtime::commands::keymap(ctx);
     let chords = edit_chords(keymap.as_deref());
     for clash in menu.sync_with(&(lang.code(), enabled, chords), || layout_in(lang, enabled, &chords)) {
@@ -247,7 +249,7 @@ mod tests {
         let events = fake.events.clone();
         let dispatch_cell = fake.dispatch.clone();
         let mut menu = NativeMenu::new(Box::new(fake));
-        menu.set_modal_rules(modal_rules());
+        menu.set_modal_rules(modal_rules(false));
         menu.set_gate(Gate::default().modal(true));
         let ctx = egui::Context::default();
         menu.sync_with("en", || layout(&|s| s.to_owned()));
@@ -270,6 +272,45 @@ mod tests {
         ]);
         menu.poll(&ctx);
         assert_eq!(menu.take_clicks(&ctx), vec![quit.command.clone(), quit.command]);
+    }
+
+    /// While a dialog's text field has focus the Edit commands stay enabled and clickable under a modal; document actions and
+    /// Edit commands without a focused field do not.
+    #[test]
+    fn edit_commands_pass_modal_rules_while_typing() {
+        let click = |typing: bool, id: &str| {
+            let fake = FakeBackend::default();
+            let synced = fake.synced.clone();
+            let events = fake.events.clone();
+            let dispatch_cell = fake.dispatch.clone();
+            let mut menu = NativeMenu::new(Box::new(fake));
+            menu.set_modal_rules(modal_rules(typing));
+            menu.set_gate(Gate::default().modal(true).text_editing(typing));
+            let ctx = egui::Context::default();
+            menu.sync_with("en", || layout(&|s| s.to_owned()));
+            let bar = synced.borrow();
+            let item = bar
+                .last()
+                .unwrap()
+                .items()
+                .into_iter()
+                .find(|item| item.command.id == id || item.role == Some(ItemRole::About) && id == "about")
+                .unwrap()
+                .clone();
+            drop(bar);
+            let dispatch = dispatch_cell.borrow().as_ref().unwrap().clone();
+            events.borrow_mut().push(
+                // Without a shortcut the click stays a command click, as for Delete or a rebound Copy.
+                dispatch.chosen(&item.command, None, false, false, Default::default(), None),
+            );
+            menu.poll(&ctx);
+            (item.enabled, menu.take_clicks(&ctx).len() == 1)
+        };
+        for id in ["edit.copy", "edit.cut", "text.delete"] {
+            assert_eq!(click(true, id), (true, true), "{id} runs while typing in a dialog");
+        }
+        assert_eq!(click(true, "about"), (false, false), "About stays blocked while typing in a dialog");
+        assert_eq!(click(false, "text.delete"), (false, false), "Delete is blocked under a modal without a focused field");
     }
 
     /// The macOS menu bar exposes an Edit menu with standard clipboard/editing actions so system
