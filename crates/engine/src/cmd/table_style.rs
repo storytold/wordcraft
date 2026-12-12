@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use wordcraft_doc::props::{Align, Border, BorderStyle, Borders, Rgb, TextColor, Underline, VAlign};
-use wordcraft_doc::styles::{PartFormat, Style, StyleKind, TablePart, TableStyleParts, TableStyleProps};
+use wordcraft_doc::styles::{PartFormat, Style, StyleKind, TablePart, TableStyleParts, TableStyleProps, is_normal_table_name};
 use wordcraft_doc::{Block, Table};
 
 use crate::{CmdError, CmdResult, CommandSpec, Session, p};
@@ -82,6 +82,17 @@ fn current_table_style(s: &Session) -> Option<String> {
     s.doc.table(s.sel.focus.story, &tp)?.props.style.clone()
 }
 
+/// Refuse Normal Table's names for any other table style (`id`, or a new one). A table style with
+/// one of them is read as Normal Table, which gives a table nothing, so it would show none of its
+/// formatting. Word refuses the name too ("This style name already exists or is reserved for a
+/// built-in style", measured in Word for Windows).
+pub(crate) fn check_normal_table_name(s: &Session, name: &str, id: Option<&str>) -> Result<(), CmdError> {
+    if is_normal_table_name(name) && !id.and_then(|i| s.doc.styles.get(i)).is_some_and(Style::is_normal_table) {
+        return Err(CmdError::Failed(format!("`{name}` is reserved for the built-in Normal Table style")));
+    }
+    Ok(())
+}
+
 /// The style `table.newStyle` would add for `v`, validated.
 fn build_new(s: &Session, v: &Value) -> Result<Style, CmdError> {
     let name = p::req_str(v, "name")?.trim().to_string();
@@ -91,6 +102,7 @@ fn build_new(s: &Session, v: &Value) -> Result<Style, CmdError> {
     if s.doc.styles.find(&name).is_some() {
         return Err(CmdError::Failed(format!("a style named `{name}` already exists")));
     }
+    check_normal_table_name(s, &name, None)?;
     let based_on = match p::str(v, "basedOn") {
         Some(b) => Some(table_style_id(s, b).ok_or_else(|| CmdError::Params(format!("no table style `{b}`")))?),
         None => table_style_id(s, "TableGrid").or_else(|| table_style_id(s, "TableNormal")),
@@ -147,6 +159,9 @@ fn build_modified(s: &Session, v: &Value) -> Result<Style, CmdError> {
         && s.doc.styles.find(n).is_some_and(|x| x.id != id)
     {
         return Err(CmdError::Failed(format!("a style named `{n}` already exists")));
+    }
+    if let Some(n) = &rename {
+        check_normal_table_name(s, n, Some(&id))?;
     }
     let based_on = match p::str(v, "basedOn") {
         Some(b) => {

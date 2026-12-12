@@ -18095,3 +18095,27 @@ fn a_checked_save_writes_only_over_the_file_it_expects() {
     assert_eq!(crate::io::file_stamp(&path), Some(stamp));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_table_style_cant_take_normal_tables_names() {
+    // Word reads a table style named Normal Table or Table Normal, in any case, as Normal Table,
+    // which gives a table nothing; Word refuses those names for other styles.
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    let normal = s.doc.styles.styles.iter().find(|x| x.is_normal_table()).map(|x| x.name.clone()).expect("Normal Table");
+    for name in ["Normal Table", "Table Normal", "normal table", "TABLE NORMAL"] {
+        assert!(s.run("table.newStyle", &json!({"name": name})).is_err(), "table.newStyle `{name}`");
+    }
+    run(&mut s, "table.newStyle", json!({"name": "Mine", "basedOn": "Table Grid"}));
+    for name in ["Normal Table", "table normal"] {
+        assert!(s.run("table.modifyStyle", &json!({"style": "Mine", "name": name})).is_err(), "table.modifyStyle `{name}`");
+        assert!(s.run("styles.modify", &json!({"style": "Mine", "name": name})).is_err(), "styles.modify `{name}`");
+    }
+    assert!(s.run("styles.modify", &json!({"style": "Mine", "name": "Table Grid"})).is_err(), "another style's name");
+    assert!(s.doc.styles.find("Mine").is_some_and(|x| !x.is_normal_table()), "Mine keeps its name");
+    // Normal Table itself may still take either of its names, and other names stay free.
+    run(&mut s, "table.modifyStyle", json!({"style": normal, "name": "table normal"}));
+    assert!(s.doc.styles.styles.iter().any(|x| x.is_normal_table()));
+    run(&mut s, "styles.modify", json!({"style": "Mine", "name": "Mine Two"}));
+    assert!(s.doc.styles.find("Mine Two").is_some_and(|x| x.kind == wordcraft_doc::styles::StyleKind::Table));
+}

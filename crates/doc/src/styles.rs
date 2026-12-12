@@ -439,12 +439,18 @@ impl TableStyleParts {
     }
 }
 
+/// Whether a table style named `name` is Word's built-in Normal Table (see
+/// [`Style::is_normal_table`]).
+pub fn is_normal_table_name(name: &str) -> bool {
+    ["Normal Table", "Table Normal"].iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
 impl Style {
     /// Whether this is Word's built-in Normal Table. Word goes by the name, in either order and
     /// any case, not by the id or `w:default`; `TableNormal` in one word is just another style
     /// (measured in Word for Windows).
     pub fn is_normal_table(&self) -> bool {
-        self.kind == StyleKind::Table && ["Normal Table", "Table Normal"].iter().any(|n| self.name.eq_ignore_ascii_case(n))
+        self.kind == StyleKind::Table && is_normal_table_name(&self.name)
     }
     /// Table style part `p` as this style alone sets it (the whole table's text formatting and
     /// paragraph alignment are the style's own).
