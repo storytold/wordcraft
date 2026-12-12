@@ -6795,6 +6795,16 @@ mod budget_tests {
     }
 
     #[test]
+    fn concatenated_archive_boundary_respects_entry_budget() {
+        let single = tiny_zip(&[("[Content_Types].xml", content_types()), ("_rels/.rels", package_rels()), ("word/document.xml", document())]);
+        let double = [single.as_slice(), single.as_slice()].concat();
+        let report = validate_bytes_limited(&double, Limits { entries: 1, ..Limits::default() });
+        assert_eq!(report.verdict, Verdict::Incomplete);
+        assert!(report.coverage_notes.iter().any(|note| note.contains("could not resolve a candidate boundary")));
+        assert!(!report.findings.iter().any(|finding| finding.rule == "PKG-CONCATENATED"));
+    }
+
+    #[test]
     fn media_magic_explains_an_alternate_decode_budget_stop() {
         let jpeg = test_jpeg(128);
         assert!(jpeg.len() < 4096);
