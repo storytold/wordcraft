@@ -1064,7 +1064,7 @@ fn deleting_a_comment_deletes_replies_to_replies() {
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc.comments.keys().map(|k| u64::from(*k)).collect::<Vec<_>>(), vec![root, reply, nested]);
     assert_eq!(parts(&s), before);
-    assert_eq!(anchors(&s).len(), 2);
+    assert_eq!(anchors(&s).len(), 6, "a reply is anchored with the comment it answers");
 }
 
 /// Resolving from the root, the caret or a nested reply changes the whole discussion in one
@@ -1190,7 +1190,7 @@ fn delete_all_resolved_comments_keeps_the_open_ones() {
 
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc.comments.len(), 4);
-    assert_eq!(anchors(&s).len(), 6);
+    assert_eq!(anchors(&s).len(), 8);
 }
 
 /// #7818: with nothing resolved, Delete All Resolved Comments leaves every comment.
@@ -1201,7 +1201,51 @@ fn delete_all_resolved_comments_without_resolved_ones_keeps_all() {
     let out = s.run("review.deleteComment", &json!({"resolved": true})).unwrap();
     assert_eq!(out["deleted"], json!([]));
     assert_eq!(s.doc.comments.len(), 4);
-    assert_eq!(anchors(&s).len(), 6);
+    assert_eq!(anchors(&s).len(), 8);
+}
+
+/// #10212: a reply to a comment that spans two paragraphs gets its start marker in the first one
+/// and its end marker in the second, next to the parent's, and the caret stays on its text.
+#[test]
+fn a_reply_to_a_comment_over_two_paragraphs_is_anchored_at_both_ends() {
+    use wordcraft_doc::StoryRef;
+    use wordcraft_doc::para::InlineObject;
+    let mut s = Session::new(Document::new());
+    s.view.proofing = false;
+    s.run("document.setText", &json!({"text": "hello\nworld"})).unwrap();
+    assert_eq!(s.doc.para_paths(StoryRef::Body).len(), 2, "two paragraphs");
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 1, "off": 5}})).unwrap();
+    let root = s.run("review.newComment", &json!({"text": "root"})).unwrap()["id"].as_u64().unwrap();
+    let reply = s.run("review.reply", &json!({"id": root, "text": "reply"})).unwrap()["id"].as_u64().unwrap();
+    let mut marks = Vec::new();
+    for (n, path) in s.doc.para_paths(StoryRef::Body).into_iter().enumerate() {
+        let para = s.doc.para(StoryRef::Body, &path).unwrap();
+        for o in para.object_offsets() {
+            match para.object_at(o) {
+                Some(InlineObject::CommentStart { id }) => marks.push((n, "start", u64::from(*id))),
+                Some(InlineObject::CommentEnd { id }) => marks.push((n, "end", u64::from(*id))),
+                _ => {}
+            }
+        }
+    }
+    assert!(marks.contains(&(0, "start", root)) && marks.contains(&(1, "end", root)), "the root keeps its markers: {marks:?}");
+    assert!(marks.contains(&(0, "start", reply)), "the reply starts with the root: {marks:?}");
+    assert!(marks.contains(&(1, "end", reply)), "the reply ends with the root: {marks:?}");
+}
+
+/// #10212: adding a reply puts markers in front of the caret; the caret stays on the same text.
+#[test]
+fn a_reply_does_not_move_the_caret_off_its_text() {
+    let mut s = Session::new(Document::new());
+    s.view.proofing = false;
+    s.run("document.setText", &json!({"text": "hello world"})).unwrap();
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+    let root = s.run("review.newComment", &json!({"text": "root"})).unwrap()["id"].as_u64().unwrap();
+    s.run("select.text", &json!({"text": "world"})).unwrap();
+    s.run("review.reply", &json!({"id": root, "text": "reply"})).unwrap();
+    let (a, b) = s.sel.ordered();
+    let para = s.doc.para_at(&a).unwrap();
+    assert_eq!(para.text.get(a.off..b.off), Some("world"), "the selection is still on `world`");
 }
 
 /// #7818: Review › Delete › Delete All Comments in Document deletes every comment, reply and
@@ -1369,6 +1413,46 @@ fn comment_in_header_version(s: &mut Session, option: &str, page: usize) -> (u64
     s.run(option, &json!({"value": false})).unwrap();
     s.run("caret.docStart", &json!({})).unwrap();
     header
+}
+
+#[test]
+fn a_reply_is_anchored_in_a_temporarily_hidden_header() {
+    let mut s = Session::new(Document::new());
+    let option = "layout.differentFirstPage";
+    let (root, story) = comment_in_header_version(&mut s, option, 0);
+    let reply = s.run("review.reply", &json!({"id": root, "text": "reply"})).unwrap()["id"].as_u64().unwrap();
+    s.run(option, &json!({"value": true})).unwrap();
+    assert!(listed(&mut s).contains(&(reply, Some(story))), "the reply has a stored anchor in the header after reopening it");
+}
+
+#[test]
+fn a_reply_keeps_formatting_carried_by_backspace_at_the_same_text() {
+    let mut s = Session::new(Document::from_text("hello worldX"));
+    s.view.proofing = false;
+    s.run("select.text", &json!({"text": "hello"})).unwrap();
+    let root = s.run("review.newComment", &json!({"text": "root"})).unwrap()["id"].as_u64().unwrap();
+    s.run("select.text", &json!({"text": "X"})).unwrap();
+    s.run("format.bold", &json!({"value": true})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.backspace", &json!({})).unwrap();
+    assert_eq!(s.waiting().and_then(|props| props.bold), Some(true));
+    s.run("review.reply", &json!({"id": root, "text": "reply"})).unwrap();
+    assert_eq!(s.waiting().and_then(|props| props.bold), Some(true));
+}
+
+#[test]
+fn a_reply_from_a_header_preserves_the_body_caret_on_return() {
+    let mut s = Session::new(Document::from_text("hello world"));
+    s.view.proofing = false;
+    s.run("select.text", &json!({"text": "hello"})).unwrap();
+    let root = s.run("review.newComment", &json!({"text": "root"})).unwrap()["id"].as_u64().unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    s.run("text.insert", &json!({"text": "header"})).unwrap();
+    s.run("review.reply", &json!({"id": root, "text": "reply"})).unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "!"})).unwrap();
+    assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body), "hello world!");
 }
 
 /// A first-page or even-page header is hidden while its option is off: its comments have no

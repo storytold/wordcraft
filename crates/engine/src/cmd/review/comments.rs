@@ -78,7 +78,66 @@ pub(super) fn reply(s: &mut Session, v: &Value) -> CmdResult {
             ..Default::default()
         },
     );
+    anchor_reply(s, parent, id)?;
     Ok(json!({"id": id}))
+}
+
+/// Anchors a reply over the range of the comment that started its thread, as Word writes it: the
+/// reply's start marker just after the parent's start, its end marker just after the parent's end
+/// (#10212). Word does not show a reply whose anchor is missing from the story.
+fn anchor_reply(s: &mut Session, parent: u32, id: u32) -> Result<(), CmdError> {
+    let props = Default::default();
+    let width = wordcraft_doc::para::OBJ.len_utf8();
+    // Find both of the parent's markers first: a comment over several paragraphs keeps them in
+    // different ones.
+    let mut start: Option<Pos> = None;
+    let mut end: Option<Pos> = None;
+    // A reply can be added by ID even when the comment's header or other story is hidden.
+    // Search stored document stories, but not the comments' own text.
+    let stories = std::iter::once(StoryRef::Body)
+        .chain(s.doc.parts.iter().filter(|(_, part)| part.kind != PartKind::Comment).map(|(&id, _)| StoryRef::Part(id)));
+    let stories: Vec<_> = stories.collect();
+    'find: for story in stories {
+        for path in s.doc.para_paths(story) {
+            let Some(para) = s.doc.para(story, &path) else { continue };
+            for o in para.object_offsets() {
+                match para.object_at(o) {
+                    Some(InlineObject::CommentStart { id: x }) if *x == parent && start.is_none() => {
+                        start = Some(Pos { story, path: path.clone(), off: o + width });
+                    }
+                    Some(InlineObject::CommentEnd { id: x }) if *x == parent && end.is_none() => {
+                        end = Some(Pos { story, path: path.clone(), off: o + width });
+                    }
+                    _ => {}
+                }
+            }
+            if start.is_some() && end.is_some() {
+                break 'find;
+            }
+        }
+    }
+    let mut marks: Vec<(Pos, InlineObject)> = Vec::new();
+    if let Some(at) = end {
+        marks.push((at, InlineObject::CommentEnd { id }));
+    }
+    if let Some(at) = start {
+        marks.push((at, InlineObject::CommentStart { id }));
+    }
+    // In one paragraph the later position goes first, so the first insertion can't move the second.
+    if marks.len() == 2 && marks[0].0.story == marks[1].0.story && marks[0].0.path == marks[1].0.path && marks[0].0.off < marks[1].0.off {
+        marks.swap(0, 1);
+    }
+    for (at, object) in marks {
+        s.doc.insert_object(&at, object, &props)?;
+        // Keep the caret or selection on the text it was on: the marker went in before it.
+        let saved = s.hf_return.iter_mut().flat_map(|sel| [&mut sel.anchor, &mut sel.focus]);
+        for pt in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().chain(s.pending_at.iter_mut()).chain(saved) {
+            if pt.story == at.story && pt.path == at.path && pt.off >= at.off {
+                pt.off += width;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// An id no comment has: one past the largest, or the lowest free one once a file used `u32::MAX`.
