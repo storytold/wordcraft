@@ -840,6 +840,22 @@ pub(crate) fn judge_num_fmt(val: &GrammarAttrValue, part: &str, path: impl FnOnc
     }
 }
 
+/// Markup-compatibility state delivered with one element event: the
+/// `mc:Ignorable` namespace URIs and `mc:ProcessContent` qualified names
+/// in effect for the element (its own attributes already resolved
+/// against the in-scope namespace bindings by the scanner), plus whether
+/// any of those attributes could not be delivered or resolved.
+pub(crate) struct McCompat<'a> {
+    /// Namespace URIs named by in-scope `mc:Ignorable` prefixes.
+    pub ignorable_ns: &'a [String],
+    /// `(namespace URI, local name)` pairs named by in-scope
+    /// `mc:ProcessContent` values.
+    pub process: &'a [(String, String)],
+    /// An `mc:Ignorable`/`mc:ProcessContent` attribute was present but
+    /// unreadable, or one of its tokens could not be resolved.
+    pub unresolved: bool,
+}
+
 /// Inputs describing one XML start or empty element for [`GrammarWalk`].
 pub(crate) struct ElementEvent<'a> {
     pub ns: Option<&'a [u8]>,
@@ -849,6 +865,7 @@ pub(crate) struct ElementEvent<'a> {
     pub ns_unknown: bool,
     pub suppressed: bool,
     pub numfmt_val: &'a GrammarAttrValue,
+    pub mc: &'a McCompat<'a>,
 }
 
 /// One open XML element tracked by [`GrammarWalk`].
@@ -863,6 +880,19 @@ struct WalkFrame {
     uncertain_locals: Vec<String>,
     grammar: Option<GFrame>,
     suppressed: bool,
+    /// This element is an `mc:ProcessContent` wrapper: a consumer that
+    /// does not understand its (ignorable) namespace unwraps it, so its
+    /// children effectively belong to the nearest non-wrapper ancestor.
+    wrapper: bool,
+    /// The `mc:Ignorable` namespace URIs in effect for this element's
+    /// children (inherited state merged with this element's own).
+    mce_ignorable: Vec<String>,
+    /// The `mc:ProcessContent` `(namespace URI, local name)` pairs in
+    /// effect for this element's children.
+    mce_process: Vec<(String, String)>,
+    /// The merged MCE state for this element's children is unresolved
+    /// (an MCE attribute could not be delivered or resolved).
+    mce_unresolved: bool,
 }
 
 impl WalkFrame {
@@ -908,6 +938,17 @@ impl WalkFrame {
     }
 }
 
+/// The outcome of entering one element: its grammar frame, whether it is
+/// an `mc:ProcessContent` wrapper, and the MCE state in effect for its
+/// children.
+struct Entered {
+    grammar: Option<GFrame>,
+    wrapper: bool,
+    ignorable: Vec<String>,
+    process: Vec<(String, String)>,
+    unresolved: bool,
+}
+
 /// Per-part streaming grammar walk, inactive (zero work) when the part has no
 /// active [`GrammarScope`].
 pub(crate) struct GrammarWalk {
@@ -919,6 +960,7 @@ pub(crate) struct GrammarWalk {
     cap_noted: bool,
     unreadable_attr_noted: bool,
     unresolved_attr_noted: bool,
+    mce_noted: bool,
 }
 
 impl GrammarWalk {
@@ -942,6 +984,7 @@ impl GrammarWalk {
             cap_noted: false,
             unreadable_attr_noted: false,
             unresolved_attr_noted: false,
+            mce_noted: false,
         }
     }
 
@@ -1065,19 +1108,43 @@ impl GrammarWalk {
     }
 
     /// Observe an opening or empty element and return its selected grammar
-    /// frame (if not suppressed).
-    fn enter_element(&mut self, ev: &ElementEvent<'_>, part: &str, segment: &str, acc: &mut Acc) -> Option<GFrame> {
+    /// frame (if not suppressed), whether the element is an
+    /// `mc:ProcessContent` wrapper, and the MCE state in effect for its
+    /// children.
+    fn enter_element(&mut self, ev: &ElementEvent<'_>, part: &str, segment: &str, acc: &mut Acc) -> Entered {
         observation_contract! {
             rules: "-";
-            collections: "field.fallback_noted*1,field.frames*5";
+            collections: "field.fallback_noted*1,field.ignorable_ns*1,field.mce_ignorable*1,field.mce_process*1,field.frames*9,field.process*1,type.Vec*4";
             scope: "streaming grammar evaluation for one XML start/empty event";
             loss: "DTD internal subset (taint forces lower-bound ordinals and ATTLIST suppresses all grammar checks), suppressed mc:AlternateContent subtrees, unresolved namespaces, undeliverable w:val values, unresolved-prefix val attributes, or >32 unmodelled child names";
-            fallback: "records distinct isolated informational grammar notes for DTD taint, undeliverable values, and unresolved attribute identity, propagates parent lower-bound uncertainty for DTD taint, mc:AlternateContent, and unresolved-namespace children, enforces finite limits for explicitly declared cross-namespace child slots while leaving child subtrees out of scope, never calls set_incomplete(), emits Warning only";
+            fallback: "records distinct isolated informational grammar notes for DTD taint, undeliverable values, unresolved attribute identity, and an mc:ProcessContent element whose effective parent could not be resolved, propagates parent lower-bound uncertainty for DTD taint, mc:AlternateContent, and unresolved-namespace children, enforces finite limits for explicitly declared cross-namespace child slots while leaving child subtrees out of scope, never calls set_incomplete(), emits Warning only";
             package_loss: "independent";
         }
 
+        // Merged markup-compatibility scope for this element and its
+        // children: the inherited state from the open frames, merged with
+        // this element's own delivered mc:Ignorable / mc:ProcessContent
+        // (ECMA-376 Part 3 sections 9.2 and 9.4).
+        let mut ignorable: Vec<String> = Vec::new();
+        let mut process: Vec<(String, String)> = Vec::new();
+        let mut unresolved = ev.mc.unresolved;
+        if let Some(parent) = self.frames.last() {
+            ignorable.clone_from(&parent.mce_ignorable);
+            process.clone_from(&parent.mce_process);
+            unresolved = unresolved || parent.mce_unresolved;
+        }
+        for ns in ev.mc.ignorable_ns {
+            if !ignorable.contains(ns) {
+                ignorable.push(ns.clone());
+            }
+        }
+        for pair in ev.mc.process {
+            if !process.contains(pair) {
+                process.push(pair.clone());
+            }
+        }
         if ev.suppressed || self.is_attlist_tainted() {
-            return None;
+            return Entered { grammar: None, wrapper: false, ignorable, process, unresolved };
         }
         if self.scope == GrammarScope::Wml && ev.ns == Some(NS_W.as_bytes()) && ev.local == "numFmt" {
             match judge_num_fmt(ev.numfmt_val, part, || render_path(&self.frames, segment), acc) {
@@ -1098,18 +1165,45 @@ impl GrammarWalk {
                 _ => {}
             }
         }
+        // Whether this element is a compatibility wrapper: its qualified
+        // name is named by the in-scope mc:ProcessContent and its
+        // namespace is named by mc:Ignorable, so a consumer that does not
+        // understand it unwraps it and its children take the nearest
+        // non-wrapper ancestor as their effective parent. A named element
+        // whose namespace is not ignorable (or whose MCE state is
+        // unresolved) cannot be resolved to an effective parent.
+        let ns_uri = ev.ns.map(|b| String::from_utf8_lossy(b).into_owned());
+        let exact = ns_uri.as_ref().is_some_and(|ns| process.iter().any(|(pns, pl)| pns == ns && pl == ev.local));
+        let local_match = process.iter().any(|(_, pl)| pl == ev.local);
+        let ignorable_elem = ns_uri.as_ref().is_some_and(|ns| ignorable.contains(ns));
+        let wrapper = exact && ignorable_elem;
+        let unresolved_candidate = !wrapper && ((exact && !ignorable_elem) || (unresolved && local_match));
         let child = display_name(ev.ns, ev.local, ev.ns_unknown);
-        if let Some((parent, ancestors)) = self.frames.split_last_mut() {
+        if let Some(parent) = self.frames.last_mut() {
             if ev.is_alt {
                 parent.all_ordinals_lower_bound = true;
             }
             if ev.unresolved {
                 parent.mark_local_uncertain(ev.local);
             }
+        }
+        let eff = self.frames.iter().rposition(|f| !f.wrapper);
+        if let Some(eff_idx) = eff {
+            let (ancestors, rest) = self.frames.split_at_mut(eff_idx);
+            let parent = &mut rest[0];
             let parent_segment = parent.segment.as_str();
             if let Some(pg) = &mut parent.grammar {
                 if ev.is_alt || ev.unresolved {
                     pg.child_set_incomplete = true;
+                }
+                if unresolved_candidate {
+                    pg.child_set_incomplete = true;
+                    if !self.mce_noted {
+                        self.mce_noted = true;
+                        acc.note_grammar(format!(
+                            "{part} has a markup-compatibility mc:ProcessContent element whose effective parent could not be resolved; grammar required-child checks are incomplete here"
+                        ));
+                    }
                 }
                 if pg.observe(&child) && !self.cap_noted {
                     self.cap_noted = true;
@@ -1125,9 +1219,10 @@ impl GrammarWalk {
                 }
             }
         }
-        let parent = match self.frames.last() {
-            None => Parent::Root,
-            Some(f) => match &f.grammar {
+        let parent = match eff {
+            None if self.frames.is_empty() => Parent::Root,
+            None => Parent::Unmodelled,
+            Some(idx) => match &self.frames[idx].grammar {
                 Some(g) if !g.is_fallback() => Parent::Modelled(g.type_key()),
                 _ => Parent::Unmodelled,
             },
@@ -1139,14 +1234,14 @@ impl GrammarWalk {
         {
             acc.note_grammar(format!("grammar model for {} in {part} could not be selected by parent context; cardinality not checked", f.name()));
         }
-        opened.frame
+        Entered { grammar: opened.frame, wrapper, ignorable, process, unresolved }
     }
 
     /// Process a start tag (`Event::Start`).
     pub(crate) fn open(&mut self, ev: &ElementEvent<'_>, part: &str, acc: &mut Acc) {
         observation_contract! {
             rules: "-";
-            collections: "field.frames*1,type.HashMap*1,type.Vec*1";
+            collections: "field.ignorable*1,field.frames*1,field.process*1,type.HashMap*1,type.Vec*1";
             scope: "push one XML start-element frame onto the per-part grammar stack";
             loss: "inactive/conflicting scope or ATTLIST-tainted DOCTYPE is a no-op";
             fallback: "suppressed subtrees keep stack balance without emitting grammar findings";
@@ -1157,15 +1252,19 @@ impl GrammarWalk {
             return;
         }
         let segment = if ev.suppressed { String::new() } else { self.next_segment(ev) };
-        let grammar = self.enter_element(ev, part, &segment, acc);
+        let entered = self.enter_element(ev, part, &segment, acc);
         self.frames.push(WalkFrame {
             segment,
             child_counts: HashMap::new(),
             unmodelled_path_names: 0,
             all_ordinals_lower_bound: false,
             uncertain_locals: Vec::new(),
-            grammar,
+            grammar: entered.grammar,
             suppressed: ev.suppressed,
+            wrapper: entered.wrapper,
+            mce_ignorable: entered.ignorable,
+            mce_process: entered.process,
+            mce_unresolved: entered.unresolved,
         });
     }
 
@@ -1184,7 +1283,7 @@ impl GrammarWalk {
             return;
         }
         let segment = if ev.suppressed { String::new() } else { self.next_segment(ev) };
-        if let Some(g) = self.enter_element(ev, part, &segment, acc)
+        if let Some(g) = self.enter_element(ev, part, &segment, acc).grammar
             && !self.is_dtd_tainted()
         {
             close(&g, part, || render_path(&self.frames, &segment), acc);
