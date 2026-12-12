@@ -265,6 +265,11 @@ pub(crate) struct GFrame {
     /// Order state (`GRAMMAR-ORDER`): the maximum slot position seen so far
     /// among this element's children.
     last_position: Option<u16>,
+    /// Order state: the maximum slot position seen so far among this
+    /// element's children that sit in a `Sequence` compositor. Only
+    /// sequence-backed positions can ground a `GRAMMAR-ORDER` finding;
+    /// positions inside a `Choice` group carry no ordering constraint.
+    seq_position: Option<u16>,
     /// Order state: an order finding was already emitted for this element.
     order_reported: bool,
 }
@@ -422,6 +427,7 @@ pub(crate) fn child_frame(parent: &Parent<'_>, ns: Option<&[u8]>, local: &str, s
                 capped: false,
                 child_set_incomplete: false,
                 last_position: None,
+                seq_position: None,
                 order_reported: false,
             }),
             fallback: false,
@@ -438,6 +444,7 @@ pub(crate) fn child_frame(parent: &Parent<'_>, ns: Option<&[u8]>, local: &str, s
                 capped: false,
                 child_set_incomplete: false,
                 last_position: None,
+                seq_position: None,
                 order_reported: false,
             }),
             fallback: true,
@@ -661,7 +668,7 @@ pub(crate) fn is_modelled(name: &str) -> bool {
 }
 
 /// Judge one observed child of an open element (`GRAMMAR-CHILD-NOT-ALLOWED`,
-/// `GRAMMAR-CHILD-TOO-MANY`, and `GRAMMAR-ORDER` inside `w:rPr`).
+/// `GRAMMAR-CHILD-TOO-MANY`, and sequence-backed `GRAMMAR-ORDER` inside `w:rPr`).
 /// `GRAMMAR-CHILD-TOO-MANY` fires once at the crossing occurrence (`max + 1`)
 /// and always reports a lower bound (`has at least {n}`) because additional
 /// siblings may follow in the stream (or earlier uncertain siblings may precede
@@ -726,36 +733,49 @@ pub(crate) fn judge_child(frame: &mut GFrame, child: &str, part: &str, child_pat
 }
 
 /// Judge one child's position inside a `w:rPr` (`GRAMMAR-ORDER`).
+///
+/// Only actual sequence constraints in the XSDs ground a finding. The
+/// `EG_RPrBase` members of `CT_RPr` all sit in one unbounded `Choice`
+/// (`EG_RPrBase`, repeated zero or more times via `EG_RPrContent`, in both
+/// the Strict and Transitional `wml.xsd`), so their relative order is legal
+/// in either direction and is never judged. The one sequence-backed
+/// constraint in this type is the trailing `Sequence` slot (`w:rPrChange`),
+/// which the schema places after the repeated choice group: a choice-group
+/// member appearing after it, or a sequence slot appearing before a sibling
+/// the sequence places after it, is out of order.
 fn judge_order(frame: &mut GFrame, model: &TypeModel, child: &str, part: &str, child_path: impl FnOnce() -> String, acc: &mut Acc) {
     observation_contract! {
         rules: "GRAMMAR-ORDER";
         collections: "-";
-        scope: "direct child declaration order inside w:rPr (EG_RPrBase schema order)";
+        scope: "direct child sequence order inside w:rPr (the Sequence slot after the EG_RPrBase choice group in CT_RPr; ordering inside the choice group is not judged)";
         loss: "none";
-        fallback: "fires at most once per w:rPr element at the first inversion; Warning only";
+        fallback: "fires at most once per w:rPr element at the first sequence inversion; Warning only";
         package_loss: "independent";
     }
 
     let Some(slot) = slot_of(model, child) else { return };
     let pos = slot.position;
-    if let Some(last) = frame.last_position
-        && pos < last
-        && !frame.order_reported
-    {
+    let sequence_inversion = (slot.compositor == Compositor::Sequence && frame.last_position.is_some_and(|last| pos < last))
+        || frame.seq_position.is_some_and(|seq| pos < seq);
+    if sequence_inversion && !frame.order_reported {
         frame.order_reported = true;
-        let earlier = model.children.iter().find(|c| c.position == last).map_or("?", |c| c.name);
+        let earlier_pos = if slot.compositor == Compositor::Sequence { frame.last_position } else { frame.seq_position };
+        let earlier = earlier_pos.and_then(|p| model.children.iter().find(|c| c.position == p)).map_or("?", |c| c.name);
         let path = child_path();
         acc.add_grammar(
             "GRAMMAR-ORDER",
             Some(part.to_string()),
             format!(
-                "{child} at {path} in {part} is out of order in {}: it appears after {earlier}, but Word reads run properties in schema order and may drop {child}",
-                frame.name
+                "{child} at {path} in {part} is out of order in {}: it appears after {earlier}, but the sequence in {} places {earlier} after {child}",
+                frame.name, model.key
             ),
         );
     }
     if frame.last_position.is_none_or(|l| pos > l) {
         frame.last_position = Some(pos);
+    }
+    if slot.compositor == Compositor::Sequence && frame.seq_position.is_none_or(|s| pos > s) {
+        frame.seq_position = Some(pos);
     }
 }
 
@@ -1426,29 +1446,38 @@ mod tests {
 
     #[test]
     fn judge_child_order_in_rpr_fires_once() {
+        // Choice-group members (EG_RPrBase is an unbounded Choice in both
+        // schemas) are legal in either order: sz before rFonts, and the
+        // reverse, both stay silent.
+        for order in [["w:sz", "w:rFonts"], ["w:rFonts", "w:sz"]] {
+            let mut opened = select("w:rPr", Some("w:CT_R"), GrammarScope::Wml);
+            let frame = opened.frame.as_mut().expect("rPr frame");
+            let mut acc = Acc::default();
+            for child in order {
+                frame.observe(child);
+                judge_child(frame, child, "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:x[1]".to_string(), &mut acc);
+            }
+            let acc_report = acc.finish();
+            assert!(acc_report.findings.is_empty(), "choice-group order must not fire: {:?}", acc_report.findings);
+        }
+        // The sequence-backed constraint: w:rPrChange is a Sequence slot
+        // after the choice group, so a choice member after it fires once.
         let mut opened = select("w:rPr", Some("w:CT_R"), GrammarScope::Wml);
         let frame = opened.frame.as_mut().expect("rPr frame");
         let mut acc = Acc::default();
-        frame.observe("w:sz");
-        judge_child(frame, "w:sz", "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:sz[1]".to_string(), &mut acc);
-        frame.observe("w:rFonts");
-        judge_child(frame, "w:rFonts", "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:rFonts[1]".to_string(), &mut acc);
         frame.observe("w:b");
         judge_child(frame, "w:b", "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:b[1]".to_string(), &mut acc);
+        frame.observe("w:rPrChange");
+        judge_child(frame, "w:rPrChange", "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:rPrChange[1]".to_string(), &mut acc);
+        frame.observe("w:rFonts");
+        judge_child(frame, "w:rFonts", "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:rFonts[1]".to_string(), &mut acc);
+        frame.observe("w:sz");
+        judge_child(frame, "w:sz", "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:sz[1]".to_string(), &mut acc);
         let acc_report = acc.finish();
         let hits: Vec<_> = acc_report.findings.iter().filter(|f| f.rule == "GRAMMAR-ORDER").collect();
         assert_eq!(hits.len(), 1, "{:?}", acc_report.findings);
         assert_eq!(hits[0].severity, Severity::Warning);
-        assert!(hits[0].message.contains("w:rFonts") && hits[0].message.contains("w:rPr[1]/w:rFonts[1]"), "{:?}", hits[0]);
-        let mut opened = select("w:rPr", Some("w:CT_R"), GrammarScope::Wml);
-        let frame = opened.frame.as_mut().expect("rPr frame");
-        let mut acc = Acc::default();
-        frame.observe("w:rFonts");
-        judge_child(frame, "w:rFonts", "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:rFonts[1]".to_string(), &mut acc);
-        frame.observe("w:sz");
-        judge_child(frame, "w:sz", "word/document.xml", || "w:document/w:body[1]/w:p[1]/w:r[1]/w:rPr[1]/w:sz[1]".to_string(), &mut acc);
-        let acc_report = acc.finish();
-        assert!(acc_report.findings.is_empty(), "{:?}", acc_report.findings);
+        assert!(hits[0].message.contains("w:rFonts") && hits[0].message.contains("w:rPrChange"), "{:?}", hits[0]);
     }
 
     #[test]
@@ -1617,6 +1646,7 @@ mod tests {
                 capped: false,
                 child_set_incomplete: false,
                 last_position: None,
+                seq_position: None,
                 order_reported: false,
             };
             for c in children {

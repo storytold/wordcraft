@@ -310,39 +310,55 @@ fn grammar_child_too_many_fires_once_at_crossing_as_warning() {
 }
 
 #[test]
-fn grammar_order_fires_once_per_rpr_as_warning_and_ignores_ppr() {
-    // Run w:rPr inversion: w:sz before w:rFonts fires with exact occurrence path.
+fn grammar_order_choice_group_is_silent_and_sequence_slot_fires_once_per_rpr() {
+    // Choice-group control (the review's reproduced shape): w:sz and
+    // w:rFonts are both members of the unbounded EG_RPrBase Choice
+    // (repeated via EG_RPrContent in both Strict and Transitional
+    // wml.xsd), so either order is legal and draws no GRAMMAR-ORDER.
     let mut d = Doc::minimal();
     d.set_document(r#"<w:p><w:r><w:rPr><w:sz w:val="24"/><w:rFonts w:ascii="Aptos"/></w:rPr><w:t>x</w:t></w:r></w:p>"#);
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass);
+    assert!(rule_findings(&report, "GRAMMAR-ORDER").is_empty(), "{:?}", report.findings);
+
+    // The reverse order is equally legal.
+    d.set_document(r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Aptos"/><w:sz w:val="24"/></w:rPr><w:t>x</w:t></w:r></w:p>"#);
+    assert!(rule_findings(&validate(&d), "GRAMMAR-ORDER").is_empty());
+
+    // Any permutation of choice-group members stays silent.
+    d.set_document(
+        r#"<w:p><w:r><w:rPr><w:sz w:val="24"/><w:color w:val="FF0000"/><w:rFonts w:ascii="Aptos"/><w:b/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+    );
+    assert!(rule_findings(&validate(&d), "GRAMMAR-ORDER").is_empty());
+
+    // The sequence-backed constraint: w:rPrChange is a Sequence slot after
+    // the choice group in CT_RPr, so a choice member after it fires once,
+    // at the first inversion, as a Warning.
+    d.set_document(concat!(
+        r#"<w:p><w:r><w:rPr><w:b/><w:rPrChange w:id="7" w:author="A" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange>"#,
+        r#"<w:rFonts w:ascii="Aptos"/><w:sz w:val="24"/></w:rPr><w:t>x</w:t></w:r></w:p>"#
+    ));
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Pass);
     let hits = rule_findings(&report, "GRAMMAR-ORDER");
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0].severity, Severity::Warning);
     assert_eq!(hits[0].evidence, Evidence::MsDocumented);
-    assert!(hits[0].message.contains("w:rFonts") && hits[0].message.contains("w:rPr[1]/w:rFonts[1]"), "{:?}", hits[0]);
-
-    // Multiple inversions in one w:rPr still fire only once, at the first inversion.
-    d.set_document(
-        r#"<w:p><w:r><w:rPr><w:sz w:val="24"/><w:color w:val="FF0000"/><w:rFonts w:ascii="Aptos"/><w:b/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+    assert!(
+        hits[0].message.contains("w:rFonts") && hits[0].message.contains("w:rPr[1]/w:rFonts[1]") && hits[0].message.contains("w:rPrChange"),
+        "{:?}",
+        hits[0]
     );
-    let report = validate(&d);
-    let hits = rule_findings(&report, "GRAMMAR-ORDER");
-    assert_eq!(hits.len(), 1, "{hits:?}");
-    assert!(hits[0].message.contains("w:color") && hits[0].message.contains("w:rPr[1]/w:color[1]"), "{:?}", hits[0]);
-
-    // Schema order stays silent.
-    d.set_document(
-        r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Aptos"/><w:b/><w:color w:val="FF0000"/><w:sz w:val="24"/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
-    );
-    assert!(rule_findings(&validate(&d), "GRAMMAR-ORDER").is_empty());
 
     // Paragraph-mark w:rPr inside w:pPr is in scope too.
-    d.set_document(r#"<w:p><w:pPr><w:rPr><w:sz w:val="24"/><w:rFonts w:ascii="Aptos"/></w:rPr></w:pPr></w:p>"#);
+    d.set_document(concat!(
+        r#"<w:p><w:pPr><w:rPr><w:rPrChange w:id="7" w:author="A" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange>"#,
+        r#"<w:sz w:val="24"/></w:rPr></w:pPr></w:p>"#
+    ));
     let report = validate(&d);
     let hits = rule_findings(&report, "GRAMMAR-ORDER");
     assert_eq!(hits.len(), 1, "{hits:?}");
-    assert!(hits[0].message.contains("w:pPr[1]/w:rPr[1]/w:rFonts[1]"), "{:?}", hits[0]);
+    assert!(hits[0].message.contains("w:pPr[1]/w:rPr[1]/w:sz[1]"), "{:?}", hits[0]);
 
     // Inverted w:pPr is intentionally out of scope.
     d.set_document(r#"<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:after="200"/></w:pPr></w:p>"#);
@@ -388,7 +404,7 @@ fn grammar_only_violations_preserve_pass_verdict_across_all_five_rules() {
     let mut d = Doc::minimal();
     d.set_document(concat!(
         r#"<w:tbl><w:tblGrid/><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>"#,
-        r#"<w:p><w:pPr><w:r/></w:pPr><w:r><w:rPr><w:sz w:val="24"/><w:rFonts w:ascii="Aptos"/></w:rPr><w:t>hi</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:r/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Aptos"/><w:rPrChange w:id="7" w:author="A" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange><w:sz w:val="24"/></w:rPr><w:t>hi</w:t></w:r></w:p>"#,
         r#"<w:tbl><w:tblPr/><w:tblPr/><w:tblGrid/><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>"#,
     ));
     d.add_with_override(
@@ -784,7 +800,7 @@ fn grammar_footer_deep_nested_tables_and_numfmt_boundary_spellings() {
             concat!(
                 r#"<?xml version="1.0"?><w:ftr xmlns:w="{w}">"#,
                 r#"<w:tbl><w:tblPr/><w:tblGrid/><w:tr><w:tc>"#,
-                r#"<w:tbl><w:tblPr/><w:tblGrid/><w:tr><w:tc><w:p><w:r><w:rPr><w:sz w:val="20"/><w:rFonts w:ascii="Calibri"/></w:rPr><w:t>a</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                r#"<w:tbl><w:tblPr/><w:tblGrid/><w:tr><w:tc><w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri"/><w:rPrChange w:id="7" w:author="A" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange><w:sz w:val="20"/></w:rPr><w:t>a</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
                 r#"<w:tbl><w:tblPr/><w:tblGrid/><w:tr><w:tc><w:p><w:pPr/><w:pPr/></w:p></w:tc></w:tr></w:tbl>"#,
                 r#"<w:p/></w:tc></w:tr></w:tbl>"#,
                 r#"</w:ftr>"#,
@@ -802,7 +818,7 @@ fn grammar_footer_deep_nested_tables_and_numfmt_boundary_spellings() {
     assert_eq!(order.len(), 1, "{order:?}");
     assert_eq!(order[0].part.as_deref(), Some("word/footer1.xml"));
     assert!(
-        order[0].message.contains("at w:ftr/w:tbl[1]/w:tr[1]/w:tc[1]/w:tbl[1]/w:tr[1]/w:tc[1]/w:p[1]/w:r[1]/w:rPr[1]/w:rFonts[1] "),
+        order[0].message.contains("at w:ftr/w:tbl[1]/w:tr[1]/w:tc[1]/w:tbl[1]/w:tr[1]/w:tc[1]/w:p[1]/w:r[1]/w:rPr[1]/w:sz[1] "),
         "{:?}",
         order[0]
     );
@@ -1242,7 +1258,7 @@ fn grammar_attlist_suppresses_absence_structural_and_numfmt_claims_while_entity_
                 r#"<?xml version="1.0"?>"#,
                 r#"<!DOCTYPE w:ftr [<!ATTLIST w:tblPr xmlns:w CDATA "urn:other"><!ATTLIST w:r xmlns:w CDATA "urn:other"><!ATTLIST w:rFonts xmlns:w CDATA "urn:other">]>"#,
                 r#"<w:ftr xmlns:w="{w}">"#,
-                r#"<w:tbl><w:tblPr/><w:tblPr/><w:tblGrid/><w:tr><w:tc><w:p><w:pPr><w:r/></w:pPr><w:r><w:rPr><w:sz w:val="20"/><w:rFonts w:ascii="Calibri"/></w:rPr><w:t>x</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                r#"<w:tbl><w:tblPr/><w:tblPr/><w:tblGrid/><w:tr><w:tc><w:p><w:pPr><w:r/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Calibri"/><w:rPrChange w:id="7" w:author="A" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange><w:sz w:val="20"/></w:rPr><w:t>x</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
                 r#"</w:ftr>"#,
             ),
             w = W_NS,
@@ -1287,7 +1303,7 @@ fn grammar_attlist_suppresses_absence_structural_and_numfmt_claims_while_entity_
                 r#"<?xml version="1.0"?>"#,
                 r#"<!DOCTYPE w:ftr [<!ENTITY bad "notAFormat">]>"#,
                 r#"<w:ftr xmlns:w="{w}">"#,
-                r#"<w:p><w:pPr><w:r/></w:pPr><w:r><w:rPr><w:sz w:val="20"/><w:rFonts w:ascii="Calibri"/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:r/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Calibri"/><w:rPrChange w:id="7" w:author="A" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange><w:sz w:val="20"/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
                 r#"<w:tbl><w:tblPr/><w:tblPr/><w:tblGrid/><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>"#,
                 r#"</w:ftr>"#,
             ),
@@ -1315,7 +1331,7 @@ fn grammar_attlist_suppresses_absence_structural_and_numfmt_claims_while_entity_
     assert!(disallowed[0].message.contains("w:p[>=1]/w:pPr[>=1]/w:r[>=1] "), "{:?}", disallowed[0]);
     let order = rule_findings(&report_no_att, "GRAMMAR-ORDER");
     assert_eq!(order.len(), 1, "{order:?}");
-    assert!(order[0].message.contains("w:rPr[>=1]/w:rFonts[>=1] "), "{:?}", order[0]);
+    assert!(order[0].message.contains("w:rPr[>=1]/w:sz[>=1] "), "{:?}", order[0]);
     let too_many = rule_findings(&report_no_att, "GRAMMAR-CHILD-TOO-MANY");
     assert_eq!(too_many.len(), 1, "{too_many:?}");
     assert!(
