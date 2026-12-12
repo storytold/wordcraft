@@ -1242,3 +1242,38 @@ fn flat_opc_dataless_part_does_not_shadow_later_story_while_empty_xmldata_still_
         assert_eq!(d.plain_text(StoryRef::Part(hid)), "", "explicit empty xmlData must reserve header1.xml");
     }
 }
+
+/// Flat OPC repair selects `mc:AlternateContent` branches using only the outer `xmlns` declarations
+/// that `craft_docx::flat::ns_decls` actually hoists: an unhoisted part-level override containing
+/// `"` does not shadow an inherited package feature alias, and a feature alias within the 256-decl
+/// cap selects `mc:Choice`.
+#[test]
+fn flat_opc_mc_branch_selection_matches_hoisted_namespace_scope() {
+    let mut padding = String::new();
+    for i in 0..252 {
+        padding.push_str(&format!(r#" xmlns:p{i}="urn:pad:{i}""#));
+    }
+    let build_flat = |pkg_extra: &str, part_extra: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"{pkg_extra} xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+  <pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">
+    <pkg:xmlData>{ROOT_RELS}</pkg:xmlData>
+  </pkg:part>
+  <pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"{part_extra}>
+    <pkg:xmlData><w:document><w:body><w:p><w:r><w:t><mc:AlternateContent><mc:Choice Requires="w14"><w:t>Pre<w:r><w:t>Choice</w:t></w:r></w:t></mc:Choice><mc:Fallback><w:t>Pre<w:r><w:t>Fallback</w:t></w:r></w:t></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p></w:body></w:document></pkg:xmlData>
+  </pkg:part>
+</pkg:package>"#
+        )
+    };
+
+    // Alias at the 256th eligible declaration slot is hoisted and selects Choice.
+    let d_in_cap = wordcraft_docx::read_xml(build_flat(&padding, "").as_bytes()).expect("in-cap Flat OPC must open");
+    assert_eq!(d_in_cap.plain_text(StoryRef::Body), "PreChoice", "alias within 256-decl hoist cap must select Choice");
+
+    // Part-level `xmlns:w14='urn:bad"quote'` is dropped by `flat::ns_decls`, so the unpacker still
+    // hoists the package's `xmlns:w14` and repair must select Choice rather than Fallback.
+    let d_quoted_override =
+        wordcraft_docx::read_xml(build_flat("", r#" xmlns:w14='urn:bad"quote'"#).as_bytes()).expect("quoted override Flat OPC must open");
+    assert_eq!(d_quoted_override.plain_text(StoryRef::Body), "PreChoice", "unhoisted part-level override must not shadow package alias");
+}

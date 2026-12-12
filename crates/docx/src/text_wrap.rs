@@ -656,84 +656,152 @@ struct FlatHoistFrameInner {
 #[derive(Clone, Default)]
 struct FlatHoistFrame(Option<Rc<FlatHoistFrameInner>>);
 
-impl FlatHoistFrame {
-    fn from_raw_start_tag(raw_tag: &[u8]) -> Self {
-        let Some(lt) = raw_tag.iter().position(|&b| b == b'<') else {
-            return Self(None);
-        };
-        let mut i = lt + 1;
-        while let Some(&b) = raw_tag.get(i) {
-            if b.is_ascii_whitespace() || b == b'>' || b == b'/' {
+/// Walk each eligible inherited `xmlns` declaration on a Flat OPC outer start tag
+/// (`<pkg:package>`, `<pkg:part>`, or `<pkg:xmlData>`), matching `craft_docx::flat::{ns_decls, with_scope}`:
+/// filter `xmlns` / `xmlns:*` and `!raw_val.contains(&b'"')` BEFORE applying `.take(256)`, and
+/// exclude `xmlns:pkg` after it consumes one of the 256 slots.
+fn for_each_hoisted_raw_ns_decl<'a>(raw_tag: &'a [u8], mut f: impl FnMut(&'a [u8], &'a [u8])) {
+    let Some(lt) = raw_tag.iter().position(|&b| b == b'<') else {
+        return;
+    };
+    let mut i = lt + 1;
+    while let Some(&b) = raw_tag.get(i) {
+        if b.is_ascii_whitespace() || b == b'>' || b == b'/' {
+            break;
+        }
+        i += 1;
+    }
+    let mut taken = 0usize;
+    while let Some(&b) = raw_tag.get(i) {
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'>' || b == b'/' {
+            break;
+        }
+        let name_start = i;
+        while let Some(&c) = raw_tag.get(i) {
+            if c.is_ascii_whitespace() || matches!(c, b'=' | b'>' | b'/') {
                 break;
             }
             i += 1;
         }
-        let mut raw_decls: Vec<(String, usize)> = Vec::new();
-        let mut taken = 0usize;
-        while let Some(&b) = raw_tag.get(i) {
-            if b.is_ascii_whitespace() {
-                i += 1;
-                continue;
-            }
-            if b == b'>' || b == b'/' {
-                break;
-            }
-            let name_start = i;
+        let attr_name = raw_tag.get(name_start..i).unwrap_or_default();
+        while raw_tag.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        if raw_tag.get(i) != Some(&b'=') {
+            continue;
+        }
+        i += 1;
+        while raw_tag.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        let Some(&q) = raw_tag.get(i).filter(|&&c| c == b'"' || c == b'\'') else {
             while let Some(&c) = raw_tag.get(i) {
-                if c.is_ascii_whitespace() || matches!(c, b'=' | b'>' | b'/') {
+                if c.is_ascii_whitespace() || c == b'>' || c == b'/' {
                     break;
                 }
                 i += 1;
             }
-            let attr_name = raw_tag.get(name_start..i).unwrap_or_default();
-            while raw_tag.get(i).is_some_and(u8::is_ascii_whitespace) {
-                i += 1;
-            }
-            if raw_tag.get(i) != Some(&b'=') {
-                continue;
-            }
-            i += 1;
-            while raw_tag.get(i).is_some_and(u8::is_ascii_whitespace) {
-                i += 1;
-            }
-            let Some(&q) = raw_tag.get(i).filter(|&&c| c == b'"' || c == b'\'') else {
-                while let Some(&c) = raw_tag.get(i) {
-                    if c.is_ascii_whitespace() || c == b'>' || c == b'/' {
-                        break;
-                    }
-                    i += 1;
-                }
-                continue;
-            };
-            i += 1;
-            let val_start = i;
-            let Some(val_end) = find_byte(raw_tag, val_start, q) else {
-                break;
-            };
-            let raw_val = raw_tag.get(val_start..val_end).unwrap_or_default();
-            i = val_end + 1;
-            // Match `craft_docx::flat::ns_decls`: filter `xmlns*` and `!value.contains(b'"')`
-            // BEFORE applying `.take(256)`. `xmlns:pkg` consumes one of the 256 slots and is
-            // excluded afterward in `with_scope`.
-            if !(attr_name == b"xmlns" || attr_name.starts_with(b"xmlns:")) {
-                continue;
-            }
-            if raw_val.contains(&b'"') {
-                continue;
-            }
-            if taken >= 256 {
-                break;
-            }
-            taken += 1;
-            if attr_name == b"xmlns:pkg" {
-                continue;
-            }
+            continue;
+        };
+        i += 1;
+        let val_start = i;
+        let Some(val_end) = find_byte(raw_tag, val_start, q) else {
+            break;
+        };
+        let raw_val = raw_tag.get(val_start..val_end).unwrap_or_default();
+        i = val_end + 1;
+        if !(attr_name == b"xmlns" || attr_name.starts_with(b"xmlns:")) {
+            continue;
+        }
+        if raw_val.contains(&b'"') {
+            continue;
+        }
+        if taken >= 256 {
+            break;
+        }
+        taken += 1;
+        if attr_name == b"xmlns:pkg" {
+            continue;
+        }
+        f(attr_name, raw_val);
+    }
+}
+
+/// Build the exact `NsFrame` that `craft_docx::flat::{ns_decls, with_scope}` hoists from one
+/// Flat OPC outer start tag onto an unpacked story part's root element.
+fn hoisted_ns_frame_from_raw_tag(raw_tag: &[u8]) -> NsFrame {
+    let mut raw_decls: Vec<(&[u8], &[u8])> = Vec::new();
+    for_each_hoisted_raw_ns_decl(raw_tag, |k, v| raw_decls.push((k, v)));
+    if raw_decls.is_empty() {
+        return NsFrame::default();
+    }
+    // Innermost (last) duplicate key on the same tag wins, matching `with_scope`'s `.rev()`.
+    let mut seen: HashSet<&[u8]> = HashSet::with_capacity(raw_decls.len());
+    let mut dedup: Vec<(&[u8], &[u8])> = Vec::with_capacity(raw_decls.len());
+    for (k, v) in raw_decls.into_iter().rev() {
+        if seen.insert(k) {
+            dedup.push((k, v));
+        }
+    }
+    let mut synthetic = Vec::with_capacity(raw_tag.len().min(4096) + 4);
+    synthetic.extend_from_slice(b"<r");
+    for (k, v) in dedup.into_iter().rev() {
+        synthetic.push(b' ');
+        synthetic.extend_from_slice(k);
+        synthetic.extend_from_slice(b"=\"");
+        synthetic.extend_from_slice(v);
+        synthetic.push(b'"');
+    }
+    synthetic.extend_from_slice(b"/>");
+    let opts = Options {
+        limits: Limits {
+            max_input: MAX_PART as usize,
+            max_depth: 4,
+            max_nodes: 4,
+            max_elements: 4,
+            max_attrs: MAX_ATTRS,
+            max_attrs_total: MAX_ATTRS,
+        },
+        names: Names::AsWritten,
+        ns_decls: true,
+        strict: false,
+        strict_end_tags: true,
+        unknown_entity: UnknownEntity::Drop,
+        doctype: Doctype::RejectInternalSubset,
+        cdata: false,
+        pis: false,
+        comments: false,
+        drop_blank_text: false,
+        split_depth: 2,
+    };
+    let Ok(el) = opts.parse(&synthetic) else {
+        return NsFrame::default();
+    };
+    let mut bindings = Vec::with_capacity(el.attrs.len());
+    for (k, v) in el.attrs {
+        if k == "xmlns" {
+            bindings.push((String::new(), v));
+        } else if let Some(prefix) = k.strip_prefix("xmlns:") {
+            bindings.push((prefix.to_string(), v));
+        }
+    }
+    NsFrame::from_vec(bindings)
+}
+
+impl FlatHoistFrame {
+    fn from_raw_start_tag(raw_tag: &[u8]) -> Self {
+        let mut raw_decls: Vec<(String, usize)> = Vec::new();
+        for_each_hoisted_raw_ns_decl(raw_tag, |attr_name, raw_val| {
             let key = String::from_utf8_lossy(attr_name);
             let val_len = String::from_utf8_lossy(raw_val).len();
             // ` {k}="{v}"`
             let hoisted_bytes = key.len().saturating_add(val_len).saturating_add(4);
             raw_decls.push((key.into_owned(), hoisted_bytes));
-        }
+        });
         if raw_decls.is_empty() {
             return Self(None);
         }
@@ -765,6 +833,8 @@ struct FlatPartState {
     key: String,
     is_story_ct: bool,
     keep: bool,
+    part_tag_range: std::ops::Range<usize>,
+    xml_data_tag_range: std::ops::Range<usize>,
     xml_data_start: Option<usize>,
     binary_data_start: Option<usize>,
     binary_repair_range: Option<std::ops::Range<usize>>,
@@ -1088,12 +1158,11 @@ fn finish_flat_data_end(
     p: &mut FlatPartState,
     src: &[u8],
     end_pos: usize,
-    popped: (NsFrame, FlatHoistFrame),
+    popped_hoist: FlatHoistFrame,
     preserve_space: bool,
     pkg_limits: PackageLimits,
     rels_map: &mut HashMap<String, Vec<RelEntry>>,
 ) {
-    let (popped_ns, popped_hoist) = popped;
     let first_payload = p.first_payload_active;
     p.first_payload_active = false;
     if let Some(start) = p.xml_data_start.take() {
@@ -1112,8 +1181,9 @@ fn finish_flat_data_end(
                     rels_map.insert(p.key.clone(), parse_rels_from_el(&root));
                 }
             } else if frag.len() as u64 <= pkg_limits.max_part && might_have_element_inside_text_tag_utf8(frag) {
+                let xml_data_ns = hoisted_ns_frame_from_raw_tag(src.get(p.xml_data_tag_range.clone()).unwrap_or_default());
                 p.pending_span =
-                    Some(PendingFlatSpan::Xml { range: start..end_pos, xml_data_ns: popped_ns, xml_data_hoist: popped_hoist, preserve_space });
+                    Some(PendingFlatSpan::Xml { range: start..end_pos, xml_data_ns, xml_data_hoist: popped_hoist, preserve_space });
             }
         }
     } else if let Some(start) = p.binary_data_start.take()
@@ -1142,6 +1212,7 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
     let mut part_entries = 0u64;
     let mut ns = NsScope::default();
     let mut hoist_frames: Vec<FlatHoistFrame> = Vec::with_capacity(3);
+    let mut pkg_tag_range: std::ops::Range<usize> = 0..0;
     let mut pkg_ns = NsFrame::default();
     let mut pkg_hoist = FlatHoistFrame::default();
     let mut seen: HashSet<String> = HashSet::new();
@@ -1166,6 +1237,7 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                         if !is_pkg_name(&ns, &name, "package") {
                             return None;
                         }
+                        pkg_tag_range = span;
                     }
                     2 => {
                         part_entries += 1;
@@ -1186,6 +1258,8 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                                 key,
                                 is_story_ct,
                                 keep: false,
+                                part_tag_range: span,
+                                xml_data_tag_range: 0..0,
                                 xml_data_start: None,
                                 binary_data_start: None,
                                 binary_repair_range: None,
@@ -1227,6 +1301,9 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                                 }
                                 if is_xml {
                                     p.xml_data_start = Some(span.end);
+                                    if p.first_payload_active {
+                                        p.xml_data_tag_range = span;
+                                    }
                                 } else {
                                     p.binary_data_start = Some(span.end);
                                     p.binary_active = true;
@@ -1252,15 +1329,16 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                 {
                     record_flat_xml_accounting(p, src, span.start, &hoist_frames, &mut part_accounting);
                 }
-                let (popped_ns, popped_hoist) = if depth <= 3 {
-                    (ns.pop_frame().unwrap_or_default(), hoist_frames.pop().unwrap_or_default())
+                let popped_hoist = if depth <= 3 {
+                    let _ = ns.pop_frame();
+                    hoist_frames.pop().unwrap_or_default()
                 } else {
-                    (NsFrame::default(), FlatHoistFrame::default())
+                    FlatHoistFrame::default()
                 };
                 if depth == 3
                     && let Some(p) = cur_part.as_mut()
                 {
-                    finish_flat_data_end(p, src, span.start, (popped_ns, popped_hoist), preserve_space, pkg_limits, &mut rels_map);
+                    finish_flat_data_end(p, src, span.start, popped_hoist, preserve_space, pkg_limits, &mut rels_map);
                 } else if depth == 2 {
                     if let Some(p) = cur_part.take() {
                         if p.binary_active {
@@ -1270,10 +1348,11 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                         if let Some(pending) = p.pending_span {
                             match pending {
                                 PendingFlatSpan::Xml { range, xml_data_ns, xml_data_hoist, preserve_space } => {
+                                    let part_ns = hoisted_ns_frame_from_raw_tag(src.get(p.part_tag_range).unwrap_or_default());
                                     part_spans.push(FlatOpcCandidate::Xml(FlatOpcPartSpan {
                                         key: p.key,
                                         range,
-                                        part_ns: popped_ns,
+                                        part_ns,
                                         xml_data_ns,
                                         part_hoist: popped_hoist,
                                         xml_data_hoist,
@@ -1287,7 +1366,7 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                         }
                     }
                 } else if depth == 1 {
-                    pkg_ns = popped_ns;
+                    pkg_ns = hoisted_ns_frame_from_raw_tag(src.get(pkg_tag_range.clone()).unwrap_or_default());
                     pkg_hoist = popped_hoist;
                 }
                 depth = depth.saturating_sub(1);
@@ -4347,5 +4426,29 @@ mod tests {
             repaired_out_str.contains(&format!("<pkg:binaryData>{trailing_bin_b64}</pkg:binaryData>")),
             "trailing pkg:binaryData sibling must stay untouched"
         );
+    }
+
+    #[test]
+    fn flat_opc_mc_branch_selection_uses_only_hoisted_outer_namespaces() {
+        let build_flat = |extra_padding: usize| {
+            let mut padding = String::new();
+            for i in 0..extra_padding {
+                padding.push_str(&format!(r#" xmlns:p{i}="urn:pad:{i}""#));
+            }
+            // `xmlns:pkg`, `xmlns:w`, and `xmlns:mc` occupy 3 of the 256 eligible slots.
+            format!(
+                r#"<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}" xmlns:mc="{MC_NS}"{padding} xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData><w:document><w:body><w:p><w:r><w:t><mc:AlternateContent><mc:Choice Requires="w14"><w:t>Pre<w:r><w:t>Choice</w:t></w:r></w:t></mc:Choice><mc:Fallback><w:t>Pre<w:r><w:t>Fallback</w:t></w:r></w:t></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p></w:body></w:document></pkg:xmlData></pkg:part></pkg:package>"#
+            )
+        };
+
+        // 253 padding decls -> `xmlns:w14` is at slot 257 (omitted by unpacker) -> Fallback selected.
+        let past_cap = String::from_utf8(normalize_flat_opc(build_flat(253).as_bytes()).expect("past-cap normalizes")).expect("utf8");
+        assert!(past_cap.contains("Fallback"), "alias past 256-decl cap must select Fallback: {past_cap}");
+        assert!(!past_cap.contains("Choice"), "unselected Choice must not be emitted: {past_cap}");
+
+        // 252 padding decls -> `xmlns:w14` is at slot 256 (hoisted by unpacker) -> Choice selected.
+        let in_cap = String::from_utf8(normalize_flat_opc(build_flat(252).as_bytes()).expect("in-cap normalizes")).expect("utf8");
+        assert!(in_cap.contains("Choice"), "alias inside 256-decl cap must select Choice: {in_cap}");
+        assert!(!in_cap.contains("Fallback"), "unselected Fallback must not be emitted: {in_cap}");
     }
 }
