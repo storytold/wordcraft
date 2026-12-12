@@ -161,8 +161,20 @@ opt-level = 2
 debug = false
 
 [profile.dev]
-opt-level = 1
+opt-level = 0
 debug = "line-tables-only"
+
+[profile.dev.package.wordcraft-render]
+opt-level = 1
+
+[profile.dev.package.wordcraft-layout]
+opt-level = 1
+
+[profile.dev.package.wordcraft-fonts]
+opt-level = 1
+
+[profile.dev.package.wordcraft-doc]
+opt-level = 1
 
 [profile.release]
 opt-level = 3
