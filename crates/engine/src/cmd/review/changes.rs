@@ -1,4 +1,5 @@
 use super::{CmdError, CmdResult, InlineObject, Paragraph, Pos, Selection, Session, StoryRef, Value, fmt_revisions, json, p, pos_json, sel_result};
+use wordcraft_doc::Document;
 
 /// Accept or reject the tracked formatting and text of `from..to` in one paragraph (not its mark).
 fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, props: bool, accept: bool) -> Result<(), CmdError> {
@@ -148,23 +149,25 @@ pub(crate) struct ReviewTarget {
     document: u64,
     sel: Selection,
     style: Option<String>,
-    rev: u32,
+    rev: Option<u32>,
     /// For a table's, row's or cell's change, which one: several share the cell's start, and
     /// one revision may have made more than one of them.
     pub(crate) scope: Option<Scope>,
 }
 
-/// Which of the changes at the start of a table cell a change is: the table's formatting, its
-/// row's, the cell's, or the cell's tracked merge or split.
+/// Which non-text tracked change a [`ReviewTarget`] points at: a table/row/cell change at a
+/// cell start, or pending unbacked Compare header/footer layout flags at the document end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
     Table,
     Row,
     Cell,
     Merge,
+    CompareHf,
 }
 
-/// The navigated style change, when the selection is still the one navigation made.
+/// The navigated style, table, or Compare header/footer change, when the selection is still the
+/// one navigation made.
 fn navigated_target(s: &Session) -> Option<ReviewTarget> {
     s.review_target.clone().filter(|t| t.document == s.document_id() && t.sel == s.sel)
 }
@@ -182,21 +185,24 @@ fn resolve_style_change(s: &mut Session, style: &str, rev: u32, accept: bool) ->
     true
 }
 
-/// Select change `c` and remember which style or table change it is, if it is one.
+/// Select change `c` and remember which style, table, or Compare header/footer target it is.
 fn select_change(s: &mut Session, c: &Change) {
     s.sel = Selection { anchor: c.a.clone(), focus: c.b.clone() };
-    s.review_target = c.rev.filter(|_| c.style.is_some() || c.scope.is_some()).map(|rev| ReviewTarget {
+    s.review_target = (c.style.is_some() || c.scope.is_some()).then(|| ReviewTarget {
         document: s.document_id(),
         sel: s.sel.clone(),
         style: c.style.clone(),
-        rev,
+        rev: c.rev,
         scope: c.scope,
     });
 }
 
 /// Whether `c` is the change target `t` names.
 fn is_target(c: &Change, t: &ReviewTarget) -> bool {
-    c.rev == Some(t.rev) && c.style == t.style && c.scope == t.scope && (t.style.is_some() || c.a == t.sel.anchor)
+    if t.scope == Some(Scope::CompareHf) {
+        return c.scope == Some(Scope::CompareHf);
+    }
+    c.rev == t.rev && c.style == t.style && c.scope == t.scope && (t.style.is_some() || c.a == t.sel.anchor)
 }
 
 /// Accept or reject the one table, row or cell change `scope` of the table cell `path` is in.
@@ -210,6 +216,7 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
         Scope::Row => t.rows.get(r).is_some_and(|x| x.props.fmt_change.is_some()),
         Scope::Cell => cell.is_some_and(|x| x.props.fmt_change.is_some()),
         Scope::Merge => cell.is_some_and(|x| x.props.merge_change.is_some()),
+        Scope::CompareHf => false,
     };
     if !there {
         return Ok(false);
@@ -236,6 +243,7 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
                 cell.props.merge_change = None;
             }
         }
+        Scope::CompareHf => {}
     }
     Ok(true)
 }
@@ -243,7 +251,7 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
 /// A tracked change, for navigation and the Reviewing Pane: its range, kind (`insert`,
 /// `delete`, `format`, `cellMerge`, `cellSplit`), revision, and for a formatting change the
 /// properties it set; for a style-definition change, the style's id; whether it is a table's,
-/// row's or cell's (resolved with the cell, [`resolve_cell`]).
+/// row's, cell's, or pending Compare header/footer change.
 struct Change {
     a: Pos,
     b: Pos,
@@ -373,6 +381,18 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
 }
 
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
+    // Compare turns on Different first page / Different odd & even pages so the First and Even
+    // stories it inserts can be shown; rejecting takes those stories back out, so the flags go
+    // back to what they were. Accepting keeps them, as the revised document had them.
+    //
+    // Hydrate any unhydrated `compare_hf` entries onto their current sections before the
+    // paragraph pass removes rejected blocks, then restore `title_page` after `resolve_section`
+    // so section-formatting rejections never overwrite the restored flag.
+    if accept {
+        s.doc.clear_compare_hf();
+    } else {
+        s.doc.prepare_compare_hf_for_reject();
+    }
     let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, accept));
     s.sel.anchor.off = offsets[0];
     s.sel.focus.off = offsets[1];
@@ -407,6 +427,9 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
         fmt_revisions::resolve_containers(&mut part.blocks, accept, 0);
     }
     fmt_revisions::resolve_section(&mut s.doc.last_section, accept);
+    if !accept {
+        s.doc.restore_compare_hf();
+    }
     if s.doc.styles.styles.iter().any(|st| st.para_change.is_some() || st.chr_change.is_some()) {
         for st in &mut std::sync::Arc::make_mut(&mut s.doc.styles).styles {
             fmt_revisions::resolve_style(st, accept);
@@ -1043,20 +1066,322 @@ fn revision_span(p: &Paragraph, off: usize) -> Option<std::ops::Range<usize>> {
     Some(start..end)
 }
 
+const MAX_TABLE_DEPTH: usize = 16;
+
+/// Returns whether any table, row, or cell in `blocks` (recursing into nested cells) carries a
+/// tracked property change.
+fn blocks_have_table_revisions(blocks: &[std::sync::Arc<wordcraft_doc::Block>], depth: usize) -> bool {
+    if depth > MAX_TABLE_DEPTH {
+        return false;
+    }
+    blocks.iter().any(|b| match &**b {
+        wordcraft_doc::Block::Para(_) => false,
+        wordcraft_doc::Block::Table(t) => {
+            t.props.fmt_change.is_some()
+                || t.rows.iter().any(|row| {
+                    row.props.fmt_change.is_some()
+                        || row.props.exceptions.as_ref().is_some_and(|ex| ex.fmt_change.is_some())
+                        || row.cells.iter().any(|c| {
+                            c.props.fmt_change.is_some() || c.props.merge_change.is_some() || blocks_have_table_revisions(&c.blocks, depth + 1)
+                        })
+                })
+        }
+    })
+}
+
+fn story_has_revisions(doc: &Document, st: StoryRef) -> bool {
+    let blocks = match st {
+        StoryRef::Body => Some(&doc.body),
+        StoryRef::Part(k) => doc.parts.get(&k).map(|p| &p.blocks),
+    };
+    if blocks.is_some_and(|bs| blocks_have_table_revisions(bs, 0)) {
+        return true;
+    }
+    for path in doc.para_paths(st) {
+        if let Some(p) = doc.para(st, &path) {
+            if p.mark.ins.is_some()
+                || p.mark.del.is_some()
+                || p.mark.fmt_change.is_some()
+                || p.props.fmt_change.is_some()
+                || p.props.num_change.is_some()
+                || p.section.as_ref().is_some_and(|x| x.fmt_change.is_some())
+            {
+                return true;
+            }
+            for (_, c) in p.run_ranges() {
+                if c.ins.is_some() || c.del.is_some() || c.fmt_change.is_some() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Identifies pending Compare header/footer layout flags that are not backed by revisions in any
+/// corresponding First or Even header/footer part. Returns `(unbacked_title_page_entries, even_odd_unbacked)`
+/// where each title-page entry is `(sec_key, section_end, current_title_page)`.
+fn unbacked_compare_hf(doc: &Document) -> (Vec<(Option<usize>, Option<usize>, bool)>, bool) {
+    let sections = doc.sections();
+    let num_sections = sections.len();
+    let mut sec_meta = Vec::with_capacity(num_sections);
+    let mut any_even_has_rev = false;
+    for (idx, (end, sec)) in sections.into_iter().enumerate() {
+        let sec_key = (idx + 1 < num_sections).then_some(idx);
+        let first_has_rev = [sec.headers.first, sec.footers.first].into_iter().flatten().any(|id| story_has_revisions(doc, StoryRef::Part(id)));
+        let even_has_rev = [sec.headers.even, sec.footers.even].into_iter().flatten().any(|id| story_has_revisions(doc, StoryRef::Part(id)));
+        any_even_has_rev |= even_has_rev;
+        sec_meta.push((sec_key, end, sec.title_page, sec.compare_title_page.0.is_some(), first_has_rev));
+    }
+
+    let has_any_live_tag = doc.has_live_compare_title_page();
+    let mut unbacked_tp = Vec::new();
+    if has_any_live_tag {
+        for &(sec_key, end, cur_tp, has_tag, first_has_rev) in &sec_meta {
+            if has_tag && !first_has_rev {
+                unbacked_tp.push((sec_key, Some(end), cur_tp));
+            }
+        }
+    } else if let Some(flags) = doc.compare_hf.as_ref() {
+        for &(sec_key, _) in &flags.title_page {
+            match sec_meta.iter().find(|x| x.0 == sec_key) {
+                Some(&(_, end, cur_tp, _, first_has_rev)) if !first_has_rev => {
+                    unbacked_tp.push((sec_key, Some(end), cur_tp));
+                }
+                None => unbacked_tp.push((sec_key, None, false)),
+                _ => {}
+            }
+        }
+    }
+
+    let even_odd_unbacked = doc.compare_hf.as_ref().is_some_and(|f| f.even_odd.is_some()) && !any_even_has_rev;
+    (unbacked_tp, even_odd_unbacked)
+}
+
+/// Property descriptors for pending unbacked Compare header/footer flag changes, empty when none exist.
+fn unbacked_compare_hf_props(doc: &Document) -> Vec<Value> {
+    let (unbacked_tp, even_odd_unbacked) = unbacked_compare_hf(doc);
+    let mut props = Vec::new();
+    for &(_, _, cur_tp) in &unbacked_tp {
+        let entry = json!({"prop": "titlePage", "value": cur_tp});
+        if !props.contains(&entry) {
+            props.push(entry);
+        }
+    }
+    if even_odd_unbacked {
+        props.push(json!({"prop": "evenOddHeaders", "value": doc.settings.even_odd_headers}));
+    }
+    props
+}
+
+/// Accepts or rejects only the pending Compare header/footer flags that are not backed by any
+/// First/Even header/footer part revisions. Returns whether any flag change was resolved.
+fn resolve_unbacked_compare_hf(doc: &mut Document, accept: bool) -> bool {
+    let (unbacked_tp, even_odd_unbacked) = unbacked_compare_hf(doc);
+    if unbacked_tp.is_empty() && !even_odd_unbacked {
+        return false;
+    }
+    let has_any_live_tag = doc.has_live_compare_title_page();
+    let mut used_section_tag = false;
+    for (sec_key, end, _) in unbacked_tp {
+        if let Some(end) = end {
+            used_section_tag |= resolve_compare_hf_first_section(doc, sec_key, end, has_any_live_tag, accept);
+        } else if !has_any_live_tag
+            && let Some(flags) = doc.compare_hf.as_mut()
+            && let Some(idx) = flags.title_page.iter().position(|(k, _)| *k == sec_key)
+        {
+            flags.title_page.remove(idx);
+        }
+    }
+    if used_section_tag {
+        doc.sync_compare_hf_title_page();
+    }
+    if even_odd_unbacked
+        && let Some(flags) = doc.compare_hf.as_mut()
+        && let Some(orig) = flags.even_odd.take()
+        && !accept
+    {
+        doc.settings.even_odd_headers = orig;
+    }
+    if let Some(flags) = &doc.compare_hf
+        && flags.title_page.is_empty()
+        && flags.even_odd.is_none()
+    {
+        doc.compare_hf = None;
+    }
+    true
+}
+
+#[cfg(test)]
+fn doc_has_revisions(doc: &Document) -> bool {
+    if story_has_revisions(doc, StoryRef::Body) {
+        return true;
+    }
+    for &k in doc.parts.keys() {
+        if story_has_revisions(doc, StoryRef::Part(k)) {
+            return true;
+        }
+    }
+    if doc.styles.styles.iter().any(|st| st.para_change.is_some() || st.chr_change.is_some()) {
+        return true;
+    }
+    if doc.last_section.fmt_change.is_some() {
+        return true;
+    }
+    false
+}
+
+/// Updates one section's Compare `title_page` state after resolving a First header/footer by
+/// selection. Returns `true` when a live section tag was consumed.
+fn resolve_compare_hf_first_section(doc: &mut Document, sec_key: Option<usize>, end: usize, has_any_live_tag: bool, accept: bool) -> bool {
+    let tagged_orig = if sec_key.is_some() {
+        if let Some(wordcraft_doc::Block::Para(p)) = doc.body.get_mut(end).map(std::sync::Arc::make_mut)
+            && let Some(sec) = p.section.as_deref_mut()
+        {
+            sec.compare_title_page.0.take()
+        } else {
+            None
+        }
+    } else {
+        doc.last_section.compare_title_page.0.take()
+    };
+    let used_section_tag = tagged_orig.is_some();
+    let orig_tp = if let Some(orig) = tagged_orig {
+        Some(orig)
+    } else if !has_any_live_tag && let Some(flags) = doc.compare_hf.as_mut() {
+        flags.title_page.iter().position(|(k, _)| *k == sec_key).map(|idx| flags.title_page.remove(idx).1)
+    } else {
+        None
+    };
+    if !accept && let Some(orig) = orig_tp {
+        if sec_key.is_some() {
+            if let Some(wordcraft_doc::Block::Para(p)) = doc.body.get_mut(end).map(std::sync::Arc::make_mut)
+                && let Some(sec) = p.section.as_deref_mut()
+            {
+                sec.title_page = orig;
+            }
+        } else {
+            doc.last_section.title_page = orig;
+        }
+    }
+    used_section_tag
+}
+
+/// Updates Compare header/footer layout flags when selection-level Accept/Reject clears all
+/// revisions in header/footer story `part_id`.
+fn resolve_compare_hf_part(doc: &mut Document, part_id: u32, accept: bool) {
+    let sec_parts: Vec<(usize, usize, Option<u32>, Option<u32>, Option<u32>, Option<u32>)> = doc
+        .sections()
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (end, sec))| (idx, end, sec.headers.first, sec.footers.first, sec.headers.even, sec.footers.even))
+        .collect();
+    let num_sections = sec_parts.len();
+    let mut matched_first = Vec::new();
+    let mut matched_even = false;
+    for &(sec_idx, end, h_first, f_first, h_even, f_even) in &sec_parts {
+        let sec_key = (sec_idx + 1 < num_sections).then_some(sec_idx);
+        if h_first == Some(part_id) || f_first == Some(part_id) {
+            let other_first_has_rev =
+                !accept && [h_first, f_first].into_iter().flatten().any(|id| id != part_id && story_has_revisions(doc, StoryRef::Part(id)));
+            if !other_first_has_rev {
+                matched_first.push((sec_key, end));
+            }
+        }
+        if h_even == Some(part_id) || f_even == Some(part_id) {
+            matched_even = true;
+        }
+    }
+    if !matched_first.is_empty() {
+        let has_any_live_tag = doc.has_live_compare_title_page();
+        let mut used_section_tag = false;
+        for (sec_key, end) in matched_first {
+            used_section_tag |= resolve_compare_hf_first_section(doc, sec_key, end, has_any_live_tag, accept);
+        }
+        if used_section_tag {
+            doc.sync_compare_hf_title_page();
+        }
+    }
+    if matched_even {
+        let any_even_has_rev = !accept
+            && sec_parts
+                .iter()
+                .any(|&(_, _, _, _, h_even, f_even)| [h_even, f_even].into_iter().flatten().any(|id| story_has_revisions(doc, StoryRef::Part(id))));
+        if let Some(flags) = doc.compare_hf.as_mut() {
+            if accept {
+                flags.even_odd = None;
+            } else if !any_even_has_rev && let Some(orig) = flags.even_odd.take() {
+                doc.settings.even_odd_headers = orig;
+            }
+        }
+    }
+    if let Some(flags) = &doc.compare_hf
+        && flags.title_page.is_empty()
+        && flags.even_odd.is_none()
+    {
+        doc.compare_hf = None;
+    }
+}
+
+/// Returns whether `part_id` is a First or Even header/footer slot of a section whose Compare
+/// layout flag (`title_page` or `even_odd_headers`) is currently tracked on `doc`.
+fn is_compare_tracked_hf_part(doc: &Document, part_id: u32) -> bool {
+    let has_even_odd = doc.compare_hf.as_ref().is_some_and(|f| f.even_odd.is_some());
+    let has_any_live_tag = doc.has_live_compare_title_page();
+    let sections = doc.sections();
+    let num_sections = sections.len();
+    sections.iter().enumerate().any(|(idx, (_, sec))| {
+        let sec_key = (idx + 1 < num_sections).then_some(idx);
+        let tracks_first = if has_any_live_tag {
+            sec.compare_title_page.0.is_some()
+        } else {
+            doc.compare_hf.as_ref().is_some_and(|f| f.title_page.iter().any(|(k, _)| *k == sec_key))
+        };
+        (tracks_first && (sec.headers.first == Some(part_id) || sec.footers.first == Some(part_id)))
+            || (has_even_odd && (sec.headers.even == Some(part_id) || sec.footers.even == Some(part_id)))
+    })
+}
+
+/// Returns whether resolving `from..to` in `story` at `path` should also resolve the trailing
+/// paragraph mark because it is the terminal paragraph of a Compare-tracked header/footer whose
+/// mark carries the exact same insert/delete revision as the resolved text ending at `len`.
+fn is_compare_hf_terminal_mark(s: &Session, story: StoryRef, path: &wordcraft_doc::Path, from: usize, to: usize, len: usize) -> bool {
+    let StoryRef::Part(part_id) = story else { return false };
+    if to != len || to <= from || crate::cmd::has_next_para(s, story, path) {
+        return false;
+    }
+    if !s.doc.parts.get(&part_id).is_some_and(|part| matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer)) {
+        return false;
+    }
+    if !is_compare_tracked_hf_part(&s.doc, part_id) {
+        return false;
+    }
+    let Some(para) = s.doc.para(story, path) else { return false };
+    if para.mark.fmt_change.is_some() || (para.mark.ins.is_none() && para.mark.del.is_none()) {
+        return false;
+    }
+    if para.run_ranges().any(|(r, c)| r.start < from && (c.ins.is_some() || c.del.is_some() || c.fmt_change.is_some())) {
+        return false;
+    }
+    para.run_ranges()
+        .filter(|(r, _)| r.end > from && r.start < to)
+        .last()
+        .is_some_and(|(r, c)| r.end == len && (c.ins, c.del) == (para.mark.ins, para.mark.del))
+}
+
 fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     // The style change Next / Previous Change selected: that one alone. A caret put at the
     // document start any other way resolves no style change.
     let navigated = navigated_target(s);
     s.review_target = None;
     if let Some(t) = navigated {
-        let done = match &t.style {
-            Some(style) => resolve_style_change(s, style, t.rev, accept),
+        let done = match (&t.style, t.rev, t.scope) {
+            (Some(style), Some(rev), _) => resolve_style_change(s, style, rev, accept),
+            (_, _, Some(Scope::CompareHf)) => resolve_unbacked_compare_hf(&mut s.doc, accept),
             // A table's, row's or cell's change: that one, not the cell's others nor tracked text
             // that starts there too.
-            None => match t.scope {
-                Some(scope) => resolve_scope(s, t.sel.anchor.story, &t.sel.anchor.path, scope, accept)?,
-                None => false,
-            },
+            (_, _, Some(scope)) => resolve_scope(s, t.sel.anchor.story, &t.sel.anchor.path, scope, accept)?,
+            _ => false,
         };
         if done {
             return if next { select_next_unresolved(s) } else { sel_result(s) };
@@ -1103,8 +1428,10 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         let len = s.doc.para(a.story, &path).map(|p| p.len()).unwrap_or(0);
         let from = if path == a.path { a.off } else { 0 };
         let to = if path == b.path { b.off } else { len };
-        // A paragraph's mark is in the selection when the selection goes on past it.
-        let mark = path != b.path || caret_mark.as_ref() == Some(&path);
+        // A paragraph's mark is in the selection when the selection goes on past it, or for the
+        // terminal paragraph of a Compare-tracked header/footer whose mark shares the resolved
+        // run's revision.
+        let mark = path != b.path || caret_mark.as_ref() == Some(&path) || is_compare_hf_terminal_mark(s, a.story, &path, from, to, len);
         let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
         let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), accept)?;
         if ranged {
@@ -1113,6 +1440,11 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     }
     crate::cmd::moves::resolve(s, &moves, accept)?;
     resolve_styles_sel(s, whole_body, accept)?;
+    if let StoryRef::Part(part_id) = a.story
+        && !story_has_revisions(&s.doc, a.story)
+    {
+        resolve_compare_hf_part(&mut s.doc, part_id, accept);
+    }
     s.sel = Selection::caret(a);
     s.clamp_selection();
     if next { select_next_unresolved(s) } else { sel_result(s) }
@@ -1208,6 +1540,11 @@ fn changes(s: &Session) -> Vec<Change> {
         let end = s.doc.end_of(StoryRef::Body);
         out.push(Change::format(end.clone(), end, ch.rev, fmt_revisions::section_diff(&s.doc.last_section)));
     }
+    let compare_hf_props = unbacked_compare_hf_props(&s.doc);
+    if !compare_hf_props.is_empty() {
+        let end = s.doc.end_of(StoryRef::Body);
+        out.push(Change { a: end.clone(), b: end, kind: "format", rev: None, props: compare_hf_props, style: None, scope: Some(Scope::CompareHf) });
+    }
     out
 }
 
@@ -1225,7 +1562,7 @@ pub fn format_changes(s: &Session) -> Vec<(Pos, String, Vec<Value>)> {
 
 /// Whether the document has any tracked formatting change (cheap: stops at the first).
 pub fn has_format_changes(doc: &wordcraft_doc::Document) -> bool {
-    if doc.last_section.fmt_change.is_some() {
+    if doc.last_section.fmt_change.is_some() || !unbacked_compare_hf_props(doc).is_empty() {
         return true;
     }
     if doc.styles.styles.iter().any(|st| st.para_change.is_some() || st.chr_change.is_some()) {
@@ -1333,12 +1670,17 @@ pub fn has_deletions(doc: &wordcraft_doc::Document) -> bool {
 pub(super) fn nav_change(s: &mut Session, dir: i32) -> CmdResult {
     let list = changes(s);
     let caret = s.sel.ordered();
-    // From a navigated style change, the one next to it in the list (they share their anchor).
-    let at = navigated_target(s).and_then(|t| list.iter().position(|c| is_target(c, &t)));
+    // From a navigated style, table, or Compare header/footer change, step relative to it in the list.
+    let navigated = navigated_target(s);
+    let at_compare_hf = navigated.as_ref().is_some_and(|t| t.scope == Some(Scope::CompareHf));
+    let at = navigated.and_then(|t| list.iter().position(|c| is_target(c, &t)));
     let t = match at {
         Some(i) if dir > 0 && i + 1 < list.len() => list.get(i + 1),
         Some(i) if dir < 0 && i > 0 => list.get(i - 1),
-        _ if dir > 0 => list.iter().find(|c| c.a >= caret.1 && (c.a > caret.0 || c.b > caret.1)).or(list.first()),
+        _ if dir > 0 => list
+            .iter()
+            .find(|c| c.a >= caret.1 && (c.a > caret.0 || c.b > caret.1 || (c.scope == Some(Scope::CompareHf) && !at_compare_hf)))
+            .or(list.first()),
         _ => list.iter().rev().find(|c| c.b <= caret.0 && (c.b < caret.1 || c.a < caret.0)).or(list.last()),
     };
     if let Some(c) = t {
@@ -1490,4 +1832,51 @@ pub fn tracking_json(m: &wordcraft_layout::display::MarkupOptions) -> Value {
         "moveToMark": m.move_to_mark.name(),
         "moveToColor": hex(m.move_to_color, "byAuthor"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use wordcraft_doc::props::{CellProps, PropChange, RowProps, TableProps};
+    use wordcraft_doc::{Block, Cell, PartKind, Row, Table, para_block};
+
+    #[test]
+    fn doc_has_revisions_detects_table_row_and_cell_property_changes() {
+        let mut base = Table::default();
+        base.rows.push(Row { cells: vec![Cell::default()], ..Row::default() });
+
+        let mut tbl_doc = Document::from_text("");
+        let mut t_props = base.clone();
+        t_props.props.fmt_change = Some(Box::new(PropChange { rev: 0, old: TableProps::default() }));
+        tbl_doc.body.push(Arc::new(Block::Table(t_props)));
+        assert!(doc_has_revisions(&tbl_doc), "table property change must be detected");
+
+        let mut row_doc = Document::from_text("");
+        let mut t_row = base.clone();
+        t_row.rows[0].props.fmt_change = Some(Box::new(PropChange { rev: 0, old: RowProps::default() }));
+        row_doc.body.push(Arc::new(Block::Table(t_row)));
+        assert!(doc_has_revisions(&row_doc), "row property change must be detected");
+
+        let mut cell_doc = Document::from_text("");
+        let mut t_cell = base.clone();
+        t_cell.rows[0].cells[0].props.fmt_change = Some(Box::new(PropChange { rev: 0, old: CellProps::default() }));
+        cell_doc.body.push(Arc::new(Block::Table(t_cell)));
+        assert!(doc_has_revisions(&cell_doc), "cell property change must be detected");
+
+        let mut nested_doc = Document::from_text("");
+        let mut inner = base.clone();
+        inner.rows[0].cells[0].props.fmt_change = Some(Box::new(PropChange { rev: 0, old: CellProps::default() }));
+        let mut outer = base;
+        outer.rows[0].cells[0].blocks.push(Arc::new(Block::Table(inner)));
+        let part_id = nested_doc.add_part(PartKind::Header, vec![Arc::new(Block::Table(outer)), para_block(Paragraph::new())]);
+        nested_doc.last_section.title_page = true;
+        nested_doc.last_section.compare_title_page = wordcraft_doc::section::CompareTitlePage(Some(false));
+        nested_doc.last_section.headers.first = Some(part_id);
+        assert!(doc_has_revisions(&nested_doc), "nested table cell property change in header part must be detected");
+        assert!(
+            unbacked_compare_hf_props(&nested_doc).is_empty(),
+            "first header with a table-cell property change must still back compare_hf title_page"
+        );
+    }
 }
