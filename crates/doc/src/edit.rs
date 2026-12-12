@@ -786,6 +786,20 @@ fn trim_para(para: &Paragraph, from: usize, to: usize, clear_section: bool) -> P
     }
     p
 }
+/// Flatten any tables in `frag` that would exceed `MAX_TABLE_DEPTH` at `pos` into their paragraphs,
+/// matching `insert_fragment`.
+pub fn fit_fragment_tables(pos: &Pos, frag: &mut Fragment) {
+    let room = MAX_TABLE_DEPTH.saturating_sub(pos.path.depth());
+    if frag.blocks.iter().all(|b| b.as_table().is_none_or(|t| table_height(t) <= room)) {
+        return;
+    }
+    let mut blocks = Vec::with_capacity(frag.blocks.len());
+    for b in frag.blocks.drain(..) {
+        fit_tables(b, room, &mut blocks);
+    }
+    frag.blocks = blocks;
+}
+
 impl Document {
     /// Convert notes between footnotes and endnotes: footnotes (`foot`) become endnotes and
     /// endnotes (`end`) footnotes, both at once to swap them. Each note's kind changes, as do its

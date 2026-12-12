@@ -189,11 +189,17 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             r["pastedAs"] = json!(fmt);
             return Ok(r);
         }
-        "formatted" => s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?,
+        "formatted" => {
+            let frag = s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?;
+            insert_with_contrast(s, frag, false)?;
+            let mut r = sel_result(s)?;
+            r["pastedAs"] = json!(fmt);
+            return Ok(r);
+        }
         "html" => adopt(s, import_html(&src).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?),
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
-    insert(s, frag)?;
+    insert_with_contrast(s, frag, true)?;
     let mut r = sel_result(s)?;
     r["pastedAs"] = json!(fmt);
     Ok(r)
@@ -334,27 +340,31 @@ impl Pasted {
 /// that knows another program owns the clipboard passes `privateClipboard: false`, which keeps
 /// the fragment out even when the text matches.
 pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
-    let (pasted, _) = clipboard_content(s, v)?;
+    paste_content_with_source(s, v).map(|(pasted, _)| pasted)
+}
+
+pub(super) fn paste_content_with_source(s: &mut Session, v: &Value) -> Result<(Pasted, bool), CmdError> {
+    let (pasted, _, external) = clipboard_content(s, v)?;
     // Formatting Backspace carried over is for typing, not for what is pasted (#6518). An empty
     // clipboard pastes nothing, so it stays.
     s.forget_carried();
-    Ok(pasted)
+    Ok((pasted, external))
 }
 
-fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>), CmdError> {
+fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>, bool), CmdError> {
     if matches_session_clipboard(s, v)
         && let Some(f) = &s.clipboard
     {
         let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
-        return Ok((Pasted::Fragment(f.clone()), styles));
+        return Ok((Pasted::Fragment(f.clone()), styles, false));
     }
     if let Some(doc) = rich_document(v) {
         let styles = doc.styles.clone();
-        return Ok((Pasted::Fragment(adopt(s, doc)), styles));
+        return Ok((Pasted::Fragment(adopt(s, doc)), styles, true));
     }
     let text = p::str(v, "text").map(|t| t.replace("\r\n", "\n"));
     match text {
-        Some(t) if !t.is_empty() => Ok((Pasted::Text(t), s.doc.styles.clone())),
+        Some(t) if !t.is_empty() => Ok((Pasted::Text(t), s.doc.styles.clone(), false)),
         _ => Err(CmdError::ClipboardEmpty),
     }
 }
@@ -365,7 +375,7 @@ pub fn paste_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> 
 }
 
 pub(super) fn merge_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> {
-    let (pasted, source_styles) = clipboard_content(s, v)?;
+    let (pasted, source_styles, _) = clipboard_content(s, v)?;
     s.forget_carried();
     let mut fragment = pasted.into_fragment();
     merge_formatting_from(s, &mut fragment, &source_styles);
@@ -499,19 +509,30 @@ fn stored_field_text(object: &InlineObject) -> Option<&str> {
 /// Word's Paste does it (rows inserted or cells overwritten, #6739; see [`super::paste_cells`]);
 /// anything else is [`insert_as_is`].
 pub fn insert(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
-    if super::paste_cells::paste_cells(s, &frag)? {
+    insert_with_contrast(s, frag, false)
+}
+
+pub(super) fn insert_with_contrast(s: &mut Session, frag: Fragment, normalize_contrast: bool) -> Result<(), CmdError> {
+    if super::paste_cells::paste_cells_with_contrast(s, &frag, normalize_contrast)? {
         return Ok(());
     }
-    insert_as_is(s, frag)
+    insert_as_is_with_contrast(s, frag, normalize_contrast)
 }
 
 /// Replace the selection with `frag`, marking it as an insertion under Track Changes. A table pasted
 /// with the caret in a cell nests in that cell (Word's Paste as Nested Table).
-pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError> {
+pub fn insert_as_is(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+    insert_as_is_with_contrast(s, frag, false)
+}
+
+pub(super) fn insert_as_is_with_contrast(s: &mut Session, mut frag: Fragment, normalize_contrast: bool) -> Result<(), CmdError> {
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
     s.forget_carried();
     super::controls::prepare_edit(s)?;
     let at = delete_selection(s)?;
+    if normalize_contrast {
+        super::paste_contrast::normalize_fragment(&s.doc, &at, &mut frag);
+    }
     let track = s.doc.settings.track_changes;
     let mut rid = None;
     if track {
