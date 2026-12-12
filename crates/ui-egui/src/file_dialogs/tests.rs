@@ -1286,3 +1286,20 @@ fn web_export_downloads_a_copy_and_keeps_unsaved_changes() {
         assert_eq!(a.session.doc.core.revision, revision, "{ext}: the document's save stamps are untouched");
     }
 }
+
+#[test]
+fn late_export_picker_does_not_write_an_edited_document() {
+    let dir = scratch("changed-export");
+    let path = dir.join("copy.docx");
+    let (mut app, files) = async_app();
+    typed(&mut app);
+    app.export_dialog("docx");
+    app.run("text.insert", json!({"text": "Edit after opening the picker"})).unwrap();
+
+    answer(&files, path.to_str());
+    let error = app.poll_file_dialog().unwrap().unwrap_err();
+    assert!(error.contains("document changed"), "{error}");
+    assert!(!path.exists());
+    assert!(app.session.dirty);
+    std::fs::remove_dir_all(dir).unwrap();
+}

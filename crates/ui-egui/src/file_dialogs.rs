@@ -146,6 +146,7 @@ enum FilePick {
 pub(crate) struct PendingDialog {
     pick: FilePick,
     after: AfterPick,
+    export_owner: Option<(u64, u64)>,
     /// The folders in force when it opened: an agent's, when its input or request asked
     /// ([`crate::agents`]). Its answer arrives on a later frame and is handled inside them, so a
     /// path an agent typed into the fallback chooser can't reach outside them.
@@ -226,6 +227,7 @@ impl WordApp {
         #[cfg(not(target_arch = "wasm32"))]
         let req = with_default_folder(req, self.session.prefs.default_file_location.as_deref(), self.session.path.is_some());
         let fallback = req.fallback || self.fallback_chooser;
+        let export_owner = matches!(after, AfterPick::Export { .. }).then(|| (self.session.document_id(), self.session.rev()));
         let request = req.fallback(fallback);
         let pick = if let Some(queue) = &mut self.file_panel_queue {
             queue.waiting.push_back(self.windows.shown());
@@ -233,7 +235,7 @@ impl WordApp {
         } else {
             FilePick::Submitted(self.host.files().pick(request))
         };
-        self.file_dialog = Some(PendingDialog { pick, after, roots: wordcraft_engine::file_access::current() });
+        self.file_dialog = Some(PendingDialog { pick, after, export_owner, roots: wordcraft_engine::file_access::current() });
         // A service that answered at once is handled right away.
         self.poll_file_dialog().map_or(Asked::Pending, Asked::Done)
     }
@@ -244,6 +246,11 @@ impl WordApp {
         let FilePick::Submitted(id) = self.file_dialog.as_ref()?.pick else { return None };
         let picked = self.host.files().take_answer(id)?;
         let d = self.file_dialog.take()?;
+        if matches!(&picked, Picked::Paths(_) | Picked::Saved { .. } | Picked::Contents(_) | Picked::Downloaded(_))
+            && d.export_owner.is_some_and(|owner| owner != (self.session.document_id(), self.session.rev()))
+        {
+            return Some(Err(self.fail_export(tl!("The document changed while choosing the export destination. Export it again.").into())));
+        }
         if matches!(d.after, AfterPick::Recipients) {
             self.recipient_list_pending = false;
         }
