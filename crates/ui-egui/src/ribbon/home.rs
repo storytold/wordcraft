@@ -47,7 +47,7 @@ fn stepped_in_box(ctx: &egui::Context, edit: &craft::ui::contract::EditResponse<
     wheel_commit || wheel_set || arrow_set
 }
 
-fn wheel_run_box<R>(
+pub(crate) fn wheel_run_box<R>(
     ui: &mut Ui,
     key: egui::Id,
     current: &str,
