@@ -8948,6 +8948,8 @@ dependencies = [
 name = "wordcraft-validate"
 version = "0.21.0"
 dependencies = [
+ "cfb",
+ "craft-cfb",
  "craft-image-codecs",
  "craft-tiff",
  "craft-xml",

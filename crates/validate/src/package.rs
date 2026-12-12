@@ -258,8 +258,45 @@ pub(crate) struct Package {
     pub directory_truncated: bool,
 }
 
+/// Is the input a compound file holding an `EncryptedPackage` stream (a password-protected
+/// package)? Any open error means "not known to be encrypted". `craft_cfb` bounds its allocations.
+fn is_encrypted_package(bytes: &[u8]) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "-";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+    let Ok(cf) = craft_cfb::CompoundFile::open(bytes) else {
+        return false;
+    };
+    cf.child(0, "EncryptedPackage").is_some()
+}
+
+/// Report an input that is not a readable zip: a password-protected package is only unexamined
+/// (Incomplete), anything else is `PKG-NOT-ZIP`.
+fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
+    observation_contract! {
+        rules: "PKG-NOT-ZIP";
+        collections: "-";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+    if is_encrypted_package(bytes) {
+        acc.note("the file is password-protected (an encrypted package); its contents were not examined".to_string());
+        acc.set_incomplete();
+        return;
+    }
+    acc.add(&crate::PKG_NOT_ZIP, None, "the input is not a readable zip archive".to_string());
+}
+
 /// Load a zip into the package model. Returns `None` only when the input is not a readable zip
-/// (after a `PKG-NOT-ZIP` finding): every other problem becomes a finding or a coverage note.
+/// (after a `PKG-NOT-ZIP` finding, or a coverage note for a password-protected package): every
+/// other problem becomes a finding or a coverage note.
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
@@ -272,7 +309,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
 
     acc.ran("PKG-NOT-ZIP");
     let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else {
-        acc.add(&crate::PKG_NOT_ZIP, None, "the input is not a readable zip archive".to_string());
+        report_not_zip(bytes, acc);
         return None;
     };
     let limits = acc.limits;
