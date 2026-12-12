@@ -1,0 +1,1 @@
+- 2026-12-12 · Character scale (`w:w`) measures like Word: scaled advances follow the face's average width rounded down to whole font units, so scaled words break where Word breaks them, and shadow, emboss, warped WordArt and list-number letters draw at the run's scale (docxide-pdf `char-scale-widths`). Readiness estimates unchanged.

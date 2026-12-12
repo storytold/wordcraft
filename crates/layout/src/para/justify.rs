@@ -67,8 +67,8 @@ pub(super) fn hyphen_glyph(pl: &ParaLayout, style: u32, cache: &mut Vec<(u32, u3
         .get(style as usize)
         .and_then(|st| {
             let g = wordcraft_fonts::shape(&st.face, "-", &[], |c| c).into_iter().next()?;
-            let k = st.size / st.face.upem.max(1.0) as f32 * st.rc.scale / 100.0;
-            Some((style, g.gid, g.x_advance as f32 * k))
+            let k = st.size / st.face.upem.max(1.0) as f32;
+            Some((style, g.gid, st.scaled_units(g.x_advance as f32) * k))
         })
         .unwrap_or((style, 0, 0.0));
     cache.push(h);

@@ -286,7 +286,7 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             if synth_bold {
                 crate::wordart::embolden(&mut fx, color, st.size);
             }
-            let path = crate::wordart::glyph_path(&st.face, st.size, &glyphs, synth_italic);
+            let path = crate::wordart::glyph_path(&st.face, st.size, st.x_scale(), &glyphs, synth_italic);
             out.push(Draw::Art { path, fx: Box::new(fx), color, alpha, text_bg });
         }
         if !glyphs.is_empty() {
@@ -302,7 +302,7 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 link: rc.link.clone(),
                 ranges,
                 text_bg,
-                x_scale: rc.scale / 100.0,
+                x_scale: st.x_scale(),
             });
         }
         // Decorations across the run (underline skips trailing spaces of the line). Right-to-left
@@ -587,7 +587,7 @@ fn draw_label_and_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 link: None,
                 ranges: Vec::new(),
                 text_bg: None,
-                x_scale: 1.0,
+                x_scale: style.x_scale(),
             });
         }
         // Struck through or underlined once, across the whole number, in its first run's size.
@@ -627,7 +627,7 @@ fn draw_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             link: None,
             ranges: Vec::new(),
             text_bg: None,
-            x_scale: style.rc.scale / 100.0,
+            x_scale: style.x_scale(),
         });
     }
 }
