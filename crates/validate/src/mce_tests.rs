@@ -2434,11 +2434,59 @@ fn projector_from_reader_rejects_unsynchronized_raw_advance() {
     assert!(matches!(raw_prolog.read_raw_event().expect("raw decl"), Event::Decl(_)));
     assert_from_reader_rejects_open_ancestor(raw_prolog, 64, "read_raw_event on prolog decl");
 
-    // 5. Failed read_event (invalid xmlns:xml) -> must still reject.
+    // 5. Failed read_event (invalid xmlns:xml) -> must clear synchronized flag directly (not rely
+    //    only on positive resolver depth) and reject adoption.
     let bad_xml = r#"<r xmlns:xml="urn:wrong"><z/></r>"#;
     let mut failed_reader = XmlReader::new(bad_xml);
     assert!(failed_reader.read_event().is_err());
+    assert!(!failed_reader.is_synchronized(), "binding error in read_event must clear synchronized flag");
     assert_from_reader_rejects_open_ancestor(failed_reader, 64, "reader after failed read_event");
+
+    // 6. Depth-zero cursor error (`</r>`) -> isolates failed-read rejection from the depth guard.
+    let mut cursor_err = XmlReader::new("</r>");
+    assert!(cursor_err.read_event().is_err());
+    assert_eq!(cursor_err.resolver_level(), 0, "depth-zero cursor error must leave resolver at depth 0");
+    assert!(!cursor_err.is_synchronized(), "cursor error in read_event must clear synchronized flag");
+    assert_from_reader_rejects_open_ancestor(cursor_err, 64, "depth-zero cursor error </r>");
+}
+
+fn assert_failed_read_clears_sync(label: &str, reader: XmlReader<'_>, expect_depth_zero: bool) {
+    if expect_depth_zero {
+        assert_eq!(reader.resolver_level(), 0, "{label}: cursor error must leave resolver at depth 0");
+    }
+    assert!(!reader.is_synchronized(), "{label}: failed read must clear synchronized flag");
+    assert_from_reader_rejects_open_ancestor(reader, 64, label);
+}
+
+#[test]
+fn projector_from_reader_failed_reads_clear_sync_across_all_ordinary_entry_points() {
+    let cursor_err_xml = "</r>";
+    let bad_bind_xml = r#"<r xmlns:xml="urn:wrong"><z/></r>"#;
+    let mut buf = Vec::new();
+
+    let mut r_ev = XmlReader::new(cursor_err_xml);
+    assert!(r_ev.read_event().is_err());
+    assert_failed_read_clears_sync("depth-zero cursor error via read_event", r_ev, true);
+
+    let mut r_into = XmlReader::new(cursor_err_xml);
+    assert!(r_into.read_event_into(&mut buf).is_err());
+    assert_failed_read_clears_sync("depth-zero cursor error via read_event_into", r_into, true);
+
+    let mut r_res = XmlReader::new(cursor_err_xml);
+    assert!(r_res.read_resolved_event_into(&mut buf).is_err());
+    assert_failed_read_clears_sync("depth-zero cursor error via read_resolved_event_into", r_res, true);
+
+    let mut b_ev = XmlReader::new(bad_bind_xml);
+    assert!(b_ev.read_event().is_err());
+    assert_failed_read_clears_sync("binding error via read_event", b_ev, false);
+
+    let mut b_into = XmlReader::new(bad_bind_xml);
+    assert!(b_into.read_event_into(&mut buf).is_err());
+    assert_failed_read_clears_sync("binding error via read_event_into", b_into, false);
+
+    let mut b_res = XmlReader::new(bad_bind_xml);
+    assert!(b_res.read_resolved_event_into(&mut buf).is_err());
+    assert_failed_read_clears_sync("binding error via read_resolved_event_into", b_res, false);
 }
 
 #[test]
