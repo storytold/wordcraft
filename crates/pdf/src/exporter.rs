@@ -373,7 +373,8 @@ impl Exporter<'_> {
             let draws = shown.draws(it, &dopts);
             self.picture_links(&draws, page_bounds);
             match it {
-                Placed::Lines { story, path, para, l0, l1, .. } => {
+                // Note continuation notices share the decoration story but carry a block path.
+                Placed::Lines { story, path, para, l0, l1, .. } if *story != wordcraft_layout::DECOR_STORY || !path.0.is_empty() => {
                     let idx = self.entry(*story, path, para, *l0..*l1);
                     for i in visual_text_order(&draws) {
                         if let Some(d) = draws.get(i) {

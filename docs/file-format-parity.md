@@ -328,6 +328,8 @@ For field results, the engine parser treats a backslash in quoted arguments as e
 
 ## PDF figure lookup work
 
+> **Tagged PDF update:** 2026-12-11 · Margin line numbers are artifacts in tagged PDFs. Footnote continuation notices stay in the reading order (#7439).
+
 Floating picture and graphic tags reuse each requested paragraph prefix within one PDF export.
 Reordered or repeated pages retain their Figure/Artifact roles and alternative text; a lone early
 figure does not scan the unused paragraph suffix. Original synthetic scaling and tag regressions
@@ -536,6 +538,7 @@ cover this part of #3614. PDF layout, saved content and format-readiness estimat
 | 2026-10-28 | trivial | Note conversion preserves content with an ordered reference/run walk, #4750; readiness estimates unchanged. |
 | 2026-10-29 | trivial | DOCX comment IDs use ordered paragraph lookup and one durable-ID reservation set; threading and ID rules unchanged |
 | 2026-10-29 | trivial | PDF figure tagging reuses requested paragraph prefixes within each export (#3614); alternative text, decorative roles and drawing/page order stay unchanged; synthetic controls, readiness estimates unchanged. |
+| 2026-12-11 | trivial | Margin line numbers are artifacts in tagged PDFs. Footnote continuation notices stay in the reading order (#7439). |
 | 2026-10-28 | trivial | Built-in heading styles (`heading 1`…`heading 9`) have their outline level when `styles.xml` leaves out `w:outlineLvl`, as in Word: their headings show in the Navigation pane (#4696) |
 | 2026-10-29 | trivial | DOCX: comments.xml is read before footnotes and endnotes, so a comment range inside a note keeps its comment (it was dropped) (#4548) |
 | 2026-10-29 | trivial | DOCX: a run marked complex script (`w:cs`) takes bold and italic only from `w:bCs` and `w:iCs` (run, styles, defaults), no longer from `w:b` and `w:i`, so Thai that a file sets `<w:b/><w:cs/>` without `w:bCs` is drawn plain as in Word. Runs not marked `w:cs` still borrow the Latin values; the complex-script size still borrows `w:sz` (#4197). Measured in Word for Windows; `complex_script_inheritance::complex_script_runs_take_bold_and_italic_only_from_bcs_and_ics` |
