@@ -317,6 +317,31 @@ const MAX_SYSTEM_FONT_BYTES: usize = 256 << 20;
 /// Most local fonts looked at, installed or not (already available, unreadable, too big).
 const MAX_SYSTEM_FONTS_TRIED: u32 = 4000;
 
+/// Most failed local fonts named (index and reason) in the one summary warning.
+const MAX_SKIPPED_FONT_EXAMPLES: usize = 3;
+
+/// Local fonts skipped because reading them failed: a count and a few examples, logged once.
+#[derive(Default)]
+struct SkippedFonts {
+    count: usize,
+    examples: Vec<String>,
+}
+
+impl SkippedFonts {
+    fn record(&mut self, index: u32, reason: &str) {
+        self.count += 1;
+        if self.examples.len() < MAX_SKIPPED_FONT_EXAMPLES {
+            self.examples.push(format!("local font {index}: {reason}"));
+        }
+    }
+
+    fn warn(&self) {
+        if self.count > 0 {
+            log::warn!("local fonts: skipped {} that failed to load, e.g. {}", self.count, self.examples.join("; "));
+        }
+    }
+}
+
 /// Query the browser's Local Font Access API (`window.queryLocalFonts()`) and install the faces
 /// into the global font database, up to [`MAX_SYSTEM_FONTS`] faces and [`MAX_SYSTEM_FONT_BYTES`].
 fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>) {
@@ -334,8 +359,8 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>) {
         };
         let fonts_promise = match query_fn.call0(&window) {
             Ok(p) => js_sys::Promise::from(p),
-            Err(e) => {
-                log::warn!("queryLocalFonts call failed: {e:?}");
+            Err(_) => {
+                log::warn!("queryLocalFonts call failed");
                 messages.borrow_mut().push(wordcraft_ui_egui::i18n::t("Local font access was denied.").to_string());
                 ctx.request_repaint();
                 return;
@@ -343,8 +368,8 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>) {
         };
         let fonts_val = match wasm_bindgen_futures::JsFuture::from(fonts_promise).await {
             Ok(val) => val,
-            Err(e) => {
-                log::warn!("queryLocalFonts promise rejected: {e:?}");
+            Err(_) => {
+                log::warn!("queryLocalFonts promise rejected");
                 messages.borrow_mut().push(wordcraft_ui_egui::i18n::t("Local font access was denied.").to_string());
                 ctx.request_repaint();
                 return;
@@ -354,34 +379,56 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>) {
         let len = font_list.length();
         let mut loaded = 0usize;
         let mut total_bytes = 0usize;
+        let mut skipped = SkippedFonts::default();
         for i in 0..len.min(MAX_SYSTEM_FONTS_TRIED) {
             if loaded >= MAX_SYSTEM_FONTS || total_bytes >= MAX_SYSTEM_FONT_BYTES {
                 log::warn!("local fonts: stopped after {loaded} fonts ({total_bytes} bytes)");
                 break;
             }
             let font_data = font_list.get(i);
-            let Ok(blob_fn) = js_sys::Reflect::get(&font_data, &wasm_bindgen::JsValue::from_str("blob")) else {
-                continue;
+            let blob_fn = match js_sys::Reflect::get(&font_data, &wasm_bindgen::JsValue::from_str("blob")) {
+                Ok(f) => f,
+                Err(_) => {
+                    skipped.record(i, "blob accessor failed");
+                    continue;
+                }
             };
             if !blob_fn.is_function() {
+                skipped.record(i, "blob is not a function");
                 continue;
             }
-            let Ok(blob_val) = js_sys::Function::from(blob_fn).call0(&font_data) else {
-                continue;
+            let blob_val = match js_sys::Function::from(blob_fn).call0(&font_data) {
+                Ok(v) => v,
+                Err(_) => {
+                    skipped.record(i, "blob call failed");
+                    continue;
+                }
             };
-            let Ok(blob_js) = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(blob_val)).await else {
-                continue;
+            let blob_js = match wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(blob_val)).await {
+                Ok(v) => v,
+                Err(_) => {
+                    skipped.record(i, "promise rejected");
+                    continue;
+                }
             };
-            let Ok(blob) = blob_js.dyn_into::<web_sys::Blob>() else {
-                continue;
+            let blob = match blob_js.dyn_into::<web_sys::Blob>() {
+                Ok(b) => b,
+                Err(_) => {
+                    skipped.record(i, "cast failed");
+                    continue;
+                }
             };
             // Skip a face too big on its own or for what is left of the budget, before reading it.
             let size = blob.size().clamp(0.0, usize::MAX as f64) as usize;
             if size > wordcraft_fonts::MAX_FONT_FILE_BYTES || total_bytes.saturating_add(size) > MAX_SYSTEM_FONT_BYTES {
                 continue;
             }
-            let Ok(array_buffer) = wasm_bindgen_futures::JsFuture::from(blob.array_buffer()).await else {
-                continue;
+            let array_buffer = match wasm_bindgen_futures::JsFuture::from(blob.array_buffer()).await {
+                Ok(b) => b,
+                Err(_) => {
+                    skipped.record(i, "read failed");
+                    continue;
+                }
             };
             let bytes = js_sys::Uint8Array::new(&array_buffer).to_vec();
             if bytes.len() > wordcraft_fonts::MAX_FONT_FILE_BYTES {
@@ -399,9 +446,12 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>) {
                 Err(e) => log::warn!("local font {name} skipped: {e}"),
             }
         }
+        skipped.warn();
         if loaded > 0 {
             let msg = wordcraft_ui_egui::i18n::fmt(wordcraft_ui_egui::i18n::t("Loaded {count} system fonts."), &[("count", &loaded.to_string())]);
             messages.borrow_mut().push(msg);
+        } else if skipped.count > 0 {
+            messages.borrow_mut().push(wordcraft_ui_egui::i18n::t("No system fonts were loaded; some failed or were skipped.").to_string());
         } else {
             messages.borrow_mut().push(wordcraft_ui_egui::i18n::t("All system fonts are already available.").to_string());
         }
