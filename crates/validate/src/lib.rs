@@ -13485,4 +13485,16 @@ mod cr8303_fix2_tests {
         }
     }
 
+    #[test]
+    fn cr8303_fix2_owner_graph_does_not_traverse_effectively_external_links() {
+        let internal = pkg_with_links(r#" TargetMode="Internal""#);
+        let internal_graph = owner_index_map(&internal);
+        assert_eq!(part_owners(&internal_graph, "word/footnotes.xml"), vec![OwnerId(0)], "internal link must grant ownership");
+        for (label, pkg) in [("explicit-external", pkg_with_links(r#" TargetMode="External""#)), ("dtd-defaulted-external", pkg_with_links(""))] {
+            let graph = owner_index_map(&pkg);
+            let owners = part_owners(&graph, "word/footnotes.xml");
+            assert!(owners.is_empty(), "{label}: effectively external link must not grant ownership: {owners:?}");
+        }
+    }
+
 }
