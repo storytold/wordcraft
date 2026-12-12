@@ -19,7 +19,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("edit.moveText", "Drag and Drop", "Editing", move_text)
             .params(
-                r#"{"to": Pos, "copy"?: bool} | {"page": n, "x": pt, "y": pt, "story"?: StoryRef, "copy"?: bool} (moves the selection to `to`, or copies it with `copy`, as dragging it with the mouse does; one undo step; the moved text is selected; a drop point inside the selection is refused)"#,
+                r#"{"to": Pos, "copy"?: bool} | {"page": n, "x": pt, "y": pt, "story"?: StoryRef, "copy"?: bool} (moves the selection to `to`, or copies it with `copy`, as dragging it with the mouse does; one undo step; the moved text is selected; a drop point inside the selection is refused, and so is moving a whole table while Track Changes is on)"#,
             )
             .when(why_not),
     ]
@@ -143,6 +143,11 @@ fn move_text(s: &mut Session, v: &Value) -> CmdResult {
     let frag = s.doc.copy_range(&a, &b);
     if frag.blocks.is_empty() {
         return Err(CmdError::Failed("nothing to move".into()));
+    }
+    // Track Changes marks a table's text but not its grid: accepting the move would leave an empty
+    // table where it was, and rejecting it one where it landed.
+    if !copy && s.doc.settings.track_changes && frag.blocks.iter().any(|b| b.as_table().is_some()) {
+        return Err(CmdError::Failed("a table can't be moved by dragging while Track Changes is on".into()));
     }
     if let StoryRef::Part(id) = to.story {
         if carried(&s.doc, &frag).contains(&id) {
@@ -449,6 +454,23 @@ mod tests {
         let moved = |r: u32, c: u32| s.doc.para(StoryRef::Body, &Path(vec![2, r, c, 0])).map(|p| p.text.clone());
         assert_eq!((moved(0, 0), moved(1, 1)), (Some("r0c0".into()), Some("r1c1".into())));
         assert_eq!(sel(&s), (Pos::body(1, 3), Pos::body(3, 2)));
+    }
+
+    /// Track Changes marks a table's text, not its grid: the move would leave an empty table behind.
+    #[test]
+    fn a_tracked_move_of_a_whole_table_is_refused() {
+        let mut s = with_table();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        select(&mut s, (0, 2), (2, 2));
+        let before = s.doc.clone();
+        let e = drop_at(&mut s, 3, 3, false).unwrap_err();
+        assert!(e.to_string().contains("Track Changes"), "{e}");
+        assert_eq!(s.doc, before, "nothing changed");
+        // A copy leaves the table where it is, and text without a table still moves.
+        drop_at(&mut s, 3, 3, true).unwrap();
+        assert_eq!(s.doc.body.iter().filter(|b| b.as_table().is_some()).count(), 2);
+        select(&mut s, (0, 0), (0, 2));
+        drop_at(&mut s, 0, 5, false).unwrap();
     }
 
     #[test]

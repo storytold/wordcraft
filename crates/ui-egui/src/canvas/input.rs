@@ -229,6 +229,10 @@ impl CanvasTool for PageTextTool<'_> {
         // A press in the header or footer band keeps the gesture: its release decides a double-click there
         // (`handle_completed_click` enters the header or footer), and a tool that is done gets no release.
         let held = self.app.canvas.text_drop.is_some();
+        // Held selected text wins over a Behind Text object under it: the drag moves the text (#2449).
+        if held {
+            self.app.canvas.object_gesture = None;
+        }
         if over_text || held || self.app.canvas.dragging || hf_zone.is_some() { ToolAction::Claimed } else { ToolAction::Done }
     }
 

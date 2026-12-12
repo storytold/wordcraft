@@ -187,10 +187,9 @@ fn a_selection_changed_during_the_drag_is_not_moved() {
     assert_eq!(body(&h), "The quick brown fox jumps");
 }
 
-/// Selected text over a Behind Text picture: a click there without a drag still puts the caret
-/// where it was pressed.
-#[test]
-fn a_click_on_selected_text_over_a_behind_text_picture_puts_the_caret() {
+/// The window on a line whose word "picture" is selected over a Behind Text picture, the
+/// picture's position and the offset of the line's text.
+fn over_a_behind_text_picture() -> (H, Pos, usize) {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     a.run("text.insert", json!({"text": "The picture overlaps this line of text."})).unwrap();
     let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
@@ -203,12 +202,40 @@ fn a_click_on_selected_text_over_a_behind_text_picture_puts_the_caret() {
     let text_start = if pic.off == 0 { pic.off + wordcraft_doc::para::OBJ.len_utf8() } else { 0 };
     a.run("select.range", json!({"anchor": Pos::body(0, text_start + 4), "focus": Pos::body(0, text_start + 11)})).unwrap();
     let mut h = harness(a, egui::vec2(1440.0, 900.0));
-    let from = at_off(&mut h, text_start + 6);
     let r = h.state_mut().session.layout().object(&pic, 0).expect("the picture is laid out").rect;
     let p = h.state_mut().session.layout().caret(&Pos::body(0, text_start + 6)).unwrap();
     assert!(r.x < p.x && p.x < r.x + r.w && r.y < p.top && p.top < r.y + r.h, "the picture is under the press: {r:?}");
+    (h, pic, text_start)
+}
+
+/// Selected text over a Behind Text picture: a click there without a drag still puts the caret
+/// where it was pressed.
+#[test]
+fn a_click_on_selected_text_over_a_behind_text_picture_puts_the_caret() {
+    let (mut h, _, text_start) = over_a_behind_text_picture();
+    let from = at_off(&mut h, text_start + 6);
     press_drag(&mut h, from, from, egui::Modifiers::NONE, |_| {});
     assert_eq!(selection(&h), (Pos::body(0, text_start + 6), Pos::body(0, text_start + 6)), "the caret is where the click was");
+}
+
+/// A drag from there moves the selected text, not the picture under it; a drag from text that is
+/// not selected still moves the picture.
+#[test]
+fn a_drag_of_selected_text_over_a_behind_text_picture_moves_the_text() {
+    let (mut h, pic, text_start) = over_a_behind_text_picture();
+    let place = |h: &mut H| h.state_mut().session.layout().object(&pic, 0).expect("the picture is laid out").rect;
+    let (before, start) = (body(&h), place(&mut h));
+    let (from, to) = (at_off(&mut h, text_start + 6), at_off(&mut h, text_start + 21));
+    press_drag(&mut h, from, to, egui::Modifiers::NONE, |_| {});
+    assert_eq!(body(&h), before.replace("picture overlaps ", " overlaps picture"), "the text moved");
+    assert_eq!(place(&mut h), start, "the picture stayed");
+
+    let (mut h, pic, text_start) = over_a_behind_text_picture();
+    let (before, start) = (body(&h), h.state_mut().session.layout().object(&pic, 0).expect("the picture is laid out").rect);
+    let from = at_off(&mut h, text_start + 14);
+    press_drag(&mut h, from, from + egui::vec2(60.0, 90.0), egui::Modifiers::NONE, |_| {});
+    assert_eq!(body(&h), before, "the text stayed");
+    assert_ne!(h.state_mut().session.layout().object(&pic, 0).expect("the picture is laid out").rect, start, "the picture moved");
 }
 
 /// Text dragged out of a header text box lands in another header text box under the pointer

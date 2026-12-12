@@ -179,8 +179,9 @@ pub(super) fn paint(app: &WordApp, layout: &DocLayout, body: &PageBody<'_>, draw
     }
     let Some(c) = layout.caret_on(&to, page) else { return };
     let Some(placed) = body.pages.iter().find(|pl| pl.page == c.page) else { return };
-    let top = placed.to_screen(Point::new(f64::from(c.x), f64::from(c.top)));
-    let bottom = placed.to_screen(Point::new(f64::from(c.x), f64::from(c.top + c.height)));
-    let color = super::caret_color_on(app, layout, c.page, c.x, c.top + c.height / 2.0);
-    draw.dashed(&[top, bottom], draw.dashes(), StrokeWidth::Medium, StrokeColor::Data(DataColor::new(color)));
+    let start = placed.to_screen(Point::new(f64::from(c.x), f64::from(c.top)));
+    // Turned text (a table cell's text direction) has its caret across the page: a width, no height.
+    let end = placed.to_screen(Point::new(f64::from(c.x + c.width), f64::from(c.top + c.height)));
+    let color = super::caret_color_on(app, layout, c.page, c.x + c.width / 2.0, c.top + c.height / 2.0);
+    draw.dashed(&[start, end], draw.dashes(), StrokeWidth::Medium, StrokeColor::Data(DataColor::new(color)));
 }
