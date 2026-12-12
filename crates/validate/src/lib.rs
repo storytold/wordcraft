@@ -6623,6 +6623,38 @@ mod budget_tests {
     }
 
     #[test]
+    fn malformed_budget_keeps_first_reachable_error_ahead_of_unused_warning_and_second_error() {
+        // Cap-one with three grades in play: an unused part's Warning is seen first, then two
+        // reachable parts' Errors, one from the decode path (invalid UTF-8) and one from the
+        // scan path (decodable but not well-formed). The first reachable Error must win the
+        // single slot: this catches reversed Error/Warning priority and loss of the first tie
+        // within the Error grade, neither of which the Main/Unused orders above can see.
+        let unused = ("word/unused1.xml", b"<root><oops></root>".to_vec());
+        let decode_error = ("word/header1.xml", b"<root>\xff</root>".to_vec());
+        let scan_error = ("word/header2.xml", b"<root><oops></root>".to_vec());
+        let header_rels = rels(
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/>"#,
+        );
+        let entries = [
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            unused,
+            decode_error,
+            scan_error,
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", header_rels),
+        ];
+        let limits = Limits { findings_per_rule: 1, ..Limits::default() };
+        let report = validate_bytes_limited(&tiny_zip(&entries), limits);
+        let malformed: Vec<_> = report.findings.iter().filter(|f| f.rule == "XML-MALFORMED").collect();
+        assert_eq!(malformed.len(), 1, "{report:?}");
+        assert_eq!(malformed[0].severity, Severity::Error, "{report:?}");
+        assert_eq!(malformed[0].part.as_deref(), Some("word/header1.xml"), "{report:?}");
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        assert!(report.coverage_notes.iter().any(|n| n.starts_with("more than 1 XML-MALFORMED")), "{report:?}");
+    }
+
+    #[test]
     fn media_magic_budget_keeps_errors_ahead_of_warnings_in_both_orders() {
         let used = ("word/media/drawn.png", b"bad".as_slice());
         let unused = ("word/media/unused.png", b"also bad".as_slice());
