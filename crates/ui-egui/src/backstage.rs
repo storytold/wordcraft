@@ -183,9 +183,8 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
             BackstagePageCommand::Print => {}
         }
     }
-    // The page band, the window's move band, lies over the top of the window; the controls start below it. The side
-    // menu's back button clears it. The page's own margin (production's 30 pt over its title) already reaches below a
-    // title bar's height, so only what the band takes past that margin is cleared there.
+    // When the screen mode hides the title bar, a full-window File page still clears its move band.
+    // Below the normal title bar the shell has already reserved the space, so there is no band.
     let band = cx.shell().and_then(|shell| shell.page_band()).map_or(0.0, |band| band.rect.height());
     let page_band = (band - craft::ui::contract::pad_of(&craft::ui::runtime::env::Env::of(ui).tokens, Pad::Page)).max(0.0);
     let choice = MenuChoice::default();

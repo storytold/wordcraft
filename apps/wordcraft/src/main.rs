@@ -46,6 +46,8 @@ use craft::settings::SharedSettings;
 use craft::ui::InstallSpec;
 use craft::ui::runtime::windows::{WindowAction, WindowHost};
 use craft::ui::shell::embed;
+use craft::window::Prefix;
+use craft::window::policy::{self, TitleBarPref};
 use craft::window::restore::{self, Store};
 use craft::window::system::SystemWindows;
 use wordcraft_engine::Session;
@@ -791,10 +793,7 @@ fn main() -> eframe::Result {
             .with_app_id(app_id)
             .with_inner_size([1440.0, 920.0])
             .with_min_inner_size(wordcraft_ui_egui::window_geometry::MIN_SIZE)
-            .with_drag_and_drop(true)
-            .with_fullsize_content_view(true)
-            .with_titlebar_shown(false)
-            .with_title_shown(false),
+            .with_drag_and_drop(true),
         ..Default::default()
     };
     if let Some(icon) = app_icon() {
@@ -832,6 +831,11 @@ fn main() -> eframe::Result {
     };
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     let x11 = false;
+    let backend = if x11 { Backend::X11 } else { Backend::from_env() };
+    let title_bar = if cfg!(target_os = "windows") { TitleBarPref::System } else { TitleBarPref::Integrated };
+    let frame = policy::decide_for(Prefix::new("WORDCRAFT"), backend, title_bar);
+    // The visible-root fallback and the document viewports must agree on who draws the frame.
+    options.viewport = policy::apply(options.viewport, &frame.frame);
     // What the OS asks of a running app arrives here; its wake repaints once the window exists.
     let repaint: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
     let (intake, sender) = FileIntake::new(Wake::new({
@@ -904,8 +908,9 @@ fn main() -> eframe::Result {
                 .lang(lang.craft_lang())
                 .build(),
         );
-        let shell = ShellInfo::current().backend(if x11 { Backend::X11 } else { Backend::from_env() });
+        let shell = ShellInfo::current().backend(backend);
         let mut spec = InstallSpec::new(shell, Arc::new(SystemWindows))
+            .frame(frame)
             .app_id(wordcraft_ui_egui::os_window::app_id())
             .system(SystemReader::start(wake))
             .clipboard(Clipboard::new(SystemClipboard::new().decoder(decode_png)))
