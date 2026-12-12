@@ -4958,3 +4958,300 @@ fn devanagari_prebase_vowels_extract_in_logical_order() {
     assert!(text.contains("नमस्ते"), "{text:?}");
     assert_eq!(text.trim(), "किताब दिन हिंदी नमस्ते");
 }
+
+/// Export a three-page document whose first page links to a body bookmark on page 3 and,
+/// per the flags, to bookmarks in a text box anchored on page 2, a footnote referenced on
+/// page 2, and an endnote referenced on page 1 (#7286/#7287). With `collide` the text box
+/// reuses the body bookmark's name. Returns the link destination page (0-based) of every
+/// annotation on each page, and the extracted text of each page.
+fn bookmark_link_case(text_box: bool, footnote: bool, endnote: bool, collide: bool) -> (Vec<Vec<i64>>, Vec<String>) {
+    use hayro_syntax::object::{Array, Dict};
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+
+    let mut d = Document::new();
+    let body_name = if collide { "dup" } else { "bodytarget" };
+    let mut foot_id = None;
+    if footnote {
+        let mut p = Paragraph::with_text("Footnote target text", CharProps::default()).styled("FootnoteText");
+        p.insert_object(0, InlineObject::BookmarkStart { name: "foottarget".into() }, &CharProps::default()).unwrap();
+        foot_id = Some(d.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(p)]));
+    }
+    let mut end_id = None;
+    if endnote {
+        let mut p = Paragraph::with_text("Endnote target text", CharProps::default()).styled("EndnoteText");
+        p.insert_object(0, InlineObject::BookmarkStart { name: "endtarget".into() }, &CharProps::default()).unwrap();
+        end_id = Some(d.add_part(wordcraft_doc::PartKind::Endnote, vec![para_block(p)]));
+    }
+    let mut box_id = None;
+    if text_box {
+        let mut p = Paragraph::with_text("Text box target text", CharProps::default());
+        let box_name = if collide { "dup" } else { "boxtarget" };
+        p.insert_object(0, InlineObject::BookmarkStart { name: box_name.into() }, &CharProps::default()).unwrap();
+        box_id = Some(d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(p)]));
+    }
+
+    let mut links: Vec<(String, String)> = vec![("ToBody".into(), format!("#{body_name}"))];
+    if text_box {
+        links.push((" ToBox".into(), format!("#{}", if collide { "dup" } else { "boxtarget" })));
+    }
+    if footnote {
+        links.push((" ToFootnote".into(), "#foottarget".into()));
+    }
+    if endnote {
+        links.push((" ToEndnote".into(), "#endtarget".into()));
+    }
+    let mut p1 = Paragraph::new();
+    for (label, target) in &links {
+        let n = p1.len();
+        p1.insert_text(n, label, &CharProps { link: Some(target.clone()), ..Default::default() }).unwrap();
+    }
+    if let Some(id) = end_id {
+        let n = p1.len();
+        p1.insert_object(n, InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Endnote, id, custom: String::new() }, &CharProps::default())
+            .unwrap();
+    }
+
+    let mut p2 = Paragraph::with_text("Page two anchor", CharProps::default());
+    p2.props.page_break_before = Some(true);
+    if let Some(id) = box_id {
+        let at = p2.len();
+        p2.insert_object(
+            at,
+            InlineObject::Shape {
+                kind: ShapeKind::TextBox,
+                w: 220.0,
+                h: 80.0,
+                fill: None,
+                stroke: None,
+                stroke_width: 0.0,
+                float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 72.0, y: 180.0, ..Default::default() },
+                story: Some(id),
+                freeform: None,
+                effects: Default::default(),
+                extra: Default::default(),
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+    }
+    if let Some(id) = foot_id {
+        let at = p2.len();
+        p2.insert_object(
+            at,
+            InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id, custom: String::new() },
+            &CharProps::default(),
+        )
+        .unwrap();
+    }
+
+    let mut p3 = Paragraph::with_text("Body target text", CharProps::default());
+    p3.props.page_break_before = Some(true);
+    p3.insert_object(0, InlineObject::BookmarkStart { name: body_name.into() }, &CharProps::default()).unwrap();
+    d.body = vec![para_block(p1), para_block(p2), para_block(p3)];
+
+    let bytes = export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap();
+    let texts = extract_text(&bytes);
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let page_ids: Vec<_> = pdf.pages().iter().map(|p| p.raw().obj_id()).collect();
+    let dests = pdf
+        .pages()
+        .iter()
+        .map(|page| {
+            page.raw()
+                .get::<Array>(b"Annots")
+                .map(|a| a.iter::<Dict>().collect::<Vec<_>>())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|a| a.get::<Array>(b"Dest"))
+                .map(|dest| {
+                    page_ids
+                        .iter()
+                        .position(|&pid| pid == dest.raw_iter().next().and_then(|o| o.as_obj_ref()).map(Into::into))
+                        .map_or(-1, |i| i as i64)
+                })
+                .collect()
+        })
+        .collect();
+    (dests, texts)
+}
+
+/// #7286: a link to a bookmark inside a floating text box gets a destination on the
+/// text box's page, and the body bookmark link is unchanged.
+#[test]
+fn pdf_link_to_text_box_bookmark_has_destination_on_its_page() {
+    let (dests, texts) = bookmark_link_case(true, false, false, false);
+    assert!(texts[1].contains("Text box target text"), "{texts:?}");
+    assert_eq!(dests[0], vec![2, 1], "body on page 3 (index 2), text box on page 2 (index 1): {texts:?}");
+}
+
+/// #7287: a link to a bookmark inside a footnote gets a destination on the footnote's page.
+#[test]
+fn pdf_link_to_footnote_bookmark_has_destination_on_its_page() {
+    let (dests, texts) = bookmark_link_case(false, true, false, false);
+    assert!(texts[1].contains("Footnote target text"), "{texts:?}");
+    assert_eq!(dests[0], vec![2, 1], "body on page 3 (index 2), footnote on page 2 (index 1): {texts:?}");
+}
+
+/// #7287: a link to a bookmark inside an endnote gets a destination on the endnote's page.
+#[test]
+fn pdf_link_to_endnote_bookmark_has_destination_on_its_page() {
+    let (dests, texts) = bookmark_link_case(false, false, true, false);
+    let end_page = texts.iter().position(|t| t.contains("Endnote target text")).expect("endnote is rendered");
+    assert_eq!(dests[0], vec![2, end_page as i64], "body on page 3 (index 2), endnote on its page: {texts:?}");
+}
+
+/// #7286/#7287: when a text box reuses a body bookmark's name, the link goes to the body.
+#[test]
+fn pdf_link_to_duplicate_bookmark_prefers_the_body() {
+    let (dests, texts) = bookmark_link_case(true, false, false, true);
+    assert!(texts[1].contains("Text box target text") && texts[2].contains("Body target text"), "{texts:?}");
+    assert_eq!(dests[0], vec![2], "the #dup link goes to the body bookmark on page 3 (index 2), not the text box on page 2: {texts:?}");
+}
+
+/// Export a document with a linked text box chain whose head is anchored on page 1 and
+/// whose follower is anchored on page 3 (page 2 is unrelated), where the head's story
+/// text overflows into the follower. The page 1 link targets a bookmark at the start of
+/// that text (`overflow=false`, in the head's own share) or past the head's share
+/// (`overflow=true`, drawn in the follower on page 3). Returns per-page link destination
+/// pages and per-page extracted text.
+fn linked_box_chain_pdf(overflow: bool) -> (Vec<Vec<i64>>, Vec<String>) {
+    use hayro_syntax::object::{Array, Dict};
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+
+    let mut d = Document::new();
+    let text = "Words that run on well past the first little box. ".repeat(6);
+    let (name, at) = if overflow { ("chaintarget", text.len() / 2) } else { ("headtarget", 0) };
+    let mut head_para = Paragraph::with_text(&text, CharProps::default());
+    head_para.insert_object(at, InlineObject::BookmarkStart { name: name.into() }, &CharProps::default()).unwrap();
+    let head = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(head_para)]);
+    let follower = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("", CharProps::default()))]);
+    d.parts.get_mut(&head).unwrap().body.next = Some(follower);
+    let shape = |story, h| InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 144.0,
+        h,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 72.0, y: 72.0, ..Default::default() },
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+
+    let mut p1 = Paragraph::with_text("ToChain", CharProps { link: Some(format!("#{name}")), ..Default::default() });
+    let at = p1.len();
+    p1.insert_object(at, shape(head, 48.0), &CharProps::default()).unwrap();
+    let mut p2 = Paragraph::with_text("Unrelated page two", CharProps::default());
+    p2.props.page_break_before = Some(true);
+    let mut p3 = Paragraph::with_text("Page three anchor", CharProps::default());
+    p3.props.page_break_before = Some(true);
+    let at = p3.len();
+    p3.insert_object(at, shape(follower, 400.0), &CharProps::default()).unwrap();
+    d.body = vec![para_block(p1), para_block(p2), para_block(p3)];
+
+    let bytes = export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap();
+    let texts = extract_text(&bytes);
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let page_ids: Vec<_> = pdf.pages().iter().map(|p| p.raw().obj_id()).collect();
+    let dests = pdf
+        .pages()
+        .iter()
+        .map(|page| {
+            page.raw()
+                .get::<Array>(b"Annots")
+                .map(|a| a.iter::<Dict>().collect::<Vec<_>>())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|a| a.get::<Array>(b"Dest"))
+                .map(|dest| {
+                    page_ids
+                        .iter()
+                        .position(|&pid| pid == dest.raw_iter().next().and_then(|o| o.as_obj_ref()).map(Into::into))
+                        .map_or(-1, |i| i as i64)
+                })
+                .collect()
+        })
+        .collect();
+    (dests, texts)
+}
+
+/// #7286: a bookmark in a linked text box's head story, on a line drawn in the follower
+/// box on page 3, links to page 3 — not to the head's page 1 piece.
+#[test]
+fn pdf_link_to_bookmark_overflowing_a_linked_text_box_goes_to_the_follower_page() {
+    let (dests, texts) = linked_box_chain_pdf(true);
+    assert!(texts[0].contains("Words that run") && texts[2].contains("Words that run") && !texts[1].contains("Words"), "{texts:?}");
+    assert_eq!(dests[0], vec![2], "overflowing bookmark is drawn on page 3 (index 2): {texts:?}");
+}
+
+/// #7286: a bookmark in the head box's own visible share stays on the head's page.
+#[test]
+fn pdf_link_to_bookmark_in_linked_text_box_head_stays_on_the_head_page() {
+    let (dests, texts) = linked_box_chain_pdf(false);
+    assert!(texts[0].contains("Words that run") && texts[2].contains("Words that run"), "{texts:?}");
+    assert_eq!(dests[0], vec![0], "head-share bookmark is drawn on page 1 (index 0): {texts:?}");
+}
+
+/// #7286: in a linked text box chain, the follower's own text is never drawn (the head's
+/// story shows in every box), so a bookmark in that hidden text must not shadow the head's
+/// drawn bookmark of the same name — even when the follower's shape comes first in the
+/// body — and a bookmark that exists only in the hidden text gets no destination.
+#[test]
+fn pdf_link_to_bookmark_shadowed_by_hidden_follower_text_goes_to_the_head() {
+    use hayro_syntax::object::{Array, Dict};
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+
+    let mut d = Document::new();
+    let mut head_para = Paragraph::with_text("Head drawn text", CharProps::default());
+    head_para.insert_object(0, InlineObject::BookmarkStart { name: "dup".into() }, &CharProps::default()).unwrap();
+    let head = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(head_para)]);
+    let mut follower_para = Paragraph::with_text("Hidden follower text", CharProps::default());
+    follower_para.insert_object(0, InlineObject::BookmarkStart { name: "dup".into() }, &CharProps::default()).unwrap();
+    follower_para.insert_object(7, InlineObject::BookmarkStart { name: "hiddenonly".into() }, &CharProps::default()).unwrap();
+    let follower = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(follower_para)]);
+    d.parts.get_mut(&head).unwrap().body.next = Some(follower);
+    let shape = |story| InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 220.0,
+        h: 80.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 72.0, y: 180.0, ..Default::default() },
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+
+    // The follower's shape comes before the head's shape in the body paragraph.
+    let mut p1 = Paragraph::new();
+    for (label, target) in [("ToDup", "#dup"), (" ToHidden", "#hiddenonly")] {
+        let n = p1.len();
+        p1.insert_text(n, label, &CharProps { link: Some(target.into()), ..Default::default() }).unwrap();
+    }
+    p1.insert_object(0, shape(follower), &CharProps::default()).unwrap();
+    let at = p1.len();
+    p1.insert_object(at, shape(head), &CharProps::default()).unwrap();
+    d.body = vec![para_block(p1)];
+
+    let bytes = export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap();
+    let texts = extract_text(&bytes);
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let page_ids: Vec<_> = pdf.pages().iter().map(|p| p.raw().obj_id()).collect();
+    let dests: Vec<i64> = pdf.pages()[0]
+        .raw()
+        .get::<Array>(b"Annots")
+        .map(|a| a.iter::<Dict>().collect::<Vec<_>>())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|a| a.get::<Array>(b"Dest"))
+        .map(|dest| {
+            page_ids.iter().position(|&pid| pid == dest.raw_iter().next().and_then(|o| o.as_obj_ref()).map(Into::into)).map_or(-1, |i| i as i64)
+        })
+        .collect();
+    assert!(texts[0].contains("Head drawn text") && !texts[0].contains("Hidden follower"), "{texts:?}");
+    assert_eq!(dests, vec![0], "#dup goes to the head's drawn bookmark on page 1; #hiddenonly has no destination: {texts:?}");
+}
