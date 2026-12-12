@@ -39,6 +39,7 @@ pub(crate) fn builder_with<S>(spec: impl FnOnce() -> InstallSpec + 'static) -> H
     egui_kittest::Harness::builder().with_context_setup(move |ctx| {
         // A frame may draw a file name or language name in CJK on its first pass; a CI runner has no CJK font.
         cjk_stand_in(ctx);
+        language_name_stand_in(ctx);
         craft::ui::shell::embed::install(ctx, spec(), &crate::ui_fonts(Lang::EN)).expect("the craft runtime installs on a fresh test context");
     })
 }
@@ -47,6 +48,7 @@ pub(crate) fn builder_with<S>(spec: impl FnOnce() -> InstallSpec + 'static) -> H
 pub(crate) fn builder_with_fonts<S>(fonts: impl FnOnce() -> craft::ui::fonts::UiFonts<'static> + 'static) -> HarnessBuilder<S> {
     egui_kittest::Harness::builder().with_context_setup(move |ctx| {
         cjk_stand_in(ctx);
+        language_name_stand_in(ctx);
         craft::ui::shell::embed::install(ctx, install_spec(), &fonts()).expect("the craft runtime installs on a fresh test context");
     })
 }
@@ -145,6 +147,31 @@ pub(crate) fn cjk_stand_in(ctx: &egui::Context) {
     }
     ctx.add_glyph_rasterizer(egui::GlyphRasterizer::new("wordcraft::test_harness::cjk", |req| {
         let wanted = !req.cluster.is_empty() && req.cluster.chars().all(cjk);
+        wanted.then(|| egui::RasterizedGlyph {
+            bitmap: egui::GlyphBitmap {
+                image: egui::ColorImage::new([1, 1], vec![egui::Color32::WHITE]),
+                offset_px: egui::vec2(0.0, 0.0),
+                is_color: false,
+            },
+            advance_px: req.font_size_px.max(1.0),
+        })
+    }));
+}
+
+/// A one-pixel stand-in for Arabic, Hebrew and Devanagari. The language menu draws those names
+/// even when the interface is English, and kittest panics on a missing glyph before the on-demand
+/// loader can read a system face. Craft-fonts often has no face for them in a test build. Any other
+/// missing glyph still panics.
+pub(crate) fn language_name_stand_in(ctx: &egui::Context) {
+    fn covered(c: char) -> bool {
+        matches!(
+            u32::from(c),
+            0x0590..=0x05FF | 0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0x0900..=0x097F | 0xA8E0..=0xA8FF | 0xFB1D..=0xFB4F | 0xFB50..=0xFDFF
+                | 0xFE70..=0xFEFF
+        )
+    }
+    ctx.add_glyph_rasterizer(egui::GlyphRasterizer::new("wordcraft::test_harness::language_names", |req| {
+        let wanted = !req.cluster.is_empty() && req.cluster.chars().all(covered);
         wanted.then(|| egui::RasterizedGlyph {
             bitmap: egui::GlyphBitmap {
                 image: egui::ColorImage::new([1, 1], vec![egui::Color32::WHITE]),
