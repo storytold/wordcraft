@@ -984,17 +984,17 @@ fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> GateOutcome<'a> {
     if orig_sec.fmt_change.is_some() && strip_section(orig_sec) != strip_section(rev_sec) {
         return GateOutcome::FallbackPreserveOrig;
     }
-    if needs_split_groups {
-        // Avoid overwriting pending revisions across split-group alternatives. Ignore
-        // `rev_para.section.fmt_change` here because `apply_gated_relocation` replaces the
-        // carrier's section with `merge_section` (which strips `rev_sec.fmt_change` symmetrically
-        // in both move directions).
-        let clean = span.iter().all(|o| {
-            o.orig_para().is_none_or(|p| !para_has_ins_del(p)) && o.rev_para().is_none_or(|p| !para_has_non_section_revisions(p))
-        });
-        if !clean {
-            return GateOutcome::FallbackPreserveOrig;
-        }
+    // Reject revised-side non-section pending revisions anywhere in `lo + 1..=hi` (including
+    // one-sided spans where `needs_split_groups` is false, because the base insertion path clears
+    // foreign mark deletions and would silently change Accept All). Ignore
+    // `rev_para.section.fmt_change` here because `apply_gated_relocation` replaces the carrier's
+    // section with `merge_section` (which strips `rev_sec.fmt_change` symmetrically in both move
+    // directions).
+    if span.iter().any(|o| o.rev_para().is_some_and(para_has_non_section_revisions)) {
+        return GateOutcome::FallbackPreserveOrig;
+    }
+    if needs_split_groups && span.iter().any(|o| o.orig_para().is_some_and(para_has_ins_del)) {
+        return GateOutcome::FallbackPreserveOrig;
     }
 
     GateOutcome::Admit(GatedRelocation { del_idx, ins_idx, orig_sec, rev_sec, needs_split_groups })
