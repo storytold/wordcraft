@@ -392,7 +392,15 @@ fn move_equation(s: &mut Session, v: &Value) -> CmdResult {
         check_nesting(&[], &nodes, &to)?;
     }
     let len_at = |s: &Session, p: &Pos| s.doc.para_at(p).map_or(0, |p| p.len());
-    let source_before = len_at(s, &at);
+    // Everything the insert changes lies between `to` and the end of a placeholder it replaces,
+    // so an original after the drop keeps its distance from the end of its story: the
+    // paragraphs after it and the text after it in its paragraph. A placeholder spanning
+    // paragraphs moves it to another paragraph, not only along its own.
+    let source_from_end = (at.story == to.story && at > to).then(|| {
+        let paths = s.doc.para_paths(at.story);
+        let i = paths.binary_search(&at.path).unwrap_or(0);
+        (paths.len() - 1 - i, len_at(s, &at) - at.off)
+    });
     // The copy goes in first (tracked, as a paste would), then the original comes out.
     s.math = None;
     s.sel = Selection::caret(to.clone());
@@ -403,8 +411,12 @@ fn move_equation(s: &mut Session, v: &Value) -> CmdResult {
     let mut new_at = Pos { off: caret.off.saturating_sub(n), ..caret };
     if !p::bool(v, "copy").unwrap_or(false) {
         let mut from = at.clone();
-        if same_para && to.off < at.off {
-            from.off = (at.off + len_at(s, &at)).saturating_sub(source_before);
+        if let Some((paras_after, text_after)) = source_from_end {
+            let paths = s.doc.para_paths(at.story);
+            if let Some(path) = paths.len().checked_sub(paras_after + 1).and_then(|i| paths.get(i)) {
+                from.path = path.clone();
+                from.off = len_at(s, &from).saturating_sub(text_after);
+            }
         }
         s.sel = Selection { anchor: from.clone(), focus: Pos { off: from.off + n, ..from.clone() } };
         let before = len_at(s, &from);

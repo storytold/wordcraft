@@ -1204,7 +1204,7 @@ fn a_move_deeper_than_the_destination_allows_is_refused() {
         s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).unwrap();
     }
     s.run("equation.exit", &json!({})).unwrap();
-    s.run("text.insert", &json!({"text": "\r"})).unwrap();
+    s.run("text.insert", &json!({"text": "x\r"})).unwrap();
     for _ in 0..14 {
         s.run("table.quick", &json!({"rows": 1, "cols": 1})).unwrap();
     }
@@ -1219,6 +1219,47 @@ fn a_move_deeper_than_the_destination_allows_is_refused() {
         assert_eq!(s.doc, before);
         assert_eq!(s.math, editing);
     }
-    // Within the body the same equation moves fine.
-    s.run("equation.moveTo", &json!({"to": Pos::body(0, 0), "copy": true})).unwrap();
+    // Within the body the same equation copies fine, after the "x" beside it.
+    let dest = Pos::body(0, OBJ.len_utf8() + 1);
+    s.run("equation.moveTo", &json!({"to": dest, "copy": true})).unwrap();
+    assert_eq!(s.math.as_ref().map(|m| m.at.clone()), Some(dest.clone()));
+    let p = s.doc.para_at(&dest).unwrap();
+    assert!(matches!(p.object_at(0), Some(InlineObject::Equation { .. })), "the original stays");
+    assert!(matches!(p.object_at(dest.off), Some(InlineObject::Equation { .. })), "the copy landed: {:?}", p.text);
+}
+
+/// A placeholder spanning two paragraphs, replaced by the drop, joins them: the original after it
+/// moves to the joined paragraph, and comes out from there.
+#[test]
+fn a_move_into_a_multi_paragraph_placeholder_takes_the_original_from_where_it_went() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "Name: "})).unwrap();
+    s.run("developer.plainText", &json!({"tag": "name"})).unwrap();
+    s.run("developer.properties", &json!({"control": "name", "multiLine": true})).unwrap();
+    s.run("caret.right", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "Ada\rLovelace", "raw": true})).unwrap();
+    assert_eq!(s.doc.body.len(), 2);
+    let r = s.doc.control_at(&s.sel.focus).unwrap();
+    s.doc.control_mut(&r.start).unwrap().showing_placeholder = true;
+    let end = s.doc.para_at(&Pos::body(1, 0)).unwrap().len();
+    s.sel = Selection::caret(Pos::body(1, end));
+    s.run("text.insert", &json!({"text": " "})).unwrap();
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "tail"})).unwrap();
+    let at = s.sel.focus.clone();
+    s.sel = Selection::caret(Pos { off: at.off - "tail".len() - OBJ.len_utf8(), ..at });
+    s.run("equation.edit", &json!({})).unwrap();
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    s.run("equation.moveTo", &json!({"to": r.content_start()})).unwrap();
+    assert_eq!(s.doc.body.len(), 1, "the placeholder's paragraphs joined");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert!(p.text.starts_with("Name: "), "{:?}", p.text);
+    assert!(p.text.ends_with(" tail"), "{:?}", p.text);
+    let eq = equation_offsets(&s);
+    assert_eq!(eq.len(), 1, "{:?}", p.text);
+    let m = s.math.as_ref().unwrap();
+    assert_eq!(m.at, Pos::body(0, eq[0]));
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    assert!(r.content_start().off <= eq[0] && eq[0] < r.end.off, "{:?}", p.text);
 }
