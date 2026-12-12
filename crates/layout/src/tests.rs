@@ -22948,6 +22948,120 @@ fn body_text_wraps_around_a_page_anchored_text_frame() {
     assert!(next.top < 172.0, "text on the next page starts at its top: {}", next.top);
 }
 
+/// A page-anchored body frame with no width fits its text before right alignment.
+#[test]
+fn a_right_aligned_widthless_body_frame_fits_its_text() {
+    use wordcraft_doc::props::TextFrame;
+
+    crate::test_fonts();
+    let mut d = Document::from_text("Unframed\nImplicit\nExplicit\nFixed\nIn the flow");
+    d.last_section.page_w = 432.0;
+    d.last_section.page_h = 600.0;
+    (d.last_section.margin_left, d.last_section.margin_right) = (36.0, 36.0);
+    let page_frame = TextFrame { h_anchor: "page".into(), v_anchor: "page".into(), wrap: "none".into(), ..Default::default() };
+    for (block, frame) in [
+        (1, TextFrame { x_align: Some("right".into()), y: 110.0, ..page_frame.clone() }),
+        (2, TextFrame { x_align: Some("right".into()), y: 155.0, w: Some(80.0), ..page_frame.clone() }),
+        (3, TextFrame { x: 340.0, y: 205.0, w: Some(80.0), ..page_frame.clone() }),
+        (4, TextFrame { wrap: "around".into(), ..page_frame }),
+    ] {
+        d.para_mut(StoryRef::Body, &Path::top(block)).unwrap().props.frame = Some(frame);
+    }
+
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 1);
+    let caret = |block, off| l.caret(&Pos::body(block, off)).unwrap();
+    let near = |value: f32, expected: f32| assert!((value - expected).abs() < 0.5, "{value} should be near {expected}");
+    let implicit = caret(1, 0);
+    near(implicit.top, 110.0);
+    near(caret(1, "Implicit".len()).x, 432.0);
+    assert!(implicit.x > 372.0, "the short frame starts near the right edge: {implicit:?}");
+
+    let explicit = caret(2, 0);
+    near(explicit.x, 352.0);
+    near(explicit.top, 155.0);
+    let fixed = caret(3, 0);
+    near(fixed.x, 340.0);
+    near(fixed.top, 205.0);
+    let first = caret(0, 0);
+    let flowing = caret(4, 0);
+    near(first.x, 36.0);
+    near(flowing.x, first.x);
+    assert!(flowing.top > first.top && flowing.top < implicit.top, "the unpositioned frame stays in the body flow: {flowing:?}");
+}
+
+fn right_aligned_widthless_body_frame(text: &str, first_indent: f32, spacing: Option<f32>) -> DocLayout {
+    use wordcraft_doc::props::TextFrame;
+
+    crate::test_fonts();
+    let mut d = Document::from_text(text);
+    d.last_section.page_w = 432.0;
+    (d.last_section.margin_left, d.last_section.margin_right) = (36.0, 36.0);
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.bidi = Some(false);
+    p.props.indent_first = Some(first_indent);
+    p.runs[0].props.spacing = spacing;
+    p.props.frame = Some(TextFrame {
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        x_align: Some("right".into()),
+        y: 110.0,
+        wrap: "none".into(),
+        ..Default::default()
+    });
+    lay(&d)
+}
+
+fn widthless_body_frame_geometry(l: &DocLayout) -> (&crate::para::ParaLayout, f32) {
+    l.pages[0]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Placed::Lines { path, para, x, .. } if *path == Path::top(0) => Some((para.as_ref(), *x)),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_widthless_body_frame_keeps_a_positive_first_line_indent_without_wrapping() {
+    let text = "alpha beta";
+    let l = right_aligned_widthless_body_frame(text, 36.0, None);
+    let start = l.caret(&Pos::body(0, 0)).unwrap();
+    let end = l.caret(&Pos::body(0, text.len())).unwrap();
+    let (_, frame_x) = widthless_body_frame_geometry(&l);
+    assert!((start.top - 110.0).abs() < 0.5, "{start:?}");
+    assert!((start.x - frame_x - 36.0).abs() < 0.5, "the first line keeps its indent: {start:?}");
+    assert!((end.top - start.top).abs() < 0.5, "the indent must leave room for both words: {start:?} to {end:?}");
+    assert!((end.x - 432.0).abs() < 0.5, "the text still reaches the right page edge: {end:?}");
+}
+
+#[test]
+fn a_widthless_body_frame_fits_the_visual_extent_of_a_mixed_bidi_line() {
+    let l = right_aligned_widthless_body_frame("abc אבג", 0.0, None);
+    let (para, x) = widthless_body_frame_geometry(&l);
+    assert_eq!(para.lines.len(), 1, "both runs fit on the same line");
+    let line = &para.lines[0];
+    assert!(line.vis.iter().any(crate::para::VisCl::is_rtl));
+    assert!(line.visual_end_x() > line.end_x() + 1.0, "the logical end is inside the visual line");
+    assert!((x + line.visual_end_x() - 432.0).abs() < 0.5, "the visual right edge reaches the page edge");
+}
+
+#[test]
+fn a_widthless_body_frame_measures_both_ends_of_a_negative_advance() {
+    for (spacing, negative) in [(None, false), (Some(-30.0), true)] {
+        // A single RTL letter in an LTR paragraph takes the visual-cluster measurement path.
+        let l = right_aligned_widthless_body_frame("ש", 0.0, spacing);
+        let (para, x) = widthless_body_frame_geometry(&l);
+        assert_eq!(para.lines.len(), 1);
+        let [cluster] = para.lines[0].vis.as_slice() else { panic!("expected one visual cluster") };
+        assert!(cluster.is_rtl() && cluster.w.abs() > 1.0);
+        assert_eq!(cluster.w < 0.0, negative, "cluster advance with spacing {spacing:?}");
+        let width = l.pages[0].w - x;
+        assert!((width - cluster.w.abs()).abs() < 0.5, "the frame width {width} should span the advance {}", cluster.w);
+    }
+}
+
 /// A page-anchored text frame is not content above the paragraph after it: a paragraph with a
 /// page break before stays on the frame's page, and the frame's wrap area moves it below or
 /// beside the frame.
