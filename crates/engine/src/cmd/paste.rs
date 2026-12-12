@@ -626,5 +626,33 @@ fn adopt(s: &mut Session, src: Document) -> Fragment {
         }
     }
     unlink_sections(&mut frag.blocks);
+    for b in &mut frag.blocks {
+        each_para(b, 0, &mut |p| {
+            for run in &mut p.runs {
+                bold_face_to_flag(&mut run.props);
+            }
+        });
+    }
     frag
+}
+
+/// Another program's bold face named as a font ("Arial-BoldMT", "LiberationSans-Bold") becomes
+/// the face's family with the bold flag, so the Bold button turns it off (#7724). Only when the
+/// family with Bold draws in the very face the name picked.
+fn bold_face_to_flag(c: &mut CharProps) {
+    let Some(font) = c.font.as_deref() else { return };
+    let lower = font.to_ascii_lowercase();
+    if !["-boldmt", "-bold", " bold"].iter().any(|suffix| lower.ends_with(suffix)) {
+        return;
+    }
+    let named = wordcraft_fonts::word::resolve(font, false, false);
+    if named.substituted || named.face.weight < 600.0 {
+        return;
+    }
+    let family = named.face.family.to_string();
+    if wordcraft_fonts::word::resolve(&family, true, false).face.id() == named.face.id() {
+        c.font = Some(family);
+        c.bold = Some(true);
+        c.bold_cs = Some(true);
+    }
 }
