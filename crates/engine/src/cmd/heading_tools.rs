@@ -183,7 +183,7 @@ fn is_value_suffix(c: char) -> bool {
 /// followed by a value suffix. Shared by every prefix form, and uses the same spacing rule as the
 /// title-boundary check so no delimiter can be accepted on one side but stop the suffix scan on
 /// the other (#10126 round-10 review).
-fn title_after_prefix_spaces(chars: &[char], at: usize) -> Option<usize> {
+fn title_after_prefix_spaces(chars: &[char], at: usize, allow_uncertainty: bool) -> Option<usize> {
     let at = skip_spaces(chars, at);
     if chars.get(at).copied().is_some_and(is_value_suffix) {
         return None;
@@ -191,17 +191,37 @@ fn title_after_prefix_spaces(chars: &[char], at: usize) -> Option<usize> {
     // An uncertainty expression such as `± 0.03` continues the measurement begun by `1.25`:
     // `1.25 ± 0.03 mm tolerance` is a heading title, not a bare `1.25 ` prefix to strip. Span
     // both the plus-minus sign and the minus signs used for a range/uncertainty, with optional
-    // spacing before the following number (#10126 post-push review).
-    if matches!(chars.get(at).copied(), Some('\u{00B1}' | '\u{2212}' | '-'))
-        && chars
-            .get(at + 1..)
-            .and_then(|rest| rest.iter().find(|c| !is_prefix_space(**c)))
-            .copied()
-            .is_some_and(is_digit)
+    // spacing before the following number (#10126 post-push review). Only dotted numeric prefixes
+    // can be a measurement's central value: `第一章 - 2026 Results` is a chapter title (#10126
+    // current-head review).
+    if allow_uncertainty
+        && matches!(chars.get(at).copied(), Some('\u{00B1}' | '\u{2212}' | '-'))
+        && chars.get(at + 1..).is_some_and(|rest| uncertainty_value_follows(rest))
     {
         return None;
     }
     Some(at)
+}
+
+/// The value after `±`/a range minus: a digit, or a decimal separator followed by a digit, with
+/// optional spacing. `1.25 ± .03 mm` keeps its central value just like `1.25 ± 0.03 mm`.
+fn uncertainty_value_follows(rest: &[char]) -> bool {
+    let Some(first) = rest.iter().find(|c| !is_prefix_space(**c)).copied() else {
+        return false;
+    };
+    if is_digit(first) {
+        return true;
+    }
+    if !matches!(first, '.' | '．') {
+        return false;
+    }
+    let after_dot = rest
+        .iter()
+        .skip_while(|c| is_prefix_space(**c))
+        .skip(1)
+        .find(|c| !is_prefix_space(**c))
+        .copied();
+    after_dot.is_some_and(is_digit)
 }
 
 fn skip_spaces(chars: &[char], mut i: usize) -> usize {
@@ -227,8 +247,8 @@ fn parse_prefix(text: &str) -> Option<Prefix> {
     if i >= chars.len() {
         return None;
     }
-    let make = |end: usize, level: Option<u8>, form: u8| -> Option<Prefix> {
-        let title = title_after_prefix_spaces(&chars, end)?;
+    let make = |end: usize, level: Option<u8>, form: u8, allow_uncertainty: bool| -> Option<Prefix> {
+        let title = title_after_prefix_spaces(&chars, end, allow_uncertainty)?;
         Some(Prefix { bytes: byte_at(&chars, text, title), level, form })
     };
 
@@ -240,13 +260,13 @@ fn parse_prefix(text: &str) -> Option<Prefix> {
         }
         if j > i + 1 {
             if j + 1 < chars.len() && chars[j] == '部' && chars[j + 1] == '分' {
-                return make(j + 2, Some(1), 1);
+                return make(j + 2, Some(1), 1, false);
             }
             if j < chars.len() && matches!(chars[j], '章' | '篇') {
-                return make(j + 1, Some(1), 1);
+                return make(j + 1, Some(1), 1, false);
             }
             if j < chars.len() && chars[j] == '节' {
-                return make(j + 1, Some(2), 2);
+                return make(j + 1, Some(2), 2, false);
             }
         }
     }
@@ -256,10 +276,10 @@ fn parse_prefix(text: &str) -> Option<Prefix> {
         let close = if chars[i] == '（' { '）' } else { ')' };
         if chars[i + 2] == close {
             if is_chinese_numeral(chars[i + 1]) {
-                return make(i + 3, Some(2), 3);
+                return make(i + 3, Some(2), 3, false);
             }
             if is_digit(chars[i + 1]) {
-                return make(i + 3, Some(3), 4);
+                return make(i + 3, Some(3), 4, false);
             }
         }
     }
@@ -271,7 +291,7 @@ fn parse_prefix(text: &str) -> Option<Prefix> {
             j += 1;
         }
         if j < chars.len() && chars[j] == '、' {
-            return make(j + 1, Some(1), 5);
+            return make(j + 1, Some(1), 5, false);
         }
     }
 
@@ -324,12 +344,12 @@ fn parse_prefix(text: &str) -> Option<Prefix> {
                 return None;
             }
             let level = segments.min(9);
-            return make(j, Some(level), 4 + level);
+            return make(j, Some(level), 4 + level, true);
         }
         if segments == 1 && j < chars.len() {
             let sep = chars[j];
             if sep == '、' {
-                return make(j + 1, None, 14);
+                return make(j + 1, None, 14, true);
             }
             // A single `1.` is a manual-number prefix only when followed by a title boundary.
             // `1.txt release notes` is a filename, not `1. txt release notes`; stripping `1.`
@@ -339,7 +359,7 @@ fn parse_prefix(text: &str) -> Option<Prefix> {
                 && (j + 1 >= chars.len() || !is_digit(chars[j + 1]))
                 && (j + 1 >= chars.len() || is_heading_prefix_boundary(chars[j + 1]))
             {
-                return make(j + 1, None, 14);
+                return make(j + 1, None, 14, true);
             }
         }
     }
@@ -605,8 +625,9 @@ fn numbering_needs_clear(s: &Session, p: &wordcraft_doc::Paragraph, id: &str, bo
 }
 
 /// Effective generated numbering label for a set of paragraph properties. This includes numbering
-/// inherited from the paragraph style; a `num: 0` override or `numFmt="none"` literal label is not
-/// a generated label (#10126 review).
+/// inherited from the paragraph style; a `num: 0` override or a `numFmt="none"` literal label is
+/// not a generated label, but a `none` level whose template references other levels is (#10126
+/// current-head review).
 fn automatic_numbering(s: &Session, props: &ParaProps) -> Option<wordcraft_doc::props::NumRef> {
     use wordcraft_doc::section::NumFormat;
     let n = s.doc.styles.resolve_para(props).numbering?;
@@ -614,12 +635,13 @@ fn automatic_numbering(s: &Session, props: &ParaProps) -> Option<wordcraft_doc::
         return None;
     }
     let level = s.doc.numbering.level(n.num, n.level)?;
-    if matches!(level.format, NumFormat::None | NumFormat::Bullet) {
+    if matches!(level.format, NumFormat::Bullet) {
         return None;
     }
-    // A level whose template is literal text (`RESPONSE:`) or a bullet shows no generated
-    // number even when `format` is set. Follow the renderer's placeholder rules, including
-    // levels referenced by `%n` and the missing-level fallback (#10126 round-10 review).
+    // A `none` level can still render a generated number through the levels its template
+    // references (`%1.`), so evaluate it exactly like the renderer instead of returning early
+    // (#10126 current-head review). A level whose template is literal text (`RESPONSE:`) has no
+    // placeholders and stays ineligible; a bullet still shows no generated number.
     let referenced = wordcraft_doc::numbering::template_levels(&level.text);
     if referenced.is_empty() {
         return None;
@@ -701,6 +723,12 @@ fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bo
             // skip that a script cannot distinguish from tables and fields (#10126 review).
             if matches!(target, Target::Body) && body_blocked {
                 return Err(CmdError::Params("body target is unavailable: the default paragraph style has an outline level".into()));
+            }
+            // Without a default (or `Normal`) style there is no Body destination at all. An
+            // explicit mapping would otherwise skip every paragraph and report success (#10126
+            // current-head review).
+            if matches!(target, Target::Body) && body_id.is_none() {
+                return Err(CmdError::Params("body target is unavailable: the document has no default paragraph style".into()));
             }
         }
     }
@@ -1305,6 +1333,8 @@ mod tests {
         assert!(parse_prefix("1.25±0.03 mm").is_none(), "a tight ± uncertainty is not a heading number");
         assert!(parse_prefix("1.25 − 0.03 mm").is_none(), "a minus uncertainty is not a heading number");
         assert!(parse_prefix("1.25 Scope").is_some(), "a real title after the number still works");
+        assert!(parse_prefix("1.25 ± .03 mm tolerance").is_none(), "a leading-zero uncertainty value is still a measurement");
+        assert!(parse_prefix("第一章 - 2026 Results").is_some(), "a chapter title may start with a dash and a digit");
     }
 
     #[test]
@@ -1728,6 +1758,19 @@ mod tests {
     }
 
     #[test]
+    fn body_target_without_a_default_style_is_rejected_before_any_edit() {
+        let mut s = session("Body text");
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.clear();
+        let before = s.doc.clone();
+        let err = s
+            .run("tools.applyHeadingStyles", &json!({"map":[{"styleId":"Normal","target":"body"}]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no default paragraph style"), "{err}");
+        assert_eq!(s.doc, before, "a missing Body destination must not silently report success");
+    }
+
+    #[test]
     fn an_outlined_body_destination_is_never_offered_as_available() {
         // When the default paragraph style carries an outline level, Apply rejects a `body`
         // row and preflight rejects the map. The picker must not report `bodyAvailable: true`,
@@ -1997,6 +2040,29 @@ mod tests {
         let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
         assert_eq!(r["cleaned"], json!(0), "{r}");
         assert_eq!(texts(&s), ["1.1 Scope"], "a literal label is the paragraph's only number");
+    }
+
+    #[test]
+    fn cleanup_uses_referenced_levels_of_a_none_numbering_level() {
+        let mut s = session("1.1 Scope");
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        s.run("para.numbering", &json!({"kind": "outline"})).unwrap();
+        // Level 2 has `numFmt="none"` and a `%1.` template; the renderer takes the displayed
+        // number from level 1, so cleanup must not treat it as a literal label (#10126 review).
+        let mut num = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props.numbering.unwrap();
+        num.level = 1;
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(num);
+        let mut level_def = s.doc.numbering.level(num.num, num.level).unwrap().clone();
+        level_def.format = wordcraft_doc::section::NumFormat::None;
+        level_def.text = "%1.".into();
+        std::sync::Arc::make_mut(&mut s.doc.numbering)
+            .nums.iter_mut().find(|n| n.id == num.num).unwrap()
+            .level_overrides.push((num.level, level_def));
+        s.touch();
+
+        let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
+        assert_eq!(r["cleaned"], json!(1), "{r}");
+        assert_eq!(texts(&s), ["Scope"], "a `none` level that renders level 1 still has a generated label");
     }
 
     #[test]

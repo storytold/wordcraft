@@ -207,10 +207,23 @@ impl WordForm for HeadingMapForm {
             Err(Label::from(tl!("No paragraph styles found in this document.")))
         } else if self.body_blocked && self.rows.iter().any(|r| r.target == "body") {
             Err(Label::from(tl!("Body text cannot remove the outline level because the default paragraph style supplies one.").to_owned()))
+        } else if let Some(row) = unavailable_body_row(self) {
+            Err(Label::from(crate::i18n::fmt(
+                tl!("Body is unavailable for {style}."),
+                &[("style", &row.label)],
+            )))
         } else {
             Ok(())
         }
     }
+}
+
+/// A row can lose Body to a locked default while `bodyBlocked` stays false (the default is locked
+/// but has no outline level). The picker re-adds Body when such a row is preselected, so
+/// confirmation must reject it with the same rule the engine preflight uses (#10126 current-head
+/// review). Rows where the engine reported no write keep Body valid.
+fn unavailable_body_row(form: &HeadingMapForm) -> Option<&StyleMapRow> {
+    form.rows.iter().find(|r| r.target == "body" && !r.body_available)
 }
 
 /// Picker targets from the engine preview. An explicit empty list means every heading level is
@@ -268,8 +281,8 @@ pub(crate) fn open(app: &mut WordApp, _name: &str, _params: &Value, parent: Opti
 #[cfg(test)]
 mod tests {
     use super::{
-        StyleMapRow, available_targets, choices_for_row, fallback_targets, fill_row_labels,
-        row_display_label, target_choices,
+        HeadingMapForm, StyleMapRow, available_targets, choices_for_row, fallback_targets,
+        fill_row_labels, row_display_label, target_choices, unavailable_body_row,
     };
     use serde_json::json;
 
@@ -345,6 +358,21 @@ mod tests {
         assert_eq!(choices_for_row(&available, &safe), ["keep", "body", "h2"]);
         let preselected = StyleMapRow { target: "body".into(), body_available: false, ..Default::default() };
         assert_eq!(choices_for_row(&available, &preselected), ["keep", "h2", "body"]);
+    }
+
+    #[test]
+    fn confirmation_rejects_a_body_target_the_engine_marked_unavailable() {
+        let form = HeadingMapForm {
+            rows: vec![StyleMapRow { id: "H1".into(), target: "body".into(), body_available: false, ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(unavailable_body_row(&form).is_some(), "a locked Body destination must be caught before the write");
+
+        let no_write = HeadingMapForm {
+            rows: vec![StyleMapRow { id: "Normal".into(), target: "body".into(), body_available: true, ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(unavailable_body_row(&no_write).is_none(), "a no-op Body row stays valid");
     }
 
     #[test]
