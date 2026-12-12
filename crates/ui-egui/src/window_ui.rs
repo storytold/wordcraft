@@ -296,6 +296,7 @@ impl WordApp {
             styles_pane_dock: _,
             styles_pane_float: _,
             styles_pane_width: _,
+            styles_pane_filter: _,
             pane_places: _,
             pane_order: _,
             // Per window.

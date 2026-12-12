@@ -4,6 +4,7 @@
 
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::AboutTab;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::WordApp;
@@ -39,6 +40,36 @@ pub(crate) use host::close_all;
 #[cfg(test)]
 pub(crate) use mailings::{FilterRow, RecipientDraft, RecipientFilter, RecipientListDialog, hold_rows, merge_order, visible_recipients};
 pub(crate) use page_setup::PAPER_LABELS;
+
+/// The "show which styles" filter, shared by the Styles pane and the Manage Styles data.
+/// Defaults to used styles so an unused linked character twin (e.g. "标题 7 字符") stays hidden.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StyleFilter {
+    #[default]
+    InUse,
+    All,
+    Custom,
+}
+
+impl StyleFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            StyleFilter::InUse => "Styles in use",
+            StyleFilter::All => "All styles",
+            StyleFilter::Custom => "Custom styles",
+        }
+    }
+
+    pub fn keep(self, st: &Value) -> bool {
+        let used = st.get("inUse").and_then(Value::as_bool).unwrap_or(false);
+        let custom = st.get("custom").and_then(Value::as_bool).unwrap_or(false);
+        match self {
+            StyleFilter::InUse => used,
+            StyleFilter::All => true,
+            StyleFilter::Custom => custom,
+        }
+    }
+}
 
 /// Opens the dialog `name` for a script, a button or a command, with `params`; the module of the name reads what it
 /// needs of them. Returns the dialog's id, or `None` when no dialog opened (an unknown name, nothing to show, or a
