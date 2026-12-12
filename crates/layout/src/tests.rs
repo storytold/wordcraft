@@ -1620,6 +1620,7 @@ fn a_missing_roman_font_is_drawn_as_word_draws_it() {
 
 #[test]
 fn a_missing_font_is_drawn_in_its_font_table_alternate() {
+    let _font_db_guard = crate::FONT_DB_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     crate::test_fonts();
     // Measured in Word 2024 and Word for Windows 16.0.20527 (#2702): a font that isn't installed is
     // drawn in the alternate its font table names (`w:altName`), before the roman rule; an
