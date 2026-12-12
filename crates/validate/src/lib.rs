@@ -3884,6 +3884,205 @@ fn report_missing_note(acc: &mut Acc, refs: &[(DecimalId, String)], defs: &Compl
     }
 }
 
+/// Whether `data` carry a plausible header for a format the validator cannot assess. A magic number
+/// alone is not enough: the structure after it must parse, so text that merely starts like a header
+/// keeps the signature Error. Formats without a check here are never plausible.
+fn plausible_unassessed_header(format: Format, data: &[u8]) -> bool {
+    match format {
+        Format::Pnm => plausible_pnm_header(data),
+        Format::Qoi => plausible_qoi_header(data),
+        Format::Jxl => plausible_jxl_header(data),
+        Format::Ico => plausible_ico_header(data),
+        Format::Tga => plausible_tga_header(data),
+        Format::Jp2 => plausible_jp2_header(data),
+        _ => false,
+    }
+}
+
+/// The next Netpbm header token: whitespace and `#` comments skipped, then a run of non-whitespace
+/// data that must end at a whitespace byte. Only the first 4 KiB are read.
+fn pnm_token<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let data = &data[..data.len().min(4096)];
+    loop {
+        match data.get(*pos)? {
+            b'#' => {
+                while *data.get(*pos)? != b'\n' {
+                    *pos += 1;
+                }
+            }
+            b if b.is_ascii_whitespace() => *pos += 1,
+            _ => break,
+        }
+    }
+    let start = *pos;
+    while !data.get(*pos)?.is_ascii_whitespace() {
+        *pos += 1;
+    }
+    Some(&data[start..*pos])
+}
+
+/// An ASCII decimal of at most 10 digits with no sign.
+fn ascii_decimal(token: &[u8]) -> Option<u32> {
+    if token.is_empty() || token.len() > 10 || !token.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    token.iter().try_fold(0u64, |n, d| Some(n * 10 + u64::from(d - b'0'))).and_then(|n| u32::try_from(n).ok())
+}
+
+/// A Netpbm header: P1-P6 with positive dimensions (and a maxval for P2, P3, P5 and P6), PF/Pf with
+/// dimensions and a nonzero scale, or a P7 header with every required field up to ENDHDR.
+fn plausible_pnm_header(data: &[u8]) -> bool {
+    let mut pos = 2;
+    let positive = |token: Option<&[u8]>| token.and_then(ascii_decimal).is_some_and(|n| n > 0);
+    match data.get(1) {
+        Some(b'1' | b'4') => positive(pnm_token(data, &mut pos)) && positive(pnm_token(data, &mut pos)),
+        Some(b'2' | b'3' | b'5' | b'6') => {
+            positive(pnm_token(data, &mut pos))
+                && positive(pnm_token(data, &mut pos))
+                && pnm_token(data, &mut pos).and_then(ascii_decimal).is_some_and(|max| (1..=65535).contains(&max))
+        }
+        Some(b'F' | b'f') => {
+            positive(pnm_token(data, &mut pos))
+                && positive(pnm_token(data, &mut pos))
+                && pnm_token(data, &mut pos)
+                    .and_then(|t| std::str::from_utf8(t).ok())
+                    .and_then(|t| t.parse::<f32>().ok())
+                    .is_some_and(|scale| scale.is_finite() && scale != 0.0)
+        }
+        Some(b'7') => {
+            let mut seen = [false; 4];
+            // The header is a short list of keyword lines, so a bounded token count is ample.
+            for _ in 0..64 {
+                let Some(keyword) = pnm_token(data, &mut pos) else { return false };
+                let slot = match keyword {
+                    b"ENDHDR" => return seen == [true; 4],
+                    b"WIDTH" => 0,
+                    b"HEIGHT" => 1,
+                    b"DEPTH" => 2,
+                    b"MAXVAL" => 3,
+                    b"TUPLTYPE" => {
+                        while data.get(pos).is_some_and(|&b| b != b'\n') {
+                            pos += 1;
+                        }
+                        continue;
+                    }
+                    _ => return false,
+                };
+                let Some(value) = pnm_token(data, &mut pos).and_then(ascii_decimal) else { return false };
+                if value == 0 || (slot == 3 && value > 65535) {
+                    return false;
+                }
+                seen[slot] = true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// The 14-byte QOI header: nonzero dimensions, 3 or 4 channels and a known colorspace.
+fn plausible_qoi_header(data: &[u8]) -> bool {
+    let Some(header) = data.first_chunk::<14>() else { return false };
+    let width = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    let height = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    // The format reference caps an image at 400 million pixels.
+    header.starts_with(b"qoif")
+        && width > 0
+        && height > 0
+        && u64::from(width) * u64::from(height) <= 400_000_000
+        && matches!(header[12], 3 | 4)
+        && matches!(header[13], 0 | 1)
+}
+
+/// A JPEG XL ISO BMFF container (signature box then an `ftyp` box with the `jxl ` brand), or a bare
+/// codestream whose SizeHeader (read least significant bit first) parses inside the data given.
+fn plausible_jxl_header(data: &[u8]) -> bool {
+    if data.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n") {
+        return data.get(16..24).is_some_and(|b| &b[..4] == b"ftyp" && &b[4..] == b"jxl ");
+    }
+    let Some(body) = data.strip_prefix(&[0xFF, 0x0A]) else { return false };
+    let read = |bit: &mut usize, count: usize| -> Option<u32> {
+        let mut value = 0u32;
+        for i in 0..count {
+            let byte = *body.get(*bit / 8)?;
+            value |= u32::from((byte >> (*bit % 8)) & 1) << i;
+            *bit += 1;
+        }
+        Some(value)
+    };
+    // Each dimension is a div8 field in the small form, else a 2-bit selector over four widths.
+    let dimension = |bit: &mut usize, small: bool| -> Option<()> {
+        if small {
+            read(bit, 5).map(drop)
+        } else {
+            let width = [9, 13, 18, 30][read(bit, 2)? as usize];
+            read(bit, width).map(drop)
+        }
+    };
+    let mut bit = 0usize;
+    let Some(small) = read(&mut bit, 1).map(|b| b == 1) else { return false };
+    if dimension(&mut bit, small).is_none() {
+        return false;
+    }
+    // A zero ratio means the width is coded explicitly.
+    match read(&mut bit, 3) {
+        Some(0) => dimension(&mut bit, small).is_some(),
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// An ICO or CUR directory: reserved zero, type 1 or 2, at least one entry, the whole directory
+/// present, and each entry's image inside the data and after the directory.
+fn plausible_ico_header(data: &[u8]) -> bool {
+    let Some(header) = data.first_chunk::<6>() else { return false };
+    let count = usize::from(u16::from_le_bytes([header[4], header[5]]));
+    let directory_end = 6 + 16 * count;
+    if header[..2] != [0, 0] || !matches!(header[2..4], [1 | 2, 0]) || count == 0 || data.len() < directory_end {
+        return false;
+    }
+    data[6..directory_end].as_chunks::<16>().0.iter().take(256).all(|entry| {
+        let size = u64::from(u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]));
+        let offset = u64::from(u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]));
+        entry[3] == 0 && size > 0 && offset >= directory_end as u64 && offset + size <= data.len() as u64
+    })
+}
+
+/// A TGA header: a color map type of 0 or 1, a known image type, nonzero dimensions and a pixel depth
+/// the image type allows. TGA has no magic number, so this is the whole identification.
+fn plausible_tga_header(data: &[u8]) -> bool {
+    let Some(header) = data.first_chunk::<18>() else { return false };
+    let (cmap_type, image_type, depth) = (header[1], header[2], header[16]);
+    let width = u16::from_le_bytes([header[12], header[13]]);
+    let height = u16::from_le_bytes([header[14], header[15]]);
+    let depth_ok = match image_type {
+        1 | 9 => depth == 8,
+        3 | 11 => matches!(depth, 8 | 16),
+        2 | 10 => matches!(depth, 15 | 16 | 24 | 32),
+        _ => false,
+    };
+    matches!(cmap_type, 0 | 1) && depth_ok && width > 0 && height > 0
+}
+
+/// A JPEG 2000 file: the 12-byte signature box followed by an `ftyp` box, or a raw codestream whose
+/// SIZ marker segment is consistent.
+fn plausible_jp2_header(data: &[u8]) -> bool {
+    if data.starts_with(b"\0\0\0\x0cjP  \r\n\x87\n") {
+        return data.get(12..24).is_some_and(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) >= 16 && &b[4..8] == b"ftyp");
+    }
+    let Some(siz) = data.first_chunk::<42>() else { return false };
+    let be32 = |at: usize| u32::from_be_bytes([siz[at], siz[at + 1], siz[at + 2], siz[at + 3]]);
+    let length = usize::from(u16::from_be_bytes([siz[4], siz[5]]));
+    let components = usize::from(u16::from_be_bytes([siz[40], siz[41]]));
+    siz.starts_with(&[0xFF, 0x4F, 0xFF, 0x51])
+        && (1..=16384).contains(&components)
+        && length == 38 + 3 * components
+        && be32(8) > be32(16)
+        && be32(12) > be32(20)
+        && be32(24) > 0
+        && be32(28) > 0
+}
+
 /// Compare the expected media signature and grade mismatches by observed use or decodability.
 fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
@@ -3891,7 +4090,7 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         collections: "access.missing*1,field.bytes*1,field.content_types*1,field.entries*1,type.Vec*6";
         scope: "existing media candidates and signatures; prove non-consumption from drawing-reference coverage or verify alternate raster bytes with the shared bounded decoder";
         loss: "incomplete relationship or reference discovery, unsupported alternate encoding, or decode budget";
-        fallback: "retain the signature Error when neither basis for a Warning is established; a decode budget stop, or a recognized encoding the validator cannot decode, is a lost assessment that grades nothing, explains the loss and marks the run incomplete; explain incomplete TIFF directories";
+        fallback: "retain the signature Error when neither basis for a Warning is established; a decode budget stop, or a recognized encoding with a plausible header that the validator cannot decode, is a lost assessment that grades nothing, explains the loss and marks the run incomplete; an implausible header keeps the Error; explain incomplete TIFF directories";
         package_loss: "independent";
     }
 
@@ -3922,27 +4121,36 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             false
         } else {
             match detected {
+                // A missing decoder is a lost assessment, like a budget stop, but only for a plausible header.
+                // Anything else keeps the signature Error.
                 Some(format) if !format.caps().read => {
-                    // A missing decoder is a lost assessment, like a budget stop: nothing is graded.
-                    acc.note(format!(
-                        "MEDIA-MAGIC: {} encoding in {} was not assessed because its decoder is unavailable, so the signature mismatch was not graded",
-                        format.name(),
-                        e.name
-                    ));
-                    acc.set_incomplete();
-                    continue;
-                }
-                Some(format) => match decode_alternate_image_step(format, bytes, acc.limits.part_bytes, &mut decode_bytes, true) {
-                    Ok(AlternateStep::Done(AlternateAssessment::Usable)) => true,
-                    Ok(AlternateStep::Done(AlternateAssessment::Unusable)) => false,
-                    Ok(AlternateStep::Done(AlternateAssessment::Unassessed)) => {
+                    if plausible_unassessed_header(format, bytes) {
                         acc.note(format!(
-                            "MEDIA-MAGIC: {} encoding in {} was not assessed by the validator, so the signature mismatch was not graded",
+                            "MEDIA-MAGIC: {} encoding in {} was not assessed because its decoder is unavailable, so the signature mismatch was not graded",
                             format.name(),
                             e.name
                         ));
                         acc.set_incomplete();
                         continue;
+                    }
+                    acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed because its decoder is unavailable", format.name(), e.name));
+                    false
+                }
+                Some(format) => match decode_alternate_image_step(format, bytes, acc.limits.part_bytes, &mut decode_bytes, true) {
+                    Ok(AlternateStep::Done(AlternateAssessment::Usable)) => true,
+                    Ok(AlternateStep::Done(AlternateAssessment::Unusable)) => false,
+                    Ok(AlternateStep::Done(AlternateAssessment::Unassessed)) => {
+                        if plausible_unassessed_header(format, bytes) {
+                            acc.note(format!(
+                                "MEDIA-MAGIC: {} encoding in {} was not assessed by the validator, so the signature mismatch was not graded",
+                                format.name(),
+                                e.name
+                            ));
+                            acc.set_incomplete();
+                            continue;
+                        }
+                        acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed by the validator", format.name(), e.name));
+                        false
                     }
                     Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(bound))) => {
                         tiff_directory_incomplete.push(e.name.as_str());
@@ -6516,7 +6724,7 @@ mod budget_tests {
         for (bytes, verdict, severity) in [
             (tiff.as_slice(), Verdict::Pass, Some(Severity::Warning)),
             (&tiff[..tiff.len() / 2], Verdict::Fail, Some(Severity::Error)),
-            (b"\xff\x0a".as_slice(), Verdict::Incomplete, None),
+            (b"\xff\x0a\x41\x00".as_slice(), Verdict::Incomplete, None),
         ] {
             let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
             assert_eq!(report.verdict, verdict, "{report:?}");
@@ -6538,7 +6746,19 @@ mod budget_tests {
 
     #[test]
     fn media_magic_explains_formats_skipped_by_the_validator() {
-        for (bytes, format) in [(b"P6\n1 1\n255\n\xc8((".as_slice(), Format::Pnm), (b"qoif".as_slice(), Format::Qoi)] {
+        let qoi = b"qoif\0\0\0\x01\0\0\0\x01\x04\0\xff".as_slice();
+        let ico = b"\0\0\x01\0\x01\0\x01\x01\0\0\x01\0\x20\0\x04\0\0\0\x16\0\0\0abcd".as_slice();
+        let tga = b"\0\0\x02\0\0\0\0\0\0\0\0\0\x01\0\x01\0\x18\0abc".as_slice();
+        let jp2 = b"\0\0\0\x0cjP  \r\n\x87\n\0\0\0\x14ftypjp2 \0\0\0\0jp2 ".as_slice();
+        for (bytes, format) in [
+            (b"P6\n1 1\n255\n\xc8((".as_slice(), Format::Pnm),
+            (b"P1 # comment\n2 2\n0110".as_slice(), Format::Pnm),
+            (b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nTUPLTYPE GRAYSCALE\nENDHDR\n\x80".as_slice(), Format::Pnm),
+            (qoi, Format::Qoi),
+            (ico, Format::Ico),
+            (tga, Format::Tga),
+            (jp2, Format::Jp2),
+        ] {
             assert_eq!(codecs::detect(bytes), Some(format));
             assert!(format.caps().read);
             let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
@@ -6547,6 +6767,32 @@ mod budget_tests {
             assert_eq!(report.coverage_notes.len(), 1, "{report:?}");
             let note = &report.coverage_notes[0];
             assert!(note.contains(format.name()) && note.contains("not assessed") && note.contains("not graded"), "{report:?}");
+        }
+    }
+
+    #[test]
+    fn media_magic_keeps_the_error_for_implausible_headers_of_skipped_formats() {
+        let mut tga_by_footer = vec![0xAA; 8];
+        tga_by_footer.extend_from_slice(b"TRUEVISION-XFILE.\0");
+        for (bytes, format) in [
+            (b"P1 this is just text".as_slice(), Format::Pnm),
+            (b"P6\n0 1\n255\n".as_slice(), Format::Pnm),
+            (b"P7\nWIDTH 1\nENDHDR\n".as_slice(), Format::Pnm),
+            (b"qoif".as_slice(), Format::Qoi),
+            (b"qoif\0\0\0\x01\0\0\0\x01\x05\0".as_slice(), Format::Qoi),
+            (b"\xff\x0a".as_slice(), Format::Jxl),
+            (b"\0\0\0\x0cJXL \r\n\x87\n".as_slice(), Format::Jxl),
+            (b"\0\0\x01\0\x01\0".as_slice(), Format::Ico),
+            (b"\0\0\x01\0\x01\0\x01\x01\0\0\x01\0\x20\0\x04\0\0\0\x16\0\0\0".as_slice(), Format::Ico),
+            (tga_by_footer.as_slice(), Format::Tga),
+            (b"\0\0\0\x0cjP  \r\n\x87\n".as_slice(), Format::Jp2),
+            (b"\xff\x4f\xff\x51".as_slice(), Format::Jp2),
+        ] {
+            assert_eq!(codecs::detect(bytes), Some(format));
+            let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
+            assert_eq!(report.verdict, Verdict::Fail, "{format:?}: {report:?}");
+            assert_eq!(report.findings.len(), 1, "{format:?}: {report:?}");
+            assert_eq!((report.findings[0].rule, report.findings[0].severity), ("MEDIA-MAGIC", Severity::Error));
         }
     }
 
