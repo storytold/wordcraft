@@ -5347,3 +5347,84 @@ fn pdf_link_to_bookmark_under_hidden_follower_subtree_goes_to_the_head_nested_bo
     );
     assert_eq!(dests, vec![0], "#dup goes to the drawn nested box on page 1; #hiddenonly has no destination: {texts:?}");
 }
+
+/// #7286: a chain head anchored only inside a follower's hidden text is still drawn —
+/// through the follower box of its own chain anchored in the body — so a bookmark in
+/// that head's text, on a line overflowing into the follower box's share, links to the
+/// page of the box that draws it. A bookmark only in the other chain's hidden follower
+/// text still gets no destination.
+#[test]
+fn pdf_link_to_bookmark_in_a_chain_head_drawn_through_another_chain_goes_to_the_drawer() {
+    use hayro_syntax::object::{Array, Dict};
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+
+    let mut d = Document::new();
+    let shape = |story, w, h| InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w,
+        h,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 72.0, y: 180.0, ..Default::default() },
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    // Chain H -> F. F's own text is hidden; it carries a hidden-only bookmark and the
+    // only anchor of N, the head of the second chain.
+    let head = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Head chain text", CharProps::default()))]);
+    // Chain N -> M. N's text runs well past its (never drawn) head share; the bookmark
+    // sits past that share, where M's box draws it.
+    let text = "Words that run on well past the first little box. ".repeat(6);
+    let mut n_para = Paragraph::with_text(&text, CharProps::default());
+    n_para.insert_object(text.len() / 2, InlineObject::BookmarkStart { name: "chaintarget".into() }, &CharProps::default()).unwrap();
+    let n = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(n_para)]);
+    let follower = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("", CharProps::default()))]);
+    let m = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("", CharProps::default()))]);
+    d.parts.get_mut(&head).unwrap().body.next = Some(follower);
+    d.parts.get_mut(&n).unwrap().body.next = Some(m);
+    let mut f_para = Paragraph::with_text("Hidden follower text", CharProps::default());
+    f_para.insert_object(0, InlineObject::BookmarkStart { name: "hiddenonly".into() }, &CharProps::default()).unwrap();
+    let at = f_para.len();
+    f_para.insert_object(at, shape(n, 144.0, 48.0), &CharProps::default()).unwrap();
+    *d.parts.get_mut(&follower).unwrap() =
+        wordcraft_doc::Part { kind: wordcraft_doc::PartKind::TextBox, blocks: vec![para_block(f_para)], ..Default::default() };
+
+    let mut links = Paragraph::new();
+    for (label, target) in [("ToChain", "#chaintarget"), (" ToHidden", "#hiddenonly")] {
+        let at = links.len();
+        links.insert_text(at, label, &CharProps { link: Some(target.into()), ..Default::default() }).unwrap();
+    }
+    let anchor = |story, w, h| {
+        let mut p = Paragraph::new();
+        p.insert_object(0, shape(story, w, h), &CharProps::default()).unwrap();
+        para_block(p)
+    };
+    let mut p2 = Paragraph::with_text("Unrelated page two", CharProps::default());
+    p2.props.page_break_before = Some(true);
+    let mut p3 = Paragraph::new();
+    p3.props.page_break_before = Some(true);
+    let at = p3.len();
+    p3.insert_object(at, shape(m, 144.0, 400.0), &CharProps::default()).unwrap();
+    d.body = vec![para_block(links), anchor(head, 220.0, 80.0), anchor(follower, 220.0, 80.0), para_block(p2), para_block(p3)];
+
+    let bytes = export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap();
+    let texts = extract_text(&bytes);
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let page_ids: Vec<_> = pdf.pages().iter().map(|p| p.raw().obj_id()).collect();
+    let dests: Vec<i64> = pdf.pages()[0]
+        .raw()
+        .get::<Array>(b"Annots")
+        .map(|a| a.iter::<Dict>().collect::<Vec<_>>())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|a| a.get::<Array>(b"Dest"))
+        .map(|dest| {
+            page_ids.iter().position(|&pid| pid == dest.raw_iter().next().and_then(|o| o.as_obj_ref()).map(Into::into)).map_or(-1, |i| i as i64)
+        })
+        .collect();
+    assert!(texts[2].contains("Words that run") && !texts[0].contains("Hidden follower"), "{texts:?}");
+    assert_eq!(dests, vec![2], "#chaintarget is drawn by M on page 3 (index 2); #hiddenonly has no destination: {texts:?}");
+}
