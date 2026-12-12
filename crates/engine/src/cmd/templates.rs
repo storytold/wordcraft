@@ -516,14 +516,14 @@ fn import_num(doc: &mut Document, src: &Document, num: u32, map: &HashMap<String
     let abs = src.numbering.abstracts.iter().find(|a| a.id == n.abstract_id)?;
     let new_abs = doc.numbering.abstracts.iter().map(|a| a.id).max().map_or(Some(0), |m| m.checked_add(1))?;
     let new_num = doc.numbering.nums.iter().map(|n| n.id).max().map_or(Some(1), |m| m.checked_add(1))?;
-    let mut levels = abs.levels.clone();
-    for l in &mut levels {
-        // Resolve a level's numbering style through the copied map, or through the source
-        // style's name+kind. Never fall back to a coincident destination id: a source level
-        // can link a style left outside the copy closure whose id happens to name an unrelated
-        // style in the destination, which would attach numbering to the wrong style (#10125
-        // post-push review).
-        l.style = l.style.as_deref().and_then(|s| {
+    // Resolve a level's numbering style through the copied map, or through the source style's
+    // name+kind. Never fall back to a coincident destination id: a source level can link a style
+    // left outside the copy closure whose id happens to name an unrelated style in the
+    // destination, which would attach numbering to the wrong style (#10125 post-push review).
+    // The same resolution must apply to a Num's own level_overrides: those take precedence over
+    // the abstract levels, so a stale source id there still wins and mis-associates the list.
+    let remap_style = |style: &Option<String>| -> Option<String> {
+        style.as_deref().and_then(|s| {
             map.get(s).cloned().or_else(|| {
                 src.styles
                     .get(s)
@@ -532,7 +532,15 @@ fn import_num(doc: &mut Document, src: &Document, num: u32, map: &HashMap<String
                     }))
                     .map(|d| d.id.clone())
             })
-        });
+        })
+    };
+    let mut levels = abs.levels.clone();
+    for l in &mut levels {
+        l.style = remap_style(&l.style);
+    }
+    let mut level_overrides = n.level_overrides.clone();
+    for (_, l) in &mut level_overrides {
+        l.style = remap_style(&l.style);
     }
     Arc::make_mut(&mut doc.numbering).abstracts.push(AbstractNum {
         id: new_abs,
@@ -541,7 +549,7 @@ fn import_num(doc: &mut Document, src: &Document, num: u32, map: &HashMap<String
         restart_after_section_break: abs.restart_after_section_break,
         ..Default::default()
     });
-    Arc::make_mut(&mut doc.numbering).nums.push(Num { id: new_num, abstract_id: new_abs, ..n.clone() });
+    Arc::make_mut(&mut doc.numbering).nums.push(Num { id: new_num, abstract_id: new_abs, level_overrides, ..n.clone() });
     done.insert(num, new_num);
     Some(new_num)
 }
@@ -1043,6 +1051,57 @@ mod tests {
         let abs_id = dst2.numbering.nums.iter().find(|n| n.id == steps_num).unwrap().abstract_id;
         let linked = dst2.numbering.abstracts.iter().find(|a| a.id == abs_id).unwrap().levels[0].style.clone();
         assert_eq!(linked.as_deref(), Some("OtherId"), "resolve through source name+kind: {linked:?}");
+    }
+
+    #[test]
+    fn numbering_level_override_style_is_remapped_like_abstract_levels() {
+        // A Num's own `level_overrides` take precedence over the abstract levels. Their style
+        // links must be resolved through the copied map (or source name+kind) exactly like the
+        // abstract levels: a retained source id can coincidentally name an unrelated destination
+        // style and mis-associate the list (#10125 post-push review).
+        let mut src = Document::new();
+        // "Third" lives in src but is NOT a dependency of "Lead".
+        Arc::make_mut(&mut src.styles).upsert(Style {
+            id: "Third".into(), name: "Source Heading".into(), kind: StyleKind::Paragraph,
+            ..Default::default()
+        });
+        let num = Arc::make_mut(&mut src.numbering).add_list(ListKind::Numbered);
+        {
+            let numbering = Arc::make_mut(&mut src.numbering);
+            let n = numbering.nums.iter_mut().find(|n| n.id == num).unwrap();
+            n.level_overrides = vec![(0, wordcraft_doc::numbering::Level {
+                style: Some("Third".into()), ..Default::default()
+            })];
+        }
+        Arc::make_mut(&mut src.styles).upsert(Style {
+            id: "Lead".into(), name: "Lead".into(), kind: StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps { numbering: Some(NumRef { num, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+
+        // Destination holds a same-id "Third" with a different name: a coincident id must not win.
+        let mut dst = Document::new();
+        Arc::make_mut(&mut dst.styles).upsert(Style {
+            id: "Third".into(), name: "Target Aside".into(), kind: StyleKind::Paragraph,
+            ..Default::default()
+        });
+        copy_styles(&mut dst, &src, &["Lead".to_string()]);
+        let steps_num = dst.styles.get("Lead").unwrap().para.numbering.unwrap().num;
+        let override_style = dst.numbering.nums.iter().find(|n| n.id == steps_num).unwrap()
+            .level_overrides.iter().find(|(l, _)| *l == 0).unwrap().1.style.clone();
+        assert_eq!(override_style, None, "a coincident destination id must not bind the override: {override_style:?}");
+
+        // When the destination DOES hold a same-name+kind counterpart, resolve to it.
+        let mut dst2 = Document::new();
+        Arc::make_mut(&mut dst2.styles).upsert(Style {
+            id: "OtherId".into(), name: "Source Heading".into(), kind: StyleKind::Paragraph,
+            ..Default::default()
+        });
+        copy_styles(&mut dst2, &src, &["Lead".to_string()]);
+        let steps_num = dst2.styles.get("Lead").unwrap().para.numbering.unwrap().num;
+        let override_style = dst2.numbering.nums.iter().find(|n| n.id == steps_num).unwrap()
+            .level_overrides.iter().find(|(l, _)| *l == 0).unwrap().1.style.clone();
+        assert_eq!(override_style.as_deref(), Some("OtherId"), "override must resolve through source name+kind: {override_style:?}");
     }
 
     #[test]
