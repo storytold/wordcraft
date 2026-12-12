@@ -1,5 +1,24 @@
 use super::{CmdError, CmdResult, Pos, Selection, Session, StoryRef, Value, json, p, pos_json};
 
+pub(super) fn import_dictionary(s: &mut Session, v: &Value) -> CmdResult {
+    use crate::custom_dict::{MAX_CUSTOM_FILE_BYTES, import_words, parse_dictionary_words, read_custom_dictionary_words_checked};
+    let words = match (v.get("path"), v.get("text")) {
+        (Some(Value::String(path)), None) => read_custom_dictionary_words_checked(std::path::Path::new(path)),
+        (None, Some(Value::String(text))) => {
+            // Text decoded from a 4 MB UTF-16 file can take up to 6 MB in UTF-8.
+            if text.len() as u64 > MAX_CUSTOM_FILE_BYTES * 3 / 2 {
+                return Err(CmdError::Params("dictionary text exceeds the size limit".into()));
+            }
+            parse_dictionary_words(text, Some("dictionary"))
+        }
+        _ => return Err(CmdError::Params("give a dictionary path or its text".into())),
+    }
+    .map_err(CmdError::Failed)?;
+    let added = import_words(s.user_dict_path.as_deref(), &words).map_err(CmdError::Failed)?;
+    s.relayout();
+    Ok(json!({ "added": added }))
+}
+
 pub(super) fn word_count(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(b) = p::bool(v, "includeTextBoxes") {
         s.prefs.count_notes = b;

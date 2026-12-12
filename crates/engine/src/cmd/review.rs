@@ -85,6 +85,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"wrap"?: bool (default true; false stops at the end of the current story)}"#)
             .pure(),
         CommandSpec::new("review.issues", "Proofing Issues", "Review › Proofing", all_issues).pure(),
+        CommandSpec::new("review.importDictionary", "Add Words from a File…", "File › Options › Proofing", proofing::import_dictionary)
+            .params(r#"{"path": string} or {"text": string} — merge one word per line into the active custom dictionary; returns the number of new words"#)
+            .pure(),
         CommandSpec::new("review.suggestions", "Spelling Suggestions", "Review › Proofing", suggestions).params(r#"{"pos"?: Pos}"#).pure(),
         CommandSpec::new("review.addToDictionary", "Add to Dictionary", "Review › Proofing", |s, v| {
             let w = match p::str(v, "word") {
