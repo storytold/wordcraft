@@ -7,9 +7,10 @@ use wordcraft_doc::picfx::PicFx;
 
 impl Exporter<'_> {
     pub(super) fn draw_glyphs_item(&mut self, s: &mut Surface, d: &Draw, para_tag: Option<usize>) {
-        let Draw::Glyphs { face, size, glyphs, color, alpha, synth_bold, synth_italic, text, link, ranges, x_scale, .. } = d else {
+        let Draw::Glyphs { face, size, glyphs, color, alpha, synth_bold, synth_italic, text, link, lang, ranges, x_scale, .. } = d else {
             return;
         };
+        let para_tag = para_tag.map(|idx| (idx, lang.as_deref()));
         let paint = GlyphPaint { color: *color, alpha: *alpha, bold: *synth_bold, italic: *synth_italic };
         match glyphs.first().map(|g| g.1).filter(|_| x_scale.is_finite() && *x_scale > 0.0 && (x_scale - 1.0).abs() > 1e-4) {
             // Scaled letters (`w:w`): drawn stretched across from the run's start, their

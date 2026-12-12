@@ -3013,6 +3013,57 @@ fn extreme_page_index_returns_an_error() {
 }
 
 #[test]
+fn tagged_pdf_marks_language_changes_within_a_paragraph() {
+    use hayro_syntax::object::{Array, Dict, Name, Object, String as PdfString};
+
+    let mut doc = Document::new();
+    Arc::make_mut(&mut doc.styles).default_chr.lang = Some("en-US".into());
+    let mut para = Paragraph::with_text("Hello ", CharProps::default());
+    for (text, lang, link) in [("Bonjour ", "fr-FR", None), ("Guten Tag", "de-DE", Some("https://example.com/")), (" again", "en-US", None)] {
+        para.insert_text(para.len(), text, &CharProps { lang: Some(lang.into()), link: link.map(str::to_owned), ..Default::default() }).unwrap();
+    }
+    let scripts = CharProps { lang_ea: Some("ja-JP".into()), lang_bidi: Some("he-IL".into()), ..Default::default() };
+    para.insert_text(para.len(), " 日本 שלום", &scripts).unwrap();
+    doc.body = vec![para_block(para)];
+    let bytes = export(&doc, &PdfOptions::default()).unwrap();
+    let text = squash(&extract_text(&bytes).concat());
+    assert!(text.contains("Hello Bonjour Guten Tag again"));
+    let plain = export(&doc, &PdfOptions { tagged: false, ..Default::default() }).unwrap();
+    assert_eq!(squash(&extract_text(&plain).concat()), text);
+    let plain = hayro_syntax::Pdf::new(plain).unwrap();
+    assert!(plain.xref().get::<Dict>(plain.xref().root_id()).unwrap().get::<Dict>(b"StructTreeRoot").is_none());
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    assert_eq!(root.get::<PdfString>(b"Lang").unwrap().as_bytes(), b"en-US");
+
+    fn collect(dict: &Dict, parent: &str, languages: &mut Vec<(String, Vec<u8>)>) {
+        let name = dict.get::<Name>(b"S");
+        let role = name.as_ref().map_or("", |n| n.as_str());
+        if role == "Span"
+            && let Some(lang) = dict.get::<PdfString>(b"Lang")
+        {
+            assert!(dict.get::<Object>(b"K").is_some(), "the language span has marked content");
+            languages.push((parent.into(), lang.as_bytes().to_vec()));
+        }
+        if let Some(children) = dict.get::<Array>(b"K") {
+            for entry in children.iter::<Object>() {
+                if let Object::Dict(child) = entry {
+                    collect(&child, role, languages);
+                }
+            }
+        } else if let Some(child) = dict.get::<Dict>(b"K") {
+            collect(&child, role, languages);
+        }
+    }
+    let mut languages = Vec::new();
+    collect(&root.get::<Dict>(b"StructTreeRoot").unwrap(), "", &mut languages);
+    assert_eq!(
+        languages,
+        [("P".into(), b"fr-FR".to_vec()), ("Link".into(), b"de-DE".to_vec()), ("P".into(), b"ja-JP".to_vec()), ("P".into(), b"he-IL".to_vec())]
+    );
+}
+
+#[test]
 fn metadata_language_overrides_and_fallbacks_are_preserved() {
     let mut d = Document::from_text("Metadata export");
     d.core.created = "2024-05-06T07:08:09Z".into();

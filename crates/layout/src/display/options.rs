@@ -40,6 +40,8 @@ pub struct DisplayOptions {
     pub dim_body: bool,
     /// Show tracked changes as markup (coloured, underlined/struck).
     pub markup: bool,
+    /// Carry proofing-language changes on glyph runs for a tagged export.
+    pub tag_languages: bool,
     /// Show on-screen-only marks: equation placeholders and prompts (never in print or PDF).
     pub placeholders: bool,
     /// Review › Hide Ink: leave ink strokes out (they stay in the document).
@@ -59,6 +61,7 @@ impl Default for DisplayOptions {
             dim_header: true,
             dim_body: false,
             markup: true,
+            tag_languages: false,
             placeholders: false,
             hide_ink: false,
             revisions: MarkupOptions::default(),
