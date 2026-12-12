@@ -1055,6 +1055,21 @@ impl OptionsModel<'_> {
                 changed = true;
             }
         });
+        if Button::new(tl!("Add Words from a File…")).show(ui).clicked()
+            && let Err(e) = self.app.pick_dictionary()
+        {
+            self.app.backstage_state.dictionary_import = Some(Err(e));
+        }
+        if let Some(result) = &self.app.backstage_state.dictionary_import {
+            match result {
+                Ok(n) => {
+                    Text::new(tl!("Words added: {n}").replace("{n}", &n.to_string())).role(TypeRole::Caption).show(ui);
+                }
+                Err(e) => {
+                    Notice::new(Tone::Bad, e.clone()).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
+                }
+            }
+        }
         changed
     }
 }
