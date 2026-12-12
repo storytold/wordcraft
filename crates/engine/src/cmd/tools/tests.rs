@@ -3525,3 +3525,65 @@ fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
     assert!(runs.iter().any(|(t, ins, del)| t.contains("会议改到周") && ins.is_none() && del.is_none()));
     assert!(runs.iter().any(|(t, ins, del)| t.contains("下午。") && ins.is_none() && del.is_none()));
 }
+
+/// #5861: Verifies that lcs_len_bounded charges prefix, suffix, and core DP cells to budget.
+#[test]
+fn lcs_len_charges_prefix_and_suffix_budget() {
+    let mut dp_buf = Vec::new();
+    let a = vec![1, 2, 3, 4, 5];
+    let mut small_budget = 3u64;
+    assert_eq!(super::lcs_len_bounded(&a, &a, &mut dp_buf, &mut small_budget), None);
+    assert_eq!(small_budget, 0);
+
+    let mut budget = 100u64;
+    let a2 = vec![1, 2, 3, 9, 8, 7];
+    let b2 = vec![1, 2, 3, 0, 8, 7];
+    assert_eq!(super::lcs_len_bounded(&a2, &b2, &mut dp_buf, &mut budget), Some(5));
+    assert_eq!(budget, 92);
+}
+
+/// #5861: Verifies head, interior, and tail sampling for word and character tokens on long inputs.
+#[test]
+fn sample_words_and_chars_interior_sampling() {
+    assert_eq!(super::sample_words("one two three four five", 5), vec!["one", "two", "three", "four", "five"]);
+    assert_eq!(super::sample_words("w1 w2 w3 w4 w5 w6 w7 w8 w9 w10", 6), vec!["w1", "w2", "w5", "w6", "w9", "w10"]);
+    assert_eq!(super::sample_chars("abcdefghij", 6), vec!['a', 'b', 'e', 'f', 'i', 'j']);
+
+    let head = "boilerplate_head ".repeat(300);
+    let tail = "boilerplate_tail ".repeat(300);
+    let para_a = format!("{head} middle_a_unique {tail}");
+    let para_b = format!("{head} middle_b_unique {tail}");
+    let sample_a = super::sample_words(&para_a, super::MAX_SIM_WORDS);
+    let sample_b = super::sample_words(&para_b, super::MAX_SIM_WORDS);
+    assert_ne!(sample_a, sample_b, "samples must differ when interior differs");
+}
+
+/// #5861: Verifies para_similarity scoring on long prefixes, single-token headings, and differing paragraphs.
+#[test]
+fn para_similarity_scores_bounded_samples_and_single_tokens() {
+    use super::compare::{para_similarity, precompute_blocks};
+
+    let opts = CompareOptions { case: true, white_space: true, formatting: true, characters: false };
+    let mut dp_buf = Vec::new();
+    let mut budget = 100_000u64;
+
+    let common_prefix = "word ".repeat(500);
+    let orig = format!("{common_prefix}unique_original_ending");
+    let rev = format!("{common_prefix}unique_revised_ending");
+    let blocks = [
+        Arc::new(Block::Para(Paragraph::with_text(&orig, CharProps::default()))),
+        Arc::new(Block::Para(Paragraph::with_text(&rev, CharProps::default()))),
+        Arc::new(Block::Para(Paragraph::with_text("Introduction", CharProps::default()))),
+        Arc::new(Block::Para(Paragraph::with_text("Introductions", CharProps::default()))),
+        Arc::new(Block::Para(Paragraph::with_text("first", CharProps::default()))),
+        Arc::new(Block::Para(Paragraph::with_text("fifth", CharProps::default()))),
+    ];
+    let keys: Vec<_> = blocks.iter().map(|b| Some(opts.key(&b.as_para().unwrap().text))).collect();
+    let pre = precompute_blocks(&blocks, &keys);
+
+    let long_sim = para_similarity(&pre[0], &pre[1], &opts, &mut dp_buf, &mut budget).unwrap();
+    assert!((400..1000).contains(&long_sim), "long_sim={long_sim}");
+    let heading_sim = para_similarity(&pre[2], &pre[3], &opts, &mut dp_buf, &mut budget).unwrap();
+    assert!(heading_sim >= 700, "heading_sim={heading_sim}");
+    assert_eq!(para_similarity(&pre[4], &pre[5], &opts, &mut dp_buf, &mut budget).unwrap(), 0);
+}

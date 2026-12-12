@@ -10,20 +10,20 @@ use wordcraft_doc::para::OBJ;
 pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
 
 /// What Compare / Combine compares (the More >> settings of Word's dialog).
-struct CompareOptions {
+pub(super) struct CompareOptions {
     /// Differences only in letter case count as changes.
-    case: bool,
+    pub(super) case: bool,
     /// Differences only in white space count as changes.
-    white_space: bool,
+    pub(super) white_space: bool,
     /// Formatting differences become tracked formatting changes.
-    formatting: bool,
+    pub(super) formatting: bool,
     /// Changed paragraphs are compared character by character (else word by word).
-    characters: bool,
+    pub(super) characters: bool,
 }
 
 impl CompareOptions {
     /// The text a comparison sees: case folded and white space collapsed as the options say.
-    fn key(&self, t: &str) -> String {
+    pub(super) fn key(&self, t: &str) -> String {
         let t = if self.white_space { t.to_string() } else { t.split_whitespace().collect::<Vec<_>>().join(" ") };
         if self.case { t } else { t.to_lowercase() }
     }
@@ -2128,4 +2128,188 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         }
     }
     p
+}
+
+/// Minimum word-level similarity score (out of 1000) to pair two differing paragraphs.
+#[cfg_attr(not(test), allow(dead_code))]
+const SIMILARITY_THRESHOLD: u32 = 400;
+
+/// Minimum character similarity required to pair single-token paragraphs (such as headings)
+/// when word tokenization shares zero common words.
+#[cfg_attr(not(test), allow(dead_code))]
+const SINGLE_TOKEN_SIMILARITY_THRESHOLD: u32 = 700;
+
+/// Maximum number of word tokens considered per paragraph when computing similarity scores.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const MAX_SIM_WORDS: usize = 500;
+
+/// Maximum number of characters considered per paragraph when computing character similarity scores.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const MAX_SIM_CHARS: usize = 200;
+
+/// Precomputed representation of a block for fast paragraph similarity scoring.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub(super) enum PrecomputedBlock<'a> {
+    /// A non-paragraph block (e.g. table), which does not participate in similarity scoring.
+    NonPara,
+    /// A paragraph block with normalized text and token representations.
+    Para { key: &'a str, has_cjk: bool, words: Vec<&'a str>, chars: Vec<char> },
+}
+
+/// Samples up to `limit` items from `iter` (head, interior, and tail when longer than `limit`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn sample_bounded<T>(iter: impl Iterator<Item = T> + Clone, limit: usize) -> Vec<T> {
+    let total = iter.clone().count();
+    if total <= limit {
+        return iter.collect();
+    }
+    let head = limit / 3;
+    let tail = limit / 3;
+    let mid = limit.saturating_sub(head).saturating_sub(tail);
+    let mid_start = (total / 2).saturating_sub(mid / 2).max(head);
+    let mid_end = mid_start.saturating_add(mid).min(total.saturating_sub(tail));
+    let tail_start = total.saturating_sub(tail);
+    let mut out = Vec::with_capacity(limit);
+    for (i, item) in iter.enumerate() {
+        if i < head || (i >= mid_start && i < mid_end) || i >= tail_start {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Extracts a bounded sample of whitespace-delimited words from `key` (head, interior, tail).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn sample_words(key: &str, limit: usize) -> Vec<&str> {
+    sample_bounded(key.split_whitespace(), limit)
+}
+
+/// Extracts a bounded sample of non-whitespace characters from `key` (head, interior, tail).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn sample_chars(key: &str, limit: usize) -> Vec<char> {
+    sample_bounded(key.chars().filter(|c| !c.is_whitespace()), limit)
+}
+
+/// Extracts precomputed token representations for a sequence of blocks.
+#[cfg(test)]
+pub(super) fn precompute_blocks<'a>(blocks: &'a [Arc<Block>], keys: &'a [Option<String>]) -> Vec<PrecomputedBlock<'a>> {
+    blocks
+        .iter()
+        .zip(keys)
+        .map(|(b, k)| match (b.as_ref(), k.as_deref()) {
+            (Block::Para(_), Some(key)) => PrecomputedBlock::Para {
+                key,
+                has_cjk: key.chars().any(wordcraft_fonts::is_cjk),
+                words: sample_words(key, MAX_SIM_WORDS),
+                chars: sample_chars(key, MAX_SIM_CHARS),
+            },
+            _ => PrecomputedBlock::NonPara,
+        })
+        .collect()
+}
+
+/// Scores similarity (0..=1000) between two precomputed blocks using bounded LCS.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn para_similarity(
+    a: &PrecomputedBlock<'_>,
+    b: &PrecomputedBlock<'_>,
+    opts: &CompareOptions,
+    dp_buf: &mut Vec<u32>,
+    budget: &mut u64,
+) -> Option<u32> {
+    let (
+        PrecomputedBlock::Para { key: key_a, has_cjk: cjk_a, words: w_a, chars: ch_a },
+        PrecomputedBlock::Para { key: key_b, has_cjk: cjk_b, words: w_b, chars: ch_b },
+    ) = (a, b)
+    else {
+        return Some(0);
+    };
+    if key_a == key_b {
+        return Some(1000);
+    }
+    let score = if opts.characters || *cjk_a || *cjk_b {
+        score_tokens(ch_a, ch_b, dp_buf, budget)?
+    } else {
+        let word_score = score_tokens(w_a, w_b, dp_buf, budget)?;
+        if word_score == 0 && w_a.len() <= 1 && w_b.len() <= 1 {
+            let char_score = score_tokens(ch_a, ch_b, dp_buf, budget)?;
+            if char_score >= SINGLE_TOKEN_SIMILARITY_THRESHOLD { char_score } else { 0 }
+        } else {
+            word_score
+        }
+    };
+    // Paragraphs whose full keys differ cannot receive a perfect score even if bounded samples match.
+    Some(score.min(999))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn score_tokens<T: PartialEq>(tokens_a: &[T], tokens_b: &[T], dp_buf: &mut Vec<u32>, budget: &mut u64) -> Option<u32> {
+    let (len_a, len_b) = (tokens_a.len(), tokens_b.len());
+    if len_a == 0 && len_b == 0 {
+        return Some(1000);
+    }
+    if len_a == 0 || len_b == 0 {
+        return Some(0);
+    }
+    let total = len_a.saturating_add(len_b);
+    let max_possible = (2000u64 * len_a.min(len_b) as u64) / total as u64;
+    if max_possible < SIMILARITY_THRESHOLD as u64 {
+        return Some(0);
+    }
+    let lcs = lcs_len_bounded(tokens_a, tokens_b, dp_buf, budget)?;
+    let score = ((2000u64 * lcs as u64) / total as u64) as u32;
+    Some(if score >= SIMILARITY_THRESHOLD { score } else { 0 })
+}
+
+/// Computes the length of the longest common subsequence between `a` and `b`,
+/// charging prefix/suffix comparisons and core DP cells to `budget`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn lcs_len_bounded<T: PartialEq>(a: &[T], b: &[T], dp_buf: &mut Vec<u32>, budget: &mut u64) -> Option<usize> {
+    if a.is_empty() || b.is_empty() {
+        return Some(0);
+    }
+    let mut pre = 0usize;
+    while pre < a.len() && pre < b.len() {
+        *budget = budget.checked_sub(1)?;
+        if a.get(pre) != b.get(pre) {
+            break;
+        }
+        pre = pre.saturating_add(1);
+    }
+    let (a_mid, b_mid) = (a.get(pre..).unwrap_or_default(), b.get(pre..).unwrap_or_default());
+    let mut suf = 0usize;
+    while suf < a_mid.len() && suf < b_mid.len() {
+        *budget = budget.checked_sub(1)?;
+        if a_mid.get(a_mid.len() - 1 - suf) != b_mid.get(b_mid.len() - 1 - suf) {
+            break;
+        }
+        suf = suf.saturating_add(1);
+    }
+    let a_core = a_mid.get(..a_mid.len().saturating_sub(suf)).unwrap_or_default();
+    let b_core = b_mid.get(..b_mid.len().saturating_sub(suf)).unwrap_or_default();
+    if a_core.is_empty() || b_core.is_empty() {
+        return Some(pre.saturating_add(suf));
+    }
+    let cells = (a_core.len() as u64).saturating_mul(b_core.len() as u64);
+    *budget = budget.checked_sub(cells)?;
+    let (short, long) = if a_core.len() <= b_core.len() { (a_core, b_core) } else { (b_core, a_core) };
+    dp_buf.clear();
+    dp_buf.resize(short.len().saturating_add(1), 0);
+    for item_l in long {
+        let mut prev_diag = 0u32;
+        for (j, item_s) in short.iter().enumerate() {
+            let temp = dp_buf.get(j + 1).copied().unwrap_or(0);
+            let next = if item_l == item_s {
+                prev_diag.saturating_add(1)
+            } else {
+                dp_buf.get(j + 1).copied().unwrap_or(0).max(dp_buf.get(j).copied().unwrap_or(0))
+            };
+            if let Some(c) = dp_buf.get_mut(j + 1) {
+                *c = next;
+            }
+            prev_diag = temp;
+        }
+    }
+    Some(pre.saturating_add(suf).saturating_add(dp_buf.last().copied().unwrap_or(0) as usize))
 }
