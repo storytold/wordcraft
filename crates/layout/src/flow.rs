@@ -478,6 +478,11 @@ impl<'a> Flow<'a> {
     /// settled: same-style contextual spacing removes it, or subtracts the previous paragraph's
     /// after-space from the merged gap (ISO/IEC 29500-1 §17.3.1.9).
     fn gap_before(&self, ctx: &Ctx, pb: &mut PageBuilder, broke_before: bool) -> f32 {
+        // A paragraph left out whole is no paragraph: the space between the ones around it is
+        // settled between them (Word, empty paragraphs with deleted marks in the final view).
+        if self.pl.gone {
+            return 0.0;
+        }
         let mut before = self.pl.rp.space_before;
         let prev_para = pb.prev.clone();
         // At the top of a page, measured in Word for Windows: no space before after a paragraph that
@@ -1024,6 +1029,11 @@ impl<'a> Flow<'a> {
 
     /// Leave the space after the paragraph, for the next one to merge with.
     fn finish(&self, pb: &mut PageBuilder, rooms: Rooms) {
+        // A paragraph left out whole leaves nothing behind: the next paragraph merges its gap
+        // with the last one that wasn't.
+        if self.pl.gone {
+            return;
+        }
         // A mark that stayed with its page break keeps its space after on that page too, and its
         // bottom border, drawn there: the next page starts with the next paragraph (Word,
         // compatibility modes 12 to 15).

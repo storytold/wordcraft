@@ -46,12 +46,14 @@ impl<'a> BoxInput<'a> {
 }
 
 struct ParagraphSpacing<'a> {
-    index: usize,
+    /// No visible block laid out in this box yet: omitted paragraphs don't count.
+    first_visible: bool,
     listed: bool,
     style: &'a str,
     contextual: bool,
     before_auto: bool,
     space_before: f32,
+    gone: bool,
     allow_same_style_space: bool,
     previous_style: Option<&'a (String, bool)>,
     previous_listed: bool,
@@ -80,14 +82,64 @@ struct TableBlockContext<'ctx, 'state, 'doc> {
     previous_style: &'state mut Option<(String, bool)>,
 }
 
+struct TrackSpacing<'a> {
+    pl: &'a ParaLayout,
+    listed: bool,
+    contextual: bool,
+    after: f32,
+    previous_after: &'a mut f32,
+    previous_after_auto: &'a mut bool,
+    previous_listed: &'a mut bool,
+    previous_style: &'a mut Option<(String, bool)>,
+    seen_visible: &'a mut bool,
+}
+
+/// Remember this paragraph's spacing for the next one. A paragraph left out whole leaves no
+/// spacing state behind: the next one merges its gap with the last one that wasn't, as in the
+/// body flow.
+fn track_spacing(input: TrackSpacing<'_>) {
+    let TrackSpacing { pl, listed, contextual, after, previous_after, previous_after_auto, previous_listed, previous_style, seen_visible } = input;
+    if pl.gone {
+        return;
+    }
+    *seen_visible = true;
+    *previous_after = after;
+    *previous_after_auto = pl.rp.after_auto;
+    *previous_listed = listed;
+    *previous_style = Some((pl.rp.style.clone(), contextual));
+}
+
+/// Whether `q` will lay out as gone (left out whole): its mark is left out and its text is
+/// empty or all left out too. Same test as `layout_para`'s `gone`, on the runs alone, so the
+/// flow knows the last visible paragraph before laying the ones after it out.
+fn omitted(ctx: &Ctx, table: Option<&para::CellText>, q: &Paragraph) -> bool {
+    let chr = table.map(|t| &t.chr);
+    let style = q.props.style.as_deref();
+    let out = |c: &wordcraft_doc::props::CharProps| {
+        para::left_out(ctx.doc, &ctx.doc.styles.resolve_char_in(style, chr, c), ctx.opts.show_hidden, ctx.hide_deleted)
+    };
+    if !out(&q.mark) {
+        return false;
+    }
+    if q.text.is_empty() {
+        return true;
+    }
+    let mut end = 0;
+    q.run_ranges().all(|(r, props)| {
+        end = r.end;
+        out(props)
+    }) && end == q.text.len()
+}
+
 fn paragraph_spacing(input: ParagraphSpacing<'_>) -> (bool, f32) {
     let ParagraphSpacing {
-        index,
+        first_visible,
         listed,
         style,
         contextual,
         before_auto,
         space_before,
+        gone,
         allow_same_style_space,
         previous_style,
         previous_listed,
@@ -96,6 +148,11 @@ fn paragraph_spacing(input: ParagraphSpacing<'_>) -> (bool, f32) {
         y,
         sum_paragraph_spacing,
     } = input;
+    // An omitted paragraph takes no gap and leaves the previous one alone: a same-style one
+    // would otherwise subtract it from `y` and clear it.
+    if gone {
+        return (false, 0.0);
+    }
     let contextual = contextual && !allow_same_style_space;
     let mut before = space_before;
     if let Some((previous, previous_contextual)) = previous_style
@@ -111,7 +168,7 @@ fn paragraph_spacing(input: ParagraphSpacing<'_>) -> (bool, f32) {
             before = 0.0;
         }
     }
-    if index > 0 && previous_listed && listed {
+    if !first_visible && previous_listed && listed {
         if previous_after_auto {
             *y -= *previous_after;
             *previous_after = 0.0;
@@ -120,9 +177,11 @@ fn paragraph_spacing(input: ParagraphSpacing<'_>) -> (bool, f32) {
             before = 0.0;
         }
     }
-    if before_auto && index == 0 {
+    // Automatic spacing drops at the top of the box: for the first visible paragraph, however
+    // many omitted ones come before it.
+    if before_auto && first_visible {
         before = 0.0;
-    } else if index > 0 && before > 0.0 && *previous_after > 0.0 && !sum_paragraph_spacing {
+    } else if !first_visible && before > 0.0 && *previous_after > 0.0 && !sum_paragraph_spacing {
         before = (before - *previous_after).max(0.0);
     }
     (contextual, before)
@@ -258,6 +317,9 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let mut prev_after_auto = false;
     let mut prev_listed = false;
     let mut prev_style: Option<(String, bool)> = None;
+    // Whether a visible block was laid out in this box yet: paragraphs left out whole don't
+    // count, so the first visible paragraph keeps the first paragraph's spacing.
+    let mut seen_visible = false;
     let mut last_top = 0.0f32;
     // Word has no frames in a text box: a framed paragraph there (its style's frame, usually)
     // runs with the box's text (#2357).
@@ -269,6 +331,13 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     // Where the last paragraph, whose mark is hidden, ended: the next one goes on from there.
     let mut joint: Option<Joint> = None;
     let outer_joined = ctx.joined;
+    // The last block that shows: a table always does, a paragraph does unless it will lay
+    // out as gone. The last visible paragraph gets the last paragraph's spacing, however
+    // many omitted ones come after it.
+    let last_shown = blocks.iter().rposition(|b| match &**b {
+        Block::Para(q) => !omitted(ctx, table, q),
+        _ => true,
+    });
     for (i, b) in blocks.iter().enumerate() {
         last_top = y;
         let mut path = prefix.to_vec();
@@ -298,15 +367,17 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     push_para(&mut items, (story, &path), &pf, (0, pf.lines.len()), (r.x, r.y), fw, Edges::own(&pf, 0, pf.lines.len()));
                     excl.extend(wrap_area(r, &float, None));
                     float_tables.push(r);
+                    seen_visible = true;
                     continue;
                 }
                 let (ctxl, before) = paragraph_spacing(ParagraphSpacing {
-                    index: i,
+                    first_visible: !seen_visible,
                     listed,
                     style: &pl.rp.style,
                     contextual: pl.rp.contextual_spacing,
                     before_auto: pl.rp.before_auto,
                     space_before: pl.rp.space_before,
+                    gone: pl.gone,
                     allow_same_style_space,
                     previous_style: prev_style.as_ref(),
                     previous_listed: prev_listed,
@@ -430,16 +501,23 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 // Automatic space after: none after the last paragraph of a cell or box. Nor
                 // contextual spacing after a cell's last paragraph in the default style (or an
                 // undefined one, formatted as Normal): the end-of-cell mark is a Normal paragraph.
-                let last = i + 1 == blocks.len();
+                let last = Some(i) == last_shown;
                 let normal = || pl.rp.style == "Normal" || ctx.doc.styles.get(&pl.rp.style).is_none();
                 let after = if last && (pl.rp.after_auto || (in_cell && ctxl && normal())) { 0.0 } else { pl.rp.space_after };
                 y += edges.top + pl.height + edges.bottom;
                 // One going on from the line of the paragraph before ends below that line (#3986).
                 y = TakenUp::end(taken.as_ref(), ctx, (y, after), outer_joined);
-                prev_after = after;
-                prev_after_auto = pl.rp.after_auto;
-                prev_listed = listed;
-                prev_style = Some((pl.rp.style.clone(), ctxl));
+                track_spacing(TrackSpacing {
+                    pl: &pl,
+                    listed,
+                    contextual: ctxl,
+                    after,
+                    previous_after: &mut prev_after,
+                    previous_after_auto: &mut prev_after_auto,
+                    previous_listed: &mut prev_listed,
+                    previous_style: &mut prev_style,
+                    seen_visible: &mut seen_visible,
+                });
             }
             Block::Table(t) => {
                 if !layout_table_block(TableBlockContext {
@@ -462,6 +540,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 }) {
                     continue;
                 }
+                seen_visible = true;
             }
         }
     }

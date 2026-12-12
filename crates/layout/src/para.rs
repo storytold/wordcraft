@@ -118,6 +118,9 @@ pub struct ParaLayout {
     pub joined: bool,
     /// How tall the line breaker takes a row to be when it checks it against wrap areas.
     pub(crate) row_est: f32,
+    /// Left out whole (its mark is a hidden deletion with no shown text): it takes no room and
+    /// the paragraphs around it merge their spacing as if it weren't there.
+    pub(crate) gone: bool,
 }
 
 impl ParaLayout {
