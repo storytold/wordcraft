@@ -5206,7 +5206,8 @@ fn decode_png_pixels(bytes: &[u8], allocation: u64) -> Result<(), CodecError> {
 }
 
 /// Collect lowercased internal target paths for an official relationship kind from established
-/// relationships parts.
+/// relationships parts. Effectively external links (explicit or a DTD-defaulted external mode)
+/// never select a local target.
 fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
     observation_contract! {
         rules: "-";
@@ -5225,6 +5226,7 @@ fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
         }
         for r in &rp.rels {
             if r.role.kind() == Some(kind)
+                && !r.is_effective_external()
                 && let Some(t) = &r.target_abs
             {
                 set.insert(t.to_ascii_lowercase());

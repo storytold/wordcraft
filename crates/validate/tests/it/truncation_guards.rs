@@ -3201,3 +3201,110 @@ fn cr8303_r5_finding2_dtd_defaulted_external_relationship_not_main_candidate() {
         assert_warns(&report, &label, "word/_rels/secondary.xml.rels");
     }
 }
+
+/// Astra delta review of the merged head (High): a customXml relationship whose TargetMode
+/// defaults to External through a DTD ATTLIST default is effectively external, so it must not
+/// select the local item into the DOCTYPE matrix. Explicit Internal errors on the item and its
+/// sidecar; explicit External warns on both; the DTD-defaulted mode must match explicit External.
+#[test]
+fn cr8303_astra_high_dtd_defaulted_external_custom_xml_link_does_not_select_item() {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/item.xml", "application/xml")]);
+    let item = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
+    let sidecar =
+        br#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ENTITY greeting "hello">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#
+            .to_vec();
+    let rel = |mode: &str| format!(r#"<Relationship Id="c" Type="{R_NS}/customXml" Target="item.xml"{mode}/>"#);
+    let modes: [(&str, Vec<u8>, (Severity, Evidence)); 3] = [
+        (
+            "explicit-internal",
+            common::rels_xml(&rel(r#" TargetMode="Internal""#)),
+            (Severity::Error, Evidence::ByConstruction),
+        ),
+        (
+            "explicit-external",
+            common::rels_xml(&rel(r#" TargetMode="External""#)),
+            (Severity::Warning, Evidence::ByConstruction),
+        ),
+        (
+            "dtd-defaulted-external",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}</Relationships>"#,
+                rel("")
+            )
+            .into_bytes(),
+            (Severity::Warning, Evidence::ByConstruction),
+        ),
+    ];
+    for (label, doc_rels, grade) in modes {
+        let entries = vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels),
+            ("word/item.xml".to_string(), item.clone()),
+            ("word/_rels/item.xml.rels".to_string(), sidecar.clone()),
+        ];
+        let report = validate_bytes(&stored_zip(&entries));
+        for part in ["word/item.xml", "word/_rels/item.xml.rels"] {
+            let finding = report
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
+                .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE finding on {part}: {report:?}"));
+            assert_eq!((finding.severity, finding.evidence), grade, "{label}: {part}: {finding:?}");
+        }
+    }
+}
+
+/// Astra delta review of the merged head (High, second variant): the same effectively-external
+/// filter governs aFChunk target collection. An XHTML part carrying a PUBLIC DOCTYPE is graded
+/// through the XhtmlAltChunk cell (Warning) only when an effectively internal aFChunk link
+/// selects it; with the aFChunk link external — explicitly or by DTD default — selection falls
+/// to the explicitly internal customXml link and the CustomXmlItem cell grades Error.
+#[test]
+fn cr8303_astra_high_dtd_defaulted_external_afchunk_link_does_not_select_xhtml() {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/altchunk.html", "application/xhtml+xml")]);
+    let xhtml =
+        br#"<?xml version="1.0"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><body/></html>"#
+            .to_vec();
+    let custom_xml_rel = format!(r#"<Relationship Id="cx" Type="{R_NS}/customXml" Target="altchunk.html" TargetMode="Internal"/>"#);
+    let af_rel = |mode: &str| format!(r#"<Relationship Id="af" Type="{R_NS}/aFChunk" Target="altchunk.html"{mode}/>"#);
+    let modes: [(&str, Vec<u8>, (Severity, Evidence)); 3] = [
+        (
+            "explicit-internal",
+            common::rels_xml(&format!("{}{}", custom_xml_rel, af_rel(r#" TargetMode="Internal""#))),
+            (Severity::Warning, Evidence::ByConstruction),
+        ),
+        (
+            "explicit-external",
+            common::rels_xml(&format!("{}{}", custom_xml_rel, af_rel(r#" TargetMode="External""#))),
+            (Severity::Error, Evidence::ByConstruction),
+        ),
+        (
+            "dtd-defaulted-external",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}{}</Relationships>"#,
+                custom_xml_rel,
+                af_rel("")
+            )
+            .into_bytes(),
+            (Severity::Error, Evidence::ByConstruction),
+        ),
+    ];
+    for (label, doc_rels, grade) in modes {
+        let entries = vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels),
+            ("word/altchunk.html".to_string(), xhtml.clone()),
+        ];
+        let report = validate_bytes(&stored_zip(&entries));
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/altchunk.html"))
+            .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE finding on word/altchunk.html: {report:?}"));
+        assert_eq!((finding.severity, finding.evidence), grade, "{label}: {finding:?}");
+    }
+}
