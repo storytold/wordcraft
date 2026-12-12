@@ -3125,6 +3125,224 @@ fn manage_styles_opens_on_caret_style() {
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
 }
 
+/// #5833: Modify Style rejects a tab it does not draw and keeps the previous selection.
+#[test]
+fn modify_style_rejects_unsupported_tab() {
+    let mut h = app_harness(app_with("Body text."));
+    crate::test_harness::frames(&mut h, 2);
+    let try_tab = |h: &mut egui_kittest::Harness<'_, WordApp>, id: DialogId, tab: Json| {
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.set_json_field(&ctx, id, "tab", tab)
+    };
+
+    let id = open_named(&mut h, "modifyStyle", json!({"style": "FootnoteText"}));
+    assert!(try_tab(&mut h, id, json!(1)).is_ok());
+    assert_eq!(fields_of(h.state(), "modifyStyle")["tab"], json!(1));
+    for bad in [json!(2), json!(255), json!(-1), json!("1")] {
+        assert!(try_tab(&mut h, id, bad.clone()).is_err(), "{bad} is refused");
+        assert_eq!(fields_of(h.state(), "modifyStyle")["tab"], json!(1), "a refused tab keeps Paragraph selected");
+    }
+    let ctx = h.ctx.clone();
+    close_all(h.state_mut(), &ctx);
+    h.run_steps(2);
+
+    let id = open_named(&mut h, "modifyStyle", json!({"style": "FootnoteReference"}));
+    assert!(try_tab(&mut h, id, json!(1)).is_err(), "a character style has no Paragraph tab");
+    assert_eq!(fields_of(h.state(), "modifyStyle")["tab"], json!(0), "the Font tab stays selected");
+    assert!(try_tab(&mut h, id, json!(0)).is_ok());
+}
+
+/// #5833: a style aligned `distribute` shows the translated `Distributed` label rather than raw `"distribute"`.
+#[test]
+fn modify_style_displays_distributed_alignment_label() {
+    use craft::ui::contract::Entry;
+
+    let dist_entries = super::style_forms::alignment_entries("distribute");
+    let dist_entry = dist_entries.iter().find(|e| e.value().map(String::as_str) == Some("distribute")).expect("distribute entry present");
+    assert_eq!(dist_entry, &Entry::new("distribute".to_string(), super::styles::label(tl!("Distributed"))));
+
+    let left_entries = super::style_forms::alignment_entries("left");
+    assert!(left_entries.iter().all(|e| e.value().map(String::as_str) != Some("distribute")));
+}
+
+/// #5833: Modify Style offers paragraph formatting (alignment, indents, first line, line spacing)
+/// on its Paragraph tab, allowing footnotes and styles to have indents without manually formatting
+/// each footnote paragraph.
+#[test]
+fn modify_style_configures_paragraph_options_and_indents() {
+    use egui::accesskit::Role;
+
+    let mut app = app_with("Body text.");
+    let fn_res = app.run("references.footnote", json!({"text": "Footnote body."})).unwrap();
+    let fn_story = wordcraft_doc::StoryRef::Part(fn_res["id"].as_u64().unwrap() as u32);
+
+    // Initially, FootnoteText has no first-line or left indent.
+    let rp0 = app.session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some("FootnoteText".into()), ..Default::default() });
+    assert_eq!(rp0.indent_first, 0.0);
+    assert_eq!(rp0.indent_left, 0.0);
+
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+
+    // Opening Modify Style for a character style has isChar true and hides the Paragraph tab.
+    open_named(&mut h, "modifyStyle", json!({"style": "FootnoteReference"}));
+    assert_eq!(fields_of(h.state(), "modifyStyle")["isChar"], json!(true), "FootnoteReference is a character style");
+    assert!(h.query_by_role_and_label(Role::Tab, "Paragraph").is_none());
+    let ctx = h.ctx.clone();
+    close_all(h.state_mut(), &ctx);
+    h.run_steps(2);
+
+    // Open Modify Style for FootnoteText and switch to the Paragraph tab.
+    open_named(&mut h, "modifyStyle", json!({"style": "FootnoteText"}));
+    assert_eq!(fields_of(h.state(), "modifyStyle")["isChar"], json!(false), "FootnoteText is a paragraph style");
+    assert_eq!(fields_of(h.state(), "modifyStyle")["tab"], json!(0));
+
+    h.get_by_role_and_label(Role::Tab, "Paragraph").click();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(fields_of(h.state(), "modifyStyle")["tab"], json!(1));
+
+    set_field(&mut h, "modifyStyle", "first", json!(36.0));
+    set_field(&mut h, "modifyStyle", "left", json!(18.0));
+    set_field(&mut h, "modifyStyle", "align", json!("center"));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    // Style itself now resolves with updated first-line indent, left indent, and center alignment.
+    let rp1 = h.state().session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some("FootnoteText".into()), ..Default::default() });
+    assert_eq!(rp1.indent_first, 36.0);
+    assert_eq!(rp1.indent_left, 18.0);
+    assert_eq!(rp1.align, wordcraft_doc::Align::Center);
+
+    // Footnote paragraph in footnote story automatically inherits these style properties.
+    let foot_para = h.state().session.doc.para(fn_story, &wordcraft_doc::Path::top(0)).unwrap();
+    let foot_rp = h.state().session.doc.styles.resolve_para(&foot_para.props);
+    assert_eq!(foot_rp.indent_first, 36.0);
+    assert_eq!(foot_rp.indent_left, 18.0);
+    assert_eq!(foot_rp.align, wordcraft_doc::Align::Center);
+}
+
+/// #5833: right-to-left styles round-trip unchanged on OK without swapping visual left/right coordinates,
+/// and visual edits convert back to logical values on save.
+#[test]
+fn modify_style_rtl_round_trips_unchanged() {
+    let mut app = app_with("نص عربي");
+    app.run("styles.create", json!({"name": "RtlStyle", "basedOn": "Normal"})).unwrap();
+    app.run(
+        "styles.modify",
+        json!({
+            "style": "RtlStyle",
+            "para": {
+                "bidi": true,
+                "indentLeft": 18.0,
+                "indentRight": 36.0,
+                "align": "left",
+            },
+        }),
+    )
+    .unwrap();
+
+    let st_orig = app.session.doc.styles.get("RtlStyle").unwrap();
+    assert_eq!(st_orig.para.bidi, Some(true));
+    assert_eq!(st_orig.para.indent_left, Some(18.0));
+    assert_eq!(st_orig.para.indent_right, Some(36.0));
+    assert_eq!(st_orig.para.align, Some(wordcraft_doc::Align::Left));
+
+    // Open Modify Style. In RTL, visual indents and alignment are displayed flipped:
+    // visual Left = logical indent_right (36.0), visual Right = logical indent_left (18.0).
+    // visual align = Align::Left.visual(true) = Align::Right ("right").
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+    open_named(&mut h, "modifyStyle", json!({"style": "RtlStyle"}));
+    let fields = fields_of(h.state(), "modifyStyle");
+    assert_eq!(fields["bidi"], json!(true));
+    assert!((fields["left"].as_f64().unwrap() - 36.0).abs() < 0.001);
+    assert!((fields["right"].as_f64().unwrap() - 18.0).abs() < 0.001);
+    assert_eq!(fields["align"], json!("right"));
+
+    // Press OK with no edits.
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    // Verify RTL style round-tripped unchanged: left and right indents and alignment did not swap.
+    let st_after = h.state().session.doc.styles.get("RtlStyle").unwrap();
+    assert_eq!(st_after.para.indent_left, Some(18.0));
+    assert_eq!(st_after.para.indent_right, Some(36.0));
+    assert_eq!(st_after.para.align, Some(wordcraft_doc::Align::Left));
+
+    // Edit visual alignment in RTL dialog to visual "left" (which is logical "right").
+    open_named(&mut h, "modifyStyle", json!({"style": "RtlStyle"}));
+    set_field(&mut h, "modifyStyle", "align", json!("left"));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st_align_edit = h.state().session.doc.styles.get("RtlStyle").unwrap();
+    assert_eq!(st_align_edit.para.align, Some(wordcraft_doc::Align::Right));
+}
+
+/// #5833: character-unit indents on a paragraph style survive a font-only edit without
+/// being cleared by cancel_char_indents.
+#[test]
+fn modify_style_character_indents_survive_font_only_edit() {
+    let mut app = app_with("Sample document.");
+    app.run("styles.create", json!({"name": "CharIndentStyle", "basedOn": "Normal"})).unwrap();
+    app.run(
+        "styles.modify",
+        json!({
+            "style": "CharIndentStyle",
+            "para": {
+                "indentFirstChars": 2.0,
+                "indentLeftChars": 1.5,
+            },
+        }),
+    )
+    .unwrap();
+
+    let st_orig = app.session.doc.styles.get("CharIndentStyle").unwrap();
+    assert_eq!(st_orig.para.indent_first_chars, Some(2.0));
+    assert_eq!(st_orig.para.indent_left_chars, Some(1.5));
+
+    // Open Modify Style and edit only font size on the Font tab.
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+    open_named(&mut h, "modifyStyle", json!({"style": "CharIndentStyle"}));
+    set_field(&mut h, "modifyStyle", "size", json!(16.0));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st_after = h.state().session.doc.styles.get("CharIndentStyle").unwrap();
+    assert_eq!(st_after.chr.size, Some(16.0));
+    assert_eq!(st_after.para.indent_first_chars, Some(2.0), "indent_first_chars must survive font edit");
+    assert_eq!(st_after.para.indent_left_chars, Some(1.5), "indent_left_chars must survive font edit");
+
+    // Supplying both indentLeft and indentLeftChars preserves the explicit character-unit indent.
+    h.state_mut()
+        .run(
+            "styles.modify",
+            json!({
+                "style": "CharIndentStyle",
+                "para": {
+                    "indentLeft": 24.0,
+                    "indentLeftChars": 1.5,
+                },
+            }),
+        )
+        .unwrap();
+    let st_both = h.state().session.doc.styles.get("CharIndentStyle").unwrap();
+    assert_eq!(st_both.para.indent_left, Some(24.0));
+    assert_eq!(st_both.para.indent_left_chars, Some(1.5), "explicit indentLeftChars must not be zeroed");
+
+    // Editing only Left in Modify Style cancels indent_left_chars while leaving untouched indent_first_chars.
+    open_named(&mut h, "modifyStyle", json!({"style": "CharIndentStyle"}));
+    set_field(&mut h, "modifyStyle", "left", json!(30.0));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st_left_edit = h.state().session.doc.styles.get("CharIndentStyle").unwrap();
+    assert_eq!(st_left_edit.para.indent_left, Some(30.0));
+    assert_eq!(st_left_edit.para.indent_left_chars, Some(0.0), "editing Left must cancel indent_left_chars");
+    assert_eq!(st_left_edit.para.indent_first_chars, Some(2.0), "untouched indent_first_chars must stay");
+}
+
 /// #5833: opening Modify Style and clicking OK with no edits preserves the style's own properties
 /// without saving unedited values, so derived styles continue inheriting updates from their base style.
 #[test]
