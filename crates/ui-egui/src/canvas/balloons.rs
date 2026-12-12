@@ -322,3 +322,47 @@ pub fn deselect_balloon(app: &mut WordApp) {
     write_back(app, id);
     app.canvas.comments.selected = craft::behavior::Selection::default();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracked_formatting_balloon_uses_readable_script_labels() {
+        for (props, expected) in [
+            (
+                json!({"bold": true, "font": "Georgia", "size": 14}),
+                &["Bold", "Complex-script bold", "Font: Georgia", "Size: 14 pt", "Complex-script size: 14 pt"][..],
+            ),
+            (
+                json!({"italic": true, "italicCs": false, "fontCs": "Noto Sans Arabic", "fontEa": "Noto Sans CJK JP", "size": 14, "sizeCs": 16}),
+                &[
+                    "Italic",
+                    "Not Complex-script italic",
+                    "Complex-script font: Noto Sans Arabic",
+                    "East Asian font: Noto Sans CJK JP",
+                    "Size: 14 pt",
+                    "Complex-script size: 16 pt",
+                ][..],
+            ),
+        ] {
+            let session = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A sentence"));
+            let mut app = WordApp::new(session, Default::default());
+            app.session.prefs.markup.formatting = true;
+            app.run("review.trackChanges", json!({"value": true})).unwrap();
+            app.run("select.text", json!({"text": "A sentence"})).unwrap();
+            app.run("format.set", json!({"props": props})).unwrap();
+
+            let layout = app.session.layout();
+            let items = collect_items(&app, &layout, false, None, &[]);
+            let [card] = items.cards.as_slice() else { panic!("expected one formatting balloon") };
+            let What::Revision(revision) = &card.what else { panic!("expected a revision card") };
+            let details = revision.details[0].strip_prefix("Formatted: ").expect("formatting balloon heading");
+            let labels: Vec<_> = details.split(", ").collect();
+            assert_eq!(labels.len(), expected.len(), "{details}");
+            for label in expected {
+                assert!(labels.contains(label), "missing {label} in {details}");
+            }
+        }
+    }
+}
