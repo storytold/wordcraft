@@ -749,8 +749,9 @@ struct State {
     unresolved_families: u8,
     /// An unresolved `fldChar` was seen: a `w:fldChar` end that follows it may close a begin the scan never saw.
     fld_unresolved_seen: bool,
-    /// `w:fldChar` begins (or ones of unreadable type) seen in skipped `mc:AlternateContent` branches, counted across
-    /// all branches together and not yet matched by a withheld end: each lets one later depth-0 end be withheld.
+    /// `w:fldChar` begins (or ones of unreadable type) left open when their skipped `mc:AlternateContent` branch
+    /// closed, counted across all branches together and not yet matched by a withheld end: each lets one later
+    /// depth-0 end be withheld. A begin whose end is in the same branch is not counted.
     fld_alt_begins: u32,
     /// An unresolved `contentPart` was seen (see `PartScan::content_part_unresolved`).
     content_part_unresolved: bool,
@@ -1197,7 +1198,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                         &mut out.content_part_exemptions_capped,
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
-                    note_skipped_fld_begin(&mut state, &id, &attrs, reader.resolver());
+                    note_skipped_fld_char(&mut state, &id, &attrs, reader.resolver());
                 }
                 let frame = Frame {
                     alt: is_alt,
@@ -1248,13 +1249,14 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                         &mut out.content_part_exemptions_capped,
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
-                    note_skipped_fld_begin(&mut state, &id, &attrs, reader.resolver());
+                    note_skipped_fld_char(&mut state, &id, &attrs, reader.resolver());
                 }
                 if is_alt {
                     exit_alt(&mut state, part, &mut out, acc);
                 }
                 // An empty branch element opens and closes at once:
                 // restore the block's previous branch value.
+                close_fld_branch(&mut state, branch_prev);
                 restore_branch(&mut state, branch_prev);
             }
             Ok(Event::End(_)) => {
@@ -1266,6 +1268,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     // A closing branch element restores the block's
                     // previous branch value (branch membership is
                     // scoped to the branch element's subtree).
+                    close_fld_branch(&mut state, f.alt_branch_prev);
                     restore_branch(&mut state, f.alt_branch_prev);
                     if !f.suppressed {
                         if f.is_del {
@@ -1553,6 +1556,7 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
             in_selected_branch: false,
             in_pending_fallback: false,
             pending_dml_findings: Vec::new(),
+            fld_open: 0,
         });
         if !state.alt_noted {
             acc.note(format!("{part} contains mc:AlternateContent; its contents were skipped"));
@@ -2821,6 +2825,9 @@ struct AltCtx {
     /// `mc:Fallback`, deferred until this block closes (or handed to the nearest pending outer
     /// block when nested) so `Error` requires selection proven at block close.
     pending_dml_findings: Vec<String>,
+    /// `w:fldChar` begins (or ones of unreadable type) seen in the current branch and not yet closed by an end in
+    /// that branch; those still open when the branch closes are added to `State::fld_alt_begins`.
+    fld_open: u32,
 }
 
 /// The `w14:paraId` / `w14:textId` family (MS-DOCX §2.6.2.3 and
@@ -3393,16 +3400,60 @@ fn push_capped<T>(into: &mut Observed<Vec<(T, String)>>, cap: usize, capped: &mu
     }
 }
 
-/// Note a `w:fldChar` in skipped `mc:AlternateContent` content that may be a field begin (a `begin`, or a type
-/// that cannot be read as `end` or `separate`): a depth-0 end later in the part may close it, so it is not extra.
-fn note_skipped_fld_begin(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver) {
+/// Note a `w:fldChar` in skipped `mc:AlternateContent` content. A possible begin (a `begin`, or a type that cannot
+/// be read as `end` or `separate`) is counted as open in the innermost block's current branch; an `end` closes one
+/// begin opened earlier in that same branch. A begin outside any branch element cannot be paired, so it counts
+/// at once toward `State::fld_alt_begins`.
+fn note_skipped_fld_char(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.alt_stack*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
     if !id.w() || id.local != "fldChar" {
         return;
     }
-    if let Some(attr) = select_fld_char_type(attrs, res)
-        && !matches!(crate::xml::attr_value_legacy(attr).as_deref(), Some("end" | "separate"))
-    {
-        state.fld_alt_begins = state.fld_alt_begins.saturating_add(1);
+    let Some(attr) = select_fld_char_type(attrs, res) else {
+        return;
+    };
+    let ctx = state.alt_stack.last_mut().filter(|ctx| ctx.branch != 0);
+    match (crate::xml::attr_value_legacy(attr).as_deref(), ctx) {
+        (Some("separate"), _) => {}
+        (Some("end"), Some(ctx)) => ctx.fld_open = ctx.fld_open.saturating_sub(1),
+        (Some("end"), None) => {}
+        (_, Some(ctx)) => ctx.fld_open = ctx.fld_open.saturating_add(1),
+        (_, None) => state.fld_alt_begins = state.fld_alt_begins.saturating_add(1),
+    }
+}
+
+/// When a direct `mc:Choice` / `mc:Fallback` branch closes (`prev` is the value `assign_alt_branch` returned),
+/// hand the field begins it left open outward: to the enclosing block's branch when the block is nested inside
+/// another skipped branch, otherwise to `State::fld_alt_begins`, where each may excuse one later depth-0 end.
+fn close_fld_branch(state: &mut State, prev: Option<(u32, bool, bool)>) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.alt_stack*3";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if prev.is_none() {
+        return;
+    }
+    let Some(ctx) = state.alt_stack.last_mut() else {
+        return;
+    };
+    let open = std::mem::take(&mut ctx.fld_open);
+    let len = state.alt_stack.len();
+    match state.alt_stack[..len - 1].last_mut().filter(|outer| outer.branch != 0) {
+        Some(outer) => outer.fld_open = outer.fld_open.saturating_add(open),
+        None => state.fld_alt_begins = state.fld_alt_begins.saturating_add(open),
     }
 }
 
