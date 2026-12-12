@@ -340,6 +340,13 @@ pub fn format_date_parts_in(fmt: &str, lang: Option<&str>, y: i64, m: usize, d: 
             i += 5;
             continue;
         }
+        // `A/P` or `a/p` (any case) is the same day-period token as `am/pm`: Word displays the
+        // Windows default, usually AM or PM, not a single letter.
+        if chars.get(i..i + 3).is_some_and(|w| w.iter().collect::<String>().eq_ignore_ascii_case("a/p")) {
+            out.push_str(if hh < 12 { "AM" } else { "PM" });
+            i += 3;
+            continue;
+        }
         let mut n = 1;
         while chars.get(i + n) == Some(&c) {
             n += 1;
@@ -363,7 +370,7 @@ pub fn format_date_parts_in(fmt: &str, lang: Option<&str>, y: i64, m: usize, d: 
             ('m', _) => out.push_str(&mm.to_string()),
             ('s', 2..) => out.push_str(&format!("{ss:02}")),
             ('s', _) => out.push_str(&ss.to_string()),
-            // Bare `a`/`A` is literal; AM/PM is the `am/pm` token (#3488).
+            // Bare `a`/`A` is literal; AM/PM is the `am/pm` or `A/P` token (#3488, #8384).
             _ => {
                 for _ in 0..n {
                     out.push(c);

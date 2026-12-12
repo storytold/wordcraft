@@ -10,7 +10,9 @@
 //! Sources (Unicode's own published data; no font file was read):
 //! - Symbol: the Adobe Symbol encoding table published by Unicode,
 //!   <https://www.unicode.org/Public/MAPPINGS/VENDORS/ADOBE/symbol.txt> (codes it maps to the
-//!   private use area are left out; 0x6D maps to GREEK SMALL LETTER MU).
+//!   private use area are left out, except the parenthesis pieces whose published glyph names
+//!   correspond to U+239B–U+23A0 in <https://www.unicode.org/charts/PDF/U2300.pdf>;
+//!   0x6D maps to GREEK SMALL LETTER MU).
 //! - Wingdings, Wingdings 2, Wingdings 3, Webdings: the correspondence tables in "Status of
 //!   encoding of Wingdings and Webdings Symbols", Unicode L2/12-368 (WG2 N4384, M. Suignard,
 //!   2012), the frozen repertoire of the Unicode 7.0 encoding (earlier drafts L2/11-052,
@@ -99,10 +101,10 @@ const SYMBOL: [u32; 224] = [
     0x222A, 0x2283, 0x2287, 0x2284, 0x2282, 0x2286, 0x2208, 0x2209, // 0xC8
     0x2220, 0x2207, 0x0000, 0x0000, 0x0000, 0x220F, 0x221A, 0x22C5, // 0xD0
     0x00AC, 0x2227, 0x2228, 0x21D4, 0x21D0, 0x21D1, 0x21D2, 0x21D3, // 0xD8
-    0x25CA, 0x2329, 0x0000, 0x0000, 0x0000, 0x2211, 0x0000, 0x0000, // 0xE0
-    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 0xE8
-    0x0000, 0x232A, 0x222B, 0x2320, 0x0000, 0x2321, 0x0000, 0x0000, // 0xF0
-    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 0xF8
+    0x25CA, 0x2329, 0x0000, 0x0000, 0x0000, 0x2211, 0x239B, 0x239C, // 0xE0
+    0x239D, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 0xE8
+    0x0000, 0x232A, 0x222B, 0x2320, 0x0000, 0x2321, 0x239E, 0x239F, // 0xF0
+    0x23A0, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 0xF8
 ];
 
 const WEBDINGS: [u32; 224] = [
@@ -246,6 +248,23 @@ mod tests {
                 assert_eq!(symbol_char(f, pua), symbol_char(f, plain), "{f} {code:#X}");
             }
         }
+    }
+
+    #[test]
+    fn symbol_font_chars_map_to_unicode() {
+        assert_eq!(symbol_char("Symbol", '\u{F0B7}'), Some('\u{2022}'));
+        assert_eq!(symbol_char("symbol", '\u{F0B7}'), Some('\u{2022}'));
+        assert_eq!(symbol_char("Wingdings", '\u{F0A7}'), Some('\u{25AA}'));
+        // The same code stored bare, as Microsoft's own specification documents do.
+        assert_eq!(symbol_char("Wingdings", '\u{A7}'), Some('\u{25AA}'));
+        assert_eq!(symbol_char("Symbol", '\u{B7}'), Some('\u{2022}'));
+        assert_eq!(symbol_char("Calibri", '\u{A7}'), None, "only symbol fonts");
+        assert_eq!(symbol_char("Wingdings", '\u{100}'), None);
+        assert_eq!(symbol_char("Wingdings", '\u{F0D8}'), Some('\u{2B9A}'));
+        // Same code, other font; unknown codes; ordinary characters.
+        assert_eq!(symbol_char("Arial", '\u{F0B7}'), None);
+        assert_eq!(symbol_char("Symbol", '\u{F041}'), Some('\u{391}'));
+        assert_eq!(symbol_char("Symbol", '\u{10FFFF}'), None);
     }
 
     #[test]

@@ -10,9 +10,14 @@ use wordcraft_engine::Session;
 type Harness = egui_kittest::Harness<'static, WordApp>;
 
 /// An English app window of `size`, settled and ready for clicks through the real frame.
-fn app_harness(mut app: WordApp, size: egui::Vec2) -> Harness {
+fn app_harness(app: WordApp, size: egui::Vec2) -> Harness {
+    app_harness_with(app, size, crate::test_harness::install_spec)
+}
+
+/// [`app_harness`] on the runtime that `spec` installs (a memory clipboard).
+fn app_harness_with(mut app: WordApp, size: egui::Vec2, spec: impl FnOnce() -> craft::ui::InstallSpec + 'static) -> Harness {
     app.ui.language = "en".into();
-    let mut h = crate::test_harness::builder().with_size(size).build_ui_state(
+    let mut h = crate::test_harness::builder_with(spec).with_size(size).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -90,16 +95,93 @@ fn drop_cap_menu_keeps_the_options() {
     assert_eq!((state.position, state.lines, state.distance, state.font.as_deref()), ("margin", 5, 7.0, Some("Liberation Mono")));
 }
 
-/// Two clicks arm and disarm the painter; the double-click handling then leaves it sticky (#2785).
+/// #10140: drive both releases through the ribbon and command queue before painting in the canvas.
 #[test]
 fn double_click_on_format_painter_makes_it_sticky() {
-    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
-    app.run("edit.formatPainter", json!({})).unwrap();
-    assert!(matches!(app.session.painter, Some((_, _, false))), "one click arms it for one use");
-    app.run("edit.formatPainter", json!({})).unwrap();
-    assert!(app.session.painter.is_none(), "the second click of a double-click turns it off");
-    super::home::painter_double_click(&mut app);
-    assert!(matches!(app.session.painter, Some((_, _, true))), "the double-click leaves it sticky");
+    use crate::test_harness::frames;
+    use wordcraft_doc::Pos;
+
+    let text = "Source once skip first second";
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text(text)), crate::Services::default());
+    app.run("select.text", json!({"text": "Source"})).unwrap();
+    app.run("format.bold", json!({})).unwrap();
+    app.ui.language = "en".into();
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(vec2(2560.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    frames(&mut h, 4);
+    let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Format").rect().center();
+    let offset = |word| text.find(word).unwrap() + 1;
+    let paint = |h: &mut Harness, word| {
+        let caret = h.state_mut().session.layout().caret(&Pos::body(0, offset(word))).expect("target caret");
+        let at = crate::canvas::page_to_screen(h.state_mut(), caret.page, caret.x, caret.top + caret.height / 2.0).expect("target on screen");
+        pointer_click(h, at);
+    };
+    let bold = |h: &Harness, word| h.state().session.doc.para_at(&Pos::body(0, 0)).unwrap().props_of_char(offset(word)).bold == Some(true);
+
+    pointer_click(&mut h, button);
+    assert!(matches!(h.state().session.painter, Some((_, _, false))), "one release arms one use");
+    paint(&mut h, "once");
+    paint(&mut h, "skip");
+    assert!(bold(&h, "once"), "one-use painter applies to the first target");
+    assert!(!bold(&h, "skip"), "one-use painter leaves the second target plain");
+    assert!(h.state().session.painter.is_none());
+
+    // Let the previous pointer click expire before starting a new two-click run.
+    frames(&mut h, 20);
+    h.state_mut().run("select.text", json!({"text": "Source"})).unwrap();
+    pointer_click(&mut h, button);
+    pointer_click(&mut h, button);
+    assert!(matches!(h.state().session.painter, Some((_, _, true))), "sticky survives the queue drain");
+    paint(&mut h, "first");
+    assert!(matches!(h.state().session.painter, Some((_, _, true))));
+    paint(&mut h, "second");
+    assert!(bold(&h, "first") && bold(&h, "second"), "both sticky applications paint");
+    assert!(matches!(h.state().session.painter, Some((_, _, true))));
+    h.key_press(egui::Key::Escape);
+    frames(&mut h, 3);
+    assert!(h.state().session.painter.is_none(), "Escape disarms sticky mode");
+
+    frames(&mut h, 20);
+    pointer_click(&mut h, button);
+    pointer_click(&mut h, button);
+    assert!(matches!(h.state().session.painter, Some((_, _, true))));
+    frames(&mut h, 20);
+    pointer_click(&mut h, button);
+    assert!(h.state().session.painter.is_none(), "a separate click disarms sticky mode");
+}
+
+fn pointer_click(h: &mut Harness, at: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE });
+        crate::test_harness::frame(h);
+    }
+    crate::test_harness::frames(h, 2);
+}
+
+#[test]
+fn change_case_still_opens_and_dismisses_its_menu() {
+    use crate::test_harness::frames;
+
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("hELLO world")), crate::Services::default());
+    let mut h = tab_harness(app, "Home");
+    h.state_mut().run("select.text", json!({"text": "hELLO world"})).unwrap();
+    let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Change Case").rect().center();
+    pointer_click(&mut h, button);
+    assert!(h.query_all(menu_row("Sentence case")).next().is_some());
+    h.key_press(egui::Key::Escape);
+    frames(&mut h, 3);
+    assert!(h.query_all(menu_row("Sentence case")).next().is_none());
+    pointer_click(&mut h, button);
+    click_row(&mut h, "Sentence case.");
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Hello world");
 }
 
 /// A 1440 pt window shows the Home tab's Paragraph group whole, not collapsed into one button: its font box and
@@ -885,6 +967,94 @@ fn table_shading_split_keeps_palette_and_apply_separate() {
     assert_eq!(first_cell_shading(h.state()), None);
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(first_cell_shading(h.state()), Some(red), "No Color is undone in one step");
+}
+
+/// A document with two tracked insertions, "new " at the start and " end" at the end, and the
+/// caret on the first one.
+fn two_tracked_insertions() -> WordApp {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.view.proofing = false;
+    s.author = "Ana".into();
+    s.run("document.setText", &json!({"text": "one two three"})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "new "})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " end"})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    WordApp::new(s, crate::Services::default())
+}
+
+fn tracked_changes(app: &mut WordApp) -> usize {
+    app.session.run("review.changes", &json!({})).unwrap().as_array().map_or(0, Vec::len)
+}
+
+/// Review › Accept and Reject are split buttons: the face runs Accept and Move to Next (Reject and
+/// Move to Next), and the arrow opens the menu without resolving anything.
+#[test]
+fn accept_and_reject_buttons_move_to_the_next_change() {
+    for (verb, text) in [("Accept", "new one two three end"), ("Reject", "one two three end")] {
+        let mut h = tab_harness(two_tracked_insertions(), "Review");
+        click_button(&mut h, verb);
+        assert_eq!(tracked_changes(h.state_mut()), 1, "{verb}: the first insertion is resolved");
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), text, "{verb}");
+        let (a, b) = h.state().session.sel.ordered();
+        let end = text.len();
+        assert_eq!((a.off, b.off), (end - 4, end), "{verb}: the insertion at the end is selected");
+
+        let options = crate::i18n::fmt(tl!("{name} options"), &[("name", tl!(verb))]);
+        click_button(&mut h, &options);
+        assert!(h.query_by_label_contains(&format!("{verb} All Changes and Stop Tracking")).is_some(), "{verb}: the menu opens");
+        assert_eq!(tracked_changes(h.state_mut()), 1, "{verb}: opening the menu resolves nothing");
+    }
+}
+
+/// Click the button named `name` and step as the app's driver does, answering a paste request the
+/// way eframe does: Paste is an edit command, so with the page focused the runtime sends
+/// `ViewportCommand::RequestPaste`, and the platform replies with the clipboard's text as a paste
+/// event. A kittest harness does not reply. Returns whether the click asked to paste.
+fn click_answering_paste(h: &mut Harness, name: &str) -> bool {
+    h.query_all(By::new().role(egui::accesskit::Role::Button).label(name)).next().unwrap_or_else(|| panic!("a button named {name}")).click();
+    let mut asked = false;
+    for _ in 0..3 {
+        crate::test_harness::frame(h);
+        if h.output().viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))) {
+            asked = true;
+            let text = craft::ui::runtime::commands::ClipboardHandle::of(&h.ctx).read_text().ok().flatten().unwrap_or_default();
+            h.event(egui::Event::Paste(text));
+        }
+    }
+    crate::test_harness::frames(h, 2);
+    asked
+}
+
+/// Home › Paste is a split button: the face is one button and the arrow another, named "Paste
+/// options". The face pastes the clipboard without opening the menu; the arrow opens the paste
+/// options, and opening them pastes nothing.
+#[test]
+fn paste_button_face_and_arrow_are_separate_buttons() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Copy me")), crate::Services::default());
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut h = app_harness_with(app, vec2(2560.0, 900.0), spec);
+    let options = crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("Paste"))]);
+    for name in [tl!("Paste"), options.as_str()] {
+        assert_eq!(h.query_all(By::new().role(egui::accesskit::Role::Button).label(name)).count(), 1, "one button named {name}");
+    }
+    let body = |h: &Harness| h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    let _ = ClipboardHandle::of(&h.ctx).offer(&[ClipItem::Text(std::sync::Arc::from(" pasted"))]).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert!(click_answering_paste(&mut h, tl!("Paste")), "the face asks to paste");
+    assert_eq!(body(&h), "Copy me pasted", "the face pastes the clipboard");
+    assert!(h.query_by_label_contains("Keep Text Only").is_none(), "the face does not open the menu");
+    assert!(!click_answering_paste(&mut h, &options), "the arrow does not ask to paste");
+    assert!(h.query_by_label_contains("Keep Text Only").is_some(), "the arrow opens the menu");
+    assert_eq!(body(&h), "Copy me pasted", "opening the menu pastes nothing");
 }
 
 #[test]
@@ -1744,6 +1914,9 @@ fn a_combo_field_reached_with_tab_shows_its_hint_after_a_delay() {
 fn symbol_menu_cells_are_compact_and_the_tooltip_names_the_character() {
     let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
     let mut h = tab_harness(app, "Insert");
+    // Without the optional font pack the menu's check mark (✓) is a tofu glyph; this test is
+    // about the tooltip, not glyph coverage.
+    h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
     click_button(&mut h, "Symbol");
     let cell_y = |h: &Harness| h.get_by_label("\u{A9}").rect().min.y;
     let cell = h.get_by_label("\u{A9}").rect();
@@ -1756,6 +1929,37 @@ fn symbol_menu_cells_are_compact_and_the_tooltip_names_the_character() {
     // A screen reader gets the name without hovering: the tile's label is the glyph, its description the name.
     let desc = h.get_by_label("\u{A9}").accesskit_node().description().map(|d| d.to_string()).unwrap_or_default();
     assert!(desc.contains("COPYRIGHT SIGN"), "the tile's accessible description names the character, got {desc:?}");
+}
+
+/// #7999: the ➢ tile paints a shape, so its explicit tip must name the character in words, not
+/// ask an interface font for a glyph it may not have.
+#[test]
+fn bullet_tiles_name_the_character_in_the_tip() {
+    use egui::accesskit::Role;
+
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    let mut h = tab_harness(app, "Home");
+    // #7997 still paints the other bullets as text; Tofu keeps this test on the ➢ tip.
+    h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+
+    // The split button has two button nodes: the command part and the arrow part.
+    h.query_all(By::new().role(Role::Button).label("Bullets options")).next().expect("Bullets split-button menu arrow").click();
+    crate::test_harness::frames(&mut h, 3);
+    h.get_by_role_and_label(Role::ListBox, "Bullet Library");
+
+    let at = h.query_all(By::new().role(Role::ListItem).label("➢")).next().expect("the ➢ bullet tile").rect().center();
+    h.hover_at(at);
+    crate::test_harness::frames(&mut h, 40);
+
+    assert!(h.query_by_label_contains("U+27A2").is_some(), "the arrowhead's tip names its code point, not the bare character");
+    let desc = {
+        let tile = h.query_all(By::new().role(Role::ListItem).label("➢")).next().expect("the ➢ bullet tile");
+        tile.accesskit_node().description().map(|d| d.to_string()).unwrap_or_default()
+    };
+    assert!(desc.contains("U+27A2") && desc.contains("Dingbats"), "the tile's accessible description names the character: {desc:?}");
+
+    let tip = super::insert::symbol_tip("➢", "");
+    assert!(tip.contains("U+27A2") && tip.contains("Dingbats"), "{tip}");
 }
 
 /// Characters outside the common list still say what they are: code point and block.
