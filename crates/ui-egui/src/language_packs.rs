@@ -1783,6 +1783,30 @@ mod tests {
         assert!(spot(&tree, "Set as default").is_some());
     }
 
+    /// #5641: Set as default and Remove in Options › Language also work when no document is open
+    /// (for example from the start screen).
+    #[test]
+    fn set_as_default_and_remove_work_without_an_open_document() {
+        let _g = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = ResetBackend;
+        let (mut a, ctx, _backend) = options_app("language", true);
+        a.run("file.close", json!({})).unwrap();
+        assert!(!a.has_document());
+        install_nl(&mut a);
+        let tree = settled(&mut a, &ctx);
+        let set = spot(&tree, "Set as default").expect("Dutch can be made the default without an open document");
+        user_click(&mut a, &ctx, set);
+        assert_eq!(a.session.prefs.default_language.as_deref(), Some("nl-NL"));
+        let tree = settled(&mut a, &ctx);
+        assert!(has(&tree, "Dutch (default)"), "{:?}", labels(&tree));
+
+        let remove = spot(&tree, "Remove").expect("Dutch can be removed without an open document");
+        user_click(&mut a, &ctx, remove);
+        assert!(a.packs_rt.errors.is_empty(), "{:?}", a.packs_rt.errors);
+        let tree = settled(&mut a, &ctx);
+        assert!(!has(&tree, "Remove") && !has(&tree, "Installed"), "{:?}", labels(&tree));
+    }
+
     /// Changing the interface language changes the default proofing language when none is saved
     /// (the session's editing language), without an edit: the list follows.
     #[test]
