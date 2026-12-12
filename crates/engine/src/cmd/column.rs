@@ -195,7 +195,7 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             delete(s, &segs)?;
             super::sel_result(s)
         }
-        "format.changeCase" | "format.clear" | "format.resetChar" => per_row(s, run, v, &segs),
+        "format.changeCase" | "format.clear" | "format.resetChar" => per_row(s, run, v, &segs, id == "format.clear"),
         _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column" => run(s, v),
         // Pasting formatting (the format painter) leaves the text alone.
         _ if mutates && (id.starts_with("text.") || (id.starts_with("edit.paste") && id != "edit.pasteFormat")) => {
@@ -273,12 +273,15 @@ fn delete(s: &mut Session, segs: &[(Pos, Pos)]) -> Result<(), CmdError> {
     Ok(())
 }
 
-/// Run a selection command once per non-empty row, then restore the block.
-fn per_row(s: &mut Session, run: fn(&mut Session, &Value) -> CmdResult, v: &Value, segs: &[(Pos, Pos)]) -> CmdResult {
+/// Run a selection command once per row, then restore the block. `clear_empty` lets Clear All
+/// Formatting visit a collapsed table-cell paragraph (its mark carries the indent to clear);
+/// Change Case and ordinary column selections keep skipping collapsed segments (#10127 review).
+fn per_row(s: &mut Session, run: fn(&mut Session, &Value) -> CmdResult, v: &Value, segs: &[(Pos, Pos)], clear_empty: bool) -> CmdResult {
     let block = s.column.take();
+    let visit_collapsed = clear_empty && block.as_ref().is_some_and(|c| c.table_paragraphs);
     for (a, b) in segs.iter().rev() {
         let (a, b) = (s.doc.clamp(a), s.doc.clamp(b));
-        if a == b || a.path != b.path {
+        if a.path != b.path || (a == b && !visit_collapsed) {
             continue;
         }
         s.sel = Selection { anchor: a, focus: b };

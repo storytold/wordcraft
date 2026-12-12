@@ -246,6 +246,15 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
     // ids and must not be reinterpreted as another style's display name (#10127 round-9 review).
     // Field names are collected separately, so an id that itself starts with the marker is still
     // an id (#10127 full-review finding 4897523217).
+    // Build one lower-cased id/name index and resolve every STYLEREF target against it, matching
+    // layout's `StyleIndex::target`. A nested scan of the stylesheet per field target is quadratic
+    // (8000 targets x 8000 styles = 64M) and runs in both preview and cleanup before approval
+    // filtering (#10127 full-review finding 4900813700).
+    let mut styleref_index: HashMap<String, String> = HashMap::new();
+    for st in &s.doc.styles.styles {
+        styleref_index.entry(st.name.to_lowercase()).or_insert_with(|| st.id.clone());
+        styleref_index.insert(st.id.to_lowercase(), st.id.clone());
+    }
     for name in field_names {
         // Layout resolves a numeric STYLEREF to the stylesheet definition named `heading N`
         // (or an id `HeadingN`), not to the literal id `1`. Cleanup must retain that same
@@ -253,20 +262,24 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
         if let Ok(level) = name.trim().parse::<u8>()
             && (1..=9).contains(&level)
         {
-            let target = s.doc.styles.find(&format!("heading {level}"))
-                .or_else(|| s.doc.styles.find(&format!("heading{level}")))
-                .or_else(|| s.doc.styles.get(&format!("Heading{level}")));
-            if let Some(st) = target {
-                used.insert(st.id.clone());
-            }
+            let id = styleref_index.get(&format!("heading {level}"))
+                .or_else(|| styleref_index.get(&format!("heading{level}")))
+                .cloned()
+                .unwrap_or_else(|| format!("Heading{level}"));
+            used.insert(id);
             continue;
         }
-        for st in &s.doc.styles.styles {
-            if st.name.eq_ignore_ascii_case(&name) || st.id == name {
-                used.insert(st.id.clone());
-            }
+        // Layout lower-cases the target and looks it up by id or display name; mirror that so a
+        // field target keeps exactly the definition layout will resolve (#10127 review).
+        if let Some(id) = styleref_index.get(&name.to_lowercase()) {
+            used.insert(id.clone());
         }
     }
+    // `insert.link` always assigns the exact `Hyperlink` id without restoring the definition. A
+    // native document can carry a non-builtin `Hyperlink` style with no existing links; deleting
+    // it here would leave the next inserted link pointing at a missing style (#10127 full-review
+    // finding 4900813702). Other custom character styles stay eligible.
+    used.insert("Hyperlink".to_string());
     // Copy Formatting and the active format painter hold a paragraph/character style that no
     // paragraph may use any more: applying the buffer later would name a deleted definition.
     collect_run_props_style(s.copied_format.as_ref().map(|(c, _)| c), &mut used);
@@ -443,6 +456,14 @@ fn deletion_plan(
             continue;
         }
         pending.extend([st.based_on.clone(), st.next.clone(), st.linked.clone()].into_iter().flatten());
+        // An unresolved style revision stores the pre-change properties, which can name a style
+        // that nothing else references. Rejecting the revision restores those properties, so the
+        // saved id must survive cleanup or the style would point at a missing definition (#10127
+        // full-review finding 4900813705).
+        pending.extend([
+            st.para_change.as_ref().and_then(|ch| ch.old.style.clone()),
+            st.chr_change.as_ref().and_then(|ch| ch.old.style.clone()),
+        ].into_iter().flatten());
     }
     // An exact-id index keeps a long retained chain linear instead of rescanning the whole
     // stylesheet for every dependency (#10127 review).
@@ -454,6 +475,10 @@ fn deletion_plan(
         }
         if let Some(st) = by_id.get(id.as_str()) {
             pending.extend([st.based_on.clone(), st.next.clone(), st.linked.clone()].into_iter().flatten());
+            pending.extend([
+                st.para_change.as_ref().and_then(|ch| ch.old.style.clone()),
+                st.chr_change.as_ref().and_then(|ch| ch.old.style.clone()),
+            ].into_iter().flatten());
         }
     }
     let mut final_list = Vec::new();
@@ -689,6 +714,12 @@ fn select_all_tables(s: &mut Session, _v: &Value) -> CmdResult {
     // review). Reached only after the no-tables check, so a failed selection keeps the equation.
     s.math = None;
     s.column = None;
+    // A picked canvas member is keyed to the old selection. When the table selection reuses the
+    // same text endpoints (a one-cell table whose only content is a canvas), finalization would
+    // keep that pick and Delete would remove the picked shape instead of clearing the cell. Clear
+    // it here, after the no-tables check so a failed selection preserves the existing pick
+    // (#10127 full-review finding 4900813708).
+    s.member = None;
     // The disjoint pieces are in `column.segments`, but the live `sel` must span them or the
     // canvas skips selection painting entirely (it gates on `!sel.is_collapsed()`). Anchoring
     // from the first piece to the last makes every table visibly shaded while formatting
@@ -1413,5 +1444,102 @@ mod tests {
         let err = s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap_err().to_string();
         assert!(err.contains("tracked changes are enforced"), "{err}");
         assert!(s.doc.styles.get("Ghost").is_some(), "the style was not deleted");
+    }
+
+    #[test]
+    fn styleref_name_resolution_matches_layout_case_insensitively() {
+        // Cleanup used to scan the stylesheet per field target and matched id case-sensitively;
+        // the shared lower-cased index must resolve a mixed-case field name to the same id layout
+        // would target (#10127 finding 4900813700).
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "x"})).unwrap();
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().objects.push(wordcraft_doc::InlineObject::Field {
+            instr: "STYLEREF Chapter Title".into(), result: "1".into(), locked: false,
+            dirty: false, code: false, form: String::new(),
+        });
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("ChapterTitleDef", "Chapter Title", StyleKind::Paragraph));
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("ChapterTitleDef").is_some(), "the indexed lower-cased name must protect the field target");
+    }
+
+    #[test]
+    fn cleanup_keeps_the_hyperlink_definition_for_a_later_insert_link() {
+        let mut s = session();
+        // A native document imports `Hyperlink` as a custom style with no links yet. Edit the
+        // built-in definition rather than adding a duplicate id (a duplicate is kept by the
+        // id-collision guard regardless of this fix).
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            let h = styles.styles.iter_mut().find(|st| st.id == "Hyperlink").expect("default has Hyperlink");
+            h.builtin = false;
+        }
+        // A name with no ` Char` twin suffix so this control is a plain removable custom style.
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("SpareFace", "SpareFace", StyleKind::Character));
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("Hyperlink").is_some(), "insert.link assigns this exact id without restoring the definition");
+        assert!(s.doc.styles.get("SpareFace").is_none(), "unrelated custom character styles stay eligible");
+    }
+
+    #[test]
+    fn cleanup_keeps_an_id_referenced_only_by_an_unresolved_style_revision() {
+        let mut s = session();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.styles.push(wordcraft_doc::Style {
+                id: "Owner".into(), name: "Owner".into(), kind: StyleKind::Paragraph,
+                chr_change: PropChange::boxed(1, CharProps { style: Some("OldFace".into()), ..Default::default() }),
+                ..Default::default()
+            });
+            styles.styles.push(style("OldFace", "Old Face", StyleKind::Character));
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("OldFace").is_some(), "rejecting the revision must not restore a missing id");
+        // After the revision is accepted/resolved with no other reference, the id is eligible.
+        std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Owner").unwrap().chr_change = None;
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("OldFace").is_none(), "the unreferenced id becomes deletable once the revision is gone");
+    }
+
+    #[test]
+    fn select_all_tables_clears_a_picked_canvas_member() {
+        let mut s = session();
+        let mut table = Table::new(1, 1, 100.0);
+        table.rows[0].cells[0] = wordcraft_doc::Cell::with_text("x");
+        s.doc.body = vec![Arc::new(Block::Table(table))];
+        // Simulate a member picked on the old selection.
+        s.member = Some(crate::cmd::canvas::CanvasMember { sel: Selection::caret(Pos::default()), index: 0 });
+        let err = s.run("tools.selectAllTables", &json!({}));
+        assert!(err.is_ok(), "selection must succeed: {err:?}");
+        assert!(s.member.is_none(), "a stale picked shape would make Delete remove it instead of the cell");
+    }
+
+    #[test]
+    fn select_all_tables_failure_keeps_the_picked_canvas_member() {
+        let mut s = session();
+        s.member = Some(crate::cmd::canvas::CanvasMember { sel: Selection::caret(Pos::default()), index: 0 });
+        let err = s.run("tools.selectAllTables", &json!({})).unwrap_err().to_string();
+        assert!(err.contains("no tables"), "{err}");
+        assert!(s.member.is_some(), "a failed selection preserves the existing pick");
+    }
+
+    #[test]
+    fn clear_formatting_visits_a_collapsed_empty_table_cell() {
+        let mut s = session();
+        let mut table = Table::new(1, 2, 100.0);
+        table.rows[0].cells[0] = wordcraft_doc::Cell::with_text("");
+        table.rows[0].cells[1] = wordcraft_doc::Cell::with_text("正文");
+        // Give the empty cell's paragraph an indent to clear.
+        {
+            let cell = &mut table.rows[0].cells[0];
+            let first = cell.blocks.first_mut().expect("cell has a paragraph");
+            if let Block::Para(p) = std::sync::Arc::make_mut(first) {
+                p.props.indent_left = Some(24.0);
+            }
+        }
+        s.doc.body = vec![Arc::new(Block::Table(table))];
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        s.run("format.clear", &json!({})).unwrap();
+        let cell = s.doc.para(StoryRef::Body, &Path(vec![0, 0, 0, 0])).unwrap();
+        assert!(cell.props.indent_left.is_none(), "Clear All Formatting must reset the empty cell's paragraph indent: {:?}", cell.props);
     }
 }
