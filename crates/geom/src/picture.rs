@@ -339,8 +339,10 @@ pub fn decode(bytes: &[u8], budget: u64) -> Result<DynamicImage, Refusal> {
 pub enum DrawFailure {
     /// A picture format we know, but it doesn't decode (damaged, truncated, too large).
     Undecodable,
-    /// Bytes that are not a picture format we draw.
+    /// Bytes that are a picture format we recognize, but do not draw.
     UnsupportedFormat,
+    /// Empty or unrecognised bytes that are not a picture (damaged or corrupt part).
+    Corrupt,
 }
 
 impl DrawFailure {
@@ -349,6 +351,7 @@ impl DrawFailure {
         match self {
             DrawFailure::Undecodable => "undecodable",
             DrawFailure::UnsupportedFormat => "unsupported format",
+            DrawFailure::Corrupt => "corrupt",
         }
     }
 }
@@ -399,10 +402,60 @@ pub fn background_size(bytes: &[u8]) -> Option<(u32, u32)> {
     (w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_BACKGROUND_PIXELS).then_some((w, h))
 }
 
+/// Whether `bytes` start with a recognized image or vector signature that WordCraft does not draw.
+fn is_known_unsupported_format(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    // GZIP-compressed metafiles (.emz / .wmz), OLE compound documents, ICO/CUR, JPEG 2000, JPEG XL,
+    // PSD, QOI, DDS, OpenEXR, Radiance HDR.
+    if bytes.starts_with(&[0x1f, 0x8b])
+        || bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
+        || (bytes.len() >= 6 && (bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0x02, 0x00])))
+        || bytes.starts_with(&[0x00, 0x00, 0x00, 0x0c, 0x6a, 0x50, 0x20, 0x20])
+        || bytes.starts_with(&[0xff, 0x4f, 0xff, 0x51])
+        || bytes.starts_with(&[0xff, 0x0a])
+        || bytes.starts_with(&[0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20])
+        || bytes.starts_with(b"8BPS")
+        || bytes.starts_with(b"qoif")
+        || bytes.starts_with(b"DDS ")
+        || bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01])
+        || bytes.starts_with(b"#?RADIANCE")
+        || bytes.starts_with(b"#?RGBE")
+    {
+        return true;
+    }
+    // ISO BMFF containers (AVIF, HEIC, HEIF).
+    if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && matches!(&bytes[8..12], b"avif" | b"avis" | b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1")
+    {
+        return true;
+    }
+    // Apple QuickDraw PICT (512-byte header followed by v2 or v1 opcode).
+    if bytes.len() >= 526 && (bytes[522..526] == [0x00, 0x11, 0x02, 0xff] || bytes[522..524] == [0x11, 0x01]) {
+        return true;
+    }
+    // SVG (with optional UTF-8 BOM and leading whitespace, or XML declaration).
+    let trimmed = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    let head = &trimmed[..trimmed.len().min(1024)];
+    if let Ok(text) = std::str::from_utf8(head) {
+        let s = text.trim_start();
+        let lower = s.to_ascii_lowercase();
+        if lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg")) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether a raster picture decodes for drawing, by the rule the exporters use ([`probe`] within
 /// [`crate::MAX_DECODED_BYTES`], then [`decode_for_drawing`] with `max_side`).
 pub fn check_for_drawing(bytes: &[u8], max_side: u32) -> Result<(), DrawFailure> {
-    let fail = |r: Refusal| DrawFailure::from(&r);
+    let fail = |r: Refusal| match r {
+        Refusal::NotAPicture if !is_known_unsupported_format(bytes) => DrawFailure::Corrupt,
+        other => DrawFailure::from(&other),
+    };
     if !probe(bytes).map_err(fail)?.fits(crate::MAX_DECODED_BYTES) {
         return Err(DrawFailure::Undecodable);
     }
@@ -504,12 +557,15 @@ mod tests {
     fn drawing_check_tells_unsupported_from_undecodable() {
         let png = encode(image::RgbaImage::new(4, 4), ImageFormat::Png);
         assert_eq!(check_for_drawing(&png, 100), Ok(()));
-        assert_eq!(check_for_drawing(b"junk", 100), Err(DrawFailure::UnsupportedFormat));
+        assert_eq!(check_for_drawing(b"junk", 100), Err(DrawFailure::Corrupt));
+        assert_eq!(check_for_drawing(b"", 100), Err(DrawFailure::Corrupt));
+        assert_eq!(check_for_drawing(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>", 100), Err(DrawFailure::UnsupportedFormat));
         assert_eq!(check_for_drawing(&png[..png.len() - 20], 100), Err(DrawFailure::Undecodable));
         // A side past the limit is refused, by the same function the exporters draw with.
         assert_eq!(check_for_drawing(&png, 3), Err(DrawFailure::Undecodable));
         assert!(decode_for_drawing(&png, crate::MAX_DECODED_BYTES, 100).is_ok());
         assert_eq!(DrawFailure::Undecodable.label(), "undecodable");
+        assert_eq!(DrawFailure::Corrupt.label(), "corrupt");
     }
 
     /// A PNG whose header declares `w` × `h` pixels, with no pixel data.

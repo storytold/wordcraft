@@ -65,7 +65,18 @@ fn report(d: &Document, pages: Option<std::ops::RangeInclusive<usize>>) -> Vec<(
 
 #[test]
 fn a_header_picture_of_corrupt_bytes_is_reported_with_its_part_and_story() {
-    let d = wordcraft_docx::read(&docx(b"corrupt bytes, not a picture", &png())).unwrap();
+    let bytes = b"corrupt bytes, not a picture";
+    let d = wordcraft_docx::read(&docx(bytes, &png())).unwrap();
+    assert_eq!(report(&d, None), [("word/media/image2.bin".into(), "word/header2.xml".into(), MissingPictureReason::Corrupt)]);
+    let l = wordcraft_layout::layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let (list, _, _) = undecodable_pictures(&d, &l, None, &DisplayOptions::default(), StrictOutput::Pdf);
+    assert_eq!(list[0].bytes, Some(bytes.len() as u64));
+}
+
+#[test]
+fn an_unsupported_picture_format_is_reported_as_unsupported_format() {
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+    let d = wordcraft_docx::read(&docx(svg, &png())).unwrap();
     assert_eq!(report(&d, None), [("word/media/image2.bin".into(), "word/header2.xml".into(), MissingPictureReason::UnsupportedFormat)]);
 }
 

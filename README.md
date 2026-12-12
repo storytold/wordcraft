@@ -198,7 +198,7 @@ story part it sits in such as `word/header2.xml`, and a reason code; `source_par
 `word/afchunk1.docx > word/header1.xml` for a picture inside an embedded DOCX chunk), `truncated`, the two totals
 `total_missing_glyphs` and `total_missing_pictures`, and `glyphs_truncated` and
 `pictures_truncated` for each list. The reason codes are `missing_part`, `external_target`,
-`link_only`, `undecodable` and `unsupported_format`; the stderr lines use plain words for them. When a list is cut, the stderr line gives the total
+`link_only`, `undecodable`, `unsupported_format` and `corrupt` (with `bytes` giving the part's byte length); the stderr lines use plain words for them. When a list is cut, the stderr line gives the total
 (`300 characters cannot be drawn (first 256 listed)`).
 Each list stops at 256 entries separately; `truncated` is true when either was cut, and the totals
 count every distinct character and picture found, those past the cap included. Only characters the output draws count (not hidden text, or deleted text

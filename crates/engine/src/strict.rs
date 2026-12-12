@@ -49,7 +49,13 @@ impl StrictReport {
             "schema": SCHEMA,
             "strict": if self.passed() { "passed" } else { "failed" },
             "missing_glyphs": self.glyphs.iter().map(|(c, n)| json!({"cp": code_point(*c), "count": n})).collect::<Vec<_>>(),
-            "missing_pictures": self.pictures.iter().map(|p| json!({"part": p.part, "source_part": p.story, "reason": p.reason.code()})).collect::<Vec<_>>(),
+            "missing_pictures": self.pictures.iter().map(|p| {
+                let mut obj = json!({"part": p.part, "source_part": p.story, "reason": p.reason.code()});
+                if let Some(bytes) = p.bytes {
+                    obj["bytes"] = json!(bytes);
+                }
+                obj
+            }).collect::<Vec<_>>(),
             "truncated": self.truncated(),
             "total_missing_glyphs": self.total_glyphs,
             "total_missing_pictures": self.total_pictures,
@@ -62,8 +68,17 @@ impl StrictReport {
     /// pictures; none when nothing is missing.
     fn parts(&self) -> Vec<String> {
         let glyphs: Vec<(String, u64)> = self.glyphs.iter().map(|(c, n)| (code_point(*c), *n)).collect();
-        let pictures: Vec<(String, String, String)> =
-            self.pictures.iter().map(|p| (p.part.clone(), story_label(&p.story).to_string(), p.reason.label().to_string())).collect();
+        let pictures: Vec<(String, String, String)> = self
+            .pictures
+            .iter()
+            .map(|p| {
+                let reason = match p.bytes {
+                    Some(n) if p.reason == wordcraft_doc::MissingPictureReason::Corrupt => format!("{} ({n} bytes)", p.reason.label()),
+                    _ => p.reason.label().to_string(),
+                };
+                (p.part.clone(), story_label(&p.story).to_string(), reason)
+            })
+            .collect();
         human_parts(&glyphs, &pictures, (self.glyphs_truncated, self.pictures_truncated), (self.total_glyphs as u64, self.total_pictures))
     }
 
@@ -116,7 +131,18 @@ pub fn lines_from_json(report: &Value) -> Vec<String> {
     let pictures: Vec<(String, String, String)> = report
         .get("missing_pictures")
         .and_then(Value::as_array)
-        .map(|a| a.iter().map(|p| (text(p, "part"), story_label(&text(p, "source_part")).to_string(), reason_label(&text(p, "reason")))).collect())
+        .map(|a| {
+            a.iter()
+                .map(|p| {
+                    let code = text(p, "reason");
+                    let reason = match (code.as_str(), p.get("bytes").and_then(Value::as_u64)) {
+                        ("corrupt", Some(n)) => format!("{} ({n} bytes)", reason_label(&code)),
+                        _ => reason_label(&code),
+                    };
+                    (text(p, "part"), story_label(&text(p, "source_part")).to_string(), reason)
+                })
+                .collect()
+        })
         .unwrap_or_default();
     let flag = |k: &str| report.get(k).and_then(Value::as_bool).unwrap_or(false);
     // A report without the per-list flags (the top-level one alone) marks both lists.
