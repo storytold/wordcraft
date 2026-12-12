@@ -2370,3 +2370,87 @@ fn the_wheel_in_the_font_size_box_steps_the_size_and_keeps_focus() {
     assert_ne!(size(&h), first, "a second notch steps again");
     assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard after the second notch");
 }
+
+/// Click `at` in `h` (using `test_harness::frame` so command state stays current) and assert that
+/// the click inserts a `kind` shape in one undo step and `edit.undo` restores the prior document.
+fn assert_shape_click_and_undo(h: &mut Harness, at: egui::Pos2, label: &str, kind: &str) {
+    let before = h.state().session.undo_depth();
+    let doc_before = serde_json::to_string(&h.state().session.doc).unwrap();
+    h.event(egui::Event::PointerMoved(at));
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    crate::test_harness::frame(h);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    crate::test_harness::frame(h);
+    assert_eq!(h.state().session.undo_depth(), before + 1, "clicking {label} inserts a shape");
+    let doc = serde_json::to_string(&h.state().session.doc).unwrap();
+    assert!(doc.contains(&format!(r#""{kind}""#)), "{label} tile inserts a {kind} shape");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.state().session.undo_depth(), before, "undo removes {label} shape");
+    assert_eq!(serde_json::to_string(&h.state().session.doc).unwrap(), doc_before, "undo restores document after {label}");
+}
+
+/// #4349: Insert › Shapes offers its basic shapes as a grid of tiles (5 columns, wrapping into rows),
+/// not a vertical list. Each tile has an accessible name, a readable bounding box, and clicking it
+/// inserts that shape into the document.
+#[test]
+fn the_shapes_menu_offers_its_basic_shapes_as_a_grid_of_tiles() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Lanterns")), crate::Services::default());
+    app.ui.language = "en".into();
+    app.run("ui.tab", json!({"tab": "Insert"})).unwrap();
+    let mut h = crate::test_harness::builder().with_max_steps(0).with_size(vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    crate::test_harness::cjk_stand_in(&h.ctx);
+    crate::test_harness::frames(&mut h, 1);
+
+    let shapes_btn = h.query_all(By::new().role(Role::Button).label("Shapes")).next().expect("a button named Shapes").rect().center();
+    h.event(egui::Event::PointerMoved(shapes_btn));
+    h.event(egui::Event::PointerButton { pos: shapes_btn, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    crate::test_harness::frame(&mut h);
+    h.event(egui::Event::PointerButton { pos: shapes_btn, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    crate::test_harness::frames(&mut h, 2);
+
+    let tiles = super::galleries::SHAPE_TILES;
+    let found: std::collections::HashMap<String, egui::Rect> =
+        h.query_all(By::new().role(Role::ListItem)).filter_map(|n| n.accesskit_node().label().map(|l| (l.to_owned(), n.rect()))).collect();
+    let rects: Vec<egui::Rect> = tiles.iter().map(|&(label, _, _)| *found.get(label).unwrap_or_else(|| panic!("shape tile {label}"))).collect();
+
+    // A grid, not a list: tiles sit side by side, wrapping into rows.
+    assert_eq!(rects[0].top(), rects[1].top(), "the first two shapes share a row");
+    assert!(rects[0].right() <= rects[1].left(), "side by side");
+    let rows = rects.iter().map(|r| r.top().round() as i32).collect::<std::collections::BTreeSet<_>>().len();
+    assert!(rows >= 2 && rows < tiles.len(), "{rows} rows for {} shapes", tiles.len());
+    assert!(rects.iter().all(|r| r.width() >= 24.0 && r.height() >= 24.0), "tiles are big enough to read and hit");
+
+    // Sample one tile through the real ribbon menu so this full UI-harness test stays under the
+    // 0.5 s CI limit; all nine `(label, kind)` pairs are covered in `the_shapes_menu_inserts_every_shape_kind`.
+    let &(label, kind, _) = &tiles[0];
+    assert_shape_click_and_undo(&mut h, rects[0].center(), label, kind);
+}
+
+/// #4349: every entry in `SHAPE_TILES` inserts its own shape kind and undoes cleanly.
+#[test]
+fn the_shapes_menu_inserts_every_shape_kind() {
+    use craft::ui::contract::ShowContainer as _;
+    use egui::accesskit::Role;
+
+    for &(label, kind, _) in &super::galleries::SHAPE_TILES {
+        let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Lanterns")), crate::Services::default());
+        let mut h = crate::test_harness::builder().with_max_steps(0).with_size(vec2(400.0, 300.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                craft::ui::menu::Menu::inline("Shapes").show(ui, |ui, cx| super::galleries::shapes(ui, cx, app));
+            },
+            app,
+        );
+        crate::test_harness::frames(&mut h, 2);
+        let at = h.query_all(By::new().role(Role::ListItem).label(label)).next().unwrap_or_else(|| panic!("shape tile {label}")).rect().center();
+        assert_shape_click_and_undo(&mut h, at, label, kind);
+    }
+}
