@@ -371,6 +371,10 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
     let default_id = "Normal".to_string();
     let linked_chars = if kind == StyleKind::Paragraph { linked_character_style_ids(s, id) } else { Vec::new() };
     let mut stories: Vec<StoryRef> = vec![StoryRef::Body];
+    // Keep discovery order in `stories` for Select All, but check membership in a set: a page can
+    // place thousands of notes, and rescanning the vector for every one of them is quadratic
+    // (#10123 review).
+    let mut seen: std::collections::HashSet<StoryRef> = [StoryRef::Body].into_iter().collect();
     if visible_only {
         // Select All moves the caret, so only stories layout actually places this revision may
         // be selected. A stored first-page header whose "Different First Page" is now off is
@@ -383,7 +387,7 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
             if story == wordcraft_layout::DECOR_STORY || !s.doc.parts.contains_key(&id) {
                 return;
             }
-            if !stories.contains(&story) {
+            if seen.insert(story) {
                 stories.push(story);
             }
         };
@@ -1327,6 +1331,29 @@ mod tests {
         let picked = s.run("styles.selectAll", &json!({"style": "Heading1"})).unwrap();
         assert_eq!(picked["count"], json!(1), "{picked}");
         assert_eq!(s.sel.focus.story, story, "a note-only style must select its placed footnote instance");
+    }
+
+    #[test]
+    fn select_all_visits_many_placed_note_stories_without_duplicates() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Body"));
+        let mut stories = Vec::new();
+        for i in 0..12 {
+            // Insert every marker in the body: `references.footnote` leaves the caret in the
+            // note, so without resetting it later markers would nest in the first note.
+            s.sel = Selection::caret(Pos::body(0, 0));
+            s.run("references.footnote", &json!({"text": format!("note {i}")})).unwrap();
+            stories.push(s.sel.focus.story);
+        }
+        let id = style_id(&s, "Heading1").unwrap();
+        for story in &stories {
+            s.doc.para_mut(*story, &Path::top(0)).unwrap().props.style = Some(id.clone());
+        }
+        s.touch();
+
+        // A set-backed membership check keeps this linear in the number of placed notes; the
+        // count also proves no story was skipped or visited twice (#10123 review).
+        let picked = s.run("styles.selectAll", &json!({"style": "Heading1"})).unwrap();
+        assert_eq!(picked["count"], json!(stories.len()), "{picked}");
     }
 
     #[test]
