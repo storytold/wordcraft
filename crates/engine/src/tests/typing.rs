@@ -2780,6 +2780,53 @@ fn overtype_replaces_the_characters_after_the_caret() {
     run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
     typ(&mut s, "Z");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "ZAXYde123\nXy", "insert mode again");
+
+    run(&mut s, "text.overtype", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "XY"}));
+    typ(&mut s, "Q");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "ZAQde123\nXy", "overtype still replaces an explicit selection");
+}
+
+#[test]
+fn overtype_keeps_combining_characters_whole_through_autocorrect_history() {
+    let original = "tehe\u{301}";
+    let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+    run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
+    run(&mut s, "tools.autocorrect", json!({"enabled": true, "replaceText": true, "capSentences": false}));
+    run(&mut s, "text.overtype", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+
+    for (command, params, expected, offset) in [
+        ("text.insert", json!({"text": " "}), "the ", 4),
+        ("edit.undo", json!({}), "teh ", 4),
+        ("edit.redo", json!({}), "the ", 4),
+        ("edit.undo", json!({}), "teh ", 4),
+        ("edit.undo", json!({}), original, 3),
+        ("edit.redo", json!({}), "teh ", 4),
+        ("edit.redo", json!({}), "the ", 4),
+    ] {
+        run(&mut s, command, params);
+        assert_eq!(s.doc.plain_text(StoryRef::Body), expected, "{command}");
+        assert_eq!(s.sel.anchor, Pos::body(0, offset), "{command}: anchor");
+        assert_eq!(s.sel.focus, Pos::body(0, offset), "{command}: focus");
+    }
+}
+
+#[test]
+fn overtype_counts_typed_clusters_and_stops_before_an_invisible_marker() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("abc"));
+    let at = Pos::body(0, 2);
+    let bookmark = wordcraft_doc::InlineObject::BookmarkStart { name: "anchor".into() };
+    s.doc.insert_object(&at, bookmark.clone(), &Default::default()).unwrap();
+    run(&mut s, "text.overtype", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+    run(&mut s, "text.insert", json!({"text": "e\u{301}", "raw": true}));
+    assert_eq!(s.doc.para_at(&at).unwrap().text, "e\u{301}b\u{fffc}c");
+
+    run(&mut s, "text.insert", json!({"text": "XY", "raw": true}));
+    let para = s.doc.para_at(&at).unwrap();
+    assert_eq!(para.text, "e\u{301}XY\u{fffc}c");
+    assert_eq!(para.objects_with_offsets().next(), Some((5, &bookmark)));
 }
 
 #[test]

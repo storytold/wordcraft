@@ -4,6 +4,7 @@ use super::{
     p, sel_result, split_para, type_text_effect,
 };
 use std::sync::Arc;
+use wordcraft_doc::cluster::{cluster_starts, next_cluster};
 
 /// Smart quotes and AutoFormat-as-you-type (lists from "* " / "1. ", dashes).
 fn autoformat(s: &mut Session, text: &str) -> Option<String> {
@@ -39,7 +40,7 @@ pub(crate) fn smart_quote(prev: Option<char>, c: char) -> Option<&'static str> {
 
 /// File › Options › Advanced before typed text goes in: with "Typing replaces selected text"
 /// off the text goes in front of the selection and leaves it; in overtype the text replaces as
-/// many characters after the caret as it has, up to the paragraph's end or an object (picture,
+/// many character clusters after the caret as it has, up to the paragraph's end or an object (picture,
 /// field), which stay.
 pub(super) fn typing_options(s: &mut Session, text: &str) {
     if !s.sel.is_collapsed() {
@@ -53,12 +54,20 @@ pub(super) fn typing_options(s: &mut Session, text: &str) {
         return;
     }
     let f = s.sel.focus.clone();
-    let Some(rest) = s.doc.para_at(&f).and_then(|p| p.text.get(f.off..)) else { return };
-    let n = text.chars().count();
-    let len: usize = rest.chars().take(n).take_while(|c| *c != OBJ).map(char::len_utf8).sum();
-    if len > 0 {
+    let Some(para) = s.doc.para_at(&f) else { return };
+    let count = if text.is_ascii() { text.len() } else { cluster_starts(text).len() };
+    let mut end = f.off;
+    for _ in 0..count {
+        let next = next_cluster(&para.text, end);
+        let Some(replaced) = para.text.get(end..next) else { break };
+        if replaced.is_empty() || replaced.contains(OBJ) {
+            break;
+        }
+        end = next;
+    }
+    if end > f.off {
         // The caret (focus) stays where typing happens; the characters after it are selected.
-        s.sel = Selection { anchor: Pos { off: f.off + len, ..f.clone() }, focus: f };
+        s.sel = Selection { anchor: Pos { off: end, ..f.clone() }, focus: f };
     }
 }
 
