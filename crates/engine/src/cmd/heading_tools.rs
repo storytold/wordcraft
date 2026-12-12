@@ -1263,11 +1263,37 @@ fn resolved_numbering_is_automatic(s: &Session, p: &wordcraft_doc::Paragraph) ->
 /// for a `%1`-only template — so `automatic_numbering` alone would wrongly spare the paragraph from
 /// cleanup and let it delete the paragraph's only (manual) number. Walk the body in document order
 /// with the same counter progression the layout uses, and record the paths whose rendered label is
-/// empty (#10126 current-head review). A label that renders a digit, a roman/letter marker, or a
-/// literal like `RESPONSE:` contains an alphanumeric character and is a real marker; a label made
-/// only of template punctuation and whitespace is not. For example `%1` with `upperRoman start: 0`
-/// renders `""` and `%1.` renders `"."` — neither supplies a number — while `start: 1` renders
-/// `I` / `I.` and does (#10126 current-head review, finding 4897904232).
+/// empty (#10126 current-head review). A generated marker can be a digit, a roman/letter, or a
+/// symbol such as Chicago's `*`; the check compares the rendered label with the template's literal
+/// text (the template with every `%N` removed): when they match, every placeholder rendered empty
+/// and the manual prefix is the paragraph's only number. A literal-only template (no `%N`, e.g.
+/// `RESPONSE:`) is left alone (#10126 current-head review, findings 4897904232 / 4897939126).
+/// Whether a numbering template contains a `%N` counter placeholder.
+fn has_placeholder(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    chars.iter().enumerate().any(|(i, c)| {
+        *c == '%' && chars.get(i + 1).is_some_and(|n| n.to_digit(10).is_some_and(|d| (1..=9).contains(&d)))
+    })
+}
+
+/// The literal part of a numbering template: the text with every `%N` placeholder removed. When
+/// a rendered label equals this, all its counters rendered empty (#10126 review, finding
+/// 4897939126).
+fn template_literal(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%' && chars.get(i + 1).is_some_and(|n| n.to_digit(10).is_some_and(|d| (1..=9).contains(&d))) {
+            i += 2;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn empty_rendered_number_paths(s: &Session) -> BTreeSet<Path> {
     let mut counters = Counters::default();
     let mut empty = BTreeSet::new();
@@ -1293,7 +1319,10 @@ fn empty_rendered_number_paths(s: &Session) -> BTreeSet<Path> {
         if def.format == NumFormat::Bullet {
             continue;
         }
-        if !label.chars().any(char::is_alphanumeric) {
+        // A label equals the template's literal text only when every `%N` placeholder rendered
+        // empty. That covers the Roman start-0 case (`%1` -> "", `%1.` -> ".") while keeping
+        // generated symbols like Chicago's `*` and literal templates like `RESPONSE:` out.
+        if has_placeholder(&def.text) && label == template_literal(&def.text) {
             empty.insert(path);
         }
     }
@@ -1622,6 +1651,20 @@ mod tests {
             assert_eq!(r["cleaned"], json!(1), "template {template:?}: {r}");
             assert_eq!(texts(&s), ["1.1 Zero", "One"], "template {template:?}: keep the prefix whose list renders no number");
         }
+    }
+
+    #[test]
+    fn cleanup_removes_a_prefix_when_the_list_generates_a_symbol() {
+        // A Chicago `%1` list starting at 1 renders `*` — a generated marker, not empty. The
+        // manual `1.1 ` is redundant and cleanup must remove it; the empty-number exemption is
+        // only for lists whose placeholders actually render nothing (#10126 review, finding
+        // 4897939126).
+        let mut s = session("1.1 Scope");
+        let num = s.run("list.define", &json!({"levels": [{"format": "chicago", "text": "%1", "start": 1}], "apply": false})).unwrap()["num"].as_u64().unwrap() as u32;
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+        let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
+        assert_eq!(r["cleaned"], json!(1), "the generated `*` makes the manual prefix redundant: {r}");
+        assert_eq!(texts(&s), ["Scope"], "the manual prefix is removed");
     }
 
     #[test]
