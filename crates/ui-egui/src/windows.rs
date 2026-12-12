@@ -284,6 +284,16 @@ impl WordApp {
         if key == self.windows.shown() { self.file_dialog.as_mut() } else { self.windows.get_mut(key)?.ui.as_mut()?.file_dialog.as_mut() }
     }
 
+    /// Restores a taken [`PageViewState`](craft::pages::ui::PageViewState) when `key` was parked
+    /// mid-pass (another window opened or took focus during page input). No-op if `key` closed.
+    pub(crate) fn restore_parked_page_view(&mut self, key: u64, view: craft::pages::ui::PageViewState) {
+        if key != self.windows.shown()
+            && let Some(ui) = self.windows.get_mut(key).and_then(|w| w.ui.as_mut())
+        {
+            ui.canvas.view = view;
+        }
+    }
+
     /// Put the drawn window's state away and draw window `key`, with its document active. False
     /// when there is no such window, or its document has closed ([`WordApp::prune_windows`]
     /// closes it then); the drawn window stays.
@@ -704,7 +714,9 @@ impl WordApp {
             return;
         }
         self.window_ui(ui);
-        arrange::forward_scroll(self, &ctx);
+        if self.windows.shown() == key {
+            arrange::forward_scroll(self, &ctx);
+        }
     }
 
     /// The close requests of the windows' close buttons from this frame: File › Close in that

@@ -759,20 +759,30 @@ fn overshoot(target: (f32, f32), view: (f32, f32)) -> f64 {
     }
 }
 
+/// Whether page input switched away from `doc` or left the page view (Read Mode, Markdown source, or Backstage).
+fn left_page(app: &WordApp, doc: u64) -> bool {
+    app.session.document_id() != doc || !app.has_document() || app.session.view.read_mode || app.session.md_source.is_some() || app.ui.backstage
+}
+
 /// Runs the one page tool of this pass: the ink or table pen while one is on, else the text tool.
-fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &PageBody<'_>, pass: &ToolPass) -> ToolHostResponse {
+/// Returns `None` when page input closed or switched the window or document, or left the page view.
+fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &PageBody<'_>, pass: &ToolPass) -> Option<ToolHostResponse> {
+    let window = app.windows.shown();
+    let doc = app.session.document_id();
     // Page keys reach the page in every tool mode, once per pass, before the host runs.
-    // PLAN: assumed `keys::page_input(app: &mut WordApp, input: &[EditorInput], pass: &ToolPass, ctx: &egui::Context)` (canvas-w10).
-    crate::keys::page_input(app, &pass.editor_input, pass, ui.ctx());
+    crate::keys::page_input(app, pass, ui.ctx());
+    if app.windows.shown() != window || left_page(app, doc) {
+        return None;
+    }
     let host = ToolHost::new().enabled(!app.modal_open());
     if let Some(mut tool) = crate::ink::active_tool(app, body) {
-        return host.run(ui, pass, &mut tool);
+        return Some(host.run(ui, pass, &mut tool));
     }
     if let Some(mut tool) = crate::table_pen::active_tool(app, body) {
-        return host.run(ui, pass, &mut tool);
+        return Some(host.run(ui, pass, &mut tool));
     }
     let mut tool = input::PageTextTool::new(app, layout.clone(), body, Env::of(ui).view().shell());
-    host.run(ui, pass, &mut tool)
+    Some(host.run(ui, pass, &mut tool))
 }
 
 /// The paper under each page, as the page raster draws it without a page color.
@@ -839,6 +849,8 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
 
 /// The page view and everything shown over it.
 fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rect) {
+    let window = app.windows.shown();
+    let doc = app.session.document_id();
     // The document's layout the pages are drawn from: the pass's keys and press run inside the page view, after the
     // pages took it.
     let laid_before = app.session.layout();
@@ -932,8 +944,10 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             crate::ink::show(app, ui, layout, body);
             crate::dialogs_smart_art::frame_button(app, ui, body.pages, layout);
             if let Some(pass) = body.pass {
+                let Some(response) = run_page_tool(app, ui, layout, body, pass) else {
+                    return;
+                };
                 ran = true;
-                let response = run_page_tool(app, ui, layout, body, pass);
                 // A right click the page tool left asks for the menu: what it clicked becomes the selection first, so
                 // the menu acts on it (the page tool takes the primary button only).
                 if let Some(request) = response.context.filter(|r| !matches!(r.source, ContextSource::Key)) {
@@ -977,6 +991,19 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                 crate::mini_toolbar::show(app, ui, body);
             }
         });
+    if app.windows.shown() != window {
+        app.restore_parked_page_view(window, state);
+        ui.ctx().request_repaint();
+        return;
+    }
+    if left_page(app, doc) {
+        if app.session.document_id() == doc {
+            app.canvas.cancel_text_drag();
+            app.canvas.view = state;
+        }
+        ui.ctx().request_discard("active document or view changed during page input");
+        return;
+    }
     let caret = caret_after.or(caret);
     app.canvas.page_keys = source.into_keys();
     let side = out.spacing.side as f32;

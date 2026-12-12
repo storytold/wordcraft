@@ -4109,3 +4109,62 @@ fn text_cursor_by_shell_uses_painted_ibeam_only_on_native_windows() {
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Linux).runtime(Runtime::Native)), Cursor::System(BehaviorCursorIcon::Text));
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Web)), Cursor::System(BehaviorCursorIcon::Text));
 }
+
+#[test]
+fn mod_p_opening_backstage_stops_same_frame_format_painter_release() {
+    use egui::{Event, Key, Modifiers, PointerButton};
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Bold source then target words"})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    a.run("select.text", json!({"text": "Bold"})).unwrap();
+    a.run("format.bold", json!({})).unwrap();
+    a.run("edit.formatPainter", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    assert!(h.state().session.painter.is_some(), "format painter is armed");
+
+    let start_off = "Bold source then ".len();
+    let end_off = start_off + "target".len();
+    let layout = h.state_mut().session.layout();
+    let c_start = layout.caret(&Pos::body(0, start_off)).expect("start caret");
+    let c_end = layout.caret(&Pos::body(0, end_off)).expect("end caret");
+    let start = page_to_screen(h.state_mut(), c_start.page, c_start.x, c_start.top + c_start.height / 2.0).expect("start on screen");
+    let end = page_to_screen(h.state_mut(), c_end.page, c_end.x, c_end.top + c_end.height / 2.0).expect("end on screen");
+
+    h.event(Event::PointerMoved(start));
+    h.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.app_frame();
+    h.event(Event::PointerMoved(end));
+    h.app_frame();
+    assert!(h.state().canvas.dragging, "drag-select is active before release");
+    assert_eq!(h.state().session.selected_text(), "target", "drag-select selected target text");
+
+    let mac = cfg!(target_os = "macos");
+    let chord = Modifiers { ctrl: !mac, mac_cmd: mac, command: true, ..Default::default() };
+    h.input_mut().events.extend([
+        Event::ModifiersChanged(chord),
+        Event::Key { key: Key::P, physical_key: Some(Key::P), pressed: true, repeat: false, modifiers: chord },
+        Event::Key { key: Key::P, physical_key: Some(Key::P), pressed: false, repeat: false, modifiers: Modifiers::NONE },
+        Event::ModifiersChanged(Modifiers::NONE),
+        Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+    ]);
+    h.app_frame();
+
+    assert!(h.state().ui.backstage, "Mod+P opened Backstage");
+    assert_eq!(h.state().ui.backstage_page, "print");
+    assert!(!h.state().canvas.dragging, "leaving the page ends the active drag");
+    let s = &h.state().session;
+    let para = s.doc.para_at(&Pos::body(0, 0)).expect("paragraph");
+    assert_ne!(para.props_of_char(start_off + 1).bold, Some(true), "release in the same pass as Mod+P must not paint the document");
+    assert!(s.painter.is_some(), "format painter must remain unused");
+}
