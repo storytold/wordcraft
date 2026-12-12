@@ -9,6 +9,7 @@ on:
       - 'craft-i18n.rev'
       - 'apps/wordcraft/**'
       - 'apps/wordcraft-web/**'
+      - 'crates/engine/src/file_access.rs'
       - 'crates/ui-egui/**'
       - '.github/workflows/printing.yml'
   push:
@@ -18,6 +19,7 @@ on:
       - 'craft-i18n.rev'
       - 'apps/wordcraft/**'
       - 'apps/wordcraft-web/**'
+      - 'crates/engine/src/file_access.rs'
       - 'crates/ui-egui/**'
       - '.github/workflows/printing.yml'
   workflow_dispatch:
@@ -58,4 +60,8 @@ jobs:
         if [ "$RUNNER_OS" = macOS ]; then
           cargo check -p wordcraft-web --target wasm32-unknown-unknown --locked
         fi
-      command: cargo test -p wordcraft -p wordcraft-ui-egui --locked
+      command: |
+        cargo test -p wordcraft -p wordcraft-ui-egui --locked
+        if [ "$RUNNER_OS" = Windows ]; then
+          cargo test -p wordcraft-engine --lib --locked -- file_access::tests
+        fi
