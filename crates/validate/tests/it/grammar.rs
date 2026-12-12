@@ -227,6 +227,46 @@ fn grammar_required_child_nullable_choices_group_branches_veto_and_any() {
 }
 
 #[test]
+fn grammar_process_content_wrapper_unwraps_for_required_child() {
+    let mc_doc = |f_attrs: &str, inner: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:m="{M_NS}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="urn:other"><w:body><w:p><m:oMath><m:f {f_attrs}>{inner}</m:f></m:oMath></w:p></w:body></w:document>"#
+            ),
+        );
+        d
+    };
+    let num = "<m:num><m:r><m:t>1</m:t></m:r></m:num>";
+    let den = "<m:den><m:r><m:t>2</m:t></m:r></m:den>";
+
+    // (a) ECMA-376 Part 3 sections 9.2/9.4: a consumer that does not
+    // understand x unwraps x:wrap (named by the inherited
+    // mc:ProcessContent, its namespace named by mc:Ignorable), so m:num
+    // is effectively a child of m:f and no required child is missing.
+    let report = validate(&mc_doc(r#"mc:Ignorable="x" mc:ProcessContent="x:wrap""#, &format!("<x:wrap>{num}</x:wrap>{den}")));
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{:?}", report.findings);
+    assert!(grammar_findings(&report).is_empty(), "{:?}", report.findings);
+
+    // (b) A genuinely missing numerator (no wrapper) still warns.
+    let report = validate(&mc_doc("", den));
+    assert_eq!(report.verdict, Verdict::Pass);
+    let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].message.contains("m:num"), "{:?}", hits[0]);
+
+    // (c) A wrapper without mc:ProcessContent behaves as before: its
+    // content is not unwrapped, so the numerator is still missing.
+    let report = validate(&mc_doc(r#"mc:Ignorable="x""#, &format!("<x:wrap>{num}</x:wrap>{den}")));
+    assert_eq!(report.verdict, Verdict::Pass);
+    let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].message.contains("m:num"), "{:?}", hits[0]);
+}
+
+#[test]
 fn grammar_child_not_allowed_fires_as_warning_with_bare_groups_veto_fallback_and_ordinals() {
     // Disallowed w:sectPr inside w:hdr (bare-group type CT_HdrFtr), allowed in w:body.
     let mut d = Doc::minimal();

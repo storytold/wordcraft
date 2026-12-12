@@ -11,7 +11,7 @@ use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, NamespaceResolver, QName, ResolveResult};
 
-use crate::grammar::{DtdTaint, ElementEvent, GrammarAttrValue, GrammarScope, GrammarWalk};
+use crate::grammar::{DtdTaint, ElementEvent, GrammarAttrValue, GrammarScope, GrammarWalk, McCompat};
 use crate::observed::{CompleteSet, Completeness, Observed};
 use crate::{Acc, NS_A, NS_DS, NS_M, NS_MC, NS_R, NS_W, NS_W14, NS_W15, NS_W16CID, NS_WP};
 
@@ -1087,7 +1087,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarScope, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*10,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*14,field.ignorable_ns*2,field.frames*10,field.process*2,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1206,6 +1206,22 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     was_suppressed || grammar.is_attlist_tainted(),
                     (&state.declared, &[], complete_entities.as_ref().map(|_| &entity_decls)),
                 );
+                let mc_ignorable = mc_attr(
+                    &attrs,
+                    reader.resolver(),
+                    b"Ignorable",
+                    was_suppressed || grammar.is_attlist_tainted(),
+                    (&state.declared, &[], complete_entities.as_ref().map(|_| &entity_decls)),
+                );
+                let mc_process = mc_attr(
+                    &attrs,
+                    reader.resolver(),
+                    b"ProcessContent",
+                    was_suppressed || grammar.is_attlist_tainted(),
+                    (&state.declared, &[], complete_entities.as_ref().map(|_| &entity_decls)),
+                );
+                let mc_data = build_mc_data(&mc_ignorable, &mc_process, reader.resolver());
+                let mc = McCompat { ignorable_ns: &mc_data.ignorable_ns, process: &mc_data.process, unresolved: mc_data.unresolved };
                 let ev = ElementEvent {
                     ns: id.ns,
                     local: &id.local,
@@ -1214,6 +1230,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     ns_unknown: id.unknown.is_some(),
                     suppressed: was_suppressed,
                     numfmt_val: &numfmt_val,
+                    mc: &mc,
                 };
                 grammar.open(&ev, part, acc);
                 let frame = Frame {
@@ -1274,6 +1291,22 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     was_suppressed || grammar.is_attlist_tainted(),
                     (&state.declared, &decls, complete_entities.as_ref().map(|_| &entity_decls)),
                 );
+                let mc_ignorable = mc_attr(
+                    &attrs,
+                    reader.resolver(),
+                    b"Ignorable",
+                    was_suppressed || grammar.is_attlist_tainted(),
+                    (&state.declared, &decls, complete_entities.as_ref().map(|_| &entity_decls)),
+                );
+                let mc_process = mc_attr(
+                    &attrs,
+                    reader.resolver(),
+                    b"ProcessContent",
+                    was_suppressed || grammar.is_attlist_tainted(),
+                    (&state.declared, &decls, complete_entities.as_ref().map(|_| &entity_decls)),
+                );
+                let mc_data = build_mc_data(&mc_ignorable, &mc_process, reader.resolver());
+                let mc = McCompat { ignorable_ns: &mc_data.ignorable_ns, process: &mc_data.process, unresolved: mc_data.unresolved };
                 let ev = ElementEvent {
                     ns: id.ns,
                     local: &id.local,
@@ -1282,6 +1315,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     ns_unknown: id.unknown.is_some(),
                     suppressed: was_suppressed,
                     numfmt_val: &numfmt_val,
+                    mc: &mc,
                 };
                 grammar.empty(&ev, part, acc);
                 if is_alt {
@@ -1418,6 +1452,90 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
 /// Extract `w:numFmt/@w:val` for `GRAMMAR-NUMFMT-VALUE` when scanning an unsuppressed WML part,
 /// preserving the distinction between missing, delivered, value-unreadable, and identity-unresolved
 /// attribute states.
+/// Read one markup-compatibility attribute (`mc:Ignorable` or
+/// `mc:ProcessContent`) for grammar evaluation, with the same delivery
+/// distinctions as [`attr_ns_grammar`].
+fn mc_attr(
+    attrs: &[Attribute],
+    res: &NamespaceResolver,
+    name: &[u8],
+    suppressed: bool,
+    context: (&[Vec<String>], &[String], Option<&BTreeMap<String, String>>),
+) -> GrammarAttrValue {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeMap*1,type.Vec*1";
+        scope: "one mc:Ignorable or mc:ProcessContent attribute value and the declarations of a resolved internal subset";
+        loss: "delivered value longer than 8192 UTF-8 bytes, unresolvable DOCTYPE subset, or nested/markup entity reference (ValueUnreadable); unresolved attribute namespace prefix on matching local name (IdentityUnresolved)";
+        fallback: "returns Missing in suppressed or ATTLIST-tainted content; distinguishes Missing, Present, ValueUnreadable, and IdentityUnresolved otherwise";
+        package_loss: "independent";
+    }
+
+    if suppressed { GrammarAttrValue::Missing } else { attr_ns_grammar(attrs, res, NS_MC, name, context) }
+}
+
+/// Markup-compatibility state for one element event, resolved to
+/// namespace URIs: the `mc:Ignorable` namespace URIs and the
+/// `mc:ProcessContent` `(namespace URI, local name)` pairs.
+struct McData {
+    ignorable_ns: Vec<String>,
+    process: Vec<(String, String)>,
+    unresolved: bool,
+}
+
+/// Resolve the delivered `mc:Ignorable` / `mc:ProcessContent` values of
+/// one element against the in-scope namespace bindings. A token whose
+/// prefix cannot be resolved, or a value that could not be delivered,
+/// marks the state unresolved instead of guessing an effective parent.
+fn build_mc_data(ignorable: &GrammarAttrValue, process: &GrammarAttrValue, res: &NamespaceResolver) -> McData {
+    observation_contract! {
+        rules: "-";
+        collections: "field.ignorable_ns*2,field.process*2,type.Vec*2";
+        scope: "one element's mc:Ignorable and mc:ProcessContent tokens resolved against the in-scope namespace bindings";
+        loss: "a token whose prefix is unknown or undeclared, or an attribute value that could not be delivered";
+        fallback: "unresolvable tokens and undeliverable values set unresolved so the grammar walk withholds absence claims instead of resolving an effective parent";
+        package_loss: "independent";
+    }
+
+    let mut data = McData { ignorable_ns: Vec::new(), process: Vec::new(), unresolved: false };
+    match ignorable {
+        GrammarAttrValue::Present(value) => {
+            for token in value.split_whitespace() {
+                let synthetic = format!("{token}:x");
+                match crate::xml::resolve_element(res, QName(synthetic.as_bytes())).0 {
+                    ResolveResult::Bound(Namespace(ns)) => {
+                        let uri = lossy(ns);
+                        if !data.ignorable_ns.contains(&uri) {
+                            data.ignorable_ns.push(uri);
+                        }
+                    }
+                    _ => data.unresolved = true,
+                }
+            }
+        }
+        GrammarAttrValue::ValueUnreadable | GrammarAttrValue::IdentityUnresolved => data.unresolved = true,
+        GrammarAttrValue::Missing => {}
+    }
+    match process {
+        GrammarAttrValue::Present(value) => {
+            for token in value.split_whitespace() {
+                match crate::xml::resolve_element(res, QName(token.as_bytes())) {
+                    (ResolveResult::Bound(Namespace(ns)), local) => {
+                        let pair = (lossy(ns), lossy(local.as_ref()));
+                        if !data.process.contains(&pair) {
+                            data.process.push(pair);
+                        }
+                    }
+                    _ => data.unresolved = true,
+                }
+            }
+        }
+        GrammarAttrValue::ValueUnreadable | GrammarAttrValue::IdentityUnresolved => data.unresolved = true,
+        GrammarAttrValue::Missing => {}
+    }
+    data
+}
+
 fn numfmt_attr(
     id: &ElemId,
     attrs: &[Attribute],
