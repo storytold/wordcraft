@@ -865,6 +865,13 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
             }
             let outputs: Vec<String> = script.iter().flat_map(|c| c.save.iter().cloned()).chain(cli_outputs).collect();
             // Check every output can be made before writing any, so a bad one leaves no half-done job.
+            if let Some(n) = page.filter(|_| outputs.iter().any(|o| o.to_ascii_lowercase().ends_with(".png"))) {
+                // The layout file.exportPng draws its page from.
+                let markup = wordcraft_engine::cmd::file::export_options(&s, &json!({})).markup;
+                if s.export_layout_with(markup).pages.get(wordcraft_engine::p::page_index(n)).is_none() {
+                    return Err(format!("no page {n}").into());
+                }
+            }
             for out in &outputs {
                 let parent = Path::new(out).parent().filter(|p| !p.as_os_str().is_empty());
                 if let Some(p) = parent.filter(|p| !p.is_dir()) {

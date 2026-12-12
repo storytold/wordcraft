@@ -683,6 +683,21 @@ fn script_with_a_bad_output_writes_no_output() {
 }
 
 #[test]
+fn a_png_page_past_the_end_writes_no_output() {
+    // #8497: a .docx listed before a .png is not written when --page names no page.
+    let dir = script_dir("page-past-end");
+    let (docx, png) = (dir.join("o.docx"), dir.join("o.png"));
+    let (docx_path, png_path) = (docx.to_string_lossy(), png.to_string_lossy());
+    let e = run(&args(&["run", "--template", "blank", "--save", &docx_path, "--save", &png_path, "--page", "99"])).unwrap_err().to_string();
+    assert!(e.contains("no page 99"), "{e}");
+    assert!(!docx.exists() && !png.exists());
+    let script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["a.docx","a.png"]}"#);
+    let e = run(&args(&["run", "--script", &script, "--page", "99"])).unwrap_err().to_string();
+    assert!(e.contains("no page 99"), "{e}");
+    assert!(!dir.join("a.docx").exists() && !dir.join("a.png").exists());
+}
+
+#[test]
 fn script_with_a_folder_as_output_writes_no_output() {
     let dir = script_dir("folderout");
     std::fs::create_dir(dir.join("b.pdf")).unwrap();
