@@ -3737,3 +3737,50 @@ fn cr8303_fix2_entry_point_profile_ignores_dtd_defaulted_external_links() {
         "document checks must run when no internal entry point is Strict: {lone:?}"
     );
 }
+
+/// Shared three-mode `.rels` builder for the fix-round-2 enumeration tests: `rel_template`
+/// carries a `{mode}` placeholder where the TargetMode attribute goes. The defaulted mode
+/// wraps the part in the recognized ATTLIST External default instead.
+fn fix2_modes(rel_template: &str) -> [(&'static str, Vec<u8>); 3] {
+    let with_mode = |mode: &str| rel_template.replace("{mode}", mode);
+    [
+        ("explicit-internal", common::rels_xml(&with_mode(r#" TargetMode="Internal""#))),
+        ("explicit-external", common::rels_xml(&with_mode(r#" TargetMode="External""#))),
+        (
+            "dtd-defaulted-external",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}</Relationships>"#,
+                with_mode("")
+            )
+            .into_bytes(),
+        ),
+    ]
+}
+
+fn fix2_cases(rel_template: &str, expects: [bool; 3]) -> [(&'static str, Vec<u8>, bool); 3] {
+    let mut iter = fix2_modes(rel_template).into_iter().zip(expects).map(|((label, rels), expect)| (label, rels, expect));
+    [iter.next().unwrap(), iter.next().unwrap(), iter.next().unwrap()]
+}
+
+fn fix2_has_rule(report: &wordcraft_validate::Report, rule: &str) -> bool {
+    report.findings.iter().any(|f| f.rule == rule)
+}
+
+/// Enumeration fix (check_rels): REL-DANGLING judged the local target of a DTD-defaulted
+/// External relationship, manufacturing a dangling finding for a link Word treats as external.
+/// Explicit External was already skipped (no local target); the defaulted mode must match.
+#[test]
+fn cr8303_fix2_rel_dangling_skips_dtd_defaulted_external_links() {
+    let ct = common::content_types_xml(&[], &[]);
+    let template = format!(r#"<Relationship Id="c" Type="{R_NS}/customXml" Target="missing.xml"{{mode}}/>"#);
+    for (label, doc_rels, expect) in fix2_cases(&template, [true, false, false]) {
+        let report = validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels),
+        ]));
+        assert_eq!(fix2_has_rule(&report, "REL-DANGLING"), expect, "{label}: {report:?}");
+    }
+}
+
