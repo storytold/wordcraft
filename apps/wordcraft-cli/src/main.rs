@@ -17,10 +17,11 @@ const USAGE: &str = "\
 wordcraft-cli — WordCraft from the command line
 
 USAGE:
-  wordcraft-cli convert <in> <out> [--markup] [--update-fields] [--strict] [--format wordml2003|flatopc]
+  wordcraft-cli convert <in> <out> [--markup] [--update-fields] [--strict] [--confirm-damaged] [--format wordml2003|flatopc]
                                               convert between formats (docx, doc [read], pdf, odt, rtf, html, md, tex, txt, json, png,
                                               xml); --update-fields refreshes unlocked fields before saving
                                               (if protection blocks updates, they are skipped with a warning);
+                                              --confirm-damaged permits replacing a damaged source file;
                                               an .xml file is a Word XML Document (Flat OPC), or with
                                               --format wordml2003 a Word 2003 XML Document;
                                               --markup (Print Markup): comments beside each page and
@@ -122,8 +123,14 @@ fn open(path: &Path, password: Option<&str>) -> Result<Session, Failure> {
     // paper, as in the app: A4 in Italy, Letter in the US (#1381).
     let region = system_region();
     let (doc, encrypted) = wordcraft_engine::io::open_path_in(path, password, &region).map_err(engine_error)?;
+    if !doc.skipped_parts.is_empty() {
+        eprintln!("{}", wordcraft_engine::cmd::file::skipped_parts_warning(&doc.skipped_parts));
+    }
     let mut s = session(doc);
     s.path = Some(path.into());
+    if !s.doc.skipped_parts.is_empty() {
+        s.damaged_source = Some((path.into(), s.doc.skipped_parts.clone()));
+    }
     if encrypted {
         s.password = password.map(wordcraft_engine::io::Password::new);
     }
@@ -367,6 +374,7 @@ const CONVERT_OPTIONS: &[OptionSpec] = &[
     OptionSpec { name: "--format", takes_value: true },
     OptionSpec { name: "--update-fields", takes_value: false },
     OptionSpec { name: "--strict", takes_value: false },
+    OptionSpec { name: "--confirm-damaged", takes_value: false },
     OptionSpec { name: "--password", takes_value: true },
     OptionSpec { name: "--password-file", takes_value: true },
 ];
@@ -650,6 +658,7 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
     let (i, o) = (paths.first().ok_or_else(missing_argument)?.to_string(), paths.get(1).ok_or_else(missing_argument)?.to_string());
     let markup = rest.iter().any(|a| a == "--markup");
     let strict = rest.iter().any(|a| a == "--strict");
+    let confirm_damaged = rest.iter().any(|a| a == "--confirm-damaged");
     // Before the input is opened: a wrong output type is a usage error, not a file error.
     let lower_output = o.to_ascii_lowercase();
     let to_png = lower_output.ends_with(".png");
@@ -659,6 +668,7 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
     }
     let password = password_from(rest)?;
     let mut s = open(&i, password.as_deref())?;
+    check_damaged_source_overwrite(&s, Path::new(&o), confirm_damaged)?;
     if rest.iter().any(|a| a == "--update-fields") {
         update_fields(&mut s)?;
     }
@@ -666,6 +676,9 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
         s.run("file.exportPng", &json!({"path": o, "page": 1, "markup": markup, "strict": strict}))
     } else {
         let mut params = json!({"path": o, "markup": markup, "strict": strict});
+        if confirm_damaged {
+            params["confirmDamaged"] = json!(true);
+        }
         if let Some(f) = format {
             params["format"] = json!(f);
         }
@@ -681,6 +694,7 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
         s.run("file.save", &params)
     };
     let saved = r.map_err(|e| if strict { refusal(&mut s, e, markup, to_png.then_some(1)) } else { engine_error(e) })?;
+    ensure_save_completed(&saved, &o)?;
     if to_png {
         for (word, used) in wordcraft_engine::cmd::font::first_page_metric_font_notices(&s, markup) {
             report_missing_metric_font(word, &used);
@@ -711,6 +725,13 @@ fn run_source_paths(rest: &[String], script: Option<&script::Script>) -> (Option
         from_template = script.and_then(|loaded| loaded.template.clone());
     }
     (from_file, from_template)
+}
+
+fn check_damaged_source_overwrite(session: &Session, output: &Path, confirmed: bool) -> Result<(), Failure> {
+    if !confirmed && !session.doc.skipped_parts.is_empty() && session.path.as_deref().is_some_and(|source| same_file_path(source, output)) {
+        return Err("convert: refusing to replace the damaged source; review the omitted parts and pass --confirm-damaged to continue".into());
+    }
+    Ok(())
 }
 
 fn report_pdf_metric_font_notices(saved: &Value) {
@@ -844,6 +865,7 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
             let print = rest.iter().any(|a| a == "--print");
             for (n, (id, params)) in script.iter().flat_map(|c| c.commands.iter()).enumerate() {
                 let r = s.run(id, params).map_err(|e| engine_error(format!("command {} ({id}): {e}", n + 1)))?;
+                ensure_command_save_completed(id, &r, params, &s)?;
                 report_run_result(id, &r, print)?;
             }
             let mut i = 0;
@@ -857,6 +879,7 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                         None => (spec.clone(), json!({})),
                     };
                     let r = s.run(&id, &params).map_err(|e| engine_error(format!("{id}: {e}")))?;
+                    ensure_command_save_completed(&id, &r, &params, &s)?;
                     report_run_result(&id, &r, print)?;
                     i += 2;
                 } else {
@@ -890,7 +913,8 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                 } else {
                     s.run("file.save", &json!({"path": out, "copy": plain_copy(&out)}))
                 };
-                r.map_err(engine_error)?;
+                let result = r.map_err(engine_error)?;
+                ensure_save_completed(&result, &out)?;
                 // A reader that hung up only loses the confirmation; the remaining saves still run.
                 match write_stdout(|w| writeln!(w, "wrote {}", escape_output_path(&out))) {
                     Ok(()) | Err(Failure::StdoutClosed) => {}
@@ -941,7 +965,8 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                     }
                     None => (spec.clone(), json!({})),
                 };
-                s.run(&id, &params).map_err(|e| engine_error(format!("{id}: {e}")))?;
+                let result = s.run(&id, &params).map_err(|e| engine_error(format!("{id}: {e}")))?;
+                ensure_command_save_completed(&id, &result, &params, &s)?;
             }
             let mut opts = wordcraft_zotero::client::Options::default();
             if let Some(p) = arg_value(&rest, "--port") {
@@ -964,7 +989,8 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
             }
             eprintln!("{} calls, {}", out.calls, if out.completed { "completed" } else { "ended without completing (cancelled?)" });
             if let Some(o) = arg_value(&rest, "--save") {
-                s.run("file.save", &json!({"path": o, "copy": plain_copy(&o)})).map_err(engine_error)?;
+                let result = s.run("file.save", &json!({"path": o, "copy": plain_copy(&o)})).map_err(engine_error)?;
+                ensure_save_completed(&result, &o)?;
                 write_stdout(|w| writeln!(w, "wrote {}", escape_output_path(&o)))?;
             }
             Ok(())
@@ -973,6 +999,34 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
         "" | "help" | "--help" | "-h" => write_stdout(|o| write!(o, "{USAGE}")),
         other => Err(format!("unknown command `{other}`\n\n{USAGE}").into()),
     }
+}
+
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b)
+}
+
+/// A refused damaged-DOCX overwrite is a successful command response, but not a completed write.
+fn ensure_save_completed(result: &Value, path: &str) -> Result<(), Failure> {
+    if result.get("saved").and_then(Value::as_bool) == Some(false)
+        && result.get("confirmationRequired").and_then(Value::as_str) == Some("damagedDocx")
+    {
+        return Err(format!("refusing to replace damaged source {path}; review skipped parts and confirm the save explicitly").into());
+    }
+    Ok(())
+}
+
+/// Treat a refused save command as a failed CLI operation, even inside a script or `--cmd` list.
+fn ensure_command_save_completed(id: &str, result: &Value, params: &Value, session: &Session) -> Result<(), Failure> {
+    if !matches!(id, "file.save" | "file.saveAs") {
+        return Ok(());
+    }
+    let path = params
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| session.path.as_ref().map(|path| path.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "current document".into());
+    ensure_save_completed(result, &path)
 }
 
 /// `wordcraft-cli mcp`: serves MCP on stdin and stdout, headless or through the open window.

@@ -16,6 +16,7 @@ impl Session {
         self.note_body_replaced();
         self.bib_style = doc_bib_style(&doc);
         self.doc = doc;
+        self.damaged_source = None;
         self.doc.ensure_nonempty();
         self.password = None;
         self.file_name = None;
@@ -79,6 +80,8 @@ impl Session {
             pending_at,
             last_highlight: _,
             path: _,
+            // Like the source path: recovery metadata, not part of an edit snapshot.
+            damaged_source: _,
             // How the file looked when read or saved: like the file path, not an edit.
             disk_stamp: _,
             file_name: _,

@@ -29,6 +29,12 @@ Recovery discovery no longer interrupts an explicitly created or opened document
 
 Group connectors (gap 10): re-routing preserves displayed rotated and flipped free endpoints after unit, uniform or nonuniform group scaling, including ends whose target shape or site cannot be resolved. Glued endpoints still use their existing connection-site path. Degenerate display scales that cannot be inverted, or fallback spans exceeding the renderer's 4000 pt child-size cap, leave connectors needing fallback endpoints unchanged; fully resolved connectors still reroute. Invalid child extents retain the renderer's unit-scale fallback. Model and engine regressions cover this geometry and guard against nonfinite coordinate writes and repeated shrinkage at the display cap; routing around shapes remains missing, with no new native Word comparison.
 
+Damaged DOCX entries are skipped with their names exposed by `file.open`; the status names the
+omitted parts, and overwriting the same source requires confirmation. The CLI reports skipped
+parts and refuses unconfirmed overwrites through `--save`, `--cmd` and scripts; `convert` requires
+`--confirm-damaged` to replace the source. This closes the data-loss path in #3724; malformed
+required XML and fidelity across real-world DOCX files remain separate gaps.
+
 > **Comment command update:** 2026-10-14 · malformed explicit IDs rejected; synthetic refusal, undo/redo and DOCX save/reopen checks (#1690 finding 3). Readiness estimates unchanged.
 
 Table Sort rejects invalid explicit column selectors instead of silently sorting another column (#5531). This command-boundary correction leaves the ranked gaps and readiness estimates unchanged.
