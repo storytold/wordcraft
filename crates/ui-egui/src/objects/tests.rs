@@ -526,6 +526,26 @@ fn vertical_bars(shape: &egui::Shape) -> Vec<(egui::Pos2, egui::Pos2, f32)> {
     }
 }
 
+/// All `Shape::Mesh` leaves in `shapes`, recursing into `Shape::Vec` (e.g. `PaintSlot` groups).
+fn meshes_in(shapes: &[egui::epaint::ClippedShape]) -> Vec<&egui::epaint::Mesh> {
+    fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::Mesh>) {
+        match shape {
+            egui::Shape::Mesh(m) => out.push(m),
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    walk(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for s in shapes {
+        walk(&s.shape, &mut out);
+    }
+    out
+}
+
 /// A floating line `w` wide and `h` tall (0: level, as Word files often store a rule).
 fn floating_line(w: f32, h: f32, flip_v: bool) -> InlineObject {
     InlineObject::Shape {
@@ -1430,10 +1450,8 @@ fn rotation_drag_turns_picture_pixels_live_and_commits_once_or_cancels() {
         // counts: it is the one mesh painted faded (PREVIEW_SHARE), while page pictures are opaque and may be
         // uploaded between the two moves.
         let textures = |h: &H| {
-            h.output()
-                .shapes
-                .iter()
-                .filter_map(|s| if let egui::Shape::Mesh(m) = &s.shape { Some(m) } else { None })
+            meshes_in(&h.output().shapes)
+                .into_iter()
                 .filter(|m| m.texture_id != egui::TextureId::default() && m.vertices.first().is_some_and(|v| v.color.a() < 255))
                 .map(|m| m.texture_id)
                 .collect::<Vec<_>>()
@@ -1490,7 +1508,7 @@ fn rotation_drag_keeps_text_boxes_outline_only_until_their_text_can_rotate() {
     let (start, end) = (center - egui::vec2(0.0, radius), center + egui::vec2(radius, 0.0));
     // The frame's textured meshes at rest: a preview texture would add one. The pictures of the pages render on the
     // host's jobs, so run the queue and take a frame to upload them before sampling (#9821).
-    let meshes = |h: &crate::table_resize::tests::H| h.output().shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count();
+    let meshes = |h: &crate::table_resize::tests::H| meshes_in(&h.output().shapes).len();
     jobs.run_all();
     steps(&mut h, 1);
     let at_rest = meshes(&h);
@@ -1546,7 +1564,7 @@ fn dragging_a_large_picture_renders_a_preview_within_the_gpu_texture_limit() {
     let max_side = h.ctx.input(|i| i.max_texture_side);
     assert!(hit.bounds().w * h.ctx.pixels_per_point() > max_side as f32, "unclamped picture exceeds the texture limit");
     let at = crate::canvas::page_to_screen(h.state_mut(), hit.page, hit.rect.x + 10.0, hit.rect.y + 10.0).expect("the picture center is visible");
-    let meshes = |h: &H| h.output().shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count();
+    let meshes = |h: &H| meshes_in(&h.output().shapes).len();
     let at_rest = meshes(&h);
     h.event(Event::PointerMoved(at));
     button(&h, at, true);
@@ -1560,10 +1578,8 @@ fn dragging_a_large_picture_renders_a_preview_within_the_gpu_texture_limit() {
     let textures = h.ctx.tex_manager();
     let textures = textures.read();
     let mut sized = 0;
-    for shape in &h.output().shapes {
-        if let egui::Shape::Mesh(mesh) = &shape.shape
-            && let Some(meta) = textures.meta(mesh.texture_id)
-        {
+    for mesh in meshes_in(&h.output().shapes) {
+        if let Some(meta) = textures.meta(mesh.texture_id) {
             let [width, height] = meta.size;
             assert!(width <= max_side && height <= max_side, "texture is {width}×{height}, texture limit is {max_side}");
             sized += 1;

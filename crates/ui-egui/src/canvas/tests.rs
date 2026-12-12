@@ -3537,6 +3537,60 @@ fn the_caret_blinks_only_while_the_window_is_active() {
     assert!(next_frame(&h) <= blink, "active again, the caret blinks again");
 }
 
+/// Typing into the focused page updates the document and settles the new layout in the same step
+/// without leaving a discarded layout on screen.
+#[test]
+fn typing_on_canvas_updates_layout_within_a_single_step() {
+    let doc = wordcraft_doc::Document::from_text("Initial");
+    let app = WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1024.0, 768.0)).with_step_dt(1.0 / 60.0).build_eframe(|_| app);
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.run_steps(1);
+    let rendered_len = |layout: &DocLayout| -> usize {
+        layout
+            .pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .map(|item| match item {
+                Placed::Lines { para, .. } => para.text_len,
+                _ => 0,
+            })
+            .sum()
+    };
+    let rev_before = h.state().session.rev();
+    let rendered_before = h.state().canvas.page_keys.layout.clone().expect("initial frame rendered page layout");
+    assert_eq!(rendered_len(&rendered_before), "Initial".len());
+
+    h.event(egui::Event::Text("!".into()));
+    h.run_steps(1);
+
+    assert_ne!(h.state().session.rev(), rev_before, "typed character committed on focused page");
+    let rendered_after = h.state().canvas.page_keys.layout.clone().expect("post-edit frame rendered page layout");
+    assert!(!std::sync::Arc::ptr_eq(&rendered_before, &rendered_after), "completed frame rendered the updated layout");
+    assert_eq!(rendered_len(&rendered_after), "Initial".len() + 1, "completed frame rendered the typed character without calling session.layout()");
+}
+
+/// #8116: a pointer right-click on the page canvas survives a frame discard (such as Web layout's
+/// side-gutter discard) and still opens the context menu on the repeat pass.
+#[test]
+fn right_click_survives_a_discarded_pass() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello world")), Default::default());
+    app.run("view.webLayout", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1024.0, 768.0)).with_step_dt(1.0 / 60.0).build_eframe(|_| app);
+    h.run_steps(3);
+    let at = h.state().canvas.shown.pages.first().expect("page shown").rect.center();
+    h.event(egui::Event::PointerMoved(at));
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: true, modifiers: Default::default() });
+    h.run_steps(1);
+    // Force Web layout's `page_side` check to request a discard on the release pass.
+    h.state_mut().canvas.page_side = Some(999.0);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: false, modifiers: Default::default() });
+    h.run_steps(1);
+    assert!(h.state().canvas.context_menu_open, "right-click must still open the context menu after a discarded pass");
+}
+
 /// #8451: when the caret does not animate (software drawing under System, or the caret animation
 /// option off), a blink change schedules only the 530 ms blink timer, never 16 ms fade frames.
 #[test]

@@ -885,15 +885,6 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let describer = crate::a11y::DocumentDescriber::new(source.doc(), layout.clone(), (described.anchor.clone(), described.focus.clone()));
     let regions = crate::table_pen::regions(app, layout);
 
-    let mut tool_response: Option<ToolHostResponse> = None;
-    let mut strip_click: Option<Pos2> = None;
-    let mut caret_after = None;
-    let mut body_rect = full;
-    let mut body_view = None;
-    let mut ran = false;
-    let mut fix = ScrollFix::default();
-    // The caret the follow wants whose page the pass did not place: its page, the page's height and the caret.
-    let mut unplaced = None;
     // The page answers for the linked Cut and Copy while it has focus: with nothing selected they are inactive, so the
     // ribbon, the context menu and the command search grey them as production did.
     let inactive_edits = [(EditCommand::Cut, "edit.cut"), (EditCommand::Copy, "edit.copy")]
@@ -901,6 +892,31 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         .filter(|(_, id)| !crate::app::command_board::command_enabled(app, id))
         .fold(EditSet::NONE, |set, (command, _)| set.with(command));
     let animations = app.animations_on();
+    struct PagePass<'a, C, V> {
+        app: &'a mut WordApp,
+        tool_response: Option<ToolHostResponse>,
+        strip_click: Option<Pos2>,
+        caret_after: Option<C>,
+        body_rect: Rect,
+        body_view: Option<V>,
+        ran: bool,
+        body_ran: bool,
+        fix: ScrollFix,
+        // The caret the follow wants whose page the pass did not place: its page, the page's height and the caret.
+        unplaced: Option<(usize, f32, C)>,
+    }
+    let mut page_pass = PagePass {
+        app,
+        tool_response: None,
+        strip_click: None,
+        caret_after: None,
+        body_rect: full,
+        body_view: None,
+        ran: false,
+        body_ran: false,
+        fix: ScrollFix::default(),
+        unplaced: None,
+    };
     let out = PageView::new(tl!("Document"), &source, &mut state, paper)
         .options(options)
         // Hide White Space cuts each page to its text area: without the bodies the pages show whole.
@@ -910,73 +926,90 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         .keeps_tab(true)
         .inactive_edits(inactive_edits)
         .rulers(show_rulers)
-        .snap(crate::objects::snap(app, layout))
+        .snap(crate::objects::snap(page_pass.app, layout))
         .tool_regions(regions)
         .access(&describer)
-        .show(ui, |ui, body| {
-            body_rect = body.rect;
-            body_view = Some(body.view);
-            // Canvas controls take their presses first, then the tool host runs, then the caret shows over them.
-            TextMarks::over(body.pages).areas(&areas).show_at(ui, body.rect);
-            comment_mark::show(app, ui, layout, body);
-            gridlines::show(app, ui, layout, body);
-            hf_boundary::show(app, ui, layout, body);
-            crate::content_controls::show(app, ui, layout, body);
-            strip_click = equation_frame::show(app, ui, layout, body);
-            crate::crop::show(app, ui, layout, body);
-            crate::objects::show(app, ui, layout, body);
-            // Shown after the selection areas: across controls the later one is on top of a press, and a border
-            // beats the area it lies in (the engine's `target_at` answers none where a border is).
-            crate::table_mouse::show(app, ui, layout, body);
-            crate::table_resize::show(app, ui, layout, body);
-            crate::ink::show(app, ui, layout, body);
-            crate::dialogs_smart_art::frame_button(app, ui, body.pages, layout);
-            if let Some(pass) = body.pass {
-                ran = true;
-                let response = run_page_tool(app, ui, layout, body, pass);
-                // A right click the page tool left asks for the menu: what it clicked becomes the selection first, so
-                // the menu acts on it (the page tool takes the primary button only).
-                if let Some(request) = response.context.filter(|r| !matches!(r.source, ContextSource::Key)) {
-                    input::handle_secondary_selection(app, body, layout, request.at);
-                }
-                tool_response = Some(response);
-                caret::paint_caret(app, ui, pass, body, Env::of(ui).motion.mode);
-                // This pass's keys and press have moved the caret: follow it, not the one from before the pass.
-                let fresh = app.session.layout();
-                caret_after = fresh.caret_on(&preview_sel(app).unwrap_or(app.session.sel_ends()).focus, app.session.page_hint);
-                if app.canvas.scroll_to_caret
-                    && !held
-                    && let Some(c) = &caret_after
-                {
-                    match body.pages.iter().find(|p| p.page == c.page) {
-                        Some(placed) => {
-                            let s = placed.scale as f32;
-                            let top_left = placed.to_screen(Point::new(f64::from(c.x), f64::from(c.top)));
-                            let r = Rect::from_min_size(top_left, vec2((c.width * s).max(2.0), c.height * s)).expand2(vec2(40.0, 60.0));
-                            fix.delta = (
-                                overshoot((r.min.x, r.max.x), (body.rect.min.x, body.rect.max.x)),
-                                overshoot((r.min.y, r.max.y), (body.rect.min.y, body.rect.max.y)),
-                            );
-                        }
-                        None => {
-                            let h = fresh.pages.get(c.page).map_or(1.0, |p| p.h.max(1.0));
-                            fix.go_to = Some((c.page, f64::from(c.top / h)));
-                            unplaced = Some((c.page, h, *c));
-                        }
+        .show_with(
+            ui,
+            &mut page_pass,
+            |ui, body, st| {
+                st.body_rect = body.rect;
+                st.body_view = Some(body.view);
+                // Interactive canvas controls take their presses first, then the tool host runs.
+                crate::content_controls::show(st.app, ui, layout, body);
+                st.strip_click = equation_frame::show(st.app, ui, layout, body);
+                crate::crop::show(st.app, ui, layout, body);
+                crate::objects::show(st.app, ui, layout, body);
+                // Shown after the selection areas: across controls the later one is on top of a press, and a border
+                // beats the area it lies in (the engine's `target_at` answers none where a border is).
+                crate::table_mouse::show(st.app, ui, layout, body);
+                crate::table_resize::show(st.app, ui, layout, body);
+                crate::ink::show(st.app, ui, layout, body);
+                crate::dialogs_smart_art::frame_button(st.app, ui, body.pages, layout);
+                if let Some(pass) = body.pass {
+                    st.ran = true;
+                    let response = run_page_tool(st.app, ui, layout, body, pass);
+                    // A right click the page tool left asks for the menu: what it clicked becomes the selection first, so
+                    // the menu acts on it (the page tool takes the primary button only).
+                    if let Some(request) = response.context.filter(|r| !matches!(r.source, ContextSource::Key)) {
+                        input::handle_secondary_selection(st.app, body, layout, request.at);
+                    }
+                    st.tool_response = Some(response);
+                    // Discard immediately when input mutated the document so Pasteboard, PagePictures, and display
+                    // overlays do not paint the stale layout before the second pass.
+                    if !Arc::ptr_eq(&laid_before, &st.app.session.layout()) {
+                        ui.ctx().request_discard("the page's input changed the document");
                     }
                 }
-                // The mini toolbar's anchor is settled in the pass that shows it. Anchor only to visible
-                // selection geometry, and to the live selection while a preview moves the text.
-                let anchor_rects = if app.canvas.command_previewed.is_some() {
-                    live_selection_screen_rects(app, body.pages)
-                } else {
-                    screen_rects(&selected, body.pages)
-                };
-                app.canvas.mini_anchor = crate::mini_toolbar::visible_anchor(anchor_rects, body.view.rect, crate::mini_toolbar::starts_rtl(app));
-                // The bar is its own floating layer: shown after the host, it keeps its buttons' presses (S-L410).
-                crate::mini_toolbar::show(app, ui, body);
-            }
-        });
+                None
+            },
+            |ui, body, st| {
+                TextMarks::over(body.pages).areas(&areas).show_at(ui, body.rect);
+                comment_mark::show(st.app, ui, layout, body);
+                gridlines::show(st.app, ui, layout, body);
+                hf_boundary::show(st.app, ui, layout, body);
+                if let Some(pass) = body.pass {
+                    st.body_ran = true;
+                    caret::paint_caret(st.app, ui, pass, body, Env::of(ui).motion.mode);
+                    // This pass's keys and press have moved the caret: follow it, not the one from before the pass.
+                    let fresh = st.app.session.layout();
+                    st.caret_after = fresh.caret_on(&preview_sel(st.app).unwrap_or(st.app.session.sel_ends()).focus, st.app.session.page_hint);
+                    if st.app.canvas.scroll_to_caret
+                        && !held
+                        && let Some(c) = &st.caret_after
+                    {
+                        match body.pages.iter().find(|p| p.page == c.page) {
+                            Some(placed) => {
+                                let s = placed.scale as f32;
+                                let top_left = placed.to_screen(Point::new(f64::from(c.x), f64::from(c.top)));
+                                let r = Rect::from_min_size(top_left, vec2((c.width * s).max(2.0), c.height * s)).expand2(vec2(40.0, 60.0));
+                                st.fix.delta = (
+                                    overshoot((r.min.x, r.max.x), (body.rect.min.x, body.rect.max.x)),
+                                    overshoot((r.min.y, r.max.y), (body.rect.min.y, body.rect.max.y)),
+                                );
+                            }
+                            None => {
+                                let h = fresh.pages.get(c.page).map_or(1.0, |p| p.h.max(1.0));
+                                st.fix.go_to = Some((c.page, f64::from(c.top / h)));
+                                st.unplaced = Some((c.page, h, *c));
+                            }
+                        }
+                    }
+                    // The mini toolbar's anchor is settled in the pass that shows it. Anchor only to visible
+                    // selection geometry, and to the live selection while a preview moves the text.
+                    let anchor_rects = if st.app.canvas.command_previewed.is_some() {
+                        live_selection_screen_rects(st.app, body.pages)
+                    } else {
+                        screen_rects(&selected, body.pages)
+                    };
+                    st.app.canvas.mini_anchor =
+                        crate::mini_toolbar::visible_anchor(anchor_rects, body.view.rect, crate::mini_toolbar::starts_rtl(st.app));
+                    // The bar is its own floating layer: shown after the host, it keeps its buttons' presses (S-L410).
+                    crate::mini_toolbar::show(st.app, ui, body);
+                }
+            },
+        );
+    let PagePass { app, tool_response, strip_click, caret_after, body_rect, body_view, ran, body_ran, mut fix, unplaced } = page_pass;
     let caret = caret_after.or(caret);
     app.canvas.page_keys = source.into_keys();
     let side = out.spacing.side as f32;
@@ -993,9 +1026,9 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             }
         }
     }
-    // This pass's own input changed the document under the pages it drew: run the pass again, so the frame that
-    // delivers a key paints its text (production laid out and painted in the one pass) rather than the next frame.
-    if ran && !Arc::ptr_eq(&laid_before, &app.session.layout()) {
+    // If the body pass (for example the mini toolbar) changed the document without `before` already
+    // discarding, run the pass again so the frame paints the updated layout immediately.
+    if ran && !ui.ctx().will_discard() && !Arc::ptr_eq(&laid_before, &app.session.layout()) {
         ui.ctx().request_discard("the page's input changed the document");
     }
     // The caret's page was not placed this pass: the whole layout says where it lies on screen, so the follow moves the
@@ -1018,7 +1051,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     if ran && app.canvas.shown.rect != body_rect {
         fix = ScrollFix::default();
         ui.ctx().request_repaint();
-    } else if ran && fix.go_to.is_none() {
+    } else if body_ran && !ui.ctx().will_discard() && fix.go_to.is_none() {
         app.canvas.scroll_to_caret = false;
     }
 
@@ -1105,15 +1138,9 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     {
         app.canvas.mini_dismissed = None;
     }
-    balloons::balloons(app, ui, &out, layout);
-    if show_rulers {
-        rulers::page_rulers(app, ui, &out, layout);
-    } else if app.canvas.table_resize.as_ref().is_some_and(crate::table_resize::ResizeDrag::on_ruler) {
-        // Hidden rulers can't finish a border drag they started: drop it with its preview.
-        app.canvas.table_resize = None;
-    }
     // The one context-menu ask of the pass: Shift+F10 or `ui.contextMenu` (below the caret), a click on the equation
-    // frame's options strip, then the tool host's own request by how it was asked for.
+    // frame's options strip, then the tool host's own request by how it was asked for. Preserve any ask across a
+    // discarded pass so pointer right-clicks and strip clicks are not lost when the frame re-runs.
     let ask = app.canvas.context_request.take().or_else(|| strip_click.map(ContextAsk::AtPointer));
     let ask = ask.or_else(|| {
         let request = tool_response.as_ref()?.context?;
@@ -1122,6 +1149,17 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             _ => ContextAsk::AtPointer(request.at),
         })
     });
+    if ui.ctx().will_discard() {
+        app.canvas.context_request = ask;
+        return;
+    }
+    balloons::balloons(app, ui, &out, layout);
+    if show_rulers {
+        rulers::page_rulers(app, ui, &out, layout);
+    } else if app.canvas.table_resize.as_ref().is_some_and(crate::table_resize::ResizeDrag::on_ruler) {
+        // Hidden rulers can't finish a border drag they started: drop it with its preview.
+        app.canvas.table_resize = None;
+    }
     context_menu::show(app, ui, &out.canvas.response, ask);
 }
 
