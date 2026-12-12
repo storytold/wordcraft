@@ -1878,9 +1878,19 @@ fn cell_binding_key(state: &State, id: &ElemId, attrs: &[Attribute], own_on_stac
     }
 
     let prefix = id.unknown.as_deref()?;
+    // The declared prefix of an attribute: a bare `xmlns` declares the
+    // default namespace, whose prefix is the empty name an unresolved
+    // default-namespace element carries.
     let own = attrs
         .iter()
-        .filter_map(|a| a.key.as_ref().strip_prefix(b"xmlns:").filter(|p| !p.is_empty()).map(|p| (p, &a.value)))
+        .filter_map(|a| {
+            let key = a.key.as_ref();
+            if key == b"xmlns" {
+                Some((&b""[..], &a.value))
+            } else {
+                key.strip_prefix(b"xmlns:").filter(|p| !p.is_empty()).map(|p| (p, &a.value))
+            }
+        })
         .find(|(p, _)| *p == prefix.as_bytes())
         .map(|(_, v)| v);
     let scopes = if own_on_stack { &state.ns_values[..state.ns_values.len().saturating_sub(1)] } else { &state.ns_values[..] };
@@ -1892,7 +1902,9 @@ fn cell_binding_key(state: &State, id: &ElemId, attrs: &[Attribute], own_on_stac
 }
 
 /// The raw `xmlns:prefix` declarations of one element, for the binding stack:
-/// unlike `declarations`, the values are retained verbatim.
+/// unlike `declarations`, the values are retained verbatim. A bare `xmlns`
+/// (the default namespace) is retained under the empty prefix, so two
+/// different unresolved defaults key differently, as two prefixes do.
 fn raw_declarations(attrs: &[Attribute]) -> Vec<(String, Vec<u8>)> {
     observation_contract! {
         rules: "-";
@@ -1906,7 +1918,11 @@ fn raw_declarations(attrs: &[Attribute]) -> Vec<(String, Vec<u8>)> {
     attrs
         .iter()
         .filter_map(|a| {
-            let p = a.key.as_ref().strip_prefix(b"xmlns:")?;
+            let key = a.key.as_ref();
+            if key == b"xmlns" {
+                return Some((lossy(b""), a.value.clone().into_owned()));
+            }
+            let p = key.strip_prefix(b"xmlns:")?;
             if p.is_empty() {
                 return None;
             }

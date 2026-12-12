@@ -2250,6 +2250,79 @@ fn struct_end_p_shared_unresolved_binding_ends_in_table() {
     assert!(has(&report, "STRUCT-END-P"), "shared binding: {:?}", report.findings);
     let report = validate(&document_with("&e1;", "&e2;"));
     assert!(!has(&report, "STRUCT-END-P"), "independent bindings: {:?}", report.findings);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided")),
+        "independent bindings must record the withholding, not silently omit the check: {:?}",
+        report.coverage_notes
+    );
+}
+
+/// Two unprefixed elements whose DEFAULT namespaces are spelled through
+/// different unresolved entities are independent declarations, exactly as
+/// two prefixes bound to different entities are. The cell first holds a
+/// known table; under one interpretation the paragraph candidate is the
+/// terminal block, under another the table candidate is, so the ending is
+/// unestablished and STRUCT-END-P is withheld (with its note). Keying both
+/// candidates by the empty prefix would merge them, let the table
+/// overwrite the paragraph, and manufacture the error.
+#[test]
+fn struct_end_p_independent_default_namespaces_withhold() {
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY e "{W_NS}"><!ENTITY f "urn:foreign">]><w:document xmlns:w="{W_NS}"><w:body><w:tbl><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><p xmlns="&e;"/><tbl xmlns="&f;"><w:tr><w:tc><w:p/></w:tc></w:tr></tbl></w:tc></w:tr></w:tbl></w:body></w:document>"#
+        ),
+    );
+    let report = validate(&d);
+    assert!(!has(&report, "STRUCT-END-P"), "independent defaults: {:?}", report.findings);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided")),
+        "withholding note: {:?}",
+        report.coverage_notes
+    );
+}
+
+/// The same independence with the entities declared by an external subset
+/// the scan does not read: the spellings stay unresolved and distinct.
+#[test]
+fn struct_end_p_independent_default_namespaces_external_subset_withhold() {
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document SYSTEM "ext.dtd"><w:document xmlns:w="{W_NS}"><w:body><w:tbl><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><p xmlns="&e;"/><tbl xmlns="&f;"><w:tr><w:tc><w:p/></w:tc></w:tr></tbl></w:tc></w:tr></w:tbl></w:body></w:document>"#
+        ),
+    );
+    let report = validate(&d);
+    assert!(!has(&report, "STRUCT-END-P"), "external-subset defaults: {:?}", report.findings);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided")),
+        "withholding note: {:?}",
+        report.coverage_notes
+    );
+}
+
+/// A default namespace inherited from an ancestor and a divergent local
+/// redeclaration are different declarations: the inherited paragraph
+/// candidate keys by the inherited value, the redeclaring table starts a
+/// candidate of its own, and the ending stays unestablished.
+#[test]
+fn struct_end_p_redeclared_default_namespace_withholds() {
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY e "{W_NS}"><!ENTITY f "urn:foreign">]><w:document xmlns:w="{W_NS}"><w:body><w:tbl xmlns="&e;"><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><p/><tbl xmlns="&f;"><w:tr><w:tc><w:p/></w:tc></w:tr></tbl></w:tc></w:tr></w:tbl></w:body></w:document>"#
+        ),
+    );
+    let report = validate(&d);
+    assert!(!has(&report, "STRUCT-END-P"), "redeclared default: {:?}", report.findings);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("STRUCT-END-P") && n.contains("could not be decided")),
+        "withholding note: {:?}",
+        report.coverage_notes
+    );
 }
 
 /// Wrapper endings are unknown, not violations: an sdt, customXml or altChunk can hold a
