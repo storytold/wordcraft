@@ -286,7 +286,6 @@ fn copied_image(app: &WordApp) -> Option<Result<egui::ColorImage, String>> {
                 rect,
                 media: media.clone(),
                 crop: [0.0; 4],
-                link: None,
                 alpha: 1.0,
                 alt: String::new(),
                 fx: Default::default(),

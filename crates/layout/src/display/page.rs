@@ -525,7 +525,11 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
             spun(
                 *spin,
                 *rect,
-                vec![Draw::Image { rect: *rect, media: media.clone(), crop: *crop, link, alpha, alt: String::new(), fx: *fx, decorative: false }],
+                super::objects::with_link(
+                    vec![Draw::Image { rect: *rect, media: media.clone(), crop: *crop, alpha, alt: String::new(), fx: *fx, decorative: false }],
+                    *rect,
+                    link.as_deref(),
+                ),
                 out,
             )
         }

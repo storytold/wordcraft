@@ -228,9 +228,13 @@ impl Exporter<'_> {
     }
 
     pub(super) fn link_rect(&mut self, face: &FaceRef, size: f32, glyphs: &[(u32, f32, f32)], link: &str) {
-        let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) else { return };
-        let adv = face.advance(last.0) as f32 * size / face.upem.max(1.0) as f32;
-        let (x0, x1) = (first.1.min(last.1), first.1.max(last.1) + adv);
+        let Some(first) = glyphs.first() else { return };
+        if !glyphs.iter().all(|g| ok(g.1) && ok(g.2)) {
+            return;
+        }
+        let adv = |gid: u32| face.advance(gid) as f32 * size / face.upem.max(1.0) as f32;
+        let x0 = glyphs.iter().map(|g| g.1).fold(f32::INFINITY, f32::min);
+        let x1 = glyphs.iter().map(|g| g.1 + adv(g.0)).fold(f32::NEG_INFINITY, f32::max);
         let (y0, y1) = (first.2 - size * 0.85, first.2 + size * 0.25);
         if ![x0, x1, y0, y1].iter().all(|v| ok(*v)) || x0 >= x1 || y0 >= y1 {
             return;
@@ -238,21 +242,29 @@ impl Exporter<'_> {
         if self.link_target(link).is_none() {
             return;
         }
-        let continues = self.links.last().is_some_and(|prev| prev.at == self.at && self.link_run_continues(prev.tag));
-        if let Some(prev) = self.links.last_mut()
-            && !prev.picture
-            && prev.target == link
-            && (prev.y0 - y0).abs() < 0.5
-            && x0 - prev.x1 < size
-            && continues
-        {
+        let can_merge = self.links.last().is_some_and(|prev| {
+            let (gap, gap_x0, gap_x1) = if prev.x0 <= x0 { (x0 - prev.x1, prev.x1, x0) } else { (prev.x0 - x1, x1, prev.x0) };
+            !prev.object
+                && prev.at == self.at
+                && prev.target == link
+                && (prev.y0 - y0).abs() < 0.5
+                && gap < size
+                && self.link_run_continues(prev.tag)
+                && !self
+                    .links
+                    .iter()
+                    .rev()
+                    .take_while(|o| o.at == self.at)
+                    .any(|o| o.object && o.x1 > gap_x0 && o.x0 < gap_x1 && o.y0 < y1 && o.y1 > y0)
+        });
+        if can_merge && let Some(prev) = self.links.last_mut() {
             prev.x0 = prev.x0.min(x0);
             prev.x1 = prev.x1.max(x1);
             self.last_link = Some(self.links.len() - 1);
             return;
         }
         if self.links.len() < 10_000 {
-            self.links.push(super::LinkRect { x0, y0, x1, y1, target: link.to_string(), picture: false, tag: None, at: self.at });
+            self.links.push(super::LinkRect { x0, y0, x1, y1, target: link.to_string(), object: false, tag: None, at: self.at, source: None });
             self.last_link = Some(self.links.len() - 1);
         }
     }

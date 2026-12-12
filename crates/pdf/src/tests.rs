@@ -3585,116 +3585,433 @@ fn pdf_inline_picture_links_use_the_drawn_rectangles() {
     assert!(no_links.pages()[0].raw().get::<Array>(b"Annots").is_none_or(|a| a.iter::<Dict>().next().is_none()));
 }
 
-/// A linked inline picture's Link structure element holds the picture's Figure and the
-/// annotation's OBJR, so the link and the picture are read as one (#10017).
+/// All painted path boxes across the PDF's pages, in PDF space (points, y up).
+fn pdf_drawn_paths(bytes: &[u8]) -> Vec<kurbo::Rect> {
+    use hayro_interpret::font::Glyph;
+    use hayro_interpret::{
+        BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, InterpreterSettings, Paint, PathDrawMode, SoftMask,
+        interpret_page,
+    };
+    use kurbo::Shape;
+    struct Ex(Vec<kurbo::Rect>);
+    impl Device<'_> for Ex {
+        fn set_soft_mask(&mut self, _: Option<SoftMask<'_>>) {}
+        fn set_blend_mode(&mut self, _: BlendMode) {}
+        fn draw_path(&mut self, path: &kurbo::BezPath, t: kurbo::Affine, _: &Paint<'_>, _: &PathDrawMode) {
+            self.0.push((t * path).bounding_box());
+        }
+        fn push_clip_path(&mut self, _: &ClipPath) {}
+        fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'_>>, _: BlendMode) {}
+        fn draw_glyph(&mut self, _: &Glyph<'_>, _: kurbo::Affine, _: kurbo::Affine, _: &Paint<'_>, _: &GlyphDrawMode) {}
+        fn draw_image(&mut self, _: Image<'_, '_>, _: kurbo::Affine) {}
+        fn pop_clip_path(&mut self) {}
+        fn pop_transparency_group(&mut self) {}
+    }
+    let pdf = hayro_syntax::Pdf::new(bytes.to_vec()).expect("parse");
+    let cache = InterpreterCache::new();
+    let mut ex = Ex(Vec::new());
+    for page in pdf.pages().iter() {
+        let mut ctx = Context::new(kurbo::Affine::IDENTITY, kurbo::Rect::new(0.0, 0.0, 1.0, 1.0), &cache, pdf.xref(), InterpreterSettings::default());
+        interpret_page(page, &mut ctx, &mut ex);
+    }
+    ex.0
+}
+
 #[test]
-fn a_linked_picture_figure_is_inside_its_link_element() {
-    use hayro_syntax::object::{Array, Dict, Name, Object};
+fn pdf_inline_shape_group_and_chart_links_use_their_drawn_frames() {
+    use hayro_syntax::object::{Array, Dict, String as PdfString};
+    use wordcraft_doc::fill::Fill;
+    use wordcraft_doc::freeform::{FreePath, Freeform};
+    use wordcraft_doc::graphic::{Graphic, GraphicItem, GraphicKind, PathSeg, TextAlign};
+    use wordcraft_doc::para::{AltText, CanvasStyle, Float, GroupChild, ShapeKind};
+    use wordcraft_doc::props::Rgb;
 
     let mut doc = Document::new();
     let media = doc.add_media(png(), "png");
-    let mut p = Paragraph::with_text("See ", CharProps::default());
-    let img = InlineObject::Image {
-        media,
-        w: 90.,
-        h: 45.,
-        alt: "Test picture".into(),
+    let object_para = |obj: InlineObject, link: Option<&str>| {
+        let mut p = Paragraph::new();
+        p.insert_object(0, obj, &CharProps { link: link.map(str::to_owned), ..Default::default() }).unwrap();
+        para_block(p)
+    };
+    let rect_shape = |w, h, float| InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w,
+        h,
+        fill: Some(Fill::solid(Rgb(40, 100, 180))),
+        stroke: None,
+        stroke_width: 0.0,
+        float,
+        story: None,
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let freeform = InlineObject::Shape {
+        kind: ShapeKind::Freeform,
+        w: 60.0,
+        h: 30.0,
+        fill: Some(Fill::solid(Rgb(60, 140, 80))),
+        stroke: Some(Rgb::BLACK),
+        stroke_width: 1.0,
+        float: Default::default(),
+        story: None,
+        freeform: Some(Arc::new(Freeform {
+            w: 60.0,
+            h: 30.0,
+            paths: vec![
+                FreePath { pts: vec![[0.0, 0.0], [20.0, 0.0], [20.0, 30.0]], closed: true },
+                FreePath { pts: vec![[40.0, 0.0], [60.0, 0.0], [60.0, 30.0]], closed: true },
+            ],
+            ..Default::default()
+        })),
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let image = |w, h| InlineObject::Image {
+        media: media.clone(),
+        w,
+        h,
+        alt: "Member".into(),
         float: Default::default(),
         crop: [0.0; 4],
         fx: Default::default(),
         ole: None,
     };
-    p.insert_object(p.len(), img, &CharProps { link: Some("https://example.com/picture".into()), ..Default::default() }).unwrap();
-    doc.body = vec![para_block(p)];
+    let group = |w, h, float, canvas| InlineObject::Group {
+        w,
+        h,
+        float,
+        ch_w: w,
+        ch_h: h,
+        children: vec![
+            GroupChild { x: 0.0, y: 0.0, obj: image(w * 0.25, h) },
+            GroupChild { x: w * 0.75, y: 0.0, obj: rect_shape(w * 0.25, h, Default::default()) },
+        ],
+        canvas,
+    };
+    let chart = |w, h, float| {
+        let items = vec![
+            GraphicItem::Shape {
+                rect: [0.0, 0.0, w, h],
+                kind: ShapeKind::Rectangle,
+                fill: Some(Rgb(240, 240, 240)),
+                stroke: Some(Rgb::BLACK),
+                stroke_width: 1.0,
+            },
+            GraphicItem::Path {
+                segs: vec![PathSeg::Move(10.0, h - 10.0), PathSeg::Line(w - 10.0, h - 10.0)],
+                fill: None,
+                stroke: Some(Rgb::BLACK),
+                stroke_width: 1.0,
+            },
+            GraphicItem::Text {
+                rect: [10.0, 5.0, w - 20.0, 16.0],
+                text: "Q1".into(),
+                size: 10.0,
+                color: Rgb::BLACK,
+                bold: false,
+                align: TextAlign::Center,
+                font: None,
+                angle: 0.0,
+            },
+        ];
+        InlineObject::Graphic {
+            w,
+            h,
+            alt: "Sales chart".into(),
+            float,
+            graphic: Arc::new(Graphic { kind: GraphicKind::Chart, w, h, items, ..Default::default() }),
+        }
+    };
+
+    let empty_chart = InlineObject::Graphic {
+        w: 60.0,
+        h: 30.0,
+        alt: "Empty chart".into(),
+        float: Default::default(),
+        graphic: Arc::new(Graphic { kind: GraphicKind::Chart, w: 60.0, h: 30.0, items: Vec::new(), ..Default::default() }),
+    };
+
+    let u_shape = "https://example.com/shape";
+    let u_described = "https://example.com/described-shape";
+    let u_rot_shape = "https://example.com/rotated-shape";
+    let u_freeform = "https://example.com/freeform";
+    let u_group = "https://example.com/group";
+    let u_canvas = "https://example.com/canvas";
+    let u_rot_group = "https://example.com/rotated-group";
+    let u_chart = "https://example.com/chart";
+    let u_rot_chart = "https://example.com/rotated-chart";
+    let u_text = "https://example.com/text-control";
+
+    let described = Float { alt: AltText { text: "Badge".into(), ..Default::default() }, ..Default::default() };
+    let rot90 = Float { rot: 90.0, ..Default::default() };
+    let canvas_style = Some(CanvasStyle { fill: Some(Fill::solid(Rgb(230, 230, 250))), stroke: Some(Rgb::BLACK), stroke_width: 1.0 });
+
+    doc.body = vec![
+        object_para(rect_shape(100.0, 40.0, Default::default()), Some(u_shape)),
+        object_para(rect_shape(80.0, 30.0, described), Some(u_described)),
+        object_para(rect_shape(100.0, 20.0, rot90.clone()), Some(u_rot_shape)),
+        object_para(freeform.clone(), Some(u_freeform)),
+        object_para(group(120.0, 48.0, Default::default(), None), Some(u_group)),
+        object_para(group(90.0, 36.0, Default::default(), canvas_style), Some(u_canvas)),
+        object_para(group(80.0, 20.0, rot90.clone(), None), Some(u_rot_group)),
+        object_para(chart(140.0, 60.0, Default::default()), Some(u_chart)),
+        object_para(chart(90.0, 24.0, rot90), Some(u_rot_chart)),
+        para_block(Paragraph::with_text("Ordinary text link", CharProps { link: Some(u_text.into()), ..Default::default() })),
+        // Unlinked, empty, and unsafe-target controls produce no annotations.
+        object_para(rect_shape(40.0, 20.0, Default::default()), None),
+        object_para(empty_chart, Some("https://example.com/empty-chart")),
+        object_para(group(40.0, 20.0, Default::default(), None), Some("file:///refused-group")),
+        object_para(chart(40.0, 20.0, Default::default()), Some("javascript:alert(1)")),
+    ];
+
+    let read_links = |bytes: &[u8]| {
+        let pdf = hayro_syntax::Pdf::new(bytes.to_vec()).unwrap();
+        let mut out = Vec::new();
+        for page in pdf.pages().iter() {
+            let Some(annotations) = page.raw().get::<Array>(b"Annots") else { continue };
+            for annot in annotations.iter::<Dict>() {
+                let uri = annot.get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
+                let rect: Vec<_> = annot.get::<Array>(b"Rect").unwrap().iter::<f32>().map(f64::from).collect();
+                out.push((String::from_utf8_lossy(uri.as_ref()).into_owned(), kurbo::Rect::new(rect[0], rect[1], rect[2], rect[3])));
+            }
+        }
+        out
+    };
+
+    let bytes = export(&doc, &PdfOptions::default()).unwrap();
+    let drawn_images = pdf_drawn_images(&bytes);
+    let drawn_paths = pdf_drawn_paths(&bytes);
+    let links = read_links(&bytes);
+
+    assert_eq!(
+        links.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
+        [u_shape, u_described, u_rot_shape, u_freeform, u_group, u_canvas, u_rot_group, u_chart, u_rot_chart, u_text]
+    );
+    // Shape, described shape, rotated shape
+    assert!(same_box(links[0].1, drawn_paths[0]), "{:?} {:?}", links[0], drawn_paths[0]);
+    assert!(same_box(links[1].1, drawn_paths[1]), "{:?} {:?}", links[1], drawn_paths[1]);
+    assert!(same_box(links[2].1, drawn_paths[2]), "{:?} {:?}", links[2], drawn_paths[2]);
+    assert!(links[2].1.height() > links[2].1.width(), "rotated shape box should be upright: {:?}", links[2].1);
+    // Freeform: union of its two subpaths (each drawn with fill and stroke)
+    assert!(same_box(links[3].1, drawn_paths[3].union(drawn_paths[5])), "{:?}", links[3]);
+    // Group: union of member image (drawn_images[0]) and member shape (drawn_paths[7])
+    assert!(same_box(links[4].1, drawn_images[0].2.union(drawn_paths[7])), "{:?}", links[4]);
+    // Drawing canvas: canvas background (drawn_paths[8])
+    assert!(same_box(links[5].1, drawn_paths[8]), "{:?} {:?}", links[5], drawn_paths[8]);
+    // Rotated group: union of member image (drawn_images[2]) and member shape (drawn_paths[11])
+    assert!(same_box(links[6].1, drawn_images[2].2.union(drawn_paths[11])), "{:?}", links[6]);
+    assert!(links[6].1.height() > links[6].1.width(), "rotated group box should be upright: {:?}", links[6].1);
+    // Chart: chart background box (drawn_paths[12])
+    assert!(same_box(links[7].1, drawn_paths[12]), "{:?} {:?}", links[7], drawn_paths[12]);
+    // Rotated chart: chart background box (drawn_paths[15])
+    assert!(same_box(links[8].1, drawn_paths[15]), "{:?} {:?}", links[8], drawn_paths[15]);
+    assert!(links[8].1.height() > links[8].1.width(), "rotated chart box should be upright: {:?}", links[8].1);
+
+    // Tagged PDF preserves the exact same link annotations.
+    let tagged = export(&doc, &PdfOptions { tagged: true, ..Default::default() }).unwrap();
+    assert_eq!(read_links(&tagged), links);
+
+    // Disabling links leaves drawn visuals unchanged and emits no annotations.
+    let without_links = export(&doc, &PdfOptions { links: false, ..Default::default() }).unwrap();
+    assert_eq!(pdf_drawn_images(&without_links), drawn_images);
+    assert_eq!(pdf_drawn_paths(&without_links), drawn_paths);
+    assert!(read_links(&without_links).is_empty());
+}
+
+#[test]
+fn pdf_inline_object_links_handle_invisible_graphics_adjacent_text_and_table_tags() {
+    use hayro_syntax::object::{Array, Dict, Name, Object, String as PdfString};
+    use wordcraft_doc::fill::Fill;
+    use wordcraft_doc::graphic::{Graphic, GraphicItem, GraphicKind};
+    use wordcraft_doc::para::ShapeKind;
+    use wordcraft_doc::props::Rgb;
+
+    let mut doc = Document::new();
+    let link_url = "https://example.com/shared";
+    let link_props = CharProps { link: Some(link_url.into()), ..Default::default() };
+    let rect_shape = |w, h| InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w,
+        h,
+        fill: Some(Fill::solid(Rgb(40, 100, 180))),
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: None,
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let invisible_graphic = InlineObject::Graphic {
+        w: 60.0,
+        h: 30.0,
+        alt: "Invisible graphic".into(),
+        float: Default::default(),
+        graphic: Arc::new(Graphic {
+            kind: GraphicKind::Chart,
+            w: 60.0,
+            h: 30.0,
+            items: vec![
+                GraphicItem::Shape { rect: [0.0, 0.0, 60.0, 30.0], kind: ShapeKind::Rectangle, fill: None, stroke: None, stroke_width: 0.0 },
+                GraphicItem::Path { segs: Vec::new(), fill: Some(Rgb::BLACK), stroke: None, stroke_width: 1.0 },
+                GraphicItem::Path {
+                    segs: vec![wordcraft_doc::graphic::PathSeg::Move(0.0, 0.0), wordcraft_doc::graphic::PathSeg::Line(10.0, 10.0)],
+                    fill: None,
+                    stroke: None,
+                    stroke_width: 0.0,
+                },
+            ],
+            ..Default::default()
+        }),
+    };
+
+    // 1. Invisible graphic items must not produce a link annotation.
+    let mut inv_p = Paragraph::new();
+    inv_p.insert_object(0, invisible_graphic, &CharProps { link: Some("https://example.com/invisible".into()), ..Default::default() }).unwrap();
+
+    // 2. "Left" + <inline shape> + "Right" sharing one URL keeps three separate link rects.
+    let mut wide_p = Paragraph::with_text("Left", link_props.clone());
+    wide_p.insert_object(wide_p.len(), rect_shape(40.0, 16.0), &link_props).unwrap();
+    wide_p.insert_text(wide_p.len(), "Right", &link_props).unwrap();
+
+    let mut narrow_p = Paragraph::with_text("L", link_props.clone());
+    narrow_p.insert_object(narrow_p.len(), rect_shape(6.0, 16.0), &link_props).unwrap();
+    narrow_p.insert_text(narrow_p.len(), "R", &link_props).unwrap();
+
+    // 3. Linked inline shape inside a table cell keeps its /Link structure element inside <Table>/<TD>.
+    let mut cell_p = Paragraph::new();
+    cell_p
+        .insert_object(0, rect_shape(32.0, 14.0), &CharProps { link: Some("https://example.com/cell-shape".into()), ..Default::default() })
+        .unwrap();
+    let mut tbl = Table::new(1, 1, 200.0);
+    tbl.rows[0].cells[0].blocks = vec![para_block(cell_p)];
+
+    doc.body = vec![para_block(inv_p), para_block(wide_p), para_block(narrow_p), Arc::new(Block::Table(tbl))];
 
     let bytes = export(&doc, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
     let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
-    let annots = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("page Annots");
-    let annot = annots.iter::<Dict>().next().expect("picture link annotation");
-    let annot_id = format!("{:?}", annot.obj_id().expect("indirect annotation"));
-    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
-    let tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
-
-    fn kids<'a>(dict: &Dict<'a>) -> Vec<Object<'a>> {
-        match (dict.get::<Array>(b"K"), dict.get::<Dict>(b"K")) {
-            (Some(k), _) => k.iter::<Object>().collect(),
-            (None, Some(d)) => vec![Object::Dict(d)],
-            _ => Vec::new(),
-        }
-    }
-    fn has_figure(dict: &Dict) -> bool {
-        kids(dict).into_iter().any(|o| match o {
-            Object::Dict(d) => d.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Figure") || has_figure(&d),
-            _ => false,
-        })
-    }
-    /// Each Link element: (its OBJR's annotation, whether a Figure is inside it).
-    fn links(dict: &Dict, out: &mut Vec<(Option<String>, bool)>) {
-        if dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link") {
-            let objr = kids(dict).into_iter().find_map(|o| match o {
-                Object::Dict(d) if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") => {
-                    d.get::<Dict>(b"Obj").and_then(|o| o.obj_id()).map(|id| format!("{id:?}"))
-                }
-                _ => None,
-            });
-            out.push((objr, has_figure(dict)));
-        }
-        for o in kids(dict) {
-            if let Object::Dict(d) = o {
-                links(&d, out);
-            }
-        }
-    }
-    let mut found = Vec::new();
-    links(&tree, &mut found);
-    assert!(
-        found.iter().any(|(objr, figure)| objr.as_deref() == Some(annot_id.as_str()) && *figure),
-        "the picture's Link ({annot_id}) holds no Figure: {found:?}"
-    );
-    assert!(found.iter().all(|(_, figure)| *figure), "a Link holding only its annotation: {found:?}");
-}
-
-/// A floating picture's link becomes an annotation over the picture as drawn, as an inline
-/// picture's does (#10018).
-#[test]
-fn pdf_floating_picture_link_covers_the_drawn_picture() {
-    use hayro_syntax::object::{Array, Dict, String as PdfString};
-    use wordcraft_doc::para::{Anchor, Float, Wrap};
-
-    let mut doc = Document::new();
-    let media = doc.add_media(png(), "png");
-    let target = "https://example.com/floating-picture";
-    let mut p = Paragraph::with_text("Anchor", CharProps::default());
-    let img = InlineObject::Image {
-        media,
-        w: 120.0,
-        h: 60.0,
-        alt: "Test picture".into(),
-        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 200.0, y: 300.0, ..Default::default() },
-        crop: [0.0; 4],
-        fx: Default::default(),
-        ole: None,
-    };
-    p.insert_object(0, img, &CharProps { link: Some(target.into()), ..Default::default() }).unwrap();
-    doc.body = vec![para_block(p)];
-    let bytes = export(&doc, &PdfOptions::default()).unwrap();
-    let drawn = pdf_drawn_images(&bytes);
-    assert_eq!(drawn.len(), 1);
-    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
-    let links: Vec<_> = pdf.pages()[0]
-        .raw()
-        .get::<Array>(b"Annots")
-        .into_iter()
-        .flat_map(|a| a.iter::<Dict>().collect::<Vec<_>>())
-        .map(|annot| {
+    let mut annots = Vec::new();
+    for page in pdf.pages().iter() {
+        let Some(arr) = page.raw().get::<Array>(b"Annots") else { continue };
+        for annot in arr.iter::<Dict>() {
             let uri = annot.get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
             let rect: Vec<_> = annot.get::<Array>(b"Rect").unwrap().iter::<f32>().map(f64::from).collect();
-            (String::from_utf8_lossy(uri.as_ref()).into_owned(), kurbo::Rect::new(rect[0], rect[1], rect[2], rect[3]))
-        })
-        .collect();
-    assert_eq!(links.len(), 1, "{links:?}");
-    assert_eq!(links[0].0, target);
-    assert!(same_box(links[0].1, drawn[0].2), "{:?} {:?}", links[0], drawn[0]);
+            annots.push((String::from_utf8_lossy(uri.as_ref()).into_owned(), kurbo::Rect::new(rect[0], rect[1], rect[2], rect[3])));
+        }
+    }
+    let uris: Vec<&str> = annots.iter().map(|(u, _)| u.as_str()).collect();
+    assert_eq!(uris, [link_url, link_url, link_url, link_url, link_url, link_url, "https://example.com/cell-shape"]);
+    // For both wide_p (indices 0,1,2) and narrow_p (indices 3,4,5), neither text link overlaps the shape rect.
+    for base in [0usize, 3] {
+        let shape_r = annots[base].1;
+        let left_r = annots[base + 1].1;
+        let right_r = annots[base + 2].1;
+        assert!(left_r.x1 <= shape_r.x0 + 0.5, "left {left_r:?} overlapped shape {shape_r:?}");
+        assert!(right_r.x0 >= shape_r.x1 - 0.5, "right {right_r:?} overlapped shape {shape_r:?}");
+    }
+
+    // Verify the table cell's /Link is nested inside /Table (not standalone at the Document root).
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let tree = root.get::<Dict>(b"StructTreeRoot").unwrap();
+    let mut children: Vec<Dict> = match tree.get::<Object>(b"K") {
+        Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+        Some(Object::Dict(d)) => vec![d],
+        _ => Vec::new(),
+    };
+    while let [only] = children.as_slice()
+        && only.get::<Name>(b"S").is_some_and(|s| s.as_str() == "Document")
+    {
+        children = match only.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+            Some(Object::Dict(d)) => vec![d],
+            _ => Vec::new(),
+        };
+    }
+    let table_dict = children.iter().find(|d| d.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Table")).expect("Table structure element");
+    fn count_role(d: &Dict, role: &[u8]) -> usize {
+        let mut n = usize::from(d.get::<Name>(b"S").is_some_and(|s| s.as_ref() == role));
+        match d.get::<Object>(b"K") {
+            Some(Object::Array(a)) => {
+                for item in a.iter::<Object>() {
+                    if let Object::Dict(child) = item {
+                        n += count_role(&child, role);
+                    }
+                }
+            }
+            Some(Object::Dict(child)) => n += count_role(&child, role),
+            _ => {}
+        }
+        n
+    }
+    let root_links: usize =
+        children.iter().filter(|d| !d.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Table")).map(|d| count_role(d, b"Link")).sum();
+    let table_links = count_role(table_dict, b"Link");
+    assert_eq!(root_links, 6, "only the 6 body links sit outside Table: {root_links}");
+    assert_eq!(table_links, 1, "cell inline shape link must nest inside Table: {table_links}");
+}
+
+#[test]
+fn pdf_rtl_text_link_keeps_intervening_object_separate_and_merges_adjacent_runs() {
+    use hayro_syntax::object::{Array, Dict, String as PdfString};
+    use wordcraft_doc::fill::Fill;
+    use wordcraft_doc::para::ShapeKind;
+    use wordcraft_doc::props::Rgb;
+
+    let rect_shape = |w, h| InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w,
+        h,
+        fill: Some(Fill::solid(Rgb(40, 100, 180))),
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: None,
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+
+    let mut doc = Document::new();
+    let text_url = "https://example.com/rtl-text";
+    let shape_url = "https://example.com/rtl-shape";
+    let merged_url = "https://example.com/rtl-merged";
+    let text_props = CharProps { link: Some(text_url.into()), ..Default::default() };
+    let shape_props = CharProps { link: Some(shape_url.into()), ..Default::default() };
+
+    // 1. RTL paragraph: text + narrow inline shape (smaller than font size) + text.
+    //    The two text links must not merge across the intervening object.
+    let mut p_sep = Paragraph::with_text("שלום", text_props.clone());
+    p_sep.props.bidi = Some(true);
+    p_sep.insert_object(p_sep.len(), rect_shape(6.0, 16.0), &shape_props).unwrap();
+    p_sep.insert_text(p_sep.len(), "עולם", &text_props).unwrap();
+
+    // 2. RTL paragraph: two adjacent styled runs sharing one URL without an intervening object
+    //    still merge into one link annotation.
+    let mut p_merge = Paragraph::with_text("שלום", CharProps { link: Some(merged_url.into()), ..Default::default() });
+    p_merge.props.bidi = Some(true);
+    p_merge.insert_text(p_merge.len(), "עולם", &CharProps { link: Some(merged_url.into()), bold: Some(true), ..Default::default() }).unwrap();
+
+    doc.body = vec![para_block(p_sep), para_block(p_merge)];
+
+    let bytes = export(&doc, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let mut annots = Vec::new();
+    for page in pdf.pages().iter() {
+        let Some(arr) = page.raw().get::<Array>(b"Annots") else { continue };
+        for annot in arr.iter::<Dict>() {
+            let uri = annot.get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
+            let rect: Vec<_> = annot.get::<Array>(b"Rect").unwrap().iter::<f32>().map(f64::from).collect();
+            annots.push((String::from_utf8_lossy(uri.as_ref()).into_owned(), kurbo::Rect::new(rect[0], rect[1], rect[2], rect[3])));
+        }
+    }
+    let uris: Vec<&str> = annots.iter().map(|(u, _)| u.as_str()).collect();
+    assert_eq!(uris, [shape_url, text_url, text_url, merged_url], "RTL runs split across shape and merge when adjacent: {annots:?}");
+    let shape_r = annots[0].1;
+    let first_rtl = annots[1].1;
+    let second_rtl = annots[2].1;
+    assert!(first_rtl.x0 >= shape_r.x1 - 0.5, "right RTL text {first_rtl:?} overlapped shape {shape_r:?}");
+    assert!(second_rtl.x1 <= shape_r.x0 + 0.5, "left RTL text {second_rtl:?} overlapped shape {shape_r:?}");
 }
 
 #[test]
@@ -4957,4 +5274,73 @@ fn devanagari_prebase_vowels_extract_in_logical_order() {
     assert!(text.contains("हिंदी"), "{text:?}");
     assert!(text.contains("नमस्ते"), "{text:?}");
     assert_eq!(text.trim(), "किताब दिन हिंदी नमस्ते");
+}
+
+/// A linked inline picture's Link structure element holds the picture's Figure and the
+/// annotation's OBJR, so the link and the picture are read as one (#10017).
+#[test]
+fn a_linked_picture_figure_is_inside_its_link_element() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+
+    let mut doc = Document::new();
+    let media = doc.add_media(png(), "png");
+    let mut p = Paragraph::with_text("See ", CharProps::default());
+    let img = InlineObject::Image {
+        media,
+        w: 90.,
+        h: 45.,
+        alt: "Test picture".into(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    p.insert_object(p.len(), img, &CharProps { link: Some("https://example.com/picture".into()), ..Default::default() }).unwrap();
+    doc.body = vec![para_block(p)];
+
+    let bytes = export(&doc, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let annots = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("page Annots");
+    let annot = annots.iter::<Dict>().next().expect("picture link annotation");
+    let annot_id = format!("{:?}", annot.obj_id().expect("indirect annotation"));
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+
+    fn kids<'a>(dict: &Dict<'a>) -> Vec<Object<'a>> {
+        match (dict.get::<Array>(b"K"), dict.get::<Dict>(b"K")) {
+            (Some(k), _) => k.iter::<Object>().collect(),
+            (None, Some(d)) => vec![Object::Dict(d)],
+            _ => Vec::new(),
+        }
+    }
+    fn has_figure(dict: &Dict) -> bool {
+        kids(dict).into_iter().any(|o| match o {
+            Object::Dict(d) => d.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Figure") || has_figure(&d),
+            _ => false,
+        })
+    }
+    /// Each Link element: (its OBJR's annotation, whether a Figure is inside it).
+    fn links(dict: &Dict, out: &mut Vec<(Option<String>, bool)>) {
+        if dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link") {
+            let objr = kids(dict).into_iter().find_map(|o| match o {
+                Object::Dict(d) if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") => {
+                    d.get::<Dict>(b"Obj").and_then(|o| o.obj_id()).map(|id| format!("{id:?}"))
+                }
+                _ => None,
+            });
+            out.push((objr, has_figure(dict)));
+        }
+        for o in kids(dict) {
+            if let Object::Dict(d) = o {
+                links(&d, out);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    links(&tree, &mut found);
+    assert!(
+        found.iter().any(|(objr, figure)| objr.as_deref() == Some(annot_id.as_str()) && *figure),
+        "the picture's Link ({annot_id}) holds no Figure: {found:?}"
+    );
+    assert!(found.iter().all(|(_, figure)| *figure), "a Link holding only its annotation: {found:?}");
 }

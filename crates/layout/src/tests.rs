@@ -5694,6 +5694,73 @@ fn runs_differing_only_in_link_or_decoration_keep_their_own_style() {
 }
 
 #[test]
+fn inline_objects_keep_underline_and_revision_marks() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{CharProps, Underline};
+    let pic = |w, h| InlineObject::Image {
+        media: "pic".into(),
+        w,
+        h,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        ole: None,
+        fx: Default::default(),
+    };
+
+    // 1. Underlined hyperlink text containing an inline picture splits `Draw::Glyphs` around the
+    //    picture while keeping one continuous underline under text + picture + text.
+    let props = CharProps { underline: Some(Underline::Single), link: Some("https://example.com/".into()), ..Default::default() };
+    let mut d = Document::new();
+    let mut p = Paragraph::with_text("Left", props.clone());
+    p.insert_object(p.len(), pic(30.0, 14.0), &props).unwrap();
+    p.insert_text(p.len(), "Right", &props).unwrap();
+    d.body = vec![Arc::new(Block::Para(p))];
+    let l = lay(&d);
+    let items = display::page_display(&d, &l.pages[0], &display::DisplayOptions::default());
+    let glyphs: Vec<&str> =
+        items.iter().filter_map(|i| if let display::Draw::Glyphs { text, .. } = i { Some(text.as_str()) } else { None }).collect();
+    assert_eq!(glyphs, ["Left", "Right"], "glyph runs split around inline object");
+    let img_rect = items.iter().find_map(|i| if let display::Draw::Image { rect, .. } = i { Some(*rect) } else { None }).expect("inline image");
+    let underlines: Vec<(f32, f32)> =
+        items.iter().filter_map(|i| if let display::Draw::Line { x0, x1, .. } = i { Some((*x0, *x1)) } else { None }).collect();
+    assert_eq!(underlines.len(), 1, "one continuous underline across text and picture: {underlines:?}");
+    assert!(underlines[0].0 < img_rect.x && underlines[0].1 > img_rect.right(), "{:?} vs {:?}", underlines[0], img_rect);
+
+    // 2. A tracked-deleted inline picture on its own gets strikethrough or caret marks.
+    let mut d_del = Document::new();
+    let mut p_del = Paragraph::new();
+    p_del.insert_object(0, pic(28.0, 14.0), &CharProps { del: Some(1), ..Default::default() }).unwrap();
+    d_del.body = vec![Arc::new(Block::Para(p_del))];
+    let l_del = lay(&d_del);
+    let mut opts = display::DisplayOptions { markup: true, ..Default::default() };
+    let del_items = display::page_display(&d_del, &l_del.pages[0], &opts);
+    let del_img = del_items.iter().find_map(|i| if let display::Draw::Image { rect, .. } = i { Some(*rect) } else { None }).expect("deleted image");
+    assert!(
+        del_items.iter().any(|i| matches!(i, display::Draw::Line { x0, x1, .. } if *x0 <= del_img.x + 0.1 && *x1 >= del_img.right() - 0.1)),
+        "deleted inline picture gets strikethrough: {del_items:?}"
+    );
+    opts.revisions.delete_mark = display::DeleteMark::Caret;
+    let caret_items = display::page_display(&d_del, &l_del.pages[0], &opts);
+    let caret_lines: Vec<_> =
+        caret_items.iter().filter(|i| matches!(i, display::Draw::Line { x0, y0, x1, y1, .. } if x0 != x1 && y0 != y1)).collect();
+    assert_eq!(caret_lines.len(), 2, "deleted inline picture gets caret mark: {caret_items:?}");
+
+    // 3. A tracked-inserted inline picture on its own gets its insertion underline.
+    let mut d_ins = Document::new();
+    let mut p_ins = Paragraph::new();
+    p_ins.insert_object(0, pic(28.0, 14.0), &CharProps { ins: Some(1), ..Default::default() }).unwrap();
+    d_ins.body = vec![Arc::new(Block::Para(p_ins))];
+    let l_ins = lay(&d_ins);
+    let ins_items = display::page_display(&d_ins, &l_ins.pages[0], &display::DisplayOptions { markup: true, ..Default::default() });
+    let ins_img = ins_items.iter().find_map(|i| if let display::Draw::Image { rect, .. } = i { Some(*rect) } else { None }).expect("inserted image");
+    assert!(
+        ins_items.iter().any(|i| matches!(i, display::Draw::Line { x0, x1, .. } if *x0 <= ins_img.x + 0.1 && *x1 >= ins_img.right() - 0.1)),
+        "inserted inline picture gets underline: {ins_items:?}"
+    );
+}
+
+#[test]
 fn web_view_is_one_page() {
     crate::test_fonts();
     let d = Document::from_text(&"text ".repeat(3000));
