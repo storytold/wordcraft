@@ -290,6 +290,15 @@ fn save_privacy_checkboxes_set_the_privacy_options() {
     with_model(&mut a, true, |m| m.set("save.removePersonalInfo", PrefValue::Bool(false)));
     assert!(!a.session.doc.settings.remove_personal_info, "and off again");
 
+    // The font embedding checkboxes set the document's font embedding settings.
+    with_model(&mut a, true, |m| m.set("save.embedFonts", PrefValue::Bool(true)));
+    with_model(&mut a, true, |m| m.set("save.embedSystemFonts", PrefValue::Bool(true)));
+    with_model(&mut a, true, |m| m.set("save.saveSubsetFonts", PrefValue::Bool(true)));
+    let embedding = a.session.run("file.fontEmbedding", &json!({})).unwrap();
+    assert_eq!(embedding, json!({"embedFonts": true, "embedSystemFonts": true, "saveSubsetFonts": true}));
+    with_model(&mut a, true, |m| m.set("save.embedFonts", PrefValue::Bool(false)));
+    assert!(!a.session.doc.settings.embed_true_type_fonts, "and off again");
+
     with_model(&mut a, true, |m| m.set("display.statusCount", PrefValue::Choice("characters".into())));
     assert_eq!(a.ui.status_count, StatusCount::Characters);
     with_model(&mut a, true, |m| m.set("advanced.units", PrefValue::Choice("millimeters".into())));

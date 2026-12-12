@@ -8,9 +8,9 @@ mod fit;
 mod model_bridge;
 
 pub use craft_docx::{
-    DEFAULT_SPIN_COUNT, DocxError, EmbeddedFont, Flavor, MAX_PASSWORD_CHARS, MAX_SOURCES, MAX_XML_FILE, PASSWORD_REQUIRED, PasswordCheck,
-    WRONG_PASSWORD, XmlKind, check_password, check_protection_password, encrypt, encrypt_standard_for_tests, encrypt_with_spin_count, package_title,
-    protection_hash, sniff_xml,
+    DEFAULT_SPIN_COUNT, DocxError, EmbeddedFont, Flavor, FontFace, FontToEmbed, MAX_PASSWORD_CHARS, MAX_SOURCES, MAX_XML_FILE, PASSWORD_REQUIRED,
+    PasswordCheck, WRONG_PASSWORD, XmlKind, check_password, check_protection_password, encrypt, encrypt_standard_for_tests, encrypt_with_spin_count,
+    package_title, protection_hash, sniff_xml,
 };
 
 pub fn decrypt(bytes: &[u8], password: Option<&str>) -> Result<Vec<u8>, DocxError> {
@@ -89,6 +89,26 @@ pub fn write(doc: &wordcraft_doc::Document) -> Result<Vec<u8>, DocxError> {
 pub fn write_as(doc: &wordcraft_doc::Document, flavor: Flavor) -> Result<Vec<u8>, DocxError> {
     let shared = to_shared_model(doc)?;
     craft_docx::write_as(&shared, flavor)
+}
+
+/// Write a document with a specific package flavor, embedding the fonts it uses: `resolve` is
+/// asked for each font the document names and returns the files of the faces to embed (ECMA-376
+/// Part 1 §17.8). A font it returns no file for is not embedded.
+pub fn write_as_embedding(
+    doc: &wordcraft_doc::Document,
+    flavor: Flavor,
+    resolve: &mut dyn FnMut(&str) -> Vec<(FontFace, Vec<u8>)>,
+) -> Result<Vec<u8>, DocxError> {
+    let mut shared = to_shared_model(doc)?;
+    let files: Vec<FontToEmbed> = craft_docx::used_fonts(&shared)
+        .iter()
+        .filter_map(|name| {
+            let faces = resolve(name);
+            (!faces.is_empty()).then(|| FontToEmbed { name: name.clone(), faces })
+        })
+        .collect();
+    craft_docx::embed_fonts(&mut shared, &files);
+    craft_docx::write_as_with_options(&shared, flavor, craft_docx::WriteOptions::default())
 }
 
 /// Write a document as a Flat OPC XML file.

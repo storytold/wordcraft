@@ -179,6 +179,36 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("file.privacy", "Privacy Settings", "File › Options › Save", |s, _| Ok(privacy(s)))
             .params(r#"{} → {"removePersonalInfo": bool, "removeDateTime": bool} (file.privacyOptions changes them)"#)
             .pure(),
+        // File › Options › Save: the document's font embedding settings, honoured when it is
+        // saved as .docx (the fonts it uses are written into the file). Changing them is a
+        // document change (undoable, refused on a protected document); reading them is
+        // "file.fontEmbedding", which changes nothing.
+        CommandSpec::new("file.embedFonts", "Embed Fonts in File", "File › Options › Save", |s, v| {
+            let fonts = p::bool(v, "embedFonts");
+            let system = p::bool(v, "embedSystemFonts");
+            let subset = p::bool(v, "saveSubsetFonts");
+            if fonts.is_none() && system.is_none() && subset.is_none() {
+                return Err(CmdError::Params(
+                    "give embedFonts, embedSystemFonts or saveSubsetFonts (file.fontEmbedding reads them)".into(),
+                ));
+            }
+            if let Some(on) = fonts {
+                s.doc.settings.embed_true_type_fonts = on;
+            }
+            if let Some(on) = system {
+                s.doc.settings.embed_system_fonts = on;
+            }
+            if let Some(on) = subset {
+                s.doc.settings.save_subset_fonts = on;
+            }
+            Ok(font_embedding(s))
+        })
+        .params(
+            r#"{"embedFonts"?: bool (write the fonts the document uses into the saved file), "embedSystemFonts"?: bool (write the common system fonts too), "saveSubsetFonts"?: bool (embed only the characters the document uses; the fonts are written in full for now)} — at least one"#,
+        ),
+        CommandSpec::new("file.fontEmbedding", "Font Embedding", "File › Options › Save", |s, _| Ok(font_embedding(s)))
+            .params(r#"{} → {"embedFonts": bool, "embedSystemFonts": bool, "saveSubsetFonts": bool} (file.embedFonts changes them)"#)
+            .pure(),
         CommandSpec::new("document.inspect", "Inspect Document", "Agents", inspect).params(r#"{"text"?: bool}"#).pure(),
         CommandSpec::new("document.text", "Document Text", "Agents", |s, v| {
             let story = super::story_param(s, v);
@@ -214,6 +244,15 @@ pub fn specs() -> Vec<CommandSpec> {
 /// The document's privacy settings, as `file.privacy` and `file.privacyOptions` return them.
 fn privacy(s: &Session) -> Value {
     json!({"removePersonalInfo": s.doc.settings.remove_personal_info, "removeDateTime": s.doc.settings.remove_date_time})
+}
+
+/// The document's font embedding settings, as "file.fontEmbedding" and "file.embedFonts" return them.
+fn font_embedding(s: &Session) -> Value {
+    json!({
+        "embedFonts": s.doc.settings.embed_true_type_fonts,
+        "embedSystemFonts": s.doc.settings.embed_system_fonts,
+        "saveSubsetFonts": s.doc.settings.save_subset_fonts,
+    })
 }
 
 /// Open a new document beside the open ones and make it active: a blank one in the saved

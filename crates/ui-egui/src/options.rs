@@ -283,6 +283,9 @@ impl<'a> OptionsModel<'a> {
             "save" => vec![
                 ("save.removePersonalInfo", Bool(false)),
                 ("save.removeDateTime", Bool(false)),
+                ("save.embedFonts", Bool(false)),
+                ("save.embedSystemFonts", Bool(false)),
+                ("save.saveSubsetFonts", Bool(false)),
                 ("save.defaultFileLocation", Text(String::new())),
             ],
             "language" => vec![("language.interface", Choice(crate::i18n::AUTO.to_string())), ("language.dictionariesFolder", Text(String::new()))],
@@ -483,6 +486,21 @@ impl PreferencesModel for OptionsModel<'_> {
                             settings.remove_date_time,
                         )
                         .help(tl!("The document you are editing keeps the names and dates; only the saved file leaves them out.")),
+                    ],
+                ),
+                // The open document's `file.embedFonts` (#6329): the fonts it uses are written
+                // into the file it is saved as, so it looks the same on a computer that doesn't
+                // have them.
+                GroupSpec::new(
+                    Some(tl!("Fonts for this document")),
+                    vec![
+                        b("save.embedFonts", tl!("Embed fonts in the file"), settings.embed_true_type_fonts).help(tl!(
+                            "The fonts this document uses are written into the file, so it looks the same on a computer that doesn't have them."
+                        )),
+                        b("save.embedSystemFonts", tl!("Embed the common system fonts too"), settings.embed_system_fonts)
+                            .help(tl!("The fonts every system has are left out of the file unless you ask for them.")),
+                        b("save.saveSubsetFonts", tl!("Embed only the characters used in the document"), settings.save_subset_fonts)
+                            .help(tl!("The fonts are written in full for now; the setting is kept for Word.")),
                     ],
                 ),
             ];
@@ -705,6 +723,9 @@ impl PreferencesModel for OptionsModel<'_> {
             }
             ("save.removePersonalInfo", Bool(v)) => self.run("file.privacyOptions", json!({"removePersonalInfo": v})),
             ("save.removeDateTime", Bool(v)) => self.run("file.privacyOptions", json!({"removeDateTime": v})),
+            ("save.embedFonts", Bool(v)) => self.run("file.embedFonts", json!({"embedFonts": v})),
+            ("save.embedSystemFonts", Bool(v)) => self.run("file.embedFonts", json!({"embedSystemFonts": v})),
+            ("save.saveSubsetFonts", Bool(v)) => self.run("file.embedFonts", json!({"saveSubsetFonts": v})),
             ("save.defaultFileLocation", Text(t)) => self.options(json!({"defaultFileLocation": t.trim()})),
             ("language.interface", Choice(c)) => self.run("ui.language", json!({"value": c})),
             ("proofing.customDictionaryFile", Text(t)) => {

@@ -9,6 +9,7 @@
 
 pub mod color;
 pub mod download;
+pub mod embed;
 mod fontdb;
 pub mod math;
 mod script;

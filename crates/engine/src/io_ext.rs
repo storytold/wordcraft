@@ -82,6 +82,20 @@ pub(crate) fn draw_charts(doc: &mut Document, odf: bool) {
 pub fn save(ext: &str, doc: &Document, opts: &crate::io::ExportOptions) -> Option<Result<Vec<u8>, String>> {
     // .docx/.docm/.dotx/.dotm: the extension picks the package flavour Word expects.
     if let Some(flavor) = wordcraft_docx::Flavor::from_ext(ext) {
+        // The fonts the document uses are written into the file when the document asks for it
+        // (File › Options › Save: "Embed fonts in the file").
+        if doc.settings.embed_true_type_fonts {
+            let common = doc.settings.embed_system_fonts;
+            return Some(
+                wordcraft_docx::write_as_embedding(doc, flavor, &mut |name| {
+                    if !common && crate::embed::is_common_system_font(name) {
+                        return Vec::new();
+                    }
+                    crate::embed::embeddable_faces(name)
+                })
+                .map_err(|e| e.to_string()),
+            );
+        }
         return Some(wordcraft_docx::write_as(doc, flavor).map_err(|e| e.to_string()));
     }
     match ext {

@@ -576,6 +576,8 @@ impl WordApp {
                 | "file.rename"
                 | "file.privacy"
                 | "file.privacyOptions"
+                | "file.fontEmbedding"
+                | "file.embedFonts"
                 | "file.setAuthor"
                 | "file.compatibility"
                 | "file.encrypt"
