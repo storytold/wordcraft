@@ -3626,3 +3626,66 @@ fn cr8303_fix2_spurious_footnotes_role_does_not_displace_custom_xml_grade() {
         assert_eq!((finding.severity, finding.evidence), grade, "{label}: {finding:?}");
     }
 }
+
+/// Astra fix-round-2 review (Medium): XML discovery admitted a part solely through an
+/// effectively external link. With an uppercase `+XML` content-type suffix the case-sensitive
+/// inventory check misses the part, but the case-insensitive Settings classifier matches it —
+/// so a DTD-defaulted (or internal) officeDocument link pulled the part into the XML scan and
+/// its internal-ENTITY DOCTYPE graded Error, while explicit External produced no finding.
+/// `classified_xml_parts` must build `role_targets` from effectively internal edges only.
+/// The lowercase `+xml` control reaches the Settings cell in every mode independently of the
+/// link, through the content type alone.
+#[test]
+fn cr8303_fix2_xml_discovery_skips_dtd_defaulted_external_role_targets() {
+    const SETTINGS_UPPER: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+XML";
+    const SETTINGS_LOWER: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml";
+    let item = format!(r#"<?xml version="1.0"?><!DOCTYPE w:settings [<!ENTITY greeting "hello">]><w:settings {NS}/>"#).into_bytes();
+    let rel = |mode: &str| format!(r#"<Relationship Id="m" Type="{R_NS}/officeDocument" Target="item.xml"{mode}/>"#);
+    let run = |ct_value: &str, doc_rels: Vec<u8>| {
+        let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/item.xml", ct_value)]);
+        validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels),
+            ("word/item.xml".to_string(), item.clone()),
+        ]))
+    };
+    let doctype_finding = |report: &wordcraft_validate::Report| {
+        report.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/item.xml")).map(|f| (f.severity, f.evidence))
+    };
+    let modes: [(&str, Vec<u8>); 3] = [
+        ("explicit-internal", common::rels_xml(&rel(r#" TargetMode="Internal""#))),
+        ("explicit-external", common::rels_xml(&rel(r#" TargetMode="External""#))),
+        (
+            "dtd-defaulted-external",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}</Relationships>"#,
+                rel("")
+            )
+            .into_bytes(),
+        ),
+    ];
+    // Uppercase suffix: only an effectively internal link admits the part to the scan, so only
+    // explicit Internal produces a finding. The defaulted run's verdict is Incomplete because
+    // its own ATTLIST-bearing rels part is incomplete — the same property every DTD-default
+    // fixture in this suite carries — not because the part was admitted.
+    for (label, doc_rels) in &modes {
+        let report = run(SETTINGS_UPPER, doc_rels.clone());
+        if *label == "explicit-internal" {
+            assert_eq!(doctype_finding(&report), Some((Severity::Error, Evidence::ByConstruction)), "{label}: {report:?}");
+            assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        } else {
+            assert_eq!(doctype_finding(&report), None, "{label}: effectively external link must not admit the part: {report:?}");
+        }
+        if *label == "dtd-defaulted-external" {
+            assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+        }
+    }
+    // Lowercase control: the content type alone classifies the part in every mode.
+    for (label, doc_rels) in &modes {
+        let report = run(SETTINGS_LOWER, doc_rels.clone());
+        assert_eq!(doctype_finding(&report), Some((Severity::Error, Evidence::ByConstruction)), "lowercase control {label}: {report:?}");
+        assert_eq!(report.verdict, Verdict::Fail, "lowercase control {label}: {report:?}");
+    }
+}

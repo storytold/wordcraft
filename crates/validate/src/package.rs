@@ -974,6 +974,7 @@ fn classified_xml_parts(
         }
         for r in &rp.rels {
             if is_xml_relationship_kind(&r.kind)
+                && !r.is_effective_external()
                 && let Some(t) = &r.target_abs
             {
                 role_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
