@@ -229,6 +229,11 @@ pub(super) struct Undo {
     /// The column block or whole cells the selection was (undoing brings the selection back as
     /// it was).
     pub(super) column: Option<ColumnBlock>,
+    /// The heading-map provenance of THIS document at the checkpoint. Undo restores the state
+    /// before the step (so Repeat re-applies an undone write); Redo restores the state after it
+    /// (so Repeat keeps the application). Only this document's entry travels with an undo step:
+    /// undo stacks are per document, while the provenance table is session-wide (#10126 review).
+    pub(super) heading_applied: Option<crate::session::HeadingApplied>,
 }
 
 /// The number of edit locations Go Back cycles through (Word: four).

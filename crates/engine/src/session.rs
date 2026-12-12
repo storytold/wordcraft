@@ -25,6 +25,15 @@ mod run;
 mod snapshot;
 
 use crate::doc_state;
+
+/// Provenance of one document's last `applyHeadingStyles`: which map produced it and which
+/// paragraphs that application actually wrote. Reuse on `edit.repeat` only when the map identity
+/// matches — a later application of a different map must not inherit these paths (#10126 review).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeadingApplied {
+    pub(crate) map_sig: String,
+    pub(crate) paths: BTreeSet<Path>,
+}
 use crate::ime as ime_state;
 use crate::locale;
 use crate::prefs;
@@ -223,7 +232,7 @@ pub struct Session {
     /// document must still find its own record. Undo/Redo clears the active document's entry
     /// because the recorded write no longer exists in the restored document. A no-op replay
     /// carries the entry forward instead of replacing it with an empty set (#10126 round-6 review).
-    pub heading_applied: std::collections::BTreeMap<u64, BTreeSet<Path>>,
+    pub heading_applied: std::collections::BTreeMap<u64, HeadingApplied>,
     /// Macro being recorded: (name, steps).
     pub recording: Option<(String, Vec<(String, Value)>)>,
     pub macros: std::collections::BTreeMap<String, Vec<(String, Value)>>,

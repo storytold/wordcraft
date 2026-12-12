@@ -715,7 +715,7 @@ fn style_applied(s: &Session, p: &wordcraft_doc::Paragraph, id: &str, body_id: O
 /// Validate every target the command would apply before changing any paragraph. Format-only
 /// protection does not run a protected-region post-check, so a locked style would otherwise be
 /// changed silently.
-fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bool) -> Result<(), CmdError> {
+fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bool, sig: &str) -> Result<(), CmdError> {
     let cache = heading_style_cache(s);
     // Resolve the Body destination once and use it for availability, preflight and the write so
     // a localized default (`Normalny`) is treated exactly like `Normal` (#10126 review).
@@ -768,7 +768,9 @@ fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bo
         if mapped.is_none()
             && use_map
             && s.replaying
-            && s.heading_applied.get(&s.document_id()).is_some_and(|paths| paths.contains(&path))
+            && s.heading_applied.get(&s.document_id()).is_some_and(|h| {
+                h.map_sig == sig && h.paths.contains(&path)
+            })
         {
             continue;
         }
@@ -841,6 +843,27 @@ enum Target {
     Keep,
     Body,
     Heading(u8),
+}
+
+/// Canonical identity of the map an apply used. Length-prefixed so a style id containing `=`
+/// or `|` cannot collide with another row, and `use_map` distinguishes `{}` (prefix-only) from
+/// `{"map":[]}` (an explicit empty map). The replayed `last_command` JSON is unchanged, so this
+/// signature is stable across apply / preflight / repeat (#10126 round-7 review).
+fn map_signature(use_map: bool, map: &BTreeMap<String, Target>) -> String {
+    let mut sig = if use_map { "m".to_string() } else { "p".to_string() };
+    for (id, target) in map {
+        let t = match target {
+            Target::Keep => "k".to_string(),
+            Target::Body => "b".to_string(),
+            Target::Heading(level) => format!("h{level}"),
+        };
+        sig.push('|');
+        sig.push_str(&id.len().to_string());
+        sig.push(':');
+        sig.push_str(id);
+        sig.push_str(&t);
+    }
+    sig
 }
 
 fn is_cover_or_title_style(id: &str, name: &str) -> bool {
@@ -1068,7 +1091,8 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
             }
         }
     }
-    check_locked_targets(s, &map, use_map)?;
+    let sig = map_signature(use_map, &map);
+    check_locked_targets(s, &map, use_map, &sig)?;
 
     // Guard against an `edit.repeat` replay re-reading the numbering prefix of paragraphs an
     // earlier application of this map already wrote — otherwise their chosen heading/body target
@@ -1083,7 +1107,10 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
     // restored away (#10126 round-6 review, findings 4897064563 / 4897064570).
     let doc = s.document_id();
     let applied_paths: BTreeSet<Path> = if s.replaying {
-        s.heading_applied.get(&doc).cloned().unwrap_or_default()
+        s.heading_applied.get(&doc)
+            .filter(|h| h.map_sig == sig)
+            .map(|h| h.paths.clone())
+            .unwrap_or_default()
     } else { BTreeSet::new() };
     // Paths this call actually writes, recorded for a later repeat. A replay starts from the
     // recorded set so a no-op replay cannot clear it (a second Repeat would otherwise re-infer
@@ -1199,7 +1226,7 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
 
     // Record this call's actual writes, stamped with the owning document, for a later repeat.
     // On a replay `written` already contains the guarded paths, so a no-op keeps the record.
-    s.heading_applied.insert(doc, written);
+    s.heading_applied.insert(doc, crate::session::HeadingApplied { map_sig: sig, paths: written });
     s.status = format!("Heading styles applied: {new_headings} new, {releveled} releveled, {set_body} body");
     Ok(json!({
         "newHeadings": new_headings,
@@ -2193,6 +2220,84 @@ mod tests {
         s.doc.settings.protect_formatting = true;
         let err = s.run("edit.repeat", &json!({})).unwrap_err().to_string();
         assert!(err.contains("locked"), "prefix-only replay must validate the write: {err}");
+    }
+
+    #[test]
+    fn rejected_transaction_leaves_no_provenance() {
+        // With a read-only document and an editable exception elsewhere, a Heading1 -> keep map
+        // on the protected `1.1 Scope` still writes Heading2 through prefix inference. The
+        // protected-region post-check refuses the command and restores Normal; the recorded path
+        // must be rolled back with it, or Repeat reports unchanged for a write that never
+        // committed (#10126 round-7 review, finding 4897182122).
+        let mut s = session("1.1 Scope\nFill in here.");
+        s.run("select.text", &json!({"text": "Fill in here."})).unwrap();
+        s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+        s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+        let map = json!({"map": [{"styleId": "Heading1", "target": "keep"}]});
+        let err = s.run("tools.applyHeadingStyles", &map).unwrap_err().to_string();
+        assert!(err.contains("only the editable regions"), "{err}");
+        assert_eq!(style(&s, 0), "Normal", "the post-check restored the document");
+
+        let before = s.heading_applied.clone();
+        let repeat = s.run("edit.repeat", &json!({})).unwrap_err().to_string();
+        assert!(repeat.contains("only the editable regions"), "the replay must retry: {repeat}");
+        assert_eq!(s.heading_applied, before, "a rejected replay leaves provenance unchanged");
+    }
+
+    #[test]
+    fn redo_restores_the_recorded_paragraph() {
+        // Redo brings back the applied Heading1; its provenance must come back too, or Repeat
+        // finds no Normal row and re-infers `1.1` to Heading2. Undo→Repeat must still re-apply
+        // the undone write (#10126 round-7 review, finding 4897182126).
+        let map = json!({"map": [{"styleId": "Normal", "target": "h1"}]});
+
+        // Undo→Repeat: no provenance after Undo, so the prefix is re-inferred.
+        let mut undone = session("1.1 Scope");
+        undone.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(style(&undone, 0), "Heading1");
+        undone.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(style(&undone, 0), "Normal");
+        undone.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&undone, 0), "Heading1", "Undo→Repeat re-applies the undone write via the map row");
+
+        // Undo→Redo→Repeat: provenance returns with the applied heading, so Repeat keeps it.
+        let mut redone = session("1.1 Scope");
+        redone.run("tools.applyHeadingStyles", &map).unwrap();
+        redone.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(style(&redone, 0), "Normal");
+        redone.run("edit.redo", &json!({})).unwrap();
+        assert_eq!(style(&redone, 0), "Heading1", "Redo restored the applied heading");
+        redone.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&redone, 0), "Heading1", "Repeat after Redo keeps the restored product");
+    }
+
+    #[test]
+    fn provenance_is_reused_only_for_the_same_map() {
+        // A's record came from `Normal -> h1`; replaying B's different map after switching back
+        // must not reuse it — Heading1 has no row in B's map, so a fresh application of B's map
+        // infers Heading2. Consecutive repeats of the same map must still keep the record
+        // (#10126 round-7 review, finding 4897182118).
+        let mut s = session("1.1 Scope");
+        let a = s.document_id();
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+        s.run("tools.applyHeadingStyles", &json!({"map": [{"styleId": "Heading1", "target": "body"}]})).unwrap();
+        assert_eq!(style(&s, 0), "Normal", "A's first map produced the Body target");
+
+        let b = s.add_document(Document::from_text("1.1 Scope"));
+        s.activate(b).unwrap();
+        s.run("tools.applyHeadingStyles", &json!({"map": [{"styleId": "Heading2", "target": "keep"}]})).unwrap();
+
+        s.activate(a).unwrap();
+        s.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&s, 0), "Heading2", "B's map must not reuse A's record from a different map");
+
+        // Same-map consecutive repeats still preserve the recorded product.
+        let mut s2 = session("1.1 Scope");
+        let map = json!({"map": [{"styleId": "Normal", "target": "h1"}]});
+        s2.run("tools.applyHeadingStyles", &map).unwrap();
+        s2.run("edit.repeat", &json!({})).unwrap();
+        s2.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&s2, 0), "Heading1", "same map keeps its recorded product");
     }
 
     #[test]
