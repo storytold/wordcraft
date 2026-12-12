@@ -1277,6 +1277,14 @@ fn missing_percent_encoded_target_still_dangles() {
 }
 
 #[test]
+fn encoded_separator_in_entry_name_is_not_a_path_separator() {
+    for entry in ["word/media%2Fimage1.png", "word/media%2fimage1.png", "word/media%5Cimage1.png", "word/media%5cimage1.png"] {
+        let report = validate(&image_doc(entry, "media/image1.png"));
+        assert_finding(&report, "REL-DANGLING", Some("word/_rels/document.xml.rels"));
+    }
+}
+
+#[test]
 fn target_with_query_and_fragment_resolves() {
     let mut d = Doc::minimal();
     d.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));

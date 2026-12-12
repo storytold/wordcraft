@@ -1659,7 +1659,9 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
 /// an entry name (dangling, reachability, ownership, content type) agree. An entry that matches as
 /// stored always wins; otherwise the first entry in archive order that matches after decoding.
 /// An entry whose name does not decode to valid UTF-8 is never a decoded fallback, so distinct
-/// invalid escapes cannot collapse onto the same lossy replacement text; likewise a target whose
+/// invalid escapes cannot collapse onto the same lossy replacement text, and an entry whose name
+/// encodes a separator (`%2F`, `%5C`) is never one either, since an encoded slash is not a path
+/// separator; likewise a target whose
 /// escapes did not decode to valid UTF-8 is never rewritten to a decoded fallback. When entry discovery is
 /// incomplete no decoded fallback is chosen: the exact spelling may sit beyond the examined prefix.
 fn align_targets_with_entries(entries: &[Entry], rels: &mut [RelsPart], entries_complete: bool) {
@@ -1679,6 +1681,11 @@ fn align_targets_with_entries(entries: &[Entry], rels: &mut [RelsPart], entries_
     let mut decoded: HashMap<String, &str> = HashMap::new();
     for e in entries.iter().filter(|e| !e.is_dir) {
         exact.insert(e.name.to_ascii_lowercase());
+        // An encoded `/` or `\` is a character of a segment, not a path separator, so decoding
+        // it would move the entry into another folder; such an entry only matches as stored.
+        if e.name.as_bytes().windows(3).any(|w| w[0] == b'%' && (w[1..].eq_ignore_ascii_case(b"2f") || w[1..].eq_ignore_ascii_case(b"5c"))) {
+            continue;
+        }
         if let Ok(name) = String::from_utf8(percent_decode_bytes(&e.name)) {
             decoded.entry(name.to_ascii_lowercase()).or_insert(e.name.as_str());
         }
