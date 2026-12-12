@@ -126,3 +126,31 @@ fn case3_entity_names_are_exact_not_unicode_trimmed() {
     assert!(!has_mc_note(&foreign), "{foreign:?}");
     assert!(has_rule(&foreign, "STRUCT-TC-NO-P"), "{foreign:?}");
 }
+
+#[test]
+fn case3_malformed_doctype_envelopes_do_not_establish_the_binding() {
+    // The refutation may only draw on a subset delivered inside a recognized DOCTYPE
+    // envelope: the exact uppercase keyword the prolog check requires, and nothing
+    // after the internal subset's closing bracket. Completeness of the declaration
+    // inventory alone does not establish the envelope.
+    let build = |dtd: &str| {
+        let mut doc = Doc::minimal();
+        doc.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0"?>{dtd}<w:document {NS}><w:body><w:tbl><w:tr><w:tc><x:AlternateContent xmlns:x="&n;"><w:p/></x:AlternateContent></w:tc></w:tr></w:tbl></w:body></w:document>"#
+            ),
+        );
+        validate_bytes(&doc.build())
+    };
+    for dtd in [
+        // The reader accepts a case-insensitive keyword; XML requires the exact one.
+        r#"<!doctype w:document [<!ENTITY n "urn:other">]>"#,
+        // A suffix after the subset's closing bracket is not part of the declaration.
+        r#"<!DOCTYPE w:document [<!ENTITY n "urn:other">] extra>"#,
+    ] {
+        let report = build(dtd);
+        assert!(has_mc_note(&report), "{dtd}: {report:?}");
+        assert!(!has_rule(&report, "STRUCT-TC-NO-P"), "{dtd}: {report:?}");
+    }
+}

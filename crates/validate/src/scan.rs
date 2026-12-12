@@ -933,6 +933,67 @@ pub(crate) fn doctype_in_prolog(text: &str) -> Option<DoctypeForm> {
     }
 }
 
+
+/// Whether the DOCTYPE declaration the reader delivered sits in the envelope the
+/// prolog check recognizes: the exact `<!DOCTYPE` keyword at the prolog position,
+/// and nothing but XML whitespace after the internal subset's closing bracket.
+/// The subset parser stops at the last bracket and would ignore a suffix, and the
+/// declaration inventory's completeness says nothing about the envelope, so the
+/// AlternateContent refutation may draw on the subset only when this holds.
+fn doctype_envelope_recognized(text: &str, decl: &[u8]) -> bool {
+    if doctype_in_prolog(text).is_none() {
+        return false;
+    }
+    let Ok(decl) = std::str::from_utf8(decl) else { return false };
+    let b = decl.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            None if depth > 0 && b[i..].starts_with(b"<!--") => match decl[i + 4..].find("-->") {
+                Some(end) => i += 4 + end + 3,
+                None => return false,
+            },
+            None if depth > 0 && b[i..].starts_with(b"<?") => match decl[i + 2..].find("?>") {
+                Some(end) => i += 2 + end + 2,
+                None => return false,
+            },
+            None => match c {
+                b'"' | b'\'' => {
+                    quote = Some(c);
+                    i += 1;
+                }
+                b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b']' => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        return decl[i..].chars().all(xml_space);
+                    }
+                }
+                _ => i += 1,
+            },
+        }
+    }
+    // No internal subset (or an unterminated one): the subset's own completeness
+    // gate already leaves the refutation nothing established to draw on.
+    true
+}
+
 fn xml_space(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '\r' | '\n')
 }
@@ -1301,7 +1362,13 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 entity_decls = decl_texts;
                 // A completely resolved subset contributes its plain-text expansions, so an
                 // AlternateContent candidate can refute the markup-compatibility reading.
-                plain_entities = complete_entities.as_ref().map(|_| plain_text_entities(&entity_decls));
+                // The refutation draws only on a subset delivered inside a recognized
+                // DOCTYPE envelope; a complete declaration inventory alone does not
+                // establish that the envelope was one.
+                plain_entities = complete_entities
+                    .as_ref()
+                    .filter(|_| doctype_envelope_recognized(text, e.as_ref()))
+                    .map(|_| plain_text_entities(&entity_decls));
             }
             Ok(Event::GeneralRef(e)) => {
                 let outside_err = if state.frames.is_empty() {
