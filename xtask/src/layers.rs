@@ -79,7 +79,8 @@ pub const UI_CRATES: &[&str] =
 
 /// Features on the `craft` umbrella crate that pull in `egui` or UI/windowing crates, including
 /// facade aliases that transitively enable one of them (e.g. `ui-app` enables `ui`).
-/// Derived from the `[features]` table of `craft` at the pinned craft-libs rev.
+/// Derived from the `[features]` table of `craft` at the pinned craft-libs rev; the test
+/// `craft_ui_features_cover_pinned_feature_table` checks it against a copy of that table.
 pub const CRAFT_UI_FEATURES: &[&str] = &[
     "ui",
     "ui-testing",
@@ -106,6 +107,19 @@ pub const CRAFT_UI_FEATURES: &[&str] = &[
     "draw",
     "imaging",
     "keymap-egui",
+    // craft-layers, craft-menu and craft-theme-editor depend on craft-ui and egui; craft-cloud-local on craft-ui.
+    "layers",
+    "menu",
+    "theme-editor",
+    "cloud-local",
+    // craft-text/font-picker turns on craft-text's and craft-font-manager's `ui`.
+    "text-font-picker",
+    // craft-gpu/startup brings eframe, craft-host/winit-adapter winit, and craft-platform/browser
+    // rfd (craft-web-host enables it).
+    "gpu-startup",
+    "host-winit-adapter",
+    "platform-browser",
+    "web-host",
 ];
 
 /// First layer allowed to use UI crates.
@@ -386,6 +400,64 @@ mod tests {
         assert!(matches!(&v[..], [Violation::UiBelowL6 { dep, .. }] if dep == "craft[ui-app]"), "{v:?}");
         assert!(check(&[c_feat("wordcraft-mcp", "craft", &["automation", "control", "settings"])]).is_empty());
         assert!(check(&[c_feat("wordcraft-ui-egui", "craft", &["ui", "window"])]).is_empty());
+    }
+
+    /// craft-libs crates that bring a UI crate in with their default features, at the pinned rev.
+    const UI_LIBS: &[&str] = &[
+        "craft-cloud-local",
+        "craft-cloud-ui",
+        "craft-color-ui",
+        "craft-draw",
+        "craft-imaging",
+        "craft-layers",
+        "craft-menu",
+        "craft-theme-editor",
+        "craft-web-host",
+    ];
+
+    /// `crate/feature` activations that turn on a UI crate in that crate (`*`: any crate).
+    const UI_DEP_FEATURES: &[(&str, &str)] = &[
+        ("*", "ui"),
+        ("*", "screen-testing"),
+        ("*", "suite"),
+        ("craft-keymap", "egui"),
+        ("craft-text", "font-picker"),
+        ("craft-gpu", "startup"),
+        ("craft-host", "winit-adapter"),
+        ("craft-platform", "browser"),
+    ];
+
+    /// Whether `feat` in the `craft` `[features]` table reaches a UI crate, through aliases too.
+    fn enables_ui(table: &serde_json::Map<String, Value>, feat: &str, seen: &mut Vec<String>) -> bool {
+        if seen.iter().any(|s| s == feat) {
+            return false;
+        }
+        seen.push(feat.to_owned());
+        let items: Vec<&str> = table.get(feat).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        items.into_iter().any(|item| {
+            let ui_lib = |dep: &str| is_ui_crate(dep) || UI_LIBS.contains(&dep);
+            if let Some(dep) = item.strip_prefix("dep:") {
+                return ui_lib(dep);
+            }
+            if let Some((dep, f)) = item.split_once('/') {
+                let dep = dep.strip_suffix('?').unwrap_or(dep);
+                return ui_lib(dep) || UI_DEP_FEATURES.iter().any(|(d, x)| (*d == "*" || *d == dep) && *x == f);
+            }
+            enables_ui(table, item, seen)
+        })
+    }
+
+    /// `fixtures/craft-features.json` is the `[features]` table of storytold/craft-libs
+    /// `crates/craft/Cargo.toml` at rev 21804e1e7e523b7d17d6ad6b80d401eee3e14320 (the pinned rev),
+    /// taken from `cargo metadata`. Refresh it when the craft-libs rev moves (#9647).
+    #[test]
+    fn craft_ui_features_cover_pinned_feature_table() {
+        let table: Value = serde_json::from_str(include_str!("fixtures/craft-features.json")).unwrap();
+        let table = table.as_object().unwrap();
+        assert!(enables_ui(table, "ui-app", &mut Vec::new()) && !enables_ui(table, "automation", &mut Vec::new()));
+        let missing: Vec<&str> =
+            table.keys().map(String::as_str).filter(|f| !CRAFT_UI_FEATURES.contains(f) && enables_ui(table, f, &mut Vec::new())).collect();
+        assert!(missing.is_empty(), "craft features that reach a UI crate but are not in CRAFT_UI_FEATURES: {missing:?}");
     }
 
     #[test]
