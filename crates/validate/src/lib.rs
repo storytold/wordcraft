@@ -1700,7 +1700,7 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
 fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-MALFORMED";
-        collections: "field.reachable*1,field.rels*1";
+        collections: "field.reachable*1,field.rels*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1719,14 +1719,21 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
     } else if pkg.reachable.contains(&lower) {
         acc.add_graded(&XML_MALFORMED_REACHABLE, Some(name.to_string()), message);
     } else {
-        if pkg.rels.iter().any(|rp| !rp.inventory_complete) {
+        let incomplete_sources: Vec<&str> = pkg.rels.iter().filter(|rp| !rp.inventory_complete).map(|rp| rp.name.as_str()).collect();
+        if !incomplete_sources.is_empty() {
             // Reachability is computed from the parsed relationship inventory; when any
             // relationships part lost declarations, absence from the reachable set does not
             // establish that this part is unused, so the Warning below is not a settled
             // conclusion: the run is marked incomplete — the same inventory gate
             // complete_internal_targets applies to its negative conclusions, and the same
             // outcome a malformed relationships part already produces for its own grade.
+            // The note keeps that uncertainty visible in the report when another finding's
+            // Error or Corrupt makes Fail take precedence over the Incomplete verdict.
             acc.set_incomplete();
+            acc.note(format!(
+                "reachability of {name} is not established: {} did not yield a complete relationship inventory; the unused grade rests on incomplete evidence",
+                incomplete_sources.join(", ")
+            ));
         }
         acc.add_graded(&XML_MALFORMED_UNUSED, Some(name.to_string()), message);
     }
@@ -8353,6 +8360,13 @@ mod budget_tests {
         let report = validate_bytes(&dropped);
         assert_eq!(grade_of(&report), (Severity::Warning, Evidence::Observed), "{report:?}");
         assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|n| n.contains("reachability of word/extra.xml is not established") && n.contains("word/_rels/document.xml.rels")),
+            "{report:?}"
+        );
 
         // The same declaration with an Id binds, so the part is reachable on any inventory.
         let bound = build(rels(
@@ -8366,6 +8380,7 @@ mod budget_tests {
         let report = validate_bytes(&build(doc_rels()));
         assert_eq!(grade_of(&report), (Severity::Warning, Evidence::Observed), "{report:?}");
         assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+        assert!(report.coverage_notes.iter().all(|n| !n.contains("reachability of word/extra.xml")), "{report:?}");
     }
 
     /// §3 canary (b): a malformed part whose scanned prefix leaves a `fldChar begin` unclosed marks
