@@ -1023,6 +1023,18 @@ fn anchors(s: &Session) -> Vec<(wordcraft_doc::StoryRef, u32)> {
     ids
 }
 
+#[test]
+fn overlong_comment_edits_preserve_the_original() {
+    let mut s = Session::new(Document::from_text("Review"));
+    let id = s.run("review.newComment", &json!({"text": "Original"})).unwrap()["id"].as_u64().unwrap() as u32;
+    let story = wordcraft_doc::StoryRef::Part(s.doc.comments[&id].part);
+    let too_long = "line\n".repeat(10_000);
+    assert!(matches!(s.run("review.editComment", &json!({"id": id, "text": too_long})), Err(crate::CmdError::Params(_))));
+    assert_eq!(s.doc.plain_text(story), "Original");
+    s.run("review.editComment", &json!({"id": id, "text": "First\r\nSecond"})).unwrap();
+    assert_eq!(s.doc.plain_text(story), "First\nSecond");
+}
+
 /// #1345: deleting a comment anchored in a header removes its anchors there, not just in the
 /// body; Undo brings the comment and its anchors back.
 #[test]
