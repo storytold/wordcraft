@@ -993,10 +993,12 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             }
         }
     }
-    // This pass's own input changed the document under the pages it drew: run the pass again, so the frame that
-    // delivers a key paints its text (production laid out and painted in the one pass) rather than the next frame.
+    // This pass's own input changed the document under the pages it drew, so the pages are one
+    // layout behind. Repaint instead of discarding: discarding on every keystroke makes egui run two
+    // passes on consecutive frames and paint its "request_discard ... 3 frames in a row" perf
+    // warning. The next frame draws the new layout, one frame later.
     if ran && !Arc::ptr_eq(&laid_before, &app.session.layout()) {
-        ui.ctx().request_discard("the page's input changed the document");
+        ui.ctx().request_repaint();
     }
     // The caret's page was not placed this pass: the whole layout says where it lies on screen, so the follow moves the
     // view by the same margin rule as for a placed page, from whichever side the caret is on.
