@@ -25,9 +25,42 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
     Ok(())
 }
 
+/// Removes a resolved empty trailing paragraph at the end of a container when preceded by a
+/// paragraph (so the container stays non-empty and never ends with a table or a surviving section
+/// break whose final section would become empty).
+fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, accept: bool) -> Result<bool, CmdError> {
+    if !s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none()) {
+        return Ok(false);
+    }
+    let idx = path.last();
+    if s.doc.block(story, &path.with_last(idx.saturating_add(1))).is_some() {
+        return Ok(false);
+    }
+    let prev = idx.checked_sub(1).and_then(|i| s.doc.block(story, &path.with_last(i)));
+    let can_remove = matches!(
+        prev,
+        Some(wordcraft_doc::Block::Para(prev_p))
+            if !(story == StoryRef::Body && path.0.len() == 1 && prev_p.section.is_some())
+                || (prev_p.mark.del.is_some() && accept)
+                || (prev_p.mark.ins.is_some() && !accept)
+    );
+    if !can_remove {
+        return Ok(false);
+    }
+    s.doc.remove_block(story, path)?;
+    Ok(true)
+}
+
+enum ParaResolution {
+    Unchanged,
+    Joined(usize),
+    RemovedTrailing,
+}
+
 /// Accept or reject a revision range in one paragraph; `mark` includes its paragraph mark (and
-/// the section break on it), `props` the paragraph's own formatting change. If the next
-/// paragraph moves into this path, return how many bytes of this paragraph precede it.
+/// the section break on it), `props` the paragraph's own formatting change. Returns whether the
+/// next paragraph moved into this path (with how many bytes of this paragraph precede it) or a
+/// trailing empty paragraph was removed whole.
 fn resolve_para(
     s: &mut Session,
     story: StoryRef,
@@ -35,11 +68,11 @@ fn resolve_para(
     (from, to): (usize, usize),
     (mark, props): (bool, bool),
     accept: bool,
-) -> Result<Option<usize>, CmdError> {
+) -> Result<ParaResolution, CmdError> {
     let para = s.doc.para_mut(story, path)?;
     resolve_runs(para, from, to, props, accept)?;
     if !mark {
-        return Ok(None);
+        return Ok(ParaResolution::Unchanged);
     }
     if para.mark.fmt_change.is_some() || para.section.as_ref().is_some_and(|x| x.fmt_change.is_some()) {
         fmt_revisions::resolve_char(&mut para.mark, accept);
@@ -50,53 +83,39 @@ fn resolve_para(
     }
     let (ins, del) = (para.mark.ins, para.mark.del);
     if ins.is_none() && del.is_none() {
-        return Ok(None);
+        return Ok(ParaResolution::Unchanged);
     }
     let prefix_len = para.len();
     // An inserted paragraph mark that is rejected, or a deleted one that is accepted, goes away:
     // the next paragraph joins this one (the split is undone). A paragraph left empty goes away
-    // whole, so the next one keeps its own style and numbering, as in Word. The end mark of a
-    // story or cell has no follower to join here; `resolve_all` removes the whole paragraph
-    // instead when one is left over (see `remove_trailing_para`). An empty paragraph whose mark
-    // carries a section break goes whole too: its section joins the following one, as when the
-    // break is deleted (#5667). Joining instead gave the next paragraph its properties.
+    // whole, so the next one keeps its own style and numbering, as in Word. The sole paragraph of
+    // a story or cell can't go, so it just stops being a revision; a trailing empty paragraph
+    // preceded by another paragraph is removed whole by `remove_trailing_para` (#3750). An empty
+    // paragraph (or a final paragraph with no following paragraph to join) whose mark carries a
+    // section break drops its break first so its section joins the following one (#5667).
     if (del.is_some() && accept) || (ins.is_some() && !accept) {
-        let sectioned = story == StoryRef::Body
+        let has_next = crate::cmd::has_next_para(s, story, path);
+        let drop_section = story == StoryRef::Body
             && path.0.len() == 1
-            && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some())
-            && crate::cmd::has_next_para(s, story, path);
-        if sectioned {
+            && s.doc.para(story, path).is_some_and(|p| p.section.is_some() && (p.is_empty() || !has_next));
+        if drop_section {
             s.doc.remove_section_break(path.last());
         }
         if crate::cmd::remove_empty_para(s, story, path)? {
-            return Ok(Some(0));
+            return Ok(ParaResolution::Joined(0));
         }
         if crate::cmd::join_next_para(s, story, path)? {
-            return Ok(Some(prefix_len));
+            return Ok(ParaResolution::Joined(prefix_len));
+        }
+        if remove_trailing_para(s, story, path, accept)? {
+            return Ok(ParaResolution::RemovedTrailing);
         }
     }
     let para = s.doc.para_mut(story, path)?;
     para.mark.ins = None;
     para.mark.del = None;
     para.touch();
-    Ok(None)
-}
-
-/// Remove the whole paragraph at `path` when a whole-paragraph revision on its mark resolved to
-/// removal and it is the last paragraph in its container and carries no section break: it goes
-/// away, as long as the container keeps another paragraph (a story or cell must never end up
-/// with none). `false`, changing nothing, otherwise.
-fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<bool, CmdError> {
-    let Some(p) = s.doc.para(story, path) else { return Ok(false) };
-    if !p.is_empty() || p.section.is_some() {
-        return Ok(false);
-    }
-    let Some(container) = s.doc.container(story, path) else { return Ok(false) };
-    if container.iter().filter(|b| b.as_para().is_some()).count() <= 1 {
-        return Ok(false);
-    }
-    s.doc.remove_block(story, path)?;
-    Ok(true)
+    Ok(ParaResolution::Unchanged)
 }
 
 /// Accept or reject the changes of the table cell `path` is in: the table's, its row's and the
@@ -332,6 +351,314 @@ fn resolve_loose_blocks(blocks: &mut wordcraft_doc::Blocks, accept: bool) -> Res
     Ok(())
 }
 
+/// Stable identity of a deletion revision across DOCX round-trip (where per-element `w:id`
+/// values are renumbered while author and date remain intact).
+fn del_rev_key(doc: &wordcraft_doc::Document, rev_id: u32) -> (String, String) {
+    doc.revisions.get(rev_id as usize).map(|r| (r.author.clone(), r.date.clone())).unwrap_or_else(|| (String::new(), rev_id.to_string()))
+}
+
+/// Every header/footer part ID explicitly referenced by `sec`.
+fn section_hf_ids(sec: &wordcraft_doc::section::SectionProps) -> [Option<u32>; 6] {
+    [sec.headers.default, sec.headers.first, sec.headers.even, sec.footers.default, sec.footers.first, sec.footers.even]
+}
+
+/// Whether `part` is a header or footer whose entire content (every paragraph's runs and
+/// paragraph mark, including inside any tables) is marked deleted by a revision in `allowed_revs`.
+fn is_wholly_deleted_hf_by(
+    doc: &wordcraft_doc::Document,
+    part: &wordcraft_doc::Part,
+    allowed_revs: &std::collections::BTreeSet<(String, String)>,
+) -> bool {
+    if !matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) || part.blocks.is_empty() {
+        return false;
+    }
+    let mut saw_para = false;
+    let mut stack: Vec<&wordcraft_doc::Block> = part.blocks.iter().map(|b| &**b).collect();
+    while let Some(block) = stack.pop() {
+        match block {
+            wordcraft_doc::Block::Para(p) => {
+                saw_para = true;
+                let Some(mark_del) = p.mark.del else { return false };
+                if !allowed_revs.contains(&del_rev_key(doc, mark_del)) {
+                    return false;
+                }
+                for r in &p.runs {
+                    let Some(run_del) = r.props.del else { return false };
+                    if !allowed_revs.contains(&del_rev_key(doc, run_del)) {
+                        return false;
+                    }
+                }
+            }
+            wordcraft_doc::Block::Table(t) => {
+                for row in &t.rows {
+                    for cell in &row.cells {
+                        stack.extend(cell.blocks.iter().map(|b| &**b));
+                    }
+                }
+            }
+        }
+    }
+    saw_para
+}
+
+/// Header and footer part IDs eligible to be stripped on Accept All: parts owned exclusively by
+/// sections participating in a section-break deletion in this resolution (never referenced by any
+/// surviving section whose break is untouched) whose entire content is marked deleted by a
+/// revision matching a deleted section break in their merge group.
+fn deleted_section_hf_parts(doc: &wordcraft_doc::Document) -> Vec<u32> {
+    deleted_section_hf_parts_inner(doc).0
+}
+
+#[cfg(test)]
+pub(super) fn deleted_section_hf_parts_with_stats(doc: &wordcraft_doc::Document) -> (Vec<u32>, usize) {
+    deleted_section_hf_parts_inner(doc)
+}
+
+fn deleted_section_hf_parts_inner(doc: &wordcraft_doc::Document) -> (Vec<u32>, usize) {
+    let mut sections: Vec<(&wordcraft_doc::section::SectionProps, Option<u32>)> = Vec::new();
+    for b in &doc.body {
+        if let wordcraft_doc::Block::Para(p) = &**b
+            && let Some(sec) = p.section.as_deref()
+        {
+            sections.push((sec, p.mark.del));
+        }
+    }
+    if sections.is_empty() {
+        return (Vec::new(), 0);
+    }
+    sections.push((&doc.last_section, None));
+
+    let total = sections.len();
+    let mut protected: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut group_rev_sets: Vec<std::collections::BTreeSet<(String, String)>> = Vec::new();
+    let mut candidate_groups: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
+
+    let mut start = 0usize;
+    while start < total {
+        let mut end = start;
+        while end + 1 < total && sections.get(end).is_some_and(|(_, del)| del.is_some()) {
+            end += 1;
+        }
+        if start == end {
+            // Singleton section: no adjacent break is deleted, so it unconditionally survives.
+            if let Some((sec, _)) = sections.get(start) {
+                protected.extend(section_hf_ids(sec).into_iter().flatten());
+            }
+        } else {
+            let group_revs: std::collections::BTreeSet<(String, String)> =
+                sections.get(start..end).unwrap_or_default().iter().filter_map(|(_, del)| del.map(|id| del_rev_key(doc, id))).collect();
+            let last_deleted_idx = if end + 1 < total {
+                // Non-final merge group: `end` carries a live break, so `end` survives.
+                if let Some((sec, _)) = sections.get(end) {
+                    protected.extend(section_hf_ids(sec).into_iter().flatten());
+                }
+                end
+            } else {
+                // Trailing merge group: `last_section` has no deleted section break of its own, so
+                // its explicit header/footer references are retained unless the document carries
+                // explicit Compare evidence that the final slot itself is being removed with a
+                // revision matching this merge group (and the part is not shared across every
+                // section in the group).
+                let group = sections.get(start..total).unwrap_or_default();
+                let removed_final = crate::cmd::insert::removed_final_hf_slots(doc)
+                    .filter(|(rev_key, _)| group_revs.contains(rev_key))
+                    .map(|(_, slots)| slots)
+                    .unwrap_or([false; 6]);
+                if let Some((last_sec, _)) = group.last() {
+                    for (slot, last_id) in section_hf_ids(last_sec).into_iter().enumerate() {
+                        let Some(id) = last_id else { continue };
+                        let shared_by_all = group.iter().all(|(sec, _)| section_hf_ids(sec).contains(&Some(id)));
+                        let slot_marked_removed = removed_final.get(slot).copied().unwrap_or(false);
+                        if shared_by_all || !slot_marked_removed {
+                            protected.insert(id);
+                        }
+                    }
+                }
+                total
+            };
+            let group_idx = group_rev_sets.len();
+            let mut any_candidate = false;
+            for (sec, _) in sections.get(start..last_deleted_idx).unwrap_or_default() {
+                for id in section_hf_ids(sec).into_iter().flatten() {
+                    let groups = candidate_groups.entry(id).or_default();
+                    if groups.last() != Some(&group_idx) {
+                        groups.push(group_idx);
+                    }
+                    any_candidate = true;
+                }
+            }
+            if any_candidate {
+                group_rev_sets.push(group_revs);
+            }
+        }
+        start = end + 1;
+    }
+
+    let retained_rev_keys: usize = group_rev_sets.iter().map(std::collections::BTreeSet::len).sum();
+    let ids = candidate_groups
+        .into_iter()
+        .filter(|(id, groups)| {
+            !protected.contains(id)
+                && doc
+                    .parts
+                    .get(id)
+                    .is_some_and(|part| groups.iter().all(|&gi| group_rev_sets.get(gi).is_some_and(|revs| is_wholly_deleted_hf_by(doc, part, revs))))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    (ids, retained_rev_keys)
+}
+
+/// Whether `part` is a header or footer whose entire content (every paragraph's runs and
+/// paragraph mark, including inside any tables) is marked inserted by a revision in `allowed_revs`
+/// (and carries no deletions).
+fn is_wholly_inserted_hf_by(
+    doc: &wordcraft_doc::Document,
+    part: &wordcraft_doc::Part,
+    allowed_revs: &std::collections::BTreeSet<(String, String)>,
+) -> bool {
+    if !matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) || part.blocks.is_empty() {
+        return false;
+    }
+    let mut saw_para = false;
+    let mut stack: Vec<&wordcraft_doc::Block> = part.blocks.iter().map(|b| &**b).collect();
+    while let Some(block) = stack.pop() {
+        match block {
+            wordcraft_doc::Block::Para(p) => {
+                saw_para = true;
+                if p.mark.del.is_some() {
+                    return false;
+                }
+                let Some(mark_ins) = p.mark.ins else { return false };
+                if !allowed_revs.contains(&del_rev_key(doc, mark_ins)) {
+                    return false;
+                }
+                for r in &p.runs {
+                    if r.props.del.is_some() {
+                        return false;
+                    }
+                    let Some(run_ins) = r.props.ins else { return false };
+                    if !allowed_revs.contains(&del_rev_key(doc, run_ins)) {
+                        return false;
+                    }
+                }
+            }
+            wordcraft_doc::Block::Table(t) => {
+                for row in &t.rows {
+                    for cell in &row.cells {
+                        stack.extend(cell.blocks.iter().map(|b| &**b));
+                    }
+                }
+            }
+        }
+    }
+    saw_para
+}
+
+/// Header and footer part IDs eligible to be stripped on Reject All: parts whose entire content
+/// (including every paragraph mark) is marked inserted by a revision matching a tracked
+/// section-break deletion or insertion in the document body.
+fn inserted_section_hf_parts(doc: &wordcraft_doc::Document) -> Vec<u32> {
+    let mut section_revs: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    for b in &doc.body {
+        if let wordcraft_doc::Block::Para(p) = &**b
+            && p.section.is_some()
+        {
+            if let Some(id) = p.mark.del {
+                section_revs.insert(del_rev_key(doc, id));
+            }
+            if let Some(id) = p.mark.ins {
+                section_revs.insert(del_rev_key(doc, id));
+            }
+        }
+    }
+    if section_revs.is_empty() {
+        return Vec::new();
+    }
+    doc.parts.iter().filter(|(_, part)| is_wholly_inserted_hf_by(doc, part, &section_revs)).map(|(&id, _)| id).collect()
+}
+
+/// Resolves `doc.last_section` header/footer slots marked for removal by Compare during Accept
+/// All, when the trailing merge group's deleted section breaks match the marker's revision key.
+///
+/// If a wholly-inserted gained final part was staged on a deleted break in the trailing merge
+/// group, installs it onto `doc.last_section` (so it wins over any intervening deleted section's
+/// protected shared header/footer reference); otherwise clears the obsolete reference on
+/// `doc.last_section` so a shared part retained by another surviving section does not linger on
+/// the final section or shadow an inherited/surviving header. Any header/footer part left
+/// unreferenced by every section after clearing is removed from `doc.parts`.
+fn resolve_removed_final_hf_slots(doc: &mut wordcraft_doc::Document) {
+    let Some((rev_key, removed_final)) = crate::cmd::insert::removed_final_hf_slots(doc) else {
+        return;
+    };
+    let mut trailing_secs: Vec<[Option<u32>; 6]> = Vec::new();
+    let mut group_revs: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    for b in doc.body.iter().rev() {
+        let wordcraft_doc::Block::Para(p) = &**b else { continue };
+        let Some(sec) = p.section.as_deref() else { continue };
+        let Some(del_id) = p.mark.del else { break };
+        group_revs.insert(del_rev_key(doc, del_id));
+        trailing_secs.push(section_hf_ids(sec));
+    }
+    if trailing_secs.is_empty() || !group_revs.contains(&rev_key) {
+        return;
+    }
+    let mut replacements: [Option<u32>; 6] = [None; 6];
+    for (slot, flag) in removed_final.into_iter().enumerate() {
+        if !flag {
+            continue;
+        }
+        for slots in &trailing_secs {
+            if let Some(pid) = slots.get(slot).copied().flatten()
+                && doc.parts.get(&pid).is_some_and(|part| is_wholly_inserted_hf_by(doc, part, &group_revs))
+            {
+                if let Some(dst) = replacements.get_mut(slot) {
+                    *dst = Some(pid);
+                }
+                break;
+            }
+        }
+    }
+    let mut cleared_ids: Vec<u32> = Vec::new();
+    let targets = [
+        &mut doc.last_section.headers.default,
+        &mut doc.last_section.headers.first,
+        &mut doc.last_section.headers.even,
+        &mut doc.last_section.footers.default,
+        &mut doc.last_section.footers.first,
+        &mut doc.last_section.footers.even,
+    ];
+    for ((dst, flag), new_id) in targets.into_iter().zip(removed_final).zip(replacements) {
+        if !flag {
+            continue;
+        }
+        if let Some(old_id) = *dst
+            && new_id != Some(old_id)
+        {
+            cleared_ids.push(old_id);
+        }
+        *dst = new_id;
+    }
+    if cleared_ids.is_empty() {
+        return;
+    }
+    let mut referenced: std::collections::HashSet<u32> = section_hf_ids(&doc.last_section).into_iter().flatten().collect();
+    for b in &doc.body {
+        if let wordcraft_doc::Block::Para(p) = &**b
+            && let Some(sec) = p.section.as_deref()
+        {
+            referenced.extend(section_hf_ids(sec).into_iter().flatten());
+        }
+    }
+    for id in cleared_ids {
+        if !referenced.contains(&id)
+            && doc.parts.get(&id).is_some_and(|part| matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
+        {
+            doc.parts.remove(&id);
+        }
+    }
+}
+
 /// Byte offset after resolving the runs in the endpoint's original paragraph.
 fn resolved_offset(s: &Session, end: &Pos, accept: bool) -> usize {
     let Some(para) = s.doc.para_at(end) else { return end.off };
@@ -373,31 +700,34 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
 }
 
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
+    let strip_hf = if accept { deleted_section_hf_parts(&s.doc) } else { inserted_section_hf_parts(&s.doc) };
+    crate::cmd::insert::strip_headers(&mut s.doc, &strip_hf);
+    if accept {
+        resolve_removed_final_hf_slots(&mut s.doc);
+    }
+    crate::cmd::insert::clear_removed_final_hf_slots(&mut s.doc);
     let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, accept));
     s.sel.anchor.off = offsets[0];
     s.sel.focus.off = offsets[1];
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
     for st in stories {
         for path in s.doc.para_paths(st).into_iter().rev() {
-            // A whole-paragraph mark that resolves to removal at the end of its container takes
-            // the paragraph with it (there is no follower for `resolve_para` to join). A paragraph
-            // followed by a table is not the end: removing it could make two tables adjacent.
-            let is_last = s.doc.block(st, &path.with_last(path.last().saturating_add(1))).is_none();
-            let trailing = is_last && s.doc.para(st, &path).is_some_and(|p| (p.mark.del.is_some() && accept) || (p.mark.ins.is_some() && !accept));
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
-            let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), accept)?;
-            if trailing && remove_trailing_para(s, st, &path)? {
-                // Selection ends in the removed paragraph go to the end of the one before it;
-                // keep that offset through any later remapping when earlier edits resolve.
-                for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(&mut offsets) {
-                    if end.story == st && end.path == path {
-                        *end = s.doc.clamp(&Pos { off: usize::MAX, ..end.clone() });
-                        *offset = end.off;
+            match resolve_para(s, st, &path, (0, len), (true, true), accept)? {
+                ParaResolution::Joined(prefix_len) => {
+                    remap_after_middle_paragraph(s, st, &path, prefix_len, &mut offsets);
+                }
+                ParaResolution::RemovedTrailing => {
+                    // Selection ends in the removed paragraph go to the end of the one before it;
+                    // keep that offset through any later remapping when earlier edits resolve.
+                    for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(&mut offsets) {
+                        if end.story == st && end.path == path {
+                            *end = s.doc.clamp(&Pos { off: usize::MAX, ..end.clone() });
+                            *offset = end.off;
+                        }
                     }
                 }
-            }
-            if let Some(prefix_len) = prefix_len {
-                remap_after_middle_paragraph(s, st, &path, prefix_len, &mut offsets);
+                ParaResolution::Unchanged => {}
             }
         }
     }
