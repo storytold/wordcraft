@@ -1051,6 +1051,29 @@ fn cataloged_family_without_glyph_is_not_loaded_by_fallback_and_rescan_clears_mi
     assert_eq!(resolved.family, "Arial");
 }
 
+/// A search that has exhausted the old catalog can finish after a rescan (#8934).
+/// Neither the system miss nor the character fallback may poison the new catalog.
+#[test]
+fn rescan_between_system_search_and_cache_publication_retries_the_missing_glyph() {
+    let dir = font_dir("rescan-before-miss");
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    db.load_system_fonts();
+    let primary = db.face(FALLBACK_FAMILY, "Regular");
+    let missing = '\u{F0070}';
+    let file = dir.join("new.ttf");
+    let count = db.read_faces().len();
+    *db.system_miss_hook.lock().unwrap() = Some(Box::new(move |db| {
+        std::fs::write(file, mapping("SourceSans3-Regular.ttf", "New Sysfont 1", missing as u32, missing as u32)).unwrap();
+        db.load_system_fonts();
+        assert_eq!(db.read_faces().len(), count, "cataloging a file hasn't loaded its face");
+    }));
+    assert!(db.fallback_for(missing, primary.id()).is_none());
+    assert!(!db.sys.lock().unwrap().misses.contains(&missing));
+    let face = db.fallback_for(missing, primary.id()).expect("the next lookup loads the newly cataloged file");
+    assert_eq!(face.family, "New Sysfont 1");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Diagram fallback matches the primary font's serif/sans classification while body-text
 /// fallback preserves loaded order (#5672), and changing user fonts invalidates run fallbacks.
 #[test]

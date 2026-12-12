@@ -103,11 +103,13 @@ pub struct FontDb {
     diagram_publish_hook: Mutex<Option<Box<dyn FnOnce(&FontDb) + Send>>>,
     #[cfg(test)]
     run_style_hook: Mutex<Option<Box<dyn FnOnce(&FontDb) + Send>>>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    system_miss_hook: Mutex<Option<Box<dyn FnOnce(&FontDb) + Send>>>,
     #[cfg(not(target_arch = "wasm32"))]
     catalog: RwLock<Vec<CatalogEntry>>,
     /// Fonts the user added at run time, and the folder they are stored in (#582).
     user: RwLock<user::UserFonts>,
-    /// Bumped whenever user fonts are added or removed ([`FontDb::generation`]).
+    /// Bumped when font availability or fallback settings change ([`FontDb::generation`]).
     generation: AtomicU64,
     /// The folders the system font scan reads (the platform's font folders for [`FontDb::global`]).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -175,6 +177,8 @@ impl FontDb {
             diagram_publish_hook: Mutex::new(None),
             #[cfg(test)]
             run_style_hook: Mutex::new(None),
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            system_miss_hook: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
             catalog: RwLock::new(Vec::new()),
             user: RwLock::new(user::UserFonts::default()),
@@ -204,11 +208,15 @@ impl FontDb {
         }
         // Misses remembered while it was off may be found now.
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.clear_fallback_caches();
+        #[cfg(target_arch = "wasm32")]
+        let _ = on;
+    }
+
+    fn clear_fallback_caches(&self) {
         *self.fallbacks.write().unwrap_or_else(std::sync::PoisonError::into_inner) = FallbackCache::default();
         *self.run_fallbacks.write().unwrap_or_else(std::sync::PoisonError::into_inner) = RunFallbackCache::default();
         *self.diagram_fallbacks.write().unwrap_or_else(std::sync::PoisonError::into_inner) = DiagramFallbackCache::default();
-        #[cfg(target_arch = "wasm32")]
-        let _ = on;
     }
 
     /// Process-wide database: the bundled fonts, then the installed system fonts, cataloged the
