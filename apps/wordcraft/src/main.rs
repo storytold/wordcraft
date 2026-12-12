@@ -189,7 +189,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.ui_pass(ui, Some(frame));
     }
-    fn on_exit(&mut self) {
+    // eframe's `glow` feature, on for macOS (`Cargo.toml`), adds the OpenGL context to `on_exit`.
+    fn on_exit(&mut self, #[cfg(target_os = "macos")] _gl: Option<&eframe::glow::Context>) {
         self.finish();
     }
 }
@@ -617,17 +618,30 @@ fn run_with_visible_root_fallback(
     let on = windowless.load(Relaxed);
     // The clone keeps no event-loop hook, which only the X11 start sets and that start is windowed.
     let mut visible_root = on.then(|| options.clone());
+    // Metal is wgpu's only backend on macOS (its OpenGL backend needs libEGL, which macOS doesn't
+    // ship), so a Mac where Metal finds no GPU had nothing to draw with. eframe's own OpenGL
+    // renderer draws through CGL instead: the last try there, with a visible root.
+    #[cfg(target_os = "macos")]
+    let opengl = eframe::NativeOptions { renderer: eframe::Renderer::Glow, ..options.clone() };
     if on {
         options.root_viewport_mode = eframe::RootViewportMode::Windowless;
     }
-    let result = run(options);
+    let mut result = run(options);
     if let Err(eframe::Error::UnsupportedConfiguration(reason)) = &result
         && let Some(options) = visible_root.take()
         && creator.borrow().is_some()
     {
         log::warn!("windowless root unavailable ({reason}); starting with a visible root window");
         windowless.store(false, Relaxed);
-        return run(options);
+        result = run(options);
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(eframe::Error::Wgpu(e)) = &result
+        && creator.borrow().is_some()
+    {
+        log::error!("the GPU renderer (wgpu) didn't start: {e}; starting with OpenGL instead");
+        windowless.store(false, Relaxed);
+        return run(opengl);
     }
     result
 }
