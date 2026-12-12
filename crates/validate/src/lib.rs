@@ -1897,6 +1897,9 @@ fn check_rels(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     acc.ran("REL-DANGLING");
     for rp in &pkg.rels {
         for r in &rp.rels {
+            if r.is_effective_external() {
+                continue;
+            }
             let Some(target) = &r.target_abs else { continue };
             // An unexamined archive suffix may still contain this target.
             if match package::canonical_entry(pkg, target) {
