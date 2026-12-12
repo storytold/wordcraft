@@ -66,6 +66,76 @@ qualification, with additional large-selection, non-mutating preview, whole-cell
 empty-paragraph mark and partial-column controls. Native Word comparison has not been
 performed for this change.
 
+## Typing into a legacy text form field (#5525)
+
+**WordCraft's behaviour.** Typing over a selected legacy text form field (`FORMTEXT` with
+`w:ffData`, selected as Alt+F1 selects it) fills it in: the typed text becomes the field's
+result, and the field itself — its instruction and its `w:ffData` (name, default,
+text-input settings) — stays in the document. Before #5525 the insert replaced the
+selection, deleting the field and merging the typed text into the preceding run. Only
+typing (`text.insert`) and plain-text paste fill a field; breaks, symbols and the other
+inserting commands never write into a result.
+
+- A fill continues across keystrokes until the selection moves or another edit
+  intervenes. Backspace and Delete, and Ctrl+Backspace and Ctrl+Delete (by word), edit
+  inside the result and never remove the field; at the result's edges they end the fill
+  and step out before or after the field.
+- Any other edit during a fill commits it first: the typed text stays the field's
+  result and the command runs with the caret right after the field. Enter breaks the
+  paragraph after the field; a page or column break, a symbol (with its own font) or a
+  formatted paste lands after the field; Cut has nothing left selected. None of them
+  deletes the field or the text. Undo, redo, caret movement and selection end the fill
+  where it is.
+- Tab finishes the fill and selects the next legacy text form field in the story, ready to
+  be filled in (Shift+Tab: the previous one); with none, the caret goes after (before) the
+  field. No tab is typed. Plain-text paste appends at the fill's caret, its line breaks
+  dropped. Repeat (F4) repeats the last typing or deleting inside the result.
+- A result is one line of plain text: control characters (tab, page and column breaks,
+  every C0 and C1 code), line and paragraph separators and U+FFFC are dropped wherever
+  they come from. The field's `w:maxLength` caps the whole result.
+- AutoCorrect and AutoFormat stay out of a fill in progress, and a quote typed into a
+  selected field stays straight instead of taking its opening/closing from the paragraph
+  text. Copying and read-only queries do not end a fill; a multi-line insert fills the
+  field instead of Enter deleting it; a separator-only insert leaves the result alone;
+  restoring a version ends a fill. Re-selecting a field replaces its result again.
+- With Track Changes on, typing over a selected field remains a tracked replacement of
+  the selection.
+
+**Word's behaviour: not verified.** No Word observation is recorded for this, protected or
+unprotected. In an unprotected document Word may treat `FORMTEXT` as an ordinary field;
+whether typing over it, Tab, Enter or the break keys behave as above has not been compared.
+WordCraft does not yet treat legacy form fields as editable regions under forms protection
+(only content controls are), so there filling is refused — a separate gap.
+
+Regressions: `typing_into_text_form_field_keeps_the_field`,
+`typing_keystrokes_into_text_form_field_fills_it`,
+`backspace_and_delete_edit_inside_a_form_field_and_never_remove_it`,
+`reselecting_a_form_field_replaces_its_result`,
+`form_field_max_length_caps_the_whole_result_across_keystrokes` and
+`undo_ends_a_form_field_fill`, `copy_during_a_form_field_fill_keeps_the_fill`,
+`queries_during_a_form_field_fill_keep_the_fill`,
+`paragraphs_insert_into_a_selected_form_field_keeps_the_field`,
+`separator_only_insert_leaves_a_form_field_result_alone`,
+`restoring_a_version_ends_a_form_field_fill`,
+`enter_during_a_fill_keeps_the_field_and_the_text`,
+`delete_word_back_during_a_fill_edits_the_result_and_never_removes_the_field`,
+`delete_word_forward_during_a_fill_never_removes_the_field`,
+`cut_during_a_fill_keeps_the_field_and_the_text`,
+`tab_during_a_fill_moves_to_the_next_form_field`,
+`plain_text_paste_during_a_fill_appends`,
+`rich_paste_during_a_fill_lands_after_the_field`,
+`symbol_during_a_fill_lands_after_the_field_with_its_font`,
+`repeat_during_a_fill_keeps_the_typed_text`,
+`page_break_during_a_fill_lands_after_the_field`,
+`column_break_during_a_fill_lands_after_the_field` and
+`control_characters_never_enter_a_form_field_result`
+(`crates/engine/src/cmd/fields.rs`), and
+`typing_into_text_form_field_fills_it_through_the_command_path`,
+`typing_a_quote_into_a_text_form_field_stays_straight` and
+`keys_during_a_text_form_field_fill_keep_the_fields_and_the_text`
+(`crates/engine/src/tests/typing.rs`). Synthetic command qualification; native Word
+comparison has not been performed for this change.
+
 ## Sample text (#1067)
 
 Enter at the end of a paragraph containing exactly `=rand()` or `=lorem()` replaces
@@ -711,6 +781,8 @@ DOCX and Undo/Redo (Leaf #152). No new Word or native UI comparison was run.
 | 2026-10-30 | trivial | Equations: `\int` + Space waits for its limits; `_x^y` then Space builds them, Space alone builds the operator without, typing goes into its operand, and Enter or an arrow key builds it without going into the operand (#4917). Review: any character that can't continue `\name` corrects it (`\int_0^1`, `\alpha+`), and `∫∫` takes the operand into the inner operator; the Word rows are now observed in Word for Windows on #4938, Enter, arrows and `∫∫` are not |
 | 2026-11-06 | trivial | Track Changes: resolving away an empty paragraph with a section break removes it whole; the next paragraph keeps its style (#5667) |
 | 2026-11-03 | trivial | Alt+numpad codes type their character in text boxes too (Find what, dialog fields), not the digits or nothing (#4403) |
+| 2026-11-05 | trivial | Form field fills (#5525): any other command commits the fill and runs after the field (Enter, breaks, symbols, rich paste, Cut never delete the field or the text); Ctrl+Backspace/Ctrl+Delete edit inside the result; Tab moves to the next form field; plain paste appends; control characters and U+FFFC never enter a result; Word's behaviour marked unverified |
+| 2026-11-04 | trivial | Typing into a legacy text form field fills the field and keeps its w:ffData (#5525) |
 | 2026-11-03 | trivial | Find smart-quoted text with a keyboard apostrophe (#5388); exact search modes and replacement spelling preserved. |
 | 2026-11-01 | minor | English spelling by dialect from SCOWL 2026: typed British, Canadian and Australian text, modern words and ordinals pinned (#40, #520, #1281, #1045; CP2) |
 | 2026-10-31 | minor | #3693: Delete Previous Sentence command and keyboard dispatch, with sentence/paragraph/cell, selection, undo and tracking regressions. Additional WordCraft behavior; Word-parity estimates unchanged. |
