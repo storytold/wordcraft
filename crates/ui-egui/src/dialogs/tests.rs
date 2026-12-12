@@ -3029,6 +3029,38 @@ fn organizer_shows_both_lists_and_its_buttons() {
         browse.left() >= path.right() && browse.center().y >= path.top() && browse.center().y <= path.bottom(),
         "Browse sits beside the template path: {browse:?} {path:?}"
     );
+    let dialog = rect(&h, Role::Dialog, "Organizer");
+    assert!(
+        browse.right() <= dialog.right() - 1.0,
+        "Browse stays fully inside the Organizer dialog: {browse:?} {path:?} {other:?} {dialog:?}"
+    );
+}
+
+#[test]
+fn organizer_translates_its_heading_and_builtin_style_names() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::By;
+    crate::i18n::apply_language(crate::i18n::fixture_lang(
+        "x-fixture",
+        "\tTemplate\tTemplate-FX\n\tBook Title\tBookTitle-FX\n\tCaption\tCaption-FX\n\tEmphasis\tEmphasis-FX\n",
+    ));
+    let mut h = app_harness(app_with(""));
+    h.run_steps(2);
+    let _ = h.state_mut().run("ui.dialog", json!({"name": "organizer"}));
+    h.run_steps(4);
+    let dialog = h.get_by_role_and_label(Role::Dialog, "Organizer").rect();
+    let labels: Vec<String> = h
+        .query_all(By::new().predicate(|n| n.label().is_some()))
+        .filter_map(|n| Some((n.accesskit_node().label()?, n.rect())))
+        .filter(|(_, r)| {
+            r.min.x >= dialog.min.x - 1.0 && r.max.x <= dialog.max.x + 1.0 && r.min.y >= dialog.min.y - 1.0 && r.max.y <= dialog.max.y + 1.0
+        })
+        .map(|(label, _)| label)
+        .collect();
+    crate::i18n::apply_language(crate::i18n::Lang::EN);
+    for expected in ["Template-FX", "BookTitle-FX", "Caption-FX", "Emphasis-FX"] {
+        assert!(labels.iter().any(|l| l.contains(expected)), "Organizer shows {expected}: {labels:?}");
+    }
 }
 
 /// Part of #7980: the Organizer's two lists have a visible frame, as before the port; without it an empty list is a
@@ -3102,6 +3134,11 @@ fn the_ribbon_customizer_lists_are_framed() {
 #[test]
 fn manage_styles_opens_on_caret_style() {
     let mut app = app_with("Title line\nBody line");
+    // Heading1 must be in use as well: the default "Styles in use" filter can only keep an
+    // explicit `style` selected when that style is in the list.
+    app.run("select.range", json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 0}})).unwrap();
+    app.run("para.style", json!({"style": "Heading1"})).unwrap();
+    app.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
     app.run("para.style", json!({"style": "Heading2"})).unwrap();
     let list = wordcraft_engine::cmd::para::manage_list(&app.session, false);
     let first_id = list.as_array().and_then(|a| a.first()).and_then(|v| v.get("id")).and_then(Json::as_str).unwrap_or_default();
@@ -3121,8 +3158,25 @@ fn manage_styles_opens_on_caret_style() {
     let manage_id = id_of(h.state(), "manageStyles");
     cancel(&mut h, manage_id);
 
-    open_named(&mut h, "manageStyles", json!({"style": "Heading1"}));
+    open_named(&mut h, "manageStyles", json!({"style": "Heading1", "filter": "All"}));
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
+
+    // An explicitly named but unused style must remain visible. The caller did not pass a filter,
+    // so the dialog widens the default from InUse to All instead of dropping the requested style.
+    // Heading 3 is a built-in style and stays unused in this document.
+    let manage_id = id_of(h.state(), "manageStyles");
+    cancel(&mut h, manage_id);
+    open_named(&mut h, "manageStyles", json!({"style": "Heading3"}));
+    assert_eq!(
+        fields_of(h.state(), "manageStyles")["filter"],
+        "All",
+        "an explicit unused style widens the default filter"
+    );
+    assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading3", "the explicit style still wins");
+    assert!(
+        h.query_all(egui_kittest::kittest::By::new()).any(|n| n.accesskit_node().label().is_some_and(|l| l.contains("Based on: Normal"))),
+        "the requested unused style is in the visible list"
+    );
 }
 
 /// #5833: opening Modify Style and clicking OK with no edits preserves the style's own properties
