@@ -1009,6 +1009,74 @@ fn accept_and_reject_buttons_move_to_the_next_change() {
     }
 }
 
+/// #10663: Review › Changes (Accept, Reject, Previous, Next) disable when there are no tracked
+/// changes, enable once a tracked change exists, disable again once resolved, and respect
+/// `trackedChanges` protection on Accept/Reject while keeping Previous/Next enabled.
+#[test]
+fn review_changes_buttons_follow_has_changes() {
+    use egui::accesskit::Role;
+
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Plain text"));
+    s.view.proofing = false;
+    s.author = "Ana".into();
+    let app = WordApp::new(s, crate::Services::default());
+    let mut h = tab_harness(app, "Review");
+
+    // Review has two Previous/Next pairs: Comments first, Changes second.
+    let states = |h: &Harness| {
+        let disabled = |name: &str| {
+            h.query_all(By::new().role(Role::Button).label(name))
+                .next()
+                .unwrap_or_else(|| panic!("button {name} not found"))
+                .accesskit_node()
+                .is_disabled()
+        };
+        let prev: Vec<_> = h.query_all(By::new().role(Role::Button).label("Previous")).collect();
+        let next: Vec<_> = h.query_all(By::new().role(Role::Button).label("Next")).collect();
+        assert_eq!(prev.len(), 2, "Comments and Changes each have a Previous button");
+        assert_eq!(next.len(), 2, "Comments and Changes each have a Next button");
+        (
+            disabled("Accept"),
+            disabled("Accept options"),
+            disabled("Reject"),
+            disabled("Reject options"),
+            prev[1].accesskit_node().is_disabled(),
+            next[1].accesskit_node().is_disabled(),
+        )
+    };
+
+    assert_eq!(states(&h), (true, true, true, true, true, true), "clean document disables all Changes controls");
+
+    h.state_mut().run("review.trackChanges", json!({"value": true})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(states(&h), (true, true, true, true, true, true), "enabling Track Changes alone keeps Changes controls disabled");
+
+    h.state_mut().run("text.insert", json!({"text": "New "})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(states(&h), (false, false, false, false, false, false), "a tracked insertion enables all Changes controls");
+
+    // Accept the sole tracked change through the ribbon button.
+    h.state_mut().run("caret.docStart", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 1);
+    click_button(&mut h, "Accept");
+    assert_eq!(tracked_changes(h.state_mut()), 0);
+    assert_eq!(states(&h), (true, true, true, true, true, true), "resolving the last change disables all Changes controls");
+
+    // Undo brings the tracked change back and re-enables the controls.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(states(&h), (false, false, false, false, false, false), "Undo re-enables Changes controls");
+
+    // Under trackedChanges protection, Accept/Reject disable via command state while Previous/Next stay enabled.
+    h.state_mut().session.doc.settings.protection = Some("trackedChanges".into());
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(
+        states(&h),
+        (true, true, true, true, false, false),
+        "trackedChanges protection disables Accept/Reject while keeping Previous/Next enabled"
+    );
+}
+
 /// Click the button named `name` and step as the app's driver does, answering a paste request the
 /// way eframe does: Paste is an edit command, so with the page focused the runtime sends
 /// `ViewportCommand::RequestPaste`, and the platform replies with the clipboard's text as a paste

@@ -1321,6 +1321,12 @@ fn plain_deletion(doc: &wordcraft_doc::Document, del: Option<u32>) -> Option<u32
     del.filter(|_| doc.move_name(del).is_none())
 }
 
+/// Whether the body has any tracked change at all: exactly what Next Change can go to
+/// and Accept and Reject can resolve.
+pub fn has_changes(s: &Session) -> bool {
+    !changes(s).is_empty()
+}
+
 /// Whether the body has any tracked deletion other than a move's source (cheap: stops at the
 /// first).
 pub fn has_deletions(doc: &wordcraft_doc::Document) -> bool {
