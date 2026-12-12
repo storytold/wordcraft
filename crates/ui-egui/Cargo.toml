@@ -75,6 +75,7 @@ craft-zip = { workspace = true }
 craft-ui-test-kit = { workspace = true }
 # The interface tests' fixture and access tree (`craft::ui::testing`).
 craft = { workspace = true, features = ["ui-testing"] }
+wordcraft-law = { workspace = true }
 
 [build-dependencies]
 craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", features = ["subset"] }

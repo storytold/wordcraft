@@ -92,6 +92,9 @@ Paper: documents created here, and HTML, Markdown and text files (which give no 
 the system region's paper (A4, or Letter in the US and other Letter regions), read from
 LC_ALL / LC_PAPER / LANG or the platform. Set WORDCRAFT_REGION=en-US (or another tag) for the
 same output on every machine.
+
+LawCraft (court profiles, `law.profiles.*`) is an opt-in module: its commands are there when the
+app's options turn it on (law.enabled), or with WORDCRAFT_LAW=1 for one run. See docs/law.md.
 ";
 
 /// The subcommands, in `USAGE` order; `--help` or `-h` after any of them prints `USAGE` (#968).
@@ -226,6 +229,50 @@ fn listed_text(doc: &wordcraft_doc::Document) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).replace("\r\n", "\n"))
 }
 
+/// Whether the LawCraft module (`law.*` commands) is on: the user's setting (`law.enabled` in the
+/// saved preferences, the same one the app writes), or `WORDCRAFT_LAW=1` for one headless run.
+/// Off by default; a run that saves no preferences (`WORDCRAFT_NO_PREFS`) only takes the flag.
+fn law_enabled() -> bool {
+    if std::env::var_os("WORDCRAFT_LAW").is_some_and(|v| !v.is_empty() && v != "0") {
+        return true;
+    }
+    if std::env::var_os("WORDCRAFT_NO_PREFS").is_some() {
+        return false;
+    }
+    let Some(dir) = wordcraft_control_key::settings_dir() else { return false };
+    let Ok(bytes) = std::fs::read(dir.join("ui.json")) else { return false };
+    let Ok(saved) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
+    saved.pointer("/editing/modules/law").and_then(serde_json::Value::as_bool) == Some(true)
+}
+
+/// Turn the LawCraft module on for a headless session, when it is on.
+fn with_law(mut s: Session) -> Session {
+    enable_law(&mut s);
+    s
+}
+
+/// [`with_law`] for a session that already exists (the MCP bridge's headless backend).
+fn enable_law(s: &mut Session) {
+    if law_enabled() {
+        // Runs without preferences (`WORDCRAFT_NO_PREFS`) keep profiles in memory only.
+        let dir = if std::env::var_os("WORDCRAFT_NO_PREFS").is_some() { None } else { wordcraft_law::settings_dir() };
+        wordcraft_law::set_profiles_dir(dir);
+        // A headless session keeps no saved preferences, so the flag or the setting decides here.
+        s.prefs.modules.insert(wordcraft_law::MODULE.into(), true);
+        wordcraft_law::install(s);
+    }
+}
+
+/// Print an export's check findings (an applied court profile's, say) to standard error, one per
+/// line; the export itself still went through.
+fn report_findings(r: &serde_json::Value) {
+    for f in r.get("findings").and_then(serde_json::Value::as_array).into_iter().flatten() {
+        let severity = f.get("severity").and_then(serde_json::Value::as_str).unwrap_or("note");
+        let message = f.get("message").and_then(serde_json::Value::as_str).unwrap_or("");
+        eprintln!("{severity}: {message}");
+    }
+}
+
 /// `--author NAME`: the author recorded on tracked changes and comments (`file.setAuthor`).
 /// The command also checks whether the open document is protected: this name determines which
 /// named editing exceptions the session can use, so the flag must not bypass that check.
@@ -240,6 +287,8 @@ fn headless_mcp(
     author: Option<&str>,
 ) -> Result<wordcraft_mcp::Headless, String> {
     let mut headless = wordcraft_mcp::Headless::default().with_automation_roots(Some(roots));
+    // LawCraft's commands, when the module is on.
+    enable_law(&mut headless.session);
     if let Some(name) = author {
         set_author(&mut headless.session, name)?;
     }
@@ -681,6 +730,7 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
         s.run("file.save", &params)
     };
     let saved = r.map_err(|e| if strict { refusal(&mut s, e, markup, to_png.then_some(1)) } else { engine_error(e) })?;
+    report_findings(&saved);
     if to_png {
         for (word, used) in wordcraft_engine::cmd::font::first_page_metric_font_notices(&s, markup) {
             report_missing_metric_font(word, &used);
@@ -756,7 +806,8 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
         return write_stdout(|o| write!(o, "{USAGE}"));
     }
     match cmd {
-        "convert" => run_convert(&rest, open),
+        // With LawCraft on, the applied court profile's checks run on the export, as in the app.
+        "convert" => run_convert(&rest, |path, password| open(path, password).map(with_law)),
         "info" => {
             validate_options("info", &rest, PASSWORD_OPTIONS)?;
             let paths = positionals(&rest, PASSWORD_OPTIONS);
@@ -791,7 +842,7 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
             let (i, o) = (i.to_string(), o.to_string());
             let page = parse_page_arg("render", &rest)?.unwrap_or(1);
             let scale = parse_scale_arg("render", &rest)?.unwrap_or(2.0);
-            let mut s = open(&i, password.as_deref())?;
+            let mut s = with_law(open(&i, password.as_deref())?);
             let strict = rest.iter().any(|a| a == "--strict");
             let mut params = json!({"path": o, "page": page, "scale": scale, "strict": strict});
             if strict {
@@ -803,6 +854,7 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                 Err(e) if strict => return Err(refusal(&mut s, e, false, Some(page))),
                 Err(e) => return Err(engine_error(e)),
             };
+            report_findings(&r);
             write_stdout(|o| writeln!(o, "{r}"))
         }
         "run" => {
@@ -825,12 +877,12 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
             let script = load_run_script(&rest, script_path.as_deref())?;
             let (from_file, from_template) = run_source_paths(&rest, script.as_ref());
             let mut s = match (from_file, from_template) {
-                (Some(f), _) => open(&f, password.as_deref())?,
+                (Some(f), _) => with_law(open(&f, password.as_deref())?),
                 // Both go through `file.new`, which puts a blank document on the region's paper (#3152).
                 // `file.new` opens beside the session's first document, which is then closed: the
                 // run starts with one open document.
                 (None, t) => {
-                    let mut s = session(wordcraft_doc::Document::new());
+                    let mut s = with_law(session(wordcraft_doc::Document::new()));
                     let first = s.document_id();
                     let params = t.map_or_else(|| json!({}), |t| json!({"template": t}));
                     s.run("file.new", &params).map_err(engine_error)?;
@@ -901,7 +953,7 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
         }
         "commands" => {
             validate_options("commands", &rest, COMMANDS_OPTIONS)?;
-            let s = session(wordcraft_doc::Document::new());
+            let s = with_law(session(wordcraft_doc::Document::new()));
             if rest.iter().any(|a| a == "--json") {
                 let list = serde_json::to_string_pretty(&s.registry.describe()).unwrap_or_default();
                 write_stdout(|o| writeln!(o, "{list}"))

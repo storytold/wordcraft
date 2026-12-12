@@ -931,7 +931,14 @@ fn main() -> eframe::Result {
             prefs::load_user_dictionary(&mut session, &settings, path);
         }
         let spool = Spool::new(host.jobs_shared().clone());
-        let mut app = WordApp::new(session, services(spool.clone(), intake, nightly)).with_host(host).with_settings(settings.clone());
+        let mut app = WordApp::new(session, services(spool.clone(), intake, nightly));
+        // LawCraft, an add-in off until the user turns it on (File › Options › Add-ins): its
+        // profiles live in the settings folder (memory only in runs without preferences) and its
+        // commands come with it. It goes in before the settings are applied, so the shortcuts and
+        // toolbar entries saved for its commands are kept.
+        wordcraft_law::set_profiles_dir(if prefs::enabled() { wordcraft_law::settings_dir() } else { None });
+        app.add_addin(Box::new(wordcraft_law_ui::LawAddIn::default()));
+        let mut app = app.with_host(host).with_settings(settings.clone());
         // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
         if let Some(state) = &cc.wgpu_render_state {
             let info = state.adapter.get_info();

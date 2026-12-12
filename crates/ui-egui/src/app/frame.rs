@@ -223,6 +223,11 @@ impl WordApp {
             self.canvas.focus_page_after_pass();
             ctx.request_repaint();
         }
+        // Add-in windows (File › Options › Add-ins).
+        self.addin_dialogs(ctx);
+        if moved(self) {
+            return;
+        }
         self.refocus_after_chrome_click(ctx, regions);
         if let Some(url) = self.canvas.open_url.take() {
             open_in_new_tab(ctx, url);

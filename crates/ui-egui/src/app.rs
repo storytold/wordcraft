@@ -147,6 +147,9 @@ impl WordApp {
             file_panel_queue: None,
             fallback_chooser: false,
             font_generation: wordcraft_fonts::FontDb::global().generation(),
+            addins: Vec::new(),
+            addins_out: Vec::new(),
+            addin_picks: Vec::new(),
             #[cfg(test)]
             font_catalog: None,
             recovery_seen: false,

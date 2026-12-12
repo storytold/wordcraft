@@ -208,7 +208,10 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
             page_body(ui, app, &current);
         });
     });
-    if let Some(id) = choice.page.take() {
+    // Leaving File › Options for another page lets an add-in's options page save first.
+    if let Some(id) = choice.page.take()
+        && (id == app.ui.backstage_page || app.leave_addin_page())
+    {
         go_to_page(app, id);
     }
     if choice.about.get() {

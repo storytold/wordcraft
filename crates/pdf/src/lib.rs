@@ -24,6 +24,22 @@
 
 pub mod imposition;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod extract;
+
+/// The Unicode text of every page, or an error when this build cannot read PDFs.
+#[cfg(not(target_arch = "wasm32"))]
+pub use extract::{Verdict, VerdictDetail, extract_page_text, extract_verdict_detail};
+
+/// Always an error: the web build can't read PDFs.
+#[cfg(target_arch = "wasm32")]
+pub fn extract_page_text(_bytes: &[u8]) -> Result<Vec<String>, String> {
+    Err("PDF text extraction is not available on wasm".into())
+}
+
+mod searchability;
+pub use searchability::{TextSearchability, searchability_verdict, text_searchability};
+
 use std::collections::{HashMap, HashSet};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
@@ -81,6 +97,10 @@ use picture::{load_image, load_image_within};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod law_tests;
 
 #[cfg(test)]
 mod fill_alpha_tests;

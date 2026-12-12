@@ -11,6 +11,7 @@ use wordcraft_engine::{CmdResult, Session};
 
 use super::screenshots::render_png;
 use crate::{WordApp, documents::Parked};
+use wordcraft_engine::file_access;
 
 fn ok(v: Value) -> Reply {
     Reply::from_result(Ok(v))
@@ -392,10 +393,10 @@ fn handle_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) 
             if let Some(e) = close_refused(app, id, &params) {
                 return err(e);
             }
-            match app.execute(id, params) {
+            file_access::invoke_automation(|| match app.execute(id, params) {
                 Ok(v) => ok(v),
                 Err(e) => err(e),
-            }
+            })
         }
         "engine.commands" => {
             let reg = app.session.registry.clone();
@@ -493,10 +494,10 @@ fn handle_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) 
             if let Some(e) = close_refused(app, other, p) {
                 return err(e);
             }
-            match app.execute(other, p.clone()) {
+            file_access::invoke_automation(|| match app.execute(other, p.clone()) {
                 Ok(v) => ok(v),
                 Err(e) => err(e),
-            }
+            })
         }
     }
 }

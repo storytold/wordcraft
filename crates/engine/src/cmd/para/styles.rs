@@ -215,7 +215,11 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
         st.para = st.para.formatting();
     }
     Arc::make_mut(&mut s.doc.styles).upsert(st);
-    apply_style(s, &json!({"style": id}))?;
+    // Word applies a new style to the selection; a caller defining styles in bulk (a court
+    // profile, say) doesn't want that and passes `apply: false`.
+    if p::bool(v, "apply").unwrap_or(true) {
+        apply_style(s, &json!({"style": id}))?;
+    }
     Ok(json!({"id": id}))
 }
 
@@ -438,6 +442,7 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     let chr: Option<CharProps> = v.get("chr").map(|c| deserialize_strict("chr", c)).transpose()?;
     let para: Option<ParaProps> = v.get("para").map(|c| deserialize_strict("para", c)).transpose()?;
     let next = p::str(v, "next").map(str::to_string);
+    let based_on = p::str(v, "basedOn").map(|b| style_id(s, b)).transpose()?;
     let name = p::str(v, "name").map(str::to_string);
     let d = &s.doc.styles.default_chr;
     let (eff_b, eff_b_cs, eff_i, eff_i_cs) =
@@ -466,6 +471,9 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
             pp.indent_right.is_some() && pp.indent_right_chars.is_none(),
             pp.indent_first.is_some() && pp.indent_first_chars.is_none(),
         );
+    }
+    if let Some(b) = based_on {
+        st.based_on = Some(b);
     }
     if let Some(n) = next {
         st.next = Some(n);

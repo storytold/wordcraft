@@ -8673,6 +8673,8 @@ dependencies = [
  "wordcraft-engine",
  "wordcraft-fonts",
  "wordcraft-geom",
+ "wordcraft-law",
+ "wordcraft-law-ui",
  "wordcraft-ui-egui",
  "x11-dl",
  "xkbcommon-dl",
@@ -8686,10 +8688,12 @@ dependencies = [
  "image",
  "serde_json",
  "sys-locale",
+ "wordcraft-control-key",
  "wordcraft-doc",
  "wordcraft-engine",
  "wordcraft-fonts",
  "wordcraft-geom",
+ "wordcraft-law",
  "wordcraft-mcp",
  "wordcraft-render",
  "wordcraft-validate",
@@ -8779,6 +8783,7 @@ dependencies = [
  "wordcraft-fonts",
  "wordcraft-formats",
  "wordcraft-geom",
+ "wordcraft-law-docx",
  "wordcraft-layout",
  "wordcraft-pdf",
  "wordcraft-render",
@@ -8838,6 +8843,54 @@ dependencies = [
  "craft-tiff",
  "image",
  "serde",
+]
+
+[[package]]
+name = "wordcraft-law"
+version = "0.21.0"
+dependencies = [
+ "craft-proof",
+ "image",
+ "log",
+ "proptest",
+ "quick-xml 0.41.0",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "wordcraft-control-key",
+ "wordcraft-doc",
+ "wordcraft-docx",
+ "wordcraft-engine",
+ "wordcraft-geom",
+ "wordcraft-law-docx",
+ "wordcraft-layout",
+ "wordcraft-pdf",
+ "zip 3.0.0",
+]
+
+[[package]]
+name = "wordcraft-law-docx"
+version = "0.21.0"
+dependencies = [
+ "quick-xml 0.41.0",
+ "thiserror 2.0.21",
+ "wordcraft-doc",
+ "zip 3.0.0",
+]
+
+[[package]]
+name = "wordcraft-law-ui"
+version = "0.21.0"
+dependencies = [
+ "craft",
+ "egui",
+ "egui_kittest",
+ "serde_json",
+ "wordcraft-doc",
+ "wordcraft-engine",
+ "wordcraft-law",
+ "wordcraft-ui-egui",
 ]
 
 [[package]]
@@ -8938,6 +8991,7 @@ dependencies = [
  "wordcraft-engine",
  "wordcraft-fonts",
  "wordcraft-geom",
+ "wordcraft-law",
  "wordcraft-layout",
  "wordcraft-render",
  "wordcraft-zotero",

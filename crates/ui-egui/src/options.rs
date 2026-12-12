@@ -136,6 +136,8 @@ struct Strings {
     autosave_reason: String,
     /// The Initials box's placeholder: the initials an empty box falls back to (#8018).
     initials_hint: String,
+    /// A page for each add-in that is on and has one, as (`addin:<id>`, its name).
+    addin_panes: Vec<(String, String)>,
 }
 
 impl Strings {
@@ -208,6 +210,7 @@ impl Strings {
             proofing_language,
             autosave_reason: crate::AutoSaveBlock::Browser.reason().to_string(),
             initials_hint: app.session.user_initials(),
+            addin_panes: app.addin_panes(),
         }
     }
 }
@@ -650,7 +653,11 @@ impl PreferencesModel for OptionsModel<'_> {
         let advanced = page_of("advanced", tl!("Advanced"), groups);
 
         let agents = PageSpec::custom("agents", tl!("Agents"));
-        vec![general, display, proofing, save, language, accessibility, advanced, agents]
+        // File › Options › Add-ins, then each add-in's own page while it is on.
+        let addins = PageSpec::custom("addins", tl!("Add-ins"));
+        let mut pages = vec![general, display, proofing, save, language, accessibility, advanced, agents, addins];
+        pages.extend(s.addin_panes.iter().map(|(id, label)| PageSpec::custom(id, label)));
+        pages
     }
 
     fn set(&mut self, key: &str, value: PrefValue) {
@@ -783,6 +790,21 @@ impl PreferencesModel for OptionsModel<'_> {
     }
 
     fn custom_page(&mut self, ui: &mut Ui, page: &str) -> bool {
+        // The Add-ins page and each add-in's own page. They draw with egui directly, so the
+        // preferences page's measuring run (which runs a page's body before the real run, in a child
+        // at another place) gets them under their own ids, invisible and disabled: the real run's
+        // widgets keep theirs and egui sees no id drawn twice at two places.
+        if page == "addins" {
+            addin_body(ui, |ui| crate::addins::page(self.app, ui));
+            return false;
+        }
+        if let Some(id) = page.strip_prefix("addin:") {
+            let id = id.to_string();
+            addin_body(ui, |ui| {
+                self.app.with_addin(&id, |a, app| a.options_page(app, ui));
+            });
+            return false;
+        }
         if page != "agents" {
             return false;
         }
@@ -1139,23 +1161,66 @@ fn default_app_row(_app: &mut WordApp, _ui: &mut Ui) -> bool {
     false
 }
 
+/// Draws an add-in's egui page: directly in the real run; in a measuring run, under ids of its own
+/// for each sweep, invisible and disabled, so the measuring run neither clashes with the real run's
+/// ids (or another sweep's) nor acts.
+fn addin_body(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
+    if craft::ui::runtime::measure::active(ui.ctx()) {
+        // A measuring run can sweep the page more than once, at different places: each sweep of the
+        // pass gets its own ids.
+        let pass = ui.ctx().cumulative_pass_nr();
+        let key = egui::Id::NULL.with("addin-measure");
+        let sweep = ui.ctx().data_mut(|d| {
+            let (seen, n) = d.get_temp::<(u64, u64)>(key).unwrap_or((u64::MAX, 0));
+            let n = if seen == pass { n + 1 } else { 0 };
+            d.insert_temp(key, (pass, n));
+            n
+        });
+        ui.scope_builder(egui::UiBuilder::new().id_salt(("addin-measure", sweep)).invisible(), draw);
+    } else {
+        draw(ui);
+    }
+}
+
+/// A section heading on an add-in's options page.
+pub fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(tl!(title)).strong().size(15.0));
+    ui.add_space(2.0);
+}
+
 /// The Options page.
 pub fn page(app: &mut WordApp, ui: &mut Ui) {
     // The page title, as the other File pages' (production's 26 pt semibold).
     Text::new(tl!("Options")).role(TypeRole::Display).show(ui);
-    let current = if PANES.contains(&app.ui.options_pane.as_str()) { app.ui.options_pane.clone() } else { "general".to_string() };
+    // A built-in pane, or an add-in's page while that add-in is on.
+    let known = |app: &WordApp, pane: &str| PANES.contains(&pane) || app.addin_panes().iter().any(|(id, _)| id == pane);
+    let current = if known(app, &app.ui.options_pane) { app.ui.options_pane.clone() } else { "general".to_string() };
+    app.ui.options_pane = current.clone();
     let native = ui.ctx().native_pixels_per_point().unwrap_or(1.0);
     let motion_full = app.resolved_root().motion == MotionMode::Full;
     // The page list is the state's; a command that set `options_pane` since the last pass wins.
     // PLAN: assumed field `options_state: PreferencesState` on WordApp (app-hub)
     let mut state = std::mem::take(&mut app.options_state);
-    state.selected = current;
+    state.selected = current.clone();
     {
         let mut model = OptionsModel::new(app, native, motion_full);
         PreferencesPage::new(Bind::bound(&mut state)).show(ui, &mut model);
     }
-    if PANES.contains(&state.selected.as_str()) {
-        app.ui.options_pane = state.selected.clone();
+    // A command run from the page (an add-in turned on opens its page) moved the pane itself: that wins.
+    if app.ui.options_pane != current {
+        if known(app, &app.ui.options_pane) {
+            state.selected = app.ui.options_pane.clone();
+        }
+    } else {
+        // Leaving an add-in's page lets it save what it has pending first; when it can't, the page
+        // stays and shows why.
+        if state.selected != current && !app.leave_addin_page() {
+            state.selected = current;
+        }
+        if known(app, &state.selected) {
+            app.ui.options_pane = state.selected.clone();
+        }
     }
     app.options_state = state;
 }

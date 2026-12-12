@@ -57,7 +57,9 @@ impl WordApp {
         // close, New or Open counts it as a change (#1348). A draft the document refuses is not
         // part of it: saving and exporting go on without it (the refusal stays on the status
         // line), and replacing the document asks Save / Don't Save / Cancel about it.
-        let refused = if flushes_comment_drafts(id, &params) { panes::flush_comment_drafts(self).err() } else { None };
+        // A module's command that opens a new document in place of this one counts it too.
+        let replaces = crate::addins::replaces_document(self, id);
+        let refused = if replaces || flushes_comment_drafts(id, &params) { panes::flush_comment_drafts(self).err() } else { None };
         if id == "file.recover" && params.as_object().is_none_or(|p| p.is_empty()) {
             self.ui.backstage = true;
             self.ui.backstage_page = "recover".into();
@@ -73,9 +75,13 @@ impl WordApp {
             let _ = dialogs::open(self, name, &params);
             return Ok(json!({"pending": name}));
         }
+        if let Some(r) = crate::addins::before_user_run(self, id, &params) {
+            return r;
+        }
         // The same unsaved work the control channel's refusal covers, so the prompt and the
         // refusal can't drift apart (#3274).
-        if (self.document_unsaved() || refused.is_some()) && discards_document(id, &params) && !self.closes_only_its_window(id, &params) {
+        if (self.document_unsaved() || refused.is_some()) && (replaces || discards_document(id, &params)) && !self.closes_only_its_window(id, &params)
+        {
             // PLAN: assumed shell-w8's `begin_closing(scope, documents, then, params) -> Result<Value, String>` opens the prompt.
             return self.begin_closing(CloseScope::Close, vec![self.session.document_id()], id.to_string(), params);
         }
@@ -198,6 +204,11 @@ impl WordApp {
     /// Run a command for a script or an agent (control channel, MCP bridge): never asks first.
     /// UI-level commands (`ui.*`) are handled here, the rest by the engine.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        crate::addins::execute(self, id, params)
+    }
+
+    /// [`WordApp::execute`] apart from turning add-ins on or off.
+    pub(crate) fn execute_inner(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.execute_command(id, params, false)
     }
 
@@ -651,6 +662,9 @@ impl WordApp {
         if req.get("toggle").and_then(Value::as_str) == Some("interfaceTheme") {
             self.ui.theme = if self.ui_is_dark() { theme::Appearance::Light } else { theme::Appearance::Dark };
         }
+        if crate::addins::handle_ui_request(self, req) {
+            return;
+        }
         if let Some(what) = req.get("open").and_then(Value::as_str) {
             match what {
                 "openFile" => self.open_dialog(),
@@ -670,7 +684,7 @@ impl WordApp {
                     self.ui.backstage = true;
                     self.ui.backstage_page = "options".into();
                     if let Some(pane) = req.get("pane").and_then(Value::as_str) {
-                        self.ui.options_pane = pane.into();
+                        crate::addins::maybe_set_options_pane(self, pane);
                     }
                 }
                 // Programmatic calls never open dialogs: a script or an agent gets the command's data (a command
@@ -732,19 +746,13 @@ impl WordApp {
                 if tab == "File" {
                     self.ui.backstage = true;
                 } else {
-                    self.ui.tab = tab;
-                    self.ui.backstage = false;
+                    crate::addins::leave_file_for_tab(self, tab);
                 }
                 json!({"tab": self.ui.tab})
             }
             "ui.backstage" => {
-                self.ui.backstage = p.get("value").and_then(Value::as_bool).unwrap_or(!self.ui.backstage);
-                if let Some(pg) = s("page") {
-                    self.ui.backstage_page = pg.into();
-                }
-                if let Some(pane) = s("pane") {
-                    self.ui.options_pane = pane.into();
-                }
+                let want = p.get("value").and_then(Value::as_bool).unwrap_or(!self.ui.backstage);
+                crate::addins::set_backstage(self, want, s("page").map(str::to_string), s("pane").map(str::to_string));
                 json!({"backstage": self.ui.backstage})
             }
             "ui.dialog" if s("name") == Some("colors") => {
