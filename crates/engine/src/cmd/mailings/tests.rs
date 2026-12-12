@@ -488,6 +488,26 @@ fn record_navigation_and_merge_ranges() {
     assert!(s.ui_requests.is_empty(), "nothing to print, no Print dialog");
 }
 
+#[test]
+fn malformed_merge_bounds_do_not_expand_the_job() {
+    let mut s = people();
+    let id = s.document_id();
+    for command in ["mailings.finish", "mailings.printDocuments"] {
+        for bad in [
+            json!({"from": "2"}),
+            json!({"from": 0}),
+            json!({"to": -1}),
+            json!({"to": 1.5}),
+            json!({"records": false}),
+            json!({"from": 4_294_967_297_u64}),
+        ] {
+            assert!(s.run(command, &bad).is_err(), "{command} accepted {bad}");
+            assert_eq!(s.document_id(), id);
+            assert!(s.ui_requests.is_empty());
+        }
+    }
+}
+
 /// #429: an IF rule shows its true / false text in Preview Results, as Finish & Merge does.
 #[test]
 fn if_rule_previews_its_result() {
