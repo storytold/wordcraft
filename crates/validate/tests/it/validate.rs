@@ -312,13 +312,17 @@ fn archive_comment_is_part_of_the_archive_boundary() {
         let mut zip_in_comment = ordinary.clone();
         zip_in_comment[footer + 20..].copy_from_slice(&(payload.len() as u16).to_le_bytes());
         zip_in_comment.extend_from_slice(&payload);
+        // The comment holds EOCD signature starts, so which record owns it
+        // cannot be resolved: the boundary is reported, alone or followed.
         let report = validate_bytes(&zip_in_comment);
-        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
         assert!(!has(&report, "PKG-CONCATENATED"));
+        assert!(report.coverage_notes.iter().any(|note| note.contains("could not resolve a candidate boundary")), "{report:?}");
 
         let report = validate_bytes(&[zip_in_comment.as_slice(), ordinary.as_slice()].concat());
-        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
-        assert_finding(&report, "PKG-CONCATENATED", None);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(!has(&report, "PKG-CONCATENATED"));
+        assert!(report.coverage_notes.iter().any(|note| note.contains("could not resolve a candidate boundary")), "{report:?}");
     }
 
     for (first, second) in [(&commented, &ordinary), (&ordinary, &commented)] {

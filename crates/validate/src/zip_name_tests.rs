@@ -153,9 +153,10 @@ mod trailing_budget {
         built
     }
 
-    /// An attempt is charged and completed before any successor is searched for. The trailing archive's real
-    /// footer is the one that certifies (through the verified view, because a footer copy in its comment misleads
-    /// the whole-slice load); candidates below it must not spend the budget its own directory walk needs.
+    /// An attempt is charged and completed before any successor is searched for. The trailing archive's
+    /// comment holds a footer copy, so its real footer cannot be told apart from the copy and
+    /// certification is withheld whatever the candidates below it do: the boundary is reported
+    /// unresolved, and the lookahead must not spend the budget in a way that changes that disposition.
     #[test]
     fn a_successor_lookahead_does_not_spend_the_current_attempts_budget() {
         let first = Doc::minimal().build();
@@ -166,8 +167,9 @@ mod trailing_budget {
             let second = with_comment(archive_with_inner_candidates(fakes, lookalike.len()), &lookalike);
             let bytes = [first.as_slice(), second.as_slice()].concat();
             let report = validate_bytes_limited(&bytes, Limits { entries, ..Limits::default() });
-            assert!(concatenated(&report), "{fakes} candidates below the real footer: {report:?}");
-            assert_eq!(report.verdict, Verdict::Fail, "{fakes}: {report:?}");
+            assert!(!concatenated(&report), "{fakes} candidates below the real footer: {report:?}");
+            assert_eq!(report.verdict, Verdict::Incomplete, "{fakes}: {report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains(NOTE)), "{fakes}: {report:?}");
         }
     }
 
@@ -204,11 +206,13 @@ mod trailing_budget {
         assert_ne!(report.verdict, Verdict::Pass, "{report:?}");
         assert!(report.coverage_notes.iter().any(|n| n.contains(NOTE)), "{report:?}");
 
-        // One lookalike is the committed fixture: its disposition is unchanged.
+        // One lookalike in the trailing comment: the real footer cannot be told apart from the
+        // copy, so certification is withheld and the boundary is reported unresolved.
         let one = with_comment(ordinary.clone(), &lookalike);
         let report = validate_bytes_limited(&[ordinary.as_slice(), one.as_slice()].concat(), limits);
-        assert!(concatenated(&report), "{report:?}");
-        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        assert!(!concatenated(&report), "{report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(report.coverage_notes.iter().any(|n| n.contains(NOTE)), "{report:?}");
     }
     /// A chain of full-count footer copies in the trailing archive's comment: every copy's
     /// directory verifies, so each is a proven candidate, but the archive has no main and no

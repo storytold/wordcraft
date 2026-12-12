@@ -98,8 +98,21 @@ fn a_footer_copied_into_entry_data_does_not_hide_a_real_concatenation() {
         // The fake comment runs past the real first footer, into the second archive.
         let (_, whole) = with_fake_footer(fake, &second, 5);
         let report = validate_bytes(&whole);
-        assert!(concatenated(&report), "{report:?}");
-        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        match fake {
+            // A rejected fake hides nothing: the real split is still certified.
+            Fake::Zeroed | Fake::WideResolved => {
+                assert!(concatenated(&report), "{report:?}");
+                assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+            }
+            // A fake whose directory parses is not rejected, and its comment
+            // holds the real footer: the boundary is unresolved, never
+            // silently awarded to either record.
+            Fake::Copied | Fake::Wide => {
+                assert!(!concatenated(&report), "{report:?}");
+                assert!(noted(&report), "{report:?}");
+                assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+            }
+        }
     }
 }
 
@@ -110,8 +123,17 @@ fn a_fake_footer_comment_ending_at_the_real_boundary_is_never_silent() {
         let (first, whole) = with_fake_footer(fake, &second, second.len() as i64);
         assert_eq!(whole.len(), first.len() + second.len());
         let report = validate_bytes(&whole);
-        assert!(concatenated(&report) || noted(&report), "{report:?}");
-        assert_ne!(report.verdict, Verdict::Pass, "{report:?}");
+        match fake {
+            Fake::Copied | Fake::Wide => {
+                assert!(!concatenated(&report), "{report:?}");
+                assert!(noted(&report), "{report:?}");
+                assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+            }
+            Fake::Zeroed | Fake::WideResolved => {
+                assert!(concatenated(&report) || noted(&report), "{report:?}");
+                assert_ne!(report.verdict, Verdict::Pass, "{report:?}");
+            }
+        }
     }
 }
 
@@ -429,8 +451,9 @@ fn a_central_descriptor_claim_the_local_header_lacks_cannot_hide_a_boundary() {
     for pad in [0, 10, 24] {
         let (_, whole) = descriptor_decoy(&second, false, pad, 0);
         let report = validate_bytes(&whole);
-        assert!(concatenated(&report), "pad {pad}: {report:?}");
-        assert_eq!(report.verdict, Verdict::Fail, "pad {pad}: {report:?}");
+        assert!(!concatenated(&report), "pad {pad}: {report:?}");
+        assert!(noted(&report), "pad {pad}: {report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "pad {pad}: {report:?}");
     }
 }
 
@@ -440,8 +463,9 @@ fn a_descriptor_both_records_claim_but_the_bytes_do_not_hold_cannot_hide_a_bound
     for pad in [0, 10, 24] {
         let (_, whole) = descriptor_decoy(&second, true, pad, 0xA5);
         let report = validate_bytes(&whole);
-        assert!(concatenated(&report) || noted(&report), "pad {pad}: {report:?}");
-        assert_ne!(report.verdict, Verdict::Pass, "pad {pad}: {report:?}");
+        assert!(!concatenated(&report), "pad {pad}: {report:?}");
+        assert!(noted(&report), "pad {pad}: {report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "pad {pad}: {report:?}");
     }
 }
 
@@ -476,7 +500,10 @@ fn implausible_footer(start: u32) -> Vec<u8> {
 }
 
 /// A lookalike in the last comment whose directory start is beyond itself (no reader accepts it) or zero (a
-/// local header, which the reader still treats as a competing footer) must not hide the real second footer.
+/// local header, which the reader still treats as a competing footer): the real second footer's comment
+/// holds an EOCD signature start, so which record owns the comment cannot be resolved and certification
+/// is withheld — the boundary is reported, and a single archive carrying the lookalike is likewise
+/// unresolved rather than silently passed.
 #[test]
 fn a_footer_lookalike_in_the_last_comment_does_not_hide_the_real_second_footer() {
     let ordinary = Doc::minimal().build();
@@ -485,15 +512,15 @@ fn a_footer_lookalike_in_the_last_comment_does_not_hide_the_real_second_footer()
             let comment = [vec![b'y'; padding], implausible_footer(start)].concat();
             let second = with_comment(ordinary.clone(), &comment);
             let report = validate_bytes(&[ordinary.as_slice(), second.as_slice()].concat());
-            assert!(concatenated(&report), "start {start} padding {padding}: {report:?}");
-            assert_eq!(report.verdict, Verdict::Fail, "start {start} padding {padding}: {report:?}");
+            assert!(!concatenated(&report), "start {start} padding {padding}: {report:?}");
+            assert!(noted(&report), "start {start} padding {padding}: {report:?}");
+            assert_eq!(report.verdict, Verdict::Incomplete, "start {start} padding {padding}: {report:?}");
         }
         // A single archive carrying the same lookalike has no second archive to find.
         let single = validate_bytes(&with_comment(ordinary.clone(), &implausible_footer(start)));
         assert!(!concatenated(&single), "start {start}: {single:?}");
-        if start == 0 {
-            assert_eq!(single.verdict, Verdict::Incomplete, "{single:?}");
-        }
+        assert!(noted(&single), "start {start}: {single:?}");
+        assert_eq!(single.verdict, Verdict::Incomplete, "start {start}: {single:?}");
     }
 }
 
@@ -681,40 +708,43 @@ fn a_footer_copy_in_the_trailing_comment_does_not_shadow_the_real_footer() {
             let comment = [lookalike.clone(), vec![b'p'; padding]].concat();
             let second = with_comment(ordinary.clone(), &comment);
             let report = pair(&ordinary, &second);
-            assert!(concatenated(&report), "count {count}, padding {padding}: {report:?}");
-            assert_eq!(report.verdict, Verdict::Fail, "count {count}, padding {padding}: {report:?}");
+            assert!(!concatenated(&report), "count {count}, padding {padding}: {report:?}");
+            assert!(noted(&report), "count {count}, padding {padding}: {report:?}");
+            assert_eq!(report.verdict, Verdict::Incomplete, "count {count}, padding {padding}: {report:?}");
         }
     }
 }
 
-/// A stub-prefixed archive is one archive: its spans abut after the prefix, so its footer owns
-/// its declared comment exactly as a zero-based footer's does. Archive bytes inside that comment
-/// are comment content, not a second archive after it; a real archive after the comment is still
-/// reported, at the external boundary.
+/// A stub-prefixed archive is one archive, but comment ownership is never
+/// adjudicated: a declared comment holding an EOCD signature start (a footer
+/// record, or archive bytes carrying one) leaves the boundary unresolved,
+/// whether the archive stands alone or a real archive follows it. A comment
+/// holding no signature start hides no candidate and the archive passes
+/// clean.
 #[test]
-fn a_stub_prefixed_archive_owns_its_comment() {
+fn a_stub_prefixed_archives_comment_is_never_adjudicated() {
     let stubbed = shaped(Doc::minimal(), STUBBED);
     let eocd = stubbed[stubbed.len() - 22..].to_vec();
     for (label, comment) in [
         ("footer then archive", [eocd.as_slice(), stubbed.as_slice()].concat()),
         ("archive twice", [stubbed.as_slice(), stubbed.as_slice()].concat()),
-        ("ordinary note", b"note".to_vec()),
     ] {
         let report = validate_bytes(&with_comment(stubbed.clone(), &comment));
         assert!(!concatenated(&report), "{label}: {report:?}");
-        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(noted(&report), "{label}: {report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
     }
+    let report = validate_bytes(&with_comment(stubbed.clone(), b"note"));
+    assert!(!concatenated(&report), "{report:?}");
+    assert!(!noted(&report), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
     let comment = [eocd.as_slice(), stubbed.as_slice()].concat();
     let commented = with_comment(stubbed.clone(), &comment);
-    let boundary = commented.len();
     let ordinary = Doc::minimal().build();
     let report = validate_bytes(&[commented.as_slice(), ordinary.as_slice()].concat());
-    assert!(concatenated(&report), "{report:?}");
-    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
-    assert!(
-        report.findings.iter().any(|f| f.rule == "PKG-CONCATENATED" && f.message.contains(&boundary.to_string())),
-        "the finding must name the external boundary {boundary}: {report:?}"
-    );
+    assert!(!concatenated(&report), "{report:?}");
+    assert!(noted(&report), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
 }
 
 #[test]
@@ -733,9 +763,13 @@ fn archives_in_the_comment_of_a_disk_inconsistent_footer_are_still_probed() {
         assert!(concatenated(&report), "{label}: {report:?}");
         assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
     }
-    // A consistent footer still owns its comment: what it hides is not a concatenation.
+    // A consistent footer's comment holds a full archive — an EOCD-bearing
+    // comment is never adjudicated, so the boundary is unresolved: what it
+    // hides is not certified as a concatenation, and not silently passed.
     let hidden = validate_bytes(&with_comment(ordinary.clone(), &inner));
     assert!(!concatenated(&hidden), "{hidden:?}");
+    assert!(noted(&hidden), "{hidden:?}");
+    assert_eq!(hidden.verdict, Verdict::Incomplete, "{hidden:?}");
 }
 
 #[test]
@@ -889,10 +923,13 @@ fn archive_with_embedded_in_part(clear: bool) -> (Vec<u8>, usize) {
 }
 
 /// An embedded archive is a record inside an enclosing entry: its footer is
-/// prefix-anchored, but the enclosing archive's verified layout contains it,
-/// so its declared comment cannot own the enclosing archive's real footer.
-/// Two copies of the host are a concatenation at the real boundary, however
-/// the embedded record is carried.
+/// prefix-anchored, and its declared comment runs across the enclosing
+/// archive's real footer. Comment ownership is never adjudicated, so the
+/// embedded record's EOCD-bearing comment leaves every boundary it spans
+/// unresolved: the host alone passes (its comment runs past the end of the
+/// input, so nothing is in bounds to dispute), but two copies of the host —
+/// or the host followed by a clean archive — are reported unresolved rather
+/// than certified at the real boundary the comment covers.
 #[test]
 fn an_embedded_archive_cannot_claim_the_enclosing_footer_as_its_comment() {
     let ordinary = Doc::minimal().build();
@@ -905,17 +942,15 @@ fn an_embedded_archive_cannot_claim_the_enclosing_footer_as_its_comment() {
         assert!(!concatenated(&alone), "{label}: {alone:?}");
         assert!(!noted(&alone), "{label}: {alone:?}");
         let doubled = pair(&host, &host);
-        assert!(concatenated(&doubled), "{label}: {doubled:?}");
-        assert_eq!(doubled.verdict, Verdict::Fail, "{label}: {doubled:?}");
-        assert!(
-            doubled.findings.iter().any(|f| f.rule == "PKG-CONCATENATED" && f.message.contains(&host.len().to_string())),
-            "{label}: the finding must name the real boundary {}: {doubled:?}",
-            host.len()
-        );
-        // A clean archive after the host is a concatenation at the same boundary.
+        assert!(!concatenated(&doubled), "{label}: {doubled:?}");
+        assert!(noted(&doubled), "{label}: {doubled:?}");
+        assert_eq!(doubled.verdict, Verdict::Incomplete, "{label}: {doubled:?}");
+        // A clean archive after the host is likewise not certified at the
+        // boundary the embedded comment covers.
         let mixed = pair(&host, &ordinary);
-        assert!(concatenated(&mixed), "{label}: {mixed:?}");
-        assert_eq!(mixed.verdict, Verdict::Fail, "{label}: {mixed:?}");
+        assert!(!concatenated(&mixed), "{label}: {mixed:?}");
+        assert!(noted(&mixed), "{label}: {mixed:?}");
+        assert_eq!(mixed.verdict, Verdict::Incomplete, "{label}: {mixed:?}");
         // One-byte control: clearing the embedded local signature removes the
         // claim; the doubled host is still a concatenation, the host alone
         // still passes. (For the stored-part embedding the cleared host is
@@ -935,4 +970,115 @@ fn an_embedded_archive_cannot_claim_the_enclosing_footer_as_its_comment() {
         assert!(concatenated(&doubled), "{label} control: {doubled:?}");
         assert_eq!(doubled.verdict, Verdict::Fail, "{label} control: {doubled:?}");
     }
+}
+
+/// Insert a gap of zero bytes between the first and second entries of a built
+/// archive, shifting every later local offset and the directory start by the
+/// gap: the archive still loads (a reader follows the directory), but its
+/// entries no longer tile up to the directory, so its footer walk is
+/// unanchored.
+fn gapped_archive(zip: &[u8], gap: usize) -> Vec<u8> {
+    let footer = zip.len() - 22;
+    let cd_start = u32::from_le_bytes(zip[footer + 16..footer + 20].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes(zip[footer + 10..footer + 12].try_into().unwrap()) as usize;
+    let mut records = Vec::new();
+    let mut at = cd_start;
+    for _ in 0..count {
+        let name = u16::from_le_bytes(zip[at + 28..at + 30].try_into().unwrap()) as usize;
+        let extra = u16::from_le_bytes(zip[at + 30..at + 32].try_into().unwrap()) as usize;
+        let comment = u16::from_le_bytes(zip[at + 32..at + 34].try_into().unwrap()) as usize;
+        records.push((at, u32::from_le_bytes(zip[at + 42..at + 46].try_into().unwrap()) as usize));
+        at += 46 + name + extra + comment;
+    }
+    let split = records[1].1;
+    let mut out = zip.to_vec();
+    out.splice(split..split, vec![0; gap]);
+    for (position, offset) in records {
+        if offset >= split {
+            let shifted = (offset + gap) as u32;
+            out[position + gap + 42..position + gap + 46].copy_from_slice(&shifted.to_le_bytes());
+        }
+    }
+    let new_footer = footer + gap;
+    out[new_footer + 16..new_footer + 20].copy_from_slice(&((cd_start + gap) as u32).to_le_bytes());
+    out
+}
+
+/// Seam: an inter-entry gap leaves the footer's entries untiled, so the walk
+/// is unanchored and the footer never owned its declared comment — yet a scan
+/// that enters the comment anyway finds the archive copy inside it and
+/// certifies the single archive as a concatenation (the Delta-1 false Fail
+/// through the unanchored door). The kernel adjudicates nothing: a comment
+/// holding an EOCD signature start leaves the boundary unresolved.
+#[test]
+fn a_gapped_archive_with_an_archive_copy_in_its_comment_is_unresolved() {
+    let gapped = gapped_archive(&Doc::minimal().build(), 16);
+    // The gap alone is tolerated: the directory still describes every entry.
+    let alone = validate_bytes(&gapped);
+    assert_eq!(alone.verdict, Verdict::Pass, "{alone:?}");
+
+    let footer = gapped.len() - 22;
+    let comment = [gapped[footer..].to_vec(), gapped.clone()].concat();
+    let mut commented = gapped.clone();
+    commented[footer + 20..footer + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+    commented.extend_from_slice(&comment);
+    let report = validate_bytes(&commented);
+    assert!(!concatenated(&report), "{report:?}");
+    assert!(noted(&report), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+}
+
+/// A host whose stored part holds two archives back to back: the first is
+/// written with offsets absolute to the host (a stub-prefixed build minus its
+/// stub), so it certifies standalone at its boundary; the second uses ordinary
+/// relative offsets and declares a comment that reaches the host's end of
+/// file, so the bytes of its "comment" are the host's own directory and
+/// footer.
+fn host_with_embedded_pair() -> Vec<u8> {
+    let name = "word/embeddings/blob.bin";
+    let build = |second_comment: u16| {
+        let mut doc = Doc::minimal();
+        doc.set("[Content_Types].xml", content_types_xml(&[("bin", "application/octet-stream")], &[]));
+        let mut data_at = 30 + name.len();
+        for (entry, body) in &doc.entries {
+            data_at += 30 + entry.len() + body.len();
+        }
+        let stubbed = shaped(Doc::minimal(), Shape { local_zip64: false, central_zip64: false, stub: data_at });
+        let first = stubbed[data_at..].to_vec();
+        let mut second = Doc::minimal().build();
+        let second_footer = second.len() - 22;
+        second[second_footer + 20..second_footer + 22].copy_from_slice(&second_comment.to_le_bytes());
+        let blob = [first, second].concat();
+        doc.set(name, blob);
+        shaped(doc, Shape { local_zip64: false, central_zip64: false, stub: 0 })
+    };
+    let probe = build(0);
+    // The second archive's footer sits at a fixed offset in the host; its
+    // declared comment must cover exactly the host bytes that follow it (the
+    // comment length is a field only — the bytes it spans are the host's own
+    // directory and footer, so the host's length never changes).
+    let mut doc = Doc::minimal();
+    doc.set("[Content_Types].xml", content_types_xml(&[("bin", "application/octet-stream")], &[]));
+    let mut data_at = 30 + name.len();
+    for (entry, body) in &doc.entries {
+        data_at += 30 + entry.len() + body.len();
+    }
+    let first_len = shaped(Doc::minimal(), Shape { local_zip64: false, central_zip64: false, stub: data_at }).len() - data_at;
+    let second_eocd = data_at + first_len + Doc::minimal().build().len() - 22;
+    let comment = (probe.len() - (second_eocd + 22)) as u16;
+    build(comment)
+}
+
+/// Seam: the pair above is one stored part of one archive, not two packages.
+/// The second archive's footer can only be certified by erasing its declared
+/// comment — the bytes after it are the host's directory and footer, whose
+/// EOCD signature the comment span contains — so certification must be
+/// withheld and the inner boundary reported unresolved instead.
+#[test]
+fn an_embedded_pair_in_a_stored_part_is_not_certified_at_the_inner_boundary() {
+    let host = host_with_embedded_pair();
+    let report = validate_bytes(&host);
+    assert!(!concatenated(&report), "{report:?}");
+    assert!(noted(&report), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
 }
