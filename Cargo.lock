@@ -9072,6 +9072,7 @@ dependencies = [
  "harfrust 0.15.0",
  "kurbo",
  "log",
+ "quick-xml 0.41.0",
  "serde_json",
  "skrifa 0.47.0",
  "unicode-bidi",

@@ -85,7 +85,7 @@ fn metric_notice(db: &wordcraft_fonts::FontDb, font: &str, lookup: &str, resolve
     } else {
         word::core_metric_font(font)
     }?;
-    (!word::metric_compatible(core, &resolved.face.family)).then_some((core, resolved.face))
+    (!word::metric_compatible_face(core, &resolved.face)).then_some((core, resolved.face))
 }
 
 struct SegmentInput<'a> {

@@ -139,6 +139,10 @@ pub struct FontDb {
     /// Counts the font folder scans, so the coverage index notices a rescan.
     #[cfg(not(target_arch = "wasm32"))]
     catalog_gen: AtomicU32,
+    /// Fontconfig family aliases (Linux/BSD user and system `.conf` files), loaded lazily once
+    /// for databases with system font directories, or injected in tests.
+    #[cfg(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos")))))]
+    fontconfig: RwLock<Option<Arc<crate::fontconfig::FontconfigAliases>>>,
 }
 
 impl FontDb {
@@ -199,6 +203,8 @@ impl FontDb {
             coverage: Mutex::new(CoverageIndex::default()),
             #[cfg(not(target_arch = "wasm32"))]
             catalog_gen: AtomicU32::new(0),
+            #[cfg(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos")))))]
+            fontconfig: RwLock::new(None),
         }
     }
 
@@ -274,6 +280,77 @@ impl FontDb {
     fn read_catalog(&self) -> std::sync::RwLockReadGuard<'_, Vec<CatalogEntry>> {
         self.ensure_catalog();
         self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Lazily loaded fontconfig aliases for this database (empty for isolated test databases and
+    /// non-Unix/macOS platforms unless injected in tests). Never held across `has_family` lookups.
+    #[cfg(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos")))))]
+    fn fontconfig_aliases(&self) -> Arc<crate::fontconfig::FontconfigAliases> {
+        if let Some(aliases) = self.fontconfig.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+            return aliases;
+        }
+        let loaded = if self.font_dirs.is_empty() {
+            crate::fontconfig::FontconfigAliases::default()
+        } else {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                crate::fontconfig::FontconfigAliases::load_from_env()
+            }
+            #[cfg(not(all(unix, not(target_os = "macos"))))]
+            {
+                crate::fontconfig::FontconfigAliases::default()
+            }
+        };
+        let mut slot = self.fontconfig.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.get_or_insert_with(|| Arc::new(loaded)).clone()
+    }
+
+    /// Resolve a user-configured fontconfig alias for `family` to an installed family.
+    pub(crate) fn fontconfig_user_alias(&self, family: &str) -> Option<String> {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos")))))]
+        {
+            let aliases = self.fontconfig_aliases();
+            aliases.resolve_user(family, |cand| self.has_family(cand))
+        }
+        #[cfg(not(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos"))))))]
+        {
+            let _ = family;
+            None
+        }
+    }
+
+    /// Resolve a system-configured fontconfig alias for `family` to an installed family.
+    pub(crate) fn fontconfig_system_alias(&self, family: &str) -> Option<String> {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos")))))]
+        {
+            let aliases = self.fontconfig_aliases();
+            aliases.resolve_system(family, |cand| self.has_family(cand))
+        }
+        #[cfg(not(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos"))))))]
+        {
+            let _ = family;
+            None
+        }
+    }
+
+    /// Concrete fontconfig alias targets reachable from `family`, in priority order.
+    pub(crate) fn fontconfig_targets(&self, family: &str, user_only: bool) -> Vec<String> {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos")))))]
+        {
+            self.fontconfig_aliases().reachable_targets(family, user_only)
+        }
+        #[cfg(not(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos"))))))]
+        {
+            let _ = (family, user_only);
+            Vec::new()
+        }
+    }
+
+    /// Inject parsed fontconfig aliases into an isolated test database.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn set_fontconfig_aliases(&self, aliases: crate::fontconfig::FontconfigAliases) {
+        *self.fontconfig.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(aliases));
+        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 }
 

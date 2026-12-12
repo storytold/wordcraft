@@ -216,6 +216,12 @@ impl FontDb {
     /// Returns the number of faces cataloged.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_system_fonts(&self) -> usize {
+        // Reload fontconfig aliases on explicit system font rescan.
+        #[cfg(any(test, all(unix, not(target_os = "macos"))))]
+        {
+            *self.fontconfig.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
         // The first scan, or a rescan once it is done (never both at once).
         let mut first = None;
         self.cataloged.get_or_init(|| first = Some(self.scan_font_dirs()));
