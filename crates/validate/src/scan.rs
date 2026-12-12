@@ -749,8 +749,9 @@ struct State {
     unresolved_families: u8,
     /// An unresolved `fldChar` was seen: a `w:fldChar` end that follows it may close a begin the scan never saw.
     fld_unresolved_seen: bool,
-    /// A skipped `mc:AlternateContent` branch held a `w:fldChar` begin (or one of unreadable type) that a later end may close.
-    fld_alt_skipped: bool,
+    /// `w:fldChar` begins (or ones of unreadable type) seen in skipped `mc:AlternateContent` branches, counted across
+    /// all branches together and not yet matched by a withheld end: each lets one later depth-0 end be withheld.
+    fld_alt_begins: u32,
     /// An unresolved `contentPart` was seen (see `PartScan::content_part_unresolved`).
     content_part_unresolved: bool,
     /// A `w:fldChar` end at depth 0 was not counted because an unresolved `fldChar` or a skipped `mc:AlternateContent` precedes it.
@@ -3401,7 +3402,7 @@ fn note_skipped_fld_begin(state: &mut State, id: &ElemId, attrs: &[Attribute], r
     if let Some(attr) = select_fld_char_type(attrs, res)
         && !matches!(crate::xml::attr_value_legacy(attr).as_deref(), Some("end" | "separate"))
     {
-        state.fld_alt_skipped = true;
+        state.fld_alt_begins = state.fld_alt_begins.saturating_add(1);
     }
 }
 
@@ -3427,7 +3428,10 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
                     Some("end") => {
                         if state.fld_depth == 0 {
                             if state.fld_state_unknown {
-                            } else if state.fld_unresolved_seen || state.fld_alt_skipped {
+                            } else if state.fld_unresolved_seen {
+                                state.fld_end_withheld = true;
+                            } else if state.fld_alt_begins > 0 {
+                                state.fld_alt_begins -= 1;
                                 state.fld_end_withheld = true;
                             } else {
                                 state.fld_extra_end += 1;
