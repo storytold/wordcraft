@@ -71,6 +71,27 @@ fn has_sel(s: &Session) -> Option<&'static str> {
     None
 }
 
+/// Cut must not claim success when the only thing selected is a paragraph mark that column
+/// dispatch cannot delete (both endpoints clamp to the same offset, so its segment is skipped).
+/// Copy of that mark stays available: it is a real, copyable instance. Refuse Cut only in this
+/// narrow state — a disjoint selection with any deletable text still cuts normally (#10123
+/// post-push review).
+fn has_cuttable(s: &Session) -> Option<&'static str> {
+    if let Some(why) = has_sel(s) {
+        return Some(why);
+    }
+    if crate::cmd::para::styles::is_style_column(s)
+        && s.column_segments().is_some_and(|segs| {
+            segs.iter().all(|(a, b)| {
+                a.story == b.story && a.path == b.path && s.doc.clamp(a) == s.doc.clamp(b)
+            })
+        })
+    {
+        return Some("the selected mark cannot be cut; copy is still available");
+    }
+    None
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("edit.undo", "Undo", "Quick Access Toolbar", |s, _| {
@@ -99,7 +120,7 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .key("Mod+Y / Mod+Shift+Z")
         .pure(),
-        CommandSpec::new("edit.cut", "Cut", LINKED_CLIPBOARD_LOCATION, cut).key("Mod+X").when(has_sel),
+        CommandSpec::new("edit.cut", "Cut", LINKED_CLIPBOARD_LOCATION, cut).key("Mod+X").when(has_cuttable),
         CommandSpec::new("edit.copy", "Copy", LINKED_CLIPBOARD_LOCATION, copy).key("Mod+C / Mod+Insert").pure().when(has_sel),
         // Word's Spike (Ctrl+F3, Ctrl+Shift+F3; ⌘ on the Mac): the AutoText entry "Spike", so Quick
         // Parts and AutoText insert it without emptying it, as in Word.

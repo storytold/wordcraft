@@ -28,22 +28,35 @@ pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
 
 /// `a` is the alignment as seen on the page (the buttons): in a right-to-left paragraph
 /// Align Left is its end edge.
+/// Resolve each target paragraph's own direction before converting a page edge. A paragraph can
+/// inherit RTL from its style without a direct `bidi` value (a header, for instance); reusing the
+/// caret paragraph's direction would align it to the wrong visual side (#10123 post-push review).
+/// This mirrors `set_props`, which resolves direction per paragraph with `resolve_para`.
+fn align_in_each_direction(s: &mut Session, edge: impl Fn(&wordcraft_doc::resolve::ResolvedPara) -> Align) -> CmdResult {
+    for at in crate::cmd::selected_positions(s) {
+        let Some(para) = s.doc.para(at.story, &at.path) else { continue };
+        let resolved = s.doc.styles.resolve_para(&para.props);
+        let logical = edge(&resolved);
+        let para = s.doc.para_mut(at.story, &at.path)?;
+        para.props.align = Some(logical);
+        para.touch();
+    }
+    sel_result(s)
+}
+
 pub(super) fn align(s: &mut Session, a: Align) -> CmdResult {
     let r = cur(s);
-    // Clicking the active alignment again returns to the start edge (Word).
+    // Clicking the active alignment again returns to the start edge (Word). The toggle decision
+    // is made at the caret; each selected paragraph still converts that choice in its own
+    // resolved direction below.
     let logical = a.visual(r.bidi);
     let target = if r.align == logical && logical != Align::Left { None } else { Some(a) };
-    let focus_rtl = r.bidi;
-    fmt(s, &|p| {
-        let rtl = p.bidi.unwrap_or(focus_rtl);
-        p.align = Some(target.map_or(Align::Left, |a| a.visual(rtl)));
-    })
+    align_in_each_direction(s, |p| target.map_or(Align::Left, |a| a.visual(p.bidi)))
 }
 
 /// Set the alignment as seen on the page in every selected paragraph, in its own direction.
 pub(super) fn set_align(s: &mut Session, a: Align) -> CmdResult {
-    let focus_rtl = cur(s).bidi;
-    fmt(s, &|p| p.align = Some(a.visual(p.bidi.unwrap_or(focus_rtl))))
+    align_in_each_direction(s, |p| a.visual(p.bidi))
 }
 
 /// Paragraph reading order (Word's Right-to-Left / Left-to-Right Text Direction buttons). Only

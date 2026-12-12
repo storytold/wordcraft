@@ -501,6 +501,12 @@ pub(super) fn select_all_of_style(s: &mut Session, v: &Value) -> CmdResult {
         // A selection installed by a command must leave equation editing: otherwise the next
         // character still goes into the old equation instead of the selected instance (#10123
         // round-9 review).
+        // A picked canvas member whose span coincides with the first matched paragraph stays
+        // valid when Select All keeps the same endpoints; Copy/Cut/Delete would then act on the
+        // member instead of the new column (#10123 post-push review). Installing the column
+        // replaces the selection target, so clear the member here. Selections with no matched
+        // instance take the other branch and keep their member.
+        s.member = None;
         s.math = None;
         s.column_mode = false;
         s.widened = None;
