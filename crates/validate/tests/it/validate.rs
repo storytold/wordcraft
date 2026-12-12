@@ -1974,6 +1974,83 @@ fn num_dangling_conflicting_numbering_type_is_not_absent_in_fallback() {
     assert!(report.coverage_notes.iter().any(|n| n.contains("unknown numbering selection")), "notes: {:?}", report.coverage_notes);
 }
 
+/// No-root fallback with TWO numbering parts whose Overrides each carry
+/// both the numbering type and application/xml, in opposite orders. A
+/// conflicted declaration establishes no source: selection is unknown in
+/// both orders, so the styles reference is never reported dangling against
+/// a part picked by last-wins order. (In one order the pre-fix discovery
+/// picks the part that lacks the referenced definition and reports it.)
+#[test]
+fn num_dangling_conflicted_singletons_are_unknown_in_both_orders() {
+    let numbering = |id: u32| {
+        format!(
+            r#"<?xml version="1.0"?><w:numbering xmlns:w="{W_NS}"><w:abstractNum w:abstractNumId="0"/><w:num w:numId="{id}"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+        )
+    };
+    for (a_types, b_types) in [
+        (("application/xml", CT_NUMBERING), (CT_NUMBERING, "application/xml")),
+        ((CT_NUMBERING, "application/xml"), ("application/xml", CT_NUMBERING)),
+    ] {
+        let mut d = Doc::minimal();
+        d.set("_rels/.rels", rels_xml(""));
+        d.set(
+            "[Content_Types].xml",
+            content_types_xml(
+                &[],
+                &[
+                    ("/word/a.xml", a_types.0),
+                    ("/word/a.xml", a_types.1),
+                    ("/word/b.xml", b_types.0),
+                    ("/word/b.xml", b_types.1),
+                    ("/word/styles.xml", CT_STYLES),
+                ],
+            ),
+        );
+        // a.xml defines only numId 2; b.xml defines the referenced numId 1.
+        d.set("word/a.xml", numbering(2));
+        d.set("word/b.xml", numbering(1));
+        d.set(
+            "word/styles.xml",
+            format!(
+                r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:styleId="ListPara"><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style></w:styles>"#
+            ),
+        );
+        let report = validate(&d);
+        assert!(!has(&report, "NUM-DANGLING"), "{a_types:?}/{b_types:?}: {:?}", report.findings);
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("unknown numbering selection")),
+            "notes: {:?}",
+            report.coverage_notes
+        );
+    }
+}
+
+/// A conflicted Override pair for docProps/custom.xml establishes no
+/// selection: the duplicate-name check is withheld (with the unknown
+/// note) in both declaration orders, instead of running whenever the
+/// last declaration happens to name the custom-properties type.
+#[test]
+fn prop_dup_name_conflicted_singleton_is_withheld() {
+    for overrides in [
+        [("/docProps/custom.xml", "application/xml"), ("/docProps/custom.xml", CT_CUSTOM_PROPS)],
+        [("/docProps/custom.xml", CT_CUSTOM_PROPS), ("/docProps/custom.xml", "application/xml")],
+    ] {
+        let mut d = Doc::minimal();
+        d.set("[Content_Types].xml", content_types_xml(&[], &overrides));
+        d.set(
+            "docProps/custom.xml",
+            r#"<?xml version="1.0"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="Reviewer"><vt:lpwstr>A</vt:lpwstr></property><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="REVIEWER"><vt:lpwstr>B</vt:lpwstr></property></Properties>"#.to_string(),
+        );
+        let report = validate(&d);
+        assert!(!has(&report, "PROP-DUP-NAME"), "{overrides:?}: {:?}", report.findings);
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("custom-properties selection is unknown")),
+            "notes: {:?}",
+            report.coverage_notes
+        );
+    }
+}
+
 #[test]
 fn num_matched_does_not_fire() {
     let mut d = Doc::minimal();

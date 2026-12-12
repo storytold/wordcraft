@@ -3176,7 +3176,11 @@ fn find_by_type<'a>(pkg: &'a Package, ct: &str) -> Resolution<&'a package::Entry
     let mut first = None;
     let mut conflicted = false;
     for e in pkg.entries.iter().filter(|e| !e.is_dir) {
-        if pkg.content_types.of(&e.name) == Some(ct) {
+        // Only an established match counts as a candidate: a part whose
+        // selecting declaration conflicts may carry this type, but the
+        // manifest does not establish that it does, so it can neither win
+        // the singleton nor compete with a part that is established.
+        if pkg.content_types.established(&e.name, ct) {
             if first.is_some() {
                 return Resolution::Ambiguous("multiple content-type candidates compete");
             }

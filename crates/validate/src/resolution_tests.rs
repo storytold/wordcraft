@@ -336,3 +336,37 @@ fn failed_decompression_counts_partial_bytes_against_total_budget() {
     assert!(report.coverage_notes.iter().any(|n| n.contains("could not be decompressed")), "expected bad entry decompression note: {report:?}");
     assert!(report.coverage_notes.iter().any(|n| n.contains("total limit")), "expected total budget enforcement after partial read: {report:?}");
 }
+
+#[test]
+fn conflicted_singleton_declaration_establishes_no_source() {
+    // A part whose selecting declaration carries two disagreeing values
+    // establishes no source, in either declaration order: singleton
+    // discovery must not let the last-wins map pick one.
+    for overrides in [
+        vec![("/word/a.xml", "application/xml"), ("/word/a.xml", CT_STYLES), ("/word/b.xml", CT_STYLES), ("/word/b.xml", "application/xml")],
+        vec![("/word/a.xml", CT_STYLES), ("/word/a.xml", "application/xml"), ("/word/b.xml", "application/xml"), ("/word/b.xml", CT_STYLES)],
+    ] {
+        let mut d = Doc::minimal();
+        d.set("[Content_Types].xml", common::content_types_xml(&[], &overrides));
+        d.set("word/a.xml", format!(r#"<w:styles {NS}/>"#));
+        d.set("word/b.xml", format!(r#"<w:styles {NS}/>"#));
+        let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+        assert!(matches!(find_by_type(&pkg, CT_STYLES), Resolution::Unknown(_)), "{overrides:?}");
+    }
+}
+
+#[test]
+fn established_singleton_survives_a_conflicted_competitor() {
+    // One established candidate wins even when a conflicted declaration on
+    // another part could also select the type: possible candidates only
+    // matter when no established candidate exists.
+    let mut d = Doc::minimal();
+    d.set(
+        "[Content_Types].xml",
+        common::content_types_xml(&[], &[("/word/a.xml", CT_STYLES), ("/word/b.xml", "application/xml"), ("/word/b.xml", CT_STYLES)]),
+    );
+    d.set("word/a.xml", format!(r#"<w:styles {NS}/>"#));
+    d.set("word/b.xml", format!(r#"<w:styles {NS}/>"#));
+    let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+    assert!(matches!(find_by_type(&pkg, CT_STYLES), Resolution::One(e) if e.name == "word/a.xml"));
+}

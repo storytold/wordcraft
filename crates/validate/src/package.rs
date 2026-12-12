@@ -151,6 +151,34 @@ impl ContentTypes {
         let Some(ext) = part.rsplit_once('.').map(|(_, e)| e) else { return false };
         self.default_values.get(ext).is_some_and(|values| values.iter().any(|v| v == ct))
     }
+
+    /// Whether `ct` is the ESTABLISHED content type of `part`: every value
+    /// its selecting declaration carries (its Override when one exists, else
+    /// the Default for its extension) is `ct`. A declaration whose values
+    /// disagree establishes no type, however the last-wins [`ContentTypes::of`]
+    /// happens to land; identical duplicates agree. Defaults are not
+    /// consulted on an incomplete manifest, mirroring `of`: an unexamined
+    /// Override can supersede any recorded Default.
+    pub fn established(&self, part: &str, ct: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.default_values*1,field.incomplete*1,field.override_values*1";
+            scope: "declared content type candidates for one package part";
+            loss: "unexamined content-type declarations or disagreeing selecting values";
+            fallback: "withhold roles and grades that require a unique effective type";
+            package_loss: "independent";
+        }
+
+        let part = part.trim_start_matches('/').to_ascii_lowercase();
+        if let Some(values) = self.override_values.get(&part) {
+            return !values.is_empty() && values.iter().all(|v| v == ct);
+        }
+        if self.incomplete {
+            return false;
+        }
+        let Some(ext) = part.rsplit_once('.').map(|(_, e)| e) else { return false };
+        self.default_values.get(ext).is_some_and(|values| !values.is_empty() && values.iter().all(|v| v == ct))
+    }
 }
 
 /// Recognized relationship classification, parsed once when loading the declaration.
