@@ -70,8 +70,8 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
     areas
 }
 
-/// The room a table in the text needs to start on a page: its repeated header rows and the least
-/// room its first row can start in (whole, or the part of it that splits off). A paragraph kept
+/// The room a table in the text needs to start after a paragraph: its own space above, its repeated
+/// header rows and the room its first row can start in (whole, or the part that splits off). A paragraph kept
 /// with the table goes over with it when that much is not left, as in Word.
 /// Before Word 2013 layout (compatibility mode 15) the header rows may stay alone at the foot of a
 /// page, so the paragraph keeps with them only.
@@ -101,7 +101,8 @@ fn start_need_from_layout(
     headers: usize,
     legacy_headers_only: bool,
 ) -> f32 {
-    let head: f32 = tl.rows.iter().take(headers).map(|r| r.height).sum();
+    // The kept paragraph precedes the table, so the table isn't at the top of the page (#8395).
+    let head = table_space(t.props.space_before) + tl.rows.iter().take(headers).map(|r| r.height).sum::<f32>();
     if legacy_headers_only {
         // With the border below the last of them, as `place_table` places them.
         return head + tl.rows.get(headers - 1).map_or(0.0, |r| r.edge);
@@ -240,8 +241,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         tl.x = float_table_x(pb, tl.width, &f, legacy, ctx.mirror) - pb.col_x();
     }
     // Its own space above (ODT), not at the top of a page.
-    if let Some(s) = t.props.space_before.filter(|s| s.is_finite() && *s > 0.0 && !pb.at_top()) {
-        pb.y += s.min(MAX_TABLE_SPACE);
+    if !pb.at_top() {
+        pb.y += table_space(t.props.space_before);
     }
     // A table in the text flow starts below the floating objects in its way.
     below_floats(ctx, pb, pb.col_x() + tl.x, pb.col_x() + tl.x + tl.width);
@@ -460,14 +461,16 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         table_notes(ctx, pb, &last.items);
     }
     // Its own space below (ODT).
-    if let Some(s) = t.props.space_after.filter(|s| s.is_finite() && *s > 0.0) {
-        pb.y += s.min(MAX_TABLE_SPACE);
-    }
+    pb.y += table_space(t.props.space_after);
 }
 
 /// The most space a table's own space above or below can add, points (22 inches, Word's
 /// largest paragraph spacing).
 const MAX_TABLE_SPACE: f32 = 1584.0;
+
+fn table_space(space: Option<f32>) -> f32 {
+    space.filter(|s| s.is_finite() && *s > 0.0).map_or(0.0, |s| s.min(MAX_TABLE_SPACE))
+}
 
 /// Place floating table `tl` (`w:tblpPr`): at its own position, which takes no room in the text
 /// flow; the text after it wraps around it.
