@@ -161,7 +161,8 @@ impl PartGraph {
                                 break 'owners;
                             };
                             remaining = next;
-                            if let Some(target) = &rel.target_abs
+                            if !rel.is_effective_external()
+                                && let Some(target) = &rel.target_abs
                                 && let Some(&name) = names.get(&PartId::new(target))
                             {
                                 queue.push(name);
