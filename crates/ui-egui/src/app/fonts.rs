@@ -127,9 +127,10 @@ mod tests {
         use craft::i18n::Han;
         use craft::ui::fonts::{FontCandidates, on_demand_registered};
 
+        // Use a Han character outside the embedded catalog subsets, including Japanese.
+        let han_sample = "㐀";
         let hans = Lang::from_pref("zh-hans");
-        if hans == Lang::EN || CRAFT_FONTS.iter().any(|face| face.has_script("Hans")) {
-            // This regression exercises the system fallback in the native build.
+        if hans == Lang::EN {
             return;
         }
         let has_pingfang_sc = SystemCandidates
@@ -142,7 +143,13 @@ mod tests {
 
         let ctx = egui::Context::default();
         let mut app = WordApp::new(crate::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
-        let fonts = ui_fonts(Lang::EN);
+        let fonts = ui_fonts_with_optional_faces(Lang::EN, &[]);
+        if [Lang::EN, hans].into_iter().any(|lang| {
+            missing_glyphs(&ui_fonts(lang).stack(), &FontRef::proportional(), [Sample::new(lang.code(), "Hans", han_sample)], false).is_empty()
+        }) {
+            // Production reinstalls the embedded faces on a language change.
+            return;
+        }
         craft::ui::shell::embed::install(&ctx, crate::test_harness::install_spec(), &fonts).unwrap();
         app.run("ui.language", serde_json::json!({ "value": "en" })).unwrap();
         crate::test_harness::pass(&ctx, &mut app, egui::RawInput::default());
@@ -150,12 +157,12 @@ mod tests {
         let painted_face = || {
             for _ in 0..6 {
                 ctx.run_ui(egui::RawInput::default(), |ui| {
-                    ui.label("文件");
+                    ui.label(han_sample);
                 })
                 .drop_without_applying_deltas();
             }
             let list = on_demand_registered(&ctx);
-            let name = ctx.fonts_mut(|fonts| fonts.characters(&egui::FontFamily::Proportional).get(&'文')?.first().cloned())?;
+            let name = ctx.fonts_mut(|fonts| fonts.characters(&egui::FontFamily::Proportional).get(&'㐀')?.first().cloned())?;
             let (_, path, index) = list.iter().find(|(registered, ..)| registered == &name)?;
             read_faces(path, Source::System).into_iter().find(|face| face.index == *index)?.postscript_name
         };
