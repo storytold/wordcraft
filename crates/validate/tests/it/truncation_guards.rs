@@ -3526,3 +3526,103 @@ fn cr8303_fix2_relationship_limit_preserves_dtd_defaulted_afchunk_mode() {
         );
     }
 }
+
+/// Astra fix-round-2 review (High): `story_roles`' relationship pass must skip effectively
+/// external edges. The rooted reachability walk already does, but the role-merge pass read
+/// `target_abs` alone, so a DTD-defaulted External footnotes link re-added the Footnotes role
+/// for its owner and the owner's `.rels` sidecar graded Error through the FootnotesRels cell,
+/// exactly as explicit Internal — while explicit External grades Warning (unmeasured fallback).
+#[test]
+fn cr8303_fix2_story_roles_skip_dtd_defaulted_external_footnotes_link() {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/item.xml", common::CT_FOOTNOTES)]);
+    let item = format!(r#"<?xml version="1.0"?><w:footnotes {NS}/>"#).into_bytes();
+    // The sidecar carries an external SYSTEM DOCTYPE: the (FootnotesRels, ExternalSystem) cell
+    // is adverse, so the grade turns entirely on whether the footnotes role is established.
+    let sidecar = br#"<?xml version="1.0"?><!DOCTYPE Relationships SYSTEM "urn:test"><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_vec();
+    let rel = |mode: &str| format!(r#"<Relationship Id="f" Type="{R_NS}/footnotes" Target="item.xml"{mode}/>"#);
+    let modes: [(&str, Vec<u8>, (Severity, Evidence)); 3] = [
+        ("explicit-internal", common::rels_xml(&rel(r#" TargetMode="Internal""#)), (Severity::Error, Evidence::ByConstruction)),
+        ("explicit-external", common::rels_xml(&rel(r#" TargetMode="External""#)), (Severity::Warning, Evidence::ByConstruction)),
+        (
+            "dtd-defaulted-external",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}</Relationships>"#,
+                rel("")
+            )
+            .into_bytes(),
+            (Severity::Warning, Evidence::ByConstruction),
+        ),
+    ];
+    for (label, doc_rels, grade) in modes {
+        let report = validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels),
+            ("word/item.xml".to_string(), item.clone()),
+            ("word/_rels/item.xml.rels".to_string(), sidecar.clone()),
+        ]));
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/_rels/item.xml.rels"))
+            .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE finding on the sidecar: {report:?}"));
+        assert_eq!((finding.severity, finding.evidence), grade, "{label}: {finding:?}");
+    }
+}
+
+/// Astra fix-round-2 review (High, displacement case): the spurious Footnotes role also
+/// displaced the adverse custom XML grade when an internal customXml link targeted the same
+/// owner. With the footnotes link effectively external, the sidecar's internal-ENTITY DOCTYPE
+/// grades Error through CustomXmlItemRels; only a genuinely internal footnotes link earns the
+/// tolerated FootnotesRels cell.
+#[test]
+fn cr8303_fix2_spurious_footnotes_role_does_not_displace_custom_xml_grade() {
+    // The owner is a generic XML part: its content type confers no story role, so any Footnotes
+    // role can only come from the footnotes relationship itself.
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/item.xml", "application/xml")]);
+    let item = format!(r#"<?xml version="1.0"?><w:footnotes {NS}/>"#).into_bytes();
+    let sidecar =
+        br#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ENTITY greeting "hello">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#
+            .to_vec();
+    let custom_xml_rel = format!(r#"<Relationship Id="cx" Type="{R_NS}/customXml" Target="item.xml" TargetMode="Internal"/>"#);
+    let footnotes_rel = |mode: &str| format!(r#"<Relationship Id="f" Type="{R_NS}/footnotes" Target="item.xml"{mode}/>"#);
+    let modes: [(&str, Vec<u8>, (Severity, Evidence)); 3] = [
+        (
+            "explicit-internal",
+            common::rels_xml(&format!("{}{}", custom_xml_rel, footnotes_rel(r#" TargetMode="Internal""#))),
+            (Severity::Warning, Evidence::ByConstruction),
+        ),
+        (
+            "explicit-external",
+            common::rels_xml(&format!("{}{}", custom_xml_rel, footnotes_rel(r#" TargetMode="External""#))),
+            (Severity::Error, Evidence::ByConstruction),
+        ),
+        (
+            "dtd-defaulted-external",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}{}</Relationships>"#,
+                custom_xml_rel,
+                footnotes_rel("")
+            )
+            .into_bytes(),
+            (Severity::Error, Evidence::ByConstruction),
+        ),
+    ];
+    for (label, doc_rels, grade) in modes {
+        let report = validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels),
+            ("word/item.xml".to_string(), item.clone()),
+            ("word/_rels/item.xml.rels".to_string(), sidecar.clone()),
+        ]));
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/_rels/item.xml.rels"))
+            .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE finding on the sidecar: {report:?}"));
+        assert_eq!((finding.severity, finding.evidence), grade, "{label}: {finding:?}");
+    }
+}

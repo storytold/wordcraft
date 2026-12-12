@@ -2115,6 +2115,9 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
             continue;
         }
         for r in &rp.rels {
+            if r.is_effective_external() {
+                continue;
+            }
             let Some(role) = relationship_role(r.role.kind()) else { continue };
             let Some(target) = &r.target_abs else { continue };
             if let Resolution::One(name) = package::canonical_entry(pkg, target) {
