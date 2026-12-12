@@ -493,6 +493,50 @@ fn dropping_a_shape_on_another_page_keeps_the_view_where_it_is() {
 }
 
 /// A floating rectangle shape, `w` × `h`.
+/// #9801: dragging one edge of a floating shape whose size is a share of the
+/// page turns only that side into a size of its own; the side the drag did not
+/// touch keeps its share and still follows the page.
+#[test]
+fn an_edge_drag_keeps_the_share_of_the_side_it_did_not_change() {
+    use crate::table_resize::tests::{H, button, steps};
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let quarter = Some(RelSize { from: SizeFrom::Page, pct: 25_000 });
+    let mut shape = floating_rect(100.0, 60.0);
+    if let InlineObject::Shape { float, .. } = &mut shape {
+        float.rel_w = quarter;
+        float.rel_h = quarter;
+    }
+    let (mut app, hit) = app_with(shape);
+    app.run("view.commentsPane", json!({"value": false})).unwrap();
+    app.run("select.range", json!({"anchor": hit.pos(), "focus": Pos { off: hit.off + wordcraft_doc::para::OBJ.len_utf8(), ..hit.pos() }})).unwrap();
+    let mut h: H = rotation_window(app);
+    let at = |h: &mut H, x: f32, y: f32| crate::canvas::page_to_screen(h.state_mut(), hit.page, x, y).unwrap();
+    let drag = |h: &mut H, from: Pos2, by: egui::Vec2| {
+        h.event(egui::Event::PointerMoved(from));
+        button(h, from, true);
+        h.step();
+        for k in 1..=4 {
+            h.event(egui::Event::PointerMoved(from + by * (k as f32 / 4.0)));
+            h.step();
+        }
+        button(h, from + by, false);
+        steps(h, 3);
+    };
+    let page_h = h.state().session.doc.last_section.page_h;
+    let cy = hit.rect.y + hit.rect.h / 2.0;
+    let edge = at(&mut h, hit.rect.right(), cy);
+    drag(&mut h, edge, egui::vec2(40.0, 0.0));
+    // The dragged side is a size of its own now; the height still follows the page.
+    let obj = h.state().session.doc.para_at(&hit.pos()).and_then(|p| p.object_at(hit.off)).expect("the shape");
+    let InlineObject::Shape { float, .. } = obj else {
+        panic!("the shape");
+    };
+    assert_eq!((float.rel_w, float.rel_h), (None, quarter), "only the dragged side leaves its share");
+    let r = h.state_mut().session.layout().object(&Pos::body(0, 0), 0).unwrap();
+    assert!(r.rect.w > hit.rect.w + 1.0, "the drag resized it: {:?} -> {:?}", hit.rect, r.rect);
+    assert!((r.rect.h - page_h / 4.0).abs() < 0.5, "the height still follows the page: {:?}", r.rect);
+}
+
 fn floating_rect(w: f32, h: f32) -> InlineObject {
     InlineObject::Shape {
         kind: ShapeKind::Rectangle,

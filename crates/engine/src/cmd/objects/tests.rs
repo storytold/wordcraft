@@ -2520,6 +2520,39 @@ fn single_object_picture_commands_need_the_picture_selected_first() {
 /// #6770: an object's size as a share of the page or a margin stays its own: a size set by
 /// dragging replaces it (even the object's own size, which the share hid), a group made with it
 /// first doesn't take it, and ungrouping a group sized so leaves each member the size it showed.
+/// #9801: a drag that changes one side keeps the other side's share of the page or a margin:
+/// only a side whose size is given loses its share.
+#[test]
+fn a_drag_keeps_the_share_of_the_side_it_did_not_change() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let quarter = Some(RelSize { from: SizeFrom::Page, pct: 25_000 });
+    let share_of = |s: &Session| selected(s).and_then(|(_, o)| o.frame().map(|(_, _, f)| (f.rel_w, f.rel_h)));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("document.setText", &json!({"text": "one\ntwo"})).unwrap();
+    let page_w = s.doc.last_section.page_w;
+    let page_h = s.doc.last_section.page_h;
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = quarter;
+            f.rel_h = quarter;
+        }
+    })
+    .unwrap();
+    s.touch();
+    let (pos, _) = selected(&s).unwrap();
+    assert!((rect_of(&mut s, &pos)[2] - page_w / 4.0).abs() < 0.5);
+    assert!((rect_of(&mut s, &pos)[3] - page_h / 4.0).abs() < 0.5);
+    // A width-only drag: the width is its own now, the height still follows the page.
+    s.run("arrange.bounds", &json!({"width": 120})).unwrap();
+    assert_eq!(share_of(&s), Some((None, quarter)));
+    let (pos, _) = selected(&s).unwrap();
+    assert!((rect_of(&mut s, &pos)[2] - 120.0).abs() < 0.5);
+    assert!((rect_of(&mut s, &pos)[3] - page_h / 4.0).abs() < 0.5);
+}
+
 #[test]
 fn a_share_of_the_page_stays_with_its_object() {
     use wordcraft_doc::para::{RelSize, SizeFrom};

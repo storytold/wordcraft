@@ -1217,13 +1217,32 @@ fn commit_box(app: &mut WordApp, o: &ObjectHit, pp: &PlacedPage, view: &CanvasVi
     if same(r.x, o.rect.x) && same(r.y, o.rect.y) && same(r.w, o.rect.w) && same(r.h, o.rect.h) {
         return;
     }
+    // Only a side whose size changed is given: a side given to `arrange.bounds` loses a share
+    // of the page or a margin it had (#6770), so passing an unchanged side drops its share for
+    // nothing (#9801).
+    let w_changed = !same(r.w, o.rect.w);
+    let h_changed = !same(r.h, o.rect.h);
     // A chart or SmartArt takes a new size, never a new place.
     if size_only(app, o) {
         let _ = app.run("picture.size", json!({"width": r.w, "height": r.h, "lockAspect": false}));
     } else if o.floating() && movable(app, o) {
-        let _ = app.run("arrange.bounds", json!({"width": r.w, "height": r.h, "page": o.page, "x": r.x, "y": r.y}));
-    } else {
-        let _ = app.run("arrange.bounds", json!({"width": r.w, "height": r.h}));
+        let mut v = json!({"page": o.page, "x": r.x, "y": r.y});
+        if w_changed {
+            v["width"] = json!(r.w);
+        }
+        if h_changed {
+            v["height"] = json!(r.h);
+        }
+        let _ = app.run("arrange.bounds", v);
+    } else if w_changed || h_changed {
+        let mut v = json!({});
+        if w_changed {
+            v["width"] = json!(r.w);
+        }
+        if h_changed {
+            v["height"] = json!(r.h);
+        }
+        let _ = app.run("arrange.bounds", v);
     }
 }
 
