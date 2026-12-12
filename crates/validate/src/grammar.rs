@@ -751,19 +751,22 @@ pub(crate) fn judge_child(frame: &mut GFrame, child: &str, part: &str, child_pat
 /// Judge one child's position inside a `w:rPr` (`GRAMMAR-ORDER`).
 ///
 /// Only actual sequence constraints in the XSDs ground a finding. The
-/// `EG_RPrBase` members of `CT_RPr` all sit in one unbounded `Choice`
-/// (`EG_RPrBase`, repeated zero or more times via `EG_RPrContent`, in both
-/// the Strict and Transitional `wml.xsd`), so their relative order is legal
-/// in either direction and is never judged. The one sequence-backed
-/// constraint in this type is the trailing `Sequence` slot (`w:rPrChange`),
-/// which the schema places after the repeated choice group: a choice-group
-/// member appearing after it, or a sequence slot appearing before a sibling
-/// the sequence places after it, is out of order.
+/// `EG_RPrBase` members of the run-properties types all sit in one
+/// unbounded `Choice` (`EG_RPrBase`, repeated zero or more times via
+/// `EG_RPrContent`, in both the Strict and Transitional `wml.xsd`), so
+/// their relative order is legal in either direction and is never
+/// judged. The sequence-backed constraints are the `Sequence` slots of
+/// the selected type: the leading track-change slots (`w:ins`, `w:del`,
+/// `w:moveFrom`, `w:moveTo`) in `CT_ParaRPr`/`CT_ParaRPrOriginal`, and
+/// the trailing `w:rPrChange` slot in `CT_RPr`/`CT_ParaRPr`, which the
+/// schema places after the repeated choice group: a choice-group
+/// member appearing after it, or a sequence slot appearing before a
+/// sibling the sequence places after it, is out of order.
 fn judge_order(frame: &mut GFrame, model: &TypeModel, child: &str, part: &str, child_path: impl FnOnce() -> String, acc: &mut Acc) {
     observation_contract! {
         rules: "GRAMMAR-ORDER";
         collections: "-";
-        scope: "direct child sequence order inside w:rPr (the Sequence slot after the EG_RPrBase choice group in CT_RPr; ordering inside the choice group is not judged)";
+        scope: "direct child sequence order inside w:rPr (the Sequence slots of the selected run-properties type: the CT_ParaRPr/CT_ParaRPrOriginal leading track-change slots and the trailing w:rPrChange slot in CT_RPr/CT_ParaRPr, each placed outside the EG_RPrBase choice group; ordering inside the choice group is not judged)";
         loss: "none";
         fallback: "fires at most once per w:rPr element at the first sequence inversion; Warning only";
         package_loss: "independent";
