@@ -36,6 +36,7 @@ impl Session {
         self.new_header_parts.clear();
         self.hf_return = None;
         self.hf_section = None;
+        self.review_target = None;
         self.go_back_step = 0;
         self.view.outline.collapsed.clear();
         self.view.follow_prefs(&self.prefs);
@@ -248,6 +249,7 @@ impl Session {
         self.pending_at = pending_at;
         self.also_selected.clear();
         self.member = None;
+        self.review_target = None;
         self.history.truncate(history_len);
         self.redo = redo;
         self.typing_open = typing_open;

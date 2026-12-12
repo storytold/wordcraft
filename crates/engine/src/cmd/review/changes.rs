@@ -1,9 +1,20 @@
 use super::{CmdError, CmdResult, InlineObject, Paragraph, Pos, Selection, Session, StoryRef, Value, fmt_revisions, json, p, pos_json, sel_result};
 
 /// Accept or reject the tracked formatting and text of `from..to` in one paragraph (not its mark).
-fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, props: bool, accept: bool) -> Result<(), CmdError> {
-    if props && (para.props.fmt_change.is_some() || para.props.num_change.is_some()) {
-        fmt_revisions::resolve_para(&mut para.props, accept);
+fn resolve_runs(
+    para: &mut wordcraft_doc::Paragraph,
+    from: usize,
+    to: usize,
+    (props_num, props_fmt): (bool, bool),
+    accept: bool,
+    styles: Option<&wordcraft_doc::StyleSheet>,
+) -> Result<(), CmdError> {
+    if props_fmt && para.props.fmt_change.is_some() {
+        fmt_revisions::resolve_para_fmt_with_styles(&mut para.props, accept, styles);
+        para.touch();
+    }
+    if props_num && para.props.num_change.is_some() {
+        fmt_revisions::resolve_para_num_with_styles(&mut para.props, accept, styles);
         para.touch();
     }
     let ranges: Vec<(usize, usize, bool, bool, bool)> = para
@@ -26,18 +37,21 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
 }
 
 /// Accept or reject a revision range in one paragraph; `mark` includes its paragraph mark (and
-/// the section break on it), `props` the paragraph's own formatting change. If the next
-/// paragraph moves into this path, return how many bytes of this paragraph precede it.
+/// the section break on it), `(props_num, props_fmt)` the paragraph's numbering and formatting
+/// changes. If the next paragraph moves into this path, return how many bytes of this paragraph
+/// precede it.
 fn resolve_para(
     s: &mut Session,
     story: StoryRef,
     path: &wordcraft_doc::Path,
     (from, to): (usize, usize),
-    (mark, props): (bool, bool),
+    mark: bool,
+    (props_num, props_fmt): (bool, bool),
     accept: bool,
 ) -> Result<Option<usize>, CmdError> {
+    let styles = s.doc.styles.clone();
     let para = s.doc.para_mut(story, path)?;
-    resolve_runs(para, from, to, props, accept)?;
+    resolve_runs(para, from, to, (props_num, props_fmt), accept, Some(&styles))?;
     if !mark {
         return Ok(None);
     }
@@ -138,33 +152,34 @@ fn resolve_styles_sel(s: &mut Session, whole_body: bool, accept: bool) -> Result
     Ok(true)
 }
 
-/// The change Next / Previous Change selected when the selection alone can't say which one it is,
-/// for the Accept or Reject that follows, while the selection stays where the navigation left it:
-/// a style-definition change (`style`; every one sits at the same collapsed anchor at the start
-/// of the document, #2697), or a table's, row's or cell's change (`style` `None`: formatting, or
-/// a cell's tracked merge or split, at the start of the cell, where tracked text may start too).
+/// The change Next / Previous Change selected, for the Accept or Reject that follows while the
+/// selection stays where navigation left it: style definitions (`style`), table/row/cell/paragraph
+/// revisions sharing an anchor (`scope`), or any other change by its list index (`navigated_any`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ReviewTarget {
     document: u64,
     sel: Selection,
     style: Option<String>,
-    rev: u32,
-    /// For a table's, row's or cell's change, which one: several share the cell's start, and
-    /// one revision may have made more than one of them.
+    rev: Option<u32>,
+    index: usize,
+    /// For a table's, row's, cell's or paragraph's change, which one: several share an
+    /// anchor, and one revision may have made more than one of them.
     pub(crate) scope: Option<Scope>,
 }
 
-/// Which of the changes at the start of a table cell a change is: the table's formatting, its
-/// row's, the cell's, or the cell's tracked merge or split.
+/// Which of the changes sharing an anchor a change is: a table's, row's, or cell's formatting,
+/// a cell's tracked merge or split, or a paragraph's formatting or list numbering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
     Table,
     Row,
     Cell,
     Merge,
+    ParaFmt,
+    ParaNum,
 }
 
-/// The navigated style change, when the selection is still the one navigation made.
+/// The navigated change, when the selection is still the one navigation made.
 fn navigated_target(s: &Session) -> Option<ReviewTarget> {
     s.review_target.clone().filter(|t| t.document == s.document_id() && t.sel == s.sel)
 }
@@ -182,26 +197,44 @@ fn resolve_style_change(s: &mut Session, style: &str, rev: u32, accept: bool) ->
     true
 }
 
-/// Select change `c` and remember which style or table change it is, if it is one.
-fn select_change(s: &mut Session, c: &Change) {
+/// Select change `c` at `index` and remember its target (if any) for the Accept/Reject or
+/// Next/Previous Change that follows.
+fn select_change(s: &mut Session, index: usize, c: &Change) {
     s.sel = Selection { anchor: c.a.clone(), focus: c.b.clone() };
-    s.review_target = c.rev.filter(|_| c.style.is_some() || c.scope.is_some()).map(|rev| ReviewTarget {
-        document: s.document_id(),
-        sel: s.sel.clone(),
-        style: c.style.clone(),
-        rev,
-        scope: c.scope,
-    });
+    s.review_target = Some(ReviewTarget { document: s.document_id(), sel: s.sel.clone(), style: c.style.clone(), rev: c.rev, index, scope: c.scope });
 }
 
-/// Whether `c` is the change target `t` names.
+/// Whether `c` matches the navigated target `t`.
 fn is_target(c: &Change, t: &ReviewTarget) -> bool {
-    c.rev == Some(t.rev) && c.style == t.style && c.scope == t.scope && (t.style.is_some() || c.a == t.sel.anchor)
+    c.rev == t.rev && c.style == t.style && c.scope == t.scope && (t.style.is_some() || c.a == t.sel.anchor)
 }
 
-/// Accept or reject the one table, row or cell change `scope` of the table cell `path` is in.
+/// Accept or reject the one table, row, cell or paragraph change `scope` at `path`.
 /// Returns whether it was still there.
 fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, scope: Scope, accept: bool) -> Result<bool, CmdError> {
+    match scope {
+        Scope::ParaFmt => {
+            if !s.doc.para(story, path).is_some_and(|p| p.props.fmt_change.is_some()) {
+                return Ok(false);
+            }
+            let a = s.sel.ordered().0;
+            resolve_para(s, story, path, (0, 0), false, (false, true), accept)?;
+            s.sel = Selection::caret(a);
+            s.clamp_selection();
+            return Ok(true);
+        }
+        Scope::ParaNum => {
+            if !s.doc.para(story, path).is_some_and(|p| p.props.num_change.is_some()) {
+                return Ok(false);
+            }
+            let a = s.sel.ordered().0;
+            resolve_para(s, story, path, (0, 0), false, (true, false), accept)?;
+            s.sel = Selection::caret(a);
+            s.clamp_selection();
+            return Ok(true);
+        }
+        _ => {}
+    }
     let Some((tp, r, c)) = path.cell() else { return Ok(false) };
     let Some(t) = s.doc.table(story, &tp) else { return Ok(false) };
     let cell = t.rows.get(r).and_then(|x| x.cells.get(c));
@@ -210,6 +243,7 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
         Scope::Row => t.rows.get(r).is_some_and(|x| x.props.fmt_change.is_some()),
         Scope::Cell => cell.is_some_and(|x| x.props.fmt_change.is_some()),
         Scope::Merge => cell.is_some_and(|x| x.props.merge_change.is_some()),
+        Scope::ParaFmt | Scope::ParaNum => false,
     };
     if !there {
         return Ok(false);
@@ -236,6 +270,7 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
                 cell.props.merge_change = None;
             }
         }
+        Scope::ParaFmt | Scope::ParaNum => {}
     }
     Ok(true)
 }
@@ -243,7 +278,7 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
 /// A tracked change, for navigation and the Reviewing Pane: its range, kind (`insert`,
 /// `delete`, `format`, `cellMerge`, `cellSplit`), revision, and for a formatting change the
 /// properties it set; for a style-definition change, the style's id; whether it is a table's,
-/// row's or cell's (resolved with the cell, [`resolve_cell`]).
+/// row's, cell's or paragraph's change.
 struct Change {
     a: Pos,
     b: Pos,
@@ -255,8 +290,20 @@ struct Change {
 }
 
 impl Change {
+    /// A formatting change across range `a..b` at revision `rev`.
     fn format(a: Pos, b: Pos, rev: u32, props: Vec<Value>) -> Change {
         Change { a, b, kind: "format", rev: Some(rev), props, style: None, scope: None }
+    }
+
+    /// A paragraph-formatting change across range `a..b` at revision `rev`, targeting paragraph
+    /// properties rather than character or section formatting.
+    fn para_format(a: Pos, b: Pos, rev: u32, props: Vec<Value>) -> Change {
+        Change { a, b, kind: "format", rev: Some(rev), props, style: None, scope: Some(Scope::ParaFmt) }
+    }
+
+    /// A paragraph-numbering change across range `a..b` at revision `rev`.
+    fn para_num(a: Pos, b: Pos, rev: u32, props: Vec<Value>) -> Change {
+        Change { a, b, kind: "format", rev: Some(rev), props, style: None, scope: Some(Scope::ParaNum) }
     }
 }
 
@@ -316,7 +363,7 @@ fn resolve_loose_blocks(blocks: &mut wordcraft_doc::Blocks, accept: bool) -> Res
     for b in blocks.iter_mut() {
         let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b) else { continue };
         let len = p.len();
-        resolve_runs(p, 0, len, true, accept)?;
+        resolve_runs(p, 0, len, (true, true), accept, None)?;
         if p.mark.fmt_change.is_some() || p.section.as_ref().is_some_and(|x| x.fmt_change.is_some()) {
             fmt_revisions::resolve_char(&mut p.mark, accept);
             if let Some(sec) = p.section.as_deref_mut() {
@@ -372,6 +419,7 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
     }
 }
 
+/// Accept or reject every tracked change across the entire document.
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, accept));
     s.sel.anchor.off = offsets[0];
@@ -385,7 +433,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             let is_last = s.doc.block(st, &path.with_last(path.last().saturating_add(1))).is_none();
             let trailing = is_last && s.doc.para(st, &path).is_some_and(|p| (p.mark.del.is_some() && accept) || (p.mark.ins.is_some() && !accept));
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
-            let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), accept)?;
+            let prefix_len = resolve_para(s, st, &path, (0, len), true, (true, true), accept)?;
             if trailing && remove_trailing_para(s, st, &path)? {
                 // Selection ends in the removed paragraph go to the end of the one before it;
                 // keep that offset through any later remapping when earlier edits resolve.
@@ -1043,20 +1091,23 @@ fn revision_span(p: &Paragraph, off: usize) -> Option<std::ops::Range<usize>> {
     Some(start..end)
 }
 
+/// Accept or reject the tracked change at the current selection or caret position.
 fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     // The style change Next / Previous Change selected: that one alone. A caret put at the
     // document start any other way resolves no style change.
     let navigated = navigated_target(s);
+    let navigated_any = navigated.is_some();
     s.review_target = None;
     if let Some(t) = navigated {
-        let done = match &t.style {
-            Some(style) => resolve_style_change(s, style, t.rev, accept),
-            // A table's, row's or cell's change: that one, not the cell's others nor tracked text
-            // that starts there too.
-            None => match t.scope {
+        let done = match (&t.style, t.rev) {
+            (Some(style), Some(rev)) => resolve_style_change(s, style, rev, accept),
+            // A table's, row's, cell's or paragraph's change: that one alone, not unrelated
+            // tracked text or properties sharing its anchor.
+            (None, _) => match t.scope {
                 Some(scope) => resolve_scope(s, t.sel.anchor.story, &t.sel.anchor.path, scope, accept)?,
                 None => false,
             },
+            (Some(_), None) => false,
         };
         if done {
             return if next { select_next_unresolved(s) } else { sel_result(s) };
@@ -1064,26 +1115,34 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     }
     let (a, b) = s.sel.ordered();
     // Capture this before text revisions are resolved: accepting a deletion or rejecting an
-    // insertion can change the body's end position.
-    let whole_body = a != b && a == s.doc.start_of(StoryRef::Body) && b == s.doc.end_of(StoryRef::Body);
+    // insertion can change the body's end position. Whole body is only resolved on explicit whole-body
+    // selections, not navigated single revisions that happen to span the single-paragraph document.
+    let whole_body = !navigated_any && a != b && a == s.doc.start_of(StoryRef::Body) && b == s.doc.end_of(StoryRef::Body);
     // A caret right before a tracked paragraph mark (and no tracked text around it): that mark.
     let mut caret_mark = None;
+    // A caret targeting a paragraph's numbering change.
+    let mut caret_num = None;
     // A caret in a paragraph whose own formatting changed (and no tracked text around it).
     let mut caret_props = None;
     let ranged = a != b;
     let (a, b) = if a == b {
-        // The change at the caret: the run around it, else the paragraph mark right after it,
-        // else the paragraph's formatting, else the table cell's.
+        // The change at the caret: numbering at offset 0, the run around it, else the paragraph mark
+        // right after it, else the paragraph's formatting, else the table cell's.
+        let num_fmt = s.doc.para_at(&a).is_some_and(|p| a.off == 0 && p.props.num_change.is_some());
         let found = s.doc.para_at(&a).and_then(|p| revision_span(p, a.off));
-        let para_fmt = s.doc.para_at(&a).is_some_and(|p| p.props.fmt_change.is_some() || p.props.num_change.is_some());
         let mark_fmt = s.doc.para_at(&a).is_some_and(|p| a.off == p.len() && p.mark.fmt_change.is_some());
+        let para_fmt = s.doc.para_at(&a).is_some_and(|p| p.props.fmt_change.is_some());
         match found {
+            _ if !navigated_any && num_fmt => {
+                caret_num = Some(a.path.clone());
+                (a.clone(), a)
+            }
             Some(r) => (Pos { off: r.start, ..a.clone() }, Pos { off: r.end, ..a }),
             None if mark_fmt || mark_change(s, a.story, &a.path).is_some_and(|m| m.a == a) => {
                 caret_mark = Some(a.path.clone());
                 (a.clone(), a)
             }
-            None if para_fmt => {
+            None if !navigated_any && para_fmt => {
                 caret_props = Some(a.path.clone());
                 (a.clone(), a)
             }
@@ -1105,9 +1164,12 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         let to = if path == b.path { b.off } else { len };
         // A paragraph's mark is in the selection when the selection goes on past it.
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
-        let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
-        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), accept)?;
-        if ranged {
+        let multi_para = a.path != b.path;
+        let props_fmt = (!navigated_any && ranged && (multi_para || to > from)) || caret_props.as_ref() == Some(&path);
+        let props_num = (!navigated_any && ranged && (whole_body || (multi_para && (path != b.path || to > from))) && (path != a.path || from == 0))
+            || caret_num.as_ref() == Some(&path);
+        let _ = resolve_para(s, a.story, &path, (from, to), mark, (props_num, props_fmt), accept)?;
+        if !navigated_any && ranged {
             resolve_cell(s, a.story, &path, accept)?;
         }
     }
@@ -1118,6 +1180,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     if next { select_next_unresolved(s) } else { sel_result(s) }
 }
 
+/// Collect all tracked changes (text, formatting, containers) across the document body.
 fn changes(s: &Session) -> Vec<Change> {
     let mut out: Vec<Change> = Vec::new();
     let mk = |path: &wordcraft_doc::Path, off| Pos { story: StoryRef::Body, path: path.clone(), off };
@@ -1166,8 +1229,11 @@ fn changes(s: &Session) -> Vec<Change> {
                 });
             }
         }
+        if let Some(ch) = &p.props.num_change {
+            out.push(Change::para_num(mk(&path, 0), mk(&path, 0), ch.rev, fmt_revisions::para_num_diff_with_styles(&p.props, Some(&s.doc.styles))));
+        }
         if let Some(ch) = &p.props.fmt_change {
-            out.push(Change::format(mk(&path, 0), mk(&path, p.len()), ch.rev, fmt_revisions::para_diff(&p.props)));
+            out.push(Change::para_format(mk(&path, 0), mk(&path, p.len()), ch.rev, fmt_revisions::para_diff(&p.props)));
         }
         for (r, c) in p.run_ranges() {
             let kind = run_kind(&s.doc, c.ins, c.del);
@@ -1234,6 +1300,7 @@ pub fn has_format_changes(doc: &wordcraft_doc::Document) -> bool {
     doc.para_paths(StoryRef::Body).iter().any(|path| {
         doc.para(StoryRef::Body, path).is_some_and(|p| {
             p.props.fmt_change.is_some()
+                || p.props.num_change.is_some()
                 || p.mark.fmt_change.is_some()
                 || p.runs.iter().any(|r| r.props.fmt_change.is_some())
                 || p.section.as_ref().is_some_and(|x| x.fmt_change.is_some())
@@ -1330,19 +1397,27 @@ pub fn has_deletions(doc: &wordcraft_doc::Document) -> bool {
     })
 }
 
+/// Navigate to the next (`dir > 0`) or previous (`dir < 0`) tracked change across the document body.
 pub(super) fn nav_change(s: &mut Session, dir: i32) -> CmdResult {
     let list = changes(s);
     let caret = s.sel.ordered();
-    // From a navigated style change, the one next to it in the list (they share their anchor).
-    let at = navigated_target(s).and_then(|t| list.iter().position(|c| is_target(c, &t)));
-    let t = match at {
-        Some(i) if dir > 0 && i + 1 < list.len() => list.get(i + 1),
-        Some(i) if dir < 0 && i > 0 => list.get(i - 1),
-        _ if dir > 0 => list.iter().find(|c| c.a >= caret.1 && (c.a > caret.0 || c.b > caret.1)).or(list.first()),
-        _ => list.iter().rev().find(|c| c.b <= caret.0 && (c.b < caret.1 || c.a < caret.0)).or(list.last()),
+    // From a navigated change, locate its index in the list so coincident ranges (e.g. style,
+    // table/numbering changes at cell start, empty paragraphs) advance to the adjacent change.
+    let at = navigated_target(s).and_then(|t| {
+        if t.style.is_some() || t.scope.is_some() {
+            list.iter().position(|c| is_target(c, &t))
+        } else {
+            list.get(t.index).filter(|c| c.a == t.sel.anchor && c.b == t.sel.focus).map(|_| t.index)
+        }
+    });
+    let target_idx = match at {
+        Some(i) if dir > 0 && i + 1 < list.len() => Some(i + 1),
+        Some(i) if dir < 0 && i > 0 => Some(i - 1),
+        _ if dir > 0 => list.iter().position(|c| c.a >= caret.1 && (c.a > caret.0 || c.b > caret.1)).or((!list.is_empty()).then_some(0)),
+        _ => list.iter().rposition(|c| c.b <= caret.0 && (c.b < caret.1 || c.a < caret.0)).or_else(|| list.len().checked_sub(1)),
     };
-    if let Some(c) = t {
-        select_change(s, c);
+    if let Some((idx, c)) = target_idx.and_then(|idx| list.get(idx).map(|c| (idx, c))) {
+        select_change(s, idx, c);
     }
     sel_result(s)
 }
@@ -1353,8 +1428,8 @@ pub(super) fn nav_change(s: &mut Session, dir: i32) -> CmdResult {
 fn select_next_unresolved(s: &mut Session) -> CmdResult {
     let list = changes(s);
     let caret = s.sel.ordered().0;
-    if let Some(c) = list.iter().find(|c| c.a >= caret).or(list.first()) {
-        select_change(s, c);
+    if let Some((idx, c)) = list.iter().enumerate().find(|(_, c)| c.a >= caret).or_else(|| list.first().map(|c| (0, c))) {
+        select_change(s, idx, c);
     }
     sel_result(s)
 }
