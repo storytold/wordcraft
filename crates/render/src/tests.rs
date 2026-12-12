@@ -1482,11 +1482,11 @@ fn emf_with_1bpp_bitmap(w: i32, h: i32) -> Vec<u8> {
 fn a_metafile_with_a_huge_bitmap_is_parsed_once() {
     // 8000 x 5000 is 160 MB of RGBA, past the 128 MB cache, from a 5 MB file.
     let mut d = Document::new();
-    // A key of its own: the vector cache is global and tests running in threads share `image1.emf`.
     let key = "huge-parsed-once.emf";
     d.media.insert(key.to_string(), Arc::new(emf_with_1bpp_bitmap(8000, 5000)));
-    let first = vector_for(&d, key).expect("the metafile reads");
-    let again = vector_for(&d, key).expect("the metafile reads");
+    let cache = media::VectorCache::default();
+    let first = vector_for(&cache, &d, key).expect("the metafile reads");
+    let again = vector_for(&cache, &d, key).expect("the metafile reads");
     assert!(Arc::ptr_eq(&first, &again), "the second repaint reuses the parsed picture");
     assert!(first.bytes() <= CACHE_BYTES / 8, "{} bytes", first.bytes());
 }
@@ -1503,18 +1503,19 @@ fn huge_metafiles_do_not_push_a_small_one_out_of_the_cache() {
         // Distinct bytes per file (the width differs; 8000 x 5000 is the most pixels a metafile decodes), so each is its own cache entry.
         d.media.insert(k.clone(), Arc::new(emf_with_1bpp_bitmap(8000 - n as i32, 5000)));
     }
-    let small_first = vector_for(&d, small).expect("the small metafile reads");
+    let cache = media::VectorCache::default();
+    let small_first = vector_for(&cache, &d, small).expect("the small metafile reads");
     for round in 0..2 {
         for k in &huge {
-            assert!(vector_for(&d, k).is_some(), "round {round}");
+            assert!(vector_for(&cache, &d, k).is_some(), "round {round}");
         }
     }
-    let kept: Vec<_> = huge.iter().map(|k| vector_for(&d, k).unwrap()).collect();
-    let again: Vec<_> = huge.iter().map(|k| vector_for(&d, k).unwrap()).collect();
+    let kept: Vec<_> = huge.iter().map(|k| vector_for(&cache, &d, k).unwrap()).collect();
+    let again: Vec<_> = huge.iter().map(|k| vector_for(&cache, &d, k).unwrap()).collect();
     for (a, b) in kept.iter().zip(&again) {
         assert!(Arc::ptr_eq(a, b), "a huge metafile is parsed once while four are drawn together");
     }
-    assert!(Arc::ptr_eq(&small_first, &vector_for(&d, small).unwrap()), "the small metafile is still cached");
+    assert!(Arc::ptr_eq(&small_first, &vector_for(&cache, &d, small).unwrap()), "the small metafile is still cached");
 }
 
 /// Time of three repaints of a picture with a 160 MB bitmap:
@@ -1524,10 +1525,209 @@ fn huge_metafiles_do_not_push_a_small_one_out_of_the_cache() {
 fn huge_metafile_repaint_time() {
     let mut d = Document::new();
     let key = d.add_media(emf_with_1bpp_bitmap(8000, 5000), "emf");
+    let cache = media::VectorCache::default();
     for n in 1..=4 {
         let t = std::time::Instant::now();
-        assert!(vector_for(&d, &key).is_some());
+        assert!(vector_for(&cache, &d, &key).is_some());
         eprintln!("repaint {n}: vector_for {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+}
+
+/// A 400 mm square EMF (1600 device units of 0.25 mm) with `n` shapes in a grid, ellipses and
+/// rectangles in turn, filled red and outlined with the default pen.
+fn emf_with_shapes(n: usize) -> Vec<u8> {
+    let mut h = vec![0u8; 88];
+    h[0..4].copy_from_slice(&1u32.to_le_bytes());
+    h[4..8].copy_from_slice(&88u32.to_le_bytes());
+    h[8..24].copy_from_slice(&le32(&[0, 0, 1600, 1600]));
+    h[24..40].copy_from_slice(&le32(&[0, 0, 40000, 40000]));
+    h[40..44].copy_from_slice(&0x464D_4520u32.to_le_bytes());
+    h[72..88].copy_from_slice(&le32(&[1000, 1000, 250, 250]));
+    let mut emf = [h, emf_rec(39, &le32(&[1, 0, 0x0000_00FF, 0])), emf_rec(37, &le32(&[1]))].concat();
+    let side = (n as f64).sqrt().ceil().max(1.0) as usize;
+    let cell = (1600 / side).max(2) as i32;
+    for i in 0..n {
+        let (x, y) = ((i % side) as i32 * cell, (i / side) as i32 * cell);
+        emf.extend(emf_rec(if i % 2 == 0 { 42 } else { 43 }, &le32(&[x, y, x + cell - 1, y + cell - 1])));
+    }
+    emf.extend(emf_rec(14, &[0; 12]));
+    emf
+}
+
+/// The paths of placed metafile items, to compare two placements.
+fn placed_paths(items: &[PlacedItem]) -> Vec<BezPath> {
+    items
+        .iter()
+        .filter_map(|it| match it {
+            PlacedItem::Path { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A metafile picture drawn again in the same frame with the same crop (the page redrawn after an
+/// edit elsewhere on it, the next tile of a zoomed-in page) reuses its placed items; another frame
+/// or crop places it anew, and coming back to the first frame gives the first placement again.
+#[test]
+fn a_metafile_drawn_again_in_the_same_frame_reuses_its_placement() {
+    let mut doc = Document::new();
+    let key = doc.add_media(emf_with_shapes(20), "emf");
+    let cache = media::VectorCache::default();
+    let v = vector_for(&cache, &doc, &key).expect("a picture");
+    let place = |rect, crop| placed_for(&cache, &doc, &key, &v, rect, crop);
+    let (a, b) = (kurbo::Rect::new(10.0, 10.0, 80.0, 80.0), kurbo::Rect::new(10.0, 10.0, 45.0, 45.0));
+    let (whole, cropped) = ([0.0; 4], [0.25, 0.0, 0.0, 0.0]);
+    let first = place(&a, &whole);
+    assert_eq!(placed_paths(&first).len(), 20);
+    assert!(Arc::ptr_eq(&first, &place(&a, &whole)), "the same frame and crop reuse the placement");
+    let smaller = place(&b, &whole);
+    assert!(!Arc::ptr_eq(&first, &smaller));
+    assert_ne!(placed_paths(&first), placed_paths(&smaller), "another frame is placed anew");
+    let cut = place(&a, &cropped);
+    assert_ne!(placed_paths(&first), placed_paths(&cut), "another crop is placed anew");
+    assert_eq!(placed_paths(&first), placed_paths(&place(&a, &whole)), "back in the first frame");
+}
+
+#[test]
+fn retaining_a_metafile_placement_does_not_evict_another_parsed_drawing() {
+    let mut doc = Document::new();
+    let first_key = doc.add_media(emf_with_shapes(20), "emf");
+    let second_key = "second.emf";
+    // Keep this source owned only by the media map. The deduplication index used by
+    // add_media retains a separate strong reference after removing the map entry.
+    doc.media.insert(second_key.into(), Arc::new(emf_with_shapes(21)));
+    let cache = media::VectorCache::default();
+    let first = vector_for(&cache, &doc, &first_key).expect("first drawing");
+    let second = vector_for(&cache, &doc, second_key).expect("second drawing");
+    // Simulate a full cache without allocating a large metafile.
+    lock(&cache).insert(second_key, &doc.media[second_key], Some(Arc::clone(&second)), CACHE_BYTES - first.bytes());
+
+    let frame = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let placed = placed_for(&cache, &doc, &first_key, &first, &frame, &[0.0; 4]);
+    assert_eq!(placed_paths(&placed).len(), 20);
+    let drawn_again = placed_for(&cache, &doc, &first_key, &first, &frame, &[0.0; 4]);
+    assert!(!Arc::ptr_eq(&placed, &drawn_again), "the placement is used for one draw when the cache is full");
+    assert!(Arc::ptr_eq(&first, &vector_for(&cache, &doc, &first_key).expect("first drawing is still cached")));
+    assert!(Arc::ptr_eq(&second, &vector_for(&cache, &doc, second_key).expect("second drawing is still cached")));
+    assert_eq!(lock(&cache).bytes, CACHE_BYTES);
+
+    drop(doc.media.remove(second_key));
+    let placed = placed_for(&cache, &doc, &first_key, &first, &frame, &[0.0; 4]);
+    let drawn_again = placed_for(&cache, &doc, &first_key, &first, &frame, &[0.0; 4]);
+    assert!(Arc::ptr_eq(&placed, &drawn_again), "a dropped source must not crowd out a live placement");
+    assert!(lock(&cache).bytes < CACHE_BYTES);
+}
+
+#[test]
+fn a_detailed_metafile_is_charged_for_the_paths_that_are_placed() {
+    let mut emf = red_right_half_emf()[..88].to_vec();
+    let mut polyline = le32(&[0, 0, 100, 100, 500]);
+    for i in 0..500 {
+        polyline.extend(le32(&[i % 100, i % 99]));
+    }
+    let record = emf_rec(4, &polyline);
+    for _ in 0..5000 {
+        emf.extend(&record);
+    }
+    emf.extend(emf_rec(14, &[0; 12]));
+    let mut doc = Document::new();
+    let key = doc.add_media(emf, "emf");
+    let cache = media::VectorCache::default();
+    let first = vector_for(&cache, &doc, &key).expect("a detailed drawing");
+    let parsed = lock(&cache).bytes;
+    let frame = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let paths = placed_for(&cache, &doc, &key, &first, &frame, &[0.0; 4]);
+    assert!(!paths.is_empty() && paths.len() < 5000, "only the placed part of the drawing is kept");
+    let placed = lock(&cache).bytes;
+    let path_bytes: usize = paths
+        .iter()
+        .map(|item| match item {
+            PlacedItem::Path { path, .. } => std::mem::size_of_val(path.elements()),
+            _ => 0,
+        })
+        .sum();
+    assert!(path_bytes > 0 && placed >= parsed + path_bytes && placed <= CACHE_BYTES, "the cache charges for the retained paths");
+
+    let again = vector_for(&cache, &doc, &key).expect("the same detailed drawing");
+    assert!(Arc::ptr_eq(&first, &again), "a redraw reuses the parsed drawing");
+    let paths_again = placed_for(&cache, &doc, &key, &again, &frame, &[0.0; 4]);
+    assert!(Arc::ptr_eq(&paths, &paths_again), "a redraw reuses the placed paths");
+    assert_eq!(lock(&cache).bytes, placed, "a redraw does not charge for the same paths twice");
+}
+
+#[test]
+fn the_metafile_placement_charge_counts_each_shared_region_once() {
+    let charge = |lefts: [i32; 4]| {
+        let mut emf = red_right_half_emf()[..88].to_vec();
+        for left in lefts {
+            emf.extend(emf_rec(33, &[]));
+            emf.extend(emf_rec(30, &le32(&[left, 0, 100, 100])));
+            emf.extend(emf_rec(43, &le32(&[0, 0, 100, 100])));
+            emf.extend(emf_rec(34, &le32(&[-1])));
+        }
+        emf.extend(emf_rec(14, &[0; 12]));
+        let mut doc = Document::new();
+        let key = doc.add_media(emf, "emf");
+        let cache = media::VectorCache::default();
+        let vector = vector_for(&cache, &doc, &key).expect("a clipped drawing");
+        let parsed = lock(&cache).bytes;
+        let frame = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0);
+        let items = placed_for(&cache, &doc, &key, &vector, &frame, &[0.0; 4]);
+        assert_eq!(items.len(), 4);
+        let placed = lock(&cache).bytes;
+        placed - parsed
+    };
+    let same = charge([10, 10, 10, 10]);
+    let runs = charge([10, 10, 20, 20]);
+    let alternating = charge([10, 20, 10, 20]);
+    assert!(runs > same);
+    assert_eq!(alternating - runs, 2 * (runs - same));
+}
+
+/// Time of drawing a page with a metafile of 1,000, 10,000 and 100,000 shapes again (as after an
+/// edit elsewhere on the page) and in 16 tiles at 400 % (a zoomed-in page):
+/// `cargo test -p wordcraft-render --release --lib -- --ignored --nocapture metafile_redraw_time`.
+#[test]
+#[ignore = "timing only"]
+fn metafile_redraw_time() {
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    for n in [1_000, 10_000, 100_000] {
+        let mut d = Document::new();
+        let media = d.add_media(emf_with_shapes(n), "emf");
+        let mut p = wordcraft_doc::Paragraph::new();
+        let obj = wordcraft_doc::para::InlineObject::Image {
+            media,
+            w: 300.0,
+            h: 300.0,
+            alt: String::new(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        };
+        p.insert_object(0, obj, &Default::default()).unwrap();
+        d.body = vec![wordcraft_doc::para_block(p)];
+        let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+        let (page, opts) = (&l.pages[0], RenderOptions::default());
+        render_page(&d, page, 1.0, &opts);
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            f();
+            t.elapsed().as_secs_f64() * 1e3
+        };
+        let redraw = median((0..9).map(|_| time(&|| drop(render_page(&d, page, 1.0, &opts)))).collect());
+        let (tw, th) = (page.w / 4.0, page.h / 4.0);
+        let tiles = || {
+            for i in 0..16 {
+                let area = wordcraft_geom::Rect::new((i % 4) as f32 * tw, (i / 4) as f32 * th, tw, th);
+                drop(render_area(&d, page, area, 4.0, &opts));
+            }
+        };
+        let tiled = median((0..9).map(|_| time(&tiles)).collect());
+        eprintln!("RESULT n={n} redraw_ms={redraw:.2} tiles16_ms={tiled:.2}");
     }
 }
 
