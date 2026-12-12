@@ -4,7 +4,7 @@ use super::justify::{HYPHENATION_ZONE, hyphen_glyph, shrink_line_spaces, space_r
 use super::model::{ClKind, Cluster, Line, LineEnd, ParaEnv};
 use super::paragraph::word_widths;
 use super::tabs::{next_tab, pl_text_at, ptab_stop, resolve_tab};
-use super::{Align, Arc, Level, LevelSuffix, LineSpacing, MathJc, ParaLayout, TabAlign, TabLeader, TabStop, VecDeque, WrapText};
+use super::{Align, Arc, BreakClear, Level, LevelSuffix, LineSpacing, MathJc, ParaLayout, TabAlign, TabLeader, TabStop, VecDeque, WrapText};
 
 /// Narrow cells and float spans must retain their usable width.
 const MIN_LINE_WIDTH: f32 = 1.0;
@@ -750,6 +750,9 @@ impl<'e> Breaker<'e> {
         if self.row_rest.is_empty() {
             self.top += even_row(self.lines.get_mut(self.row_first..).unwrap_or_default());
         }
+        if end == LineEnd::LineBreak {
+            self.clear_floats(pl);
+        }
         if self.i >= self.n {
             // A paragraph ending with a line break gets an empty last line.
             if matches!(end, LineEnd::LineBreak | LineEnd::PageBreak | LineEnd::ColumnBreak) {
@@ -758,6 +761,37 @@ impl<'e> Breaker<'e> {
             return true;
         }
         self.lines.len() > 200_000
+    }
+
+    /// A text-wrapping break that clears floats (`w:clear`, the line's last cluster) starts the
+    /// next line below every float on the cleared side that its row would meet.
+    fn clear_floats(&mut self, pl: &ParaLayout) {
+        let Some(k) = self.i.checked_sub(1) else { return };
+        // `clears` is in cluster order.
+        let Some(&(_, clear)) = pl.clears.binary_search_by_key(&k, |c| c.0).ok().and_then(|i| pl.clears.get(i)) else { return };
+        let (lo, hi) = (self.rp.indent_left, self.base_right);
+        // A float's side is where its centre falls, an approximation for one text wraps on both sides.
+        let mid = (lo + hi) / 2.0;
+        // Right-to-left exclusions are mirrored: the page's left is the line's right.
+        let left_of = |e: &Exclusion| ((e.left + e.right) / 2.0 < mid) != self.rtl_para;
+        let cleared = |e: &Exclusion| match clear {
+            BreakClear::All => true,
+            BreakClear::Left => left_of(e),
+            BreakClear::Right => !left_of(e),
+            BreakClear::None => false,
+        };
+        for _ in 0..50 {
+            let below = self
+                .exclusions
+                .iter()
+                .filter(|e| cleared(e) && e.intersects_row(self.top, self.est_h, self.table_h, lo, hi))
+                .map(|e| e.bottom)
+                .reduce(f32::max);
+            match below {
+                Some(b) if b > self.top => self.top = b,
+                _ => return,
+            }
+        }
     }
 
     fn empty_last_line(&mut self, pl: &ParaLayout) {

@@ -74,6 +74,8 @@ fn tiny_png() -> Vec<u8> {
 #[test]
 fn every_char_prop_round_trips() {
     let all = CharProps {
+        // Read and written on line breaks only (`break_clear_round_trips`); this text has none.
+        break_clear: None,
         style: Some("Strong".into()),
         font: Some("Georgia".into()),
         // The symbol's own font: the run is written as `w:sym` characters (#2036).
@@ -160,6 +162,18 @@ fn every_char_prop_round_trips() {
     assert_eq!(p.runs[1].props, all);
     assert_eq!(p.runs[2].props, auto);
     assert_eq!(p.runs[0].props, CharProps::default());
+}
+
+/// The floats a text-wrapping break clears (`w:br w:clear`) survive saving and opening, through
+/// the shared model, so layout still clears them.
+#[test]
+fn break_clear_round_trips() {
+    let clear = CharProps { break_clear: Some(wordcraft_doc::props::BreakClear::All), ..Default::default() };
+    let d = doc_with(vec![para_runs(&[("beside", CharProps::default()), ("\n", clear.clone()), ("below", CharProps::default())])]);
+    let r = rt(&d);
+    let p = paras(&r)[0];
+    assert_eq!(p.text, "beside\nbelow");
+    assert_eq!(p.runs.iter().map(|r| r.props.break_clear).collect::<Vec<_>>(), [None, clear.break_clear, None]);
 }
 
 #[test]

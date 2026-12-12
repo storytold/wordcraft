@@ -9,8 +9,8 @@ use super::proof::{ProofRun, is_list_item, proof_issues};
 use wordcraft_fonts::ShapeContext;
 
 use super::{
-    Arc, COLUMN_BREAK, CharProps, Document, FIELD_SHADING, InlineObject, LINE_BREAK, NoteKind, OBJ, PAGE_BREAK, PTabAlign, PTabBase, ParaLayout,
-    Paragraph, ResolvedChar, ResolvedPara, TabLeader, field_code_text, field_text_on, reference_link,
+    Arc, BreakClear, COLUMN_BREAK, CharProps, Document, FIELD_SHADING, InlineObject, LINE_BREAK, NoteKind, OBJ, PAGE_BREAK, PTabAlign, PTabBase,
+    ParaLayout, Paragraph, ResolvedChar, ResolvedPara, TabLeader, field_code_text, field_text_on, reference_link,
 };
 
 /// A run's formatting resolved in the paragraph's style and table.
@@ -83,6 +83,7 @@ struct Shaped<'a> {
     rubies: Vec<RubyLayout>,
     displays: Vec<(usize, wordcraft_doc::math::MathJc)>,
     ptabs: Vec<(usize, PTabAlign, PTabBase, TabLeader)>,
+    clears: Vec<(usize, BreakClear)>,
     eq_counter: u32,
     /// The byte ranges of runs left out of the layout, in order, adjacent runs merged.
     left: Vec<std::ops::Range<usize>>,
@@ -206,6 +207,7 @@ impl<'a> Shaped<'a> {
             rubies: Vec::new(),
             displays: Vec::new(),
             ptabs: Vec::new(),
+            clears: Vec::new(),
             eq_counter,
             left: Vec::new(),
             bare: Vec::new(),
@@ -337,7 +339,12 @@ impl<'a> Shaped<'a> {
     fn special(&mut self, cx: &Cx, c: char, slot: Slot, (rc, props): (&Arc<ResolvedChar>, &CharProps)) {
         match c {
             '\t' => self.push(slot, ClKind::Tab, 0.0, 0.0),
-            LINE_BREAK | '\r' => self.push(slot, ClKind::LineBreak, 0.0, 0.0),
+            LINE_BREAK | '\r' => {
+                self.push(slot, ClKind::LineBreak, 0.0, 0.0);
+                if let (Some(clear), Some(k)) = (props.break_clear.filter(|c| *c != BreakClear::None), self.b.clusters.len().checked_sub(1)) {
+                    self.clears.push((k, clear));
+                }
+            }
             // Word ignores explicit page breaks in cells, preserving their source offsets.
             PAGE_BREAK if cx.env.table.is_some() => self.push(slot, ClKind::Marker, 0.0, 0.0),
             PAGE_BREAK => self.push(slot, ClKind::PageBreak, 0.0, 0.0),
@@ -766,6 +773,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         rubies,
         displays,
         ptabs,
+        clears,
         left,
         runs,
         ..
@@ -796,6 +804,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         rubies,
         displays,
         ptabs,
+        clears,
         left_out: Vec::new(),
         enclosures,
         auto_space,
