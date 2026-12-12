@@ -3424,3 +3424,105 @@ fn cr8303_astra_high_dtd_defaulted_external_afchunk_link_does_not_select_xhtml()
         assert_eq!((finding.severity, finding.evidence), grade, "{label}: {finding:?}");
     }
 }
+
+/// Astra fix-round-2 review (High): crossing the per-part relationship limit must not erase the
+/// DTD-defaulted mode evidence of retained declarations. At 20,000 relationships in the main
+/// part's `.rels` the defaulted customXml link grades Warning (as explicit External); at 20,001
+/// the cap is crossed by a later padding declaration and the retained selector must STILL grade
+/// Warning — before the fix, `parse_rels` erased every retained `dtd_defaulted_external` flag
+/// once the cap poisoned edge completeness, flipping item and sidecar to Error.
+#[test]
+fn cr8303_fix2_relationship_limit_preserves_dtd_defaulted_external_mode() {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/item.xml", "application/xml")]);
+    let item = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
+    let sidecar =
+        br#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ENTITY greeting "hello">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#
+            .to_vec();
+    // Padding declarations: distinct IDs, an unrecognized type, HTTPS targets, explicit External.
+    // Only their count changes between runs; the ZIP entry count stays at six.
+    let doc_rels = |selector_mode: &str, pads: usize| {
+        let mut body = format!(r#"<Relationship Id="c" Type="{R_NS}/customXml" Target="item.xml"{selector_mode}/>"#);
+        for i in 0..pads {
+            body.push_str(&format!(r#"<Relationship Id="pad{i}" Type="urn:pad" Target="https://example.invalid/{i}" TargetMode="External"/>"#));
+        }
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{body}</Relationships>"#
+        )
+        .into_bytes()
+    };
+    let run = |doc_rels: Vec<u8>| {
+        validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels),
+            ("word/item.xml".to_string(), item.clone()),
+            ("word/_rels/item.xml.rels".to_string(), sidecar.clone()),
+        ]))
+    };
+    let grade = |report: &wordcraft_validate::Report, label: &str, part: &str| {
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
+            .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE finding on {part}: {report:?}"));
+        (finding.severity, finding.evidence)
+    };
+    // (label, selector mode attribute, pads, expected grade for item and sidecar)
+    let cases: [(&str, &str, usize, (Severity, Evidence)); 4] = [
+        ("internal at cap", r#" TargetMode="Internal""#, 19_999, (Severity::Error, Evidence::ByConstruction)),
+        ("external at cap+1", r#" TargetMode="External""#, 20_000, (Severity::Warning, Evidence::ByConstruction)),
+        ("defaulted at cap", "", 19_999, (Severity::Warning, Evidence::ByConstruction)),
+        ("defaulted at cap+1", "", 20_000, (Severity::Warning, Evidence::ByConstruction)),
+    ];
+    for (label, mode, pads, expected) in cases {
+        let report = run(doc_rels(mode, pads));
+        for part in ["word/item.xml", "word/_rels/item.xml.rels"] {
+            assert_eq!(grade(&report, label, part), expected, "{label}: {part}");
+        }
+    }
+}
+
+/// Astra fix-round-2 review (High, aFChunk variant at the limit): the same preservation holds
+/// for the aFChunk selector — at 20,001 relationships the DTD-defaulted aFChunk link must stay
+/// effectively external, so selection falls to the internal customXml link and the XHTML part
+/// grades Error through the CustomXmlItem cell (before the fix the erased flag let the aFChunk
+/// link select it and it graded Warning through XhtmlAltChunk).
+#[test]
+fn cr8303_fix2_relationship_limit_preserves_dtd_defaulted_afchunk_mode() {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/altchunk.html", "application/xhtml+xml")]);
+    let xhtml =
+        br#"<?xml version="1.0"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><body/></html>"#
+            .to_vec();
+    let doc_rels = |pads: usize| {
+        let mut body = format!(
+            r#"<Relationship Id="cx" Type="{R_NS}/customXml" Target="altchunk.html" TargetMode="Internal"/><Relationship Id="af" Type="{R_NS}/aFChunk" Target="altchunk.html"/>"#
+        );
+        for i in 0..pads {
+            body.push_str(&format!(r#"<Relationship Id="pad{i}" Type="urn:pad" Target="https://example.invalid/{i}" TargetMode="External"/>"#));
+        }
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{body}</Relationships>"#
+        )
+        .into_bytes()
+    };
+    for (label, pads) in [("at cap", 19_998usize), ("at cap+1", 19_999usize)] {
+        let report = validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels(pads)),
+            ("word/altchunk.html".to_string(), xhtml.clone()),
+        ]));
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/altchunk.html"))
+            .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE finding on word/altchunk.html: {report:?}"));
+        assert_eq!(
+            (finding.severity, finding.evidence),
+            (Severity::Error, Evidence::ByConstruction),
+            "{label}: defaulted aFChunk link must not select the XHTML part: {finding:?}"
+        );
+    }
+}

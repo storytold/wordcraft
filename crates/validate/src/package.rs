@@ -3557,7 +3557,9 @@ fn parse_rels(dir: &str, text: &str, cap: usize, guard: &mut ParseGuard) -> (Vec
             rel.dtd_defaulted_external = false;
         }
     }
-    (rels, capped, complete && !capped, edges_complete && !capped, inventory_complete)
+    // A capped part has unrecorded declarations, so its inventory is incomplete even though
+    // every examined declaration was fully read.
+    (rels, capped, complete && !capped, edges_complete && !capped, inventory_complete && !capped)
 }
 
 /// Record one `<Relationship>` element, returning false when a declaration is lost or partial.
@@ -3576,8 +3578,12 @@ fn push_rel(dir: &str, e: &BytesStart, default_targetmode_external: bool, rels: 
     }
     let Some((rel, complete)) = parse_rel(dir, e, default_targetmode_external) else { return false };
     if rels.len() >= cap {
+        // The declaration was fully examined; only its retention is refused, and `capped`
+        // already forces incomplete discovery in `parse_rels`. Returning false here would
+        // poison `dtd_edge_risk` and erase the established DTD-defaulted mode of every retained
+        // declaration, even though their modes were settled before the limit was reached.
         *capped = true;
-        return false;
+        return true;
     }
     rels.push(rel);
     complete
