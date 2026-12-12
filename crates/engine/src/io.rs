@@ -272,30 +272,43 @@ fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft
 /// the smallest stack holds, so a deeper file is an error and not a crash.
 pub(crate) const NATIVE_MAX_DEPTH: usize = 192;
 
-/// The deepest nesting of arrays and objects in `bytes`, read without recursion; strings skipped.
-pub(crate) fn json_depth(bytes: &[u8]) -> usize {
-    let (mut depth, mut deepest, mut in_str, mut escaped) = (0_usize, 0, false, false);
-    for &b in bytes {
-        if in_str {
+#[derive(Default)]
+struct JsonDepth {
+    depth: usize,
+    deepest: usize,
+    in_str: bool,
+    escaped: bool,
+}
+impl JsonDepth {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.in_str {
+                match b {
+                    _ if self.escaped => self.escaped = false,
+                    b'\\' => self.escaped = true,
+                    b'"' => self.in_str = false,
+                    _ => {}
+                }
+                continue;
+            }
             match b {
-                _ if escaped => escaped = false,
-                b'\\' => escaped = true,
-                b'"' => in_str = false,
+                b'"' => self.in_str = true,
+                b'[' | b'{' => {
+                    self.depth += 1;
+                    self.deepest = self.deepest.max(self.depth);
+                }
+                b']' | b'}' => self.depth = self.depth.saturating_sub(1),
                 _ => {}
             }
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'[' | b'{' => {
-                depth += 1;
-                deepest = deepest.max(depth);
-            }
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
         }
     }
-    deepest
+}
+
+/// The deepest nesting of arrays and objects in `bytes`, read without recursion; strings skipped.
+pub(crate) fn json_depth(bytes: &[u8]) -> usize {
+    let mut scan = JsonDepth::default();
+    scan.feed(bytes);
+    scan.deepest
 }
 
 /// A native `.json` document, nested at most [`NATIVE_MAX_DEPTH`] deep.
@@ -310,6 +323,43 @@ fn read_native(bytes: &[u8]) -> Result<Document, String> {
     let doc = Document::deserialize(&mut de).map_err(|e| e.to_string())?;
     de.end().map_err(|e| e.to_string())?;
     Ok(doc)
+}
+
+/// Read JSON from `file` (at most `max_bytes` bytes) nested at most `max_depth` levels deep.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_json_file_bounded<T: serde::de::DeserializeOwned>(
+    file: &mut std::fs::File,
+    max_bytes: u64,
+    max_depth: usize,
+) -> Result<T, String> {
+    use std::io::{BufReader, Read, Seek};
+    let mut scan = JsonDepth::default();
+    let mut total = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    {
+        let mut limited = file.by_ref().take(max_bytes + 1);
+        loop {
+            let n = limited.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > max_bytes {
+                return Err(format!("file exceeds {max_bytes} bytes"));
+            }
+            scan.feed(&buf[..n]);
+        }
+    }
+    if scan.deepest > max_depth {
+        return Err(format!("nested more than {max_depth} levels deep"));
+    }
+    file.rewind().map_err(|e| e.to_string())?;
+    let mut de = serde_json::Deserializer::from_reader(BufReader::new(file.take(max_bytes + 1)));
+    // The scan above bounds the depth serde_json would otherwise cap at 128.
+    de.disable_recursion_limit();
+    let value = T::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(value)
 }
 
 /// Read a Word package (decrypted with `password` if it is encrypted), bringing in its

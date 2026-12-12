@@ -72,6 +72,46 @@ fn deepest_editable_equations_keep_a_readable_recovery_snapshot() {
         assert_eq!(read_snapshot(&files[0]).unwrap().document, expected, "{structure}");
     }
 }
+
+/// #10377: a Word file with 24 nested tables serializes past serde_json's default 128-level
+/// limit, so its recovery snapshot must be read back with the same bounded reader as `.json`
+/// files, and snapshots past `NATIVE_MAX_DEPTH + 1` must still be rejected.
+#[test]
+fn deep_tables_from_word_keep_a_readable_recovery_snapshot_and_bound_stays_enforced() {
+    use wordcraft_doc::{Block, CharProps, Paragraph, table::Table};
+    let mut blk = Block::Para(Paragraph::with_text("innermost", CharProps::default()));
+    for _ in 0..24 {
+        let mut t = Table::new(1, 1, 200.0);
+        t.rows[0].cells[0].blocks = vec![Arc::new(blk), Arc::new(Block::Para(Paragraph::new()))];
+        blk = Block::Table(t);
+    }
+    let mut src = Document::new();
+    src.body = vec![Arc::new(blk), Arc::new(Block::Para(Paragraph::new()))];
+    let opened = crate::io::open_bytes("deep.docx", &crate::io::save_bytes("deep.docx", &src).unwrap()).unwrap();
+    assert!(crate::io::json_depth(&crate::io::save_bytes("deep.json", &opened).unwrap()) > 128);
+
+    let profile = Temp::new();
+    let mut s = Session::new(opened.clone());
+    s.dirty = true;
+    s.enable_recovery(profile.0.clone(), Arc::new(|| {})).unwrap();
+    settle(&mut s);
+    save_now(&mut s);
+    assert_eq!(s.recovery_error(), None);
+    let id = s.recovery_slot.id.clone().unwrap();
+    let files = Store::files(&profile.0.join(&id)).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(read_snapshot(&files[0]).unwrap().document, opened);
+    drop(s);
+
+    let mut store = Store::new(profile.0.clone()).unwrap();
+    store.scan().unwrap();
+    assert_eq!(load_retrying(&mut store, &id).document, opened);
+
+    let too_deep = profile.0.join("too-deep.json");
+    fs::write(&too_deep, "[".repeat(crate::io::NATIVE_MAX_DEPTH + 2)).unwrap();
+    let err = read_snapshot(&too_deep).err().unwrap();
+    assert!(err.contains("nested more than"), "unexpected error: {err}");
+}
 fn settle(s: &mut Session) {
     let end = Instant::now() + Duration::from_secs(5);
     loop {
