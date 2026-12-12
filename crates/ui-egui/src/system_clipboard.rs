@@ -199,6 +199,19 @@ pub(crate) fn offer_or_copy_text(ctx: &egui::Context, items: &[ClipItem], plain_
     matches!(result, Ok(Written::Written))
 }
 
+/// The text a paste event brings to a text field, with the vertical tab a copy writes for a manual
+/// line break turned into `\n` (#3383). The document page reads the clipboard itself and keeps the
+/// difference, so this is the one place the fields' text is made: call it on the frame's raw input.
+pub fn text_field_paste(raw: &mut egui::RawInput) {
+    for e in &mut raw.events {
+        if let egui::Event::Paste(text) = e
+            && text.contains('\u{B}')
+        {
+            *text = text.replace('\u{B}', "\n");
+        }
+    }
+}
+
 /// Put what Copy or Cut returned on the system clipboard: a lone picture as an image with its
 /// HTML and text; anything else as text, HTML and RTF (equations as MathML, #816; a lone
 /// equation in the MathML formats too, #1297; formatting for other programs, #1523).
@@ -610,6 +623,37 @@ mod tests {
                 .collect()
         };
         assert_eq!(paras(&a), ["one\ntwo", "Three", "one\ntwo", "Three"]);
+    }
+
+    /// Keep Text Only of the web app's own copy keeps its line breaks, as Paste does (#3383).
+    #[test]
+    fn keep_text_only_of_the_web_apps_own_copy_keeps_its_line_breaks() {
+        let mut a = app_with_text_only_clipboard();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("text.insert", json!({"text": "one\ntwo"})).unwrap();
+        a.run("text.newParagraph", json!({})).unwrap();
+        a.run("text.insert", json!({"text": "Three"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        let r = a.run("edit.copy", json!({})).unwrap();
+        put_result_as(&mut a, &ctx, &r, true);
+        a.run("caret.docEnd", json!({})).unwrap();
+        a.run("text.newParagraph", json!({})).unwrap();
+        a.run("edit.pasteText", json!({})).unwrap();
+        let doc = &a.session.doc;
+        let paras: Vec<String> =
+            doc.para_paths(wordcraft_doc::StoryRef::Body).iter().map(|p| doc.para(wordcraft_doc::StoryRef::Body, p).unwrap().text.clone()).collect();
+        assert_eq!(paras, ["one\ntwo", "Three", "one\ntwo", "Three"]);
+    }
+
+    /// A paste into a text field reads a manual line break as a line feed; the page's paste does not
+    /// read the event (#3383).
+    #[test]
+    fn a_text_field_paste_turns_a_vertical_tab_into_a_line_feed() {
+        let mut raw =
+            egui::RawInput { events: vec![egui::Event::Paste("a\u{B}b\nc".into()), egui::Event::Text("x\u{B}".into())], ..Default::default() };
+        text_field_paste(&mut raw);
+        assert_eq!(raw.events[0], egui::Event::Paste("a\nb\nc".into()));
+        assert_eq!(raw.events[1], egui::Event::Text("x\u{B}".into()));
     }
 
     fn app_with_copied_picture() -> WordApp {

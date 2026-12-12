@@ -492,10 +492,7 @@ fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
 }
 
 fn paste_text(s: &mut Session, v: &Value) -> CmdResult {
-    let text = match p::str(v, "text") {
-        Some(t) => t.to_string(),
-        None => s.clipboard.as_ref().map(Fragment::clipboard_text).unwrap_or_default(),
-    };
+    let text = super::paste::clip_text(s, v).unwrap_or_default();
     if text.is_empty() {
         return Err(CmdError::Failed("the clipboard is empty".into()));
     }

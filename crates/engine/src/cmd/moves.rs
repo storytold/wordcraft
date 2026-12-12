@@ -18,7 +18,16 @@ pub struct PendingMove {
     pub rev: u32,
     /// The text that was cut.
     pub text: String,
+    /// [`move_key`] of the cut, to know the paste of it whatever the paste does to its fonts.
+    key: String,
     pub author: String,
+}
+
+/// The text of a fragment as a move compares it: the characters as stored and a manual line break
+/// told from a paragraph mark. Not the clipboard text, which reads symbol-font characters by their
+/// font, and Merge Formatting changes the font before the paste is taken for a move (#3383).
+fn move_key(f: &Fragment) -> String {
+    f.plain_text().replace(wordcraft_doc::para::LINE_BREAK, "\u{B}")
 }
 
 /// Whether cut text is big enough to be moved rather than deleted and inserted, as Word does: a
@@ -63,7 +72,12 @@ pub fn cut_tracked(s: &mut Session) -> Result<bool, CmdError> {
     s.sel = Selection::caret(at);
     // Only the author's own insertions were cut: they are gone, not moved.
     if in_use(s, rid) {
-        s.pending_move = Some(PendingMove { rev: rid, text: s.clipboard_text.clone(), author: s.author.clone() });
+        s.pending_move = Some(PendingMove {
+            rev: rid,
+            text: s.clipboard_text.clone(),
+            key: s.clipboard.as_ref().map(move_key).unwrap_or_default(),
+            author: s.author.clone(),
+        });
     }
     Ok(true)
 }
@@ -72,7 +86,7 @@ pub fn cut_tracked(s: &mut Session) -> Result<bool, CmdError> {
 /// returns the revision for the pasted text (the destination). `None` = an ordinary insertion.
 pub fn take_paste(s: &mut Session, frag: &Fragment) -> Option<u32> {
     let m = s.pending_move.take()?;
-    if !s.doc.settings.track_moves || m.author != s.author || frag.clipboard_text() != m.text || !in_use(s, m.rev) {
+    if !s.doc.settings.track_moves || m.author != s.author || move_key(frag) != m.key || !in_use(s, m.rev) {
         return None;
     }
     let src = s.doc.revisions.get(m.rev as usize).filter(|r| r.kind == RevisionKind::Delete && r.move_name.is_none())?;

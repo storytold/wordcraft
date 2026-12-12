@@ -44,9 +44,12 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// Clipboard text from the params (system clipboard), else WordCraft's own copy.
-fn clip_text(s: &Session, v: &Value) -> Option<String> {
+/// Clipboard text from the params (system clipboard), else WordCraft's own copy. The browser's text
+/// of this window's own copy has a line feed for a manual line break; it is the copy's own text
+/// then, so Keep Text Only keeps the line breaks (#3383).
+pub(super) fn clip_text(s: &Session, v: &Value) -> Option<String> {
     match p::str(v, "text") {
+        Some(_) if matches_session_clipboard(s, v) => s.clipboard.as_ref().map(Fragment::clipboard_text),
         Some(t) => Some(t.replace("\r\n", "\n")),
         None => s.clipboard.as_ref().map(Fragment::clipboard_text),
     }

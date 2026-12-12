@@ -6,14 +6,8 @@ use super::{
 /// The most lines (paragraphs) a comment can hold.
 const MAX_COMMENT_LINES: usize = 10_000;
 
-/// Pasted text with the vertical tab a copy writes for a manual line break turned into `\n`: a
-/// comment keeps lines, and a .docx cannot hold the vertical tab (#3383).
-fn line_feeds(text: &str) -> String {
-    text.replace('\u{B}', "\n")
-}
-
 pub(super) fn new_comment(s: &mut Session, v: &Value) -> CmdResult {
-    let text = line_feeds(p::str(v, "text").unwrap_or(""));
+    let text = p::line_feeds(p::str(v, "text").unwrap_or(""));
     let (a, b) = s.sel.ordered();
     let (a, b) = if a == b {
         // Comment on the word at the caret.
@@ -69,7 +63,7 @@ pub(super) fn reply(s: &mut Session, v: &Value) -> CmdResult {
     if !s.doc.comments.contains_key(&parent) {
         return Err(CmdError::Params("no such comment".into()));
     }
-    let text = line_feeds(p::req_str(v, "text")?);
+    let text = p::line_feeds(p::req_str(v, "text")?);
     let part = s.doc.try_add_part(PartKind::Comment, vec![para_block(Paragraph::with_text(&text, Default::default()))])?;
     let id = comment_id(s)?;
     let initials = s.user_initials();
@@ -109,7 +103,7 @@ pub(super) fn comments_change(s: &Session) -> Option<&'static str> {
 pub(super) fn edit_comment(s: &mut Session, v: &Value) -> CmdResult {
     validate_comment_id(v)?;
     let id = p::u64(v, "id").and_then(|x| u32::try_from(x).ok()).ok_or_else(|| CmdError::Params("`id` required".into()))?;
-    let text = line_feeds(p::req_str(v, "text")?);
+    let text = p::line_feeds(p::req_str(v, "text")?);
     let part = s.doc.comments.get(&id).map(|c| c.part).ok_or_else(|| CmdError::Params("no such comment".into()))?;
     if text.split('\n').count() > MAX_COMMENT_LINES {
         return Err(CmdError::Params(format!("a comment holds at most {MAX_COMMENT_LINES} lines")));
