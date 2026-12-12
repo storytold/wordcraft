@@ -1263,8 +1263,11 @@ fn resolved_numbering_is_automatic(s: &Session, p: &wordcraft_doc::Paragraph) ->
 /// for a `%1`-only template — so `automatic_numbering` alone would wrongly spare the paragraph from
 /// cleanup and let it delete the paragraph's only (manual) number. Walk the body in document order
 /// with the same counter progression the layout uses, and record the paths whose rendered label is
-/// empty (#10126 current-head review). A label with any non-whitespace character (a digit, a roman
-/// or letter marker, or a literal like `RESPONSE:`) is a real marker and stays eligible.
+/// empty (#10126 current-head review). A label that renders a digit, a roman/letter marker, or a
+/// literal like `RESPONSE:` contains an alphanumeric character and is a real marker; a label made
+/// only of template punctuation and whitespace is not. For example `%1` with `upperRoman start: 0`
+/// renders `""` and `%1.` renders `"."` — neither supplies a number — while `start: 1` renders
+/// `I` / `I.` and does (#10126 current-head review, finding 4897904232).
 fn empty_rendered_number_paths(s: &Session) -> BTreeSet<Path> {
     let mut counters = Counters::default();
     let mut empty = BTreeSet::new();
@@ -1290,7 +1293,7 @@ fn empty_rendered_number_paths(s: &Session) -> BTreeSet<Path> {
         if def.format == NumFormat::Bullet {
             continue;
         }
-        if label.trim().is_empty() {
+        if !label.chars().any(char::is_alphanumeric) {
             empty.insert(path);
         }
     }
@@ -1601,22 +1604,24 @@ mod tests {
 
     #[test]
     fn cleanup_keeps_a_manual_prefix_when_the_list_renders_no_number() {
-        // A real `upperRoman` list starting at 0 renders `roman(0) == ""` for a `%1` template, so
-        // the paragraph has no generated number: its manual `1.1 ` is the only number and cleanup
-        // must keep it. A start-1 list renders `I`, so its `1.1 ` is redundant and is removed
-        // (#10126 current-head review).
-        let mut s = session("1.1 Zero\n1.1 One");
-        let zero = s.run("list.define", &json!({"levels": [{"format": "upperRoman", "text": "%1", "start": 0}], "apply": false})).unwrap()["num"].as_u64().unwrap() as u32;
-        let one = s.run("list.define", &json!({"levels": [{"format": "upperRoman", "text": "%1", "start": 1}], "apply": false})).unwrap()["num"].as_u64().unwrap() as u32;
-        for (i, num) in [zero, one].into_iter().enumerate() {
-            s.doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+        // A real `upperRoman` list starting at 0 renders `roman(0) == ""` for a `%1` template and
+        // `"."` for a `%1.` template, so the paragraph has no generated number: its manual `1.1 `
+        // is the only number and cleanup must keep it. A start-1 list renders `I` / `I.`, so its
+        // `1.1 ` is redundant and is removed (#10126 current-head review, finding 4897904232).
+        for template in ["%1", "%1."] {
+            let mut s = session("1.1 Zero\n1.1 One");
+            let zero = s.run("list.define", &json!({"levels": [{"format": "upperRoman", "text": template, "start": 0}], "apply": false})).unwrap()["num"].as_u64().unwrap() as u32;
+            let one = s.run("list.define", &json!({"levels": [{"format": "upperRoman", "text": template, "start": 1}], "apply": false})).unwrap()["num"].as_u64().unwrap() as u32;
+            for (i, num) in [zero, one].into_iter().enumerate() {
+                s.doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+            }
+            // Both are Normal with a real list; the start-0 list has no visible number (empty or
+            // a lone period), so its manual prefix must be kept. The start-1 list renders `I` (or
+            // `I.`), so its `1.1 ` is a redundant manual number that cleanup removes.
+            let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
+            assert_eq!(r["cleaned"], json!(1), "template {template:?}: {r}");
+            assert_eq!(texts(&s), ["1.1 Zero", "One"], "template {template:?}: keep the prefix whose list renders no number");
         }
-        // Both are Normal with a real list; the start-0 list has no visible marker, so its manual
-        // prefix is the paragraph's only number and must be kept. The start-1 list renders `I`, so
-        // its `1.1 ` is a redundant manual number that cleanup removes.
-        let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
-        assert_eq!(r["cleaned"], json!(1), "{r}");
-        assert_eq!(texts(&s), ["1.1 Zero", "One"], "keep the prefix whose list renders no number");
     }
 
     #[test]
