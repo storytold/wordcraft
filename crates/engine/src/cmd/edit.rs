@@ -638,8 +638,10 @@ fn search_matches(s: &Session, story: StoryRef, with_rep: bool, chain: bool) -> 
         };
         cuts.push(hay.len());
         let mut from = 0;
-        // Where the last match ends and the character that stands there once it is replaced.
-        let mut last: Option<(usize, Option<char>)> = None;
+        // The paragraph's text in front of the match as it will read, with the replacements of
+        // earlier matches in place.
+        let mut read = String::new();
+        let mut read_upto = 0;
         for cut in cuts {
             if cut <= from {
                 continue;
@@ -664,22 +666,41 @@ fn search_matches(s: &Session, story: StoryRef, with_rep: bool, chain: bool) -> 
                 }
                 let (Some(a), Some(b)) = (pos_of(m.start(), false), pos_of(m.end(), true)) else { continue };
                 let found = hay.get(m.range()).unwrap_or("");
-                // A quote curls by the character in front of the match as it will read: with
-                // `chain`, the previous match's replacement when the two touch. A section mark
-                // starts a paragraph.
-                let before = match last {
-                    Some((end, c)) if chain && end == m.start() => c,
-                    _ => hay.get(..m.start()).and_then(|t| t.chars().next_back()),
+                // A quote curls by the text in front of the match, in the paragraph it is in: a
+                // paragraph mark or a section mark starts a paragraph.
+                if smart {
+                    if !chain {
+                        read.clear();
+                        read_upto = 0;
+                    }
+                    if read_upto <= m.start()
+                        && let Some(gap) = hay.get(read_upto..m.start())
+                    {
+                        read.push_str(gap);
+                        read_upto = m.start();
+                    }
+                    if let Some(i) = read.rfind([find_pattern::PARA_MARK, find_pattern::SECT_MARK]) {
+                        read.drain(..=i);
+                    }
                 }
-                .filter(|c| *c != find_pattern::SECT_MARK);
-                let quotes = if smart { find_pattern::Quotes::Smart { before } } else { find_pattern::Quotes::Straight };
+                let quotes = if smart {
+                    let rtl = s.doc.para_at(&a).is_some_and(|p| s.doc.styles.resolve_para(&p.props).bidi);
+                    find_pattern::Quotes::Smart { before: &read, rtl }
+                } else {
+                    find_pattern::Quotes::Straight
+                };
                 let rep = pieces.as_ref().map(|pc| {
                     let group = |n: usize| caps.get_group(n).and_then(|g| hay.get(g.range())).map(str::to_string);
                     find_pattern::expand(pc, found, &group, &s.clipboard_text, quotes)
                 });
                 let keep = smart && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
                 let stays = if keep { found } else { rep.as_deref().unwrap_or(found) };
-                last = Some((m.end(), stays.chars().next_back().or(before)));
+                // Replace All replaces the matches in order, so the next quote curls by this
+                // replacement when the two touch.
+                if smart && chain {
+                    read.push_str(stays);
+                    read_upto = m.end();
+                }
                 out.push(Found { a, b, rep, keep });
                 if out.len() >= 100_000 {
                     return Ok(out);

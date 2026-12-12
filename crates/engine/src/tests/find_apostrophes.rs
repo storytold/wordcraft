@@ -122,6 +122,23 @@ fn a_quote_typed_in_replace_with_is_curled_by_smart_quotes() {
     run(&mut s, "select.range", json!({"anchor": wordcraft_doc::Pos::body(0, 1), "focus": wordcraft_doc::Pos::body(0, 2)}));
     assert_eq!(run(&mut s, "edit.replace", json!({"text": "x", "with": "'\""}))["replaced"], 1);
     assert_eq!(text(&s), "x’”");
+
+    // A quote typed in Replace with mirrors in a right-to-left paragraph, as typing does.
+    let mut s = super::s();
+    run(&mut s, "para.rtl", json!({}));
+    for ch in "قال hi ".chars() {
+        run(&mut s, "text.insert", json!({"text": ch.to_string()}));
+    }
+    assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": "hi", "with": "\"^&\""}))["replaced"], 1);
+    assert_eq!(text(&s), "قال ”hi“ ");
+
+    // A pair typed while the paragraph's direction was still undecided: the closing quote takes
+    // the form of the opener it closes, though the paragraph is right to left now.
+    let mut s = super::s();
+    run(&mut s, "document.setText", json!({"text": "“שלום\""}));
+    run(&mut s, "para.rtl", json!({}));
+    assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": "^034", "with": "\""}))["replaced"], 1);
+    assert_eq!(text(&s), "“שלום”");
 }
 
 /// #7307: a typed `'` in Find what also finds curly apostrophes. A match that already is a curly
