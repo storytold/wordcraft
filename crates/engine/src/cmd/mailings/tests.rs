@@ -398,6 +398,21 @@ fn merged_text(rule: Option<Value>, rows: Value) -> String {
     s.doc.plain_text(StoryRef::Body)
 }
 
+#[test]
+fn unknown_merge_rules_leave_the_selection_intact() {
+    let mut s = Session::new(Document::from_text("Keep this"));
+    s.run("select.text", &json!({"text": "this"})).unwrap();
+    let selection = s.sel.clone();
+    for rule in [json!("NXT"), json!(""), json!(5), Value::Null] {
+        assert!(matches!(s.run("mailings.rules", &json!({"rule": rule})), Err(CmdError::Params(_))));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Keep this");
+        assert_eq!(s.sel, selection);
+    }
+    s.run("mailings.rules", &json!({})).unwrap();
+    s.run("mailings.rules", &json!({"rule": "next"})).unwrap();
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().objects.len(), 2);
+}
+
 /// #427: SKIPIF leaves out the recipients that match its condition.
 #[test]
 fn skipif_drops_matching_records() {

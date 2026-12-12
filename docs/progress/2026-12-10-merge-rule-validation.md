@@ -1,0 +1,1 @@
+- 2026-12-10 · A mistyped rule no longer inserts a Next Record field and skips a recipient. Readiness estimates unchanged.
