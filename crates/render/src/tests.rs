@@ -801,13 +801,17 @@ fn decode_budget_is_checked_from_the_header() {
     let img = image::RgbaImage::from_fn(16, 8, |x, y| image::Rgba([x as u8, y as u8, 9, 255]));
     let buf = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(img.clone()), image::ImageFormat::Png).unwrap();
     // Decode, the RGBA conversion and the premultiplied copy are charged: two buffers at peak.
-    assert!(decode_pixmap_within(&buf, wordcraft_doc::picfx::PicFx::default(), 1024).is_some());
-    assert!(decode_pixmap_within(&buf, wordcraft_doc::picfx::PicFx::default(), 1023).is_none());
+    assert!(decode_pixmap_within(&buf, wordcraft_doc::picfx::PicFx::default(), 1024).is_ok());
+    // Past the budget it is refused as too large, so the grey box says so (#5637).
+    assert_eq!(
+        decode_pixmap_within(&buf, wordcraft_doc::picfx::PicFx::default(), 1023).err(),
+        Some(wordcraft_geom::picture::Refusal::TooLarge { width: 16, height: 8 })
+    );
     // 16-bit RGBA decodes to 8 bytes a pixel, alive with its RGBA8 copy: 12 bytes a pixel.
     let img16 = image::ImageBuffer::<image::Rgba<u16>, _>::from_fn(16, 8, |x, y| image::Rgba([x as u16 * 999, y as u16, 9, 65535]));
     let wide = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba16(img16).clone(), image::ImageFormat::Png).unwrap();
-    assert!(decode_pixmap_within(&wide, wordcraft_doc::picfx::PicFx::default(), 1024).is_none(), "two RGBA8 buffers' worth is not enough for RGBA16");
-    assert!(decode_pixmap_within(&wide, wordcraft_doc::picfx::PicFx::default(), 1536).is_some());
+    assert!(decode_pixmap_within(&wide, wordcraft_doc::picfx::PicFx::default(), 1024).is_err(), "two RGBA8 buffers' worth is not enough for RGBA16");
+    assert!(decode_pixmap_within(&wide, wordcraft_doc::picfx::PicFx::default(), 1536).is_ok());
     // A header (valid CRC) claiming 60000x60000 with no pixel data reads fine, then the budget refuses it.
     let hdr = ihdr_only_png(60_000, 60_000);
     assert_eq!(image_size(&hdr), Some((60_000, 60_000)));
@@ -893,7 +897,7 @@ fn pictures_too_large_for_the_cache_are_kept_smaller() {
     let px = vello_cpu::color::PremulRgba8 { r: 40, g: 80, b: 120, a: 200 };
     // 6000 × 6000 is 144 MB of RGBA, past the 128 MB cache.
     let big = Pixmap::from_parts(vec![px; 6000 * 6000], 6000, 6000);
-    let small = cacheable(big);
+    let small = cacheable(Arc::new(big));
     let bytes = small.width() as usize * small.height() as usize * 4;
     assert!(bytes <= CACHE_BYTES / 2, "{} x {}", small.width(), small.height());
     assert!(small.width() >= 3000 && small.width() == small.height(), "aspect kept");
@@ -901,10 +905,10 @@ fn pictures_too_large_for_the_cache_are_kept_smaller() {
     let mut cache = MediaCache::default();
     // A source file larger than the whole cache (an uncompressed BMP, say) doesn't count against it.
     let src = Arc::new(vec![0u8; CACHE_BYTES + 1]);
-    cache.insert("big", &src, Some(Arc::new(small)), bytes);
+    cache.insert("big", &src, Some(small), bytes);
     assert!(cache.get("big", &src).is_some(), "cached");
     // Pictures the cache holds as they are keep their size.
-    assert_eq!(cacheable(Pixmap::from_parts(vec![px; 100 * 50], 100, 50)).width(), 100);
+    assert_eq!(cacheable(Arc::new(Pixmap::from_parts(vec![px; 100 * 50], 100, 50))).width(), 100);
 }
 
 #[test]

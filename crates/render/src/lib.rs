@@ -34,7 +34,9 @@ pub fn default_threads() -> u16 {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::available_parallelism().map(|n| (n.get().saturating_sub(1)).clamp(1, 8) as u16).unwrap_or(2)
+        // Read once: asking the OS on every render costs a few cgroup file reads.
+        static N: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+        *N.get_or_init(|| std::thread::available_parallelism().map(|n| (n.get().saturating_sub(1)).clamp(1, 8) as u16).unwrap_or(2))
     }
 }
 
@@ -385,8 +387,10 @@ fn raster_page(doc: &Document, page: &Page, size: (u16, u16), view: Affine, opts
     if let Some(wm) = &doc.settings.watermark {
         draw_watermark(&mut ctx, view, page, wm, opts);
     }
+    let layers = page_layers(doc, page, &opts.display);
+    let _decoded = media::prefetch(doc, &layers, view, &visible);
     // A dimmed layer is drawn whole, then faded once, so its overlaps don't darken.
-    for (alpha, items) in page_layers(doc, page, &opts.display) {
+    for (alpha, items) in layers {
         let faded = alpha < 1.0 && !items.is_empty();
         if faded {
             ctx.push_opacity_layer(alpha);
@@ -1081,7 +1085,7 @@ fn draw_image(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
         draw_vector(ctx, &v, &r, crop, *alpha, view);
         return;
     }
-    let pm = match pixmap_for(doc, media, *fx) {
+    let pm = match pixmap_for(doc, media, *fx, media::picture_need(&r, *crop, view)) {
         Ok(pm) => pm,
         Err(refusal) => {
             ctx.set_transform(view);

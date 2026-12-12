@@ -1,4 +1,5 @@
-//! Decoded-media cache: hits need the same allocation, and the byte budget bounds what is kept.
+//! Decoded-media cache: hits need the same allocation, the byte budget bounds what is kept, and
+//! pictures are kept at the size they are drawn at and decoded once.
 
 use std::sync::Arc;
 
@@ -6,7 +7,8 @@ use wordcraft_doc::Document;
 use wordcraft_doc::props::Rgb;
 use wordcraft_layout::display::{Draw, Stroke};
 
-use super::{CACHE_BYTES, MediaCache, RenderOptions, render_items, wave_path};
+use super::{CACHE_BYTES, MediaCache, RenderOptions, decode_pixmap, premul_pixmap, render_area, render_items, render_page, wave_path};
+use crate::media::{decodes, decodes_here, pixmap_for, premul_image};
 
 #[test]
 fn media_cache_only_hits_the_same_allocation() {
@@ -104,4 +106,193 @@ fn triple_strokes_draw_three_lines() {
     assert_eq!(runs(line(2.0, 10.0, 18.0, 10.0, Stroke::Triple), false), 3, "horizontal triple");
     assert_eq!(runs(line(10.0, 2.0, 10.0, 18.0, Stroke::Triple), true), 3, "vertical triple");
     assert_eq!(runs(line(2.0, 10.0, 18.0, 10.0, Stroke::Double), false), 2, "horizontal double");
+}
+
+/// `rgb_jpeg` with `tag` in a comment segment, so each copy is a picture of its own (the document
+/// keeps equal bytes once).
+fn photo(rgb_jpeg: &[u8], tag: u8) -> Vec<u8> {
+    let mut jpeg = rgb_jpeg.to_vec();
+    jpeg.splice(2..2, [0xFF, 0xFE, 0, 3, tag]);
+    jpeg
+}
+
+/// Adds `bytes` to `d` under `name`: a media name no other test uses, as the picture cache is
+/// shared by every test running at once.
+fn add_named(d: &mut Document, name: String, bytes: Vec<u8>) -> String {
+    d.media.insert(name.clone(), Arc::new(bytes));
+    name
+}
+
+/// A `w` × `h` JPEG with detail in it.
+fn jpeg(w: u32, h: u32) -> Vec<u8> {
+    let rgb: Vec<u8> = (0..h).flat_map(|y| (0..w).flat_map(move |x| [(x / 16) as u8, (y / 12) as u8, ((x ^ y) & 0xFF) as u8])).collect();
+    wordcraft_geom::picture::encode_jpeg(&rgb, w, h, 80).unwrap()
+}
+
+/// An inline picture `w` × `h` points.
+fn inline_picture(media: String, w: f32, h: f32, crop: [f32; 4]) -> wordcraft_doc::para::InlineObject {
+    wordcraft_doc::para::InlineObject::Image { media, w, h, alt: String::new(), float: Default::default(), crop, fx: Default::default(), ole: None }
+}
+
+/// A paragraph holding `objects`.
+fn picture_paragraph(objects: Vec<wordcraft_doc::para::InlineObject>) -> Arc<wordcraft_doc::Block> {
+    let mut p = wordcraft_doc::Paragraph::new();
+    for o in objects {
+        p.insert_object(0, o, &Default::default()).unwrap();
+    }
+    wordcraft_doc::para_block(p)
+}
+
+/// Seven phone photos (one with sides that are not a multiple of the reduction), one a page, are
+/// far more than the picture cache holds at full size. Kept at the size they are drawn at, they
+/// are decoded once: zooming out reuses them and drawing the pages again decodes nothing.
+#[test]
+fn photo_pages_redraw_without_decoding_again() {
+    let (full, odd) = (jpeg(4032, 3024), jpeg(4031, 3023));
+    let mut d = Document::new();
+    let keys: Vec<String> =
+        (0..7u8).map(|i| add_named(&mut d, format!("redraw-photo{i}.jpg"), photo(if i == 6 { &odd } else { &full }, i))).collect();
+    d.body = keys.iter().map(|k| picture_paragraph(vec![inline_picture(k.clone(), 450.0, 500.0, [0.0; 4])])).collect();
+    let l = wordcraft_layout::layout(&d, &mut wordcraft_layout::LayoutCache::new(), &wordcraft_layout::LayoutOptions::default());
+    assert!(l.pages.len() >= 7, "a photo a page");
+    let srcs: Vec<Arc<Vec<u8>>> = keys.iter().map(|k| d.media[k].clone()).collect();
+    let before: usize = srcs.iter().map(decodes).sum();
+    let count = || srcs.iter().map(decodes).sum::<usize>() - before;
+    let opts = RenderOptions::default();
+    let render_all = |scale: f32| {
+        for p in &l.pages {
+            render_page(&d, p, scale, &opts);
+        }
+    };
+    render_all(1.0);
+    assert_eq!(count(), 7, "each photo decoded once");
+    render_all(0.5);
+    assert_eq!(count(), 7, "zooming out reduces the pictures already kept");
+    render_all(1.0);
+    render_all(0.5);
+    assert_eq!(count(), 7, "drawn again at the same zoom: nothing decoded");
+}
+
+/// The same picture drawn by several renders at once (a header photo on pages rendered side by
+/// side, and the whole page beside a zoomed-in part of it) is decoded once; the others wait for it.
+#[test]
+fn a_picture_drawn_by_concurrent_renders_is_decoded_once() {
+    let mut d = Document::from_text(&"line\n".repeat(300));
+    let key = add_named(&mut d, "concurrent-photo.jpg".into(), photo(&jpeg(4032, 3024), 200));
+    let id = d.add_part(wordcraft_doc::PartKind::Header, vec![picture_paragraph(vec![inline_picture(key.clone(), 200.0, 150.0, [0.0; 4])])]);
+    d.last_section.headers.default = Some(id);
+    let l = wordcraft_layout::layout(&d, &mut wordcraft_layout::LayoutCache::new(), &wordcraft_layout::LayoutOptions::default());
+    assert!(l.pages.len() >= 4);
+    let src = d.media[&key].clone();
+    let before = decodes(&src);
+    let opts = RenderOptions::default();
+    let start = std::sync::Barrier::new(5);
+    std::thread::scope(|s| {
+        for p in &l.pages[..4] {
+            s.spawn(|| {
+                start.wait();
+                render_page(&d, p, 1.0, &opts);
+            });
+        }
+        s.spawn(|| {
+            start.wait();
+            render_area(&d, &l.pages[0], wordcraft_geom::Rect::new(0.0, 0.0, 400.0, 250.0), 1.0, &opts);
+        });
+    });
+    assert_eq!(decodes(&src) - before, 1);
+}
+
+/// A page's new pictures are decoded ahead, off the drawing thread, at the size the draw loop
+/// asks for (crop included), so drawing the page decodes none of them again.
+#[test]
+fn pictures_decoded_ahead_are_the_ones_drawn() {
+    let mut d = Document::new();
+    let pic = jpeg(1600, 1200);
+    let keys: Vec<String> = (0..4u8).map(|i| add_named(&mut d, format!("ahead-photo{i}.jpg"), photo(&pic, i))).collect();
+    let crops = [[0.0; 4], [0.25, 0.0, 0.25, 0.0], [0.0, 0.3, 0.0, 0.3], [0.1, 0.1, 0.1, 0.1]];
+    d.body = vec![picture_paragraph(keys.iter().zip(crops).map(|(k, c)| inline_picture(k.clone(), 100.0, 75.0, c)).collect())];
+    let l = wordcraft_layout::layout(&d, &mut wordcraft_layout::LayoutCache::new(), &wordcraft_layout::LayoutOptions::default());
+    let srcs: Vec<Arc<Vec<u8>>> = keys.iter().map(|k| d.media[k].clone()).collect();
+    let before: Vec<usize> = srcs.iter().map(decodes).collect();
+    render_page(&d, &l.pages[0], 1.5, &RenderOptions::default());
+    let after: Vec<usize> = srcs.iter().map(decodes).collect();
+    assert!(before.iter().zip(&after).all(|(b, a)| a - b == 1), "{before:?} {after:?}");
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+        assert!(srcs.iter().all(|s| decodes_here(s) == 0), "decoded on worker threads");
+    }
+}
+
+/// A picture drawn at its full size or larger is kept whole, the same pixels as decoding it; one
+/// drawn smaller is kept at the power-of-two step that still covers it.
+#[test]
+fn pictures_are_kept_whole_unless_drawn_smaller() {
+    let img = image::RgbaImage::from_fn(64, 48, |x, y| image::Rgba([(x * 7 + y) as u8, (y * 5) as u8, (x * y) as u8, (x * 3 + 40) as u8]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(img), image::ImageFormat::Png).unwrap();
+    let mut d = Document::new();
+    let key = add_named(&mut d, "kept-whole.png".into(), png.clone());
+    let whole = decode_pixmap(&png).unwrap();
+    let px = |p: &vello_cpu::Pixmap| p.data().iter().map(|q| [q.r, q.g, q.b, q.a]).collect::<Vec<_>>();
+    for need in [(64.0, 48.0), (64.0, 30.0), (300.0, 200.0)] {
+        let pm = pixmap_for(&d, &key, Default::default(), need).unwrap();
+        assert_eq!((pm.width(), pm.height()), (64, 48), "{need:?}");
+        assert_eq!(px(&pm), px(&whole), "{need:?}");
+    }
+    for need in [(31.0, 24.0), (16.0, 12.0)] {
+        let pm = pixmap_for(&d, &key, Default::default(), need).unwrap();
+        let (w, h) = (f64::from(pm.width()), f64::from(pm.height()));
+        assert!(w >= need.0 && h >= need.1 && w < 64.0 && w < 2.0 * need.0 + 1.0, "{need:?}: {w} x {h}");
+    }
+}
+
+/// A picture drawn at a quarter of its size shows its box average, not a few of its pixels:
+/// stripes one column in four are a flat 1/4 grey, within one level of a box filter of the
+/// decoded picture.
+#[test]
+fn a_picture_drawn_smaller_matches_its_box_average() {
+    let img = image::RgbImage::from_fn(512, 128, |x, _| if x % 4 == 3 { image::Rgb([255, 255, 255]) } else { image::Rgb([0, 0, 0]) });
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(img), image::ImageFormat::Png).unwrap();
+    let mut d = Document::new();
+    let media = add_named(&mut d, "box-average.png".into(), png.clone());
+    let full = decode_pixmap(&png).unwrap();
+    let rect = wordcraft_geom::Rect::new(0.0, 0.0, 128.0, 32.0);
+    let item = Draw::Image { rect, media, crop: [0.0; 4], alpha: 1.0, alt: String::new(), fx: Default::default(), decorative: false, link: None };
+    let r = render_items(&d, &[item], rect, 1.0, &RenderOptions::default());
+    for y in 1..31u32 {
+        for x in 1..127u32 {
+            let mut sum = 0u32;
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    sum += u32::from(full.data()[((y * 4 + dy) * 512 + x * 4 + dx) as usize].r);
+                }
+            }
+            let want = sum as f64 / 16.0;
+            let got = f64::from(r.pixel(x, y)[0]);
+            assert!((got - want).abs() <= 1.0, "({x}, {y}): {got} against {want}");
+        }
+    }
+}
+
+/// The one-pass premultiply gives the pixels of widening to RGBA8, applying brightness and
+/// contrast and premultiplying, for every 8-bit layout a decoder gives (sizes with odd tails).
+#[test]
+fn one_pass_premultiply_matches_rgba_then_premultiply() {
+    use image::DynamicImage as D;
+    let v = |x: u32, y: u32, c: u32| ((x * 37 + y * 101 + c * 59) % 256) as u8;
+    let (w, h) = (17, 3);
+    let images = [
+        D::ImageRgb8(image::RgbImage::from_fn(w, h, |x, y| image::Rgb([v(x, y, 0), v(x, y, 1), v(x, y, 2)]))),
+        D::ImageRgba8(image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([v(x, y, 0), v(x, y, 1), v(x, y, 2), v(x, y, 3)]))),
+        D::ImageLumaA8(image::GrayAlphaImage::from_fn(w, h, |x, y| image::LumaA([v(x, y, 0), v(x, y, 3)]))),
+        D::ImageLuma8(image::GrayImage::from_fn(w, h, |x, y| image::Luma([v(x, y, 0)]))),
+        D::ImageRgba16(image::ImageBuffer::from_fn(w, h, |x, y| image::Rgba([u16::from(v(x, y, 0)) * 257, 9, 65535, u16::from(v(x, y, 3)) * 257]))),
+    ];
+    let px = |p: &vello_cpu::Pixmap| p.data().iter().map(|q| [q.r, q.g, q.b, q.a]).collect::<Vec<_>>();
+    for fx in [wordcraft_doc::picfx::PicFx::default(), wordcraft_doc::picfx::PicFx::new(40_000, -40_000, 0)] {
+        for img in &images {
+            let mut rgba = img.to_rgba8();
+            fx.apply_rgba(&mut rgba);
+            let want = premul_pixmap(w, h, rgba.as_raw()).unwrap();
+            assert_eq!(px(&premul_image(img.clone(), fx).unwrap()), px(&want), "{:?}", img.color());
+        }
+    }
 }
