@@ -1,0 +1,1 @@
+- 2026-12-12 · A text-wrapping break that clears floats (`w:br w:clear="all|left|right"`) starts the next line below the floating tables and shapes on that side, as in Word, instead of beside them. Readiness estimates unchanged.

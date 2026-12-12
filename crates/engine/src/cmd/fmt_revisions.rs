@@ -396,7 +396,7 @@ fn words(s: &str) -> String {
 pub fn resolve_char(c: &mut CharProps, accept: bool) {
     let Some(ch) = c.fmt_change.take() else { return };
     if !accept {
-        *c = CharProps { link: c.link.take(), ins: c.ins, del: c.del, ..ch.old.formatting() };
+        *c = CharProps { link: c.link.take(), ins: c.ins, del: c.del, break_clear: c.break_clear, ..ch.old.formatting() };
     }
 }
 
@@ -590,4 +590,18 @@ pub fn cell_diff(c: &CellProps) -> Vec<Value> {
             )
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wordcraft_doc::props::BreakClear;
+
+    #[test]
+    fn rejecting_a_formatting_change_keeps_a_breaks_clear() {
+        let old = CharProps { bold: Some(false), ..Default::default() };
+        let mut c = CharProps { bold: Some(true), break_clear: Some(BreakClear::Left), fmt_change: PropChange::boxed(0, old), ..Default::default() };
+        resolve_char(&mut c, false);
+        assert_eq!((c.bold, c.break_clear, c.fmt_change.is_none()), (Some(false), Some(BreakClear::Left), true));
+    }
 }

@@ -4,7 +4,7 @@
 
 use serde_json::json;
 use std::sync::Arc;
-use wordcraft_doc::props::{BorderStyle, VertAlign};
+use wordcraft_doc::props::{BorderStyle, BreakClear, CharProps, VertAlign};
 use wordcraft_doc::{Pos, StoryRef};
 
 use crate::Session;
@@ -1530,6 +1530,23 @@ fn shift_enter_stays_inside_the_list_item() {
     run(&mut s, "text.lineBreak", json!({}));
     typ(&mut s, "cont\ntwo");
     assert_eq!(paras(&s), vec![para("Line one\ncont", Some(0)), para("two", Some(0))]);
+}
+
+/// A break's float clearing (`w:clear`) stays with that break: text typed after it, and the next
+/// Shift+Enter, don't take it, or their line would jump below a float.
+#[test]
+fn typing_after_a_clearing_break_does_not_copy_its_clear() {
+    let mut s = typed("One");
+    let path = Pos::body(0, 0).path;
+    let p = s.doc.para_mut(StoryRef::Body, &path).unwrap();
+    p.insert_text(p.len(), "\n", &CharProps { break_clear: Some(BreakClear::All), ..Default::default() }).unwrap();
+    s.sel = crate::Selection::caret(Pos::body(0, 4));
+    run(&mut s, "text.insert", json!({ "text": "x" }));
+    run(&mut s, "text.lineBreak", json!({}));
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.plain_text(), "One\nx\n");
+    let clears: Vec<_> = (0..p.len()).map(|i| p.props_of_char(i).break_clear).collect();
+    assert_eq!(clears, [None, None, None, Some(BreakClear::All), None, None]);
 }
 
 /// Body paragraph texts, lower-cased (AutoCorrect may capitalise a sentence start).
