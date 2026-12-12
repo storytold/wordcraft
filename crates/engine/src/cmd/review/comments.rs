@@ -3,6 +3,9 @@ use super::{
     now_iso, p, para_block, pos_json, sel_result,
 };
 
+/// The most lines (paragraphs) a comment can hold.
+const MAX_COMMENT_LINES: usize = 10_000;
+
 /// Pasted text with the vertical tab a copy writes for a manual line break turned into `\n`: a
 /// comment keeps lines, and a .docx cannot hold the vertical tab (#3383).
 fn line_feeds(text: &str) -> String {
@@ -108,7 +111,10 @@ pub(super) fn edit_comment(s: &mut Session, v: &Value) -> CmdResult {
     let id = p::u64(v, "id").and_then(|x| u32::try_from(x).ok()).ok_or_else(|| CmdError::Params("`id` required".into()))?;
     let text = line_feeds(p::req_str(v, "text")?);
     let part = s.doc.comments.get(&id).map(|c| c.part).ok_or_else(|| CmdError::Params("no such comment".into()))?;
-    let blocks = text.split('\n').take(10_000).map(|l| para_block(Paragraph::with_text(l.trim_end_matches('\r'), Default::default()))).collect();
+    if text.split('\n').count() > MAX_COMMENT_LINES {
+        return Err(CmdError::Params(format!("a comment holds at most {MAX_COMMENT_LINES} lines")));
+    }
+    let blocks = text.split('\n').map(|l| para_block(Paragraph::with_text(l.trim_end_matches('\r'), Default::default()))).collect();
     s.doc.set_story(StoryRef::Part(part), blocks)?;
     Ok(json!({"id": id}))
 }

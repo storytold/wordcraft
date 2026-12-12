@@ -91,6 +91,15 @@ fn a_comment_keeps_a_pasted_line_break_through_a_docx_save() {
 }
 
 #[test]
+fn a_comment_edit_over_the_line_limit_is_refused_not_cut() {
+    let (mut s, _) = copied();
+    let id = run(&mut s, "review.newComment", json!({"text": "keep"}))["id"].as_u64().unwrap() as u32;
+    let long = "x\u{B}".repeat(10_000) + "tail";
+    assert!(s.run("review.editComment", &json!({"id": id, "text": long})).is_err(), "the lines past the limit would be dropped");
+    assert_eq!(saved_comment_lines(&s, id), ["keep"]);
+}
+
+#[test]
 fn the_web_apps_line_feed_copy_is_still_the_sessions_own() {
     let (mut s, text) = copied();
     let web = text.replace('\u{B}', "\n");
