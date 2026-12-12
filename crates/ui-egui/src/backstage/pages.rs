@@ -44,6 +44,7 @@ pub(super) fn recovery(ui: &mut Ui, app: &mut WordApp) {
             }
         });
     }
+    let retained = app.session.recovery_retained_backup_count();
     let _ = Row::new().gap(Gap::Tight).show(ui, |ui, _| {
         if clicked(&Button::new(label("Continue without restoring")).id_salt("recover-continue").show(ui)) {
             let _ = app.run("ui.backstage", json!({"value": false}));
@@ -51,6 +52,16 @@ pub(super) fn recovery(ui: &mut Ui, app: &mut WordApp) {
         }
         if clicked(&Button::new(label("Refresh")).id_salt("recover-refresh").enabled(!busy && app.session.recovery_ready()).show(ui)) {
             let _ = app.run("file.recover", json!({"refresh": true}));
+        }
+        if retained > 0
+            && clicked(
+                &Button::new(format!("{} ({retained})", tl!("Reclaim temporary save backups")))
+                    .id_salt("recover-reclaim-backups")
+                    .enabled(!busy && app.session.recovery_ready())
+                    .show(ui),
+            )
+        {
+            let _ = app.run("file.recover", json!({"reclaimBackups": true}));
         }
     });
 }

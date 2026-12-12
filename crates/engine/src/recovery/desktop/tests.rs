@@ -674,3 +674,749 @@ fn removing_a_record_folder_waits_for_files_still_being_deleted() {
     assert_eq!(denied.map_err(|e| e.kind()), Err(io::ErrorKind::PermissionDenied));
     assert_eq!(calls, 1);
 }
+
+#[test]
+fn interrupted_in_place_save_backup_is_discovered_restored_and_discarded() {
+    let profile = Temp::new();
+    let files = Temp::new();
+    let dest = files.0.join("contract.docx");
+    let orig_bytes = crate::io::save_bytes("contract.docx", &Document::from_text("Intact before interrupted overwrite.")).unwrap();
+    // Simulate a crash mid-overwrite: destination is half-written/corrupted, while the
+    // pre-save backup and its durable manifest remain under `<recovery_root>/in-place/<id>/`.
+    fs::write(&dest, b"CORRUPT_HALF_WRITTEN").unwrap();
+    let id = new_id().unwrap();
+    let ip_dir = in_place_dir(&profile.0).join(&id);
+    private_dir(&ip_dir).unwrap();
+    fs::write(ip_dir.join("backup.bin"), &orig_bytes).unwrap();
+    let manifest = InPlaceBackupManifest {
+        version: 1,
+        id: id.clone(),
+        destination: dest.clone(),
+        name: "contract.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: None,
+        expires_at_unix_secs: None,
+        routine_retention: false,
+        backup_fingerprint: None,
+    };
+    fs::write(ip_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    let mut s = session(&profile.0);
+    let docs = s.recovery_documents();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].id, id);
+    assert_eq!(docs[0].name, "contract.docx");
+
+    s.run("file.recover", &json!({"restore": id})).unwrap();
+    settle(&mut s);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Intact before interrupted overwrite.");
+    assert!(s.recovery_documents().is_empty(), "restored document holds its backup slot");
+
+    // Discard via closing / Don't Save removes the in-place backup folder cleanly.
+    s.discard_recovery_copy();
+    s.finish_recovery();
+    assert!(!ip_dir.exists());
+
+    // Re-create a separate interrupted backup with staged.bin too, and verify explicit discard removes both.
+    let id2 = new_id().unwrap();
+    let ip_dir2 = in_place_dir(&profile.0).join(&id2);
+    private_dir(&ip_dir2).unwrap();
+    fs::write(ip_dir2.join("backup.bin"), &orig_bytes).unwrap();
+    fs::write(ip_dir2.join("staged.bin"), b"staged replacement").unwrap();
+    let manifest2 = InPlaceBackupManifest {
+        version: 1,
+        id: id2.clone(),
+        destination: dest.clone(),
+        name: "contract.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: None,
+        expires_at_unix_secs: None,
+        routine_retention: false,
+        backup_fingerprint: None,
+    };
+    fs::write(ip_dir2.join("manifest.json"), serde_json::to_vec(&manifest2).unwrap()).unwrap();
+
+    // Also create an orphaned post-save dir (manifest.json already removed, leftover backup.bin + staged.bin).
+    let orphan_id = new_id().unwrap();
+    let orphan_dir = in_place_dir(&profile.0).join(&orphan_id);
+    private_dir(&orphan_dir).unwrap();
+    fs::write(orphan_dir.join("backup.bin"), b"stale backup").unwrap();
+    fs::write(orphan_dir.join("staged.bin"), b"stale staged").unwrap();
+
+    let mut s2 = session(&profile.0);
+    assert!(!orphan_dir.exists(), "orphaned backup without manifest.json must be swept on scan");
+    assert_eq!(s2.recovery_documents().len(), 1);
+    s2.run("file.recover", &json!({"discard": id2})).unwrap();
+    settle(&mut s2);
+    assert!(s2.recovery_documents().is_empty());
+    assert!(!ip_dir2.exists());
+    let _ = dest;
+}
+
+#[test]
+fn in_place_backup_survives_failed_snapshot_save_and_prunes_on_commit() {
+    let profile = Temp::new();
+    let files = Temp::new();
+    let dest = files.0.join("report.docx");
+    let orig_bytes = crate::io::save_bytes("report.docx", &Document::from_text("Original before failure.")).unwrap();
+
+    let id = new_id().unwrap();
+    let ip_dir = in_place_dir(&profile.0).join(&id);
+    private_dir(&ip_dir).unwrap();
+    fs::write(ip_dir.join("backup.bin"), &orig_bytes).unwrap();
+    let manifest = InPlaceBackupManifest {
+        version: 1,
+        id: id.clone(),
+        destination: dest.clone(),
+        name: "report.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: None,
+        expires_at_unix_secs: None,
+        routine_retention: false,
+        backup_fingerprint: None,
+    };
+    fs::write(ip_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    // Exhaust disk budget via another record so Store::save fails before committing.
+    let blocker_id = new_id().unwrap();
+    let blocker_dir = profile.0.join(&blocker_id);
+    private_dir(&blocker_dir).unwrap();
+    let blocker_file = blocker_dir.join("snapshot-00000000000000000001.json");
+    let f = File::create(&blocker_file).unwrap();
+    f.set_len(DISK_BUDGET).unwrap();
+    drop(f);
+
+    let mut store = Store::new(profile.0.clone()).unwrap();
+    let _ = store.scan();
+    let loaded = load_retrying(&mut store, &id);
+    assert_eq!(loaded.document.plain_text(StoryRef::Body), "Original before failure.");
+    assert!(store.locks.contains_key(&(LockKind::InPlace, id.clone())));
+    assert!(!store.locks.contains_key(&(LockKind::Snapshot, id.clone())));
+
+    // Failed snapshot save must clean only the empty snapshot dir and preserve backup.bin + in-place lock.
+    let err = store.save(snapshot(&id, "Edited after restore")).unwrap_err();
+    assert!(!err.message.is_empty());
+    assert!(ip_dir.join("backup.bin").exists());
+    assert!(ip_dir.join("manifest.json").exists());
+    assert!(store.locks.contains_key(&(LockKind::InPlace, id.clone())));
+
+    // Once disk budget is available, committing the replacement snapshot prunes the in-place backup and retires its lock.
+    fs::remove_dir_all(&blocker_dir).unwrap();
+    store.save(snapshot(&id, "Edited after restore")).unwrap();
+    assert!(!ip_dir.exists());
+    assert!(!store.locks.contains_key(&(LockKind::InPlace, id.clone())));
+    assert!(store.locks.contains_key(&(LockKind::Snapshot, id)));
+}
+
+#[test]
+fn in_place_discovery_accepts_up_to_300_mib_and_rejects_above() {
+    let profile = Temp::new();
+    let id_ok = new_id().unwrap();
+    let dir_ok = in_place_dir(&profile.0).join(&id_ok);
+    private_dir(&dir_ok).unwrap();
+    let f_ok = File::create(dir_ok.join("backup.bin")).unwrap();
+    f_ok.set_len(260 << 20).unwrap();
+    drop(f_ok);
+    let m_ok = InPlaceBackupManifest {
+        version: 1,
+        id: id_ok.clone(),
+        destination: profile.0.join("big.docx"),
+        name: "big.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: None,
+        expires_at_unix_secs: None,
+        routine_retention: false,
+        backup_fingerprint: None,
+    };
+    fs::write(dir_ok.join("manifest.json"), serde_json::to_vec(&m_ok).unwrap()).unwrap();
+
+    let mut store = Store::new(profile.0.clone()).unwrap();
+    store.scan().unwrap();
+    assert_eq!(store.inventory().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec![id_ok.as_str()]);
+
+    let id_over = new_id().unwrap();
+    let dir_over = in_place_dir(&profile.0).join(&id_over);
+    private_dir(&dir_over).unwrap();
+    let f_over = File::create(dir_over.join("backup.bin")).unwrap();
+    f_over.set_len(MAX_IN_PLACE_BACKUP_BYTES + 1).unwrap();
+    drop(f_over);
+    let m_over = InPlaceBackupManifest {
+        version: 1,
+        id: id_over,
+        destination: profile.0.join("too-big.docx"),
+        name: "too-big.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: None,
+        expires_at_unix_secs: None,
+        routine_retention: false,
+        backup_fingerprint: None,
+    };
+    fs::write(dir_over.join("manifest.json"), serde_json::to_vec(&m_over).unwrap()).unwrap();
+
+    let mut store2 = Store::new(profile.0.clone()).unwrap();
+    assert!(store2.scan().is_err());
+    assert_eq!(store2.inventory().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec![id_ok.as_str()]);
+}
+
+#[test]
+fn committing_snapshot_retires_in_place_backup_while_keeping_staged_separately_recoverable() {
+    let profile = Temp::new();
+    let files = Temp::new();
+    let dest = files.0.join("contract.docx");
+    let orig_bytes = crate::io::save_bytes("contract.docx", &Document::from_text("Previous version from backup.")).unwrap();
+    let staged_bytes = crate::io::save_bytes("contract.docx", &Document::from_text("New version from staged.")).unwrap();
+
+    let id = new_id().unwrap();
+    let ip_dir = in_place_dir(&profile.0).join(&id);
+    private_dir(&ip_dir).unwrap();
+    fs::write(ip_dir.join("backup.bin"), &orig_bytes).unwrap();
+    fs::write(ip_dir.join("staged.bin"), &staged_bytes).unwrap();
+    let manifest = InPlaceBackupManifest {
+        version: 1,
+        id: id.clone(),
+        destination: dest.clone(),
+        name: "contract.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: None,
+        expires_at_unix_secs: None,
+        routine_retention: false,
+        backup_fingerprint: None,
+    };
+    fs::write(ip_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    let mut store = Store::new(profile.0.clone()).unwrap();
+    store.scan().unwrap();
+    let loaded = load_retrying(&mut store, &id);
+    assert_eq!(loaded.document.plain_text(StoryRef::Body), "Previous version from backup.");
+
+    // Committing a recovery snapshot supersedes `backup.bin`, but must keep `staged.bin` separately recoverable.
+    store.save(snapshot(&id, "Edited recovered version")).unwrap();
+    assert!(!ip_dir.exists(), "superseded backup.bin dir should be retired");
+
+    let inv = store.inventory();
+    assert_eq!(inv.len(), 2, "both the committed snapshot and the promoted staged copy should be listed");
+    let staged_id = inv.iter().map(|info| info.id.clone()).find(|entry_id| entry_id != &id).expect("staged entry must exist");
+
+    // Re-scanning from disk sees both entries and loads the staged version under its own ID.
+    drop(store);
+    let mut store2 = Store::new(profile.0.clone()).unwrap();
+    store2.scan().unwrap();
+    let staged_loaded = load_retrying(&mut store2, &staged_id);
+    assert_eq!(staged_loaded.document.plain_text(StoryRef::Body), "New version from staged.");
+
+    // Discarding the snapshot record leaves the separately promoted staged entry intact until explicitly discarded.
+    store2.discard(&id).unwrap();
+    assert_eq!(store2.inventory().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec![staged_id.as_str()]);
+    store2.discard(&staged_id).unwrap();
+    assert!(store2.inventory().is_empty());
+    let _ = dest;
+}
+
+#[test]
+fn scan_in_place_ignores_would_block_and_reports_non_contention_lock_errors() {
+    let profile = Temp::new();
+    let id = new_id().unwrap();
+    let ip_base = in_place_dir(&profile.0);
+    let ip_dir = ip_base.join(&id);
+    private_dir(&ip_dir).unwrap();
+    let orig_bytes = crate::io::save_bytes("note.docx", &Document::from_text("Recovered note.")).unwrap();
+    fs::write(ip_dir.join("backup.bin"), &orig_bytes).unwrap();
+    let manifest = InPlaceBackupManifest {
+        version: 1,
+        id: id.clone(),
+        destination: profile.0.join("note.docx"),
+        name: "note.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: None,
+        expires_at_unix_secs: None,
+        routine_retention: false,
+        backup_fingerprint: None,
+    };
+    fs::write(ip_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    // Contention (`WouldBlock`) on owner.lock skips the live entry without failing the scan.
+    let owner_lock_path = ip_dir.join("owner.lock");
+    let owner_guard = private_file(&owner_lock_path, false).unwrap();
+    owner_guard.lock().unwrap();
+    let mut store_blocked = Store::new(profile.0.clone()).unwrap();
+    store_blocked.scan().unwrap();
+    assert!(store_blocked.inventory().is_empty());
+    drop(owner_guard);
+
+    // Non-WouldBlock error on owner.lock (e.g. a directory blocking the lock path) is reported.
+    fs::remove_file(&owner_lock_path).unwrap();
+    fs::create_dir(&owner_lock_path).unwrap();
+    let mut store_owner_err = Store::new(profile.0.clone()).unwrap();
+    assert!(store_owner_err.scan().is_err());
+    fs::remove_dir(&owner_lock_path).unwrap();
+
+    // Contention (`WouldBlock`) on in-place.lock skips without failing the scan.
+    let reg_lock = lock_in_place_registration(&ip_base).unwrap();
+    let mut store_reg_blocked = Store::new(profile.0.clone()).unwrap();
+    store_reg_blocked.scan().unwrap();
+    assert!(store_reg_blocked.inventory().is_empty());
+    drop(reg_lock);
+
+    // Non-WouldBlock error on in-place.lock (a directory at the lock path) is reported.
+    let reg_lock_path = ip_base.with_file_name("in-place.lock");
+    fs::remove_file(&reg_lock_path).unwrap();
+    fs::create_dir(&reg_lock_path).unwrap();
+    let mut store_reg_err = Store::new(profile.0.clone()).unwrap();
+    assert!(store_reg_err.scan().is_err());
+}
+
+#[test]
+fn retained_move_aside_backup_expires_on_scan_and_is_reclaimable_via_file_recover() {
+    let profile = Temp::new();
+    let files = Temp::new();
+    let dest = files.0.join("contract.docx");
+    let orig_bytes = crate::io::save_bytes("contract.docx", &Document::from_text("Retained original.")).unwrap();
+
+    // 1. Active routine retained backup: does not pollute recovery_documents(), counts as retained, and is reclaimable.
+    let active_dir = files.0.join(".wordcraft-save-backup-dir-100-1.tmp");
+    private_dir(&active_dir).unwrap();
+    let active_orig = active_dir.join("backup.orig");
+    fs::write(&active_orig, &orig_bytes).unwrap();
+    let active_id = new_id().unwrap();
+    let active_ip_dir = in_place_dir(&profile.0).join(&active_id);
+    private_dir(&active_ip_dir).unwrap();
+    let active_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: active_id,
+        destination: dest.clone(),
+        name: "contract.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(active_orig),
+        expires_at_unix_secs: Some(unix_secs_now().saturating_add(3600)),
+        routine_retention: true,
+        backup_fingerprint: None,
+    };
+    fs::write(active_ip_dir.join("manifest.json"), serde_json::to_vec(&active_manifest).unwrap()).unwrap();
+
+    // 2. Expired retained backup: swept automatically during initial scan().
+    let expired_dir = files.0.join(".wordcraft-save-backup-dir-100-2.tmp");
+    private_dir(&expired_dir).unwrap();
+    let expired_orig = expired_dir.join("backup.orig");
+    fs::write(&expired_orig, &orig_bytes).unwrap();
+    let expired_id = new_id().unwrap();
+    let expired_ip_dir = in_place_dir(&profile.0).join(&expired_id);
+    private_dir(&expired_ip_dir).unwrap();
+    let expired_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: expired_id,
+        destination: dest.clone(),
+        name: "contract.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(expired_orig),
+        expires_at_unix_secs: Some(1),
+        routine_retention: true,
+        backup_fingerprint: None,
+    };
+    fs::write(expired_ip_dir.join("manifest.json"), serde_json::to_vec(&expired_manifest).unwrap()).unwrap();
+
+    // 3. Stale registration whose external backup was already pruned: swept automatically on scan().
+    let stale_id = new_id().unwrap();
+    let stale_ip_dir = in_place_dir(&profile.0).join(&stale_id);
+    private_dir(&stale_ip_dir).unwrap();
+    let stale_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: stale_id,
+        destination: dest.clone(),
+        name: "contract.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(files.0.join(".wordcraft-save-backup-dir-100-3.tmp").join("backup.orig")),
+        expires_at_unix_secs: Some(unix_secs_now().saturating_add(3600)),
+        routine_retention: true,
+        backup_fingerprint: None,
+    };
+    fs::write(stale_ip_dir.join("manifest.json"), serde_json::to_vec(&stale_manifest).unwrap()).unwrap();
+
+    let mut s = session(&profile.0);
+    assert!(!expired_dir.exists(), "expired backup dir must be removed on scan");
+    assert!(!expired_ip_dir.exists(), "expired recovery registration must be removed on scan");
+    assert!(!stale_ip_dir.exists(), "stale registration must be removed on scan");
+    assert!(s.recovery_documents().is_empty(), "routine retained backup must not trigger crash recovery list");
+    assert_eq!(s.recovery_retained_backup_count(), 1);
+
+    let status = s.run("file.recover", &json!({})).unwrap();
+    assert_eq!(status["retainedBackupCount"], 1);
+
+    s.run("file.recover", &json!({"reclaimBackups": true})).unwrap();
+    settle(&mut s);
+    assert_eq!(s.recovery_retained_backup_count(), 0);
+    assert!(!active_dir.exists(), "reclaiming backups must remove retained backup folder");
+    assert!(!active_ip_dir.exists(), "reclaiming backups must remove recovery registration");
+
+    // 4. Non-routine retained backup (e.g. concurrent modification): listed in recovery_documents() and discardable.
+    let conflict_dir = files.0.join(".wordcraft-save-backup-dir-100-4.tmp");
+    private_dir(&conflict_dir).unwrap();
+    let conflict_orig = conflict_dir.join("backup.orig");
+    fs::write(&conflict_orig, &orig_bytes).unwrap();
+    let conflict_id = new_id().unwrap();
+    let conflict_ip_dir = in_place_dir(&profile.0).join(&conflict_id);
+    private_dir(&conflict_ip_dir).unwrap();
+    let conflict_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: conflict_id.clone(),
+        destination: dest,
+        name: "contract.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(conflict_orig),
+        expires_at_unix_secs: Some(unix_secs_now().saturating_add(3600)),
+        routine_retention: false,
+        backup_fingerprint: None,
+    };
+    fs::write(conflict_ip_dir.join("manifest.json"), serde_json::to_vec(&conflict_manifest).unwrap()).unwrap();
+
+    let mut s2 = session(&profile.0);
+    assert_eq!(s2.recovery_retained_backup_count(), 0);
+    assert_eq!(s2.recovery_documents().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec![conflict_id.as_str()]);
+    s2.run("file.recover", &json!({"discard": conflict_id})).unwrap();
+    settle(&mut s2);
+    assert!(s2.recovery_documents().is_empty());
+    assert!(!conflict_dir.exists(), "discarding a conflicted retained backup must remove its folder");
+    assert!(!conflict_ip_dir.exists(), "discarding must remove recovery registration");
+}
+
+#[test]
+fn reclaim_discovers_new_registrations_and_exposes_changed_retained_backups() {
+    let profile = Temp::new();
+    let files = Temp::new();
+    let dest = files.0.join("notes.docx");
+    let orig_bytes = crate::io::save_bytes("notes.docx", &Document::from_text("Original notes.")).unwrap();
+
+    // Start the session before any retained backup exists on disk.
+    let mut s = session(&profile.0);
+    assert_eq!(s.recovery_retained_backup_count(), 0);
+    assert!(s.recovery_documents().is_empty());
+
+    // 1. Register an unchanged routine-retention external backup after startup without calling refresh.
+    let unchanged_dir = files.0.join(".wordcraft-save-backup-dir-200-1.tmp");
+    private_dir(&unchanged_dir).unwrap();
+    let unchanged_orig = unchanged_dir.join("backup.orig");
+    fs::write(&unchanged_orig, &orig_bytes).unwrap();
+    let unchanged_fp = crate::io::backup_file_fingerprint(&unchanged_orig).unwrap();
+    let unchanged_id = new_id().unwrap();
+    let unchanged_ip_dir = in_place_dir(&profile.0).join(&unchanged_id);
+    private_dir(&unchanged_ip_dir).unwrap();
+    let unchanged_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: unchanged_id,
+        destination: dest.clone(),
+        name: "notes.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(unchanged_orig),
+        expires_at_unix_secs: Some(unix_secs_now().saturating_add(3600)),
+        routine_retention: true,
+        backup_fingerprint: Some(unchanged_fp),
+    };
+    fs::write(unchanged_ip_dir.join("manifest.json"), serde_json::to_vec(&unchanged_manifest).unwrap()).unwrap();
+
+    // 2. Register a routine-retention external backup that was modified after verification.
+    let changed_dir = files.0.join(".wordcraft-save-backup-dir-200-2.tmp");
+    private_dir(&changed_dir).unwrap();
+    let changed_orig = changed_dir.join("backup.orig");
+    fs::write(&changed_orig, &orig_bytes).unwrap();
+    let before_fp = crate::io::backup_file_fingerprint(&changed_orig).unwrap();
+    let late_bytes = crate::io::save_bytes("notes.docx", &Document::from_text("Late external write.")).unwrap();
+    fs::write(&changed_orig, &late_bytes).unwrap();
+    let changed_id = new_id().unwrap();
+    let changed_ip_dir = in_place_dir(&profile.0).join(&changed_id);
+    private_dir(&changed_ip_dir).unwrap();
+    let changed_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: changed_id.clone(),
+        destination: dest,
+        name: "notes.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(changed_orig.clone()),
+        expires_at_unix_secs: Some(1),
+        routine_retention: true,
+        backup_fingerprint: Some(before_fp),
+    };
+    fs::write(changed_ip_dir.join("manifest.json"), serde_json::to_vec(&changed_manifest).unwrap()).unwrap();
+
+    // Calling reclaimBackups directly (without a separate refresh) must discover and reclaim the unchanged
+    // backup while exposing the changed backup as a recovery copy.
+    s.run("file.recover", &json!({"reclaimBackups": true})).unwrap();
+    settle(&mut s);
+    assert!(!unchanged_dir.exists(), "unchanged retained backup must be reclaimed");
+    assert!(!unchanged_ip_dir.exists(), "unchanged registration must be removed");
+    assert!(changed_orig.exists(), "changed retained backup must not be deleted");
+    assert_eq!(s.recovery_retained_backup_count(), 0);
+    assert_eq!(s.recovery_documents().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec![changed_id.as_str()]);
+}
+
+#[test]
+fn refresh_preserves_pending_flag_when_worker_is_busy() {
+    let profile = Temp::new();
+    let mut r = Recovery::start(profile.0.clone(), Arc::new(|| {})).unwrap();
+    let initial = r.receive(true).unwrap();
+    r.apply(initial);
+    assert!(r.documents.is_empty());
+
+    // Start a scan so the worker is busy when `request_refresh` and `refresh` run.
+    r.refresh().unwrap();
+    assert!(r.busy);
+    r.request_refresh();
+    assert!(r.refresh_pending);
+    assert!(r.refresh().is_err(), "refresh while worker is busy must fail");
+    assert!(r.refresh_pending, "failed refresh while busy must preserve refresh_pending");
+
+    let inflight = r.receive(true).unwrap();
+    r.apply(inflight);
+    assert!(r.documents.is_empty());
+
+    // Register a new recovery copy now; the preserved `refresh_pending` flag must trigger a scan on tick.
+    let id = new_id().unwrap();
+    let ip_dir = in_place_dir(&profile.0).join(&id);
+    private_dir(&ip_dir).unwrap();
+    let orig_bytes = crate::io::save_bytes("deferred.docx", &Document::from_text("Deferred discovery.")).unwrap();
+    fs::write(ip_dir.join("backup.bin"), &orig_bytes).unwrap();
+    let manifest = InPlaceBackupManifest {
+        version: 1,
+        id: id.clone(),
+        destination: profile.0.join("deferred.docx"),
+        name: "deferred.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: None,
+        expires_at_unix_secs: None,
+        routine_retention: false,
+        backup_fingerprint: None,
+    };
+    fs::write(ip_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    r.tick(std::iter::empty(), Instant::now()).unwrap();
+    assert!(!r.refresh_pending);
+    let refreshed = r.receive(true).unwrap();
+    r.apply(refreshed);
+    assert_eq!(r.documents.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec![id.as_str()]);
+}
+
+#[test]
+fn reclaim_reclaims_healthy_targets_during_partial_scan_and_stops_on_fatal_scan_error() {
+    let profile = Temp::new();
+    let files = Temp::new();
+    let dest = files.0.join("notes.docx");
+    let orig_bytes = crate::io::save_bytes("notes.docx", &Document::from_text("Healthy backup.")).unwrap();
+
+    let healthy_dir = files.0.join(".wordcraft-save-backup-dir-300-1.tmp");
+    private_dir(&healthy_dir).unwrap();
+    let healthy_orig = healthy_dir.join("backup.orig");
+    fs::write(&healthy_orig, &orig_bytes).unwrap();
+    let healthy_fp = crate::io::backup_file_fingerprint(&healthy_orig).unwrap();
+    let healthy_id = new_id().unwrap();
+    let healthy_ip_dir = in_place_dir(&profile.0).join(&healthy_id);
+    private_dir(&healthy_ip_dir).unwrap();
+    let healthy_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: healthy_id,
+        destination: dest,
+        name: "notes.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(healthy_orig.clone()),
+        expires_at_unix_secs: Some(unix_secs_now().saturating_add(3600)),
+        routine_retention: true,
+        backup_fingerprint: Some(healthy_fp),
+    };
+    fs::write(healthy_ip_dir.join("manifest.json"), serde_json::to_vec(&healthy_manifest).unwrap()).unwrap();
+
+    // Add an unrelated corrupt snapshot record that triggers a partial-read warning during scan.
+    let corrupt_id = new_id().unwrap();
+    let corrupt_dir = profile.0.join(&corrupt_id);
+    private_dir(&corrupt_dir).unwrap();
+    fs::write(corrupt_dir.join("snapshot-00000000000000000001.json"), b"{corrupt json").unwrap();
+
+    let mut store = Store::new(profile.0.clone()).unwrap();
+    let err = store.reclaim_retained_backups().unwrap_err();
+    assert!(err.contains("could not be read"), "expected partial-read warning, got: {err}");
+    assert!(!healthy_dir.exists(), "healthy retained backup must still be reclaimed during partial scan");
+    assert!(!healthy_ip_dir.exists(), "healthy retained registration must be removed during partial scan");
+    assert_eq!(store.retained_backup_count(), 0);
+
+    // Fatal scan error must never proceed to reclaim entries already cached in `store.in_place_entries`.
+    let fatal_profile = Temp::new();
+    let fatal_dir = files.0.join(".wordcraft-save-backup-dir-300-2.tmp");
+    private_dir(&fatal_dir).unwrap();
+    let fatal_orig = fatal_dir.join("backup.orig");
+    fs::write(&fatal_orig, &orig_bytes).unwrap();
+    let fatal_fp = crate::io::backup_file_fingerprint(&fatal_orig).unwrap();
+    let fatal_id = new_id().unwrap();
+    let fatal_ip_dir = in_place_dir(&fatal_profile.0).join(&fatal_id);
+    private_dir(&fatal_ip_dir).unwrap();
+    let fatal_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: fatal_id,
+        destination: files.0.join("fatal.docx"),
+        name: "fatal.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(fatal_orig.clone()),
+        expires_at_unix_secs: Some(unix_secs_now().saturating_add(3600)),
+        routine_retention: true,
+        backup_fingerprint: Some(fatal_fp),
+    };
+    fs::write(fatal_ip_dir.join("manifest.json"), serde_json::to_vec(&fatal_manifest).unwrap()).unwrap();
+
+    let mut fatal_store = Store::new(fatal_profile.0.clone()).unwrap();
+    fatal_store.scan().unwrap();
+    assert_eq!(fatal_store.retained_backup_count(), 1);
+    let moved_ip_base = fatal_profile.0.join("in-place-moved");
+    fs::rename(in_place_dir(&fatal_profile.0), &moved_ip_base).unwrap();
+    fs::write(in_place_dir(&fatal_profile.0), b"not a directory").unwrap();
+
+    let fatal_err = fatal_store.reclaim_retained_backups().unwrap_err();
+    assert!(fatal_err.contains("not a directory"), "{fatal_err}");
+    assert!(fatal_orig.exists(), "fatal scan failure must not proceed to reclamation");
+    assert!(moved_ip_base.exists());
+}
+
+#[test]
+fn cleanup_preserves_backup_modified_between_scan_and_reclaim_or_expiry() {
+    let profile = Temp::new();
+    let files = Temp::new();
+    let dest = files.0.join("contract.docx");
+    let orig_bytes = crate::io::save_bytes("contract.docx", &Document::from_text("Before late write.")).unwrap();
+    let late_bytes = crate::io::save_bytes("contract.docx", &Document::from_text("After late write.")).unwrap();
+
+    // 1. Reclaim race: unchanged during scan(), modified before discard_in_place_dir_checked commits.
+    let reclaim_dir = files.0.join(".wordcraft-save-backup-dir-400-1.tmp");
+    private_dir(&reclaim_dir).unwrap();
+    let reclaim_orig = reclaim_dir.join("backup.orig");
+    fs::write(&reclaim_orig, &orig_bytes).unwrap();
+    fs::write(reclaim_dir.join("committed"), b"marker").unwrap();
+    let reclaim_fp = crate::io::backup_file_fingerprint(&reclaim_orig).unwrap();
+    let reclaim_id = new_id().unwrap();
+    let reclaim_ip_dir = in_place_dir(&profile.0).join(&reclaim_id);
+    private_dir(&reclaim_ip_dir).unwrap();
+    let reclaim_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: reclaim_id.clone(),
+        destination: dest.clone(),
+        name: "contract.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(reclaim_orig.clone()),
+        expires_at_unix_secs: Some(unix_secs_now().saturating_add(3600)),
+        routine_retention: true,
+        backup_fingerprint: Some(reclaim_fp.clone()),
+    };
+    fs::write(reclaim_ip_dir.join("manifest.json"), serde_json::to_vec(&reclaim_manifest).unwrap()).unwrap();
+
+    let mut store = Store::new(profile.0.clone()).unwrap();
+    store.scan().unwrap();
+    assert_eq!(store.retained_backup_count(), 1);
+    assert!(store.inventory().is_empty());
+
+    // Simulate an existing writer modifying backup.orig between scan and cleanup.
+    fs::write(&reclaim_orig, &late_bytes).unwrap();
+    store.discard_in_place_dir_checked(&reclaim_id, &reclaim_ip_dir, true, Some(&reclaim_fp)).unwrap();
+    assert!(reclaim_orig.exists(), "changed backup.orig must be preserved when modified before reclaim");
+    assert_eq!(fs::read(&reclaim_orig).unwrap(), late_bytes);
+    assert!(!reclaim_dir.join("committed").exists());
+    let updated_manifest = read_in_place_manifest(&reclaim_ip_dir.join("manifest.json"), &reclaim_id).unwrap();
+    assert!(!updated_manifest.routine_retention);
+    assert_eq!(updated_manifest.expires_at_unix_secs, None);
+    assert_eq!(store.retained_backup_count(), 0);
+    assert_eq!(store.inventory().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec![reclaim_id.as_str()]);
+
+    // 2. Expiry cleanup: locked file check in cleanup_external_backup preserves mismatched content and scan exposes it.
+    let expiry_dir = files.0.join(".wordcraft-save-backup-dir-400-2.tmp");
+    private_dir(&expiry_dir).unwrap();
+    let expiry_orig = expiry_dir.join("backup.orig");
+    fs::write(&expiry_orig, &orig_bytes).unwrap();
+    let expiry_fp = crate::io::backup_file_fingerprint(&expiry_orig).unwrap();
+    fs::write(&expiry_orig, &late_bytes).unwrap();
+    assert!(matches!(cleanup_external_backup(&expiry_orig, true, Some(&expiry_fp)).unwrap(), ExternalBackupCleanup::PreservedModified));
+    assert!(expiry_orig.exists(), "expired backup with mismatched fingerprint must be preserved");
+
+    let expiry_id = new_id().unwrap();
+    let expiry_ip_dir = in_place_dir(&profile.0).join(&expiry_id);
+    private_dir(&expiry_ip_dir).unwrap();
+    let expiry_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: expiry_id.clone(),
+        destination: dest,
+        name: "contract.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(expiry_orig.clone()),
+        expires_at_unix_secs: Some(1),
+        routine_retention: true,
+        backup_fingerprint: Some(expiry_fp),
+    };
+    fs::write(expiry_ip_dir.join("manifest.json"), serde_json::to_vec(&expiry_manifest).unwrap()).unwrap();
+    store.scan().unwrap();
+    assert!(expiry_orig.exists(), "expired modified backup must survive scan expiry cleanup");
+    let demoted_expiry = read_in_place_manifest(&expiry_ip_dir.join("manifest.json"), &expiry_id).unwrap();
+    assert!(!demoted_expiry.routine_retention);
+    assert_eq!(demoted_expiry.expires_at_unix_secs, None);
+    assert_eq!(store.inventory().iter().filter(|d| d.id == expiry_id).count(), 1);
+}
+
+#[test]
+fn manifest_persistence_is_atomic_and_propagates_errors() {
+    let profile = Temp::new();
+    let files = Temp::new();
+    let dest = files.0.join("report.docx");
+    let orig_bytes = crate::io::save_bytes("report.docx", &Document::from_text("Initial.")).unwrap();
+    let late_bytes = crate::io::save_bytes("report.docx", &Document::from_text("Changed externally.")).unwrap();
+
+    let ext_dir = files.0.join(".wordcraft-save-backup-dir-500-1.tmp");
+    private_dir(&ext_dir).unwrap();
+    let ext_orig = ext_dir.join("backup.orig");
+    fs::write(&ext_orig, &orig_bytes).unwrap();
+    let before_fp = crate::io::backup_file_fingerprint(&ext_orig).unwrap();
+
+    let id = new_id().unwrap();
+    let ip_dir = in_place_dir(&profile.0).join(&id);
+    private_dir(&ip_dir).unwrap();
+    let initial_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: id.clone(),
+        destination: dest,
+        name: "report.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(ext_orig.clone()),
+        expires_at_unix_secs: Some(unix_secs_now().saturating_add(3600)),
+        routine_retention: true,
+        backup_fingerprint: Some(before_fp.clone()),
+    };
+    write_in_place_manifest(&ip_dir, &initial_manifest).unwrap();
+
+    // Simulate a partial write / ENOSPC error before rename: previous manifest must stay intact and readable.
+    let mut updated_manifest = initial_manifest.clone();
+    updated_manifest.routine_retention = false;
+    updated_manifest.expires_at_unix_secs = None;
+    let err = write_in_place_manifest_with(&ip_dir, &updated_manifest, |file, encoded| {
+        file.write_all(&encoded[..encoded.len() / 2])?;
+        Err(io::Error::other("simulated ENOSPC"))
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("simulated ENOSPC"));
+    let remaining_tmps: Vec<_> =
+        fs::read_dir(&ip_dir).unwrap().map(|e| e.unwrap().file_name()).filter(|name| is_pending_in_place_manifest(name)).collect();
+    assert!(remaining_tmps.is_empty(), "failed manifest update must clean up its temp file");
+    let preserved = read_in_place_manifest(&ip_dir.join("manifest.json"), &id).unwrap();
+    assert!(preserved.routine_retention);
+    assert_eq!(preserved.backup_fingerprint.as_deref(), Some(before_fp.as_str()));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Make `ip_dir` read-only so persisting the manifest update fails when backup.orig changes.
+        fs::write(&ext_orig, &late_bytes).unwrap();
+        let orig_perms = fs::metadata(&ip_dir).unwrap().permissions();
+        fs::set_permissions(&ip_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let mut store = Store::new(profile.0.clone()).unwrap();
+        let scan_err = store.scan().unwrap_err();
+        assert!(scan_err.contains("could not be read"), "{scan_err}");
+        let reclaim_err = store.discard_in_place_dir_checked(&id, &ip_dir, true, Some(&before_fp)).unwrap_err();
+        assert!(!reclaim_err.is_empty());
+
+        fs::set_permissions(&ip_dir, orig_perms).unwrap();
+        // Because the failed update did not truncate `manifest.json`, the next scan recovers and exposes it.
+        store.scan().unwrap();
+        assert_eq!(store.retained_backup_count(), 0);
+        assert_eq!(store.inventory().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec![id.as_str()]);
+    }
+    let _ = late_bytes;
+}

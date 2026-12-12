@@ -58,10 +58,16 @@ craft-ssip = { workspace = true }
 # O_NONBLOCK, so a path swapped for a named pipe can't block `open` (#3666).
 libc = { workspace = true }
 
-# A plain fsync where a file system refuses the full flush (`sync_file`, safe_save.rs).
-# Already in Cargo.lock on Apple targets (craft-atomic), so this adds no new crate.
-[target.'cfg(target_vendor = "apple")'.dependencies]
+# A plain fsync where a file system refuses the full flush (`sync_file`, safe_save.rs),
+# non-replacing renames (`renameat_with`, safe_save.rs), and filesystem type checks (`fstatfs`).
+# Already in Cargo.lock, so this adds no new crate.
+[target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "dragonfly"))'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+
+# `GetDriveType` for network-volume detection before in-place fallback (`safe_save.rs`).
+# Already in Cargo.lock (`apps/wordcraft`), so this adds no new crate.
+[target.'cfg(windows)'.dependencies]
+winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"] }
 
 [dev-dependencies]
 wordcraft-doc = { workspace = true, features = ["test-support"] }
