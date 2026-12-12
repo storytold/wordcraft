@@ -219,3 +219,50 @@ fn atomic_field_multiple_spacing_uses_tallest_component_height() {
     let field_h = first_height(&field_doc);
     assert!((field_h - text_h).abs() < 0.01, "expected 1.5x atomic field height {field_h} to match plain text {text_h}");
 }
+
+#[test]
+fn atomic_field_spaces_do_not_raise_the_line() {
+    crate::test_fonts();
+    // Small complex-script text with a trailing space, which takes the larger Latin size: the
+    // space makes neither plain text nor a field result taller.
+    let chr = wordcraft_doc::CharProps {
+        font: Some("Inter".into()),
+        font_cs: Some("Inter".into()),
+        size: Some(24.0),
+        size_cs: Some(8.0),
+        ..Default::default()
+    };
+    let text = "\u{5E9}\u{5DC}\u{5D5}\u{5DD} ";
+    let first_height = |para: wordcraft_doc::Paragraph| {
+        let mut doc = Document::new();
+        doc.body = vec![wordcraft_doc::para_block(para)];
+        let laid = layout(&doc, &mut LayoutCache::new(), &LayoutOptions::default());
+        laid.pages
+            .iter()
+            .flat_map(|p| &p.items)
+            .find_map(|it| if let Placed::Lines { para, .. } = it { Some(para.lines[0].height) } else { None })
+            .unwrap()
+    };
+
+    let text_h = first_height(wordcraft_doc::Paragraph::with_text(text, chr.clone()));
+    let latin_h = first_height(wordcraft_doc::Paragraph::with_text("A", chr.clone()));
+    assert!(text_h + 1.0 < latin_h, "the complex-script size {text_h} is set apart from the Latin size {latin_h}");
+
+    let mut field_para = wordcraft_doc::Paragraph::default();
+    field_para
+        .insert_object(
+            0,
+            wordcraft_doc::para::InlineObject::Field {
+                instr: "MERGEFIELD v".into(),
+                result: text.into(),
+                locked: false,
+                dirty: false,
+                code: false,
+                form: String::new(),
+            },
+            &chr,
+        )
+        .unwrap();
+    let field_h = first_height(field_para);
+    assert!((field_h - text_h).abs() < 0.01, "a field line {field_h} matches the same text outside a field {text_h}");
+}

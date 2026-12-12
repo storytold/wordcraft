@@ -802,16 +802,22 @@ impl<'a> Builder<'a> {
             let (a, d) = s.line_extent();
             (a, d, s.shift)
         });
-        let (mut max_a, mut max_d, mut max_h) = (first_a, first_d, first_a + first_d);
-        for c in &added {
-            let (a, d) = self.styles.get(c.style as usize).map_or((0.0, 0.0), StyleRun::line_extent);
-            let ca = a.max(c.obj_h + shift);
-            let cd = d.max(c.obj_d);
-            let ch = if c.run_h > 0.0 { c.run_h } else { ca + cd };
-            max_a = max_a.max(ca);
-            max_d = max_d.max(cd);
-            max_h = max_h.max(ch);
-        }
+        // Spaces, tabs and markers never make a line taller (see `Breaker::extents`), so the
+        // maxima come from the components that do: a trailing space in a larger Latin size does
+        // not raise a field of small complex-script text above the same text outside a field. A
+        // field of only whitespace keeps its first component's extent.
+        let (max_a, max_d, max_h) = added
+            .iter()
+            .filter(|c| !matches!(c.kind, ClKind::Marker | ClKind::Space | ClKind::Tab))
+            .map(|c| {
+                let (a, d) = self.styles.get(c.style as usize).map_or((0.0, 0.0), StyleRun::line_extent);
+                let ca = a.max(c.obj_h + shift);
+                let cd = d.max(c.obj_d);
+                let ch = if c.run_h > 0.0 { c.run_h } else { ca + cd };
+                (ca, cd, ch)
+            })
+            .reduce(|(a0, d0, h0), (a1, d1, h1)| (a0.max(a1), d0.max(d1), h0.max(h1)))
+            .unwrap_or((first_a, first_d, first_a + first_d));
         let obj_h = if max_a > first_a { (max_a - shift).max(0.0) } else { 0.0 };
         let obj_d = if max_d > first_d { max_d } else { 0.0 };
         let run_h = if obj_h > 0.0 || obj_d > 0.0 { max_h } else { 0.0 };
