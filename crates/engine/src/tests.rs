@@ -28,6 +28,7 @@ mod para_tools;
 mod paragraph_sort;
 mod paste_table_in_cell;
 mod revision_checks;
+mod saved_dirty_state;
 mod similar;
 mod table_sort;
 mod typing;

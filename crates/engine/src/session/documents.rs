@@ -48,6 +48,13 @@ pub struct DocState {
     pub(super) disk_stamp: Option<crate::io::FileStamp>,
     pub(super) file_name: Option<String>,
     pub(super) dirty: bool,
+    pub(super) state_id: u64,
+    pub(super) next_state_id: u64,
+    pub(super) saved_state: Option<u64>,
+    pub(super) dirty_synced: bool,
+    pub(super) save_seq: u64,
+    pub(super) confirmed_save_seq: u64,
+    pub(super) untracked_epoch: Option<u64>,
     pub(super) pending_move: Option<crate::cmd::moves::PendingMove>,
     pub(super) find: FindState,
     pub(super) goal_x: Option<f32>,
@@ -107,6 +114,13 @@ impl DocState {
             disk_stamp: None,
             file_name: None,
             dirty: false,
+            state_id: 1,
+            next_state_id: 2,
+            saved_state: Some(1),
+            dirty_synced: false,
+            save_seq: 0,
+            confirmed_save_seq: 0,
+            untracked_epoch: Some(0),
             pending_move: None,
             find: FindState::default(),
             goal_x: None,
@@ -213,6 +227,13 @@ impl Session {
             disk_stamp: _,
             file_name: _,
             dirty: _,
+            state_id: _,
+            next_state_id: _,
+            saved_state: _,
+            dirty_synced: _,
+            save_seq: _,
+            confirmed_save_seq: _,
+            untracked_epoch: _,
             pending_move: _,
             find: _,
             goal_x: _,
@@ -324,6 +345,13 @@ impl Session {
             disk_stamp,
             file_name,
             dirty,
+            state_id,
+            next_state_id,
+            saved_state,
+            dirty_synced,
+            save_seq,
+            confirmed_save_seq,
+            untracked_epoch,
             pending_move,
             find,
             goal_x,
@@ -376,6 +404,13 @@ impl Session {
         swap(&mut self.disk_stamp, disk_stamp);
         swap(&mut self.file_name, file_name);
         swap(&mut self.dirty, dirty);
+        swap(&mut self.state_id, state_id);
+        swap(&mut self.next_state_id, next_state_id);
+        swap(&mut self.saved_state, saved_state);
+        swap(&mut self.dirty_synced, dirty_synced);
+        swap(&mut self.save_seq, save_seq);
+        swap(&mut self.confirmed_save_seq, confirmed_save_seq);
+        swap(&mut self.untracked_epoch, untracked_epoch);
         swap(&mut self.pending_move, pending_move);
         swap(&mut self.find, find);
         swap(&mut self.goal_x, goal_x);
@@ -691,7 +726,7 @@ impl Session {
     /// the command ended up in another document (it opened or made one) and left the first
     /// document's text as it was: opening a document is no edit to undo there.
     pub(super) fn put_back_parked(&mut self, id: u64, before: Option<super::RunSnapshot>) {
-        let Some((doc, sel, history, redo, typing_open, evicted, column)) = before else { return };
+        let Some((doc, sel, history, redo, typing_open, evicted, column, dirty_state)) = before else { return };
         if !self.is_open(id) {
             return;
         }
@@ -705,6 +740,7 @@ impl Session {
             s.typing_open = typing_open;
             s.undo_evicted = evicted;
             s.column = column;
+            s.restore_dirty_state(dirty_state);
         });
     }
 }

@@ -100,7 +100,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
         app.status(tl!("Markdown Source takes up to 2 MB of text"));
     }
     if changed {
-        app.session.dirty = true;
+        app.session.mark_md_source_dirty();
         request_repaint_after(&ctx, APPLY_EVERY_MS / 1000.0);
     }
 }
