@@ -13,6 +13,7 @@ use craft::platform::clipboard::{ClipboardError, HTML, RTF, Written};
 // PLAN(app-hub): craft facade path of the framework's clipboard handle, and the craft-platform dependency
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
 use serde_json::Value;
+use wordcraft_engine::cmd::native_clip::{self, MAX_NATIVE_BYTES};
 use wordcraft_engine::cmd::paste::{MAX_PASTE_BYTES, MAX_PICTURE_BYTES};
 
 use crate::{WordApp, paste_picture};
@@ -45,6 +46,16 @@ fn read_markup(clip: &ClipboardHandle, mime: &str) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&flavor.data).into_owned()).filter(|t| !t.trim().is_empty())
+}
+
+/// Another WordCraft window's copy: the clipboard's WordCraft Fragment, when it is there, UTF-8
+/// and within [`MAX_NATIVE_BYTES`].
+fn read_native(clip: &ClipboardHandle) -> Option<String> {
+    let flavor = clip.read(&[native_clip::MIME]).ok().flatten()?;
+    if flavor.data.len() > MAX_NATIVE_BYTES {
+        return None;
+    }
+    String::from_utf8(flavor.data).ok().map(|s| s.trim_end_matches('\0').to_string()).filter(|s| !s.is_empty())
 }
 
 /// A browser image copy can carry a source address or the image's alt text alongside the bitmap.
@@ -109,7 +120,7 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
         return PasteFill::Continue;
     }
     let (Some(clip), Some(o)) = (handle(app), params.as_object_mut()) else { return PasteFill::Continue };
-    let explicit = ["text", "html", "rtf", "picture"].iter().any(|k| o.contains_key(*k));
+    let explicit = ["text", "html", "rtf", "picture", "wordcraft"].iter().any(|k| o.contains_key(*k));
     // A caller that captured ownership already (Paste Special's dialog) keeps that value.
     if !o.contains_key("privateClipboard") {
         let own = app.clipboard_published && clip.holds_ours();
@@ -131,8 +142,12 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     }
     // Keep Text Only needs nothing more; a caller that passed formats of its own (an agent, Paste
     // Special's OK) has them already.
-    if id == "edit.pasteText" || ["html", "rtf", "picture"].iter().any(|k| o.contains_key(*k)) {
+    if id == "edit.pasteText" || ["html", "rtf", "picture", "wordcraft"].iter().any(|k| o.contains_key(*k)) {
         return PasteFill::Continue;
+    }
+    // Another WordCraft window's copy, with its styles, lists and pictures.
+    if let Some(native) = read_native(&clip) {
+        o.insert("wordcraft".into(), Value::String(native));
     }
     if let Some(html) = read_markup(&clip, HTML) {
         o.insert("html".into(), Value::String(html));
@@ -212,21 +227,28 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
     }
     let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("");
     let item = |make: fn(Arc<str>) -> ClipItem, text: &str| (!text.is_empty()).then(|| make(Arc::from(text)));
+    // The copy as a WordCraft Fragment, for another WordCraft window to paste as it is here.
+    let native = (!s("wordcraft").is_empty()).then(|| ClipItem::custom(native_clip::MIME, s("wordcraft").as_bytes().to_vec()));
     let items: Vec<ClipItem> = match copied_image(app) {
-        Some(Ok(image)) => {
-            [Some(ClipItem::Image(Arc::new(image))), item(ClipItem::Html, s("html")), item(ClipItem::Text, s("text"))].into_iter().flatten().collect()
-        }
+        Some(Ok(image)) => [Some(ClipItem::Image(Arc::new(image))), item(ClipItem::Html, s("html")), item(ClipItem::Text, s("text")), native]
+            .into_iter()
+            .flatten()
+            .collect(),
         Some(Err(e)) => {
             app.clipboard_published = false;
             app.status(format!("Couldn't copy the picture: {e}"));
             return;
         }
-        None => {
-            [item(ClipItem::Text, s("text")), item(ClipItem::Html, s("html")), item(ClipItem::Rtf, s("rtf")), item(ClipItem::MathMl, s("mathml"))]
-                .into_iter()
-                .flatten()
-                .collect()
-        }
+        None => [
+            item(ClipItem::Text, s("text")),
+            item(ClipItem::Html, s("html")),
+            item(ClipItem::Rtf, s("rtf")),
+            item(ClipItem::MathMl, s("mathml")),
+            native,
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
     };
     app.clipboard_published = offer_or_copy_text(ctx, &items, s("text"));
 }
@@ -525,6 +547,40 @@ mod tests {
         put_result(&mut a, &ctx, &r);
         assert!(has_mathml(), "the equation alone has a MathML flavour");
         assert_eq!(flavor(TEXT).as_deref(), Some("y=2x_s"));
+    }
+
+    /// Two WordCraft windows: a copy in one goes on the system clipboard as a WordCraft Fragment
+    /// too, and Paste in the other keeps its formatting as it was there (the source's Normal font
+    /// and size, though the other document's Normal is another one); Paste Special offers it as
+    /// Formatted Text and its dialog keeps the fragment.
+    #[test]
+    fn a_copy_pastes_with_its_formatting_in_another_window() {
+        let mut a = app_holding(&[]);
+        if let Some(n) = std::sync::Arc::make_mut(&mut a.session.doc.styles).get_mut("Normal") {
+            n.chr.font = Some("Georgia".into());
+            n.chr.size = Some(15.0);
+        }
+        a.run("document.setText", json!({"text": "Résumé line"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        let ctx = a.ctx.clone().unwrap();
+        let r = a.run("edit.copy", json!({})).unwrap();
+        put_result(&mut a, &ctx, &r);
+        let flavor = |app: &WordApp, mime: &str| handle(app).unwrap().read(&[mime]).unwrap();
+        let native = flavor(&a, native_clip::MIME).expect("the copy carries a WordCraft Fragment");
+        assert!(native.data.starts_with(b"{\"format\":\"wordcraft-fragment\""));
+        let text = flavor(&a, TEXT).unwrap();
+        let mut b = app_holding(&[Flavor::new(TEXT, text.data.clone()), Flavor::new(native_clip::MIME, native.data.clone())]);
+        // The ribbon's Paste sends nothing: the text and the fragment come from the clipboard.
+        b.run("edit.paste", json!({})).unwrap();
+        assert_eq!(first_para(&b), "Résumé line");
+        let focus = b.session.sel.focus.clone();
+        let p = b.session.doc.para_at(&focus).cloned().unwrap();
+        let c = b.session.doc.styles.resolve_char(p.props.style.as_deref(), p.props_of_char(0));
+        assert_eq!((c.font.as_str(), c.size), ("Georgia", 15.0));
+        // Paste Special offers it as Formatted Text, and the dialog's payload keeps it.
+        let r = b.run("edit.pasteSpecial", json!({})).unwrap();
+        let ids: Vec<&str> = r["formats"].as_array().unwrap().iter().filter_map(|f| f["id"].as_str()).collect();
+        assert_eq!(ids.first(), Some(&"formatted"), "{ids:?}");
     }
 
     fn app_with_copied_picture() -> WordApp {
