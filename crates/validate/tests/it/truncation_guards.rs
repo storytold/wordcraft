@@ -1315,9 +1315,18 @@ fn custom_xml_doctype_grading_follows_the_matrix_target_set_at_the_entry_boundar
                     let item_grade =
                         if selection_examined { (Severity::Error, Evidence::ByConstruction) } else { (Severity::Warning, Evidence::ByConstruction) };
                     let rels_grade = if truncated { (Severity::Warning, Evidence::ByConstruction) } else { item_grade };
-                    for f in &findings {
-                        let expected = if f.part.as_deref() == Some("customXml/_rels/item.xml.rels") { rels_grade } else { item_grade };
-                        assert_eq!((f.severity, f.evidence), expected, "{total}: {f:?}");
+                    // Require exactly one finding for each expected path before checking
+                    // its grade: deriving the expectation from each returned path would
+                    // let two item errors and a missing sidecar finding pass.
+                    let expected: &[(&str, (Severity, Evidence))] = if dtd.starts_with("<!ENTITY") {
+                        &[("customXml/item.xml", item_grade), ("customXml/_rels/item.xml.rels", rels_grade)]
+                    } else {
+                        &[("customXml/_rels/item.xml.rels", rels_grade)]
+                    };
+                    for (part, grade) in expected {
+                        let matches: Vec<_> = findings.iter().filter(|f| f.part.as_deref() == Some(*part)).collect();
+                        assert_eq!(matches.len(), 1, "{total}: exactly one XML-DOCTYPE finding required for {part}: {report:?}");
+                        assert_eq!((matches[0].severity, matches[0].evidence), *grade, "{total}: {:?}", matches[0]);
                     }
                 }
             }
