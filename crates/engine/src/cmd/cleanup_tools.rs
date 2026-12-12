@@ -1506,10 +1506,18 @@ mod tests {
         let mut table = Table::new(1, 1, 100.0);
         table.rows[0].cells[0] = wordcraft_doc::Cell::with_text("x");
         s.doc.body = vec![Arc::new(Block::Table(table))];
-        // Simulate a member picked on the old selection.
-        s.member = Some(crate::cmd::canvas::CanvasMember { sel: Selection::caret(Pos::default()), index: 0 });
-        let err = s.run("tools.selectAllTables", &json!({}));
-        assert!(err.is_ok(), "selection must succeed: {err:?}");
+        // Mirror the exact endpoints selectAllTables will set. If `member.sel` differed, the
+        // selection change alone would drop the pick (session/run.rs finalization) and the test
+        // would pass without the explicit clear (#10127 full-review finding 6316107999).
+        let cell = Path(vec![0, 0, 0, 0]);
+        let start = Pos { story: StoryRef::Body, path: cell.clone(), off: 0 };
+        let end = Pos { story: StoryRef::Body, path: cell, off: 1 };
+        let sel = Selection { anchor: start.clone(), focus: end.clone() };
+        s.sel = sel.clone();
+        s.member = Some(crate::cmd::canvas::CanvasMember { sel, index: 0 });
+        let before = s.sel.clone();
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        assert_eq!(s.sel, before, "endpoints stay unchanged, so only the explicit clear can drop the pick");
         assert!(s.member.is_none(), "a stale picked shape would make Delete remove it instead of the cell");
     }
 
