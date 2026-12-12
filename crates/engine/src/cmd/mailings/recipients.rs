@@ -127,9 +127,10 @@ const MAX_RECORDS: usize = 100_000;
 
 pub const MAX_FIELDS: usize = 1_000;
 
-/// Most cells a recipient list keeps: its records times its fields. A recipient list pads every
-/// record to the header's width, so this is what a list costs, not how many values it says.
-pub const MAX_CELLS: usize = 2_000_000;
+/// Most cells a recipient list keeps: its records times its fields. A recipient list pads and
+/// clones each row, so count the normalized shape, not just the values provided. This accommodates
+/// a 100,000-record list with 25 fields without permitting an unbounded dense or padded list.
+pub const MAX_CELLS: usize = 4_000_000;
 
 /// Most bytes of cell text a recipient list keeps. The table path keeps the same budget.
 pub const MAX_TEXT_BYTES: usize = 64 << 20;
@@ -428,6 +429,21 @@ mod budget_tests {
         assert_eq!(rows.len(), MAX_RECORDS + 1);
         assert_eq!(row, vec!["Name"]);
     }
+    #[test]
+    fn a_dense_recipient_list_loads_at_the_record_limit() {
+        let mut session = Session::new(wordcraft_doc::Document::from_text("Hello"));
+        let fields: Vec<String> = (0..25).map(|i| format!("Field {i}")).collect();
+        let record = format!("{}\n", ["value"; 25].join(","));
+        let mut csv = format!("{}\n", fields.join(","));
+        csv.push_str(&record.repeat(MAX_RECORDS));
+
+        let result = session.run("mailings.recipients", &json!({"csv": csv})).unwrap();
+        assert_eq!(result["records"], json!(MAX_RECORDS));
+        assert_eq!(session.merge.headers, fields);
+        assert!(session.merge.rows.iter().all(|row| row.len() == 25));
+        assert_eq!(session.merge.rows.last().and_then(|row| row.last()).map(String::as_str), Some("value"));
+    }
+
     #[test]
     fn rejected_csv_and_json_keep_the_existing_list() {
         let mut session = Session::new(wordcraft_doc::Document::from_text("Hello"));
