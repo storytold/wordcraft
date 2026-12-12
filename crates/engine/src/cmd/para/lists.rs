@@ -2,7 +2,7 @@ use super::format::fmt;
 use super::{CmdError, CmdResult, LineSpacing, ListKind, NumRef, ParaProps, Session, Style, StyleKind, Value, json, p, sel_result};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use wordcraft_doc::Block;
+use wordcraft_doc::{Block, Path, StoryRef};
 
 fn same_kind_for(s: &Session, v: &Value, kind: ListKind, n: &NumRef) -> bool {
     let want = wordcraft_doc::numbering::levels_for(kind);
@@ -59,11 +59,22 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
     // kind. A disjoint selection can span body and header paragraphs; the old focus-story
     // lookup wrote the body's list id into a header target (#10123 review).
     let positions = crate::cmd::selected_positions(s);
+    // Build each story's paragraph-path list once. `Document::prev_para` rebuilds the whole
+    // `para_paths(story)` Vec on every call, so calling it per selected paragraph is quadratic
+    // for a large selection in one story. Cache only the paths: numbering is read from the live
+    // document below, so earlier edits in this loop are still observed (#10123 review).
+    let mut paths_by_story: std::collections::HashMap<StoryRef, Vec<Path>> = std::collections::HashMap::new();
     let mut new_num: Option<u32> = None;
     for at in positions {
-        let prev_num = s
-            .doc
-            .prev_para(at.story, &at.path)
+        let prev_path = {
+            let paths = paths_by_story.entry(at.story).or_insert_with(|| s.doc.para_paths(at.story));
+            paths
+                .binary_search(&at.path)
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .map(|i| paths[i].clone())
+        };
+        let prev_num = prev_path
             .and_then(|q| s.doc.para(at.story, &q).and_then(|x| x.props.numbering))
             .filter(|n| n.num != 0 && same_kind_for(s, v, kind, &NumRef { level: 0, ..*n }));
         let num = match prev_num {
@@ -395,5 +406,27 @@ mod tests {
         assert_eq!(counts.get("Heading1Char"), None, "it is not a selectable character-style instance either");
         let picked = s.run("styles.selectAll", &serde_json::json!({"style": "Heading1Char"})).unwrap();
         assert_eq!(picked["count"], serde_json::json!(0), "Manage Styles must not advertise an action that finds nothing");
+    }
+
+    #[test]
+    fn a_multi_paragraph_selection_continues_one_list_without_rescanning_paths() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("A\nB\nC\nD"));
+        s.run("select.all", &serde_json::json!({})).unwrap();
+        s.run("para.numbering", &serde_json::json!({})).unwrap();
+
+        let mut num = None;
+        for block in 0..4 {
+            let n = s
+                .doc
+                .para(StoryRef::Body, &Path::top(block))
+                .and_then(|p| p.props.numbering)
+                .filter(|n| n.num != 0)
+                .unwrap_or_else(|| panic!("paragraph {block} did not join a list"));
+            if let Some(expected) = num {
+                assert_eq!(expected, n.num, "earlier list ids must propagate to later paragraphs");
+            } else {
+                num = Some(n.num);
+            }
+        }
     }
 }

@@ -376,11 +376,28 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
         // be selected. A stored first-page header whose "Different First Page" is now off is
         // still counted as a use, but has no caret geometry and must not receive the selection.
         let layout = s.layout();
+        // Only parts that both exist in this document and are actually placed may receive the
+        // selection. The DECOR pseudo-story is layout-only and has no paragraphs to walk.
+        let mut add_part = |story: StoryRef| {
+            let StoryRef::Part(id) = story else { return };
+            if story == wordcraft_layout::DECOR_STORY || !s.doc.parts.contains_key(&id) {
+                return;
+            }
+            if !stories.contains(&story) {
+                stories.push(story);
+            }
+        };
         for page in &layout.pages {
             for id in [page.header_story, page.footer_story].into_iter().flatten() {
-                let story = StoryRef::Part(id);
-                if !stories.contains(&story) {
-                    stories.push(story);
+                add_part(StoryRef::Part(id));
+            }
+            // Footnotes/endnotes are placed as `Placed::Lines` inside the page's item lists,
+            // not through header_story/footer_story. A style used only in a visible note is
+            // counted by `style_use_counts()` (which walks every part), so Select All must offer
+            // it too; otherwise a positive use count has no selectable instance (#10123 review).
+            for placed in &page.items {
+                if let wordcraft_layout::Placed::Lines { story, .. } = placed {
+                    add_part(*story);
                 }
             }
         }
@@ -1291,6 +1308,25 @@ mod tests {
 
         let reapplied = s.run("styles.reapply", &json!({"style": "Heading1"})).unwrap();
         assert_eq!(reapplied["count"], json!(1), "{reapplied}");
+    }
+
+    #[test]
+    fn select_all_includes_a_style_used_only_in_a_visible_footnote() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Body"));
+        s.run("select.all", &json!({})).unwrap();
+        s.run("caret.end", &json!({})).unwrap();
+        s.run("references.footnote", &json!({"text": "note"})).unwrap();
+        let story = s.sel.focus.story;
+        assert!(matches!(story, StoryRef::Part(_)), "the footnote is a document part");
+        assert!(s.doc.parts.contains_key(&match story { StoryRef::Part(id) => id, _ => unreachable!() }));
+
+        let id = style_id(&s, "Heading1").unwrap();
+        s.doc.para_mut(story, &Path::top(0)).unwrap().props.style = Some(id);
+        s.touch();
+
+        let picked = s.run("styles.selectAll", &json!({"style": "Heading1"})).unwrap();
+        assert_eq!(picked["count"], json!(1), "{picked}");
+        assert_eq!(s.sel.focus.story, story, "a note-only style must select its placed footnote instance");
     }
 
     #[test]
