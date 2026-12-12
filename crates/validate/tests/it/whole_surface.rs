@@ -120,6 +120,47 @@ fn unknown_custom_properties_do_not_claim_duplicate_check_ran() {
     });
 }
 
+fn properties_xml(first: &str, second: &str) -> String {
+    format!(
+        r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"><property pid="2" name="{first}"/><property pid="3" name="{second}"/></Properties>"#
+    )
+}
+
+/// A rooted package whose custom-properties relationship selects
+/// `docProps/custom.xml`, whose content-type declaration is conflicted
+/// (application/xml and the custom-properties type, in either order),
+/// while an unlinked `docProps/unused.xml` is established as the type.
+fn linked_conflicted_custom_properties(established: (&str, &str), linked: (&str, &str), xml_first: bool) -> Doc {
+    let mut d = Doc::minimal();
+    d.add_with_override("docProps/unused.xml", CT_CUSTOM_PROPS, properties_xml(established.0, established.1));
+    let linked_xml = properties_xml(linked.0, linked.1);
+    let (first, second) = if xml_first { ("application/xml", CT_CUSTOM_PROPS) } else { (CT_CUSTOM_PROPS, "application/xml") };
+    d.add_with_override("docProps/custom.xml", first, linked_xml.clone());
+    d.add_with_override("docProps/custom.xml", second, linked_xml);
+    d.link_package("custom-properties", "docProps/custom.xml");
+    d
+}
+
+#[test]
+fn relationship_selected_conflicted_custom_properties_are_not_displaced() {
+    fn withheld(r: &Report) {
+        assert!(!r.findings.iter().any(|f| f.rule == "PROP-DUP-NAME"), "{r:?}");
+        assert!(!r.checks_run.contains(&"PROP-DUP-NAME"), "{r:?}");
+        assert!(r.coverage_notes.iter().any(|n| n.contains("PROP-DUP-NAME") && n.contains("unknown")), "{r:?}");
+    }
+    for xml_first in [true, false] {
+        // The established unlinked part carries the name collision; the
+        // part the package relationship selects does not. The collision
+        // must not be reported against a part the document does not load.
+        both_orders(linked_conflicted_custom_properties(("Reviewer", "REVIEWER"), ("Reviewer", "Editor"), xml_first), withheld);
+        // The relationship-selected part carries the collision; the
+        // established unlinked part does not. The check must not claim to
+        // have run against the unlinked part while the selected part's
+        // collision goes unexamined.
+        both_orders(linked_conflicted_custom_properties(("Reviewer", "Editor"), ("Reviewer", "REVIEWER"), xml_first), withheld);
+    }
+}
+
 /// Main establishes membership of comments before fanout exhausts the shared graph budget.
 fn graph_fanout(fanout: usize, genuine: bool) -> Doc {
     let mut d = Doc::minimal();

@@ -356,10 +356,24 @@ fn conflicted_singleton_declaration_establishes_no_source() {
 }
 
 #[test]
-fn established_singleton_survives_a_conflicted_competitor() {
-    // One established candidate wins even when a conflicted declaration on
-    // another part could also select the type: possible candidates only
-    // matter when no established candidate exists.
+fn established_singleton_alone_resolves_one() {
+    // One established candidate and no other candidate of any kind: the
+    // singleton is established.
+    let mut d = Doc::minimal();
+    d.set("[Content_Types].xml", common::content_types_xml(&[], &[("/word/a.xml", CT_STYLES)]));
+    d.set("word/a.xml", format!(r#"<w:styles {NS}/>"#));
+    let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
+    assert!(matches!(find_by_type(&pkg, CT_STYLES), Resolution::One(e) if e.name == "word/a.xml"));
+}
+
+#[test]
+fn established_singleton_is_not_unique_against_a_conflicted_competitor() {
+    // One established candidate plus a distinct possible candidate: the
+    // established part is not established as the singleton. The conflicted
+    // declaration may still select the type, and a package relationship
+    // may select that part (the DOCX reader follows the relationship), so
+    // type-based discovery withholds rather than checking the established
+    // part as if it were the document's source.
     let mut d = Doc::minimal();
     d.set(
         "[Content_Types].xml",
@@ -368,5 +382,5 @@ fn established_singleton_survives_a_conflicted_competitor() {
     d.set("word/a.xml", format!(r#"<w:styles {NS}/>"#));
     d.set("word/b.xml", format!(r#"<w:styles {NS}/>"#));
     let pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
-    assert!(matches!(find_by_type(&pkg, CT_STYLES), Resolution::One(e) if e.name == "word/a.xml"));
+    assert!(matches!(find_by_type(&pkg, CT_STYLES), Resolution::Unknown(_)));
 }

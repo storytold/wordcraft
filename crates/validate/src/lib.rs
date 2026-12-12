@@ -3178,8 +3178,8 @@ fn find_by_type<'a>(pkg: &'a Package, ct: &str) -> Resolution<&'a package::Entry
     for e in pkg.entries.iter().filter(|e| !e.is_dir) {
         // Only an established match counts as a candidate: a part whose
         // selecting declaration conflicts may carry this type, but the
-        // manifest does not establish that it does, so it can neither win
-        // the singleton nor compete with a part that is established.
+        // manifest does not establish that it does, so it cannot win the
+        // singleton itself.
         if pkg.content_types.established(&e.name, ct) {
             if first.is_some() {
                 return Resolution::Ambiguous("multiple content-type candidates compete");
@@ -3191,9 +3191,19 @@ fn find_by_type<'a>(pkg: &'a Package, ct: &str) -> Resolution<&'a package::Entry
             conflicted = true;
         }
     }
-    if first.is_none() && conflicted {
-        // Absence is not established while a conflicted candidate exists.
-        return Resolution::Unknown("a conflicting content-type declaration may select this type");
+    if conflicted {
+        // A conflicted candidate may carry this type, so neither absence
+        // (no established candidate) nor uniqueness (one established
+        // candidate) is established: a package relationship may select
+        // the conflicted part, and the reader follows the relationship,
+        // so the established part must not be checked as if it were the
+        // document's source.
+        let reason = if first.is_some() {
+            "a conflicting content-type declaration may also select this type, so the established candidate is not established as the singleton"
+        } else {
+            "a conflicting content-type declaration may select this type"
+        };
+        return Resolution::Unknown(reason);
     }
     Resolution::discovered(first, !discovery_unavailable(pkg, None))
 }
