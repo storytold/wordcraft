@@ -190,7 +190,11 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             return Ok(r);
         }
         "formatted" => s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?,
-        "html" => adopt(s, import_html(&src).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?),
+        "html" => {
+            // Without an HTML flavour `src` is the text itself, which says nothing about its line feeds.
+            let text = p::str(v, "html").and(p::str(v, "text"));
+            adopt(s, import_html(&src, text).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?)
+        }
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
     insert(s, frag)?;
@@ -207,8 +211,12 @@ const BLOCKQUOTE_INDENT: f32 = 36.0;
 /// (#1270): it pastes as a Normal paragraph indented by the page's `blockquote` margins, else half
 /// an inch each side, rather than in the (centred, italic) Quote style. Opening an .html file keeps
 /// `<blockquote>` as Quote, so HTML round-trips.
-fn import_html(html: &str) -> Result<Document, String> {
-    let mut doc = wordcraft_formats::html::import(html_fragment(html))?;
+///
+/// `text` is the plain text of the same copy: it tells the line breaks of the page from the line
+/// feeds of its source when the HTML came without the page's `white-space` (#6193).
+fn import_html(html: &str, text: Option<&str>) -> Result<Document, String> {
+    let fragment = wordcraft_formats::html::keep_text_breaks(html_fragment(html), text.unwrap_or_default());
+    let mut doc = wordcraft_formats::html::import(&fragment)?;
     let (left, right) = blockquote_margins(html);
     for b in &mut doc.body {
         each_para(Arc::make_mut(b), 0, &mut |p| {
@@ -301,7 +309,8 @@ pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
 
 fn rich_document(v: &Value) -> Option<Document> {
     let fits = |k: &str| p::str(v, k).filter(|t| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES);
-    let doc = fits("html").and_then(|html| import_html(html).ok());
+    let text = p::str(v, "text").filter(|t| t.len() <= MAX_PASTE_BYTES);
+    let doc = fits("html").and_then(|html| import_html(html, text).ok());
     let doc = match doc.filter(has_content) {
         Some(d) => d,
         None => {

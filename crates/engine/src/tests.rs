@@ -26,6 +26,7 @@ mod normal_template;
 mod page_number_formats_in_lists;
 mod para_tools;
 mod paragraph_sort;
+mod paste_line_breaks;
 mod paste_table_in_cell;
 mod revision_checks;
 mod similar;
