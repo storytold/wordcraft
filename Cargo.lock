@@ -8825,6 +8825,7 @@ dependencies = [
  "encoding_rs",
  "log",
  "proptest",
+ "url",
  "wordcraft-doc",
  "wordcraft-docx",
  "wordcraft-geom",

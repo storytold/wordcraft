@@ -7,6 +7,11 @@ The ArtCraft name, wordmark and logos in docs/brand/ are trademarks of the ArtCr
 not open source and are not covered by the license above; their terms are in
 docs/brand/LICENSE-brand.txt.
 
+Third-party code
+
+- url (https://github.com/servo/rust-url), copyright (c) 2013-2025 The rust-url developers.
+  Licensed under MIT or Apache-2.0. See the upstream LICENSE-MIT and LICENSE-APACHE.
+
 Third-party material
 
 This product bundles third-party material under its own licenses, listed below. The per-file

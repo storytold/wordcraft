@@ -17026,6 +17026,133 @@ fn a_single_file_web_page_saved_as_doc_opens_by_content() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn mhtml_uses_the_html_base_to_select_an_embedded_picture() {
+    let asset = tiny_png();
+    let decoy = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::from(image::RgbaImage::from_pixel(2, 2, image::Rgba([30, 30, 200, 255]))),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let part = |location: &str, id: &str, bytes: &[u8]| {
+        let encoded = wordcraft_formats::model::base64_encode(bytes);
+        format!(
+            "--B\r\nContent-Location: https://example.invalid/{location}\r\nContent-ID: <{id}>\r\n\
+             Content-Transfer-Encoding: base64\r\nContent-Type: image/png\r\n\r\n{encoded}\r\n"
+        )
+    };
+    let attachments = part("reports/bands.png", "decoy", &decoy)
+        + &part("assets/bands.png", "asset", &asset)
+        + &part("reports/reports-only.png", "reports-only", &decoy);
+    let cases = [
+        ("absolute base", r#"<base href="https://example.invalid/assets/">"#, "bands.png", Some(&asset)),
+        ("relative base", r#"<base href="../assets/">"#, "bands.png", Some(&asset)),
+        ("HTTPS base with backslashes", r#"<base href="https://example.invalid\assets\">"#, "bands.png", Some(&asset)),
+        ("HTTPS base with a backslash authority delimiter", r#"<base href="https:\\example.invalid\assets\">"#, "bands.png", Some(&asset)),
+        ("HTTPS relative base uses backslashes as separators", r#"<base href="..\assets\">"#, "bands.png", Some(&asset)),
+        ("HTTPS relative base misses a report-only attachment", r#"<base href="..\assets\">"#, "reports-only.png", None),
+        (
+            "inert and later bases",
+            r#"<!-- <base href="./"> --><script>"<base href='./'>"</script><template><base href="./"></template>
+               <base target="_blank"><base HREF="..&#47;assets&#47;"><base href="./">"#,
+            "bands.png",
+            Some(&asset),
+        ),
+        ("no base", "", "bands.png", Some(&decoy)),
+        ("empty first base", r#"<base href=""><base href="../assets/">"#, "bands.png", Some(&decoy)),
+        ("empty host", r#"<base href="https://"><base href="../assets/">"#, "bands.png", Some(&decoy)),
+        ("empty network-path host", r#"<base href="//"><base href="../assets/">"#, "bands.png", Some(&decoy)),
+        ("invalid IPv6 host", r#"<base href="https://[::gg]/"><base href="../assets/">"#, "bands.png", Some(&decoy)),
+        ("port out of range", r#"<base href="https://example.invalid:65536/"><base href="../assets/">"#, "bands.png", Some(&decoy)),
+        ("space in host", r#"<base href="https://bad host.invalid/"><base href="../assets/">"#, "bands.png", Some(&decoy)),
+        ("absolute src", r#"<base href="./">"#, "https://example.invalid/assets/bands.png", Some(&asset)),
+        ("content ID", r#"<base href="./">"#, "cid:asset", Some(&asset)),
+        ("missing attachment", r#"<base href="../assets/">"#, "not-attached.png", None),
+    ];
+    let body_start_cases = [
+        (
+            "textarea in template",
+            r#"<template><textarea></template><base href="../assets/"></textarea></template><base href="./">"#,
+            "",
+            "bands.png",
+            Some(&decoy),
+        ),
+        (
+            "iframe in template",
+            r#"<template><iframe></template><base href="../assets/"></iframe></template><base href="./">"#,
+            "",
+            "bands.png",
+            Some(&decoy),
+        ),
+        ("xmp in template", r#"<template><xmp></template><base href="../assets/"></xmp></template><base href="./">"#, "", "bands.png", Some(&decoy)),
+        (
+            "ASCII tabs and newlines in absolute base",
+            r#"<base href="https://example.invalid&#10;&#13;/rep&#9;orts/"><base href="../assets/">"#,
+            "",
+            "bands.png",
+            Some(&decoy),
+        ),
+        ("ASCII tabs and newlines in relative base", r#"<base href="..&#9;/ass&#10;ets/"><base href="./">"#, "", "bands.png", Some(&asset)),
+        ("leading body base", "", r#"<base href="../assets/"><base href="./">"#, "bands.png", Some(&asset)),
+        ("head base before body base", r#"<base href="./">"#, r#"<base href="../assets/">"#, "bands.png", Some(&decoy)),
+        (
+            "noframes in template",
+            r#"<template><noframes></template><base href="../assets/"></noframes></template><base href="./">"#,
+            "",
+            "bands.png",
+            Some(&decoy),
+        ),
+        (
+            "noembed in template",
+            r#"<template><noembed></template><base href="../assets/"></noembed></template><base href="./">"#,
+            "",
+            "bands.png",
+            Some(&decoy),
+        ),
+        ("noframes before the head base", r#"<noframes><base href="./"></noframes><base href="../assets/">"#, "", "bands.png", Some(&asset)),
+        ("noembed starts body content", "", r#"<noembed><base href="../assets/"></noembed><base href="../assets/">"#, "bands.png", Some(&decoy)),
+        ("base after body content", "", r#"<p>Opening</p><base href="../assets/">"#, "bands.png", Some(&decoy)),
+        ("javascript base", r#"<base href="JaVaScRiPt&#58;"><base href="../assets/">"#, "", "bands.png", Some(&decoy)),
+        ("data base", r#"<base href="data:,unused"><base href="../assets/">"#, "", "bands.png", Some(&decoy)),
+    ];
+    let body = r#"<w:p><w:r><w:t>Before</w:t></w:r></w:p><w:altChunk r:id="rIdC"/><w:p><w:r><w:t>After</w:t></w:r></w:p>"#;
+    let head_cases = cases.map(|(case, head, src, expected)| (case, head, "", src, expected));
+    for (case, head, body_start, src, expected) in head_cases.into_iter().chain(body_start_cases) {
+        let archive = format!(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"B\"\r\n\r\n\
+             --B\r\nContent-Location: https://example.invalid/reports/index.html\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+             <html><head>{head}</head><body>{body_start}<p><img src=\"{src}\" alt=\"Attachment fallback\"></p></body></html>\r\n\
+             {attachments}--B--\r\n"
+        );
+        let chunk = docx_with_chunk(body, "mht", "message/rfc822", archive.as_bytes());
+        for (name, input) in [("archive.mht", archive.as_bytes()), ("chunk.docx", chunk.as_slice())] {
+            let doc = crate::io::open_bytes(name, input).unwrap();
+            let saved = crate::io::save_bytes("reopened.docx", &doc).unwrap();
+            let reopened = crate::io::open_bytes("reopened.docx", &saved).unwrap();
+            let pictures: Vec<_> = reopened
+                .body
+                .iter()
+                .filter_map(|block| match &**block {
+                    wordcraft_doc::Block::Para(para) => Some(para),
+                    _ => None,
+                })
+                .flat_map(|para| &para.objects)
+                .filter_map(|obj| match obj {
+                    wordcraft_doc::InlineObject::Image { media, .. } => Some(reopened.media.get(media).unwrap().to_vec()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(pictures, expected.cloned().into_iter().collect::<Vec<_>>(), "{case} in {name}");
+            let text = reopened.plain_text(StoryRef::Body);
+            assert_eq!(text.contains("Attachment fallback"), expected.is_none(), "{case} in {name}");
+            if name == "chunk.docx" {
+                assert!(text.starts_with("Before\n") && text.ends_with("After"), "{case}: {text:?}");
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn alt_chunks_open_in_place_as_word_brings_them_in() {
     let png = wordcraft_formats::model::base64_encode(&tiny_png());
     let mht = format!(
