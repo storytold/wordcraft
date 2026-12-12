@@ -2528,8 +2528,19 @@ impl Document {
         let mut parts = frag.parts.clone();
         let mut budget = BoxBudget::new();
         budget.remap_shapes = true;
-        budget.shape_ids = self.shape_ids();
-        remap_shape_ids_in(&mut blocks, &mut budget.shape_ids)?;
+        let has_text_box = |b: &Block| {
+            let mut any = false;
+            each_para(b, 0, &mut |p| any |= box_ids(p).next().is_some());
+            any
+        };
+        // A plain-text paste has nothing to remap; avoid walking the whole document for it.
+        let needs_ids = blocks.iter().any(block_has_drawing_id)
+            || parts.values().any(|p| p.blocks.iter().any(|b| block_has_drawing_id(b)))
+            || blocks.iter().any(has_text_box);
+        if needs_ids {
+            budget.shape_ids = self.shape_ids();
+            remap_shape_ids_in(&mut blocks, &mut budget.shape_ids)?;
+        }
         budget.alloc.merge(frag.box_alloc.take());
         remap_media_in(&mut blocks, &mut parts, &media_remap);
         // Pasted text boxes get stories of their own (never shared with the copy's source).
