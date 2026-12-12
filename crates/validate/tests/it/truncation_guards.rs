@@ -3811,3 +3811,32 @@ fn cr8303_fix2_contentpart_type_skips_dtd_defaulted_external_links() {
     }
 }
 
+/// Enumeration fix (check_typed_image_refs): an embedded image reference resolving to a
+/// DTD-defaulted External image relationship took the internal-target branch and silently
+/// passed its content-type check, where explicit External reports the external relationship.
+/// The defaulted mode must reach the same external arm.
+#[test]
+fn cr8303_fix2_typed_image_refs_treat_dtd_defaulted_external_as_external() {
+    let ct = common::content_types_xml(&[("png", "image/png")], &[]);
+    let doc = common::document_xml(r#"<w:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:r><a:blip r:embed="rId9"/></w:r></w:p>"#);
+    let png: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let template = format!(r#"<Relationship Id="rId9" Type="{R_NS}/image" Target="media/image1.png"{{mode}}/>"#);
+    for (label, doc_rels, expect_external) in fix2_cases(&template, [false, true, true]) {
+        let report = validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), doc.clone()),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels),
+            ("word/media/image1.png".to_string(), png.to_vec()),
+        ]));
+        let external_finding = report
+            .findings
+            .iter()
+            .any(|f| f.rule == "REL-TYPED" && f.message.contains("external relationship with no internal image target"));
+        assert_eq!(external_finding, expect_external, "{label}: {report:?}");
+        if label == "explicit-internal" {
+            assert!(!fix2_has_rule(&report, "REL-TYPED"), "{label}: internal image link to an image part must be clean: {report:?}");
+        }
+    }
+}
+
