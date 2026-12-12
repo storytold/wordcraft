@@ -276,11 +276,13 @@ pub(crate) fn share_selection(app: &mut WordApp, ctx: &egui::Context) {
 /// growing wait before the next try, so an unavailable backend isn't written to every frame
 /// and a recovered one gets the same selection again.
 fn share_selection_at(app: &mut WordApp, ctx: &egui::Context, now: f64) {
-    if ctx.input(|i| i.pointer.any_down()) {
-        return;
-    }
+    // A press that collapses the selection forgets the record at once, so the same range
+    // selected again is published; the publication itself waits for the release.
     if app.session.sel.is_collapsed() {
         app.shared_selection = None;
+        return;
+    }
+    if ctx.input(|i| i.pointer.any_down()) {
         return;
     }
     let Some(set) = &app.services.set_primary_text else {
@@ -295,6 +297,15 @@ fn share_selection_at(app: &mut WordApp, ctx: &egui::Context, now: f64) {
         retry_at: 0.0,
         published: app.primary_published,
     };
+    // Every window draws every frame. An edit made in another window (a new revision, perhaps
+    // shifting this range) isn't this window's selection change: an unfocused window takes it
+    // into its record without publishing, so it doesn't steal the primary selection back.
+    let focused = app.windows.active() == Some(app.windows.shown());
+    if !focused && let Some(last) = app.shared_selection.as_mut().filter(|l| l.doc == current.doc && l.rev != current.rev) {
+        last.rev = current.rev;
+        last.range = current.range.clone();
+        last.column = current.column.clone();
+    }
     if let Some(last) = app.shared_selection.as_mut().filter(|s| s.same(&current)) {
         if last.failures == 0 {
             return;
@@ -713,6 +724,95 @@ mod tests {
         a.run("select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 11}})).unwrap();
         share_selection_at(&mut a, &ctx, later + 2.0 * PRIMARY_RETRY_MAX_MS);
         assert_eq!(primary.borrow().last().map(String::as_str), Some("world"));
+    }
+
+    /// #6473: a press that collapses the selection forgets what was published even while the
+    /// pointer is down, so the same range selected again after the release is published.
+    #[test]
+    fn collapse_under_a_pressed_pointer_resets_the_record() {
+        let (mut a, primary, _) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy"]);
+
+        let pos = egui::pos2(10.0, 10.0);
+        let pass = |a: &mut WordApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { focused: true, events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| share_selection(a, ui.ctx()));
+            out.textures_delta.clear();
+        };
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        pass(&mut a, vec![egui::Event::PointerMoved(pos)]);
+        a.run("select.collapse", json!({})).unwrap();
+        pass(&mut a, vec![button(true)]);
+        assert!(ctx.input(|i| i.pointer.any_down()), "the pointer is down");
+        assert!(a.shared_selection.is_none(), "the press cleared the record");
+
+        // The drag restores the range; nothing is published until the release.
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        pass(&mut a, Vec::new());
+        assert_eq!(primary.borrow().len(), 1, "nothing is published while the pointer is down");
+        pass(&mut a, vec![button(false)]);
+        assert_eq!(primary.borrow().as_slice(), ["happy", "happy"], "published again on release");
+    }
+
+    /// #6473: a window that isn't focused takes another window's edit (a new revision, perhaps
+    /// shifting its range) into its record without publishing; a selection change of its own
+    /// still publishes, and the focused window publishes on a new revision as before.
+    #[test]
+    fn unfocused_window_does_not_republish_after_another_windows_edit() {
+        let (mut a, primary, _) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+        let first = a.windows.shown();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        a.new_window();
+        let second = a.windows.shown();
+        assert_ne!(first, second);
+        assert_eq!(a.windows.active(), Some(second));
+        // The new window has the caret of the first; it selects "world" and publishes it.
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 11}})).unwrap();
+        assert!(a.enter_window(first));
+        a.focus_window(first);
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy"]);
+
+        // The second window appends "!" and publishes "world".
+        assert!(a.enter_window(second));
+        a.focus_window(second);
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 11}, "focus": {"block": 0, "off": 11}})).unwrap();
+        a.run("text.insert", json!({"text": "!"})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 11}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy", "world"]);
+
+        // The first window, unfocused, draws: the revision changed, but it doesn't republish.
+        assert!(a.enter_window(first));
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 2, "an unfocused window leaves the primary selection alone");
+        // Its record follows the document, so an edit shifting its range doesn't steal either.
+        assert!(a.enter_window(second));
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        a.run("text.insert", json!({"text": ">> "})).unwrap();
+        assert!(a.enter_window(first));
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 2, "a shifted range isn't republished by an unfocused window");
+
+        // A selection change of its own is published, focused or not.
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 3}, "focus": {"block": 0, "off": 8}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 3, "a genuine change publishes without focus");
+
+        // Focused, a new revision under the same selection publishes again, as before.
+        a.focus_window(first);
+        assert!(a.enter_window(second));
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        a.run("text.insert", json!({"text": "?"})).unwrap();
+        assert!(a.enter_window(first));
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 4, "the focused window publishes on a new revision");
     }
 
     /// Which flavours each paste command sends: HTML formatting for Paste and Merge Formatting,
