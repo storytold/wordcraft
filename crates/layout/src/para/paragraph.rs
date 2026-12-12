@@ -345,7 +345,13 @@ impl<'a> Shaped<'a> {
             _ => {
                 let k = self.obj_index;
                 self.obj_index += 1;
+                let before = self.b.clusters.len();
                 self.object(cx, k, slot, (rc, props));
+                // An object that shows nothing (a bookmark, an empty field result) is no place to
+                // break: a comma after it stays with the word before it.
+                if self.b.clusters[before..].iter().all(|c| matches!(c.kind, ClKind::Marker)) {
+                    self.bare.push(slot.start..slot.end);
+                }
             }
         }
     }
@@ -353,7 +359,7 @@ impl<'a> Shaped<'a> {
     /// The cluster for the object `k`.
     fn object(&mut self, cx: &Cx, k: usize, slot: Slot, (rc, props): (&Arc<ResolvedChar>, &CharProps)) {
         let Some(o) = cx.p.objects.get(k) else {
-            self.bare_marker(slot);
+            self.push(slot, ClKind::Marker, 0.0, 0.0);
             return;
         };
         match o {
@@ -373,13 +379,8 @@ impl<'a> Shaped<'a> {
                 self.push(slot, ClKind::Tab, 0.0, 0.0);
                 self.ptabs.push((self.b.clusters.len() - 1, *align, *relative_to, *leader));
             }
-            _ => self.bare_marker(slot),
+            _ => self.push(slot, ClKind::Marker, 0.0, 0.0),
         }
-    }
-
-    fn bare_marker(&mut self, slot: Slot) {
-        self.bare.push(slot.start..slot.end);
-        self.push(slot, ClKind::Marker, 0.0, 0.0);
     }
 
     /// A picture, shape or text box: inline, as wide and high as it is; a floating one takes no room.

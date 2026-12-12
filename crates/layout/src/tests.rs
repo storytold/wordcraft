@@ -2485,6 +2485,48 @@ fn a_bookmark_is_no_line_break_opportunity() {
     assert_eq!(lines(&[3]), plain, "a bookmark inside the word is no place to wrap");
 }
 
+/// A field that shows nothing (an index entry, a locked page reference with an empty result)
+/// between a word and a comma is no place to break either: a justified line that fits "amet," by shrinking its spaces keeps the comma with the
+/// word, instead of measuring the comma as a word of its own and starting the next line with it.
+#[test]
+fn an_empty_field_before_a_comma_is_no_line_break_opportunity() {
+    let text = "Lorem ipsum dolor sit amet, consectetur adipiscing elit";
+    let comma = text.find(',').unwrap();
+    let chr = wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(12.0), ..Default::default() };
+    let para = |right: f32, field: Option<(&str, bool)>| {
+        let mut d = Document::new();
+        d.settings.compat_mode = 15;
+        let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
+        p.props = ParaProps { align: Some(Align::Justify), indent_right: Some(right), ..Default::default() };
+        if let Some((instr, locked)) = field {
+            let empty = InlineObject::Field { instr: instr.into(), result: String::new(), locked, dirty: false, code: false, form: String::new() };
+            p.insert_object(comma, empty, &chr).unwrap();
+        }
+        d.body = vec![wordcraft_doc::para_block(p)];
+        d
+    };
+    let probe = para(0.0, None);
+    let l = lay(&probe);
+    let pl = l.pages[0].items.iter().find_map(|i| if let Placed::Lines { para, .. } = i { Some(para.clone()) } else { None }).unwrap();
+    // A line that holds "...amet," only with its spaces shrunk: the comma overruns by more than
+    // it could as a word of its own.
+    let to_comma = pl.x_of(0, comma + 1).unwrap() - pl.x_of(0, 0).unwrap();
+    let comma_w = to_comma - (pl.x_of(0, comma).unwrap() - pl.x_of(0, 0).unwrap());
+    let right = probe.last_section.text_width() - (to_comma - comma_w * 0.6);
+    let first_line = |d: &Document| {
+        let l = lay(d);
+        let pl = l.pages[0].items.iter().find_map(|i| if let Placed::Lines { para, .. } = i { Some(para.clone()) } else { None }).unwrap();
+        let p = d.para(StoryRef::Body, &Path::top(0)).unwrap();
+        p.text[pl.lines[0].start..pl.lines[0].stop].replace('\u{fffc}', "")
+    };
+    let plain = first_line(&para(right, None));
+    assert!(plain.trim_end().ends_with("amet,"), "the comma fits by shrinking: {plain:?}");
+    let xe = para(right, Some((" XE \"amet\" ", false)));
+    assert_eq!(first_line(&xe), plain, "the comma stays with the word before an index entry");
+    let page_ref = para(right, Some((" PAGEREF Mark \\h ", true)));
+    assert_eq!(first_line(&page_ref), plain, "the comma stays with the word before an empty locked page reference");
+}
+
 #[test]
 fn lists_get_labels_and_indent() {
     crate::test_fonts();
