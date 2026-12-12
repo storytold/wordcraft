@@ -112,6 +112,38 @@ impl FontDb {
     /// Is `family` available (loaded, or installed on the system)? English and localized family
     /// names and exact full or PostScript face names count.
     pub fn has_family(&self, family: &str) -> bool {
+        // Layout asks for every shaped piece (#9214). Cache only the database answer:
+        // two documents may give the same missing font different alternates or classes.
+        if family.len() > crate::word::FAMILY_KEY_MAX {
+            return self.search_family(family);
+        }
+        let version = self.family_version();
+        if let Some(&(saved, found)) = self.availability.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(family)
+            && saved == version
+        {
+            return found;
+        }
+        // The first miss may itself start a catalog scan. Never tag an earlier answer
+        // with a later version, even if a font arrives while the search is running.
+        let found = self.search_family(family);
+        if self.family_version() == version {
+            self.availability.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(family.to_owned(), (version, found));
+        }
+        found
+    }
+
+    fn family_version(&self) -> super::FamilyVersion {
+        super::FamilyVersion {
+            faces: self.read_faces().len(),
+            generation: self.generation(),
+            #[cfg(not(target_arch = "wasm32"))]
+            catalog: self.catalog_gen.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    fn search_family(&self, family: &str) -> bool {
+        #[cfg(test)]
+        self.family_searches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.is_loaded(family) {
             return true;
         }
