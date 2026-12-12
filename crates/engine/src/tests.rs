@@ -17851,6 +17851,40 @@ fn nested_group_text_box_survives_mutating_session_commands() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn an_export_copy_cannot_replace_the_working_document_or_an_alias() {
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("wordcraft-export-source-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let temp = TempDir(path);
+    let dir = &temp.0;
+    let original = dir.join("draft.docx");
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "text.insert", json!({"text": "original"}));
+    run(&mut s, "file.save", json!({"path": original}));
+    let saved = std::fs::read(&original).unwrap();
+    run(&mut s, "text.insert", json!({"text": " revised"}));
+
+    let pdf = dir.join("alias.pdf");
+    let png = dir.join("alias.png");
+    std::fs::hard_link(&original, &pdf).unwrap();
+    std::os::unix::fs::symlink(&original, &png).unwrap();
+    for (command, path) in [("file.saveAs", &original), ("file.exportPdf", &pdf), ("file.exportPng", &png)] {
+        let error = s.run(command, &json!({"path": path, "copy": true})).unwrap_err();
+        assert!(error.to_string().contains("working document"), "{error}");
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+    }
+    assert!(s.dirty);
+}
+
 #[test]
 fn copy_refuses_to_fill_clipboard_by_halves_when_export_fails() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("first second"));
