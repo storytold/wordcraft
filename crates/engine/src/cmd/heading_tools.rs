@@ -8,8 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
+use wordcraft_doc::numbering::Counters;
 use wordcraft_doc::para::InlineObject;
 use wordcraft_doc::props::ParaProps;
+use wordcraft_doc::section::NumFormat;
 use wordcraft_doc::{Path, Pos, StoryRef, StyleKind};
 
 use crate::{CmdError, CmdResult, CommandSpec, Session};
@@ -349,7 +351,10 @@ fn parse_prefix(text: &str) -> Option<Prefix> {
         if segments == 1 && j < chars.len() {
             let sep = chars[j];
             if sep == '、' {
-                return make(j + 1, None, 14, true);
+                // A `、` prefix introduces a title (`1、 - 2026 Results`), never a measurement:
+                // the uncertainty check must stay off or a dash-led title reads as a value range
+                // (#10126 current-head review). Only dotted forms can be a measurement's centre.
+                return make(j + 1, None, 14, false);
             }
             // A single `1.` is a manual-number prefix only when followed by a title boundary.
             // `1.txt release notes` is a filename, not `1. txt release notes`; stripping `1.`
@@ -575,6 +580,13 @@ fn check_locked_style(s: &Session, id: &str) -> Result<(), CmdError> {
 }
 
 fn is_heading(s: &Session, p: &wordcraft_doc::Paragraph) -> bool {
+    // An explicit outline level of 9 (Body Text) on the paragraph itself is a deliberate override:
+    // the resolver filters it out of the outline (`resolve.rs` keeps only levels < 9), so relying
+    // on `resolved.outline_level` alone would fall through to the style-name heuristic and treat a
+    // demoted Heading2 as a heading again, letting cleanup delete its only number (#10126 review).
+    if p.props.outline_level.is_some_and(|l| l >= 9) {
+        return false;
+    }
     let resolved = s.doc.styles.resolve_para(&p.props);
     if resolved.outline_level.is_some_and(|l| l < 9) {
         return true;
@@ -1041,6 +1053,23 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
     }
     check_locked_targets(s, &map, use_map)?;
 
+    // Styles this map produces. `edit.repeat` replays the exact params, including an explicit map,
+    // so a paragraph already mapped to Heading1 is no longer keyed by Normal: without this guard
+    // it falls through to the `None` arm and its `1.1` prefix re-promotes it to Heading2, undoing
+    // the person's approved Heading1 on repeat. A paragraph whose current style is one of the map's
+    // own targets is therefore treated as already applied (#10126 current-head review).
+    let map_target_styles: BTreeSet<String> = if use_map {
+        map.values()
+            .filter_map(|t| match t {
+                Target::Heading(level) => cache[*level as usize].clone(),
+                Target::Body => body_id.clone(),
+                Target::Keep => None,
+            })
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+
     let paths = s.doc.para_paths(StoryRef::Body);
     let field_paths = field_path_set(s);
     for path in paths {
@@ -1102,6 +1131,13 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
                     continue;
                 }
                 None => {
+                    // A paragraph already carrying one of this map's target styles is its own
+                    // product (the normal repeat case): leave it as the person approved instead
+                    // of re-promoting from its numbering prefix (#10126 current-head review).
+                    if map_target_styles.contains(&id) {
+                        unchanged += 1;
+                        continue;
+                    }
                     // A style absent from the submitted map keeps its numbering-prefix treatment.
                 }
             }
@@ -1150,6 +1186,35 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
 /// (#10126 round-9 review).
 fn resolved_numbering_is_automatic(s: &Session, p: &wordcraft_doc::Paragraph) -> bool {
     automatic_numbering(s, &p.props).is_some()
+}
+
+/// Paragraphs whose automatic numbering renders no visible marker at all. A list can bind a real
+/// `num` whose counter renders empty — e.g. `upperRoman` with `start: 0` renders `roman(0) == ""`
+/// for a `%1`-only template — so `automatic_numbering` alone would wrongly spare the paragraph from
+/// cleanup and let it delete the paragraph's only (manual) number. Walk the body in document order
+/// with the same counter progression the layout uses, and record the paths whose rendered label is
+/// empty (#10126 current-head review). A label with any non-whitespace character (a digit, a roman
+/// or letter marker, or a literal like `RESPONSE:`) is a real marker and stays eligible.
+fn empty_rendered_number_paths(s: &Session) -> BTreeSet<Path> {
+    let mut counters = Counters::default();
+    let mut empty = BTreeSet::new();
+    let mut section_ended = false;
+    for path in s.doc.para_paths(StoryRef::Body) {
+        if std::mem::take(&mut section_ended) {
+            counters.section_break(&s.doc.numbering);
+        }
+        let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+        section_ended = p.section.is_some();
+        let Some(n) = automatic_numbering(s, &p.props) else { continue };
+        let Some((label, def)) = counters.next_label(&s.doc.numbering, n.num, n.level) else { continue };
+        if def.format == NumFormat::Bullet {
+            continue;
+        }
+        if label.trim().is_empty() {
+            empty.insert(path);
+        }
+    }
+    empty
 }
 
 /// The ranges a tracked deletion will physically remove because the author inserted them. Runs
@@ -1205,6 +1270,10 @@ fn clean_manual_numbering(s: &mut Session, _v: &Value) -> CmdResult {
 
     let paths = s.doc.para_paths(StoryRef::Body);
     let field_paths = field_path_set(s);
+    // A real `num` can render no visible label (e.g. upperRoman starting at 0). Such a paragraph
+    // has no generated number to protect, so its manual prefix must still be cleanable (#10126
+    // current-head review). Compute once in document order, like the layout does.
+    let empty_numbers = empty_rendered_number_paths(s);
     let mut spans: Vec<(Pos, Pos, u8)> = Vec::new();
     for path in paths {
         if skip_para(s, &path, &field_paths) {
@@ -1212,7 +1281,7 @@ fn clean_manual_numbering(s: &mut Session, _v: &Value) -> CmdResult {
             continue;
         }
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
-        let auto = resolved_numbering_is_automatic(s, p);
+        let auto = resolved_numbering_is_automatic(s, p) && !empty_numbers.contains(&path);
         if !is_heading(s, p) && !auto {
             continue;
         }
@@ -1335,6 +1404,12 @@ mod tests {
         assert!(parse_prefix("1.25 Scope").is_some(), "a real title after the number still works");
         assert!(parse_prefix("1.25 ± .03 mm tolerance").is_none(), "a leading-zero uncertainty value is still a measurement");
         assert!(parse_prefix("第一章 - 2026 Results").is_some(), "a chapter title may start with a dash and a digit");
+        // A `、` prefix introduces a title, never a measurement: a dash-led title after it must
+        // still be recognised, while the uncertainty check stays on for dotted values (#10126
+        // current-head review).
+        assert!(parse_prefix("1、 - 2026 Results").is_some(), "a dash-led title after 、 stays a heading");
+        assert!(parse_prefix("1、 - 0.03 mm tolerance").is_some(), "、 with a decimal-looking title is still a heading");
+        assert!(parse_prefix("1.25 ± 0.03 mm tolerance").is_none(), "the dotted uncertainty check stays on");
     }
 
     #[test]
@@ -1398,6 +1473,45 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_respects_an_explicit_body_text_outline_override() {
+        // Applying Heading2 then explicitly setting outline level 9 (Body Text) removes the
+        // paragraph from the outline; cleanup must not fall back to the Heading2 name and delete
+        // its only number. An ordinary Heading2 stays eligible (#10126 current-head review).
+        let mut s = session("1.1 Scope\n1.1 Outline");
+        for i in 0..2 {
+            s.run("select.range", &json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 0}})).unwrap();
+            s.run("para.heading2", &json!({})).unwrap();
+        }
+        s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.outline_level = Some(9);
+        assert_eq!(style(&s, 0), "Heading2");
+        assert_eq!(style(&s, 1), "Heading2", "the style name stays; only the outline is overridden");
+
+        let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
+        assert_eq!(r["cleaned"], json!(1), "{r}");
+        assert_eq!(texts(&s), ["Scope", "1.1 Outline"], "only the ordinary heading's prefix is removed");
+    }
+
+    #[test]
+    fn cleanup_keeps_a_manual_prefix_when_the_list_renders_no_number() {
+        // A real `upperRoman` list starting at 0 renders `roman(0) == ""` for a `%1` template, so
+        // the paragraph has no generated number: its manual `1.1 ` is the only number and cleanup
+        // must keep it. A start-1 list renders `I`, so its `1.1 ` is redundant and is removed
+        // (#10126 current-head review).
+        let mut s = session("1.1 Zero\n1.1 One");
+        let zero = s.run("list.define", &json!({"levels": [{"format": "upperRoman", "text": "%1", "start": 0}], "apply": false})).unwrap()["num"].as_u64().unwrap() as u32;
+        let one = s.run("list.define", &json!({"levels": [{"format": "upperRoman", "text": "%1", "start": 1}], "apply": false})).unwrap()["num"].as_u64().unwrap() as u32;
+        for (i, num) in [zero, one].into_iter().enumerate() {
+            s.doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+        }
+        // Both are Normal with a real list; the start-0 list has no visible marker, so its manual
+        // prefix is the paragraph's only number and must be kept. The start-1 list renders `I`, so
+        // its `1.1 ` is a redundant manual number that cleanup removes.
+        let r = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
+        assert_eq!(r["cleaned"], json!(1), "{r}");
+        assert_eq!(texts(&s), ["1.1 Zero", "One"], "keep the prefix whose list renders no number");
+    }
+
+    #[test]
     fn prefix_removal_respects_a_control_started_in_the_previous_paragraph() {
         let mut s = session("before\n1.1 Scope");
         s.run("select.range", &json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 0}})).unwrap();
@@ -1451,25 +1565,35 @@ mod tests {
 
     #[test]
     fn multi_paragraph_range_fields_are_skipped_by_apply_and_cleanup() {
-        // FieldStart and FieldEnd live in different paragraphs; the middle paragraph holds no
-        // marker, so a marker-only check would promote/clean it (#10126 review).
-        let mut s = session("Field start\n1.1 Scope\nOutside");
+        // The markers sit in their own paragraphs; the interior `1.1 Scope` is marker-free AND
+        // heading-styled (cleanup-eligible), so the skip assertions now fail if field protection
+        // is broken. A marker-free eligible paragraph outside the field is the control (#10126
+        // current-head review).
+        let mut s = session("Field start\n1.1 Scope\nField end\n1.1 Outside");
         let c = wordcraft_doc::props::CharProps::default();
         s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(
             0,
             InlineObject::FieldStart { instr: "REF X".into(), locked: false, dirty: false },
             &c,
         ).unwrap();
-        let end = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().len();
-        s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().insert_object(end, InlineObject::FieldEnd, &c).unwrap();
-
+        let end = s.doc.para(StoryRef::Body, &Path::top(2)).unwrap().len();
+        s.doc.para_mut(StoryRef::Body, &Path::top(2)).unwrap().insert_object(end, InlineObject::FieldEnd, &c).unwrap();
+        // Apply first, with every paragraph still Normal: the field-covered marker paragraphs and
+        // the interior paragraph are skipped, while the marker-free control outside is promoted.
         let r = s.run("tools.applyHeadingStyles", &json!({})).unwrap();
-        assert_eq!(r["skipped"], json!(2), "{r}");
-        assert_eq!(style(&s, 1), "Normal", "a paragraph inside a range field must stay eligible");
+        assert_eq!(r["skipped"], json!(3), "{r}");
+        assert_eq!(style(&s, 1), "Normal", "a paragraph inside a range field must not be promoted");
+        assert_eq!(style(&s, 3), "Heading2", "the marker-free control outside the field is still promoted");
 
+        // Now make the interior paragraph cleanup-eligible by heading style directly, so cleanup
+        // would remove its prefix if field protection were broken. The outside control is already
+        // a heading and a real cleanup that must proceed.
+        s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.style = Some("Heading2".into());
         let r2 = s.run("tools.cleanManualNumbering", &json!({})).unwrap();
-        assert_eq!(r2["skipped"], json!(2), "{r2}");
-        assert!(texts(&s)[1].contains("1.1 Scope"), "cleanup must not delete a field result prefix");
+        assert_eq!(r2["cleaned"], json!(1), "{r2}");
+        assert_eq!(r2["skipped"], json!(3), "{r2}");
+        assert!(texts(&s)[1].contains("1.1 Scope"), "cleanup must not delete an in-field heading's prefix");
+        assert_eq!(texts(&s)[3], "Outside", "the marker-free control outside the field is cleaned");
     }
 
     fn cover_style_session() -> Session {
@@ -1851,6 +1975,23 @@ mod tests {
         s.doc.settings.protection = Some("readOnly".into());
         s.run("tools.previewHeadingStyleMap", &json!({})).unwrap();
         assert_eq!(s.last_command, last, "a read-only document must still allow the preview");
+    }
+
+    #[test]
+    fn repeat_does_not_reapply_a_map_to_paragraphs_it_already_changed() {
+        // An explicit map Normal->h1 is replayed verbatim by edit.repeat. After the first call the
+        // paragraph is Heading1, no longer keyed by Normal; falling through to prefix inference
+        // would read `1.1` as level 2 and silently demote the approved Heading1 to Heading2
+        // (#10126 current-head review).
+        let mut s = session("1.1 Scope");
+        let map = json!({"map": [{"styleId": "Normal", "target": "h1"}]});
+        let first = s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(style(&s, 0), "Heading1", "the explicit map is applied");
+        assert_eq!(first["newHeadings"], json!(1), "{first}");
+
+        let repeated = s.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(repeated["unchanged"], json!(1), "repeat must see the paragraph as already mapped: {repeated}");
+        assert_eq!(style(&s, 0), "Heading1", "repeat must not demote the approved Heading1 to Heading2");
     }
 
     #[test]
