@@ -4806,7 +4806,7 @@ fn format_painter_double_click_drag_and_copy_paste_preserve_target_scope() {
 }
 
 #[test]
-fn palette_copy_paste_formatting_and_multi_click_painter_apply_to_target() {
+fn palette_copy_paste_formatting_applies_to_target() {
     use craft::ui::runtime::commands::{CommandRef, FirePhase, FireSource, Fired};
     use craft::ui::runtime::frame::FrameOutput;
 
