@@ -755,16 +755,20 @@ fn check_locked_targets(s: &Session, map: &BTreeMap<String, Target>, use_map: bo
         }
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
         let mapped = if use_map { map.get(&paragraph_style_id(s, p)).copied() } else { None };
-        // On an `edit.repeat` replay, Apply skips paragraphs an earlier application of this map
-        // wrote (they are in `heading_applied_paths`, all targets), so preflight must not derive a
-        // different heading from their prefix and reject the whole map over a lock Apply never
-        // writes. Only paragraphs with no explicit row reach that skip: Apply still processes
-        // explicit rows and clears numbering overrides, so their lock checks must stay
-        // (#10126 round-3/5 review). On a first call the set is empty and every real write is
-        // checked. Apply and preflight share this one decision.
+        // On an `edit.repeat` replay in MAP mode, Apply skips paragraphs an earlier application
+        // wrote (they are in `heading_applied`, all targets), so preflight must not derive a
+        // different heading from their prefix and reject a map over a lock Apply never writes.
+        // The skip requires `use_map`: outside map mode Apply never consults the provenance and
+        // still writes through the numbering-prefix path, so preflight must keep its lock check
+        // (#10126 round-6 Major, finding 4897064560). The record is stamped with its document id,
+        // so switching documents cannot apply A's decision to B's independent paragraphs
+        // (finding 4897064570). Only paragraphs with no explicit row reach this skip: Apply still
+        // processes explicit rows and clears numbering overrides, so their lock checks stay
+        // (#10126 round-3/5 review). Apply and preflight share this one decision.
         if mapped.is_none()
+            && use_map
             && s.replaying
-            && s.heading_applied_paths.contains(&path)
+            && s.heading_applied.get(&s.document_id()).is_some_and(|paths| paths.contains(&path))
         {
             continue;
         }
@@ -1072,13 +1076,20 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
     // re-promotes it to h2 again). The guard must key on the *paragraphs actually written*, not on
     // a style-id heuristic: a body target writes the default style, so a style-based guard cannot
     // tell an earlier body product from an independent existing body paragraph (#10126 round-5
-    // review). `Session::heading_applied_paths` is recorded by the previous non-replay call and
+    // review). `Session::heading_applied` is recorded by the previous non-replay call and
     // covers all targets; `edit.repeat` sets `replaying` around the nested replay.
-    let applied_paths: BTreeSet<Path> = if s.replaying { s.heading_applied_paths.clone() } else { BTreeSet::new() };
-    // Paths this call actually writes, recorded for a later repeat. On a replay this ends up
-    // equal to `applied_paths` (guarded paragraphs are skipped, nothing new is written), so the
-    // record survives unchanged; on a first call it captures every heading and body write.
-    let mut written: BTreeSet<Path> = BTreeSet::new();
+    // The record belongs to one document: switching to another document with the same path
+    // numbers must not inherit it. Undo/Redo clears the record because those writes were
+    // restored away (#10126 round-6 review, findings 4897064563 / 4897064570).
+    let doc = s.document_id();
+    let applied_paths: BTreeSet<Path> = if s.replaying {
+        s.heading_applied.get(&doc).cloned().unwrap_or_default()
+    } else { BTreeSet::new() };
+    // Paths this call actually writes, recorded for a later repeat. A replay starts from the
+    // recorded set so a no-op replay cannot clear it (a second Repeat would otherwise re-infer
+    // the paragraph and replace the approved target). A fresh application starts empty and
+    // captures every heading and body write (#10126 round-6, findings 4897064567 / 4897075174).
+    let mut written: BTreeSet<Path> = applied_paths.clone();
 
     let paths = s.doc.para_paths(StoryRef::Body);
     let field_paths = field_path_set(s);
@@ -1186,9 +1197,9 @@ fn apply_heading_styles(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
 
-    // Record this call's actual writes for a later `edit.repeat`. On a replay these are the same
-    // paragraphs as the guard (nothing new was written), so the record survives intact.
-    s.heading_applied_paths = written;
+    // Record this call's actual writes, stamped with the owning document, for a later repeat.
+    // On a replay `written` already contains the guarded paths, so a no-op keeps the record.
+    s.heading_applied.insert(doc, written);
     s.status = format!("Heading styles applied: {new_headings} new, {releveled} releveled, {set_body} body");
     Ok(json!({
         "newHeadings": new_headings,
@@ -2113,6 +2124,75 @@ mod tests {
         s.run("edit.repeat", &json!({})).unwrap();
         assert_eq!(style(&s, 0), "Normal", "repeat must not re-promote the earlier Body product to Heading2");
         assert_eq!(style(&s, 1), "Heading2", "repeat leaves the inferred Heading2 intact");
+    }
+
+    #[test]
+    fn repeat_twice_keeps_the_recorded_paragraph() {
+        // A no-op replay writes nothing, so it must not replace the provenance with an empty set:
+        // a second Repeat would otherwise re-infer `1.1` and flip the approved Heading1 to
+        // Heading2 (#10126 round-6 review, findings 4897064567 / 4897075174).
+        let mut s = session("1.1 Scope");
+        let map = json!({"map": [{"styleId": "Normal", "target": "h1"}]});
+        s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(style(&s, 0), "Heading1");
+        s.run("edit.repeat", &json!({})).unwrap();
+        s.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&s, 0), "Heading1", "the second repeat must keep the recorded Heading1");
+    }
+
+    #[test]
+    fn undo_invalidates_the_recorded_paragraph() {
+        // Undo restores the pre-apply style but the provenance must not survive it: otherwise a
+        // Repeat sees a recorded path, skips the paragraph and reports unchanged instead of
+        // re-applying its numbering prefix (#10126 round-6 review, finding 4897064563).
+        let mut s = session("1.1 Scope");
+        let map = json!({"map": [{"styleId": "Heading1", "target": "keep"}]});
+        s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(style(&s, 0), "Heading2", "prefix inference records the write");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(style(&s, 0), "Normal", "undo restores the original style");
+        s.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&s, 0), "Heading2", "replay after undo must re-apply, not skip");
+    }
+
+    #[test]
+    fn recorded_paragraphs_are_scoped_to_their_document() {
+        // Provenance from document A must not suppress prefix inference for the same path in an
+        // independent document B, and must still work when the session returns to A
+        // (#10126 round-6 review, finding 4897064570).
+        let mut s = session("1.1 Scope");
+        let a = s.document_id();
+        let map = json!({"map": [{"styleId": "Heading1", "target": "body"}]});
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+        s.run("tools.applyHeadingStyles", &map).unwrap();
+        assert_eq!(style(&s, 0), "Normal", "A's Heading1 became the Body target");
+
+        let b = s.add_document(Document::from_text("1.1 Scope"));
+        s.activate(b).unwrap();
+        s.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&s, 0), "Heading2", "B's own paragraph must still be inferred");
+
+        s.activate(a).unwrap();
+        s.run("edit.repeat", &json!({})).unwrap();
+        assert_eq!(style(&s, 0), "Normal", "returning to A keeps its recorded Body product");
+    }
+
+    #[test]
+    fn prefix_only_replay_keeps_the_lock_check() {
+        // Bot's scenario: with Heading2 locked, Stop Protection, `{}` on Normal `1.1 Scope`,
+        // then Undo restores the protection. A prefix-only replay ignores the recorded paths in
+        // Apply and still writes Heading2, so preflight may not skip its lock check just because
+        // the paragraph was recorded (#10126 round-6 review, finding 4897064560).
+        let mut s = session("1.1 Scope");
+        std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Heading2").unwrap().locked = true;
+        s.doc.settings.protect_formatting = false;
+        s.run("tools.applyHeadingStyles", &json!({})).unwrap();
+        assert_eq!(style(&s, 0), "Heading2", "the unlocked first call infers Heading2");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(style(&s, 0), "Normal", "undo restored the pre-apply document");
+        s.doc.settings.protect_formatting = true;
+        let err = s.run("edit.repeat", &json!({})).unwrap_err().to_string();
+        assert!(err.contains("locked"), "prefix-only replay must validate the write: {err}");
     }
 
     #[test]

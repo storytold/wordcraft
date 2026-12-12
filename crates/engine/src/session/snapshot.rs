@@ -136,7 +136,7 @@ impl Session {
             picture_looks: _,
             last_command: _,
             replaying: _,
-            heading_applied_paths: _,
+            heading_applied: _,
             recording: _,
             macros: _,
             versions: _,

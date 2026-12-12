@@ -279,7 +279,7 @@ impl Session {
             status: _,
             last_command: _,
             replaying: _,
-            heading_applied_paths: _,
+            heading_applied: _,
             recording: _,
             macros: _,
             building_blocks: _,

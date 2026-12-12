@@ -250,6 +250,11 @@ impl Session {
         self.redo.push(Arc::new(cur));
         // Undo swaps the whole body back: a composition belongs to the text it showed.
         self.note_body_replaced();
+        // The undo restored a document in which the recorded heading write no longer exists.
+        // Keeping it would make a later Repeat skip that paragraph instead of re-applying its
+        // prefix (#10126 round-6 review, finding 4897064563). Only this document's entry is
+        // invalidated; another document's record stays available when it becomes active again.
+        self.heading_applied.remove(&self.document_id);
         self.refresh_math_session();
         self.touch();
         true
@@ -276,6 +281,8 @@ impl Session {
         };
         self.history.push(Arc::new(cur));
         self.note_body_replaced();
+        // Redo swaps the body again; a recorded heading path from before the undo is stale.
+        self.heading_applied.remove(&self.document_id);
         self.refresh_math_session();
         self.touch();
         true

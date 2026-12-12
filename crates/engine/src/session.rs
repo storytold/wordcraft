@@ -217,10 +217,13 @@ pub struct Session {
     /// Set by `edit.repeat` just before it replays the last mutating command, so a handler can
     /// tell a replay from a first call. Consumed by the handler it is meant for (#10126 review).
     pub replaying: bool,
-    /// Paragraphs the last `applyHeadingStyles` actually wrote (all targets, heading and body).
-    /// An `edit.repeat` replay treats these as products of that earlier application and leaves
-    /// them alone; paragraphs not in the set still get prefix inference (#10126 round-5 review).
-    pub heading_applied_paths: BTreeSet<Path>,
+    /// Paragraphs each document's last `applyHeadingStyles` actually wrote, keyed by document id:
+    /// an `edit.repeat` replay leaves those paragraphs alone, but switching to another document
+    /// (same paths, different paragraphs) must not inherit the record, and returning to the first
+    /// document must still find its own record. Undo/Redo clears the active document's entry
+    /// because the recorded write no longer exists in the restored document. A no-op replay
+    /// carries the entry forward instead of replacing it with an empty set (#10126 round-6 review).
+    pub heading_applied: std::collections::BTreeMap<u64, BTreeSet<Path>>,
     /// Macro being recorded: (name, steps).
     pub recording: Option<(String, Vec<(String, Value)>)>,
     pub macros: std::collections::BTreeMap<String, Vec<(String, Value)>>,
