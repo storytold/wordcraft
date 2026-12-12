@@ -596,6 +596,16 @@ impl<'e> Breaker<'e> {
     fn measure(&self, pl: &ParaLayout, range: (usize, usize)) -> Measure {
         let rp = &self.rp;
         let Extents { mut asc, mut desc, obj_asc, obj_desc, text, single } = self.extents(pl, range);
+        // A line of pictures alone that ends the paragraph takes its font height from the
+        // paragraph mark, not from the pictures' runs (Word for Windows: a 50 pt picture
+        // under an 8 pt mark in an 83 pt run is a 50 pt line, not the run's 95).
+        if !text
+            && obj_asc + obj_desc > 0.0
+            && range.1 >= self.n
+            && let Some(st) = pl.styles.get(self.mark_style as usize)
+        {
+            (asc, desc) = st.line_extent();
+        }
         let mut text_natural = asc + desc;
         let font_desc = desc;
         desc = desc.max(obj_desc);

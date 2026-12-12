@@ -8625,6 +8625,9 @@ fn picture_auto_spacing_leading() {
         let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
         p.props.line_spacing = Some(LineSpacing::Multiple(multiple));
         let chr = wordcraft_doc::CharProps { font: Some("Arial".into()), size: Some(10.0), ..Default::default() };
+        // The picture-only line reads the paragraph mark's font, so the mark carries the
+        // same font here and the expectation below stays unambiguous (see the next test).
+        p.mark = chr.clone();
         p.insert_object(0, picture(144.0, 144.0, Default::default()), &chr).unwrap();
         if manual_break {
             p.insert_text(p.len(), &wordcraft_doc::para::LINE_BREAK.to_string(), &chr).unwrap();
@@ -8639,6 +8642,24 @@ fn picture_auto_spacing_leading() {
         assert!((line.height - expected).abs() < 0.01, "{multiple}: {} vs {expected}", line.height);
         assert!((line.baseline - line.top - 144.0).abs() < 0.01, "the picture stands on the baseline");
     }
+}
+
+/// A picture-only last line takes its font height from the paragraph mark, not from the
+/// picture's run: Word for Windows draws a 50 pt picture under an 8 pt mark in an 83 pt run
+/// as a 50 pt line, not the run's 95.
+#[test]
+fn picture_only_line_takes_the_paragraph_mark_s_font_height() {
+    use wordcraft_doc::props::LineSpacing;
+    let mut d = Document::from_text("");
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.line_spacing = Some(LineSpacing::Multiple(1.0));
+    p.mark = wordcraft_doc::CharProps { font: Some("Arial".into()), size: Some(8.0), ..Default::default() };
+    let chr = wordcraft_doc::CharProps { font: Some("Arial".into()), size: Some(83.0), ..Default::default() };
+    p.insert_object(0, picture(50.0, 50.0, Default::default()), &chr).unwrap();
+    let l = lay(&d);
+    let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!() };
+    let line = &para.lines[0];
+    assert!((line.height - 50.0).abs() < 1.0, "the 8 pt mark's line is the 50 pt picture: {}", line.height);
 }
 
 /// A text box is no picture: a line of one, alone or beside a picture, keeps the font's descent
