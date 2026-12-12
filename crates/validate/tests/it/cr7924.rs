@@ -715,6 +715,68 @@ fn a_footer_copy_in_the_trailing_comment_does_not_shadow_the_real_footer() {
     }
 }
 
+/// A copy of `zip`'s footer record with only the ignored directory-size
+/// field changed: a duplicate pointer to the same directory (start, count).
+fn duplicate_footer(zip: &[u8]) -> Vec<u8> {
+    let mut copy = zip[zip.len() - 22..].to_vec();
+    copy[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    copy
+}
+
+#[test]
+fn a_duplicate_pointer_comment_is_the_same_selection_on_both_sides_of_a_split() {
+    let ordinary = Doc::minimal().build();
+    let commented = with_comment(ordinary.clone(), &duplicate_footer(&ordinary));
+    // Alone, the comment is a duplicate pointer to the archive's own
+    // directory: not a second archive and no alternative boundary, so the
+    // archive passes with no boundary note.
+    let alone = validate_bytes(&commented);
+    assert!(!concatenated(&alone) && !noted(&alone), "{alone:?}");
+    assert_eq!(alone.verdict, Verdict::Pass, "{alone:?}");
+    // Doubled, both slices certify through the exemption: the split is a
+    // concatenation, not an unresolved boundary.
+    let doubled = pair(&commented, &commented);
+    assert!(concatenated(&doubled), "{doubled:?}");
+    assert_eq!(doubled.verdict, Verdict::Fail, "{doubled:?}");
+    // As the first slice of a split with a plain second archive.
+    let leading = pair(&commented, &ordinary);
+    assert!(concatenated(&leading), "{leading:?}");
+    assert_eq!(leading.verdict, Verdict::Fail, "{leading:?}");
+    // As the trailing slice of a split behind a different first archive.
+    let mut recs = records(Doc::minimal());
+    recs.push(Record::new("word/media/blob.bin", 0, b"payload"));
+    let other = raw_zip::build(&recs);
+    let other_commented = with_comment(other.clone(), &duplicate_footer(&other));
+    let trailing = pair(&ordinary, &other_commented);
+    assert!(concatenated(&trailing), "{trailing:?}");
+    assert_eq!(trailing.verdict, Verdict::Fail, "{trailing:?}");
+}
+
+#[test]
+fn a_comment_that_is_not_a_duplicate_pointer_stays_unresolved() {
+    let ordinary = Doc::minimal().build();
+    // The duplicate record with one extra byte after it is not exactly one
+    // record: the boundary stays unresolved.
+    let mut padded = duplicate_footer(&ordinary);
+    padded.push(b'x');
+    let report = validate_bytes(&with_comment(ordinary.clone(), &padded));
+    assert!(!concatenated(&report), "{report:?}");
+    assert!(noted(&report), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    // A lone record declaring a different directory — another count, or a
+    // directory that is not there at all — is not a duplicate pointer.
+    let real = ordinary.len() - 22;
+    let real_count = u16::from_le_bytes(ordinary[real + 10..real + 12].try_into().unwrap());
+    for (label, comment) in
+        [("different count", footer_copy_with_count(&ordinary, real_count - 1)), ("implausible directory", implausible_footer(1_000_000))]
+    {
+        let report = validate_bytes(&with_comment(ordinary.clone(), &comment));
+        assert!(!concatenated(&report), "{label}: {report:?}");
+        assert!(noted(&report), "{label}: {report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+    }
+}
+
 /// A stub-prefixed archive is one archive, but comment ownership is never
 /// adjudicated: a declared comment holding an EOCD signature start (a footer
 /// record, or archive bytes carrying one) leaves the boundary unresolved,

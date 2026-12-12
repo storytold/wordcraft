@@ -1100,9 +1100,13 @@ fn check_concatenated_archives(bytes: &[u8], readable: bool, acc: &mut Acc) {
         // told apart from a footer the comment hides, so no split is certified from this footer or
         // from any record starting inside its comment span, and the boundary is reported
         // unresolved below. A comment holding no signature start hides no candidate — the scan
-        // only ever reacts to signature starts — so nothing is skipped for it either.
+        // only ever reacts to signature starts — so nothing is skipped for it either. The one
+        // exception is a comment consisting of exactly one record that declares this footer's
+        // own directory (see `duplicate_pointer_comment`): whichever of the two records a
+        // reader believes, it selects the same directory, so the comment hides no alternative
+        // boundary and the footer is treated as if the record were not there.
         let in_bounds_comment = comment != 0 && boundary <= bytes.len();
-        let overlaps_eocd = in_bounds_comment && sig_starts.any_in(footer + 22, boundary);
+        let overlaps_eocd = in_bounds_comment && sig_starts.any_in(footer + 22, boundary) && !duplicate_pointer_comment(bytes, footer, comment);
         // A footer whose comment holds no footer-like record anchors nothing when nothing follows
         // it, and its walk only matters when something follows.
         if !overlaps_eocd && !header_follows && !stub_candidate {
@@ -1652,18 +1656,22 @@ fn zip64_directory_for_footer(bytes: &[u8], eocd: usize) -> Option<DirectoryView
 /// comment can never be made to disappear. When that comment itself holds an
 /// EOCD signature start, the real footer cannot be told apart from the copy,
 /// so certification is withheld and the caller reports the candidate boundary
-/// unresolved rather than guessing which record owns the comment.
+/// unresolved rather than guessing which record owns the comment — unless the
+/// comment is exactly one record declaring the footer's own directory (see
+/// `duplicate_pointer_comment`), a duplicate pointer that selects the same
+/// directory as the real footer.
 fn standalone_trailing(bytes: &[u8], footer: usize, limits: crate::Limits, walks: &mut FooterWalks) -> Option<bool> {
     observation_contract! {
         rules: "-";
         collections: "-";
         scope: "one whole-slice load of the trailing archive, charged to the scan's shared load allowance";
-        loss: "a trailing comment holding an EOCD signature start, a directory larger than the entry budget, or an exhausted load allowance";
+        loss: "a trailing comment holding an EOCD signature start other than a lone record declaring the footer's own directory, a directory larger than the entry budget, or an exhausted load allowance";
         fallback: "withhold certification; the caller reports the candidate boundary unresolved";
         package_loss: "independent";
     }
 
-    if eocd_start_in(bytes, footer + 22, bytes.len()) {
+    let comment = u16_at(bytes, footer + 20).unwrap_or(0);
+    if eocd_start_in(bytes, footer + 22, bytes.len()) && !duplicate_pointer_comment(bytes, footer, comment) {
         return None;
     }
     walks.load_trailing(bytes, footer, limits)
@@ -1675,6 +1683,25 @@ fn standalone_trailing(bytes: &[u8], footer: usize, limits: crate::Limits, walks
 /// bounded too.
 fn eocd_start_in(bytes: &[u8], start: usize, end: usize) -> bool {
     (start..end).any(|at| at + 22 <= bytes.len() && u32_at(bytes, at) == Some(0x0605_4B50))
+}
+
+/// Whether the footer at `footer` declares a comment consisting of exactly
+/// one EOCD record that declares the same directory (start, count) as the
+/// footer itself. Such a comment is a duplicate pointer to the directory the
+/// footer already selects: it is not a second archive, it introduces no
+/// alternative boundary, and a reader selecting either record lands on the
+/// same directory, so the comment does not make a boundary unresolved. Any
+/// other EOCD-bearing comment — a record declaring a different directory,
+/// bytes before or after the record, or more than one record — is not a
+/// duplicate pointer; its ownership is never adjudicated.
+fn duplicate_pointer_comment(bytes: &[u8], footer: usize, comment: u16) -> bool {
+    if comment != 22 {
+        return false;
+    }
+    let inner = footer + 22;
+    u32_at(bytes, inner) == Some(0x0605_4B50)
+        && u32_at(bytes, inner + 16) == u32_at(bytes, footer + 16)
+        && u16_at(bytes, inner + 10) == u16_at(bytes, footer + 10)
 }
 
 /// Isolated loading reuses the normal entry, decompression and XML budgets. `None` when the slice is not a
