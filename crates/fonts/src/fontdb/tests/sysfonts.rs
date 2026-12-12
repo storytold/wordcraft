@@ -884,6 +884,18 @@ fn document_fonts_leave_with_the_last_document_that_embeds_them() {
     assert!(!db.face("Corporate Sans", "Regular").named("Corporate Sans"));
 }
 
+/// The test helper that removes document fonts by family forgets the files they came from, so a
+/// test adding the same file again (layout tests share one font list) gets its faces back.
+#[test]
+fn document_fonts_removed_by_family_can_be_added_again() {
+    let (db, a, _) = corporate_sans();
+    assert!(db.add_document_fonts(vec![a.clone()]) > 0);
+    db.remove_document_fonts(&["Corporate Sans"]);
+    assert!(!db.has_family("Corporate Sans"));
+    assert!(db.add_document_fonts(vec![a.clone()]) > 0, "the same file loads again");
+    assert!(db.has_family("Corporate Sans"));
+}
+
 /// A document closed and opened again gets the faces it had back, not another copy of them: faces
 /// are never freed (`FaceRef`), so loading the file again on every open would grow memory each time
 /// the same document is opened and closed.

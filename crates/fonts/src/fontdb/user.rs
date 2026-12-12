@@ -586,9 +586,12 @@ impl FontDb {
     }
 
     /// Remove document fonts added for `families`: their faces leave the font list
-    /// and cached fallback choices are forgotten ([`FontDb::generation`]).
+    /// and cached fallback choices are forgotten ([`FontDb::generation`]). The records of the
+    /// files they came from go too, so adding the same file again loads it again.
     #[cfg(any(test, feature = "test-support"))]
     pub fn remove_document_fonts(&self, families: &[&str]) {
+        // The document lock first, as `set_document_fonts` takes it.
+        let mut document = self.write_document();
         let ids: Vec<u32> = {
             let faces = self.read_faces();
             faces.iter().filter(|f| families.iter().any(|name| f.named(name))).map(|f| f.id).collect()
@@ -597,6 +600,8 @@ impl FontDb {
             return;
         }
         self.faces.write().unwrap_or_else(|e| e.into_inner()).retain(|f| !ids.contains(&f.id));
+        document.retain(|_, file| !file.ids.iter().any(|id| ids.contains(id)));
+        drop(document);
         self.fonts_changed();
     }
 
