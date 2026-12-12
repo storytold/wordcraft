@@ -365,7 +365,9 @@ fn copy_member(s: &mut Session, pos: &Pos, index: usize) -> CmdResult {
     let text = f.clipboard_text();
     let r = super::edit::copy_result(s, f, text)?;
     if let Some(f) = &s.clipboard {
-        s.clip_history.push(f, &s.clipboard_text);
+        let styles = s.clipboard_styles.clone().unwrap_or_else(|| s.doc.styles.clone());
+        let numbering = s.clipboard_numbering.clone().unwrap_or_else(|| s.doc.numbering.clone());
+        s.clip_history.push(f, &s.clipboard_text, styles, numbering);
     }
     Ok(r)
 }

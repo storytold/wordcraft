@@ -1,8 +1,11 @@
 //! Undo, clipboard, find & replace, Go To, Format Painter.
 
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
-use wordcraft_doc::{Path, Pos, StoryRef};
+use wordcraft_doc::styles::StyleSheet;
+use wordcraft_doc::{Numbering, Path, Pos, StoryRef};
 
 use super::{delete_selection, find_pattern, pos_json, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -76,7 +79,11 @@ pub fn specs() -> Vec<CommandSpec> {
         .key("Mod+Y / Mod+Shift+Z")
         .pure(),
         CommandSpec::new("edit.cut", "Cut", LINKED_CLIPBOARD_LOCATION, cut).key("Mod+X").when(has_sel),
-        CommandSpec::new("edit.copy", "Copy", LINKED_CLIPBOARD_LOCATION, copy).key("Mod+C / Mod+Insert").pure().when(has_sel),
+        CommandSpec::new("edit.copy", "Copy", LINKED_CLIPBOARD_LOCATION, copy)
+            .key("Mod+C / Mod+Insert")
+            .params(r#"{"keepEmptyEndpoint"?: bool (keep a real empty last paragraph selected at offset 0, as nav.copy does)}"#)
+            .pure()
+            .when(has_sel),
         // Word's Spike (Ctrl+F3, Ctrl+Shift+F3; ⌘ on the Mac): the AutoText entry "Spike", so Quick
         // Parts and AutoText insert it without emptying it, as in Word.
         CommandSpec::new("edit.spike", "Spike", "Editing", spike).key("Mod+F3").when(has_text_sel),
@@ -191,13 +198,13 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// Copy the selected text, object, or table cells to the clipboard.
-fn copy(s: &mut Session, _: &Value) -> CmdResult {
+fn copy(s: &mut Session, v: &Value) -> CmdResult {
     let whole = super::table::selected_table(s);
-    copy_with(s, whole.as_ref())
+    copy_with(s, whole.as_ref(), p::bool(v, "keepEmptyEndpoint").unwrap_or(false))
 }
 
 /// Copy, `whole` being the table the selection covers whole, if it does.
-fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
+fn copy_with(s: &mut Session, whole: Option<&Path>, keep_empty_endpoint: bool) -> CmdResult {
     let (a, b) = s.sel.ordered();
     // Whole table cells selected copy as a table, even empty ones (their selection has no
     // length): the whole table, or a table of just the selected rows or cells (#1744).
@@ -209,12 +216,15 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
     let f = match table {
         Some(f) => f,
         None if a == b => return Ok(json!({"text": ""})),
+        None if keep_empty_endpoint => s.doc.copy_range_keeping_endpoint(&a, &b),
         None => s.doc.copy_range(&a, &b),
     };
     let text = f.clipboard_text();
     let r = copy_result(s, f, text)?;
     if let Some(f) = &s.clipboard {
-        s.clip_history.push(f, &s.clipboard_text);
+        let styles = s.clipboard_styles.clone().unwrap_or_else(|| s.doc.styles.clone());
+        let numbering = s.clipboard_numbering.clone().unwrap_or_else(|| s.doc.numbering.clone());
+        s.clip_history.push(f, &s.clipboard_text, styles, numbering);
     }
     Ok(r)
 }
@@ -251,6 +261,7 @@ pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResu
     s.clipboard_text = text;
     s.clipboard = Some(f);
     s.clipboard_styles = Some(d.styles);
+    s.clipboard_numbering = Some(s.doc.numbering.clone());
     s.clipboard_html = html;
     s.clipboard_rtf = rtf;
     Ok(r)
@@ -259,7 +270,7 @@ pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResu
 /// Cut the selection, selected object, or whole table cells to the clipboard and remove it from the document.
 fn cut(s: &mut Session, _: &Value) -> CmdResult {
     let whole = super::table::selected_table(s);
-    let r = copy_with(s, whole.as_ref())?;
+    let r = copy_with(s, whole.as_ref(), false)?;
     // A whole table selected: Cut removes the table, as Delete Table does (#1744). With Track
     // Changes on, the cut below marks its text deleted (a tracked cut may become a move).
     if !s.doc.settings.track_changes
@@ -317,16 +328,20 @@ fn insert_spike(s: &mut Session, _: &Value) -> CmdResult {
 /// else another program's HTML or RTF (#687). The system clipboard's text has none, so it pastes
 /// as Keep Text Only does.
 fn paste(s: &mut Session, v: &Value) -> CmdResult {
-    let pasted = super::paste::paste_content(s, v)?;
-    if let super::paste::Pasted::Fragment(frag) = &pasted
-        && super::paste_cells::paste_over_selection(s, frag)?
-    {
-        return sel_result(s);
-    }
-    super::column::delete_cell_segments(s)?;
+    let (pasted, source_styles, source_numbering) = super::paste::paste_content_with_styles(s, v)?;
     match pasted {
-        super::paste::Pasted::Fragment(frag) => super::paste::insert(s, frag)?,
-        super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
+        super::paste::Pasted::Fragment(mut frag) => {
+            super::paste::adopt_fragment_styles(s, &mut frag, &source_styles, &source_numbering);
+            if super::paste_cells::paste_over_selection(s, &frag)? {
+                return sel_result(s);
+            }
+            super::column::delete_cell_segments(s)?;
+            super::paste::insert(s, frag)?;
+        }
+        super::paste::Pasted::Text(text) => {
+            super::column::delete_cell_segments(s)?;
+            super::paste::insert_text(s, &text)?;
+        }
     }
     sel_result(s)
 }
@@ -334,9 +349,12 @@ fn paste(s: &mut Session, v: &Value) -> CmdResult {
 /// Paste as Nested Table: like Paste, but a copied table goes inside the cell the caret is in
 /// instead of laying its rows or cells over the table (#6739).
 fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
-    match super::paste::paste_content(s, v)? {
-        super::paste::Pasted::Fragment(frag) => super::paste::insert_as_is(s, frag)?,
-        super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
+    match super::paste::paste_content_with_styles(s, v)? {
+        (super::paste::Pasted::Fragment(mut frag), source_styles, source_numbering) => {
+            super::paste::adopt_fragment_styles(s, &mut frag, &source_styles, &source_numbering);
+            super::paste::insert_as_is(s, frag)?;
+        }
+        (super::paste::Pasted::Text(text), _, _) => super::paste::insert_text(s, &text)?,
     }
     sel_result(s)
 }
@@ -363,6 +381,10 @@ const CLIP_PREVIEW_CHARS: usize = 120;
 #[derive(Clone, Debug)]
 pub struct ClipItem {
     pub fragment: Fragment,
+    /// The styles and list definitions the fragment referenced when it was copied. Keeping them
+    /// with the item stops a later copy in another document from changing its formatting.
+    pub styles: Arc<StyleSheet>,
+    pub numbering: Arc<Numbering>,
     /// Its plain text.
     pub text: String,
     /// Rough memory use.
@@ -411,7 +433,7 @@ impl ClipHistory {
         self.items.is_empty()
     }
 
-    pub(crate) fn push(&mut self, f: &Fragment, text: &str) {
+    pub(crate) fn push(&mut self, f: &Fragment, text: &str, styles: Arc<StyleSheet>, numbering: Arc<Numbering>) {
         // Text plus per-paragraph overhead, plus the picture bytes the fragment keeps alive.
         let paras = text.matches('\n').count().saturating_add(f.blocks.len()).saturating_add(f.parts.len()).saturating_add(1);
         let media = f.media.values().map(|m| m.len()).fold(0, usize::saturating_add);
@@ -419,11 +441,15 @@ impl ClipHistory {
         if bytes > CLIP_ITEM_BYTES || f.blocks.is_empty() {
             return;
         }
-        // Copying the same thing again doesn't add a second item.
-        if self.items.first().is_some_and(|i| i.text == text && i.fragment == *f) {
+        // Copying the same thing again doesn't add a second item, but the same text with a
+        // different source stylesheet or numbering is a different formatting choice and must
+        // stay in the history so the item matches the live clipboard.
+        if self.items.first().is_some_and(|i| {
+            i.text == text && i.fragment == *f && *i.styles == *styles && *i.numbering == *numbering
+        }) {
             return;
         }
-        self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), bytes });
+        self.items.insert(0, ClipItem { fragment: f.clone(), styles, numbering, text: text.to_string(), bytes });
         self.items.truncate(CLIP_MAX_ITEMS);
         while self.items.len() > 1 && self.items.iter().map(|i| i.bytes).sum::<usize>() > CLIP_TOTAL_BYTES {
             self.items.pop();
@@ -462,30 +488,37 @@ fn clip_index(s: &Session, v: &Value) -> Result<usize, CmdError> {
 }
 
 /// Paste a collected item through the normal paste path. The clipboard itself stays as it was.
-fn paste_clip(s: &mut Session, f: Fragment) -> CmdResult {
-    let saved = s.clipboard.replace(f);
+fn paste_clip(s: &mut Session, item: &ClipItem) -> CmdResult {
+    let saved = s.clipboard.replace(item.fragment.clone());
+    let saved_styles = s.clipboard_styles.replace(item.styles.clone());
+    let saved_numbering = s.clipboard_numbering.replace(item.numbering.clone());
     let r = paste(s, &json!({}));
     s.clipboard = saved;
+    s.clipboard_styles = saved_styles;
+    s.clipboard_numbering = saved_numbering;
     r
 }
 
 fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
     let i = clip_index(s, v)?;
-    let f = s.clip_history.items.get(i).map(|x| x.fragment.clone()).ok_or_else(|| CmdError::Params("no such clipboard item".into()))?;
-    paste_clip(s, f)
+    let item = s.clip_history.items.get(i).cloned().ok_or_else(|| CmdError::Params("no such clipboard item".into()))?;
+    paste_clip(s, &item)
 }
 
 /// Every collected item, in the order they were copied (one undo step).
 fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
-    let all: Vec<Fragment> = s.clip_history.items.iter().rev().map(|x| x.fragment.clone()).collect();
+    let all: Vec<ClipItem> = s.clip_history.items.iter().rev().cloned().collect();
     let multiple = all.len() > 1;
-    for f in all {
+    for item in &all {
         if multiple {
             // Insert each item at the end of the last one. Cell paste can overwrite a
-            // previous item or insert rows ahead of it.
-            super::paste::insert_as_is(s, f)?;
+            // previous item or insert rows ahead of it. The item still brings its own styles
+            // and list definitions, just like a single-item paste.
+            let mut frag = item.fragment.clone();
+            super::paste::adopt_fragment_styles(s, &mut frag, &item.styles, &item.numbering);
+            super::paste::insert_as_is(s, frag)?;
         } else {
-            return paste_clip(s, f);
+            return paste_clip(s, item);
         }
     }
     sel_result(s)
@@ -1088,5 +1121,32 @@ mod shortcut_tests {
         let restored = crate::keymap::registry_keymap(&registry, &overrides);
         assert_eq!(restored.holder(&chord).as_ref().map(|c| c.id.as_str()), Some("format.bold"));
         assert_eq!(restored.holder(&Chord::parse("Mod+Shift+C").unwrap()).as_ref().map(|c| c.id.as_str()), Some("edit.copyFormat"));
+    }
+}
+
+#[cfg(test)]
+mod clip_history_tests {
+    use super::*;
+
+    #[test]
+    fn history_keeps_same_text_with_different_source_definitions() {
+        let mut h = ClipHistory::default();
+        let frag = Fragment::new(
+            vec![wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::new())],
+            Default::default(),
+            Default::default(),
+        );
+        let styles = Arc::new(StyleSheet::default());
+        let a = Arc::new(Numbering::default());
+        let mut alt = Numbering::default();
+        alt.nums.push(wordcraft_doc::numbering::Num { id: 7, abstract_id: 1, ..Default::default() });
+        let b = Arc::new(alt);
+
+        h.push(&frag, "Same", styles.clone(), a);
+        assert_eq!(h.len(), 1);
+        h.push(&frag, "Same", styles.clone(), b.clone());
+        assert_eq!(h.len(), 2, "same text with different numbering is a different formatting choice");
+        h.push(&frag, "Same", styles, b);
+        assert_eq!(h.len(), 2, "an identical copy is still deduplicated");
     }
 }

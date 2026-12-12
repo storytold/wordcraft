@@ -479,8 +479,9 @@ pub(super) fn cover_page(s: &mut Session, v: &Value) -> CmdResult {
 /// margin need), unless a paragraph in it has a drop cap for None to take away.
 pub(super) fn drop_cap_off(s: &Session) -> Option<&'static str> {
     let why = drop_cap_selection_off(s)?;
-    let story = s.sel.focus.story;
-    let has_cap = crate::cmd::selected_paths(s).iter().any(|path| s.doc.para(story, path).is_some_and(|p| p.props.drop_cap.is_some()));
+    let has_cap = crate::cmd::selected_positions(s)
+        .iter()
+        .any(|at| s.doc.para(at.story, &at.path).is_some_and(|p| p.props.drop_cap.is_some()));
     (!has_cap).then_some(why)
 }
 
@@ -494,12 +495,11 @@ fn drop_cap_first_letter(first: Option<char>) -> Option<&'static str> {
 
 /// The same check for every selected paragraph, as the command formats them all.
 fn drop_cap_selection_off(s: &Session) -> Option<&'static str> {
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
-        if path.cell().is_some() {
+    for at in crate::cmd::selected_positions(s) {
+        if at.path.cell().is_some() {
             return Some("drop caps can't go in a table");
         }
-        let first = s.doc.para(story, &path).and_then(|p| p.text.chars().next());
+        let first = s.doc.para(at.story, &at.path).and_then(|p| p.text.chars().next());
         if let Some(why) = drop_cap_first_letter(first) {
             return Some(why);
         }
