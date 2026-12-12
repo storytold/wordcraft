@@ -134,6 +134,9 @@ pub struct Session {
     /// follows (`cmd::review`). It names its document and selection, so it is shared by the open
     /// documents and stops counting once either changes.
     pub(crate) review_target: Option<crate::cmd::review::ReviewTarget>,
+    /// Actual post-edit selection recorded by a command (e.g. `edit.replace`) before advancing
+    /// the caret to the next match, used to map scoped Find results accurately.
+    pub(crate) edit_after: Option<Selection>,
     /// Undo and redo steps. Shared so `run` can snapshot both stacks cheaply (a pointer per
     /// step) and put them back exactly when a command fails.
     history: Vec<Arc<Undo>>,

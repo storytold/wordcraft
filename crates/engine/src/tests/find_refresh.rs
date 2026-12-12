@@ -121,3 +121,213 @@ fn replacement_keeps_cleared_navigation_results_empty() {
         assert!(s.find_results().is_empty(), "replacement must not repopulate cleared Navigation results");
     }
 }
+
+#[test]
+fn selection_limited_results_follow_edits_before_and_across_paragraphs() {
+    let mut s = crate::Session::new(Document::from_text("cat cat cat"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 4), "focus": Pos::body(0, 7)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "cat", "in": "selection"}));
+    assert_eq!(offsets(&mut s), [(4, 7)]);
+
+    // Typing before the selection shifts the bounds forward so the searched match stays in scope.
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "text.insert", json!({"text": "x "}));
+    assert_eq!(offsets(&mut s), [(6, 9)]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(offsets(&mut s), [(4, 7)]);
+
+    // Deleting the leading "cat " shifts the bounds to 0..3; the third "cat" (now at 4..7) stays out of scope.
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 4)}));
+    run(&mut s, "text.delete", json!({}));
+    assert_eq!(offsets(&mut s), [(0, 3)]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(offsets(&mut s), [(4, 7)]);
+
+    // Splitting a paragraph before the selection moves its path to paragraph 1, and undo moves it back.
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "text.newParagraph", json!({}));
+    assert_eq!(s.find_results(), &[(Pos::body(1, 4), Pos::body(1, 7))]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.find_results(), &[(Pos::body(0, 4), Pos::body(0, 7))]);
+}
+
+#[test]
+fn selection_limited_results_track_length_changing_edits_and_clear_when_deleted() {
+    let mut s = crate::Session::new(Document::from_text("cat cat cat"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 7)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "cat", "in": "selection"}));
+    assert_eq!(offsets(&mut s), [(0, 3), (4, 7)]);
+
+    // Replacing the first match with a longer word expands the selection end; the third "cat" stays excluded.
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "edit.replace", json!({"with": "tiger"}));
+    assert_eq!(offsets(&mut s), [(6, 9)]);
+
+    // Deleting the remaining selected range clears scoped results instead of falling back to an unscoped search.
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 10)}));
+    run(&mut s, "text.delete", json!({}));
+    assert!(s.find_results().is_empty());
+    assert!(s.find.results_selection.is_none());
+}
+
+#[test]
+fn undo_and_redo_use_recorded_edit_location_not_live_caret() {
+    let mut s = crate::Session::new(Document::from_text("cat cat"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 4), "focus": Pos::body(0, 7)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "cat", "in": "selection"}));
+    assert_eq!(offsets(&mut s), [(4, 7)]);
+
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 4)}));
+    run(&mut s, "text.delete", json!({}));
+    assert_eq!(offsets(&mut s), [(0, 3)]);
+
+    // Move the caret away before undoing; Undo must still use the recorded edit location.
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(offsets(&mut s), [(4, 7)]);
+
+    // Move the caret away before redoing; Redo must also use the recorded edit location.
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(offsets(&mut s), [(0, 3)]);
+}
+
+#[test]
+fn ambiguous_mapping_without_edit_hint_clears_results() {
+    let mut s = crate::Session::new(Document::from_text("cat cat"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 4), "focus": Pos::body(0, 7)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "cat", "in": "selection"}));
+    let before = s.doc.clone();
+    s.doc = Document::from_text("cat");
+    s.touch();
+    let bounds = s.find.results_selection.clone();
+    s.adjust_results_selection(&before, None, None, bounds);
+    assert!(s.find.results_selection.is_none());
+    assert!(s.find_results().is_empty());
+}
+
+#[test]
+fn set_text_and_history_across_set_text_clear_body_scoped_results_only() {
+    // Successful document.setText with unchanged text clears body-scoped results.
+    let mut s = crate::Session::new(Document::from_text("cat cat"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "cat", "in": "selection"}));
+    run(&mut s, "caret.docStart", json!({}));
+    let depth_before = s.undo_depth();
+    run(&mut s, "document.setText", json!({"text": "cat cat"}));
+    assert!(s.find.results_selection.is_none());
+    assert!(s.find_results().is_empty());
+    assert_eq!(s.undo_depth(), depth_before);
+
+    // Rejected document.setText preserves body-scoped results.
+    let mut s = crate::Session::new(Document::from_text("cat cat"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "cat", "in": "selection"}));
+    run(&mut s, "review.restrict", json!({"mode": "readOnly"}));
+    assert!(s.run("document.setText", &json!({"text": "dog"})).is_err());
+    assert_eq!(offsets(&mut s), [(0, 3)]);
+
+    // Undo and Redo across document.setText clear body-scoped results, but preserve header-scoped results.
+    let mut s = crate::Session::new(Document::from_text("cat"));
+    let part = s.doc.add_part(wordcraft_doc::PartKind::Header, Document::from_text("cat").body);
+    let depth_before = s.undo_depth();
+    run(&mut s, "document.setText", json!({"text": "cat cat"}));
+    assert_eq!(s.undo_depth(), depth_before + 1);
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "cat", "in": "selection"}));
+    assert_eq!(offsets(&mut s), [(0, 3)]);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.find.results_selection.is_none());
+    assert!(s.find_results().is_empty());
+
+    // Scoped search in old body is cleared on Redo across document.setText.
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "cat", "in": "selection"}));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.find.results_selection.is_none());
+    assert!(s.find_results().is_empty());
+
+    // Header-scoped results survive Undo/Redo across document.setText.
+    run(
+        &mut s,
+        "select.range",
+        json!({"anchor": {"story": {"part": part}, "path": [0], "off": 0}, "focus": {"story": {"part": part}, "path": [0], "off": 3}}),
+    );
+    run(&mut s, "edit.advancedFind", json!({"text": "cat", "in": "selection"}));
+    assert_eq!(s.find_results().len(), 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.find_results().len(), 1);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.find_results().len(), 1);
+}
+
+#[test]
+fn replacement_wrapping_to_offset_zero_uses_replacement_range_for_scope() {
+    let mut s = crate::Session::new(Document::from_text("aa aa"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 2), "focus": Pos::body(0, 5)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "aa", "in": "selection"}));
+    assert_eq!(offsets(&mut s), [(3, 5)]);
+
+    // Replace the second "aa" (3..5) with "a"; edit.replace wraps selection to 0..2,
+    // but the scope must map using the replacement at 3..5 -> 2..4 (keeping the leading space),
+    // not the wrapped selection at 0..2.
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 3), "focus": Pos::body(0, 5)}));
+    run(&mut s, "edit.replace", json!({"with": "a"}));
+    assert_eq!(s.sel.ordered(), (Pos::body(0, 0), Pos::body(0, 2)));
+    assert_eq!(s.find.results_selection, Some((Pos::body(0, 2), Pos::body(0, 4))));
+    assert!(s.find_results().is_empty());
+}
+
+#[test]
+fn deleting_equal_content_paragraph_maps_or_clears_correctly() {
+    // Scoped on second identical paragraph: deleting the first shifts path [1] -> [0].
+    let mut s = crate::Session::new(Document::from_text("cat\ncat"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(1, 0), "focus": Pos::body(1, 3)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "cat", "in": "selection"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 0)}));
+    run(&mut s, "text.delete", json!({}));
+    assert_eq!(s.find_results(), &[(Pos::body(0, 0), Pos::body(0, 3))]);
+
+    // Scoped on first identical paragraph: deleting the first clears results instead of retaining [0].
+    let mut s = crate::Session::new(Document::from_text("cat\ncat"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "cat", "in": "selection"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 0)}));
+    run(&mut s, "text.delete", json!({}));
+    assert!(s.find.results_selection.is_none());
+    assert!(s.find_results().is_empty());
+}
+
+#[test]
+fn table_cell_insertions_and_deletions_map_or_clear_scoped_results() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 2}));
+    let cell0 = Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, 0, 0]), off: 0 };
+    let cell1_start = Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, 1, 0]), off: 0 };
+    run(&mut s, "caret.set", json!({"pos": cell0}));
+    run(&mut s, "text.insert", json!({"text": "dog"}));
+    run(&mut s, "caret.set", json!({"pos": cell1_start}));
+    run(&mut s, "text.insert", json!({"text": "cat"}));
+    let cell1_end = Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, 1, 0]), off: 3 };
+    run(&mut s, "select.range", json!({"anchor": cell1_start, "focus": cell1_end}));
+    run(&mut s, "edit.advancedFind", json!({"text": "cat", "in": "selection"}));
+    assert_eq!(s.find_results().len(), 1);
+
+    // Adding a column after the scoped cell preserves its index (1).
+    run(&mut s, "caret.set", json!({"pos": cell1_start}));
+    run(&mut s, "table.insertColumnRight", json!({}));
+    assert_eq!(s.find_results(), &[(cell1_start.clone(), cell1_end.clone())]);
+
+    // Adding a column before the scoped cell shifts its index from 1 to 2.
+    run(&mut s, "caret.set", json!({"pos": cell0}));
+    run(&mut s, "table.insertColumnRight", json!({}));
+    let cell2_start = Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, 2, 0]), off: 0 };
+    let cell2_end = Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, 2, 0]), off: 3 };
+    assert_eq!(s.find_results(), &[(cell2_start.clone(), cell2_end)]);
+
+    // Deleting the scoped cell clears results.
+    run(&mut s, "caret.set", json!({"pos": cell2_start}));
+    run(&mut s, "table.deleteColumn", json!({}));
+    assert!(s.find.results_selection.is_none());
+    assert!(s.find_results().is_empty());
+}
