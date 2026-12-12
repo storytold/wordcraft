@@ -335,6 +335,11 @@ printer is ready, or when the browser host provides its print flow.
 
 ### Physical print sheet layout
 
+Set `reverseOrder: true` in `ui.printSubmit`, `ui.print` or `file.printPdf` to print the
+selected pages from last to first. `ui.printPage` reads or changes the checkbox and
+restarts the preview when it changes. Booklet mode reverses the order of the physical
+sheets and keeps each front with its back.
+
 `ui.printSubmit`, `ui.print` and `file.printPdf` accept `pagesPerSheet`: the integer
 1 (default), 2, 4, 6, 9 or 16, or `"booklet"` / `"bookletReverse"` for left/right binding.
 These settings change only the print PDF, leaving document Page Setup unchanged.

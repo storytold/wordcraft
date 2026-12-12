@@ -21,6 +21,8 @@ impl From<WriteError> for PdfError {
 pub struct PdfOptions {
     /// Physical sheet layout used only by printing.
     pub imposition: imposition::Imposition,
+    /// For booklets, output the last physical sheet first, keeping fronts and backs together.
+    pub reverse_booklet_sheets: bool,
     /// Repeat complete sheet plans (padding never spills into another copy).
     pub sheet_copies: u32,
     /// Collate physical sheet sides when repeating a print job.
@@ -98,6 +100,7 @@ impl Default for PdfOptions {
     fn default() -> Self {
         PdfOptions {
             imposition: Default::default(),
+            reverse_booklet_sheets: false,
             sheet_copies: 1,
             sheet_collate: true,
             pages: None,

@@ -1,0 +1,1 @@
+- 2026-12-11 · File › Print can reverse the page order in the preview, printer job and saved PDF. For booklets it reverses whole sheets and keeps their fronts and backs together (#8192). Readiness estimates unchanged.

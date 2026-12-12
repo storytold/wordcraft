@@ -681,7 +681,7 @@ impl WordApp {
     /// settings choose.
     pub(crate) fn print_pdf_dialog(&mut self) {
         let name = format!("{}.pdf", self.title_stem());
-        let settings = self.ui.print.params();
+        let settings = self.print.settings.params();
         let req = PickRequest::save("export").file_name(name).suggested_extension("pdf").filter(tl!("PDF"), &["pdf"]);
         let _ = self.ask_file(req, AfterPick::PrintPdf { settings });
     }

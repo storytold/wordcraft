@@ -1,8 +1,8 @@
 //! Print settings (#641): which pages go out, how many copies, as a PDF.
 //!
 //! WordCraft prints through a PDF (the host opens it in the system's print flow), so the settings
-//! that can be delivered are the ones that shape the PDF: the page range, odd/even pages, copies
-//! and collation. Physical sheet imposition is shared with the preview; printer choice and duplex
+//! that can be delivered are the ones that shape the PDF: the page range, odd/even pages, output
+//! order, copies and collation. Physical sheet imposition is shared with the preview; printer choice and duplex
 //! are handled by the host.
 //!
 //! Page ranges and copies come from users and control channels, so they are bounded: a range
@@ -80,7 +80,7 @@ pub fn parse_page_range(spec: &str, total: usize) -> Result<Vec<usize>, String> 
 /// What a print job holds: the pages (0-based, copies included, in print order).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrintPlan {
-    /// Page indexes in print order, repeated for copies.
+    /// Logical page indexes in the order used for imposition, repeated for copies.
     pub pages: Vec<usize>,
     /// Distinct pages chosen (before copies).
     pub chosen: usize,
@@ -90,7 +90,8 @@ pub struct PrintPlan {
 /// Works out the print plan for `v` against a layout of `total` pages whose caret and selection
 /// sit on pages `current` (first, last). Params:
 /// `range` (`all` | `current` | `selection` | `custom`; `custom` is implied by `pages`),
-/// `pages` (text like `1-3,5`), `parity` (`all` | `odd` | `even`), `copies` (1–999),
+/// `pages` (text like `1-3,5`), `parity` (`all` | `odd` | `even`), `reverseOrder` (default
+/// false; for booklets it reverses physical sheets after imposition), `copies` (1–999),
 /// `collate` (default true: 1,2,3 1,2,3; false: 1,1,2,2,3,3).
 pub fn plan(v: &Value, total: usize, current: (usize, usize)) -> Result<PrintPlan, CmdError> {
     let bad = |m: String| CmdError::Params(m);
@@ -114,6 +115,9 @@ pub fn plan(v: &Value, total: usize, current: (usize, usize)) -> Result<PrintPla
     if pages.is_empty() {
         return Err(bad("no pages to print with these settings".into()));
     }
+    if reverse_order(v)? && !matches!(imposition(v)?, Imposition::Booklet { .. }) {
+        pages.reverse();
+    }
     let copies = p::u64(v, "copies").unwrap_or(1).clamp(1, u64::from(MAX_COPIES)) as u32;
     let chosen = pages.len();
     let total_out = chosen.checked_mul(copies as usize).filter(|n| *n <= MAX_PRINT_PAGES);
@@ -131,6 +135,13 @@ pub fn plan(v: &Value, total: usize, current: (usize, usize)) -> Result<PrintPla
         }
     }
     Ok(PrintPlan { pages: out, chosen, copies })
+}
+
+fn reverse_order(v: &Value) -> Result<bool, CmdError> {
+    v.get("reverseOrder")
+        .map(|value| value.as_bool().ok_or_else(|| CmdError::Params("reverseOrder must be a boolean".into())))
+        .transpose()
+        .map(|value| value.unwrap_or(false))
 }
 
 /// The `paper` param of a print job: the standard paper (see [`wordcraft_geom::PAPER_SIZES`]) to
@@ -168,8 +179,9 @@ fn imposed_paper(v: &Value, lay: &DocLayout, pages: &[usize]) -> Result<Option<(
     if imposition(v)? == Imposition::Single {
         return Ok(paper);
     }
-    let own = pages.first().and_then(|p| lay.pages.get(*p)).map(|p| (p.w - p.markup, p.h));
-    let Some((w, h)) = paper.or(own) else { return Ok(paper) };
+    // The first selected document page supplies the sheet size in either output order.
+    let paper = paper.or_else(|| pages.iter().min().and_then(|p| lay.pages.get(*p)).map(|p| (p.w - p.markup, p.h)));
+    let Some((w, h)) = paper else { return Ok(None) };
     match v.get("orientation").and_then(Value::as_str).unwrap_or("auto") {
         "auto" => Ok(paper),
         "portrait" => Ok(Some((w.min(h), w.max(h)))),
@@ -186,7 +198,7 @@ pub fn sheets(v: &Value, lay: &DocLayout, current: (usize, usize)) -> Result<Vec
     let mut single = v.clone();
     single["copies"] = json!(1);
     let pages = plan(&single, lay.pages.len(), current)?.pages;
-    imposition(v)?.sheets(lay, &pages, imposed_paper(v, lay, &pages)?).map_err(|e| CmdError::Failed(e.to_string()))
+    imposition(v)?.sheets_in_order(lay, &pages, imposed_paper(v, lay, &pages)?, reverse_order(v)?).map_err(|e| CmdError::Failed(e.to_string()))
 }
 
 impl Session {
@@ -230,6 +242,7 @@ impl Session {
         let opts = wordcraft_pdf::PdfOptions {
             pages: Some(single_plan.pages),
             imposition: imposition(v)?,
+            reverse_booklet_sheets: reverse_order(v)?,
             sheet_copies: plan.copies,
             sheet_collate: p::bool(v, "collate").unwrap_or(true),
             // Repeated pages would repeat the structure tree's entries too.
@@ -291,6 +304,16 @@ mod tests {
         assert_eq!(p(json!({"range": "current", "copies": 1e12})).map(|v| v.len()), Ok(MAX_COPIES as usize));
         assert!(plan(&json!({"copies": 999}), 600, (0, 0)).is_err());
         assert_eq!(p(json!({"copies": -5, "range": "current"})), Ok(vec![2]));
+    }
+
+    #[test]
+    fn reverse_order_preserves_the_page_filter_and_copy_grouping() {
+        let mut settings = json!({"pages": "2-6", "parity": "even", "copies": 2, "reverseOrder": true});
+        assert_eq!(plan(&settings, 7, (0, 0)).unwrap().pages, [5, 3, 1, 5, 3, 1]);
+        settings["collate"] = json!(false);
+        assert_eq!(plan(&settings, 7, (0, 0)).unwrap().pages, [5, 5, 3, 3, 1, 1]);
+        settings["reverseOrder"] = json!("true");
+        assert!(plan(&settings, 7, (0, 0)).is_err());
     }
 
     #[test]

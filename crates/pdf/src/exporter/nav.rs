@@ -142,7 +142,13 @@ impl Exporter<'_> {
     pub(crate) fn outline(&self, pages: &[usize]) -> Option<Outline> {
         let mut flat: Vec<(u8, String, usize, f32, f32)> = Vec::new();
         let numbering = NumberingIndex::new(&self.doc.numbering);
-        for pi in pages {
+        // Heading levels form a hierarchy in document order. Destinations follow the output order.
+        let document_order = (!pages.is_sorted()).then(|| {
+            let mut sorted = pages.to_vec();
+            sorted.sort_unstable();
+            sorted
+        });
+        for pi in document_order.as_deref().unwrap_or(pages) {
             let Some((out, fit)) = self.out_index.get(pi) else { continue };
             let Some(page) = self.lay.pages.get(*pi) else { continue };
             for it in &page.items {

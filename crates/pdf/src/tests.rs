@@ -2145,6 +2145,30 @@ fn outline_keeps_numbered_heading_labels() {
 }
 
 #[test]
+fn print_pdf_keeps_the_outline_hierarchy_when_reversing_pages() {
+    use hayro_syntax::object::{Array, Dict, String as PdfString};
+
+    let mut doc = Document::new();
+    let parent = Paragraph::with_text("Overview", CharProps::default()).styled("Heading1");
+    let mut child = Paragraph::with_text("Details", CharProps::default()).styled("Heading2");
+    child.props.page_break_before = Some(true);
+    doc.body = vec![para_block(parent), para_block(child)];
+    let bytes = export(&doc, &PdfOptions { pages: Some(vec![1, 0]), ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
+    let outline = catalog.get::<Dict<'_>>(b"Outlines").unwrap();
+    let parent = outline.get::<Dict<'_>>(b"First").unwrap();
+    let title = |node: &Dict<'_>| pdf_text_string(node.get::<PdfString<'_>>(b"Title").unwrap().as_bytes());
+    assert_eq!(title(&parent), "Overview");
+    let child = parent.get::<Dict<'_>>(b"First").unwrap();
+    assert_eq!(title(&child), "Details");
+    for (node, output_page) in [(parent, 1), (child, 0)] {
+        let destination = node.get::<Array<'_>>(b"Dest").unwrap().iter::<Dict<'_>>().next().unwrap();
+        assert_eq!(destination, *pdf.pages()[output_page].raw());
+    }
+}
+
+#[test]
 fn outline_after_leading_breaks() {
     use hayro_syntax::object::{Array, Dict};
 
@@ -3459,6 +3483,21 @@ fn imposed_pdf_keeps_text_sheet_geometry_and_copy_boundaries() {
             assert_eq!(pdf.pages().len(), want.len());
         }
     }
+}
+
+#[test]
+fn a_booklet_printing_last_sheet_first_keeps_its_front_back_pairs() {
+    let doc = Document::from_text("ONE\u{c}TWO\u{c}THREE\u{c}FOUR\u{c}FIVE");
+    let opts = PdfOptions {
+        imposition: crate::imposition::Imposition::Booklet { reverse: false },
+        reverse_booklet_sheets: true,
+        sheet_copies: 2,
+        sheet_collate: false,
+        ..Default::default()
+    };
+    let bytes = export(&doc, &opts).unwrap();
+    let actual: Vec<_> = extract_text(&bytes).iter().map(|side| side.split_whitespace().collect::<String>()).collect();
+    assert_eq!(actual, ["THREE", "FOURFIVE", "THREE", "FOURFIVE", "ONE", "TWO", "ONE", "TWO"]);
 }
 
 /// Every supported grid preserves chosen page order and stays within the sheet.
