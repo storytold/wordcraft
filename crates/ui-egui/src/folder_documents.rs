@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use craft::host::PickRequest;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::contract::Show as _;
 use craft::ui::display::Text;
 use egui::Ui;
 use serde_json::{Value, json};

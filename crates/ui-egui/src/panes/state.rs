@@ -12,7 +12,7 @@ use super::{Pane, WordApp};
 /// list lacks in their default order. Each edge shows its panes in this order, the first outermost.
 fn order(app: &WordApp) -> Vec<Pane> {
     let mut order: Vec<Pane> = app.ui.pane_order.iter().filter_map(|key| Pane::from_key(key)).collect();
-    for pane in Pane::ALL {
+    for &pane in Pane::ALL {
         if !order.contains(&pane) {
             order.push(pane);
         }
