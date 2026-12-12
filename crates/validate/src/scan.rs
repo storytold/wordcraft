@@ -1241,7 +1241,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 state.binding_entities.push(entity_declarations(&attrs));
                 note_unresolved_element(&mut state, &mut id, &[]);
                 record_root_profile(&mut state, is_root, &id);
-                let is_alt = enter_alt(&mut state, &id, part, acc, &[], plain_entities.as_ref());
+                let is_alt = enter_alt(&mut state, &id, e.name().as_ref(), part, acc, &[], plain_entities.as_ref());
                 let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &[]);
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
@@ -1293,7 +1293,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 let entity_decls_own = entity_declarations(&attrs);
                 note_unresolved_element(&mut state, &mut id, &decls);
                 record_root_profile(&mut state, is_root, &id);
-                let is_alt = enter_alt(&mut state, &id, part, acc, &entity_decls_own, plain_entities.as_ref());
+                let is_alt = enter_alt(&mut state, &id, e.name().as_ref(), part, acc, &entity_decls_own, plain_entities.as_ref());
                 let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &decls);
                 push_unknown_prefix(&mut out, &state.declared, &decls, id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
@@ -1604,7 +1604,7 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
 /// a different namespace. The expansion only refutes — it never establishes a binding — and
 /// a definite markup-compatibility expansion, a nearer declaration of any other form, or no
 /// definite expansion at all leaves the unresolved treatment untouched.
-fn alt_entity_refuted(state: &State, id: &ElemId, own: &[(String, Option<String>)], entities: Option<&BTreeMap<String, String>>) -> bool {
+fn alt_entity_refuted(state: &State, id: &ElemId, qname: &[u8], own: &[(String, Option<String>)], entities: Option<&BTreeMap<String, String>>) -> bool {
     observation_contract! {
         rules: "-";
         collections: "field.binding_entities*1,type.BTreeMap*1";
@@ -1616,6 +1616,23 @@ fn alt_entity_refuted(state: &State, id: &ElemId, own: &[(String, Option<String>
 
     let Some(entities) = entities else { return false };
     let Some(prefix) = id.unknown.as_deref() else { return false };
+    // The resolver spells an unresolved default namespace and a malformed explicit
+    // prefix with the same empty string. Only the raw name tells them apart: the
+    // default declaration may be borrowed only by a genuinely unprefixed name, and
+    // a supplied prefix must be a name matching the reported one.
+    match qname.iter().position(|&b| b == b':') {
+        None => {
+            if !prefix.is_empty() {
+                return false;
+            }
+        }
+        Some(colon) => {
+            let Ok(raw) = std::str::from_utf8(&qname[..colon]) else { return false };
+            if raw != prefix || !craft_xml::is_name(raw) {
+                return false;
+            }
+        }
+    }
     for scope in std::iter::once(own).chain(state.binding_entities.iter().rev().map(|scope| scope.as_slice())) {
         let mut found: Option<&Option<String>> = None;
         let mut duplicated = false;
@@ -1643,6 +1660,7 @@ fn alt_entity_refuted(state: &State, id: &ElemId, own: &[(String, Option<String>
 fn enter_alt(
     state: &mut State,
     id: &ElemId,
+    qname: &[u8],
     part: &str,
     acc: &mut Acc,
     own: &[(String, Option<String>)],
@@ -1664,7 +1682,7 @@ fn enter_alt(
     // markup-compatibility element at all and earns neither the note nor the branch skip.
     let is_mc = id.ns == Some(NS_MC.as_bytes());
     let mut is_alt = id.local == "AlternateContent" && (is_mc || id.unresolved);
-    if is_alt && !is_mc && alt_entity_refuted(state, id, own, entities) {
+    if is_alt && !is_mc && alt_entity_refuted(state, id, qname, own, entities) {
         is_alt = false;
     }
     if is_alt {

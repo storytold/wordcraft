@@ -154,3 +154,33 @@ fn case3_malformed_doctype_envelopes_do_not_establish_the_binding() {
         assert!(!has_rule(&report, "STRUCT-TC-NO-P"), "{dtd}: {report:?}");
     }
 }
+
+#[test]
+fn case3_malformed_prefixes_do_not_borrow_the_default_declaration() {
+    // The resolver spells an unresolved default namespace and a malformed explicit
+    // prefix with the same empty string. Only a genuinely unprefixed name may borrow
+    // the default declaration's expansion; a supplied prefix must be a valid name
+    // before the lookup may proceed on it.
+    let dtd = r#"<!DOCTYPE w:document [<!ENTITY n "urn:other">]>"#;
+    let build = |body: &str| {
+        let mut doc = Doc::minimal();
+        doc.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0"?>{dtd}<w:document {NS}><w:body><w:tbl><w:tr><w:tc>{body}</w:tc></w:tr></w:tbl></w:body></w:document>"#
+            ),
+        );
+        validate_bytes(&doc.build())
+    };
+    for body in [r#"<:AlternateContent xmlns="&n;"/>"#, r#"<123:AlternateContent xmlns:123="&n;"/>"#] {
+        let report = build(body);
+        assert!(has_mc_note(&report), "{body}: {report:?}");
+        assert!(!has_rule(&report, "STRUCT-TC-NO-P"), "{body}: {report:?}");
+    }
+
+    // Positive control: a genuinely unprefixed wrapper whose default binding is
+    // entity-spelled still refutes on that expansion.
+    let control = build(r#"<AlternateContent xmlns="&n;"><w:p/></AlternateContent>"#);
+    assert!(!has_mc_note(&control), "{control:?}");
+    assert!(has_rule(&control, "STRUCT-TC-NO-P"), "{control:?}");
+}
