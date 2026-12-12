@@ -462,7 +462,7 @@ address are checked (`address_after_a_wide_space_is_an_internet_token`, in craft
 | Keys / setting | Result | Test |
 |---|---|---|
 | Typing over a selection | replaces it (Word's default); with "Typing replaces selected text" off, the text goes in front of the selection, which stays | `typing_over_a_selection_follows_the_replace_selection_option` |
-| Overtype on, typing | each character replaces the one after the caret, never the paragraph mark or an object; Insert switches overtype only with the Insert-key option on (off by default, as in Word) | `overtype_replaces_the_characters_after_the_caret` |
+| Overtype on, typing | each typed character cluster replaces one whole cluster after the caret, stopping at a paragraph mark or object. If the insertion joins the remaining text into a cluster, the caret goes after it. Insert switches overtype only with the Insert-key option on (off by default, as in Word). | `overtype_replaces_the_characters_after_the_caret`, `overtype_keeps_combining_characters_whole_through_autocorrect_history`, `overtype_keeps_caret_after_a_cluster_joined_to_the_untouched_suffix` |
 
 ## Text direction
 

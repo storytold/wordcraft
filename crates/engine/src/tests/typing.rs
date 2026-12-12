@@ -2813,6 +2813,28 @@ fn overtype_keeps_combining_characters_whole_through_autocorrect_history() {
 }
 
 #[test]
+fn overtype_keeps_caret_after_a_cluster_joined_to_the_untouched_suffix() {
+    let original = "e\u{301}x\u{1f1e6}\u{1f1e7}";
+    let joined = "X\u{1f1fa}\u{1f1e6}\u{1f1e7}";
+    let after_flag = "X\u{1f1fa}\u{1f1e6}".len();
+    for paragraphs in [false, true] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+        run(&mut s, "text.overtype", json!({"value": true}));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+        for (command, params, expected, offset) in [
+            ("text.insert", json!({"text": "X\u{1f1fa}", "paragraphs": paragraphs}), joined, after_flag),
+            ("edit.undo", json!({}), original, 0),
+            ("edit.redo", json!({}), joined, after_flag),
+        ] {
+            run(&mut s, command, params);
+            assert_eq!(s.doc.plain_text(StoryRef::Body), expected, "{command}");
+            assert_eq!(s.sel.anchor, Pos::body(0, offset), "{command}: anchor");
+            assert_eq!(s.sel.focus, Pos::body(0, offset), "{command}: focus");
+        }
+    }
+}
+
+#[test]
 fn overtype_counts_typed_clusters_and_stops_before_an_invisible_marker() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("abc"));
     let at = Pos::body(0, 2);

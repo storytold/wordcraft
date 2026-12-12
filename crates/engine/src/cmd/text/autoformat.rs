@@ -3,8 +3,9 @@ use super::{
     Block, Border, BorderStyle, CmdError, CmdResult, ListKind, NumRef, OBJ, Path, Pos, Selection, Session, StoryRef, Table, Value, delete_selection,
     p, sel_result, split_para, type_text_effect,
 };
+use crate::cmd::InsertEffect;
 use std::sync::Arc;
-use wordcraft_doc::cluster::{cluster_starts, next_cluster};
+use wordcraft_doc::cluster::{cluster_starts, is_cluster_boundary, next_cluster};
 
 /// Smart quotes and AutoFormat-as-you-type (lists from "* " / "1. ", dashes).
 fn autoformat(s: &mut Session, text: &str) -> Option<String> {
@@ -41,20 +42,20 @@ pub(crate) fn smart_quote(prev: Option<char>, c: char) -> Option<&'static str> {
 /// File › Options › Advanced before typed text goes in: with "Typing replaces selected text"
 /// off the text goes in front of the selection and leaves it; in overtype the text replaces as
 /// many character clusters after the caret as it has, up to the paragraph's end or an object (picture,
-/// field), which stay.
-pub(super) fn typing_options(s: &mut Session, text: &str) {
+/// field), which stay. Returns whether an overtype range was selected.
+pub(super) fn typing_options(s: &mut Session, text: &str) -> bool {
     if !s.sel.is_collapsed() {
         if !s.prefs.typing_replaces_selection {
             let (start, _) = s.sel.ordered();
             s.sel = Selection::caret(start);
         }
-        return;
+        return false;
     }
     if !s.prefs.overtype || text.contains(['\r', '\n', '\u{2029}', '\u{000B}']) {
-        return;
+        return false;
     }
     let f = s.sel.focus.clone();
-    let Some(para) = s.doc.para_at(&f) else { return };
+    let Some(para) = s.doc.para_at(&f) else { return false };
     let count = if text.is_ascii() { text.len() } else { cluster_starts(text).len() };
     let mut end = f.off;
     for _ in 0..count {
@@ -68,7 +69,27 @@ pub(super) fn typing_options(s: &mut Session, text: &str) {
     if end > f.off {
         // The caret (focus) stays where typing happens; the characters after it are selected.
         s.sel = Selection { anchor: Pos { off: end, ..f.clone() }, focus: f };
+        return true;
     }
+    false
+}
+
+pub(super) fn type_with_overtype_caret(s: &mut Session, text: &str, overtyped: bool) -> Result<InsertEffect, CmdError> {
+    let effect = type_text_effect(s, text)?;
+    let at = &s.sel.focus;
+    if overtyped
+        && let Some(para) = s.doc.para_at(at)
+        && !is_cluster_boundary(&para.text, at.off)
+    {
+        // The inserted text can join the untouched suffix. Keep the caret after the resulting
+        // cluster before AutoCorrect captures its own undo snapshot.
+        let caret = Pos { off: next_cluster(&para.text, at.off), ..at.clone() };
+        if s.pending_at.as_ref() == Some(at) {
+            s.pending_at = Some(caret.clone());
+        }
+        s.sel = Selection::caret(caret);
+    }
+    Ok(effect)
 }
 
 /// `text.insert`: type `text` at the selection as the keyboard does (AutoCorrect and
@@ -81,10 +102,10 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
     if p::bool(v, "paragraphs").unwrap_or(false) {
         return insert_paragraphs(s, text);
     }
-    typing_options(s, text);
+    let overtyped = typing_options(s, text);
     let smart_quote = if raw { None } else { autoformat(s, text) };
     let was_collapsed = s.sel.is_collapsed();
-    let effect = type_text_effect(s, smart_quote.as_deref().unwrap_or(text))?;
+    let effect = type_with_overtype_caret(s, smart_quote.as_deref().unwrap_or(text), overtyped)?;
     let mut outcome = crate::ImeEditOutcome {
         classified: true,
         content_changed: effect.content_changed,
