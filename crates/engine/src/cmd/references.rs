@@ -3,11 +3,13 @@
 use serde_json::{Value, json};
 use wordcraft_doc::numbering::{Counters, LevelSuffix};
 use wordcraft_doc::para::{InlineObject, NoteKind, OBJ};
-use wordcraft_doc::props::{CharProps, TabAlign, TabLeader, TabStop};
+use wordcraft_doc::props::{Align, CharProps, TabAlign, TabLeader, TabStop};
 use wordcraft_doc::section::NumFormat;
-use wordcraft_doc::{Block, Paragraph, PartKind, Path, Pos, StoryRef, para_block};
+use wordcraft_doc::{Block, Blocks, Document, NoteSeparators, Paragraph, PartKind, Path, Pos, StoryRef, para_block};
+use wordcraft_layout::ViewMode;
 
 use super::{delete_selection, sel_result};
+use crate::view::{NoteSeparatorSlot, NotesPaneView};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 mod fields;
@@ -82,16 +84,11 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .key(super::non_mac("Alt+Shift+> / Alt+Shift+."))
         .pure(),
-        CommandSpec::new("references.notes", "Show Notes", "References › Footnotes", |s, _| {
-            let mut out = Vec::new();
-            for (id, part) in &s.doc.parts {
-                if matches!(part.kind, PartKind::Footnote | PartKind::Endnote) {
-                    out.push(json!({"id": id, "kind": part.kind, "text": s.doc.plain_text(StoryRef::Part(*id))}));
-                }
-            }
-            Ok(Value::Array(out))
-        })
-        .pure(),
+        CommandSpec::new("references.notes", "Show Notes", "References › Footnotes", show_notes)
+            .params(r#"{"open"?: bool, "view"?: "allFootnotes|footnoteSeparator|footnoteContinuationSeparator|footnoteContinuationNotice|allEndnotes|endnoteSeparator|endnoteContinuationSeparator|endnoteContinuationNotice"}"#)
+            .pure(),
+        CommandSpec::new("references.noteSeparator", "Note Separator", "References › Footnotes", edit_note_separator)
+            .params(r#"{"kind"?: "footnote|endnote", "slot"?: "separator|continuationSeparator|continuationNotice", "align"?: "left|center|right", "rtl"?: bool, "reset"?: bool}"#),
         CommandSpec::new("references.caption", "Insert Caption", "References › Captions", caption)
             .params(r#"{"label"?: "Figure|Table|Equation|any label", "text"?: string, "position"?: "below|above", "excludeLabel"?: bool, "format"?: "ARABIC|alphabetic|ALPHABETIC|roman|ROMAN", "chapter"?: heading level 1-9, "separator"?: "-|.|:|—|–"}"#),
         // F9: update fields; the selected ones that showed their code show their result again.
@@ -103,6 +100,245 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"all"?: bool (the body and every header, footer, note and text box, wherever the caret is; default: the story the caret is in)}"#)
         .key("F9"),
     ]
+}
+
+fn show_notes(s: &mut Session, v: &Value) -> CmdResult {
+    let mut out = Vec::new();
+    let mut has_foot = false;
+    let mut has_end = false;
+    for (id, part) in &s.doc.parts {
+        if matches!(part.kind, PartKind::Footnote | PartKind::Endnote) {
+            has_foot |= part.kind == PartKind::Footnote;
+            has_end |= part.kind == PartKind::Endnote;
+            out.push(json!({"id": id, "kind": part.kind, "text": s.doc.plain_text(StoryRef::Part(*id))}));
+        }
+    }
+    let explicit_open = p::bool(v, "open");
+    let explicit_view = p::str(v, "view");
+    let draft_or_outline = !s.view.read_mode && matches!(s.view.mode, ViewMode::Draft | ViewMode::Outline);
+    if !draft_or_outline && explicit_open.is_none() && explicit_view.is_none() {
+        return Ok(Value::Array(out));
+    }
+    if let Some(name) = explicit_view {
+        let Some(view) = NotesPaneView::parse(name) else {
+            return Err(CmdError::Params(format!("unknown notes pane view `{name}`")));
+        };
+        s.view.notes_pane_view = view;
+    }
+    let was_open = s.view.notes_pane;
+    s.view.notes_pane = match (explicit_open, explicit_view) {
+        (Some(open), _) => open,
+        (None, Some(_)) => true,
+        (None, None) => !was_open,
+    };
+    if s.view.notes_pane && !was_open && explicit_view.is_none() && !has_foot && has_end {
+        s.view.notes_pane_view = NotesPaneView::AllEndnotes;
+    }
+    Ok(json!({
+        "open": s.view.notes_pane,
+        "view": s.view.notes_pane_view.name(),
+        "notes": out,
+    }))
+}
+
+fn separator_group_mut(doc: &mut Document, endnote: bool) -> &mut NoteSeparators {
+    if endnote { &mut doc.endnote_separators } else { &mut doc.footnote_separators }
+}
+
+fn separator_slot_ref(seps: &NoteSeparators, slot: NoteSeparatorSlot) -> Option<&Blocks> {
+    match slot {
+        NoteSeparatorSlot::Separator => seps.separator.as_ref(),
+        NoteSeparatorSlot::ContinuationSeparator => seps.continuation_separator.as_ref(),
+        NoteSeparatorSlot::ContinuationNotice => seps.continuation_notice.as_ref(),
+    }
+}
+
+fn separator_slot_mut(seps: &mut NoteSeparators, slot: NoteSeparatorSlot) -> &mut Option<Blocks> {
+    match slot {
+        NoteSeparatorSlot::Separator => &mut seps.separator,
+        NoteSeparatorSlot::ContinuationSeparator => &mut seps.continuation_separator,
+        NoteSeparatorSlot::ContinuationNotice => &mut seps.continuation_notice,
+    }
+}
+
+fn default_separator_blocks(slot: NoteSeparatorSlot) -> Blocks {
+    let mut para = Paragraph::new();
+    para.props.space_after = Some(0.0);
+    match slot {
+        NoteSeparatorSlot::Separator => {
+            let _ = para.insert_object(0, InlineObject::note_separator(false), &CharProps::default());
+        }
+        NoteSeparatorSlot::ContinuationSeparator => {
+            let _ = para.insert_object(0, InlineObject::note_separator(true), &CharProps::default());
+        }
+        NoteSeparatorSlot::ContinuationNotice => {}
+    }
+    vec![para_block(para)]
+}
+
+/// Current `(is_custom, align, rtl)` of a note separator or continuation notice.
+pub fn note_separator_state(doc: &Document, endnote: bool, slot: NoteSeparatorSlot) -> (bool, Option<Align>, bool) {
+    let seps = if endnote { &doc.endnote_separators } else { &doc.footnote_separators };
+    let Some(blocks) = separator_slot_ref(seps, slot) else {
+        return (false, None, false);
+    };
+    let Some(para) = blocks.first().and_then(|b| b.as_para()) else {
+        return (true, None, false);
+    };
+    (true, para.props.align, para.props.bidi.unwrap_or(false))
+}
+
+fn edit_note_separator(s: &mut Session, v: &Value) -> CmdResult {
+    let endnote = match p::str(v, "kind").unwrap_or("footnote") {
+        "footnote" => false,
+        "endnote" => true,
+        other => return Err(CmdError::Params(format!("unknown note kind `{other}`"))),
+    };
+    let slot_name = p::str(v, "slot").unwrap_or("separator");
+    let Some(slot) = NoteSeparatorSlot::parse(slot_name) else {
+        return Err(CmdError::Params(format!("unknown note separator slot `{slot_name}`")));
+    };
+    if endnote && matches!(slot, NoteSeparatorSlot::ContinuationSeparator | NoteSeparatorSlot::ContinuationNotice) {
+        return Err(CmdError::Disabled("endnote continuation separator and notice rendering is not yet supported".to_string()));
+    }
+    if p::bool(v, "reset").unwrap_or(false) {
+        *separator_slot_mut(separator_group_mut(&mut s.doc, endnote), slot) = None;
+        s.relayout();
+        return Ok(json!({
+            "kind": if endnote { "endnote" } else { "footnote" },
+            "slot": slot.name(),
+            "custom": false,
+        }));
+    }
+    let align = match p::str(v, "align") {
+        None => None,
+        Some("left") => Some(Align::Left),
+        Some("center") => Some(Align::Center),
+        Some("right") => Some(Align::Right),
+        Some(other) => return Err(CmdError::Params(format!("unknown alignment `{other}`"))),
+    };
+    let rtl = p::bool(v, "rtl");
+    let existing = separator_slot_ref(if endnote { &s.doc.endnote_separators } else { &s.doc.footnote_separators }, slot);
+    if existing.is_some_and(|b| b.first().is_some_and(|first| first.as_para().is_none())) {
+        return Err(CmdError::Failed(format!(
+            "cannot align {} {}: first block is not a paragraph",
+            if endnote { "endnote" } else { "footnote" },
+            slot.name()
+        )));
+    }
+    let blocks = separator_slot_mut(separator_group_mut(&mut s.doc, endnote), slot).get_or_insert_with(|| default_separator_blocks(slot));
+    if blocks.is_empty() {
+        *blocks = default_separator_blocks(slot);
+    }
+    if let Some(Block::Para(para)) = blocks.first_mut().map(std::sync::Arc::make_mut) {
+        if let Some(is_rtl) = rtl {
+            para.props.bidi = Some(is_rtl);
+            if matches!(para.props.align, Some(Align::Left | Align::Right)) {
+                para.props.align = None;
+            }
+        }
+        if let Some(a) = align {
+            para.props.align = Some(a);
+        }
+    }
+    s.relayout();
+    let (custom, cur_align, cur_rtl) = note_separator_state(&s.doc, endnote, slot);
+    Ok(json!({
+        "kind": if endnote { "endnote" } else { "footnote" },
+        "slot": slot.name(),
+        "custom": custom,
+        "align": cur_align,
+        "rtl": cur_rtl,
+    }))
+}
+
+#[cfg(test)]
+mod note_separator_tests {
+    use super::*;
+    use wordcraft_doc::Document;
+    use wordcraft_layout::Placed;
+
+    fn separator_rule_x(s: &mut Session) -> (f32, f32) {
+        let layout = s.layout();
+        for pg in &layout.pages {
+            for item in &pg.items {
+                if let Placed::Rule { x0, x1, .. } = item {
+                    return (*x0, *x1);
+                }
+            }
+        }
+        panic!("expected footnote separator rule on page");
+    }
+
+    #[test]
+    fn draft_show_notes_moves_footnote_separator_left_and_right_in_print_layout() {
+        let mut s = Session::new(Document::from_text("Body text."));
+        s.run("references.footnote", &json!({"text": "Footnote one."})).unwrap();
+
+        // Print layout baseline: default separator sits on the left.
+        let (left_x0, left_x1) = separator_rule_x(&mut s);
+        assert!(left_x0 < 200.0 && left_x1 > left_x0);
+
+        // Step 1-2: Draft mode -> Show Notes opens the Notes pane.
+        s.run("view.draft", &json!({})).unwrap();
+        let opened = s.run("references.notes", &json!({})).unwrap();
+        assert_eq!(opened["open"], true);
+        assert!(s.view.notes_pane);
+
+        // Step 3-4: Select footnote separator and move right (Ctrl+Shift+Right -> rtl: true).
+        s.run("references.notes", &json!({"view": "footnoteSeparator"})).unwrap();
+        assert_eq!(s.view.notes_pane_view, NotesPaneView::FootnoteSeparator);
+        s.run("references.noteSeparator", &json!({"kind": "footnote", "slot": "separator", "rtl": true})).unwrap();
+
+        // Step 5: Back to Print Layout -> separator is now on the right side of the column.
+        s.run("view.printLayout", &json!({})).unwrap();
+        assert!(!s.view.notes_pane);
+        let (right_x0, right_x1) = separator_rule_x(&mut s);
+        assert!(right_x0 > left_x1, "expected separator on the right ({right_x0}..{right_x1}) vs left ({left_x0}..{left_x1})");
+
+        // Move back to the left (Ctrl+Shift+Left -> rtl: false).
+        s.run("references.noteSeparator", &json!({"kind": "footnote", "slot": "separator", "rtl": false})).unwrap();
+        let (back_x0, back_x1) = separator_rule_x(&mut s);
+        assert!(
+            (back_x0 - left_x0).abs() < 1.0 && (back_x1 - left_x1).abs() < 1.0,
+            "expected separator back on left ({left_x0}..{left_x1}), got ({back_x0}..{back_x1})"
+        );
+    }
+
+    #[test]
+    fn show_notes_is_pure_and_table_separator_returns_error() {
+        let specs = specs();
+        let notes_spec = specs.iter().find(|s| s.id == "references.notes").unwrap();
+        let sep_spec = specs.iter().find(|s| s.id == "references.noteSeparator").unwrap();
+        assert!(!notes_spec.mutates, "references.notes should be pure");
+        assert!(sep_spec.mutates, "references.noteSeparator should remain mutating");
+
+        let mut doc = Document::from_text("Body.");
+        let table = wordcraft_doc::Table::new(1, 1, 100.0);
+        doc.footnote_separators.separator = Some(vec![std::sync::Arc::new(Block::Table(table))]);
+        let mut s = Session::new(doc);
+        let err = s.run("references.noteSeparator", &json!({"kind": "footnote", "slot": "separator", "align": "center"})).unwrap_err();
+        assert!(err.to_string().contains("not a paragraph"), "unexpected error: {err}");
+        assert!(
+            matches!(s.doc.footnote_separators.separator.as_deref(), Some([b]) if b.as_table().is_some()),
+            "table-first separator should not be replaced"
+        );
+    }
+
+    #[test]
+    fn endnote_continuation_slots_report_unsupported_while_main_separator_works() {
+        let mut s = Session::new(Document::from_text("Body."));
+        s.run("references.endnote", &json!({"text": "Endnote one."})).unwrap();
+
+        for slot in ["continuationSeparator", "continuationNotice"] {
+            let err = s.run("references.noteSeparator", &json!({"kind": "endnote", "slot": slot, "align": "center"})).unwrap_err();
+            assert!(matches!(err, CmdError::Disabled(_)), "expected Disabled for {slot}, got {err:?}");
+        }
+
+        let res = s.run("references.noteSeparator", &json!({"kind": "endnote", "slot": "separator", "align": "right", "rtl": true})).unwrap();
+        assert_eq!(res["custom"], true);
+        assert_eq!(res["rtl"], true);
+    }
 }
 
 /// A field instruction split into its name, positional arguments and switches (ECMA-376

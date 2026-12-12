@@ -66,6 +66,42 @@ pub(crate) fn note_info(doc: &Document, hide_deleted: HideDeleted, pages: &HashM
     m
 }
 
+/// Ordered `(part_id, display_label)` pairs for all footnotes (`endnotes = false`) or endnotes
+/// (`endnotes = true`) in document reading order, using each note's configured numbering or
+/// custom mark.
+pub fn note_labels(doc: &Document, endnotes: bool) -> Vec<(u32, String)> {
+    let want_kind = if endnotes { wordcraft_doc::para::NoteKind::Endnote } else { wordcraft_doc::para::NoteKind::Footnote };
+    let want_part = if endnotes { wordcraft_doc::PartKind::Endnote } else { wordcraft_doc::PartKind::Footnote };
+    let info = note_info(doc, HideDeleted::default(), &HashMap::new());
+    let fallback_fmt = if endnotes { doc.settings.endnote_format } else { doc.settings.footnote_format };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    doc.objects_in_reading_order_by_block(&mut |_, p, k| {
+        if let Some(InlineObject::NoteRef { kind, id, custom }) = p.objects.get(k)
+            && *kind == want_kind
+            && doc.parts.get(id).is_some_and(|part| part.kind == want_part)
+            && seen.insert(*id)
+        {
+            let label = if !custom.is_empty() {
+                custom.clone()
+            } else if let Some(n) = info.get(id) {
+                n.fmt.format(n.n)
+            } else {
+                fallback_fmt.format(1)
+            };
+            out.push((*id, label));
+        }
+        true
+    });
+    for (id, part) in &doc.parts {
+        if part.kind == want_part && seen.insert(*id) {
+            let label = info.get(id).map_or_else(|| fallback_fmt.format(1), |n| n.fmt.format(n.n));
+            out.push((*id, label));
+        }
+    }
+    out
+}
+
 /// Note part ids → numbers, numbered on (see [`note_info`]).
 #[cfg(test)]
 pub(crate) fn note_numbers(doc: &Document, hide_deleted: HideDeleted) -> HashMap<u32, u32> {
