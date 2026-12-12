@@ -109,3 +109,50 @@ fn convert_protected_document_with_update_fields_skips_with_warning() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// `--update-fields` stores what the pages show for a footer's PAGE and NUMPAGES fields: the layout draws them from
+/// the page, and a reader of the saved file that doesn't lay it out has only the stored results (#7939).
+#[test]
+fn convert_update_fields_stores_a_footers_page_and_page_count() {
+    use wordcraft_doc::{Paragraph, PartKind, para_block};
+    let dir = std::env::temp_dir().join(format!("wc-convert-page-fields-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut doc = Document::from_text("One\nTwo\nThree");
+    for i in [1, 2] {
+        doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.page_break_before = Some(true);
+    }
+    let footer = doc.add_part(PartKind::Footer, vec![para_block(Paragraph::with_text(" of ", Default::default()))]);
+    doc.last_section.footers.default = Some(footer);
+    let stale =
+        |instr: &str| InlineObject::Field { instr: instr.into(), result: "99".into(), locked: false, dirty: false, code: false, form: String::new() };
+    let at = |off| Pos { story: StoryRef::Part(footer), path: Path::top(0), off };
+    doc.insert_object(&at(4), stale("NUMPAGES"), &Default::default()).unwrap();
+    doc.insert_object(&at(0), stale("PAGE"), &Default::default()).unwrap();
+    let input = dir.join("in.json");
+    std::fs::write(&input, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let docx = dir.join("in.docx");
+    let cli = || Command::new(env!("CARGO_BIN_EXE_wordcraft-cli"));
+    let make = cli().arg("convert").arg(&input).arg(&docx).output().unwrap();
+    assert!(make.status.success(), "{}", String::from_utf8_lossy(&make.stderr));
+    let output = dir.join("updated.docx");
+    let run = cli().arg("convert").arg(&docx).arg(&output).arg("--update-fields").output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    // Read back as another reader would: the results stored in the saved file.
+    let back = dir.join("back.json");
+    let read = cli().arg("convert").arg(&output).arg(&back).output().unwrap();
+    assert!(read.status.success(), "{}", String::from_utf8_lossy(&read.stderr));
+    let out: Document = serde_json::from_slice(&std::fs::read(back).unwrap()).unwrap();
+    let part = out.last_section.footers.default.expect("the footer");
+    let results: Vec<_> = out
+        .para(StoryRef::Part(part), &Path::top(0))
+        .unwrap()
+        .objects
+        .iter()
+        .filter_map(|o| match o {
+            InlineObject::Field { instr, result, .. } => Some((instr.trim().to_string(), result.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [("PAGE".to_string(), "1".to_string()), ("NUMPAGES".to_string(), "3".to_string())]);
+    std::fs::remove_dir_all(dir).unwrap();
+}

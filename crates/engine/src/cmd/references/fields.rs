@@ -413,7 +413,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     // Build each body lookup once, only when a supported numeric REF needs it.
     let mut numbers = None;
     let mut bookmark_paths = None;
-    let paths: Vec<(StoryRef, Path)> = stories.into_iter().flat_map(|st| s.doc.para_paths(st).into_iter().map(move |p| (st, p))).collect();
+    let paths: Vec<(StoryRef, Path)> = stories.iter().copied().flat_map(|st| s.doc.para_paths(st).into_iter().map(move |p| (st, p))).collect();
     // SET <name> "<text>" (ECMA-376 §17.16.5.58): the values it gives, which REF <name> shows; a
     // REF before the SET shows the last value set, as Word's bookmark does after an update.
     let last_set = set_values(s, &paths);
@@ -429,7 +429,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
             // A table formula reads the cells around its own cell again.
             if instr.trim_start().starts_with('=') {
                 if let Some((tp, r, c)) = path.cell()
-                    && let Some(t) = s.doc.table(StoryRef::Body, &tp)
+                    && let Some(t) = s.doc.table(story, &tp)
                 {
                     let default_lang = crate::cmd::default_lang(s);
                     let text = match crate::cmd::table_formula::evaluate_field_with(t, Some(&s.doc), default_lang.as_deref(), r, c, instr) {
@@ -558,11 +558,66 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
         }
         para.touch();
     }
-    if !in_body {
-        return Ok(());
+    update_generated(s, in_body, &stories)
+}
+
+/// What an update writes once the other fields have their results: the body's citations and tables of contents, then
+/// the page fields, last because the contents can change how many pages there are.
+fn update_generated(s: &mut Session, in_body: bool, stories: &[StoryRef]) -> Result<(), CmdError> {
+    if in_body {
+        crate::cmd::citations::update_citations(s)?;
+        update_toc(s)?;
     }
-    crate::cmd::citations::update_citations(s)?;
-    update_toc(s)
+    update_page_fields(s, stories)
+}
+
+/// Store what the pages show for the unlocked `PAGE` and `NUMPAGES` fields of `stories`. The layout draws them from
+/// the page they land on whatever is stored, so the stored result is for those who read the saved file without
+/// laying it out (#7939). A header or footer is on many pages and stores one result: its first page's.
+fn update_page_fields(s: &mut Session, stories: &[StoryRef]) -> Result<(), CmdError> {
+    use wordcraft_layout::fields::{field_name, field_number, format_switch};
+    let formats = page_formats(s);
+    // Measure the freshly updated document in print layout, only when a field needs it.
+    let mut layout = None;
+    for &story in stories {
+        for path in s.doc.para_paths(story) {
+            let Some(p) = s.doc.para(story, &path) else { continue };
+            let mut updates: Vec<(usize, String)> = Vec::new();
+            for (k, (off, o)) in p.objects_with_offsets().enumerate() {
+                let InlineObject::Field { instr, result, locked: false, dirty, .. } = o else { continue };
+                let name = field_name(instr);
+                if !matches!(name.as_str(), "PAGE" | "NUMPAGES") {
+                    continue;
+                }
+                let l = layout.get_or_insert_with(|| {
+                    let markup = s.view.show_markup;
+                    s.output_layout_of(&s.doc, markup, !markup)
+                });
+                let (number, format) = if name == "PAGE" {
+                    let Some((_, number, format)) = page_at(l, &formats, &Pos { story, path: path.clone(), off }) else { continue };
+                    (number, format)
+                } else {
+                    (u32::try_from(l.pages.len()).unwrap_or(u32::MAX), NumFormat::Decimal)
+                };
+                let text = field_number(instr, format_switch(instr).unwrap_or(format), number);
+                if *result != text || *dirty {
+                    updates.push((k, text));
+                }
+            }
+            if updates.is_empty() {
+                continue;
+            }
+            let para = s.doc.para_mut(story, &path)?;
+            for (k, r) in updates {
+                if let Some(InlineObject::Field { result, dirty, .. }) = para.objects.get_mut(k) {
+                    *result = r;
+                    *dirty = false;
+                }
+            }
+            para.touch();
+        }
+    }
+    Ok(())
 }
 
 /// Refresh every unlocked `DATE` and `TIME` field to now, as Word does whenever it shows,
