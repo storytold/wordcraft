@@ -425,7 +425,16 @@ fn organizer_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
             Request::Copy => {
                 let (command, params) = d.copy_command();
                 let r = app.run(command, params);
+                // A capped copy can succeed while omitting selected styles. Keep the command
+                // error authoritative, but do not turn a partial copy into a silent success
+                // (#10125 full-review finding 4897521231).
+                let copy_skipped = copy_skipped_message(&r);
                 set_message(app, id, r);
+                if let Some(message) = copy_skipped
+                    && let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id)
+                {
+                    d.message = message;
+                }
             }
             Request::Export => {
                 let (command, params) = d.export_command();
@@ -474,12 +483,24 @@ fn organizer_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
 /// A successful copy/export can still skip a style whose name is taken by a different kind.
 /// Reload clears the command message, so turn the report into a visible notice here.
 fn skipped_message(result: &Result<Value, String>) -> Option<String> {
-    let names = result.as_ref().ok()?.get("skipped")?.as_array()?
-        .iter().filter_map(Value::as_str).collect::<Vec<_>>();
-    (!names.is_empty()).then(|| {
+    skipped_names(result).map(|names| {
         let styles = names.join(", ");
         crate::i18n::fmt(tl!("Not exported: {styles}"), &[("styles", &styles)])
     })
+}
+
+/// Same report as Export, worded for a copy into the document.
+fn copy_skipped_message(result: &Result<Value, String>) -> Option<String> {
+    skipped_names(result).map(|names| {
+        let styles = names.join(", ");
+        crate::i18n::fmt(tl!("Not copied: {styles}"), &[("styles", &styles)])
+    })
+}
+
+fn skipped_names(result: &Result<Value, String>) -> Option<Vec<&str>> {
+    let names = result.as_ref().ok()?.get("skipped")?.as_array()?
+        .iter().filter_map(Value::as_str).collect::<Vec<_>>();
+    (!names.is_empty()).then_some(names)
 }
 
 fn set_message(app: &mut WordApp, id: DialogId, result: Result<Value, String>) {
@@ -502,6 +523,56 @@ mod tests {
         assert_eq!(skipped_message(&report).as_deref(), Some("Not exported: Memo"));
         assert_eq!(skipped_message(&Ok(json!({"skipped": []}))), None, "no notice for a clean export");
         assert_eq!(skipped_message(&Err("disk full".into())), None, "the error message stays authoritative");
+    }
+
+    #[test]
+    fn a_successful_copy_with_skipped_styles_still_shows_a_notice() {
+        let report = Ok(json!({"added": [], "replaced": [], "skipped": ["Memo"]}));
+        assert_eq!(copy_skipped_message(&report).as_deref(), Some("Not copied: Memo"));
+        assert_eq!(copy_skipped_message(&Ok(json!({"skipped": []}))), None, "no notice for a clean copy");
+        assert_eq!(copy_skipped_message(&Err("disk full".into())), None, "the error message stays authoritative");
+    }
+
+    #[test]
+    fn organizer_copy_keeps_notice_when_a_style_is_skipped() {
+        // A same-named character style in the document makes the template's paragraph style
+        // uncopyable, so the command succeeds with a nonempty `skipped` report.
+        let dir = std::env::temp_dir().join(format!("wordcraft-ui-copy-skipped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Skip.dotx");
+        let mut t = wordcraft_doc::Document::new();
+        std::sync::Arc::make_mut(&mut t.styles).upsert(wordcraft_doc::styles::Style {
+            id: "Memo".into(),
+            name: "Memo".into(),
+            kind: wordcraft_doc::styles::StyleKind::Paragraph,
+            ..Default::default()
+        });
+        wordcraft_engine::io::save_path(&path, &t).unwrap();
+        let p = path.to_string_lossy().to_string();
+
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        std::sync::Arc::make_mut(&mut a.session.doc.styles).upsert(wordcraft_doc::styles::Style {
+            id: "MemoChar".into(),
+            name: "Memo".into(),
+            kind: wordcraft_doc::styles::StyleKind::Character,
+            ..Default::default()
+        });
+        let mut form = TemplatesForm::read(&mut a);
+        form.path = p.clone();
+        for (command, params) in form.commands() {
+            a.run(command, params).unwrap();
+        }
+        let id = open_organizer(&mut a, &p, None);
+        {
+            let org = a.dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
+            org.right = "Memo".into();
+            org.requests.push(Request::Copy);
+        }
+        let _ = organizer_settle(&mut a, &egui::Context::default(), id);
+        let org = a.dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
+        assert!(org.message.contains("Not copied"), "partial copy must stay visible: {:?}", org.message);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// OK attaches the typed template; the Organizer copies a style from it into the document through
