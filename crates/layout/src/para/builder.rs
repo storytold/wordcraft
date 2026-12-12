@@ -796,19 +796,22 @@ impl<'a> Builder<'a> {
             ranges.extend((c.g0..c.g1).map(|_| a..b));
         }
         let g0 = first.g0;
-        let style = first.style;
         let g1 = added.last().map(|c| c.g1).unwrap_or(g0);
+        // Spaces, tabs and markers never make a line taller (see `Breaker::extents`), so the
+        // merged cluster's line metrics come from the components that do: a leading or trailing
+        // space in a larger Latin size does not raise a field of small complex-script text above
+        // the same text outside a field. Its style is the first height-bearing component's, which
+        // `Breaker::extents` sizes the line by; a field of only whitespace keeps its first
+        // component's. Glyph order and ranges stay as shaped.
+        let bears_height = |c: &&Cluster| !matches!(c.kind, ClKind::Marker | ClKind::Space | ClKind::Tab);
+        let style = added.iter().find(bears_height).unwrap_or(first).style;
         let (first_a, first_d, shift) = self.styles.get(style as usize).map_or((0.0, 0.0, 0.0), |s| {
             let (a, d) = s.line_extent();
             (a, d, s.shift)
         });
-        // Spaces, tabs and markers never make a line taller (see `Breaker::extents`), so the
-        // maxima come from the components that do: a trailing space in a larger Latin size does
-        // not raise a field of small complex-script text above the same text outside a field. A
-        // field of only whitespace keeps its first component's extent.
         let (max_a, max_d, max_h) = added
             .iter()
-            .filter(|c| !matches!(c.kind, ClKind::Marker | ClKind::Space | ClKind::Tab))
+            .filter(bears_height)
             .map(|c| {
                 let (a, d) = self.styles.get(c.style as usize).map_or((0.0, 0.0), StyleRun::line_extent);
                 let ca = a.max(c.obj_h + shift);
