@@ -1,0 +1,1 @@
+- 2026-12-11 · `cargo xtask layers` now catches UI dependencies brought in by new `craft` features below L6 after a dependency update (#9650).

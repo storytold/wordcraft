@@ -106,6 +106,19 @@ pub fn metadata() -> Result<serde_json::Value, String> {
     serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata: bad JSON: {e}"))
 }
 
+/// Resolve each lower-layer consumer separately. Resolving the whole workspace would
+/// also enable the UI features requested by the app and the egui shell.
+fn craft_tree(package: &str) -> Result<String, String> {
+    let out = cargo()
+        .args(["tree", "-p", package, "--all-features", "--target", "all", "--prefix", "depth", "--format", " {p} [{f}]", "--color", "never"])
+        .output()
+        .map_err(|e| format!("cargo tree for {package}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("cargo tree for {package} failed:\n{}", String::from_utf8_lossy(&out.stderr)));
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("cargo tree for {package}: {e}"))
+}
+
 fn cmd_layers() -> Result<(), String> {
     let crates = layers::from_metadata(&metadata()?)?;
     println!("Dependency layering (docs/architecture.md, Layers)\n");
@@ -126,7 +139,10 @@ fn cmd_layers() -> Result<(), String> {
             .collect();
         println!("{:<28} {:<14} {}", c.name, layers::describe(layers::classify(&c.name)), ws.join(", "));
     }
-    let violations = layers::check(&crates);
+    let mut violations = layers::check(&crates);
+    if violations.is_empty() {
+        violations = layers::check_craft_trees(&crates, craft_tree)?;
+    }
     println!();
     if violations.is_empty() {
         println!("OK: {} crates, no layering violations.", crates.len());
