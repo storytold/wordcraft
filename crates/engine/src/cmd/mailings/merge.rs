@@ -23,7 +23,10 @@ pub(super) fn merge_fields(doc: &Document) -> Vec<String> {
         if let Some(p) = doc.para(story, &path) {
             for o in &p.objects {
                 if let InlineObject::Field { instr, .. } = o
-                    && let Some(name) = mergefield_name(instr)
+                    && let Some(name) = mergefield_name(instr).or_else(|| match keyword(instr).as_str() {
+                        "IF" | "NEXTIF" | "SKIPIF" => rule_field(instr),
+                        _ => None,
+                    })
                     && !v.contains(&name)
                 {
                     v.push(name);
