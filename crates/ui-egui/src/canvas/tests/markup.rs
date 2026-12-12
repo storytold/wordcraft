@@ -1321,6 +1321,24 @@ fn a_footnote_link_shows_its_tip_with_the_caret_in_the_body() {
     assert_eq!(h.query_all_by_label_contains("Inserted ").count(), 0, "not the tracked insertion's tip");
 }
 
+/// The clipboard action must expose the same protection gate as picture replacement.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn context_menu_clipboard_replacement_is_disabled_in_a_protected_document() {
+    use egui_kittest::kittest::NodeT;
+
+    for protected in [false, true] {
+        let (mut h, at) = picture_target();
+        if protected {
+            h.state_mut().session.doc.settings.protection = Some("readOnly".into());
+            steps(&mut h, 2);
+        }
+        right_click(&mut h, at);
+        let row = h.get_by_label("Change Picture from Clipboard");
+        assert_eq!(row.accesskit_node().is_disabled(), protected, "clipboard replacement must honor document protection");
+    }
+}
+
 /// #8849: choosing Paste in the right-click context menu pastes from the system clipboard
 /// directly without relying on a platform `RequestPaste` round-trip.
 #[test]

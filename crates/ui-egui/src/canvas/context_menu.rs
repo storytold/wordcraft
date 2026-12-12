@@ -222,6 +222,8 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
     }
     if picture {
         item(app, ui, "Change Picture…", "ui.changePicture", json!({}));
+        #[cfg(not(target_arch = "wasm32"))]
+        item(app, ui, "Change Picture from Clipboard", "ui.changePictureFromClipboard", json!({}));
         item(app, ui, "Reset Picture", "picture.reset", json!({}));
         item(app, ui, "Size and Crop…", "ui.tab", json!({"tab": "Picture Format"}));
         item(app, ui, "Crop", "ui.crop", json!({}));

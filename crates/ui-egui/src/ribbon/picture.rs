@@ -87,11 +87,19 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         );
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             if primary_picture {
-                Button::command(CommandRef::new("ui.changePicture"))
-                    .label(tl!("Change"))
-                    .icon(IconId::new("picture"))
-                    .tooltip(tl!("Change Picture"))
-                    .show(ui);
+                if cfg!(target_arch = "wasm32") {
+                    Button::command(CommandRef::new("ui.changePicture"))
+                        .label(tl!("Change"))
+                        .icon(IconId::new("picture"))
+                        .tooltip(tl!("Change Picture"))
+                        .show(ui);
+                } else {
+                    let change = Button::new(tl!("Change")).icon(IconId::new("picture")).tooltip(tl!("Change Picture"));
+                    menu_button(ui, change, tl!("Change Picture"), Some("picture.change"), |ui, _| {
+                        MenuItem::command(CommandRef::new("ui.changePicture")).label(tl!("From File…")).show(ui);
+                        MenuItem::command(CommandRef::new("ui.changePictureFromClipboard")).label(tl!("From Clipboard")).show(ui);
+                    });
+                }
             }
             Button::command(CommandRef::new("picture.reset"))
                 .label(tl!("Reset"))

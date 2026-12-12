@@ -772,6 +772,27 @@ impl WordApp {
                 self.pick_picture();
                 json!({"pending": self.change_picture_target.is_some()})
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            "ui.changePictureFromClipboard" => {
+                let result = if !self.user_origin {
+                    Err(tl!("To replace a picture from a script, use picture.change with image data.").to_string())
+                } else if self.selected_picture_media().is_none() {
+                    Err(tl!("Select a picture first.").to_string())
+                } else if let Some(reason) = self.session.why_disabled("picture.change") {
+                    Err(tl!(reason).to_string())
+                } else {
+                    let read = system_clipboard::handle(self).map_or(Ok(None), |clip| paste_picture::replacement_bytes(&clip));
+                    match read {
+                        Ok(Some(bytes)) => self.run("picture.change", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&bytes)})),
+                        Ok(None) => Err(tl!("There is no picture on the clipboard.").to_string()),
+                        Err(error) => Err(error),
+                    }
+                };
+                if let Err(error) = &result {
+                    self.status(error.clone());
+                }
+                return Some(result);
+            }
             // The page's context menu at the caret, as Shift+F10 or the Menu key opens it (#821).
             "ui.contextMenu" => {
                 // PLAN(canvas-w16): `ContextAsk` lands in `canvas/context_menu.rs` (cv.A6, S-L131).
