@@ -827,6 +827,16 @@ fn filter_recipients_comparisons_and_joins() {
     assert!(s.merge.filter.is_empty());
 }
 
+#[test]
+fn recipient_filters_and_sort_treat_signed_zero_as_a_tie() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "Name,Balance\nAna,0\nBo,-0.00\nCy,-1"})).unwrap();
+    s.run("mailings.sortRecipients", &json!({"field": "Balance"})).unwrap();
+    assert_eq!(names(&s), ["Cy", "Ana", "Bo"]);
+    assert_eq!(filter(&mut s, json!([{"field": "Balance", "value": 0}])), ["Ana", "Bo"]);
+    assert_eq!(filter(&mut s, json!([{"field": "Balance", "op": "<", "value": 0}])), ["Cy"]);
+}
+
 /// #778: Sort Recipients: by one or more columns, numbers as numbers, ties in list order.
 #[test]
 fn sort_recipients() {
