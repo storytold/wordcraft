@@ -4270,11 +4270,68 @@ fn a_secondary_release_pairs_with_the_press_before_it_in_the_same_frame() {
     let btn = |pos, pressed| egui::Event::PointerButton {
         pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
     };
-    // Same frame: a menu-row press, a new document press, then the release. The release must
-    // pair with `menu_press` (the nearest press preceding it), not the later `doc_press`.
-    ctx.input_mut(|i| i.events = vec![btn(menu_press, true), btn(doc_press, true), btn(release, false)]);
+    // Same frame: a menu-row press, the release over the document, then a fresh document press
+    // that starts the NEXT gesture. The release must pair with `menu_press` (the press before
+    // it), not the later `doc_press`. The order matters: `doc_press` is after the release, so it
+    // cannot be that release's origin even though it is the last press in the batch.
+    ctx.input_mut(|i| i.events = vec![btn(menu_press, true), btn(release, false), btn(doc_press, true)]);
     let paired = super::secondary_release_at(&ctx, None);
     assert_eq!(paired, Some((release, menu_press)), "the release pairs with its preceding press, not a later one");
+}
+
+/// Cross-frame sequence from finding 4897954041: the menu press is captured in frame 1, then
+/// frame 2 delivers the release over the document together with a NEW document press that starts
+/// the next gesture. `track_secondary_press` must keep the frame-1 press as the release base
+/// before it installs the new press as the origin for a later release; otherwise the fallback
+/// pairs this release with the new document press and moves the open menu (#10132).
+#[test]
+fn a_cross_frame_release_keeps_the_previous_frames_press_as_its_origin() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("alpha beta")), Default::default());
+    let menu_press = egui::pos2(10.0, 10.0);
+    let doc_press = egui::pos2(200.0, 200.0);
+    let release = egui::pos2(200.0, 210.0);
+    let btn = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+    };
+
+    // Frame 1: only the menu-row press, captured as the origin.
+    let ctx = egui::Context::default();
+    ctx.input_mut(|i| {
+        i.time = 1.0;
+        i.events = vec![btn(menu_press, true)];
+    });
+    super::track_secondary_press(&mut app, &ctx);
+    assert_eq!(app.canvas.secondary_press_origin, Some((menu_press, 1.0)));
+
+    // Frame 2: the release over the document and a fresh document press in one batch. Tracking
+    // runs before the fallback; the release base must still be the frame-1 menu press.
+    ctx.input_mut(|i| {
+        i.time = 2.0;
+        i.events = vec![btn(release, false), btn(doc_press, true)];
+    });
+    super::track_secondary_press(&mut app, &ctx);
+    assert_eq!(app.canvas.secondary_press_release_base, Some((menu_press, 1.0)),
+        "the frame-2 release belongs to the frame-1 menu press");
+    assert_eq!(app.canvas.secondary_press_origin, Some((doc_press, 2.0)),
+        "the new press becomes the origin for a later release");
+    let paired = super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base);
+    assert_eq!(paired, Some((release, menu_press)),
+        "the fallback pairs the release with the preserved previous-frame press");
+
+    // Frame 3: the release of the new document press. The frame-2 press must have been retained
+    // as the origin and rotated into the base, otherwise this valid document click would be
+    // paired with the old menu press and rejected (#10132 follow-up 4898265795).
+    let doc_release = egui::pos2(205.0, 215.0);
+    ctx.input_mut(|i| {
+        i.time = 3.0;
+        i.events = vec![btn(doc_release, false)];
+    });
+    super::track_secondary_press(&mut app, &ctx);
+    assert_eq!(app.canvas.secondary_press_release_base, Some((doc_press, 2.0)),
+        "the frame-3 release belongs to the frame-2 document press");
+    let paired = super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base);
+    assert_eq!(paired, Some((doc_release, doc_press)),
+        "the later document press is retained for its own release");
 }
 
 /// the menu and changed the selection under it (#10132 review).

@@ -297,6 +297,15 @@ pub struct CanvasState {
     /// frames until its release is consumed. The open-menu fallback rejects a drag that started
     /// on a menu control, even if it ends over document text (#10132 review).
     pub(crate) secondary_press_origin: Option<(Pos2, f64)>,
+    /// `secondary_press_origin` as it stood before this frame recorded a fresh press. Any
+    /// secondary release in this frame belongs to that earlier press, never to a press that
+    /// arrives alongside the release — a menu-row press from the previous frame dragged onto
+    /// the document, then released while a new document press starts, must stay rejected
+    /// (#10132 cross-frame finding 4897954041).
+    pub(crate) secondary_press_release_base: Option<(Pos2, f64)>,
+    /// Frame time at which `secondary_press_release_base` was captured; repeated layout passes
+    /// in one frame must not rotate the base again.
+    pub(crate) secondary_press_base_time: Option<f64>,
 }
 
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
@@ -527,6 +536,8 @@ impl Default for CanvasState {
             paste_event_consumed_same_frame: false,
             context_menu_touch: None,
             secondary_press_origin: None,
+            secondary_press_release_base: None,
+            secondary_press_base_time: None,
         }
     }
 }
@@ -800,10 +811,16 @@ fn paper_color(app: &WordApp) -> Color32 {
 /// document and released there spans frames, so the press is no longer in `i.events` when the
 /// fallback sees the release (#10132 review). Store it with its time so a later release can tell
 /// a fresh press from a stale one.
+///
+/// The press captured on entry is preserved as `secondary_press_release_base`: a release in this
+/// same batch belongs to that earlier press, while the fresh press found here is the origin for a
+/// *later* release. Without the split, a new document press arriving in the same frame as the
+/// menu-row release overwrites the origin before the fallback reads it, and the menu moves
+/// (#10132 cross-frame finding 4897954041).
 fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
-    let press = ctx.input(|i| {
+    let (press, time) = ctx.input(|i| {
         let time = i.time;
-        i.events.iter().rev().find_map(|event| match event {
+        let press = i.events.iter().rev().find_map(|event| match event {
             egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Secondary,
@@ -811,8 +828,15 @@ fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
                 ..
             } => Some((*pos, time)),
             _ => None,
-        })
+        });
+        (press, time)
     });
+    // Capture the frame's starting origin once. A release in this frame is paired against
+    // that value; a press found now becomes the origin for a *later* release.
+    if app.canvas.secondary_press_base_time != Some(time) {
+        app.canvas.secondary_press_release_base = app.canvas.secondary_press_origin;
+        app.canvas.secondary_press_base_time = Some(time);
+    }
     if let Some(press) = press {
         app.canvas.secondary_press_origin = Some(press);
     }
@@ -906,7 +930,7 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
         if !app.canvas.context_menu_open || app.modal_open() {
             return None;
         }
-        let (at, press) = secondary_release_at(ui.ctx(), app.canvas.secondary_press_origin)?;
+        let (at, press) = secondary_release_at(ui.ctx(), app.canvas.secondary_press_release_base)?;
         if !out.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) {
             return None;
         }
@@ -1235,7 +1259,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         if !app.canvas.context_menu_open || app.modal_open() {
             return None;
         }
-        let (at, press) = secondary_release_at(ui.ctx(), app.canvas.secondary_press_origin)?;
+        let (at, press) = secondary_release_at(ui.ctx(), app.canvas.secondary_press_release_base)?;
         if !out.canvas.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) {
             return None;
         }
