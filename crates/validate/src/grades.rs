@@ -362,8 +362,8 @@ pub(crate) const GRAMMAR_NUMFMT_VALUE: RuleSpec =
     RuleSpec { id: "GRAMMAR-NUMFMT-VALUE", severity: Severity::Warning, evidence: Evidence::MsDocumented };
 /// The closed set of grammar rule specs [`Acc::add_grammar`] may emit, each
 /// mapped to its sealed [`RuleSpec`]. A spec outside this set is
-/// unregistered for the grammar channel: a hard error in debug/test builds
-/// (via `debug_assert!`) and a non-emission in production, so a mistyped or
+/// unregistered for the grammar channel: a hard error in debug builds
+/// and a non-emission in every profile, so a mistyped or
 /// foreign rule ID can never reach a report through the grammar emitter.
 pub(crate) const GRAMMAR_SPECS: &[&RuleSpec] =
     &[&GRAMMAR_REQUIRED_CHILD, &GRAMMAR_CHILD_NOT_ALLOWED, &GRAMMAR_CHILD_TOO_MANY, &GRAMMAR_ORDER, &GRAMMAR_NUMFMT_VALUE];
@@ -1081,7 +1081,7 @@ impl Acc {
     /// instead of setting `Incomplete`. Only the sealed specs in
     /// [`GRAMMAR_SPECS`] may emit through here (the same sealing idiom as
     /// [`Acc::add`]/[`Acc::add_proven`]): an unregistered spec is a hard
-    /// error in debug/test builds and cannot emit in production.
+    /// error in debug builds and cannot emit in any profile.
     pub(crate) fn add_grammar(&mut self, spec: &'static RuleSpec, part: Option<String>, message: String) {
         observation_contract! {
             rules: "-";
@@ -1095,6 +1095,10 @@ impl Acc {
         let registered = GRAMMAR_SPECS
             .iter()
             .any(|sealed| sealed.id() == spec.id() && sealed.severity() == spec.severity() && sealed.evidence() == spec.evidence());
+        // The seal: a hard error in debug builds, and the early return
+        // below makes the call a non-emission in every profile. The
+        // negative tests pin both behaviours explicitly by profile,
+        // since a release-profile build compiles the assertion out.
         debug_assert!(registered, "add_grammar called with an unregistered rule spec: {}", spec.id());
         if !registered {
             return;
@@ -1246,22 +1250,39 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "unregistered rule spec")]
     fn add_grammar_rejects_a_mistyped_grammar_id() {
         // The review's probe: a typo'd ID (GRAMMAR-ORDRE) must be rejected,
-        // not emitted as an Inferred finding with no registered shape.
+        // not emitted as an Inferred finding with no registered shape. The
+        // two behaviours are pinned explicitly by profile, so this test
+        // holds in debug and release alike: in debug builds the seal is a
+        // hard error (the debug_assert fires), and in every profile the
+        // call records no finding.
         const TYPO: RuleSpec = RuleSpec { id: concat!("GRAMMAR-", "ORDRE"), severity: Severity::Warning, evidence: Evidence::Inferred };
         let mut acc = Acc::default();
-        acc.add_grammar(&TYPO, None, "probe".to_string());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            acc.add_grammar(&TYPO, None, "probe".to_string());
+        }));
+        if cfg!(debug_assertions) {
+            assert!(outcome.is_err(), "an unregistered spec must be a hard error in debug builds");
+        }
+        let report = acc.finish();
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
     }
 
     #[test]
-    #[should_panic(expected = "unregistered rule spec")]
     fn add_grammar_rejects_a_registered_non_grammar_spec() {
         // Even a spec sealed in RULES cannot spend another rule's count
-        // through the grammar channel.
+        // through the grammar channel. Same by-profile pinning as the
+        // mistyped-ID test above.
         let mut acc = Acc::default();
-        acc.add_grammar(&NUM_DANGLING, None, "probe".to_string());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            acc.add_grammar(&NUM_DANGLING, None, "probe".to_string());
+        }));
+        if cfg!(debug_assertions) {
+            assert!(outcome.is_err(), "a non-grammar spec must be a hard error in debug builds");
+        }
+        let report = acc.finish();
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
     }
 
     fn doctype_roles() -> impl Iterator<Item = DoctypeRole> {
