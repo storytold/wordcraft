@@ -265,7 +265,7 @@ fn name_parts(tag: Option<&str>) -> NameParts {
 
 /// The English name of a region subtag the language list has no entry for (else the subtag).
 fn region_name(code: &str) -> String {
-    const REGIONS: [(&str, &str); 69] = [
+    const REGIONS: [(&str, &str); 70] = [
         ("AE", "U.A.E."),
         ("AO", "Angola"),
         ("AR", "Argentina"),
@@ -329,6 +329,7 @@ fn region_name(code: &str) -> String {
         ("SG", "Singapore"),
         ("SV", "El Salvador"),
         ("SY", "Syria"),
+        ("TH", "Thailand"),
         ("TW", "Taiwan"),
         ("UA", "Ukraine"),
         ("US", "United States"),

@@ -382,6 +382,7 @@ fn other_regions_show_by_name_once() {
     assert_eq!(language_name(Some("de_AT")), "German (Austria)");
     assert_eq!(language_name(Some("pt-AO")), "Portuguese (Angola)");
     assert_eq!(language_name(Some("sr-Latn-BA")), "Serbian (Bosnia and Herzegovina)");
+    assert_eq!(language_name(Some("en-TH")), "English (Thailand)");
     assert_eq!(language_name(Some("en-ZZ")), "English (ZZ)");
     assert_eq!(language_name(Some("xx-YY")), "xx-YY");
     for tag in ["fr-CA", "pt-AO", "en-SG"] {
