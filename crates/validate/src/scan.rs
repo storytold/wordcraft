@@ -4988,7 +4988,7 @@ fn scan_general_ref(
         return GeneralRefOutcome::UnresolvedSubset;
     };
     if declared.missing(&name) {
-        return GeneralRefOutcome::Malformed(format!("undefined entity reference `&{name};`"));
+        return GeneralRefOutcome::Malformed(format!("undefined entity reference `&{};`", clip_echo(&name)));
     }
     GeneralRefOutcome::Ok
 }

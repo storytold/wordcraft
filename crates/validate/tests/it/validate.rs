@@ -4436,6 +4436,18 @@ fn bad_reference_message_echoes_bounded_text() {
 }
 
 #[test]
+fn undefined_entity_message_echoes_bounded_name() {
+    let long = "x".repeat(200);
+    let mut d = Doc::minimal();
+    d.set_document(&format!(r#"<w:p><w:pPr><w:pStyle w:val="&{long};"/></w:pPr></w:p>"#));
+    let report = validate(&d);
+    let f = assert_finding(&report, "XML-MALFORMED", Some("word/document.xml"));
+    assert!(f.message.contains("undefined entity reference"), "{}", f.message);
+    assert!(f.message.contains(&format!("&{}…;", "x".repeat(24))), "{}", f.message);
+    assert!(!f.message.contains(&"x".repeat(25)), "{}", f.message);
+}
+
+#[test]
 fn valid_references_in_attribute_values_are_not_malformed() {
     let mut d = Doc::minimal();
     d.set_document(r#"<w:p><w:pPr><w:pStyle w:val="R&amp;D &#38; &#x26; &lt;&gt;&quot;&apos;"/></w:pPr></w:p>"#);
