@@ -214,9 +214,41 @@ mod trailing_budget {
         assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
         assert!(report.coverage_notes.iter().any(|n| n.contains(NOTE)), "{report:?}");
     }
-    /// A chain of full-count footer copies in the trailing archive's comment: every copy's
-    /// directory verifies, so each is a proven candidate, but the archive has no main and no
-    /// candidate can certify. The shared allowance bounds the work; the boundary is reported
+    /// The duplicate-pointer exemption inside `standalone_trailing`, called directly on the
+    /// trailing archive's outer footer: in an end-to-end split the copied record is itself an
+    /// exact-end candidate and is attempted first, so only a direct call shows the outer
+    /// footer certifying through the exemption. A copy declaring a different count, or a
+    /// comment of its own, withholds certification.
+    #[test]
+    fn standalone_trailing_certifies_a_duplicate_pointer_comment_at_the_outer_footer() {
+        let ordinary = Doc::minimal().build();
+        let limits = Limits::default();
+        let footer = ordinary.len() - 22;
+        // A copy of the footer with only the ignored size field changed.
+        let mut duplicate = ordinary[footer..].to_vec();
+        duplicate[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        let second = with_comment(ordinary.clone(), &duplicate);
+        let mut walks = FooterWalks::new(limits.entries);
+        assert_eq!(standalone_trailing(&second, footer, limits, &mut walks), Some(true));
+
+        // A copy declaring a different count is not a duplicate pointer.
+        let lookalike = footer_copy_with_count(&ordinary, 1);
+        let second = with_comment(ordinary.clone(), &lookalike);
+        let mut walks = FooterWalks::new(limits.entries);
+        assert_eq!(standalone_trailing(&second, footer, limits, &mut walks), None);
+
+        // A copy declaring a comment of its own ends at another boundary.
+        let mut own_comment = ordinary[footer..].to_vec();
+        own_comment[20..22].copy_from_slice(&500u16.to_le_bytes());
+        let second = with_comment(ordinary.clone(), &own_comment);
+        let mut walks = FooterWalks::new(limits.entries);
+        assert_eq!(standalone_trailing(&second, footer, limits, &mut walks), None);
+    }
+
+    /// A chain of full-count footer copies in the trailing archive's comment: a copy whose
+    /// own declared comment holds an EOCD signature start is withheld before any load, so
+    /// most copies never reach one, and the candidates that do load cannot certify (the
+    /// archive has no main). The shared allowance bounds the loads; the boundary is reported
     /// unresolved, never passed and never certified.
     #[test]
     fn full_count_footer_copies_in_a_comment_stay_unresolved_within_the_allowance() {

@@ -743,6 +743,9 @@ fn a_duplicate_pointer_comment_is_the_same_selection_on_both_sides_of_a_split() 
     assert!(concatenated(&leading), "{leading:?}");
     assert_eq!(leading.verdict, Verdict::Fail, "{leading:?}");
     // As the trailing slice of a split behind a different first archive.
+    // Either record may be the one a reader selects here — the copy is
+    // itself an exact-end candidate — so the outer footer's own exemption
+    // path in `standalone_trailing` is pinned directly in `zip_name_tests`.
     let mut recs = records(Doc::minimal());
     recs.push(Record::new("word/media/blob.bin", 0, b"payload"));
     let other = raw_zip::build(&recs);
