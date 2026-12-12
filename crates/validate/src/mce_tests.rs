@@ -3010,3 +3010,88 @@ fn xml_reader_canonical_uri_ids_share_aliases_and_restore_across_scopes() {
         Ok(_) => panic!("expected AttrError::Duplicated(15, 6), got Ok"),
     }
 }
+
+#[test]
+fn projector_empty_named_prefix_failed_normalization_is_unresolved_and_scoped() {
+    // Astra round-9 Medium reproducer: `xmlns:="&#xZZ;"` (and `&bad;`) with `:id="1" p:id="2"`
+    // inside a skipped `<z:ext>` must yield `Unresolved(NamespaceBinding)` between root Start
+    // and End, preserving scoped shadow/pop semantics while keeping ordinary unprefixed
+    // attributes (`id="1"`) outside both the default namespace and the empty named prefix.
+    let expected_unresolved =
+        vec![Step::Start(String::new(), "r".to_string()), Step::Unresolved("NamespaceBinding"), Step::End(String::new(), "r".to_string())];
+
+    let bad_charref_xml = format!(
+        r#"<r xmlns:mc="{NS_MC}" xmlns:p="urn:p" xmlns:z="urn:strip" mc:Ignorable="z"><z:ext><x xmlns:="&#xZZ;" :id="1" p:id="2"/></z:ext></r>"#
+    );
+    assert_eq!(
+        project(&bad_charref_xml).expect("empty named prefix bad charref must project with Unresolved"),
+        expected_unresolved,
+        "skipped element with xmlns:=\"&#xZZ;\" and :id / p:id must yield Unresolved(NamespaceBinding)"
+    );
+
+    let bad_entity_xml = format!(
+        r#"<r xmlns:mc="{NS_MC}" xmlns:p="urn:p" xmlns:z="urn:strip" mc:Ignorable="z"><z:ext><x xmlns:="&bad;" :id="1" p:id="2"/></z:ext></r>"#
+    );
+    assert_eq!(
+        project(&bad_entity_xml).expect("empty named prefix bad entity must project with Unresolved"),
+        expected_unresolved,
+        "skipped element with xmlns:=\"&bad;\" and :id / p:id must yield Unresolved(NamespaceBinding)"
+    );
+
+    // Scope shadow and pop semantics directly on XmlReader:
+    // - `xmlns:="&#xZZ;"` marks empty named prefix `Obscured` (while unprefixed `id` stays `Unbound`).
+    // - Inner `xmlns:=""` shadows empty named prefix back to `Undeclared`.
+    // - Popping `<inner/>` restores `Obscured` on `<after/>`.
+    let scope_xml = r#"<r xmlns:="&#xZZ;" xmlns="urn:default"><inner xmlns:=""/><after/></r>"#;
+    let mut reader = XmlReader::new(scope_xml);
+    assert!(matches!(reader.read_event().expect("r"), Event::Start(_)));
+    assert!(reader.resolve_attribute(QName(b":id")).0 == AttributeNamespace::Obscured, "empty named prefix must be Obscured");
+    assert!(reader.resolve_attribute(QName(b"id")).0 == AttributeNamespace::Unbound, "ordinary unprefixed attr must stay Unbound");
+
+    assert!(matches!(reader.read_event().expect("inner"), Event::Empty(_)));
+    assert!(reader.resolve_attribute(QName(b":id")).0 == AttributeNamespace::Undeclared, "inner xmlns:=\"\" must shadow empty named prefix");
+    assert!(reader.resolve_attribute(QName(b"id")).0 == AttributeNamespace::Unbound, "ordinary unprefixed attr must stay Unbound");
+
+    assert!(matches!(reader.read_event().expect("after"), Event::Empty(_)));
+    assert!(reader.resolve_attribute(QName(b":id")).0 == AttributeNamespace::Obscured, "popping inner must restore Obscured empty named prefix");
+
+    // Control: ordinary unprefixed `id="1"` with `p:id="2"` stays Clean even when `xmlns:="&#xZZ;"`
+    // and `xmlns="urn:p"` are active (unprefixed attributes never inherit the default namespace
+    // or the empty named prefix).
+    let unprefixed_control = format!(
+        r#"<r xmlns:mc="{NS_MC}" xmlns="urn:p" xmlns:p="urn:p" xmlns:z="urn:strip" mc:Ignorable="z"><z:ext><x xmlns:="&#xZZ;" id="1" p:id="2"/></z:ext></r>"#
+    );
+    assert_eq!(
+        project(&unprefixed_control).expect("ordinary unprefixed id must stay Clean"),
+        vec![Step::Start("urn:p".to_string(), "r".to_string()), Step::End("urn:p".to_string(), "r".to_string())],
+        "ordinary unprefixed attribute must remain Unbound outside default and empty-named namespaces"
+    );
+
+    // End-to-end shadow + pop: shadowed inner `<x :id="1" p:id="2"/>` stays Clean, while restored
+    // sibling `<after :id="1" p:id="2"/>` yields one Unresolved(NamespaceBinding).
+    let shadow_pop_xml = format!(
+        r#"<r xmlns:mc="{NS_MC}" xmlns:p="urn:p" xmlns:z="urn:strip" xmlns:="&#xZZ;" mc:Ignorable="z"><z:ext><inner xmlns:=""><x :id="1" p:id="2"/></inner><after :id="1" p:id="2"/></z:ext></r>"#
+    );
+    assert_eq!(
+        project(&shadow_pop_xml).expect("shadow+pop empty named prefix"),
+        expected_unresolved,
+        "shadowed inner must be Clean and restored outer sibling must yield exactly one Unresolved(NamespaceBinding)"
+    );
+
+    // Consistency with quick-xml's NamespaceResolver when `xmlns:="urn:p"` carries a valid URI:
+    // NamespaceResolver never binds an empty named prefix (returning `Unknown(b"")`), so a valid
+    // `xmlns:="urn:p"` shadows an outer `xmlns:="&#xZZ;"` back to `Undeclared` (never `Bound`)
+    // and popping restores `Obscured`.
+    let valid_shadow_xml = r#"<r xmlns:="&#xZZ;"><inner xmlns:="urn:p" xmlns:p="urn:p"/><after/></r>"#;
+    let mut valid_reader = XmlReader::new(valid_shadow_xml);
+    assert!(matches!(valid_reader.read_event().expect("r"), Event::Start(_)));
+    assert!(valid_reader.resolve_attribute(QName(b":id")).0 == AttributeNamespace::Obscured);
+    assert!(matches!(valid_reader.read_event().expect("inner"), Event::Empty(_)));
+    assert_eq!(valid_reader.resolver().resolve_attribute(QName(b":id")).0, ResolveResult::Unknown(Vec::new()));
+    assert!(
+        valid_reader.resolve_attribute(QName(b":id")).0 == AttributeNamespace::Undeclared,
+        "valid xmlns:=\"urn:p\" must shadow outer Obscured to Undeclared matching NamespaceResolver"
+    );
+    assert!(matches!(valid_reader.read_event().expect("after"), Event::Empty(_)));
+    assert!(valid_reader.resolve_attribute(QName(b":id")).0 == AttributeNamespace::Obscured);
+}
