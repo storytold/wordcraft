@@ -422,7 +422,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
 
-    let rels = load_rels(&entries, acc);
+    let mut rels = load_rels(&entries, acc);
+    align_targets_with_entries(&entries, &mut rels);
 
     // Classify XML parts once (J4) and decode every classified part, whichever its file name, so a
     // supporting or story part with an unconventional name still has its checks run (H5). The
@@ -1646,6 +1647,36 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
         }
     }
     seen
+}
+
+/// Rewrite each resolved internal target to the stored spelling of its entry when the entry's name
+/// matches only after percent-decoding. Relationship targets are URIs and `resolve` decodes them,
+/// but a zip item name such as `word/media/my%20image.png` is the encoded form of the same part
+/// and is stored undecoded. Rewriting once, here, lets every later comparison of a target against
+/// an entry name (dangling, reachability, ownership, content type) agree. An entry that matches as
+/// stored always wins; otherwise the first entry in archive order that matches after decoding.
+fn align_targets_with_entries(entries: &[Entry], rels: &mut [RelsPart]) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*1,type.HashMap*2,type.HashSet*2";
+        scope: "internal part-name spelling alignment of resolved relationship targets; no absence is concluded";
+        loss: "raw entries may be an examined prefix";
+        fallback: "an unmatched target keeps its resolved spelling";
+        package_loss: "independent";
+    }
+
+    let mut exact: HashSet<String> = HashSet::new();
+    let mut decoded: HashMap<String, &str> = HashMap::new();
+    for e in entries.iter().filter(|e| !e.is_dir) {
+        exact.insert(e.name.to_ascii_lowercase());
+        decoded.entry(percent_decode(&e.name).to_ascii_lowercase()).or_insert(e.name.as_str());
+    }
+    for target in rels.iter_mut().flat_map(|rp| rp.rels.iter_mut()).filter_map(|r| r.target_abs.as_mut()) {
+        let key = target.to_ascii_lowercase();
+        if let (None, Some(stored)) = (exact.get(&key), decoded.get(&key)) {
+            *target = (*stored).to_string();
+        }
+    }
 }
 
 /// Resolve an internal relationship target against a source directory into a package path,
