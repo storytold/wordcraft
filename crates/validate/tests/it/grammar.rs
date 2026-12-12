@@ -227,64 +227,7 @@ fn grammar_required_child_nullable_choices_group_branches_veto_and_any() {
 }
 
 #[test]
-fn grammar_process_content_wrapper_unwraps_for_required_child() {
-    let mc_doc = |f_attrs: &str, inner: &str| {
-        let mut d = Doc::minimal();
-        d.set(
-            "word/document.xml",
-            format!(
-                r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:m="{M_NS}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="urn:other"><w:body><w:p><m:oMath><m:f {f_attrs}>{inner}</m:f></m:oMath></w:p></w:body></w:document>"#
-            ),
-        );
-        d
-    };
-    let num = "<m:num><m:r><m:t>1</m:t></m:r></m:num>";
-    let den = "<m:den><m:r><m:t>2</m:t></m:r></m:den>";
-
-    // (a) ECMA-376 Part 3 sections 9.2/9.4: a consumer that does not
-    // understand x unwraps x:wrap (named by the inherited
-    // mc:ProcessContent, its namespace named by mc:Ignorable), so m:num
-    // is effectively a child of m:f and no required child is missing.
-    let report = validate(&mc_doc(r#"mc:Ignorable="x" mc:ProcessContent="x:wrap""#, &format!("<x:wrap>{num}</x:wrap>{den}")));
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
-    assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{:?}", report.findings);
-    assert!(grammar_findings(&report).is_empty(), "{:?}", report.findings);
-
-    // (b) A genuinely missing numerator (no wrapper) still warns.
-    let report = validate(&mc_doc("", den));
-    assert_eq!(report.verdict, Verdict::Pass);
-    let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
-    assert_eq!(hits.len(), 1, "{hits:?}");
-    assert!(hits[0].message.contains("m:num"), "{:?}", hits[0]);
-
-    // (c) A wrapper without mc:ProcessContent behaves as before: its
-    // content is not unwrapped, so the numerator is still missing.
-    let report = validate(&mc_doc(r#"mc:Ignorable="x""#, &format!("<x:wrap>{num}</x:wrap>{den}")));
-    assert_eq!(report.verdict, Verdict::Pass);
-    let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
-    assert_eq!(hits.len(), 1, "{hits:?}");
-    assert!(hits[0].message.contains("m:num"), "{:?}", hits[0]);
-
-    // (d) A wildcard selector (ECMA-376 Part 3 section 7.3): the token
-    // "x:*" declares the pair (urn:other, "*"), which matches every local
-    // name in that namespace, so x:wrap unwraps exactly as in (a).
-    let report = validate(&mc_doc(r#"mc:Ignorable="x" mc:ProcessContent="x:*""#, &format!("<x:wrap>{num}</x:wrap>{den}")));
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
-    assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{:?}", report.findings);
-    assert!(grammar_findings(&report).is_empty(), "{:?}", report.findings);
-
-    // (e) Wildcard control: a pair declared for a DIFFERENT namespace
-    // ("y:*" with y bound to urn:other2) does not match x:wrap in
-    // urn:other, so nothing unwraps and the numerator is still missing.
-    let report = validate(&mc_doc(r#"xmlns:y="urn:other2" mc:Ignorable="x" mc:ProcessContent="y:*""#, &format!("<x:wrap>{num}</x:wrap>{den}")));
-    assert_eq!(report.verdict, Verdict::Pass);
-    let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
-    assert_eq!(hits.len(), 1, "{hits:?}");
-    assert!(hits[0].message.contains("m:num"), "{:?}", hits[0]);
-}
-
-#[test]
-fn grammar_process_content_unreadable_selector_withholds_absence() {
+fn grammar_process_content_withholds_absence_and_skips_foreign_subtrees() {
     let mc_doc = |f_attrs: &str, inner: &str| {
         let mut d = Doc::minimal();
         d.set(
@@ -298,72 +241,196 @@ fn grammar_process_content_unreadable_selector_withholds_absence() {
     let num = "<m:num><m:r><m:t>1</m:t></m:r></m:num>";
     let den = "<m:den><m:r><m:t>2</m:t></m:r></m:den>";
     let inner = format!("<x:wrap>{num}</x:wrap>{den}");
-    let mce_note =
-        |report: &Report| report.coverage_notes.iter().any(|n| n.contains("mc:ProcessContent") && n.contains("required-child checks are incomplete"));
+    let expected_note = "word/document.xml contains a non-modelled element in mc:ProcessContent scope; grammar checks skipped its subtree and required-child checks on its parent are incomplete";
+    let has_mce_note = |report: &Report| report.coverage_notes.iter().any(|n| n == expected_note);
 
-    // (a) The ProcessContent value padded past the 8192-byte delivery
-    // bound (leading whitespace is conformant, ECMA-376 Part 3 section
-    // 7.3): the declared pair set is lost entirely, so whether x:wrap is
-    // a wrapper cannot be established. The absence claim is withheld and
-    // the gap is disclosed on the grammar channel.
-    let padded = format!("{}x:wrap", " ".repeat(8200));
-    let report = validate(&mc_doc(&format!(r#"mc:Ignorable="x" mc:ProcessContent="{padded}""#), &inner));
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
-    assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{:?}", report.findings);
-    assert!(mce_note(&report), "{:?}", report.coverage_notes);
+    // Non-MCE controls: missing numerator without MCE, mc:Ignorable alone
+    // (no mc:ProcessContent), and whitespace-only mc:ProcessContent still
+    // warn on missing m:num and emit no MCE coverage note.
+    for (label, attrs, body) in [
+        ("plain missing num", "", den.to_string()),
+        ("ignorable alone", r#"mc:Ignorable="x""#, inner.clone()),
+        ("whitespace-only ProcessContent", r#"mc:Ignorable="x" mc:ProcessContent="   ""#, inner.clone()),
+    ] {
+        let report = validate(&mc_doc(attrs, &body));
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
+        assert_eq!(hits.len(), 1, "{label}: {hits:?}");
+        assert!(hits[0].message.contains("m:num"), "{label}: {:?}", hits[0]);
+        assert!(!has_mce_note(&report), "{label}: {:?}", report.coverage_notes);
+    }
 
-    // (b) A token whose prefix is unbound ("q:wrap", q never declared):
-    // the pair is lost, but its local name is retained, so an element
-    // that could be the named wrapper still blocks the absence claim and
-    // the gap is disclosed.
-    let report = validate(&mc_doc(r#"mc:Ignorable="x" mc:ProcessContent="q:wrap""#, &inner));
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
-    assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{:?}", report.findings);
-    assert!(mce_note(&report), "{:?}", report.coverage_notes);
-}
-
-#[test]
-fn grammar_process_content_understood_namespace_is_not_unwrapped() {
-    let mut d = Doc::minimal();
-    d.set(
-        "word/document.xml",
-        format!(
-            r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:m="{M_NS}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><m:oMath><m:f mc:Ignorable="m" mc:ProcessContent="m:num"><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath></w:p></w:body></w:document>"#
+    // Conservative withholding + subtree skip across Round 1-3 probes:
+    // exact selector, wildcard, self-declared ProcessContent on wrapper,
+    // >8,192-byte padded ProcessContent, padded Ignorable + selector,
+    // lost wildcard q:*, and foreign subtree containing an invalid <m:f/>.
+    let padded_pc = format!("{}x:wrap", " ".repeat(8200));
+    let padded_ign = format!("{}x", " ".repeat(8200));
+    for (label, attrs, body) in [
+        ("exact selector x:wrap", r#"mc:Ignorable="x" mc:ProcessContent="x:wrap""#.to_string(), inner.clone()),
+        ("wildcard x:*", r#"mc:Ignorable="x" mc:ProcessContent="x:*""#.to_string(), inner.clone()),
+        (
+            "self-declared ProcessContent on wrapper",
+            String::new(),
+            format!(r#"<x:wrap mc:Ignorable="x" mc:ProcessContent="x:wrap">{num}</x:wrap>{den}"#),
         ),
-    );
-    // ECMA-376 Part 3 section 9.2: an element is marked unwrapped only
-    // if its namespace is NOT in the application configuration. The m
-    // vocabulary is modelled (understood) by this consumer, so m:num is
-    // never unwrapped even though mc:Ignorable and mc:ProcessContent
-    // name it: it stays an ordinary child of m:f and its m:r is not
-    // promoted to the fraction.
-    let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
-    assert!(grammar_findings(&report).is_empty(), "{:?}", report.findings);
+        ("padded >8192-byte ProcessContent", format!(r#"mc:Ignorable="x" mc:ProcessContent="{padded_pc}""#), inner.clone()),
+        ("padded Ignorable + lost selector q:wrap", format!(r#"mc:Ignorable="{padded_ign}" mc:ProcessContent="q:wrap""#), inner.clone()),
+        ("padded Ignorable + exact selector x:wrap", format!(r#"mc:Ignorable="{padded_ign}" mc:ProcessContent="x:wrap""#), inner.clone()),
+        ("lost wildcard q:*", r#"mc:Ignorable="x" mc:ProcessContent="q:*""#.to_string(), inner.clone()),
+        ("mixed selector + lost wildcard q:*", r#"mc:Ignorable="x" mc:ProcessContent="x:other q:*""#.to_string(), inner.clone()),
+        (
+            "foreign subtree suppresses interior invalid fraction",
+            r#"mc:Ignorable="x" mc:ProcessContent="x:*""#.to_string(),
+            format!("{num}<x:wrap><m:f/></x:wrap>{den}"),
+        ),
+    ] {
+        let report = validate(&mc_doc(&attrs, &body));
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{label}: {:?}", report.findings);
+        assert!(grammar_findings(&report).is_empty(), "{label}: {:?}", report.findings);
+        assert!(has_mce_note(&report), "{label}: {:?}", report.coverage_notes);
+    }
 }
 
 #[test]
-fn grammar_process_content_too_many_path_includes_wrapper_segment() {
-    let mut d = Doc::minimal();
+fn grammar_process_content_edge_probes_suppress_without_promotion() {
+    let mc_doc = |f_attrs: &str, inner: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:m="{M_NS}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="urn:other"><w:body><w:p><m:oMath><m:f {f_attrs}>{inner}</m:f></m:oMath></w:p></w:body></w:document>"#
+            ),
+        );
+        d
+    };
     let num = "<m:num><m:r><m:t>1</m:t></m:r></m:num>";
     let den = "<m:den><m:r><m:t>2</m:t></m:r></m:den>";
+    let expected_doc_note = "word/document.xml contains a non-modelled element in mc:ProcessContent scope; grammar checks skipped its subtree and required-child checks on its parent are incomplete";
+    let has_note = |report: &Report, part: &str| {
+        let expected = format!(
+            "{part} contains a non-modelled element in mc:ProcessContent scope; grammar checks skipped its subtree and required-child checks on its parent are incomplete"
+        );
+        report.coverage_notes.iter().any(|n| n == &expected)
+    };
+
+    // Bare `*` with default xmlns="urn:other": no child promotion (no false
+    // GRAMMAR-CHILD-TOO-MANY) and absence withheld with coverage note.
+    for (label, body) in [
+        ("bare * duplicate numerator", format!("{num}<x:wrap>{num}</x:wrap>{den}")),
+        ("bare * wrapped numerator", format!("<x:wrap>{num}</x:wrap>{den}")),
+    ] {
+        let report = validate(&mc_doc(r#"xmlns="urn:other" mc:Ignorable="x" mc:ProcessContent="*""#, &body));
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(grammar_findings(&report).is_empty(), "{label}: {:?}", report.findings);
+        assert!(has_note(&report, "word/document.xml"), "{label}: {:?}", report.coverage_notes);
+    }
+
+    // Descendant mc:Ignorable below mc:ProcessContent: no retroactive
+    // qualification or promotion into false GRAMMAR-CHILD-TOO-MANY.
+    let report = validate(&mc_doc(r#"mc:ProcessContent="x:*""#, &format!(r#"{num}<x:wrap mc:Ignorable="x">{num}</x:wrap>{den}"#)));
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(grammar_findings(&report).is_empty(), "{:?}", report.findings);
+    assert!(has_note(&report, "word/document.xml"), "{:?}", report.coverage_notes);
+
+    // &ext; entity-loss inside a wrapper under an external-only DOCTYPE
+    // (not DTD-internal-subset-tainted): wrapper triggers conservative
+    // withholding on <m:f>, so no false GRAMMAR-REQUIRED-CHILD fires.
+    let mut d = Doc::minimal();
     d.set(
         "word/document.xml",
         format!(
-            r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:m="{M_NS}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="urn:other"><w:body><w:p><m:oMath><m:f mc:Ignorable="x" mc:ProcessContent="x:wrap">{num}<x:wrap>{num}</x:wrap>{den}</m:f></m:oMath></w:p></w:body></w:document>"#
+            concat!(
+                r#"<?xml version="1.0"?>"#,
+                r#"<!DOCTYPE w:document SYSTEM "ext.dtd">"#,
+                r#"<w:document xmlns:w="{w}" xmlns:m="{m}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="urn:other">"#,
+                r#"<w:body><w:p><m:oMath>"#,
+                r#"<m:f mc:Ignorable="x" mc:ProcessContent="x:wrap"><x:wrap>&ext;</x:wrap>{den}</m:f>"#,
+                r#"</m:oMath></w:p></w:body></w:document>"#,
+            ),
+            w = W_NS,
+            m = M_NS,
+            den = den,
         ),
     );
-    // The second numerator arrives through the unwrapped x:wrap, so the
-    // count correctly reaches two and GRAMMAR-CHILD-TOO-MANY fires at
-    // the crossing occurrence. The rendered path must identify that
-    // occurrence in the physical tree (as every other path rendered
-    // from the frame stack does), not collapse it onto the first,
-    // direct numerator.
+    let report = validate(&d);
+    assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{:?}", report.findings);
+    assert!(grammar_findings(&report).is_empty(), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n == expected_doc_note), "{:?}", report.coverage_notes);
+
+    // NS_MC-alias prefix bound to the markup-compatibility namespace:
+    // NS_MC is outside the 7 understood vocabularies, so <z:Foo> is skipped
+    // without promoting its children into false GRAMMAR-CHILD-TOO-MANY.
+    let mc_alias_attrs = r#"xmlns:z="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="z" mc:ProcessContent="z:Foo""#;
+    for (label, body) in [
+        ("NS_MC alias duplicate numerator", format!("{num}<z:Foo>{num}</z:Foo>{den}")),
+        ("NS_MC alias wrapped numerator", format!("<z:Foo>{num}</z:Foo>{den}")),
+    ] {
+        let report = validate(&mc_doc(mc_alias_attrs, &body));
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(grammar_findings(&report).is_empty(), "{label}: {:?}", report.findings);
+        assert!(has_note(&report, "word/document.xml"), "{label}: {:?}", report.coverage_notes);
+    }
+
+    // c:ext extension-element case: empty <x:wrap/> inside <c:ext> under
+    // mc:ProcessContent="x:*" withholds GRAMMAR-REQUIRED-CHILD against
+    // c:CT_Extension's <any minOccurs="1"> slot and records the coverage note.
+    let mut d = Doc::minimal();
+    d.add_with_override(
+        "word/charts/chart1.xml",
+        CT_CHART,
+        r#"<?xml version="1.0"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="urn:example:x"><c:chart><c:plotArea><c:barChart><c:barDir/><c:axId/><c:axId/></c:barChart></c:plotArea></c:chart><c:extLst><c:ext mc:Ignorable="x" mc:ProcessContent="x:*"><x:wrap/></c:ext></c:extLst></c:chartSpace>"#,
+    );
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
-    let hits = rule_findings(&report, "GRAMMAR-CHILD-TOO-MANY");
+    assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{:?}", report.findings);
+    assert!(grammar_findings(&report).is_empty(), "{:?}", report.findings);
+    assert!(has_note(&report, "word/charts/chart1.xml"), "{:?}", report.coverage_notes);
+}
+
+#[test]
+fn grammar_process_content_understood_elements_behave_as_no_mce() {
+    let mc_doc = |f_attrs: &str, inner: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:m="{M_NS}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="urn:other"><w:body><w:p><m:oMath><m:f {f_attrs}>{inner}</m:f></m:oMath></w:p></w:body></w:document>"#
+            ),
+        );
+        d
+    };
+    let num = "<m:num><m:r><m:t>1</m:t></m:r></m:num>";
+    let den = "<m:den><m:r><m:t>2</m:t></m:r></m:den>";
+    let has_mce_note = |report: &Report| report.coverage_notes.iter().any(|n| n.contains("mc:ProcessContent"));
+
+    // Clean understood fraction with mc:ProcessContent="m:num": completely
+    // silent (zero grammar warnings and zero MCE notes).
+    let report = validate(&mc_doc(r#"mc:Ignorable="m" mc:ProcessContent="m:num""#, &format!("{num}{den}")));
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(grammar_findings(&report).is_empty(), "{:?}", report.findings);
+    assert!(!has_mce_note(&report), "{:?}", report.coverage_notes);
+
+    // Understood fraction missing numerator with mc:ProcessContent="m:num":
+    // still warns on missing m:num with zero MCE notes.
+    let report = validate(&mc_doc(r#"mc:Ignorable="m" mc:ProcessContent="m:num""#, den));
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
     assert_eq!(hits.len(), 1, "{hits:?}");
-    assert!(hits[0].message.contains("m:f[1]/{urn:other}wrap[1]/m:num[1]"), "{:?}", hits[0]);
+    assert!(hits[0].message.contains("m:num"), "{:?}", hits[0]);
+    assert!(!has_mce_note(&report), "{:?}", report.coverage_notes);
+
+    // Padded mc:Ignorable + mc:ProcessContent="x:*" with only an understood
+    // child (<m:den>): no non-modelled element appears, so missing m:num
+    // still warns with zero MCE notes.
+    let padded_ign = format!("{}x", " ".repeat(8200));
+    let report = validate(&mc_doc(&format!(r#"mc:Ignorable="{padded_ign}" mc:ProcessContent="x:*""#), den));
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].message.contains("m:num"), "{:?}", hits[0]);
+    assert!(!has_mce_note(&report), "{:?}", report.coverage_notes);
 }
 
 #[test]
