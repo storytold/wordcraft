@@ -3784,3 +3784,30 @@ fn cr8303_fix2_rel_dangling_skips_dtd_defaulted_external_links() {
     }
 }
 
+/// Enumeration fix (check_content_part_types): a `w:contentPart` reference resolving to a
+/// DTD-defaulted External relationship judged the local target's content type and manufactured
+/// CONTENTPART-TYPE. The relationship selects no local part, so no type judgment applies —
+/// exactly as with explicit External, whose target never resolves locally.
+#[test]
+fn cr8303_fix2_contentpart_type_skips_dtd_defaulted_external_links() {
+    let ct = common::content_types_xml(
+        &[("bin", "application/octet-stream")],
+        &[("/word/header1.xml", common::CT_HEADER), ("/customXml/item1.xml", "application/octet-stream")],
+    );
+    let header = format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p><w:contentPart r:id="rId1"/></w:p></w:hdr>"#).into_bytes();
+    let header_link = format!(r#"<Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"/>"#);
+    let template = format!(r#"<Relationship Id="rId1" Type="{R_NS}/customXml" Target="../customXml/item1.xml"{{mode}}/>"#);
+    for (label, header_rels, expect) in fix2_cases(&template, [true, false, false]) {
+        let report = validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml(&header_link)),
+            ("word/header1.xml".to_string(), header.clone()),
+            ("word/_rels/header1.xml.rels".to_string(), header_rels),
+            ("customXml/item1.xml".to_string(), b"<root/>".to_vec()),
+        ]));
+        assert_eq!(fix2_has_rule(&report, "CONTENTPART-TYPE"), expect, "{label}: {report:?}");
+    }
+}
+

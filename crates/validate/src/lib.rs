@@ -1947,6 +1947,9 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
                 continue;
             }
             let Resolution::One(rel) = by_id.resolve(id.as_str()) else { continue };
+            if rel.is_effective_external() {
+                continue;
+            }
             let Some(target) = &rel.target_abs else { continue };
             let Some(ct) = pkg.content_types.of(target) else { continue };
             if !ct.eq_ignore_ascii_case("text/xml") {
