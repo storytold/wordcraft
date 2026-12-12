@@ -409,12 +409,15 @@ impl AttributeNamespaceTable {
             package_loss: "independent";
         }
 
-        if prefix.is_empty() || prefix == b"xml" || prefix == b"xmlns" {
+        if prefix == b"xml" || prefix == b"xmlns" {
             return;
         }
         let (state, uri_slot) = if obscured {
             (PrefixBindingState::Obscured, None)
-        } else if value.is_empty() {
+        } else if prefix.is_empty() || value.is_empty() {
+            // `quick-xml`'s `NamespaceResolver` never binds an empty named prefix (`xmlns:="uri"`),
+            // resolving `:attr` as `Unknown(b"")`; recording `Unbound` matches it while still
+            // shadowing any outer failed-normalization (`Obscured`) binding until this scope pops.
             (PrefixBindingState::Unbound, None)
         } else {
             let (slot_idx, id) = self.intern_uri(value);
@@ -519,9 +522,6 @@ impl AttributeNamespaceTable {
         }
         if prefix_bytes == b"xmlns" {
             return (AttributeNamespace::Bound(URI_ID_XMLNS), local);
-        }
-        if prefix_bytes.is_empty() {
-            return (AttributeNamespace::Undeclared, local);
         }
         let prefix_hash = self.hash_prefix(prefix_bytes);
         let state = self.prefix_buckets.get(&prefix_hash).and_then(|bucket| {
