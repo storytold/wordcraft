@@ -42,6 +42,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::grades::{GRAMMAR_CHILD_NOT_ALLOWED, GRAMMAR_CHILD_TOO_MANY, GRAMMAR_NUMFMT_VALUE, GRAMMAR_ORDER, GRAMMAR_REQUIRED_CHILD};
 use crate::model::{ChildSpec, Compositor, MaxOccurs, NUM_FMT_VALUES, TypeModel, Variant, element_model, transitional_type_model, type_model};
 use crate::{Acc, NS_A, NS_B, NS_C, NS_M, NS_PIC, NS_W, NS_WP};
 
@@ -618,7 +619,7 @@ pub(crate) fn close(frame: &GFrame, part: &str, path: impl FnOnce() -> String, a
                 }
             }
         };
-        acc.add_grammar("GRAMMAR-REQUIRED-CHILD", Some(part.to_string()), message);
+        acc.add_grammar(&GRAMMAR_REQUIRED_CHILD, Some(part.to_string()), message);
     }
 }
 
@@ -687,7 +688,7 @@ pub(crate) fn judge_child(frame: &mut GFrame, child: &str, part: &str, child_pat
         if !union_member(frame, child) {
             let path = child_path();
             acc.add_grammar(
-                "GRAMMAR-CHILD-NOT-ALLOWED",
+                &GRAMMAR_CHILD_NOT_ALLOWED,
                 Some(part.to_string()),
                 format!("{child} at {path} in {part} is not a permitted child of {}; no candidate model for {} allows it", frame.name, frame.name),
             );
@@ -702,7 +703,7 @@ pub(crate) fn judge_child(frame: &mut GFrame, child: &str, part: &str, child_pat
         }
         let path = child_path();
         acc.add_grammar(
-            "GRAMMAR-CHILD-NOT-ALLOWED",
+            &GRAMMAR_CHILD_NOT_ALLOWED,
             Some(part.to_string()),
             format!("{child} at {path} in {part} is not a permitted child of {}; {} does not allow it", frame.name, model.key),
         );
@@ -723,7 +724,7 @@ pub(crate) fn judge_child(frame: &mut GFrame, child: &str, part: &str, child_pat
             if !vetoed {
                 let path = child_path();
                 acc.add_grammar(
-                    "GRAMMAR-CHILD-TOO-MANY",
+                    &GRAMMAR_CHILD_TOO_MANY,
                     Some(part.to_string()),
                     format!("{} at {path} in {part} has at least {n} {child} elements; {} allows at most {max}", frame.name, model.key),
                 );
@@ -763,7 +764,7 @@ fn judge_order(frame: &mut GFrame, model: &TypeModel, child: &str, part: &str, c
         let earlier = earlier_pos.and_then(|p| model.children.iter().find(|c| c.position == p)).map_or("?", |c| c.name);
         let path = child_path();
         acc.add_grammar(
-            "GRAMMAR-ORDER",
+            &GRAMMAR_ORDER,
             Some(part.to_string()),
             format!(
                 "{child} at {path} in {part} is out of order in {}: it appears after {earlier}, but the sequence in {} places {earlier} after {child}",
@@ -828,7 +829,7 @@ pub(crate) fn judge_num_fmt(val: &GrammarAttrValue, part: &str, path: impl FnOnc
             if !NUM_FMT_VALUES.contains(&v.as_str()) {
                 let path = path();
                 acc.add_grammar(
-                    "GRAMMAR-NUMFMT-VALUE",
+                    &GRAMMAR_NUMFMT_VALUE,
                     Some(part.to_string()),
                     format!("numFmt format \"{v}\" at {path} in {part} is not an ST_NumberFormat value"),
                 );
