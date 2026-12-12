@@ -7,7 +7,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use craft::host::PickRequest;
 use craft::ui::buttons::Button;
 use craft::ui::contract::Show as _;
+use craft::ui::controls::disclosure::DisclosureGlyph;
 use craft::ui::display::Text;
+use craft::ui::primitives::IconSpec;
 use egui::Ui;
 use serde_json::{Value, json};
 
@@ -102,8 +104,8 @@ impl Root {
             ui.push_id(&entry.path, |ui| {
                 if entry.folder {
                     let expanded = self.folders.get(&entry.path).is_some_and(|folder| folder.expanded);
-                    let arrow = if expanded { "▾" } else { "▸" };
-                    if Button::new(format!("{arrow} {}", entry.label)).show(ui).clicked() {
+                    let glyph = DisclosureGlyph::new(if expanded { 1.0 } else { 0.0 });
+                    if Button::new(entry.label.clone()).icon(IconSpec::glyph(&glyph)).expanded(expanded).show(ui).clicked() {
                         *action = Some(Action::Toggle(entry.path.clone()));
                     }
                     if expanded {

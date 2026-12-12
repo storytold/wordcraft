@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use craft::host::{ManualJobs, PickKind, Picked, ScriptedFiles};
 use egui::accesskit::Role;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 
 use super::*;
 
@@ -68,9 +68,20 @@ fn picked_folder_loads_children_on_expansion_and_opens_through_the_window_model(
     assert_eq!(h.state().folder_documents.root.as_ref().unwrap().folders.len(), 1);
     assert!(h.query_by_role_and_label(Role::Button, "Cover.png").is_none());
     assert!(h.query_by_role_and_label(Role::Button, "First.TXT").is_none());
-    h.get_by_role_and_label(Role::Button, "▸ Chapters").click();
+    let folder = h.get_by_role_and_label(Role::Button, "Chapters");
+    assert_eq!(folder.accesskit_node().is_expanded(), Some(false));
+    folder.click();
     settle(&mut h);
+    let folder = h.get_by_role_and_label(Role::Button, "Chapters");
+    assert_eq!(folder.accesskit_node().is_expanded(), Some(true));
     assert_eq!(h.state().session.document_id(), original, "listing and expanding do not open the file");
+    folder.click();
+    settle(&mut h);
+    let folder = h.get_by_role_and_label(Role::Button, "Chapters");
+    assert_eq!(folder.accesskit_node().is_expanded(), Some(false));
+    assert!(h.query_by_role_and_label(Role::Button, "First.TXT").is_none());
+    folder.click();
+    settle(&mut h);
     h.get_by_role_and_label(Role::Button, "First.TXT").click();
     settle(&mut h);
     let opened = h.state().session.document_id();
