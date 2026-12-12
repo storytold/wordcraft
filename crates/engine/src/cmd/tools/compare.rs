@@ -27,6 +27,49 @@ impl CompareOptions {
         let t = if self.white_space { t.to_string() } else { t.split_whitespace().collect::<Vec<_>>().join(" ") };
         if self.case { t } else { t.to_lowercase() }
     }
+
+    /// Computes the boundary-whitespace state for a text token touching a Ruby object when
+    /// `white_space` is ignored. A single leading or trailing space is recorded where that edge
+    /// touches a Ruby boundary and separates non-whitespace text on both sides of the boundary,
+    /// along with whether the immediately adjacent element across that Ruby boundary also carries
+    /// interior whitespace so redundant spaces spanning the boundary can collapse during matching.
+    fn text_boundary_ws(&self, text: &str, core: &str, boundary: TextRubyBoundary) -> BoundaryWs {
+        if self.white_space || (!boundary.ruby_left && !boundary.ruby_right) {
+            return BoundaryWs::default();
+        }
+        if core.is_empty() {
+            return BoundaryWs {
+                ws_only: !text.is_empty() && boundary.before_non_ws && boundary.after_non_ws,
+                adj_before: boundary.ruby_left && boundary.adj_ws_before,
+                adj_after: boundary.ruby_right && boundary.adj_ws_after,
+                ..BoundaryWs::default()
+            };
+        }
+        BoundaryWs {
+            lead: boundary.ruby_left && boundary.before_non_ws && text.chars().next().is_some_and(char::is_whitespace),
+            trail: boundary.ruby_right && boundary.after_non_ws && text.chars().next_back().is_some_and(char::is_whitespace),
+            ws_only: false,
+            adj_before: boundary.ruby_left && boundary.adj_ws_before,
+            adj_after: boundary.ruby_right && boundary.adj_ws_after,
+        }
+    }
+
+    /// Computes the boundary-whitespace state for a Ruby object's base text (both edges of the
+    /// base sit on the Ruby boundary).
+    fn ruby_base_ws(&self, base: &str, core: &str, boundary: RubyBoundary) -> BoundaryWs {
+        self.text_boundary_ws(
+            base,
+            core,
+            TextRubyBoundary {
+                before_non_ws: boundary.before,
+                after_non_ws: boundary.after,
+                ruby_left: true,
+                ruby_right: true,
+                adj_ws_before: boundary.adj_ws_before,
+                adj_ws_after: boundary.adj_ws_after,
+            },
+        )
+    }
 }
 
 /// Context and tracking counters for diffing document blocks and paragraph contents.
@@ -100,11 +143,14 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let mut new: Vec<Arc<Block>> = if revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
         let mut frag = revised.body_fragment();
         for b in &mut frag.blocks {
+            strip_block_revisions(b);
             remap_block_media(b, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
         }
         for part in frag.parts.values_mut() {
             for b in &mut part.blocks {
-                remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
+                let block = Arc::make_mut(b);
+                strip_block_revisions(block);
+                remap_block_media(block, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
             }
         }
         // The revised document's text boxes get stories of their own in the result, so its
@@ -112,7 +158,9 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         s.doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
     } else {
         for b in &mut revised.body {
-            remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
+            let block = Arc::make_mut(b);
+            strip_block_revisions(block);
+            remap_block_media(block, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
         }
         std::mem::take(&mut revised.body)
     };
@@ -273,6 +321,105 @@ fn diff_notes(
     }
 }
 
+/// Clears source revision metadata (`ins`, `del`, `fmt_change`) from character properties while
+/// preserving current formatting, returning whether any slot was cleared.
+fn strip_char_revisions(c: &mut CharProps) -> bool {
+    let mut changed = false;
+    if c.ins.take().is_some() {
+        changed = true;
+    }
+    if c.del.take().is_some() {
+        changed = true;
+    }
+    if c.fmt_change.take().is_some() {
+        changed = true;
+    }
+    changed
+}
+
+/// Clears source revision metadata from a content control's typed `run_props` and verbatim OOXML
+/// `rpr_xml` / `end_pr_xml` fragments while preserving current formatting.
+///
+/// When a property bag is emptied by stripping (or when `canonicalize` is true for equality
+/// comparison), the empty bag is removed (`run_props = None`, empty XML wrappers cleared) so
+/// identical visible controls compare equal regardless of source revision history.
+fn strip_control_revisions(ctl: &mut wordcraft_doc::control::ContentControl, canonicalize: bool) -> bool {
+    let mut changed = false;
+    let (cleaned_rpr, rpr_changed) = wordcraft_docx::clean_control_xml(&ctl.rpr_xml, canonicalize);
+    if rpr_changed {
+        ctl.rpr_xml = cleaned_rpr;
+        changed = true;
+    }
+    let (cleaned_end, end_changed) = wordcraft_docx::clean_control_xml(&ctl.end_pr_xml, canonicalize);
+    if end_changed {
+        ctl.end_pr_xml = cleaned_end;
+        changed = true;
+    }
+    if let Some(props) = ctl.run_props.as_mut() {
+        let stripped_props = strip_char_revisions(props);
+        if (stripped_props || rpr_changed || canonicalize) && props.is_empty() {
+            ctl.run_props = None;
+            changed = true;
+        } else if stripped_props {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Clears source revision metadata from every inline-object variant that carries property records
+/// (iteratively walking grouped children), preserving current formatting.
+fn strip_object_revisions(root: &mut InlineObject) -> bool {
+    strip_object_revisions_with(root, false)
+}
+
+fn strip_object_revisions_with(root: &mut InlineObject, canonicalize: bool) -> bool {
+    let mut changed = false;
+    let mut stack = vec![root];
+    while let Some(o) = stack.pop() {
+        match o {
+            InlineObject::Ruby { props, .. } => {
+                changed |= strip_char_revisions(props);
+            }
+            InlineObject::ControlStart { control } => {
+                changed |= strip_control_revisions(control, canonicalize);
+            }
+            InlineObject::Group { children, .. } => {
+                for child in children {
+                    stack.push(&mut child.obj);
+                }
+            }
+            InlineObject::Image { .. }
+            | InlineObject::Graphic { .. }
+            | InlineObject::Shape { .. }
+            | InlineObject::Field { .. }
+            | InlineObject::FieldStart { .. }
+            | InlineObject::FieldEnd
+            | InlineObject::ControlEnd
+            | InlineObject::NoteRef { .. }
+            | InlineObject::BookmarkStart { .. }
+            | InlineObject::BookmarkEnd { .. }
+            | InlineObject::CommentStart { .. }
+            | InlineObject::CommentEnd { .. }
+            | InlineObject::PermStart { .. }
+            | InlineObject::PermEnd { .. }
+            | InlineObject::Equation { .. }
+            | InlineObject::PositionalTab { .. }
+            | InlineObject::Opaque { .. } => {}
+        }
+    }
+    changed
+}
+
+/// Clears source revision metadata from content controls wrapping a table, row, or cell.
+fn strip_control_wrap_revisions(wrap: &mut wordcraft_doc::control::ControlWrap) -> bool {
+    let mut changed = false;
+    for ctl in &mut wrap.open {
+        changed |= strip_control_revisions(ctl, false);
+    }
+    changed
+}
+
 /// Clears tracked revision metadata from a block tree so foreign revision indices from `revised`
 /// never leak into the comparison result document.
 fn strip_block_revisions(b: &mut Block) {
@@ -282,19 +429,12 @@ fn strip_block_revisions(b: &mut Block) {
             Block::Para(p) => {
                 let mut changed = false;
                 for r in &mut p.runs {
-                    if r.props.ins.take().is_some() {
-                        changed = true;
-                    }
-                    if r.props.del.take().is_some() {
-                        changed = true;
-                    }
-                    if r.props.fmt_change.take().is_some() {
-                        changed = true;
-                    }
+                    changed |= strip_char_revisions(&mut r.props);
                 }
-                changed |= p.mark.ins.take().is_some();
-                changed |= p.mark.del.take().is_some();
-                changed |= p.mark.fmt_change.take().is_some();
+                changed |= strip_char_revisions(&mut p.mark);
+                for o in &mut p.objects {
+                    changed |= strip_object_revisions(o);
+                }
                 changed |= p.props.fmt_change.take().is_some();
                 changed |= p.props.num_change.take().is_some();
                 if let Some(sect) = p.section.as_deref_mut() {
@@ -307,14 +447,17 @@ fn strip_block_revisions(b: &mut Block) {
             }
             Block::Table(t) => {
                 t.props.fmt_change = None;
+                strip_control_wrap_revisions(&mut t.controls);
                 for row in &mut t.rows {
                     row.props.fmt_change = None;
                     if let Some(ex) = row.props.exceptions.as_deref_mut() {
                         ex.fmt_change = None;
                     }
+                    strip_control_wrap_revisions(&mut row.controls);
                     for cell in &mut row.cells {
                         cell.props.fmt_change = None;
                         cell.props.merge_change = None;
+                        strip_control_wrap_revisions(&mut cell.controls);
                         stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                     }
                 }
@@ -1345,16 +1488,37 @@ fn diff_matched_table(
     }
 }
 
+/// Whether two control wrappers match up to source revision metadata in `run_props`, `rpr_xml`,
+/// and `end_pr_xml`.
+fn same_control_wrap(a: &wordcraft_doc::control::ControlWrap, b: &wordcraft_doc::control::ControlWrap) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.close != b.close || a.open.len() != b.open.len() {
+        return false;
+    }
+    a.open.iter().zip(&b.open).all(|(x, y)| {
+        if x == y {
+            return true;
+        }
+        let mut x = x.clone();
+        let mut y = y.clone();
+        strip_control_revisions(&mut x, true);
+        strip_control_revisions(&mut y, true);
+        x == y
+    })
+}
+
 /// Whether two tables have compatible grid widths, content controls, row counts, cell counts,
 /// spans and vertical merges so their properties and cells can be diffed 1-to-1 without losing
 /// untrackable layout changes.
 fn same_table_cells(a: &wordcraft_doc::table::Table, b: &wordcraft_doc::table::Table, ctx: &DiffCtx<'_>) -> bool {
     let track_fmt = ctx.opts.formatting && !ctx.plain_revised;
     (!track_fmt || a.grid == b.grid)
-        && a.controls == b.controls
+        && same_control_wrap(&a.controls, &b.controls)
         && a.rows.len() == b.rows.len()
         && a.rows.iter().zip(&b.rows).all(|(ra, rb)| {
-            ra.controls == rb.controls
+            same_control_wrap(&ra.controls, &rb.controls)
                 && ra.props.grid_before == rb.props.grid_before
                 && ra.props.grid_after == rb.props.grid_after
                 && ra.cells.len() == rb.cells.len()
@@ -1362,7 +1526,7 @@ fn same_table_cells(a: &wordcraft_doc::table::Table, b: &wordcraft_doc::table::T
                     .cells
                     .iter()
                     .zip(&rb.cells)
-                    .all(|(ca, cb)| ca.controls == cb.controls && ca.span() == cb.span() && ca.props.vmerge == cb.props.vmerge)
+                    .all(|(ca, cb)| same_control_wrap(&ca.controls, &cb.controls) && ca.span() == cb.span() && ca.props.vmerge == cb.props.vmerge)
         })
 }
 
@@ -1686,15 +1850,21 @@ const MAX_COMPARE_CELLS: u64 = 50_000_000;
 /// are trimmed to re-anchor alignment without table allocations. When the remaining cells
 /// exceed `budget`, the unaligned tail degrades honestly as whole deletions and insertions.
 pub(super) fn lcs_ops<T: PartialEq>(a: &[T], b: &[T], budget: &mut u64) -> Vec<Op> {
-    let pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    lcs_ops_by(a, b, budget, |x, y| x == y)
+}
+
+/// Computes the longest common subsequence (LCS) edit script using a custom pairwise match
+/// predicate `eq`.
+fn lcs_ops_by<T>(a: &[T], b: &[T], budget: &mut u64, mut eq: impl FnMut(&T, &T) -> bool) -> Vec<Op> {
+    let pre = a.iter().zip(b).take_while(|(x, y)| eq(x, y)).count();
     let (ra, rb) = (a.get(pre..).unwrap_or_default(), b.get(pre..).unwrap_or_default());
-    let suf = ra.iter().rev().zip(rb.iter().rev()).take_while(|(x, y)| x == y).count();
+    let suf = ra.iter().rev().zip(rb.iter().rev()).take_while(|(x, y)| eq(x, y)).count();
     let mut rem_a = ra.get(..ra.len().saturating_sub(suf)).unwrap_or_default();
     let mut rem_b = rb.get(..rb.len().saturating_sub(suf)).unwrap_or_default();
     let mut ops = vec![Op::Same; pre];
 
     while !rem_a.is_empty() && !rem_b.is_empty() {
-        let p = rem_a.iter().zip(rem_b).take_while(|(x, y)| x == y).count();
+        let p = rem_a.iter().zip(rem_b).take_while(|(x, y)| eq(x, y)).count();
         if p > 0 {
             ops.extend(std::iter::repeat_n(Op::Same, p));
             rem_a = rem_a.get(p..).unwrap_or_default();
@@ -1720,7 +1890,7 @@ pub(super) fn lcs_ops<T: PartialEq>(a: &[T], b: &[T], budget: &mut u64) -> Vec<O
             let row = i.saturating_mul(stride);
             let next_row = i.saturating_add(1).saturating_mul(stride);
             for j in (0..m).rev() {
-                let v = if rem_a.get(i) == rem_b.get(j) {
+                let v = if rem_a.get(i).zip(rem_b.get(j)).is_some_and(|(x, y)| eq(x, y)) {
                     t.get(next_row.saturating_add(j).saturating_add(1)).copied().unwrap_or(0).saturating_add(1)
                 } else {
                     let down = t.get(next_row.saturating_add(j)).copied().unwrap_or(0);
@@ -1737,7 +1907,7 @@ pub(super) fn lcs_ops<T: PartialEq>(a: &[T], b: &[T], budget: &mut u64) -> Vec<O
         while i < n && j < m {
             let row = i.saturating_mul(stride);
             let next_row = i.saturating_add(1).saturating_mul(stride);
-            if rem_a.get(i) == rem_b.get(j) {
+            if rem_a.get(i).zip(rem_b.get(j)).is_some_and(|(x, y)| eq(x, y)) {
                 ops.push(Op::Same);
                 i = i.saturating_add(1);
                 j = j.saturating_add(1);
@@ -1784,37 +1954,124 @@ enum Kind {
     Fold,
 }
 
+/// Resolved per-token diff operation emitted by [`word_diff`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffOp {
+    Same,
+    Del,
+    Ins,
+    /// Original-side redundant whitespace token at a matched Ruby boundary when `whiteSpace` is
+    /// false: advances `ta` without emitting a tracked deletion.
+    IgnoreDel,
+    /// Revised-side redundant whitespace token at a matched Ruby boundary when `whiteSpace` is
+    /// false: advances `tb` and emits the revised whitespace untracked so Accept All reproduces
+    /// the revised paragraph verbatim.
+    KeepIns,
+    /// Original-side word token before a matched Ruby whose redundant trailing whitespace is
+    /// omitted when `whiteSpace` is false: advances `ta` and emits only the non-whitespace prefix
+    /// as a tracked deletion.
+    DelTrimTrailWs,
+    /// Revised-side word token before a matched Ruby whose redundant trailing whitespace is kept
+    /// untracked when `whiteSpace` is false: advances `tb`, emits the non-whitespace prefix as a
+    /// tracked insertion, and emits the trailing whitespace untracked.
+    InsKeepTrailWs,
+}
+
+impl DiffOp {
+    fn from_op(op: Op) -> Self {
+        match op {
+            Op::Same => Self::Same,
+            Op::Del => Self::Del,
+            Op::Ins => Self::Ins,
+        }
+    }
+
+    fn is_untracked(self) -> bool {
+        matches!(self, Self::Same | Self::IgnoreDel | Self::KeepIns)
+    }
+
+    fn consumes_a(self) -> bool {
+        matches!(self, Self::Same | Self::Del | Self::IgnoreDel | Self::DelTrimTrailWs)
+    }
+
+    fn consumes_b(self) -> bool {
+        matches!(self, Self::Same | Self::Ins | Self::KeepIns | Self::InsKeepTrailWs)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn collapse_noise_matches(ops: &[Op]) -> Vec<Op> {
-    let mut runs: Vec<(Op, usize, Kind)> = Vec::new();
+    let diff_ops: Vec<DiffOp> = ops.iter().copied().map(DiffOp::from_op).collect();
+    collapse_noise_matches_diff(&diff_ops, |_| false)
+        .into_iter()
+        .map(|op| match op {
+            DiffOp::Same => Op::Same,
+            DiffOp::Del | DiffOp::IgnoreDel | DiffOp::DelTrimTrailWs => Op::Del,
+            DiffOp::Ins | DiffOp::KeepIns | DiffOp::InsKeepTrailWs => Op::Ins,
+        })
+        .collect()
+}
+
+/// Like [`collapse_noise_matches`], except any untracked run (`Same` / `IgnoreDel` / `KeepIns`)
+/// that covers an original-side anchor token (`is_anchor(a_idx) == true`, such as a matched atomic
+/// inline object) or a boundary-whitespace adjustment is never folded into surrounding edits.
+fn collapse_noise_matches_diff(ops: &[DiffOp], is_anchor: impl Fn(usize) -> bool) -> Vec<DiffOp> {
+    let mut runs: Vec<(usize, usize, bool, Kind)> = Vec::new();
+    let mut a_idx = 0usize;
     let mut k = 0;
     while k < ops.len() {
-        let op = ops[k];
-        let len = ops[k..].iter().take_while(|o| **o == op).count();
-        let kind = if op == Op::Same && k != 0 && k + len != ops.len() && len <= NOISE_MATCH_LEN { Kind::Fold } else { Kind::Keep };
-        runs.push((op, len, kind));
+        let untracked = ops[k].is_untracked();
+        let len = if untracked {
+            ops[k..].iter().take_while(|o| o.is_untracked()).count()
+        } else {
+            let op = ops[k];
+            ops[k..].iter().take_while(|o| **o == op).count()
+        };
+        let slice = &ops[k..k + len];
+        let mut a_end = a_idx;
+        let mut has_anchor = false;
+        let mut pure_same = true;
+        for &op in slice {
+            if op == DiffOp::Same {
+                if is_anchor(a_end) {
+                    has_anchor = true;
+                }
+                a_end += 1;
+            } else {
+                pure_same = false;
+                if op.consumes_a() {
+                    a_end += 1;
+                }
+            }
+        }
+        let kind =
+            if untracked && pure_same && k != 0 && k + len != ops.len() && len <= NOISE_MATCH_LEN && !has_anchor { Kind::Fold } else { Kind::Keep };
+        runs.push((k, len, untracked, kind));
+        a_idx = a_end;
         k += len;
     }
-    if !runs.iter().any(|(_, _, kind)| *kind == Kind::Fold) {
+    if !runs.iter().any(|(_, _, _, kind)| *kind == Kind::Fold) {
         return ops.to_vec();
     }
     let mut out = Vec::with_capacity(ops.len());
     let mut i = 0;
     while i < runs.len() {
-        if runs[i].0 == Op::Same && runs[i].2 == Kind::Keep {
-            out.extend(std::iter::repeat_n(Op::Same, runs[i].1));
+        if runs[i].2 && runs[i].3 == Kind::Keep {
+            let (start_k, len, _, _) = runs[i];
+            out.extend_from_slice(&ops[start_k..start_k + len]);
             i += 1;
             continue;
         }
         let start = i;
-        while i < runs.len() && !(runs[i].0 == Op::Same && runs[i].2 == Kind::Keep) {
+        while i < runs.len() && !(runs[i].2 && runs[i].3 == Kind::Keep) {
             i += 1;
         }
         let region = &runs[start..i];
-        if region.iter().any(|(_, _, kind)| *kind == Kind::Fold) {
-            flatten_region(&mut out, region);
+        if region.iter().any(|(_, _, _, kind)| *kind == Kind::Fold) {
+            flatten_diff_region(&mut out, ops, region);
         } else {
-            for (op, len, _) in region {
-                out.extend(std::iter::repeat_n(*op, *len));
+            for &(start_k, len, _, _) in region {
+                out.extend_from_slice(&ops[start_k..start_k + len]);
             }
         }
     }
@@ -1823,11 +2080,21 @@ pub(super) fn collapse_noise_matches(ops: &[Op]) -> Vec<Op> {
 
 /// Flattens a region with a folded run: every original character first (in its own order), then
 /// every revised character (in its own order) — one clean delete, one clean insert.
-fn flatten_region(out: &mut Vec<Op>, region: &[(Op, usize, Kind)]) {
-    let dels: usize = region.iter().map(|(op, len, kind)| if *kind == Kind::Fold || *op == Op::Del { *len } else { 0 }).sum();
-    let inss: usize = region.iter().map(|(op, len, kind)| if *kind == Kind::Fold || *op == Op::Ins { *len } else { 0 }).sum();
-    out.extend(std::iter::repeat_n(Op::Del, dels));
-    out.extend(std::iter::repeat_n(Op::Ins, inss));
+fn flatten_diff_region(out: &mut Vec<DiffOp>, ops: &[DiffOp], region: &[(usize, usize, bool, Kind)]) {
+    let mut dels = 0usize;
+    let mut inss = 0usize;
+    for &(start_k, len, _, kind) in region {
+        if kind == Kind::Fold {
+            dels += len;
+            inss += len;
+        } else if ops.get(start_k).is_some_and(|op| op.consumes_a()) {
+            dels += len;
+        } else if ops.get(start_k).is_some_and(|op| op.consumes_b()) {
+            inss += len;
+        }
+    }
+    out.extend(std::iter::repeat_n(DiffOp::Del, dels));
+    out.extend(std::iter::repeat_n(DiffOp::Ins, inss));
 }
 
 /// A token of a changed paragraph: a word (or character), or an inline object without text
@@ -1839,22 +2106,176 @@ enum Tok<'a> {
     Obj(&'a InlineObject, std::ops::Range<usize>),
 }
 
-/// What a comparison sees of a token: the text as the options say, an object with the text of
-/// the text boxes it shows instead of their story ids (each document numbers its own stories).
-#[derive(PartialEq)]
-enum Key {
-    Text(String),
-    Obj(Box<InlineObject>, Vec<String>),
+/// Normalized boundary-whitespace state for a Ruby base or Ruby-adjacent text token when
+/// `whiteSpace` is false.
+#[derive(Clone, Copy, Default)]
+struct BoundaryWs {
+    /// Whether this token carries a significant interior leading space on a Ruby edge.
+    lead: bool,
+    /// Whether this token carries a significant interior trailing space on a Ruby edge.
+    trail: bool,
+    /// Whether this token is a whitespace-only interior separator (empty core text).
+    ws_only: bool,
+    /// Whether the adjacent element immediately before this Ruby edge ends with interior
+    /// whitespace.
+    adj_before: bool,
+    /// Whether the adjacent element immediately after this Ruby edge starts with interior
+    /// whitespace.
+    adj_after: bool,
 }
 
-/// Computes a comparison key for an inline object, taking text box content from `parts` into account.
-fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> Key {
+impl BoundaryWs {
+    /// Pairwise boundary-whitespace match. An edge space difference is ignored only when both
+    /// sides already carry interior whitespace immediately across that same edge, so redundant
+    /// whitespace spanning a Ruby boundary collapses while a single separator moved across the
+    /// boundary still diffs.
+    fn matches(self, other: Self, core_empty: bool) -> bool {
+        if core_empty {
+            self.ws_only == other.ws_only || (self.adj_before && other.adj_before) || (self.adj_after && other.adj_after)
+        } else {
+            let lead_ok = self.lead == other.lead || (self.adj_before && other.adj_before);
+            let trail_ok = self.trail == other.trail || (self.adj_after && other.adj_after);
+            lead_ok && trail_ok
+        }
+    }
+}
+
+/// What a comparison sees of a token: the text as the options say, an object with the text of
+/// the text boxes it shows instead of their story ids (each document numbers its own stories),
+/// and any Ruby-boundary whitespace context needed when `whiteSpace` is false.
+enum Key {
+    Text(String, BoundaryWs),
+    Obj(Box<InlineObject>, Vec<String>, BoundaryWs),
+}
+
+impl Key {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Key::Text(a, wa), Key::Text(b, wb)) => a == b && wa.matches(*wb, a.is_empty()),
+            (Key::Obj(oa, ta, wa), Key::Obj(ob, tb, wb)) => {
+                let core_empty = matches!(&**oa, InlineObject::Ruby { base, .. } if base.is_empty());
+                oa == ob && ta == tb && wa.matches(*wb, core_empty)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Interior non-whitespace, adjacent-whitespace, and nearest-Ruby context around an element in
+/// its paragraph.
+#[derive(Clone, Copy, Default)]
+struct RubyBoundary {
+    before: bool,
+    after: bool,
+    adj_ws_before: bool,
+    adj_ws_after: bool,
+    ruby_left: Option<usize>,
+    ruby_right: Option<usize>,
+}
+
+/// Boundary context for a text segment touching a Ruby object: whether non-whitespace plain text
+/// appears before/after it in the paragraph, whether its left/right edge touches a Ruby object,
+/// and whether the immediately adjacent plain-text character on each side is interior whitespace.
+#[derive(Clone, Copy, Default)]
+struct TextRubyBoundary {
+    before_non_ws: bool,
+    after_non_ws: bool,
+    ruby_left: bool,
+    ruby_right: bool,
+    adj_ws_before: bool,
+    adj_ws_after: bool,
+}
+
+/// Returns true when `opts` ignores white space and `p` contains at least one Ruby object.
+fn has_ruby_ws_boundary(p: &Paragraph, opts: &CompareOptions) -> bool {
+    !opts.white_space && p.objects.iter().any(|o| matches!(o, InlineObject::Ruby { .. }))
+}
+
+/// Computes [`RubyBoundary`] for every object in `p` in two linear passes over `p.text` and
+/// `p.objects`, skipping empty-plain-text objects when checking adjacent whitespace.
+fn ruby_boundaries_of_para(p: &Paragraph) -> Vec<RubyBoundary> {
+    let mut out = vec![RubyBoundary::default(); p.objects.len()];
+    let mut seen_non_ws = false;
+    let mut last_ws = false;
+    let mut obj_count = 0usize;
+    for c in p.text.chars() {
+        if c == OBJ {
+            if let Some(o) = p.objects.get(obj_count) {
+                if let Some(b) = out.get_mut(obj_count) {
+                    b.before = seen_non_ws;
+                    b.adj_ws_before = seen_non_ws && last_ws;
+                }
+                let text = o.plain_text();
+                if let Some(last_c) = text.chars().next_back() {
+                    if text.chars().any(|ch| !ch.is_whitespace()) {
+                        seen_non_ws = true;
+                    }
+                    last_ws = last_c.is_whitespace();
+                }
+            }
+            obj_count = obj_count.saturating_add(1);
+        } else {
+            if !c.is_whitespace() {
+                seen_non_ws = true;
+            }
+            last_ws = c.is_whitespace();
+        }
+    }
+    let mut seen_non_ws = false;
+    let mut next_ws = false;
+    let mut obj_idx = obj_count;
+    for c in p.text.chars().rev() {
+        if c == OBJ {
+            obj_idx = obj_idx.saturating_sub(1);
+            if let Some(o) = p.objects.get(obj_idx) {
+                if let Some(b) = out.get_mut(obj_idx) {
+                    b.after = seen_non_ws;
+                    b.adj_ws_after = seen_non_ws && next_ws;
+                }
+                let text = o.plain_text();
+                if let Some(first_c) = text.chars().next() {
+                    if text.chars().any(|ch| !ch.is_whitespace()) {
+                        seen_non_ws = true;
+                    }
+                    next_ws = first_c.is_whitespace();
+                }
+            }
+        } else {
+            if !c.is_whitespace() {
+                seen_non_ws = true;
+            }
+            next_ws = c.is_whitespace();
+        }
+    }
+    out
+}
+
+/// Computes a comparison key for an inline object, taking text box content from `parts` into
+/// account, ignoring source-only revision metadata carried in annotation properties, normalizing
+/// Ruby base text through `opts` while tracking boundary-whitespace context for pairwise matching,
+/// and excluding Ruby guide formatting properties when `opts.formatting` is disabled.
+fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions, o: &InlineObject, boundary: RubyBoundary) -> Key {
     let texts = o.text_boxes().into_iter().map(|id| parts.get(&id).map(part_text).unwrap_or_default()).collect();
     let mut o = o.clone();
     for story in o.text_box_slots() {
         *story = None;
     }
-    Key::Obj(Box::new(o), texts)
+    strip_object_revisions_with(&mut o, true);
+    let mut ws = BoundaryWs::default();
+    if let InlineObject::Ruby { base, align, size, raise, base_size, lang, props, .. } = &mut o {
+        let core = opts.key(base);
+        ws = opts.ruby_base_ws(base, &core, boundary);
+        *base = core;
+        if !opts.formatting {
+            *align = wordcraft_doc::para::RubyAlign::default();
+            *size = 0.0;
+            *raise = 0.0;
+            *base_size = 0.0;
+            lang.clear();
+            **props = CharProps::default();
+        }
+    }
+    Key::Obj(Box::new(o), texts, ws)
 }
 
 /// Normalized plain-text prefixes immediately preceding each `NoteRef` in `p`.
@@ -1881,8 +2302,21 @@ fn note_ref_positions(p: &Paragraph, opts: &CompareOptions) -> Vec<String> {
 /// Whether two paragraphs hold the same objects, as compared, with note references at the same
 /// normalized text positions.
 fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions, a: &Paragraph, b: &Paragraph) -> bool {
-    if a.objects.len() != b.objects.len() || !a.objects.iter().zip(&b.objects).all(|(x, y)| x == y || obj_key(parts, x) == obj_key(parts, y)) {
+    if a.objects.len() != b.objects.len() {
         return false;
+    }
+    if a.objects.is_empty() {
+        return true;
+    }
+    let bounds_a = has_ruby_ws_boundary(a, opts).then(|| ruby_boundaries_of_para(a));
+    let bounds_b = has_ruby_ws_boundary(b, opts).then(|| ruby_boundaries_of_para(b));
+    for (idx, (x, y)) in a.objects.iter().zip(&b.objects).enumerate() {
+        let ba = bounds_a.as_ref().and_then(|v| v.get(idx).copied()).unwrap_or_default();
+        let bb = bounds_b.as_ref().and_then(|v| v.get(idx).copied()).unwrap_or_default();
+        let identical = x == y && (opts.white_space || !matches!(x, InlineObject::Ruby { .. }) || (ba.before == bb.before && ba.after == bb.after));
+        if !identical && !obj_key(parts, opts, x, ba).matches(&obj_key(parts, opts, y, bb)) {
+            return false;
+        }
     }
     if a.text != b.text && a.objects.iter().any(|o| matches!(o, InlineObject::NoteRef { .. })) {
         return note_ref_positions(a, opts) == note_ref_positions(b, opts);
@@ -1891,60 +2325,524 @@ fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, op
 }
 
 /// Words with the spaces after them ("The ", "cat "), or single characters, and the objects
-/// between them. Objects with text (fields, equations…) count as their text. Each token records
-/// the byte range it came from in `p`, so its output segment can take that source run's
-/// formatting. An object's flattened text (or a broken marker's placeholder) maps to the marker's
-/// own range, which is the nearest formatting the object has.
-fn tokens(p: &Paragraph, characters: bool) -> Vec<Tok<'_>> {
-    fn push(v: &mut Vec<Tok<'_>>, cur: &mut String, start: usize, end: usize, c: char, characters: bool) {
-        cur.push(c);
-        if characters || c == ' ' {
-            v.push(Tok::Text(std::mem::take(cur), start..end));
+/// between them. Objects with text (fields, equations…) count as their text, except Ruby guides
+/// which stay atomic objects so a guide formatting or reading change is tracked without losing the
+/// annotation at either endpoint. Each token records the byte range it came from in `p`, so its
+/// output segment can take that source run's formatting. An object's flattened text (or a broken
+/// marker's placeholder) maps to the marker's own range, which is the nearest formatting the
+/// object has.
+///
+/// When `ruby_boundary` is true (i.e. `whiteSpace=false` on a paragraph containing a Ruby object),
+/// whitespace runs immediately touching Ruby objects are normalized directly during tokenization:
+/// - Leading whitespace (including tabs / Unicode spaces) right after a Ruby object accumulates
+///   into a single whitespace token in O(1) per character, and the first non-whitespace character
+///   starts a new token at its own exact source byte offset (preserving per-field formatting even
+///   when flattened objects precede it).
+/// - Contiguous whitespace tokens right before a Ruby object are absorbed into a preceding
+///   whitespace-terminated word token (or coalesced into one whitespace token when standalone).
+fn tokens(p: &Paragraph, characters: bool, ruby_boundary: bool) -> Vec<Tok<'_>> {
+    struct State<'a> {
+        v: Vec<Tok<'a>>,
+        cur: String,
+        cur_start: usize,
+        cur_end: usize,
+        characters: bool,
+        after_ruby: bool,
+    }
+    impl<'a> State<'a> {
+        fn flush(&mut self) {
+            if !self.cur.is_empty() {
+                self.v.push(Tok::Text(std::mem::take(&mut self.cur), self.cur_start..self.cur_end));
+            }
+        }
+
+        fn push_char(&mut self, c: char, start: usize, end: usize) {
+            if self.after_ruby {
+                if c.is_whitespace() {
+                    if self.cur.is_empty() {
+                        self.cur_start = start;
+                    }
+                    self.cur.push(c);
+                    self.cur_end = end;
+                    return;
+                }
+                self.flush();
+                self.after_ruby = false;
+            }
+            if self.cur.is_empty() {
+                self.cur_start = start;
+            }
+            self.cur.push(c);
+            self.cur_end = end;
+            if self.characters || c == ' ' {
+                self.flush();
+            }
         }
     }
-    let mut v = Vec::new();
-    let mut cur = String::new();
-    let mut cur_start = 0usize;
+
+    let mut st = State { v: Vec::new(), cur: String::new(), cur_start: 0, cur_end: 0, characters, after_ruby: false };
     let mut objects = p.objects.iter();
     for (i, c) in p.text.char_indices() {
         let marker = i..i + OBJ.len_utf8();
         if c != OBJ {
-            if cur.is_empty() {
-                cur_start = i;
-            }
-            push(&mut v, &mut cur, cur_start, i + c.len_utf8(), c, characters);
+            st.push_char(c, i, i + c.len_utf8());
             continue;
         }
         match objects.next() {
-            Some(o) if o.plain_text().is_empty() => {
-                if !cur.is_empty() {
-                    v.push(Tok::Text(std::mem::take(&mut cur), cur_start..i));
+            Some(o) if o.plain_text().is_empty() || matches!(o, InlineObject::Ruby { .. }) => {
+                st.flush();
+                if ruby_boundary && matches!(o, InlineObject::Ruby { .. }) {
+                    coalesce_ws_before_ruby(&mut st.v);
+                    st.after_ruby = true;
                 }
-                v.push(Tok::Obj(o, marker));
+                st.v.push(Tok::Obj(o, marker));
             }
             Some(o) => {
                 for c in o.plain_text().chars() {
-                    if cur.is_empty() {
-                        cur_start = i;
-                    }
-                    push(&mut v, &mut cur, cur_start, marker.end, c, characters);
+                    st.push_char(c, marker.start, marker.end);
                 }
             }
             None => {
                 // A marker without its object (a broken paragraph): kept as a visible
                 // placeholder, so the loss shows in the result instead of vanishing.
                 log::warn!("compare: an object marker without its object");
-                if cur.is_empty() {
-                    cur_start = i;
-                }
-                push(&mut v, &mut cur, cur_start, marker.end, char::REPLACEMENT_CHARACTER, characters);
+                st.push_char(char::REPLACEMENT_CHARACTER, marker.start, marker.end);
             }
         }
     }
-    if !cur.is_empty() {
-        v.push(Tok::Text(cur, cur_start..p.text.len()));
+    st.flush();
+    st.v
+}
+
+fn is_ruby_tok(t: &Tok<'_>) -> bool {
+    matches!(t, Tok::Obj(InlineObject::Ruby { .. }, _))
+}
+
+fn is_transparent_obj_tok(t: &Tok<'_>) -> bool {
+    matches!(t, Tok::Obj(o, _) if !matches!(o, InlineObject::Ruby { .. }) && o.plain_text().is_empty())
+}
+
+fn is_ws_only_tok(t: &Tok<'_>) -> bool {
+    matches!(t, Tok::Text(s, _) if !s.is_empty() && s.chars().all(char::is_whitespace))
+}
+
+fn text_trail_ws_split(t: &Tok<'_>) -> Option<usize> {
+    let Tok::Text(s, _) = t else { return None };
+    let split = s.trim_end_matches(char::is_whitespace).len();
+    (split > 0 && split < s.len()).then_some(split)
+}
+
+fn tok_plain<'a>(t: &'a Tok<'a>) -> &'a str {
+    match t {
+        Tok::Text(s, _) => s.as_str(),
+        Tok::Obj(o, _) => o.plain_text(),
     }
-    v
+}
+
+fn coalesce_ws_before_ruby(out: &mut Vec<Tok<'_>>) {
+    let mut transparent_start = out.len();
+    while transparent_start > 0 && out.get(transparent_start - 1).is_some_and(is_transparent_obj_tok) {
+        transparent_start -= 1;
+    }
+    let mut ws_start = transparent_start;
+    while ws_start > 0 && out.get(ws_start - 1).is_some_and(is_ws_only_tok) {
+        ws_start -= 1;
+    }
+    if ws_start == transparent_start {
+        return;
+    }
+    let absorb_into_prev = ws_start > 0
+        && matches!(
+            out.get(ws_start - 1),
+            Some(Tok::Text(prev, _)) if prev.chars().next_back().is_some_and(char::is_whitespace)
+        );
+    let (target_idx, merge_from) = if absorb_into_prev { (ws_start - 1, ws_start) } else { (ws_start, ws_start + 1) };
+    if merge_from >= transparent_start {
+        return;
+    }
+    let mut extra = String::new();
+    let mut end = 0usize;
+    for tok in out.drain(merge_from..transparent_start) {
+        if let Tok::Text(s, r) = tok {
+            extra.push_str(&s);
+            end = end.max(r.end);
+        }
+    }
+    if let Some(Tok::Text(target, target_range)) = out.get_mut(target_idx) {
+        target.push_str(&extra);
+        target_range.end = target_range.end.max(end);
+    }
+}
+
+struct RubyWsCtx<'a> {
+    ta: &'a [Tok<'a>],
+    bounds_a: &'a [RubyBoundary],
+    tb: &'a [Tok<'a>],
+    bounds_b: &'a [RubyBoundary],
+    match_a: Vec<Option<usize>>,
+    match_b: Vec<Option<usize>>,
+    surviving_before_a: Vec<bool>,
+    surviving_after_a: Vec<bool>,
+    last_emitted_ws_a: bool,
+}
+
+impl<'a> RubyWsCtx<'a> {
+    fn new(ops: &[DiffOp], ta: &'a [Tok<'a>], bounds_a: &'a [RubyBoundary], tb: &'a [Tok<'a>], bounds_b: &'a [RubyBoundary]) -> Self {
+        let mut match_a = vec![None; ta.len()];
+        let mut match_b = vec![None; tb.len()];
+        let mut ignored_a = vec![false; ta.len()];
+        let (mut i, mut j) = (0usize, 0usize);
+        for &op in ops {
+            if op == DiffOp::Same {
+                if let Some(slot) = match_a.get_mut(i) {
+                    *slot = Some(j);
+                }
+                if let Some(slot) = match_b.get_mut(j) {
+                    *slot = Some(i);
+                }
+            } else if op == DiffOp::IgnoreDel
+                && let Some(slot) = ignored_a.get_mut(i)
+            {
+                *slot = true;
+            }
+            if op.consumes_a() {
+                i += 1;
+            }
+            if op.consumes_b() {
+                j += 1;
+            }
+        }
+        // `surviving_ws_after_a(ra)` is only queried for matched Ruby anchors `ra` strictly to the
+        // right of the current gap, where no index `k > ra` has been mutated since `new`; one
+        // backward pass precomputes every answer in O(N).
+        let mut surviving_after_a = vec![false; ta.len()];
+        let mut next_emitted_ws_a = false;
+        for k in (0..ta.len()).rev() {
+            if let Some(slot) = surviving_after_a.get_mut(k) {
+                *slot = bounds_a.get(k).is_some_and(|b| b.after) && next_emitted_ws_a;
+            }
+            if ignored_a.get(k).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(tok) = ta.get(k) else { continue };
+            if is_transparent_obj_tok(tok) || tok_plain(tok).is_empty() {
+                continue;
+            }
+            let emitted = match_a.get(k).copied().flatten().and_then(|bk| tb.get(bk)).unwrap_or(tok);
+            next_emitted_ws_a = tok_plain(emitted).chars().next().is_some_and(char::is_whitespace);
+        }
+        Self { ta, bounds_a, tb, bounds_b, match_a, match_b, surviving_before_a: vec![false; ta.len()], surviving_after_a, last_emitted_ws_a: false }
+    }
+
+    /// Advances the left-to-right emitted-whitespace state across `ta[a_idx]` once its diff op is
+    /// finalized, recording `surviving_before_a[a_idx]` before updating the state.
+    fn advance_a(&mut self, a_idx: usize, op: DiffOp) {
+        if let Some(slot) = self.surviving_before_a.get_mut(a_idx) {
+            *slot = self.bounds_a.get(a_idx).is_some_and(|b| b.before) && self.last_emitted_ws_a;
+        }
+        if op == DiffOp::IgnoreDel {
+            return;
+        }
+        let Some(tok) = self.ta.get(a_idx) else { return };
+        if is_transparent_obj_tok(tok) || tok_plain(tok).is_empty() {
+            return;
+        }
+        if op == DiffOp::DelTrimTrailWs {
+            self.last_emitted_ws_a = false;
+            return;
+        }
+        let emitted = self.match_a.get(a_idx).copied().flatten().and_then(|bk| self.tb.get(bk)).unwrap_or(tok);
+        self.last_emitted_ws_a = tok_plain(emitted).chars().next_back().is_some_and(char::is_whitespace);
+    }
+
+    /// Whether Reject All still has interior whitespace immediately before `ta[ra]` after
+    /// accounting for omitted `IgnoreDel` tokens, trimmed trailing whitespace, and matched tokens
+    /// emitted from `tb`.
+    fn surviving_ws_before_a(&self, ra: usize) -> bool {
+        self.surviving_before_a.get(ra).copied().unwrap_or(false)
+    }
+
+    /// Whether Reject All still has interior whitespace immediately after `ta[ra]` after
+    /// accounting for omitted `IgnoreDel` tokens and matched tokens emitted from `tb`.
+    fn surviving_ws_after_a(&self, ra: usize) -> bool {
+        self.surviving_after_a.get(ra).copied().unwrap_or(false)
+    }
+
+    fn edge_after_redundant(&self, ra: usize, rb: usize, use_b: bool) -> bool {
+        let text = if use_b { self.tb.get(rb) } else { self.ta.get(ra) }.map(tok_plain).unwrap_or("");
+        let base_ws = match text.chars().next_back() {
+            Some(c) => c.is_whitespace(),
+            None => self.surviving_ws_before_a(ra) && self.bounds_b.get(rb).is_some_and(|b| b.adj_ws_before),
+        };
+        base_ws || (self.bounds_a.get(ra).is_some_and(|b| !b.after) && self.bounds_b.get(rb).is_some_and(|b| !b.after))
+    }
+
+    fn edge_before_redundant(&self, ra: usize, rb: usize, use_b: bool) -> bool {
+        let text = if use_b { self.tb.get(rb) } else { self.ta.get(ra) }.map(tok_plain).unwrap_or("");
+        let base_ws = match text.chars().next() {
+            Some(c) => c.is_whitespace(),
+            None => self.surviving_ws_after_a(ra) && self.bounds_b.get(rb).is_some_and(|b| b.adj_ws_after),
+        };
+        base_ws || (self.bounds_a.get(ra).is_some_and(|b| !b.before) && self.bounds_b.get(rb).is_some_and(|b| !b.before))
+    }
+
+    fn resolve_gap_a(&self, a_ops: &mut [(DiffOp, usize)]) {
+        for (op, a_idx) in a_ops {
+            if *op != DiffOp::Del {
+                continue;
+            }
+            if self.ta.get(*a_idx).is_some_and(is_ws_only_tok) {
+                let b = self.bounds_a.get(*a_idx).copied().unwrap_or_default();
+                let left_red = b
+                    .ruby_left
+                    .and_then(|ra| self.match_a.get(ra).copied().flatten().map(|rb| (ra, rb)))
+                    .is_some_and(|(ra, rb)| self.edge_after_redundant(ra, rb, true));
+                let right_red = b
+                    .ruby_right
+                    .and_then(|ra| self.match_a.get(ra).copied().flatten().map(|rb| (ra, rb)))
+                    .is_some_and(|(ra, rb)| self.edge_before_redundant(ra, rb, true));
+                if left_red || right_red {
+                    *op = DiffOp::IgnoreDel;
+                }
+            } else if self.ta.get(*a_idx).and_then(text_trail_ws_split).is_some() {
+                let right_red = self
+                    .bounds_a
+                    .get(*a_idx)
+                    .and_then(|b| b.ruby_right)
+                    .and_then(|ra| self.match_a.get(ra).copied().flatten().map(|rb| (ra, rb)))
+                    .is_some_and(|(ra, rb)| self.edge_before_redundant(ra, rb, true));
+                if right_red {
+                    *op = DiffOp::DelTrimTrailWs;
+                }
+            }
+        }
+    }
+
+    fn resolve_gap_b(&self, b_ops: &mut [(DiffOp, usize)]) -> (usize, usize, bool) {
+        let mut b_lead_end = 0usize;
+        let mut b_trail_start = b_ops.len();
+        let mut has_trail_keep = false;
+        for (b_pos, (op, b_idx)) in b_ops.iter_mut().enumerate() {
+            if *op != DiffOp::Ins {
+                continue;
+            }
+            if self.tb.get(*b_idx).is_some_and(is_ws_only_tok) {
+                let b = self.bounds_b.get(*b_idx).copied().unwrap_or_default();
+                let left_red = b
+                    .ruby_left
+                    .and_then(|rb| self.match_b.get(rb).copied().flatten().map(|ra| (ra, rb)))
+                    .is_some_and(|(ra, rb)| self.edge_after_redundant(ra, rb, false));
+                let right_red = b
+                    .ruby_right
+                    .and_then(|rb| self.match_b.get(rb).copied().flatten().map(|ra| (ra, rb)))
+                    .is_some_and(|(ra, rb)| self.edge_before_redundant(ra, rb, false));
+                if left_red {
+                    *op = DiffOp::KeepIns;
+                    b_lead_end = b_pos + 1;
+                } else if right_red {
+                    *op = DiffOp::KeepIns;
+                    b_trail_start = b_trail_start.min(b_pos);
+                    has_trail_keep = true;
+                }
+            } else if self.tb.get(*b_idx).and_then(text_trail_ws_split).is_some() {
+                let right_red = self
+                    .bounds_b
+                    .get(*b_idx)
+                    .and_then(|b| b.ruby_right)
+                    .and_then(|rb| self.match_b.get(rb).copied().flatten().map(|ra| (ra, rb)))
+                    .is_some_and(|(ra, rb)| self.edge_before_redundant(ra, rb, false));
+                if right_red {
+                    *op = DiffOp::InsKeepTrailWs;
+                    b_trail_start = b_trail_start.min(b_pos + 1);
+                    has_trail_keep = true;
+                }
+            }
+        }
+        (b_lead_end, b_trail_start, has_trail_keep)
+    }
+
+    fn resolve_gap(&mut self, gap: &[DiffOp], i: &mut usize, j: &mut usize, out: &mut Vec<DiffOp>) {
+        enum GapSide {
+            A(usize),
+            B(usize),
+            Other(DiffOp),
+        }
+        let mut order = Vec::with_capacity(gap.len());
+        let mut a_ops: Vec<(DiffOp, usize)> = Vec::new();
+        let mut b_ops: Vec<(DiffOp, usize)> = Vec::new();
+        for &op in gap {
+            if op.consumes_a() {
+                order.push(GapSide::A(a_ops.len()));
+                a_ops.push((op, *i));
+                *i += 1;
+            } else if op.consumes_b() {
+                order.push(GapSide::B(b_ops.len()));
+                b_ops.push((op, *j));
+                *j += 1;
+            } else {
+                order.push(GapSide::Other(op));
+            }
+        }
+
+        self.resolve_gap_a(&mut a_ops);
+        for &(op, a_idx) in &a_ops {
+            self.advance_a(a_idx, op);
+        }
+        let (b_lead_end, b_trail_start, has_trail) = self.resolve_gap_b(&mut b_ops);
+        let has_lead = b_lead_end > 0;
+        if !has_lead && !has_trail {
+            for item in order {
+                match item {
+                    GapSide::A(idx) => out.push(a_ops[idx].0),
+                    GapSide::B(idx) => out.push(b_ops[idx].0),
+                    GapSide::Other(op) => out.push(op),
+                }
+            }
+            return;
+        }
+
+        let b_trail_start = b_trail_start.max(b_lead_end);
+        let is_a_transparent = |&(op, a_idx): &(DiffOp, usize)| op == DiffOp::IgnoreDel || self.ta.get(a_idx).is_some_and(is_transparent_obj_tok);
+        let a_lead_end = if has_lead { a_ops.iter().take_while(|x| is_a_transparent(x)).count() } else { 0 };
+        let a_trail_start = if has_trail {
+            a_ops.len().saturating_sub(a_ops[a_lead_end..].iter().rev().take_while(|x| is_a_transparent(x)).count())
+        } else {
+            a_ops.len()
+        };
+
+        out.extend(a_ops[..a_lead_end].iter().map(|&(op, _)| op));
+        out.extend(b_ops[..b_lead_end].iter().map(|&(op, _)| op));
+        out.extend(a_ops[a_lead_end..a_trail_start].iter().map(|&(op, _)| op));
+        out.extend(b_ops[b_lead_end..b_trail_start].iter().map(|&(op, _)| op));
+        out.extend(b_ops[b_trail_start..].iter().map(|&(op, _)| op));
+        out.extend(a_ops[a_trail_start..].iter().map(|&(op, _)| op));
+    }
+}
+
+/// Computes [`RubyBoundary`] for every token in `toks` in two linear passes.
+fn token_ruby_boundaries(toks: &[Tok<'_>]) -> Vec<RubyBoundary> {
+    let mut bounds = vec![RubyBoundary::default(); toks.len()];
+    let mut seen_non_ws = false;
+    let mut last_ws = false;
+    let mut cur_ruby_left: Option<usize> = None;
+    for (i, t) in toks.iter().enumerate() {
+        if let Some(b) = bounds.get_mut(i) {
+            b.before = seen_non_ws;
+            b.adj_ws_before = seen_non_ws && last_ws;
+            b.ruby_left = cur_ruby_left;
+        }
+        if is_ruby_tok(t) {
+            cur_ruby_left = Some(i);
+        } else if !is_transparent_obj_tok(t) && !is_ws_only_tok(t) {
+            cur_ruby_left = None;
+        }
+        let text = tok_plain(t);
+        if let Some(last_c) = text.chars().next_back() {
+            if text.chars().any(|c| !c.is_whitespace()) {
+                seen_non_ws = true;
+            }
+            last_ws = last_c.is_whitespace();
+        }
+    }
+    let mut seen_non_ws = false;
+    let mut next_ws = false;
+    let mut cur_ruby_right: Option<usize> = None;
+    for (i, t) in toks.iter().enumerate().rev() {
+        if let Some(b) = bounds.get_mut(i) {
+            b.after = seen_non_ws;
+            b.adj_ws_after = seen_non_ws && next_ws;
+            b.ruby_right = cur_ruby_right;
+        }
+        if is_ruby_tok(t) {
+            cur_ruby_right = Some(i);
+        } else if !is_transparent_obj_tok(t) && !is_ws_only_tok(t) {
+            cur_ruby_right = None;
+        }
+        let text = tok_plain(t);
+        if let Some(first_c) = text.chars().next() {
+            if text.chars().any(|c| !c.is_whitespace()) {
+                seen_non_ws = true;
+            }
+            next_ws = first_c.is_whitespace();
+        }
+    }
+    bounds
+}
+
+/// Resolves unmatched standalone whitespace tokens immediately adjacent to a matched Ruby object
+/// when `whiteSpace` is false:
+/// - An unmatched original-side whitespace token (`Del`) whose matched Ruby neighbor already
+///   supplies whitespace on that edge (or sits at the same paragraph edge on both sides) becomes
+///   `IgnoreDel` so no spurious deletion is tracked.
+/// - An unmatched revised-side whitespace token (`Ins`) in the symmetric position becomes
+///   `KeepIns` so the revised whitespace is emitted untracked (keeping Accept All verbatim) and
+///   ordered directly beside the matched Ruby anchor (so Reject All never misplaces the space).
+fn resolve_ruby_boundary_ws(ops: &[DiffOp], ta: &[Tok<'_>], bounds_a: &[RubyBoundary], tb: &[Tok<'_>], bounds_b: &[RubyBoundary]) -> Vec<DiffOp> {
+    let mut ctx = RubyWsCtx::new(ops, ta, bounds_a, tb, bounds_b);
+
+    let mut out = Vec::with_capacity(ops.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut k = 0usize;
+    while k < ops.len() {
+        if ops[k].is_untracked() {
+            let op = ops[k];
+            out.push(op);
+            if op.consumes_a() {
+                ctx.advance_a(i, op);
+                i += 1;
+            }
+            if op.consumes_b() {
+                j += 1;
+            }
+            k += 1;
+            continue;
+        }
+        let gap_start = k;
+        while k < ops.len() && !ops[k].is_untracked() {
+            k += 1;
+        }
+        ctx.resolve_gap(&ops[gap_start..k], &mut i, &mut j, &mut out);
+    }
+    out
+}
+
+/// Builds comparison keys for a token stream, recording Ruby-boundary whitespace context on both
+/// Ruby bases and adjacent text tokens when `bounds` is non-empty (`whiteSpace=false` with a
+/// Ruby object in the paragraph).
+fn word_diff_keys(
+    parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+    opts: &CompareOptions,
+    toks: &[Tok<'_>],
+    bounds: &[RubyBoundary],
+) -> Vec<Key> {
+    let ruby_boundary = !bounds.is_empty();
+    toks.iter()
+        .enumerate()
+        .map(|(i, t)| match t {
+            Tok::Text(text, _) => {
+                let core = opts.key(text);
+                let ws = if ruby_boundary {
+                    let b = bounds.get(i).copied().unwrap_or_default();
+                    let boundary = TextRubyBoundary {
+                        before_non_ws: b.before,
+                        after_non_ws: b.after,
+                        ruby_left: b.ruby_left.is_some(),
+                        ruby_right: b.ruby_right.is_some(),
+                        adj_ws_before: b.adj_ws_before,
+                        adj_ws_after: b.adj_ws_after,
+                    };
+                    opts.text_boundary_ws(text, &core, boundary)
+                } else {
+                    BoundaryWs::default()
+                };
+                Key::Text(core, ws)
+            }
+            Tok::Obj(o, _) => {
+                let b = if ruby_boundary { bounds.get(i).copied().unwrap_or_default() } else { RubyBoundary::default() };
+                obj_key(parts, opts, o, b)
+            }
+        })
+        .collect()
 }
 
 /// One side's run formatting for `word_diff`: the paragraph's run ranges (from
@@ -2016,7 +2914,9 @@ fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
             let _ = p.insert_text(at, t, props);
         }
         Some(Tok::Obj(o, _)) => {
-            let _ = p.insert_object(at, (*o).clone(), props);
+            let mut obj = (*o).clone();
+            strip_object_revisions(&mut obj);
+            let _ = p.insert_object(at, obj, props);
         }
         None => {}
     }
@@ -2058,20 +2958,26 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         false
     };
     let plain_revised = ctx.plain_revised;
-    let (ta, tb) = (tokens(a, chars), tokens(b, chars));
+    let (ruby_a, ruby_b) = (has_ruby_ws_boundary(a, ctx.opts), has_ruby_ws_boundary(b, ctx.opts));
+    let (ta, tb) = (tokens(a, chars, ruby_a), tokens(b, chars, ruby_b));
+    let (bounds_a, bounds_b) =
+        (if ruby_a { token_ruby_boundaries(&ta) } else { Vec::new() }, if ruby_b { token_ruby_boundaries(&tb) } else { Vec::new() });
     let (mut a_props, mut b_props) = (SideProps::new(a), SideProps::new(b));
-    let (ka, kb): (Vec<_>, Vec<_>) = {
-        let key = |t: &Tok<'_>| match t {
-            Tok::Text(t, _) => Key::Text(ctx.opts.key(t)),
-            Tok::Obj(o, _) => obj_key(&doc.parts, o),
-        };
-        (ta.iter().map(&key).collect(), tb.iter().map(&key).collect())
-    };
-    let ops = lcs_ops(&ka, &kb, ctx.budget);
+    let (ka, kb) = (word_diff_keys(&doc.parts, ctx.opts, &ta, &bounds_a), word_diff_keys(&doc.parts, ctx.opts, &tb, &bounds_b));
+    let mut ops: Vec<DiffOp> = lcs_ops_by(&ka, &kb, ctx.budget, Key::matches).into_iter().map(DiffOp::from_op).collect();
+    if ruby_a && ruby_b {
+        ops = resolve_ruby_boundary_ws(&ops, &ta, &bounds_a, &tb, &bounds_b);
+    }
     // Only at character granularity: a matched whole word almost never happens by coincidence,
     // but a matched single character very often does (digits, punctuation), so only there does
-    // a short interior match need folding back into its surrounding edit.
-    let ops = if chars { collapse_noise_matches(&ops) } else { ops };
+    // a short interior match need folding back into its surrounding edit. Matched atomic objects
+    // (such as Ruby guides) stay anchors and are never folded into a replacement.
+    if chars {
+        ops = collapse_noise_matches_diff(&ops, |idx| matches!(ta.get(idx), Some(Tok::Obj(..))));
+        if ruby_a && ruby_b {
+            ops = resolve_ruby_boundary_ws(&ops, &ta, &bounds_a, &tb, &bounds_b);
+        }
+    }
     let mut p = Paragraph::new();
     // The revised paragraph's properties are used with its revision bookkeeping stripped, like runs
     // (`SideProps::props_of`) and the mark, because `fmt_change`/`num_change` are indices into the revised
@@ -2095,7 +3001,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let (mut i, mut j) = (0, 0);
     for op in ops {
         match op {
-            Op::Same => {
+            DiffOp::Same => {
                 // Equal as compared (perhaps up to case or spacing): the revised text, but the
                 // formatting of the run it stands for. For a document revised side that is the
                 // revised run, as issue #3749 prescribes ("Copy unchanged tokens from the revised
@@ -2115,14 +3021,59 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 i += 1;
                 j += 1;
             }
-            Op::Del => {
+            DiffOp::Del => {
                 let props = output_props(&mut a_props, ta.get(i), &fallback);
                 put(&mut p, ta.get(i), &CharProps { del: Some(ctx.del), ..props });
                 i += 1;
             }
-            Op::Ins => {
+            DiffOp::Ins => {
                 let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
                 put(&mut p, tb.get(j), &CharProps { ins: Some(ctx.ins), ..props });
+                j += 1;
+            }
+            DiffOp::IgnoreDel => {
+                i += 1;
+            }
+            DiffOp::KeepIns => {
+                let props = if plain_revised { fallback.clone() } else { output_props(&mut b_props, tb.get(j), &fallback_b) };
+                put(&mut p, tb.get(j), &props);
+                j += 1;
+            }
+            DiffOp::DelTrimTrailWs => {
+                let props = output_props(&mut a_props, ta.get(i), &fallback);
+                let del_props = CharProps { del: Some(ctx.del), ..props };
+                if let Some(tok) = ta.get(i)
+                    && let Tok::Text(text, _) = tok
+                    && let Some(split) = text_trail_ws_split(tok)
+                {
+                    let at = p.len();
+                    let _ = p.insert_text(at, &text[..split], &del_props);
+                } else {
+                    put(&mut p, ta.get(i), &del_props);
+                }
+                i += 1;
+            }
+            DiffOp::InsKeepTrailWs => {
+                let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
+                let ins_props = CharProps { ins: Some(ctx.ins), ..props };
+                if let Some(tok) = tb.get(j)
+                    && let Tok::Text(text, range) = tok
+                    && let Some(split) = text_trail_ws_split(tok)
+                {
+                    let at = p.len();
+                    let _ = p.insert_text(at, &text[..split], &ins_props);
+                    let trail_props = if plain_revised {
+                        fallback.clone()
+                    } else {
+                        let trail_off = if range.len() == text.len() { range.start + split } else { range.start };
+                        let c = b_props.run_props(trail_off);
+                        CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
+                    };
+                    let at = p.len();
+                    let _ = p.insert_text(at, &text[split..], &trail_props);
+                } else {
+                    put(&mut p, tb.get(j), &ins_props);
+                }
                 j += 1;
             }
         }

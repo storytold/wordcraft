@@ -1,5 +1,6 @@
 use super::*;
 
+mod compare_annotation_revisions;
 mod compare_stage0;
 
 #[test]

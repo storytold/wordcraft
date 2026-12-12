@@ -6,6 +6,9 @@
 
 mod fit;
 mod model_bridge;
+mod sdt_xml;
+
+pub use sdt_xml::clean_control_xml;
 
 pub use craft_docx::{
     DEFAULT_SPIN_COUNT, DocxError, EmbeddedFont, Flavor, MAX_PASSWORD_CHARS, MAX_SOURCES, MAX_XML_FILE, PASSWORD_REQUIRED, PasswordCheck,
