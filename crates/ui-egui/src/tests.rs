@@ -2706,16 +2706,42 @@ fn host_saves_go_back_to_the_opened_file() {
     assert!(got.iter().all(|(_, _, len)| *len > 0));
 }
 
-/// A Markdown file goes back as Markdown, which doesn't keep everything: the document stays
-/// unsaved, as on the desktop.
+/// Save of a file in a format that doesn't keep everything never goes back over the opened
+/// file with a lossy export: it is Save As to a new .docx, which the document then is (#8349).
+/// A .docx still saves in place.
 #[test]
-fn host_save_of_markdown_keeps_its_format_and_stays_unsaved() {
+fn host_save_of_a_lossy_format_is_save_as_to_docx() {
+    for opened in ["notes.md", "notes.txt", "notes.html"] {
+        let (mut a, got) = host_app(false);
+        host_open(&mut a, opened);
+        a.execute("file.save", json!({})).unwrap();
+        a.settle_saves();
+        let (name, save_as) = got.borrow().first().map(|(n, s, _)| (n.clone(), *s)).unwrap();
+        assert!(name != opened && keeps_everything(&name), "{opened}: saved as {name}");
+        assert!(save_as, "{opened}: a new file, not an overwrite");
+        assert!(!a.session.dirty, "{opened}");
+        assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new(&name)), "{opened}");
+    }
+    let (mut a, got) = host_app(false);
+    host_open(&mut a, "report.docx");
+    a.execute("file.save", json!({})).unwrap();
+    assert_eq!(got.borrow().first().map(|(n, s, _)| (n.as_str(), *s)), Some(("report.docx", false)));
+}
+
+/// Text typed in Markdown Source and not yet in the document is in the .docx a Save writes, as
+/// the document that save marks saved says it is (#8349 review).
+#[test]
+fn host_save_from_markdown_source_writes_the_typed_text() {
     let (mut a, got) = host_app(false);
     host_open(&mut a, "notes.md");
+    a.run("view.markdownSource", json!({})).unwrap();
+    a.run("view.markdownSourceText", json!({"text": "Typed in the source pane"})).unwrap();
     a.execute("file.save", json!({})).unwrap();
-    assert_eq!(got.borrow().first().map(|(n, s, _)| (n.as_str(), *s)), Some(("notes.md", false)));
-    assert!(a.session.dirty);
-    assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("notes.md")));
+    a.settle_saves();
+    assert!(!a.session.dirty);
+    let (name, bytes) = saved(&got.0).pop().map(|(request, bytes)| (request.file_name.unwrap_or_default(), bytes)).unwrap();
+    let back = wordcraft_engine::io::open_bytes(&name, &bytes).unwrap();
+    assert!(back.plain_text(wordcraft_doc::StoryRef::Body).contains("Typed in the source pane"), "{name}");
 }
 
 /// An import-only Word 97–2003 file is saved as a .docx, never back over itself (#2445). The
@@ -2967,6 +2993,8 @@ fn web_save_before_close_that_is_cancelled_or_fails_keeps_the_document() {
 /// #1315 review: the prompt's Save is in the picker (ticket 1), the user edits and saves
 /// again (ticket 2, which marks the document saved at once). Ticket 1 ending doesn't let the
 /// held-back Close close the document while ticket 2 hasn't written its edits.
+/// When ticket 1 fails and ticket 2 writes the file, whichever answer comes first, the document
+/// is saved, since ticket 2 has every edit; a password set after ticket 2 still isn't (#8349 review).
 #[test]
 fn web_overlapping_saves_hold_the_replacement() {
     let (mut a, saves) = web_picker_app();
@@ -2980,6 +3008,182 @@ fn web_overlapping_saves_hold_the_replacement() {
     a.settle_saves();
     assert!(body_text(&a).contains("Later edit") && body_text(&a).contains(UNSAVED), "nothing was replaced");
     assert_eq!(prompt(&a), Some("saveChanges"), "the prompt asks again");
+    for password_since in [false, true] {
+        for older_answered_first in [true, false] {
+            let (mut a, saves) = web_picker_app();
+            a.execute("file.save", json!({})).unwrap();
+            let older = saves.last();
+            a.run("text.insert", json!({"text": "Later edit "})).unwrap();
+            a.execute("file.save", json!({})).unwrap();
+            let newer = saves.last();
+            if password_since {
+                a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+            }
+            let answers = [(older, Ended::Failed("the disk is full".into())), (newer, Ended::Saved)];
+            let order = if older_answered_first { [0, 1] } else { [1, 0] };
+            for i in order {
+                saves.finish(answers[i].0, answers[i].1.clone());
+                a.settle_saves();
+            }
+            let case = format!("password since: {password_since}, older answered first: {older_answered_first}");
+            assert_eq!(a.session.dirty, password_since, "{case}");
+            assert_eq!(a.document_unsaved(), password_since, "{case}");
+        }
+    }
+}
+
+/// Two Saves of the same text, the second before the first is answered: when both fail the
+/// document is still unsaved, whichever answer comes first. When one of them writes the file,
+/// it is saved, whichever answer comes first (#8349 review).
+#[test]
+fn web_two_saves_in_the_picker_that_fail_leave_the_document_unsaved() {
+    for first_answered in [true, false] {
+        let (mut a, saves) = web_picker_app();
+        a.execute("file.save", json!({})).unwrap();
+        let first = saves.last();
+        a.execute("file.save", json!({})).unwrap();
+        let second = saves.last();
+        let order = if first_answered { [first, second] } else { [second, first] };
+        for ticket in order {
+            saves.finish(ticket, Ended::Failed("the disk is full".into()));
+            a.settle_saves();
+        }
+        assert!(a.session.dirty, "first answered first: {first_answered}");
+        assert!(a.document_unsaved());
+    }
+    for written in [0, 1] {
+        for write_answered_first in [true, false] {
+            let (mut a, saves) = web_picker_app();
+            a.execute("file.save", json!({})).unwrap();
+            let first = saves.last();
+            a.execute("file.save", json!({})).unwrap();
+            let tickets = [first, saves.last()];
+            let answers = [(tickets[written], Ended::Saved), (tickets[1 - written], Ended::Failed("the disk is full".into()))];
+            let order = if write_answered_first { [0, 1] } else { [1, 0] };
+            for i in order {
+                saves.finish(answers[i].0, answers[i].1.clone());
+                a.settle_saves();
+            }
+            assert!(!a.session.dirty, "save {written} wrote the file, answered first: {write_answered_first}");
+            assert!(!a.document_unsaved());
+        }
+    }
+}
+
+/// Text typed in Markdown Source after a Save wrote the file is in no file: a failed earlier
+/// Save of the same text doesn't mark it saved (#8349 review).
+#[test]
+fn web_failed_save_keeps_markdown_source_text_typed_since_unsaved() {
+    let (mut a, saves) = web_picker_app();
+    a.session.path = Some("notes.md".into());
+    a.run("view.markdownSource", json!({})).unwrap();
+    a.execute("file.save", json!({})).unwrap();
+    let first = saves.last();
+    a.execute("file.save", json!({})).unwrap();
+    saves.finish(saves.last(), Ended::Saved);
+    a.settle_saves();
+    assert!(!a.session.dirty);
+    // Typing in the pane, as `md_source::show` takes it: the text waits to be applied.
+    let src = a.session.md_source.as_mut().unwrap();
+    src.text.push_str(" Typed after the save");
+    assert!(src.is_pending());
+    a.session.dirty = true;
+    saves.finish(first, Ended::Failed("the disk is full".into()));
+    a.settle_saves();
+    assert!(a.session.dirty, "the typed text is in no file");
+    assert!(a.document_unsaved());
+}
+
+/// Two Saves of the same text, then another document is shown before either is answered: when
+/// one of them writes the file, the document waiting behind is saved, whichever answer comes
+/// first (#8349 review).
+#[test]
+fn web_save_that_writes_a_document_shown_behind_another_saves_it() {
+    for write_answered_first in [true, false] {
+        let (mut a, saves) = web_picker_app();
+        let saved = a.session.document_id();
+        a.execute("file.save", json!({})).unwrap();
+        let first = saves.last();
+        a.execute("file.save", json!({})).unwrap();
+        let second = saves.last();
+        a.execute("file.new", json!({})).unwrap();
+        assert_ne!(a.session.document_id(), saved, "another document is shown");
+        let answers = [(second, Ended::Saved), (first, Ended::Failed("the disk is full".into()))];
+        let order = if write_answered_first { [0, 1] } else { [1, 0] };
+        for i in order {
+            saves.finish(answers[i].0, answers[i].1.clone());
+            a.settle_saves();
+        }
+        assert!(!a.document_unsaved_by_id(saved), "a save wrote the file, answered first: {write_answered_first}");
+    }
+}
+
+/// A password set while a Save is in the picker isn't in the file that Save writes: the
+/// document stays unsaved (#8349 review).
+#[test]
+fn web_password_set_during_a_save_stays_unsaved() {
+    let (mut a, saves) = web_picker_app();
+    a.execute("file.save", json!({})).unwrap();
+    assert!(!a.session.dirty);
+    a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+    assert!(a.session.dirty);
+    saves.finish(saves.last(), Ended::Saved);
+    a.settle_saves();
+    assert!(a.session.dirty, "the password is in no file");
+    assert!(a.document_unsaved());
+}
+
+/// A Save that fails after a password was set puts back what it stamped (the modified time,
+/// author and revision count), since the text is as it left it; the document stays unsaved, as
+/// the password is in no file (#8349 review).
+#[test]
+fn web_failed_save_with_a_password_set_since_puts_its_stamps_back() {
+    let (mut a, saves) = web_picker_app();
+    let before = (a.session.doc.core.revision, a.session.doc.core.modified.clone(), a.session.doc.core.last_modified_by.clone());
+    a.execute("file.save", json!({})).unwrap();
+    assert_ne!(a.session.doc.core.revision, before.0, "the save stamped the document");
+    a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+    saves.finish(saves.last(), Ended::Failed("the disk is full".into()));
+    a.settle_saves();
+    let after = (a.session.doc.core.revision, a.session.doc.core.modified.clone(), a.session.doc.core.last_modified_by.clone());
+    assert_eq!(after, before, "the failed save left no stamp");
+    assert!(a.session.dirty, "the password is in no file");
+    assert!(a.document_unsaved());
+}
+
+/// Two Saves of the same text with a password set around them, one writing the file and the
+/// other failing: the file written lacks the password either way, so the document stays
+/// unsaved, whichever answer comes first (#8349 review). With the password set between the
+/// Saves, the first writes and the second (which has it) fails; with it set after both, the
+/// first fails and the second writes.
+#[test]
+fn web_overlapping_saves_keep_a_password_set_around_them_unsaved() {
+    for password_between in [true, false] {
+        for first_answered_first in [true, false] {
+            let (mut a, saves) = web_picker_app();
+            a.execute("file.save", json!({})).unwrap();
+            let first = saves.last();
+            if password_between {
+                a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+            }
+            a.execute("file.save", json!({})).unwrap();
+            let second = saves.last();
+            if !password_between {
+                a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+            }
+            let failed = Ended::Failed("the disk is full".into());
+            let (first_end, second_end) = if password_between { (Ended::Saved, failed) } else { (failed, Ended::Saved) };
+            let answers = [(first, first_end), (second, second_end)];
+            let order = if first_answered_first { [0, 1] } else { [1, 0] };
+            for i in order {
+                saves.finish(answers[i].0, answers[i].1.clone());
+                a.settle_saves();
+            }
+            let case = format!("password between the saves: {password_between}, first answered first: {first_answered_first}");
+            assert!(a.session.dirty, "no file has the password: {case}");
+            assert!(a.document_unsaved(), "{case}");
+        }
+    }
 }
 
 /// #1315 review: edited while the picker was open, then the save ends: those edits aren't
@@ -3537,9 +3741,10 @@ fn web_save_keeps_the_opened_word_format() {
     let last_save = || saved(&files).pop().map(|(request, bytes)| (request.file_name.unwrap_or_default(), bytes)).unwrap();
     // A browser save goes back under the opened file's own name (S-L159: the host's files service,
     // not the app, says whether the page holds it); a Word 97-2003 file is the one that can't be
-    // written back (`host_save_of_a_legacy_word_file_writes_a_docx`).
+    // written back (`host_save_of_a_legacy_word_file_writes_a_docx`), and a format that doesn't
+    // keep everything goes to a new .docx (`host_save_of_a_lossy_format_is_save_as_to_docx`).
     for (opened, expect) in
-        [("m.docm", "m.docm"), ("t.DOTM", "t.DOTM"), ("t.dotx", "t.dotx"), ("notes.odt", "notes.odt"), ("readme.txt", "readme.txt")]
+        [("m.docm", "m.docm"), ("t.DOTM", "t.DOTM"), ("t.dotx", "t.dotx"), ("notes.odt", "notes.odt"), ("readme.txt", "readme.docx")]
     {
         a.session.path = Some(opened.into());
         a.run("file.save", json!({})).unwrap();

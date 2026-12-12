@@ -277,6 +277,9 @@ impl WordApp {
         }
         // Web: saving and exporting become downloads.
         if self.browser_saves() && matches!(id, "file.save" | "file.saveAs" | "file.exportPdf" | "file.exportPng") {
+            // Text typed in Markdown Source goes into the document first, as for the engine's own
+            // save: otherwise the file would lack it while the document says it is saved (#8349).
+            wordcraft_engine::cmd::md_source::apply(&mut self.session);
             let name = params.get("path").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| self.web_save_name(id));
             // Inspect only the suffix bytes: no full-name allocation or UTF-8 slicing.
             let has_pdf_suffix = name.as_bytes().last_chunk::<4>().is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".pdf"));
@@ -302,7 +305,12 @@ impl WordApp {
                 return Err(e);
             }
             // Like a failed native save, a failed serialization or delivery keeps the save stamps.
-            let dirty_before = self.session.dirty;
+            // A Save while an earlier one of the same text is still unanswered finds the document
+            // marked saved by that one: if both fail, it is as unsaved as before the first.
+            let dirty_before = self.session.dirty
+                || self.saves_in_flight.iter().any(|s| {
+                    s.marked_saved && s.document == self.session.document_id() && s.rev == crate::save_state(&self.session) && s.dirty_before
+                });
             let before_stamp = (
                 self.session.doc.settings.zoom,
                 self.session.doc.core.last_modified_by.clone(),
@@ -340,7 +348,6 @@ impl WordApp {
             // A copy already restored its stamps above, so settling it leaves the document's own stamps alone.
             let undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>> =
                 (matches!(id, "file.save" | "file.saveAs") && !as_copy).then(|| {
-                    let dirty = dirty_before;
                     Box::new(move |session: &mut wordcraft_engine::Session| {
                         (
                             session.doc.settings.zoom,
@@ -349,7 +356,6 @@ impl WordApp {
                             session.doc.core.modified,
                             session.doc.core.revision,
                         ) = before_stamp;
-                        session.dirty = dirty;
                     }) as Box<dyn FnOnce(&mut wordcraft_engine::Session)>
                 });
             // Save As tells the host page the document is now this file, which it only is when the
@@ -368,9 +374,19 @@ impl WordApp {
             // The browser's picker writes the file later (#1315): until it says how that went
             // (`settle_saves` reads the ticket), the document's save isn't confirmed.
             let document = self.session.document_id();
-            let rev = self.session.rev();
+            let rev = crate::save_state(&self.session);
             let pending = ticket.0;
-            self.saves_in_flight.push(SaveInFlight { ticket, name: name.clone(), document, marked_saved, rev, undo_stamp });
+            self.saves_in_flight.push(SaveInFlight {
+                ticket,
+                name: name.clone(),
+                document,
+                marked_saved,
+                rev,
+                dirty_before,
+                after_failed: false,
+                written_rev: None,
+                undo_stamp,
+            });
             return Ok(json!({"downloaded": name, "bytes": len, "pendingSave": pending}));
         }
         let document = self.session.document_id();

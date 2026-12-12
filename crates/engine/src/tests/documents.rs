@@ -361,6 +361,28 @@ fn input_method_joins_stay_with_their_window() {
     drop(a);
 }
 
+/// A password set in one window is no edit to the text: another window on the document comes
+/// back with its extra selections, which an edit would drop (#8349 review).
+#[test]
+fn a_password_change_keeps_another_windows_selection() {
+    for edit in [false, true] {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": "Hello world"}));
+        s.also_selected = vec![s.doc.start_of(StoryRef::Body)];
+        let b = s.take_view();
+        if edit {
+            run(&mut s, "text.insert", json!({"text": "!"}));
+        } else {
+            run(&mut s, "file.encrypt", json!({"password": "correct horse"}));
+            assert!(s.dirty, "the password isn't saved yet");
+        }
+        let a = s.take_view();
+        s.put_view(b);
+        assert_eq!(s.also_selected.is_empty(), edit, "edit: {edit}");
+        drop(a);
+    }
+}
+
 /// Check spelling as you type is one setting for the app, not one per open document (#5740):
 /// turned off (File › Options › Proofing, or Review's command) with one document active, it is off
 /// in the others too, and switching to another document doesn't turn it back on, so what is saved
