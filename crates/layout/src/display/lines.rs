@@ -632,6 +632,37 @@ fn draw_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     }
 }
 
+/// The run's own font for formatting mark `ch` when that face has a drawable outline for the
+/// glyph; `None` falls back to the fixed mark face in [`render::draw_mark`].
+fn mark_font(style: Option<&crate::para::StyleRun>, ch: char) -> Option<MarkFont> {
+    style
+        .filter(|s| {
+            let gid = s.face.glyph_for(ch);
+            gid != 0 && !wordcraft_fonts::FontDb::global().outline(&s.face, gid).elements().is_empty()
+        })
+        .map(|s| MarkFont { face: s.face, synth_bold: s.synth_bold, synth_italic: s.synth_italic })
+}
+
+/// Advance width (points) of formatting mark `ch` at `size` in the face that draws it: `font` when
+/// set, otherwise the fixed mark face ("Source Sans 3") and its fallback.
+fn mark_advance(font: Option<MarkFont>, ch: char, size: f32, fallback_em: f32) -> f32 {
+    let resolved = font.map(|f| (f.face, f.face.glyph_for(ch))).filter(|&(_, gid)| gid != 0).or_else(|| {
+        let fixed = wordcraft_fonts::word::resolve("Source Sans 3", false, false).face;
+        let gid = fixed.glyph_for(ch);
+        if gid != 0 {
+            return Some((fixed, gid));
+        }
+        let fb = wordcraft_fonts::FontDb::global().fallback_for(ch, fixed.id())?;
+        let face = wordcraft_fonts::FaceRef::of(&fb);
+        let gid = face.glyph_for(ch);
+        (gid != 0).then_some((face, gid))
+    });
+    match resolved {
+        Some((face, gid)) => face.advance(gid) as f32 * (size / face.upem.max(1.0) as f32),
+        None => size * fallback_em,
+    }
+}
+
 fn formatting_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     let (doc, story, path, para, pl, line, x, base, opts, authors, alpha) =
         (ctx.doc, ctx.story, ctx.path, ctx.para, ctx.pl, ctx.line, ctx.x, ctx.base, ctx.opts, ctx.authors, ctx.alpha);
@@ -642,14 +673,22 @@ fn formatting_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             let Some(c) = pl.clusters.get(k) else { continue };
             let cx = x + line.cl_left(k).unwrap_or(0.0);
             let nx = x + line.cl_right(k).unwrap_or(cx - x);
-            let size = pl.styles.get(c.style as usize).map(|s| s.size).unwrap_or(msize);
+            let st = pl.styles.get(c.style as usize);
+            let size = st.map_or(msize, |s| s.size);
+            let shift = st.map_or(0.0, |s| s.shift);
             let arrow = if line.rtl { '←' } else { '→' };
             match c.kind {
                 ClKind::Space if marks.spaces => {
-                    out.push(Draw::Mark { x: (cx + nx) / 2.0 - size * 0.12, baseline: base - size * 0.08, size, ch: '·', color: None, font: None })
+                    let font = mark_font(st, '·');
+                    let adv = mark_advance(font, '·', size, 0.24);
+                    out.push(Draw::Mark { x: (cx + nx - adv) / 2.0, baseline: base - shift, size, ch: '·', color: None, font });
                 }
                 ClKind::Tab if marks.tabs => {
-                    out.push(Draw::Mark { x: cx + ((nx - cx) / 2.0 - size * 0.3).max(0.0), baseline: base, size, ch: arrow, color: None, font: None })
+                    let font = mark_font(st, arrow);
+                    let adv = mark_advance(font, arrow, size, 0.6);
+                    let inset = ((nx - cx - adv) / 2.0).max(0.0);
+                    let mx = if line.rtl { nx - adv - inset } else { cx + inset };
+                    out.push(Draw::Mark { x: mx, baseline: base - shift, size, ch: arrow, color: None, font });
                 }
                 ClKind::LineBreak if marks.paragraphs => {
                     out.push(Draw::Mark { x: cx + 1.0, baseline: base, size, ch: '↵', color: None, font: None })
@@ -699,11 +738,7 @@ fn formatting_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             } else {
                 // Drawn in the paragraph mark's own font, weight and slant, as Word does (the
                 // mark's style is the paragraph's first); a face without a ¶ keeps the fixed one.
-                let font = pl.styles.first().filter(|s| s.face.glyph_for('¶') != 0).map(|s| MarkFont {
-                    face: s.face,
-                    synth_bold: s.synth_bold,
-                    synth_italic: s.synth_italic,
-                });
+                let font = mark_font(pl.styles.first(), '¶');
                 out.push(Draw::Mark { x: mx, baseline: base, size, ch: '¶', color, font });
             }
         }
