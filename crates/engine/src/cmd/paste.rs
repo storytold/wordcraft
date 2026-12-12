@@ -477,7 +477,7 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     // matched by a later equal-definition source abstract. Counters are keyed by abstract id,
     // so folding two distinct source abstracts onto one destination abstract makes their
     // rendered lists share a counter (#10122 review).
-    let existing_abstracts: Vec<AbstractNum> = s.doc.numbering.abstracts.iter().cloned().collect();
+    let existing_abstracts: Vec<AbstractNum> = s.doc.numbering.abstracts.to_vec();
     let mut reused_dest_abs_ids = HashSet::new();
     let mut abstracts = BTreeMap::new();
     for a in &source.abstracts {
@@ -506,7 +506,7 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     // `Numbering::restart`), and a later source `Num` with the same definition must keep its own
     // id instead of being folded onto it. Comparing against the live `s.doc.numbering.nums`
     // would also match our own just-pushed entry and collapse both onto one counter key.
-    let existing_nums: Vec<Num> = s.doc.numbering.nums.iter().cloned().collect();
+    let existing_nums: Vec<Num> = s.doc.numbering.nums.to_vec();
     // One destination Num may be reused by at most one source Num. Distinct source lists
     // with equal definitions (a restarted list, for example) need distinct counter keys;
     // otherwise a later pasted list continues the first one's numbering.
