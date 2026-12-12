@@ -663,8 +663,8 @@ pub(crate) fn mark_areas(app: &mut WordApp, layout: &DocLayout, selected: &[(usi
         // Highlight Navigation pane search results across all tabs while the pane is open (#9229, #9408).
         let found: Vec<(Pos, Pos)> = if app.session.find.highlight {
             app.session.find_highlights().iter().take(5000).cloned().collect()
-        } else if app.session.view.nav_pane && crate::panes::results_match(app) && !app.session.find.results.is_empty() {
-            app.session.find.results.iter().take(5000).cloned().collect()
+        } else if app.session.view.nav_pane && crate::panes::results_match(app) {
+            app.session.find_results().iter().take(5000).cloned().collect()
         } else {
             Vec::new()
         };
