@@ -115,6 +115,7 @@ mod state;
 pub(crate) use app::works_without_document;
 // PLAN: assumed shell-w13 leaves `HostSaveFn` and `Inbox` out of `services` (sh.A14 removes `host_save` and `inbox`).
 pub use app::fonts::ui_fonts;
+pub use app::title_bar_pref;
 pub use services::Services;
 pub use state::{AutoSaveBlock, keeps_everything};
 
@@ -462,6 +463,9 @@ pub struct WordApp {
     pub(crate) font_notices: bool,
     /// Language pack installs, the missing-pack bar ([`language_packs`]).
     pub(crate) packs_rt: language_packs::Runtime,
+    /// The Use system title bar value the window's frame follows; `None` until the first pass,
+    /// which takes the one the window opened with.
+    pub(crate) title_bar_applied: Option<bool>,
     /// The control channel's requests and replies, once a host started it.
     pub(crate) control: Option<craft::automation::control::ControlChannel>,
     /// Agents in the open window: the agent link, the launcher's switch and the folders agent

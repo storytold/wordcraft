@@ -1193,6 +1193,81 @@ fn status_bar_view_mode_toggles_and_zoom_slider_proportions() {
     assert!(has_14pt_knob, "Zoom slider should paint a {glyph_md} pt thumb (ControlSize::Md) matching 14 pt IconButton icons inside {slider:?}");
 }
 
+/// A window opened the way the desktop app opens it on GNOME's Wayland session, which draws no frames: the app's bar
+/// with GNOME's buttons (#78).
+fn gnome_harness() -> egui_kittest::Harness<'static, WordApp> {
+    use craft::ui::shell::{Caption, CaptionFamily, Captions, Frame};
+    use craft::window::policy::{Decision, Desktop, DesktopKind};
+    let desktop = Desktop { kind: DesktopKind::Gnome, ssd: Some(false), gtk_theme: None, icon_theme: None };
+    let layout = craft::window::Layout { left: vec![], right: vec![Caption::Minimize, Caption::Maximize, Caption::Close] };
+    let opened = Decision { frame: Frame::Integrated(Captions { family: CaptionFamily::Adwaita, layout }), overridden: None, desktop };
+    let spec = move || crate::test_harness::install_spec().frame(opened.clone());
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_ui_state(app_frame, new_app());
+    crate::test_harness::frames(&mut h, 6);
+    h
+}
+
+/// The window buttons the window shows: Minimize, Maximize (or Restore) and Close.
+fn window_buttons(h: &egui_kittest::Harness<'static, WordApp>) -> usize {
+    ["Minimize", "Maximize", "Restore", "Close"].iter().map(|l| h.query_all_by_role_and_label(egui::accesskit::Role::Button, l).count()).sum()
+}
+
+/// #78: where the app's bar carries the window buttons, File › Options › Use system title bar gives the window the
+/// desktop's frame at once, without a restart, and keeps the choice; turning it off gives the app's frame back.
+#[test]
+fn use_system_title_bar_swaps_the_window_buttons_for_the_desktop_frame() {
+    use craft::ui::runtime::windows::WindowHost;
+    use egui::accesskit::Role;
+    let decorations = |sent: &[egui::ViewportCommand]| {
+        sent.iter().find_map(|c| match c {
+            egui::ViewportCommand::Decorations(on) => Some(*on),
+            _ => None,
+        })
+    };
+    let mut h = gnome_harness();
+    assert!(h.query_by_role_and_label(Role::Button, "Minimize").is_some(), "the title bar has the window buttons");
+    assert_eq!(decorations(&commands_over(&mut h, 3)), None, "the window opened in its frame");
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+    crate::test_harness::frames(&mut h, 4);
+    assert!(h.query_by_label("Use system title bar").is_some(), "Options offers the choice");
+    let drawn = window_buttons(&h);
+
+    let read = h.state_mut().run("ui.systemTitleBar", json!({"value": true})).unwrap();
+    assert_eq!(read, json!({"systemTitleBar": true, "appDrawsFrame": false}));
+    assert_eq!(decorations(&commands_over(&mut h, 4)), Some(true), "the desktop frames the window again");
+    assert!(window_buttons(&h) < drawn, "and the app's buttons go");
+    let saved = serde_json::to_string(&h.state().prefs()).unwrap();
+    assert!(saved.contains(r#""systemTitleBar":true"#), "the choice is kept: {saved}");
+    let framed = WindowHost::of(&h.ctx).frame();
+
+    assert!(h.state_mut().run("ui.systemTitleBar", json!({"value": "no"})).is_err());
+    let read = h.state_mut().run("ui.systemTitleBar", json!({"value": false})).unwrap();
+    assert_eq!(read, json!({"systemTitleBar": false, "appDrawsFrame": true}));
+    crate::test_harness::frames(&mut h, 4);
+    // Turning it off re-decides from the machine's own desktop, as at start-up (its button layout included): the
+    // app's frame on GNOME, macOS's inset frame there. An open window can't move to or from the inset frame (egui
+    // sets it only when the window is made), so there the window keeps its frame until the app starts again.
+    let host = WindowHost::of(&h.ctx);
+    let decided = craft::window::policy::decide_for(craft::window::Prefix::new("WORDCRAFT"), host.shell().backend, crate::app::title_bar_pref(false));
+    let expected = if craft::window::policy::reframe(&framed, &decided.frame).is_some() { decided.frame } else { framed };
+    assert_eq!(host.frame(), expected, "the window takes the policy's frame for the app's title bar wherever it can change live");
+    #[cfg(target_os = "linux")]
+    assert!(matches!(host.frame(), craft::ui::shell::Frame::Integrated(_)), "the app frames the window again");
+}
+
+/// #78: where the desktop draws the frame there is nothing to choose, and the setting changes no window.
+#[test]
+fn desktops_that_draw_the_frame_offer_no_title_bar_choice() {
+    let mut h = harness(new_app());
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+    crate::test_harness::frames(&mut h, 4);
+    assert!(h.query_by_label("Use system title bar").is_none());
+    let read = h.state_mut().run("ui.systemTitleBar", json!({"value": true})).unwrap();
+    assert_eq!(read, json!({"systemTitleBar": true, "appDrawsFrame": false}));
+    let sent = commands_over(&mut h, 4);
+    assert!(!sent.iter().any(|c| matches!(c, egui::ViewportCommand::Decorations(_))), "{sent:?}");
+}
+
 /// The title bar's command search keeps its entries and their index between passes: building the index folds every
 /// command's labels, and an idle window repaints for its caret (#7674). New commands, or another interface language,
 /// build it again.
