@@ -14,6 +14,7 @@ quick-xml = { workspace = true }
 serde = { workspace = true }
 craft-image-codecs = { workspace = true }
 craft-tiff = { workspace = true }
+craft-cfb = { workspace = true }
 craft-xml = { workspace = true }
 png = "0.18"
 
@@ -21,5 +22,6 @@ png = "0.18"
 rayon = { workspace = true }
 
 [dev-dependencies]
+cfb = { workspace = true }
 serde_json = { workspace = true }
 zip = { workspace = true }

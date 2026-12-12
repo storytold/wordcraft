@@ -165,6 +165,38 @@ fn pkg_not_zip() {
     assert_eq!(report.findings[0].severity, Severity::Corrupt);
 }
 
+/// An OLE compound file holding the given root streams, built in memory.
+fn compound_file(streams: &[&str]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut cf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    for name in streams {
+        cf.create_stream(format!("/{name}")).unwrap().write_all(b"opaque bytes").unwrap();
+    }
+    cf.flush().unwrap();
+    cf.into_inner().into_inner()
+}
+
+/// A password-protected package is a compound file, not damage: the verdict is Incomplete with a note.
+#[test]
+fn encrypted_package_is_incomplete_not_corrupt() {
+    let report = validate_bytes(&compound_file(&["EncryptionInfo", "EncryptedPackage"]));
+    assert_eq!(report.verdict, Verdict::Incomplete);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("password-protected") && n.contains("not examined")), "{:?}", report.coverage_notes);
+}
+
+/// A compound file without `EncryptedPackage` (a legacy `.doc`, say) and a truncated header stay `PKG-NOT-ZIP`.
+#[test]
+fn compound_file_without_encrypted_package_is_not_zip() {
+    let plain = compound_file(&["WordDocument"]);
+    let truncated = plain[..plain.len().min(300)].to_vec();
+    for bytes in [plain, truncated] {
+        let report = validate_bytes(&bytes);
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert_finding(&report, "PKG-NOT-ZIP", None);
+    }
+}
+
 #[test]
 fn pkg_dup_entry() {
     let mut d = Doc::minimal();
