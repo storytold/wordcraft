@@ -22,6 +22,7 @@
 > **Recipient CSV update:** 2026-10-27 · Complete quoted header records choose the delimiter (#4249); detection and regressions follow the current mailings module split. Recipient limits and readiness estimates are unchanged.
 >
 > **Highlight update:** 2026-10-25 · Highlight shortcut toggles the last chosen colour off when the whole selection has it; explicit colour commands remain setters (#4085). Readiness estimates unchanged.
+> **Page rendering update:** 2026-12-11 · Scrolling, resizing and zooming an unchanged document leave caret-page rendering to a worker (#9864).
 
 Select Similar selects only the first matching run and returns every matching range, preventing formatting or deletion of intervening text (#4834). Full noncontiguous selection remains separate; readiness estimates are unchanged. The CLI/MCP result keeps `runs` and adds ordered `ranges` with `anchor` and `focus` positions. Ranges refer to the original document. Apply destructive edits in reverse document order so edits do not move the remaining ranges. Matching still compares direct character properties in the current story; it does not resolve inherited style equivalence. Original regressions and command/save/reopen checks cover this bounded behavior. Native Word and desktop interaction are untested.
 
@@ -377,6 +378,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-30 | trivial | the Paste button is named "Paste" for screen readers, without macOS's key on other platforms; the status bar's Go To hint shows the platform's key |
 | 2026-10-30 | trivial | #5: a list item deleted whole under Track Changes shows its number as deleted text, in the deletion's colour and mark, and hides it where deletions are hidden (#4828); estimate unchanged |
 | 2026-10-30 | trivial | #29: typed `\int`, `\sum` and the other n-ary operators wait for their limits; `_x^y` then Space builds them and the operand typed next goes inside; any character that can't continue `\name` corrects it (`\int_0^1`), observed in Word for Windows on #4938 (#4917); estimate unchanged |
+| 2026-12-11 | trivial | Gap 20. Rendering the caret page on the UI thread is limited to the first drawing pass after the document revision changes (#9864). |
 | 2026-10-30 | trivial | #20 narrowed: layout resource caps and linear-time passes (#3867, #3866) |
 | 2026-10-30 | trivial | Only the PDF sent to the printer omits link annotations; File › Print › Save these pages as PDF (`file.printPdf`) keeps them, like Export (#4734); no ranked gap changed; readiness estimates unchanged |
 | 2026-10-30 | trivial | Synchronize the existing Proofing pane and navigation/selection/undo regressions with main `3b7f7ed`; new-SHA validation pending, readiness unchanged |

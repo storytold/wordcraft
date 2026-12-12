@@ -155,6 +155,8 @@ pub struct CanvasState {
     pub(crate) turning: Option<crate::objects::Turning>,
     /// Page content fingerprints of the current layout, for the page revision.
     pub(crate) page_keys: PageKeys,
+    /// Document id and revision at the last drawing pass. Measuring also refreshes `doc_snapshot`.
+    painted_document: Option<(u64, u64)>,
     /// Cached `(body.y, body.bottom)` pairs for `PageView::bodies`, keyed by the `DocLayout` instance.
     pub(crate) page_bodies: Option<(std::sync::Weak<DocLayout>, std::rc::Rc<Vec<(f64, f64)>>)>,
     /// The caret colour last worked out and the key of the place it was worked out for, so a blink doesn't rebuild the
@@ -457,6 +459,7 @@ impl Default for CanvasState {
             frame_held: false,
             turning: None,
             page_keys: PageKeys::default(),
+            painted_document: None,
             page_bodies: None,
             caret_bg: None,
             markup_facts: Cell::new(None),
@@ -837,6 +840,17 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
     }
 }
 
+/// Only an edit needs the caret page in this frame. A new scale, placement or view can wait for a worker (#9864).
+fn edited_caret_page(app: &mut WordApp, ctx: &egui::Context, page: Option<usize>) -> Option<usize> {
+    // Measurement requests no pictures. Leave the edit for the drawing pass.
+    if craft::ui::runtime::measure::active(ctx) || app.canvas.table_preview_layout.is_some() {
+        return None;
+    }
+    let (id, rev) = (app.session.document_id(), app.session.rev());
+    let (last_id, last_rev) = app.canvas.painted_document.replace((id, rev))?;
+    page.filter(|_| id == last_id && rev != last_rev)
+}
+
 /// The page view and everything shown over it.
 fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rect) {
     // The document's layout the pages are drawn from: the pass's keys and press run inside the page view, after the
@@ -879,7 +893,8 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let options =
         LayoutOptions { markup: f64::from(markup_width(app)), min_columns: if app.session.view.multi_page { 2 } else { 1 }, ..LayoutOptions::WORD };
     let paper = DataColor::new(paper_color(app));
-    let source = source::WordPages::new(app, layout, dim_body, hidden, Some(scale as f32), caret.as_ref().map(|c| c.page));
+    let sync_page = edited_caret_page(app, ui.ctx(), caret.as_ref().map(|c| c.page));
+    let source = source::WordPages::new(app, layout, dim_body, hidden, Some(scale as f32), sync_page);
     // The describer owns its snapshot, as the source does, so the page view can hold it while the body edits the app.
     let described = preview_sel(app).unwrap_or(app.session.sel_ends()).clone();
     let describer = crate::a11y::DocumentDescriber::new(source.doc(), layout.clone(), (described.anchor.clone(), described.focus.clone()));
