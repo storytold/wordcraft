@@ -602,6 +602,33 @@ fn date_time_dialog_controls_insert_portuguese_fixed_text() {
     }
 }
 
+#[test]
+fn date_time_dialog_inserts_german_dates_in_the_saved_region() {
+    for (saved, lang) in [("de", "de-DE"), ("de_at", "de-AT"), ("de-CH", "de-CH")] {
+        for update in [false, true] {
+            let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+            a.ui.date_time_language = saved.into();
+            a.ui.date_time_update = update;
+            let form = DateTimeForm::new(&a);
+            assert_eq!(form.format, "dd.MM.yyyy");
+            assert_eq!(form.language, lang);
+            a.session.run("insert.dateTime", &form.params()).unwrap();
+            let doc = &a.session.doc;
+            let para = doc.para_at(&doc.start_of(wordcraft_doc::StoryRef::Body)).unwrap();
+            assert_eq!(para.props_of_char(0).lang.as_deref(), Some(lang));
+            let date = if update {
+                let [wordcraft_doc::para::InlineObject::Field { instr, result, .. }] = para.objects.as_slice() else { panic!("expected DATE field") };
+                assert_eq!(instr, r#"DATE \@ "dd.MM.yyyy""#);
+                result.to_owned()
+            } else {
+                assert!(para.objects.is_empty());
+                doc.plain_text(wordcraft_doc::StoryRef::Body)
+            };
+            assert!(chrono::NaiveDate::parse_from_str(&date, "%d.%m.%Y").is_ok(), "{lang}: {date}");
+        }
+    }
+}
+
 /// An invalid picture is refused with the engine's message: the dialog stays open and the document
 /// is unchanged.
 #[test]
