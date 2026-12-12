@@ -2398,3 +2398,77 @@ fn projector_from_reader_rejects_nested_adoption_under_mce_scope() {
         ]
     );
 }
+
+#[test]
+fn projector_rejects_literal_lt_in_skipped_attribute_values() {
+    // 1. Skipped element carrying a literal `<` in an attribute value must fail with InvalidData,
+    //    without leaking local xmlns bindings, and fuse to EOF.
+    let skipped_literal_lt = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="urn:outer"><mc:AlternateContent><mc:Choice Requires="mac"><x xmlns:p="urn:leak" a="<"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let mut p_lt = MceProjector::new(&skipped_literal_lt);
+    assert!(matches!(p_lt.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+    match p_lt.next_event() {
+        Err(XmlError::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "expected InvalidData for literal '<'"),
+        Err(other) => panic!("skipped tag <x a=\"<\"/> must error with InvalidData, got {other}"),
+        Ok(_) => panic!("skipped tag <x a=\"<\"/> must error with InvalidData, got Ok"),
+    }
+    assert!(p_lt.budget_exceeded().is_none());
+    assert_eq!(resolve_element(p_lt.resolver(), QName(b"p:x")).0, ResolveResult::Bound(Namespace(b"urn:outer")));
+    assert!(matches!(p_lt.next_event().expect("fused eof"), ProjectedEvent::Event(Event::Eof)));
+
+    // 2. Single-quoted, embedded `<`, skipped opening tags, and namespace-binding declarations
+    //    (`xmlns:p="<"` / `xmlns="<"`) in skipped subtrees must all error with InvalidData.
+    let single_quoted = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><x a='<'/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let embedded_lt = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><x a="foo<bar"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let skipped_open_lt = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac" a="<"><x/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let binding_prefixed_lt = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><x xmlns:p="<"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let binding_default_lt = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><x xmlns="<"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    for (label, xml) in [
+        ("single-quoted '<'", single_quoted),
+        ("embedded '<'", embedded_lt),
+        ("skipped opening tag '<'", skipped_open_lt),
+        ("xmlns:p=\"<\"", binding_prefixed_lt),
+        ("xmlns=\"<\"", binding_default_lt),
+    ] {
+        let mut proj = MceProjector::new(&xml);
+        let mut saw_invalid_data = false;
+        loop {
+            match proj.next_event() {
+                Err(XmlError::Io(err)) => {
+                    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{label}: expected InvalidData");
+                    saw_invalid_data = true;
+                    break;
+                }
+                Err(other) => panic!("{label} must error with InvalidData, got {other}"),
+                Ok(ProjectedEvent::Event(Event::Eof)) => break,
+                Ok(_) => {}
+            }
+        }
+        assert!(saw_invalid_data, "{label} must error with InvalidData");
+    }
+
+    // 3. Controls: escaped `<` forms (`&lt;`, `&#60;`, `&#x3C;`) in ordinary and xmlns attributes
+    //    inside skipped subtrees stay Clean and project the Fallback cleanly.
+    let escaped_control = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><x a="&lt;" b="&#60;" c="&#x3C;" xmlns:p="urn:&lt;"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    assert_eq!(
+        project(&escaped_control).expect("escaped &lt; attributes in skipped tag must stay Clean"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Empty(NS_W.to_string(), "ok".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+}
