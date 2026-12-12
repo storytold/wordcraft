@@ -1757,6 +1757,68 @@ fn a_column_selection_in_one_paragraph_is_not_one_line() {
 }
 
 #[test]
+fn a_link_on_a_column_selection_links_each_piece() {
+    // #8602: the block was dropped to its top-left corner first, so the text to display was
+    // inserted there as the link and the block's own text stayed unlinked.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("kiln\nkilt"));
+    run(&mut s, "select.column", json!({"on": true}));
+    run(&mut s, "select.column", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 2)}));
+    assert!(s.column_mode, "the block starts in column mode");
+    let out = s.run("insert.link", &json!({"url": "https://example.org/", "text": "Oven"})).unwrap();
+    assert_eq!(texts(&s), ["kiln", "kilt"]);
+    assert_eq!(links(&s), [("ki".into(), false), ("ki".into(), false)]);
+    assert!(s.column_mode, "the block stays in column mode");
+    assert_eq!(s.column_segments().map(<[_]>::len), Some(2), "the block stays selected");
+    // The text to display is not applied to a block, and the caller is told so (#8541).
+    let warning = out["warning"].as_str().expect("a warning that the text was not applied");
+    assert!(warning.contains("not applied"), "{warning}");
+    assert_eq!(s.status, warning);
+    // Without a text to display, or with the block's own text, there is nothing to warn about.
+    let own = s.selected_text();
+    for params in [json!({"url": "https://example.com/"}), json!({"url": "https://example.com/", "text": own})] {
+        s.status.clear();
+        let out = s.run("insert.link", &params).unwrap();
+        assert!(out.get("warning").is_none(), "{out}");
+        assert_eq!(s.status, "");
+    }
+}
+
+#[test]
+fn a_link_from_a_column_selection_to_a_heading_inside_it_links_each_piece() {
+    // #8919 review: the heading target gets a bookmark, which moves the text of its paragraph.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("abcd\nabcd\nabcd"));
+    run(&mut s, "caret.set", json!({"pos": {"block": 1, "off": 0}}));
+    run(&mut s, "para.style", json!({"style": "Heading1"}));
+    run(&mut s, "select.column", json!({"on": true}));
+    run(&mut s, "select.column", json!({"anchor": Pos::body(0, 1), "focus": Pos::body(2, 3)}));
+    // The heading's larger type puts fewer letters in the block's width: what the block holds is what is linked.
+    let held: Vec<(String, bool)> =
+        s.column_segments().unwrap().iter().map(|(a, b)| (s.doc.para_at(a).unwrap().text[a.off..b.off].to_string(), false)).collect();
+    assert_eq!(held.len(), 3);
+    assert!(!held[1].0.is_empty(), "{held:?}");
+    run(&mut s, "insert.link", json!({"heading": 1}));
+    assert_eq!(links(&s), held);
+    assert_eq!(s.column_segments().map(<[_]>::len), Some(3), "the block stays selected");
+}
+
+#[test]
+fn a_heading_bookmark_stays_outside_a_column_piece_that_starts_the_heading() {
+    // #8919 review: a piece from the heading's first letter must not take in the new bookmark.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("abcd\nabcd\nabcd"));
+    run(&mut s, "caret.set", json!({"pos": {"block": 1, "off": 0}}));
+    run(&mut s, "para.style", json!({"style": "Heading1"}));
+    run(&mut s, "select.column", json!({"on": true}));
+    run(&mut s, "select.column", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(2, 2)}));
+    let held: Vec<(String, bool)> =
+        s.column_segments().unwrap().iter().map(|(a, b)| (s.doc.para_at(a).unwrap().text[a.off..b.off].to_string(), false)).collect();
+    assert!(!held[1].0.is_empty(), "{held:?}");
+    run(&mut s, "insert.link", json!({"heading": 1}));
+    assert_eq!(links(&s), held);
+    let now: Vec<String> = s.column_segments().unwrap().iter().map(|(a, b)| s.doc.para_at(a).unwrap().text[a.off..b.off].to_string()).collect();
+    assert_eq!(now, held.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>(), "the pieces hold the same text, no bookmark");
+}
+
+#[test]
 fn typing_then_selecting_then_typing_are_two_undo_steps() {
     // #419: a selection that moves the insertion point ends the typing group, like a caret move.
     let mut s = typed("alpha");
