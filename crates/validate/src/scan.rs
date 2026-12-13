@@ -1175,8 +1175,13 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     // A relationships part's entity-wrapped content is examined by the relationship walk, which reads the
     // expansion (`package::load_rels`); the markup it delivers is not unexamined here.
     let rels_content_modelled = part.to_ascii_lowercase().ends_with(".rels") && expand_content_entities(text).is_some();
-    let mut entity_refs =
-        EntityRefNotes { unresolved_subset: false, unresolved_subset_content: false, unchecked_replacement: false, rels_content_modelled };
+    let mut entity_refs = EntityRefNotes {
+        unresolved_subset: false,
+        unresolved_subset_content: false,
+        unchecked_replacement_noted: false,
+        unchecked_replacement_content: false,
+        rels_content_modelled,
+    };
     loop {
         if events >= acc.limits.events {
             acc.note(format!("{part} has more than {} XML events; the rest of the part was not checked", acc.limits.events));
@@ -1390,7 +1395,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     // that would have reported something marks the run INCOMPLETE below (the malformed part itself
     // is Warning-only by calibration).
     let skipped_content = state.alt_noted;
-    let unexamined_content = entity_refs.unchecked_replacement || entity_refs.unresolved_subset_content;
+    let unexamined_content = entity_refs.unchecked_replacement_content || entity_refs.unresolved_subset_content;
     let xml_parsed_complete = out.malformed.is_none() && !budget_stopped;
     let scan_complete = xml_parsed_complete && !state.fact_capped && !state.refs_capped && !skipped_content && !unexamined_content;
     out.xml_parsed_complete = xml_parsed_complete;
@@ -1436,7 +1441,11 @@ struct EntityRefNotes {
     /// An unresolvable-subset general entity reference occurred in element content (so its
     /// unexpanded replacement text may deliver elements such as definitions or paragraphs).
     unresolved_subset_content: bool,
-    unchecked_replacement: bool,
+    /// Whether the unexpanded-replacement coverage note was already emitted for this part.
+    unchecked_replacement_noted: bool,
+    /// An entity reference whose replacement text contains markup or references occurred in
+    /// element content (never set for attribute references, which cannot deliver elements).
+    unchecked_replacement_content: bool,
     rels_content_modelled: bool,
 }
 
@@ -1483,11 +1492,12 @@ fn handle_general_ref_event(
             false
         }
         GeneralRefOutcome::UncheckedReplacement => {
-            if !entity_refs.unchecked_replacement {
+            if !entity_refs.unchecked_replacement_noted {
                 acc.note(format!("{part} uses a named entity reference whose replacement text contains markup or references and was not expanded"));
-                acc.set_incomplete();
-                entity_refs.unchecked_replacement = true;
+                entity_refs.unchecked_replacement_noted = true;
             }
+            acc.set_incomplete();
+            entity_refs.unchecked_replacement_content = true;
             state.fld_state_unknown = true;
             mark_alt_selection_unresolved_for_entity(state);
             mark_tc_unchecked_entity(state);
@@ -5128,14 +5138,15 @@ fn check_attr_general_refs(
                         acc.set_incomplete();
                         entity_refs.unresolved_subset = true;
                     }
-                    // As in text content: a relationships part with modelled content reads the
-                    // expansion itself, so only other parts record the unexamined replacement.
-                    GeneralRefOutcome::UncheckedReplacement if !entity_refs.rels_content_modelled && !entity_refs.unchecked_replacement => {
+                    // An entity referenced in an attribute value cannot deliver elements (XML 1.0 §3.1)
+                    // and is already treated as unreadable by every attribute consumer (`attr_value_legacy`
+                    // / `attr_unknown`). Emit the coverage note without marking content unexamined or
+                    // globally incomplete so key, parent, and non-key scoping stays local to the attribute.
+                    GeneralRefOutcome::UncheckedReplacement if !entity_refs.rels_content_modelled && !entity_refs.unchecked_replacement_noted => {
                         acc.note(format!(
                             "{part} uses a named entity reference whose replacement text contains markup or references and was not expanded"
                         ));
-                        acc.set_incomplete();
-                        entity_refs.unchecked_replacement = true;
+                        entity_refs.unchecked_replacement_noted = true;
                     }
                     _ => {}
                 }

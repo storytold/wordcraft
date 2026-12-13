@@ -11933,4 +11933,77 @@ mod entity_spelling_8183_tests {
         let cids_ent_full_links: Vec<_> = cids_ent_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
         assert_eq!(cids_ent_full_links.len(), 1, "full validation must keep ID 4 warning: {cids_ent_full:?}");
     }
+
+    #[test]
+    fn r3_m2_nested_attribute_refs_stay_local_to_key_and_parent() {
+        // 1. Nested paraIdParent: Astra exact repro shape.
+        // comments.xml has para 1; ext has 1 (parent 99) and 3 (parent &nested;); ids has 1 and 4.
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_nested_parent = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY p "00000001"><!ENTITY nested "&p;">]><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001" e:paraIdParent="00000099"/><e:commentEx e:paraId="00000003" e:paraIdParent="&nested;"/></e:commentsEx>"#
+        );
+        let cids_1_4 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/><c:commentId c:paraId="00000004" c:durableId="00000004"/></c:commentsIds>"#
+        );
+        let parent_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_nested_parent, Some(&cids_1_4)));
+        let parent_links: Vec<_> = parent_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(parent_links.len(), 4, "all 4 proven warnings must survive nested paraIdParent: {parent_rep:?}");
+        assert!(parent_links.iter().any(|f| f.message.contains("paraIdParent 00000099")), "{parent_rep:?}");
+        assert!(parent_links.iter().any(|f| f.message.contains("00000003") && f.message.contains("comments.xml")), "{parent_rep:?}");
+        assert!(parent_links.iter().any(|f| f.message.contains("00000003") && f.message.contains("commentsIds")), "{parent_rep:?}");
+        assert!(parent_links.iter().any(|f| f.message.contains("00000004") && f.message.contains("commentEx")), "{parent_rep:?}");
+        assert_eq!(parent_rep.verdict, Verdict::Incomplete, "nested paraIdParent must mark Incomplete: {parent_rep:?}");
+
+        // 2. Nested non-key w15:done: dangling parent 99 retained, NO Incomplete from w15:done.
+        let ext_nested_done = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY d "1"><!ENTITY nested "&d;">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001" w15:done="&nested;"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000099"/></w15:commentsEx>"#
+        );
+        let done_rep = doc_check(&commentex_package(&ext_nested_done, None));
+        assert!(
+            done_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent 00000099")),
+            "nested w15:done must not erase dangling parent 99: {done_rep:?}"
+        );
+        assert_ne!(done_rep.verdict, Verdict::Incomplete, "nested w15:done must not mark Incomplete: {done_rep:?}");
+
+        // 3. Nested non-key w16cid:durableId: missing ID 2 counterpart retained, NO Incomplete from durableId.
+        let literal_ext_1_2 = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let cids_nested_durable = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w16cid:commentsIds [<!ENTITY id "00000001"><!ENTITY nested "&id;">]><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId w16cid:paraId="00000001" w16cid:durableId="&nested;"/></w16cid:commentsIds>"#
+        );
+        let durable_rep = doc_check(&commentex_package(&literal_ext_1_2, Some(&cids_nested_durable)));
+        assert!(
+            durable_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("00000002") && f.message.contains("commentsIds")),
+            "nested w16cid:durableId must not erase missing counterpart: {durable_rep:?}"
+        );
+        assert_ne!(durable_rep.verdict, Verdict::Incomplete, "nested w16cid:durableId must not mark Incomplete: {durable_rep:?}");
+
+        // 4. Nested non-key w:rsidR in comments.xml: missing paragraph 2 retained, NO Incomplete from w:rsidR.
+        let comments_nested_rsid = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:comments [<!ENTITY r "00000001"><!ENTITY nested "&r;">]><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w:rsidR="&nested;" w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let literal_cids_1_2 = format!(
+            r#"<?xml version="1.0"?><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId w16cid:paraId="00000001" w16cid:durableId="00000001"/><w16cid:commentId w16cid:paraId="00000002" w16cid:durableId="00000002"/></w16cid:commentsIds>"#
+        );
+        let rsid_rep = doc_check(&commentex_package_with_comments(&comments_nested_rsid, &literal_ext_1_2, Some(&literal_cids_1_2)));
+        assert!(
+            rsid_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("00000002") && f.message.contains("comments.xml")),
+            "nested w:rsidR must not erase missing paragraph 2: {rsid_rep:?}"
+        );
+        assert_ne!(rsid_rep.verdict, Verdict::Incomplete, "nested w:rsidR must not mark Incomplete: {rsid_rep:?}");
+
+        // 5. Positive control: nested key attribute w15:paraId="&nested;" still withholds dependent absence + Incomplete,
+        // while keeping readable sibling checks intact.
+        let ext_nested_key = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY p "00000001"><!ENTITY nested "&p;">]><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="&nested;"/><e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+        );
+        let key_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_nested_key, Some(&cids_1_4)));
+        assert!(!key_rep.findings.iter().any(|f| f.message.contains("00000001")), "{key_rep:?}");
+        assert!(key_rep.findings.iter().any(|f| f.message.contains("00000003") && f.message.contains("comments.xml")), "{key_rep:?}");
+        assert!(key_rep.findings.iter().any(|f| f.message.contains("00000003") && f.message.contains("commentsIds")), "{key_rep:?}");
+        assert_eq!(key_rep.verdict, Verdict::Incomplete, "{key_rep:?}");
+    }
 }
