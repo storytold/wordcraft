@@ -5,9 +5,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 
-use crate::xml::XmlReader;
+use crate::xml::{NamespaceResolver, XmlReader};
 use quick_xml::events::{BytesDecl, BytesStart, Event};
-use quick_xml::name::{NamespaceResolver, PrefixDeclaration, ResolveResult};
+use quick_xml::name::{PrefixDeclaration, ResolveResult};
 
 use crate::Acc;
 use crate::resolution::Resolution;
@@ -359,8 +359,15 @@ impl ContentTypes {
             package_loss: "independent";
         }
 
-        let part = part.trim_start_matches('/').to_ascii_lowercase();
-        if let Some(entry) = self.overrides.get(&part) {
+        let trimmed = part.trim_start_matches('/');
+        let lowered;
+        let part: &str = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            lowered = trimmed.to_ascii_lowercase();
+            &lowered
+        } else {
+            trimmed
+        };
+        if let Some(entry) = self.overrides.get(part) {
             return Some(entry);
         }
         // An unexamined Override can supersede any recorded Default.
