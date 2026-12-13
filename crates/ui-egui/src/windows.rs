@@ -165,6 +165,12 @@ impl Windows {
         self.list.active().map(WindowId::get)
     }
 
+    /// The overlay layer the drawn window is itself, when it has one (every window but the root's
+    /// own viewport). It takes keys as a focus scope, yet it is the window, not something over it.
+    pub(crate) fn shown_layer(&self) -> egui::Id {
+        window_container_id(self.shown)
+    }
+
     /// The key of the window drawn now: `main` for the root entry, else one of its own, so two
     /// windows never share a placement or shell key.
     pub(crate) fn window_key(&self) -> WindowKey {
