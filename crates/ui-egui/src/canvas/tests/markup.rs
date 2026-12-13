@@ -1158,6 +1158,25 @@ fn the_context_menu_rows_follow_the_target() {
     assert_eq!(paras.last().map(String::as_str), Some("Figure 1"), "{paras:?}");
 }
 
+/// Read Mode must not offer to remove the document's TOC even when the caret is inside a TOC
+/// entry. The pointer-selection path can now put the caret there, but a reading menu is read-only:
+/// Copy stays available and Page View keeps both TOC rows (#10132 re-review).
+#[test]
+fn read_mode_hides_toc_editing_rows() {
+    let (mut h, entry) = toc_window();
+    h.state_mut().run("view.readMode", json!({})).unwrap();
+    steps(&mut h, 6);
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::body(entry, 2)));
+    steps(&mut h, 2);
+    assert!(wordcraft_engine::cmd::references::caret_in_toc(&h.state().session), "the caret is in the TOC");
+    assert!(wordcraft_engine::cmd::fields::selected(&h.state().session).is_empty(), "the caret is on plain TOC text, not a field");
+    h.state_mut().canvas.context_request = Some(crate::canvas::context_menu::ContextAsk::AtCaret);
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the Read Mode menu opens");
+    assert_menu(&h, &["Copy"], true);
+    assert_menu(&h, &["Update Field", "Edit Field…", "Toggle Field Codes", "Remove Table of Contents"], false);
+}
+
 /// #2182: after Update Field has refreshed a table of contents once, the context menu on it
 /// still offers Update Field, so a later heading change can be brought in again.
 #[test]

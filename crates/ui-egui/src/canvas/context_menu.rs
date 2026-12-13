@@ -251,8 +251,10 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
         item(app, ui, "Update Field", "references.updateFields", json!({}));
         item(app, ui, "Edit Field…", "fields.setCode", json!({}));
         item(app, ui, "Toggle Field Codes", "fields.toggleCode", json!({}));
-    } else if wordcraft_engine::cmd::references::caret_in_toc(&app.session) {
-        // The TOC field sits in the table's heading; its entries are plain paragraphs.
+    } else if !app.session.view.read_mode && wordcraft_engine::cmd::references::caret_in_toc(&app.session) {
+        // The TOC field sits in the table's heading; its entries are plain paragraphs. Read Mode
+        // can now select a clicked TOC entry, but a reading menu must not remove document content
+        // (#10132 re-review). Copy stays available above; Page View keeps both TOC rows.
         rule(ui);
         item(app, ui, "Update Field", "references.updateToc", json!({}));
         item(app, ui, "Remove Table of Contents", "references.removeToc", json!({}));
