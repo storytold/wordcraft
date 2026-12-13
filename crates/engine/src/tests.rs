@@ -10713,7 +10713,6 @@ fn html_and_rtf_exports_keep_a_docx_charts_appearance_in_place() {
 }
 
 #[test]
-#[test]
 fn grouped_chart_exports_as_one_picture_with_its_sibling_in_place() {
     use wordcraft_doc::para::{GroupChild, InlineObject};
     let mut chart = s();
