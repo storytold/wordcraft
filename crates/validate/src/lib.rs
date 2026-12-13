@@ -762,7 +762,7 @@ fn check_dup_main(pkg: &Package, acc: &mut Acc) {
         if embedded {
             if main {
                 acc.note(format!("CT-DUP-MAIN: {name} is a package embedded through an altChunk relationship; its contents were not examined"));
-            } else if pkg.content_types.of(name).is_some_and(package::is_xml_content_type) || name.to_ascii_lowercase().ends_with(".rels") {
+            } else if pkg.content_types.of_is_xml(name) || name.to_ascii_lowercase().ends_with(".rels") {
                 acc.note(format!("{name} is a package embedded through an altChunk relationship; its contents were not examined"));
             }
         } else if main {

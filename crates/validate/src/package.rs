@@ -86,16 +86,24 @@ pub(crate) struct Entry {
     pub content_unavailable: bool,
 }
 
+/// One validated manifest entry: the normalized content-type string (`type/subtype` lowercased,
+/// `;...` parameters preserved verbatim) and whether its essence denotes XML (`+xml`, `text/xml`,
+/// or `application/xml`), computed once at parse time.
+struct ContentTypeEntry {
+    value: String,
+    is_xml: bool,
+}
+
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
 /// Recorded content-type values have their `type/subtype` essence lowercased once at parse time
 /// while preserving any `;...` parameter text verbatim.
 /// Duplicate declarations are recorded too, for `CT-DUP-DEFAULT`/`CT-DUP-OVERRIDE`.
 #[derive(Default)]
 pub(crate) struct ContentTypes {
-    overrides: HashMap<String, String>,
+    overrides: HashMap<String, ContentTypeEntry>,
     /// Later declarations were not examined; absence and Default fallbacks are unestablished.
     pub incomplete: bool,
-    defaults: HashMap<String, String>,
+    defaults: HashMap<String, ContentTypeEntry>,
     /// Extensions with more than one Default entry (lowercased).
     pub dup_defaults: BTreeSet<String>,
     /// Part names with more than one Override entry (lowercased, leading `/` stripped).
@@ -103,8 +111,8 @@ pub(crate) struct ContentTypes {
 }
 
 impl ContentTypes {
-    /// The effective content type of `part` (a package path, leading `/` ignored).
-    pub fn of(&self, part: &str) -> Option<&str> {
+    /// Shared effective-entry lookup: Override by part name, else Default by extension when complete.
+    fn entry(&self, part: &str) -> Option<&ContentTypeEntry> {
         observation_contract! {
             rules: "-";
             collections: "field.defaults*1,field.incomplete*1,field.overrides*1";
@@ -115,15 +123,26 @@ impl ContentTypes {
         }
 
         let part = part.trim_start_matches('/').to_ascii_lowercase();
-        if let Some(t) = self.overrides.get(&part) {
-            return Some(t);
+        if let Some(entry) = self.overrides.get(&part) {
+            return Some(entry);
         }
         // An unexamined Override can supersede any recorded Default.
         if self.incomplete {
             return None;
         }
         let ext = part.rsplit_once('.').map(|(_, e)| e)?;
-        self.defaults.get(ext).map(String::as_str)
+        self.defaults.get(ext)
+    }
+
+    /// The effective content type of `part` (a package path, leading `/` ignored).
+    pub fn of(&self, part: &str) -> Option<&str> {
+        self.entry(part).map(|e| e.value.as_str())
+    }
+
+    /// Whether the effective content type of `part` denotes XML (`+xml`, `text/xml`, or
+    /// `application/xml`), using the flag precomputed when the manifest entry was recorded.
+    pub fn of_is_xml(&self, part: &str) -> bool {
+        self.entry(part).is_some_and(|e| e.is_xml)
     }
 }
 
@@ -681,14 +700,6 @@ fn decode_entry(e: &mut Entry) {
     e.decode_error = decode_error;
 }
 
-/// Whether a content type denotes XML text: a `+xml` suffix, `text/xml` or `application/xml` on
-/// the normalized `type/subtype` essence (even when parameters follow `;`). The relationships
-/// type (`application/vnd.openxmlformats-package.relationships+xml`) matches by suffix.
-pub(crate) fn is_xml_content_type(ct: &str) -> bool {
-    let essence = ct.split(';').next().unwrap_or(ct).trim_end_matches(|c: char| c.is_ascii_whitespace());
-    essence.ends_with("+xml") || essence == "text/xml" || essence == "application/xml"
-}
-
 /// Whether a part is XML text (a part the XML pass decodes and parses).
 pub(crate) fn is_text_part(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
@@ -782,7 +793,7 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
         {
             continue;
         }
-        if ct.of(&e.name).is_some_and(is_xml_content_type) || l.ends_with(".rels") || role_targets.contains(&l) {
+        if ct.of_is_xml(&e.name) || l.ends_with(".rels") || role_targets.contains(&l) {
             set.insert(l);
         }
     }
@@ -2187,7 +2198,7 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
 }
 
 /// Validate and normalize one `<Override>` or `<Default>` element from `[Content_Types].xml`.
-fn extract_content_type_entry(e: &BytesStart) -> Option<(bool, String, String)> {
+fn extract_content_type_entry(e: &BytesStart) -> Option<(bool, String, ContentTypeEntry)> {
     let is_override = match e.local_name().as_ref() {
         b"Override" => true,
         b"Default" => false,
@@ -2232,9 +2243,16 @@ fn normalize_manifest_key(is_override: bool, raw: &str) -> Option<String> {
     }
 }
 
-/// Validate an OPC `ST_ContentType` value and lowercase its `type/subtype` essence while preserving
-/// any `;...` parameter text verbatim.
-fn normalize_content_type(raw: &str) -> Option<String> {
+/// Whether a validated `type/subtype` essence denotes XML (`+xml` suffix, `text/xml`, or
+/// `application/xml`), evaluated once at manifest parse time.
+fn is_xml_media_type(ty: &str, subtype: &str) -> bool {
+    subtype.as_bytes().last_chunk::<4>().is_some_and(|s| s.eq_ignore_ascii_case(b"+xml"))
+        || (subtype.eq_ignore_ascii_case("xml") && (ty.eq_ignore_ascii_case("text") || ty.eq_ignore_ascii_case("application")))
+}
+
+/// Validate an OPC `ST_ContentType` value, lowercase its `type/subtype` essence while preserving
+/// any `;...` parameter text verbatim, and precompute whether the essence denotes XML.
+fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
     let (media_raw, params_raw) = match raw.find(';') {
         Some(semi) => (&raw[..semi], Some(&raw[semi..])),
         None => (raw, None),
@@ -2244,17 +2262,19 @@ fn normalize_content_type(raw: &str) -> Option<String> {
     if !is_media_token(ty) || !is_media_token(subtype) {
         return None;
     }
-    if let Some(params) = params_raw {
+    let is_xml = is_xml_media_type(ty, subtype);
+    let value = if let Some(params) = params_raw {
         if !valid_media_params(params.as_bytes()) {
             return None;
         }
         let mut out = String::with_capacity(raw.len());
-        out.push_str(&media_raw.to_ascii_lowercase());
+        out.extend(media_raw.chars().map(|c| c.to_ascii_lowercase()));
         out.push_str(params);
-        Some(out)
+        out
     } else {
-        Some(media_raw.to_ascii_lowercase())
-    }
+        media_raw.to_ascii_lowercase()
+    };
+    Some(ContentTypeEntry { value, is_xml })
 }
 
 /// Whether `b` is a legal HTTP / OPC `ST_ContentType` token character.
