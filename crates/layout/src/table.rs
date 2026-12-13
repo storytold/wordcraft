@@ -53,6 +53,8 @@ pub struct CellPart {
     pub(crate) top: f32,
     /// Its items in the row's `items` (its fill, text, borders and cell area).
     pub items: std::ops::Range<usize>,
+    /// Laid-out content, excluding this cell's background, borders and hit area.
+    pub(crate) content: std::ops::Range<usize>,
     /// Where its content ends below the row's top, its last paragraph's space after included
     /// (what the part of the row left on a page must hold); `None` for turned text and a cell
     /// covered by a vertical merge.
@@ -65,8 +67,6 @@ pub struct CellPart {
 /// The vertical alignment applied to a cell's content (see [`CellPart::align`]).
 #[derive(Clone)]
 pub(crate) struct CellAlign {
-    /// The cell's content in the row's `items`.
-    pub content: std::ops::Range<usize>,
     pub valign: VAlign,
     /// How far the content moved down.
     pub dy: f32,
@@ -1062,8 +1062,8 @@ fn cont_height(cont: &[Vec<usize>], heights: &[f32], ri: usize, g: usize, rh: f3
     total
 }
 
-/// Horizontal reach of a centred vertical rule, including the outer strokes of compound styles.
-fn border_outset(border: Option<Border>) -> f32 {
+/// Reach perpendicular to a centred rule, including the outer strokes of compound styles.
+pub(crate) fn border_outset(border: Option<Border>) -> f32 {
     border.filter(Border::is_visible).map_or(0.0, |b| {
         let width = crate::display::rule_width(&b);
         match b.style {
@@ -1195,7 +1195,8 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 it.translate(0.0, dy);
                 items.push(it);
             }
-            let align = (dy > 0.0).then_some(CellAlign { content: content..items.len(), valign: c.valign, dy, height: align_h });
+            let content = content..items.len();
+            let align = (dy > 0.0).then_some(CellAlign { valign: c.valign, dy, height: align_h });
             let b = c.borders;
             let (x0, x1, y0, y1) = (c.x, c.x + c.w, 0.0, rh);
             // Horizontal edges run on over half of each visible vertical edge, so the corners
@@ -1261,7 +1262,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 clip: (exact && c.h > span_h + 0.01) || (t.props.fixed && c.w - c.margins[1] - c.margins[3] < 4.0),
             });
             let top = c.margins[0] + c.borders.top.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
-            parts.push(CellPart { top, items: first..items.len(), end, align });
+            parts.push(CellPart { top, items: first..items.len(), content, end, align });
         }
         out.push(RowLayout {
             height: rh,
@@ -1455,7 +1456,14 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     let mut parts = Vec::with_capacity(cells.len());
     for ((((c, items), splits), &shift), end) in row.cells.iter().zip(&cells).zip(&splits).zip(&shifts).zip(&ends) {
         let start = b.len();
-        for (it, &split) in items.iter().zip(splits) {
+        let mut content = start..start;
+        for (index, (it, &split)) in (c.items.start..).zip(items.iter().zip(splits)) {
+            if index == c.content.start {
+                content.start = b.len();
+            }
+            if index == c.content.end {
+                content.end = b.len();
+            }
             // A background picture: the part above the cut stays, and the continuation's area
             // shows the rest of it, from the cut down.
             if let Placed::Clip { rect, spin, items: pictures } = it
@@ -1565,7 +1573,13 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 }
             }
         }
-        parts.push(CellPart { top: c.top, items: start..b.len(), end: end.map(|e| e - shift), align: None });
+        if c.content.start == c.items.end {
+            content.start = b.len();
+        }
+        if c.content.end == c.items.end {
+            content.end = b.len();
+        }
+        parts.push(CellPart { top: c.top, items: start..b.len(), content, end: end.map(|e| e - shift), align: None });
     }
     // The part left on the page is placed and never split again.
     Some((
@@ -1670,7 +1684,7 @@ fn cells_from_top(row: &RowLayout, limit: f32) -> (CellItems<'_>, Vec<Option<f32
                 return std::borrow::Cow::Borrowed(items);
             };
             let mut items = std::borrow::Cow::Borrowed(items);
-            shift_content(&mut items, c, al, -al.dy);
+            shift_content(&mut items, c, -al.dy);
             let end = c.end.map(|e| e - al.dy);
             ends.push(end);
             realign.push(end.is_some_and(|e| e <= limit + 0.01).then_some(al));
@@ -1721,14 +1735,14 @@ fn align_in_part(
         let room = (part - al.height).max(0.0);
         let dy = if al.valign == VAlign::Center { room / 2.0 } else { room };
         let dy = dy.min((limit - e).max(0.0));
-        shift_content(items, c, al, dy);
+        shift_content(items, c, dy);
         *end = Some(e + dy);
     }
 }
 
 /// Move the content of cell `c` (its items `items`) down by `dy`.
-fn shift_content(items: &mut std::borrow::Cow<[Placed]>, c: &CellPart, al: &CellAlign, dy: f32) {
-    for k in al.content.clone() {
+fn shift_content(items: &mut std::borrow::Cow<[Placed]>, c: &CellPart, dy: f32) {
+    for k in c.content.clone() {
         if let Some(it) = k.checked_sub(c.items.start).and_then(|k| items.to_mut().get_mut(k)) {
             it.translate(0.0, dy);
         }

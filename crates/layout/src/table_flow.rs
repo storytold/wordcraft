@@ -82,8 +82,7 @@ pub(crate) fn table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: u
     let prefix = if legacy_headers_only {
         headers
     } else if let Some(row) = t.rows.get(headers) {
-        let unsplittable = row.props.cant_split || (row.props.height_rule == HeightRule::Exact && row.props.height.is_some_and(|h| h > 0.0));
-        let extra = if unsplittable { 0 } else { table::merge_rows_after(t, headers) };
+        let extra = if can_split_body_row(row) { table::merge_rows_after(t, headers) } else { 0 };
         headers + 1 + extra
     } else {
         headers
@@ -163,8 +162,10 @@ fn nested_keep_cut(doc: &wordcraft_doc::Document, row: &table::RowLayout, room: 
     let mut bands: std::collections::BTreeMap<(StoryRef, &[u32], usize), Option<(f32, f32)>> = std::collections::BTreeMap::new();
     // The split runs a cell aligned to the middle or bottom from its top: so do its bands.
     let mut shift = vec![0.0f32; row.items.len()];
-    for al in row.cells.iter().filter_map(|c| c.align.as_ref()) {
-        shift.get_mut(al.content.clone()).into_iter().flatten().for_each(|d| *d = al.dy);
+    for cell in &row.cells {
+        if let Some(al) = &cell.align {
+            shift.get_mut(cell.content.clone()).into_iter().flatten().for_each(|d| *d = al.dy);
+        }
     }
     for (it, &dy) in row.items.iter().zip(&shift) {
         let Placed::Cell { rect, table, row: r, story, .. } = it else { continue };
@@ -200,18 +201,44 @@ fn split_keeping_nested(doc: &wordcraft_doc::Document, row: &table::RowLayout, r
     table::split_row_keeping_cells(row, nested_keep_cut(doc, row, room))
 }
 
-/// The restart row paints the text of a vertical merge, even below the row's own box.
-fn merged_text_bottom(row: &table::RowLayout, unaligned: bool) -> f32 {
+/// The bottom of content that paints with the restart row, past its own height if needed.
+fn merged_content_bottom(row: &table::RowLayout, unaligned: bool) -> f32 {
     row.cells
         .iter()
         .filter_map(|cell| {
             let items = row.items.get(cell.items.clone())?;
             let Placed::Cell { rect, covered: false, .. } = items.last()? else { return None };
             let dy = if unaligned { cell.align.as_ref().map_or(0.0, |align| align.dy) } else { 0.0 };
-            (rect.h > row.height + 0.01).then_some((items, dy))
+            let content = row.items.get(cell.content.clone())?;
+            (rect.h > row.height + 0.01).then_some((content, dy))
         })
-        .flat_map(|(items, dy)| items.iter().filter(|item| matches!(item, Placed::Lines { .. })).map(move |item| item.vertical_span().1 - dy))
+        .flat_map(|(content, dy)| content.iter().filter_map(painted_content_bottom).map(move |bottom| bottom - dy))
         .fold(0.0, f32::max)
+}
+
+fn painted_content_bottom(item: &Placed) -> Option<f32> {
+    match item {
+        Placed::Cell { .. } | Placed::Object { .. } => None,
+        Placed::Rule { x0, y0, x1, y1, border } => {
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            // Rules have butt caps, so only the perpendicular stroke reaches past an endpoint.
+            let length = dx.hypot(dy);
+            (length > 0.0 && border.is_visible()).then(|| y0.max(*y1) + dx.abs() / length * table::border_outset(Some(*border)))
+        }
+        Placed::Image { rect, spin, .. }
+        | Placed::Shape { rect, spin, .. }
+        | Placed::Graphic { rect, spin, .. }
+        | Placed::Clip { rect, spin, .. } => Some(spin.bounds(*rect).bottom()),
+        Placed::Lines { .. } | Placed::Fill { .. } => Some(item.vertical_span().1),
+    }
+}
+
+fn is_exact_height(row: &wordcraft_doc::Row) -> bool {
+    row.props.height_rule == HeightRule::Exact && row.props.height.is_some_and(|height| height > 0.0)
+}
+
+fn can_split_body_row(row: &wordcraft_doc::Row) -> bool {
+    !row.props.cant_split && !is_exact_height(row)
 }
 
 fn row_can_start(
@@ -220,16 +247,16 @@ fn row_can_start(
     laid: &table::RowLayout,
     room: f32,
     page_height: f32,
-    fit_merge_text: bool,
+    fit_merge_content: bool,
 ) -> bool {
-    if fit_merge_text && merged_text_bottom(laid, true) > room + 0.01 {
+    if fit_merge_content && merged_content_bottom(laid, true) > room + 0.01 {
         return false;
     }
     // Whole, the row needs the border below it too, as `place_table` places it.
     if laid.height + laid.edge <= room + 0.01 {
         return true;
     }
-    if row.props.header || row.props.cant_split || (row.props.height_rule == HeightRule::Exact && row.props.height.is_some_and(|h| h > 0.0)) {
+    if row.props.header || !can_split_body_row(row) {
         return false;
     }
     if row.props.height_rule == HeightRule::AtLeast && row.props.height.is_some_and(|h| h > room + 0.01 && h <= page_height + 0.01) {
@@ -299,13 +326,13 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             *group = (end, row.height + height);
         }
     }
-    let (repeated_height, header_text_bottom) = tl
+    let (repeated_height, header_content_bottom) = tl
         .rows
         .iter()
         .take(header_rows.len())
-        .fold((0.0f32, 0.0f32), |(y, bottom), row| (y + row.height, bottom.max(y + merged_text_bottom(row, false))));
+        .fold((0.0f32, 0.0f32), |(y, bottom), row| (y + row.height, bottom.max(y + merged_content_bottom(row, false))));
     let doc = ctx.doc;
-    let kept_next_cannot_start = |ri: usize, room: f32, page_height: f32, fit_merge_text: bool| {
+    let kept_next_cannot_start = |ri: usize, room: f32, page_height: f32, fit_merge_content: bool| {
         if ri.checked_sub(1).and_then(|prev| kept.get(prev)).is_some_and(|&(end, _)| end >= ri) {
             return false;
         }
@@ -314,7 +341,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 return false;
             }
             let (Some(next), Some(laid)) = (t.rows.get(end), tl.rows.get(end)) else { return false };
-            height <= page_height + 0.01 && !row_can_start(doc, next, laid, room - height, page_height, fit_merge_text)
+            height <= page_height + 0.01 && !row_can_start(doc, next, laid, room - height, page_height, fit_merge_content)
         })
     };
     let resume_here =
@@ -323,8 +350,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 return None;
             }
             let top = boundary.max(pb.y);
-            // Search past any further band too short to hold the merged restart's text.
-            let first = headers + (row.height + row.edge).max(merged_text_bottom(row, true));
+            // Search past any further band too short to hold the merged restart's content.
+            let first = headers + (row.height + row.edge).max(merged_content_bottom(row, true));
             let start = fit_inline_fragment(ctx, pb, &tl, (remaining + headers).max(first), first, (top, Some(x)))?;
             let room = pb.bottom.min(start.bottom) - start.top - headers;
             // A band that reaches the page bottom still has to hold the restart's text.
@@ -337,13 +364,13 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         loop {
             pb.advance(block, body_top);
             let top = pb.y;
-            let header_bottom = if headers > 0.0 { header_text_bottom } else { 0.0 };
-            let first = (headers + (row.height + row.edge).max(merged_text_bottom(row, true))).max(header_bottom);
+            let header_bottom = if headers > 0.0 { header_content_bottom } else { 0.0 };
+            let first = (headers + (row.height + row.edge).max(merged_content_bottom(row, true))).max(header_bottom);
             let (x, bottom) = if inline { inline_fragment(ctx, pb, &tl, (remaining + headers).max(first), first) } else { None }
                 .unwrap_or_else(|| (pb.col_x() + tl.x, f32::INFINITY));
             let room = pb.bottom.min(bottom) - pb.y - headers;
             // At an unobstructed region's top, retain the ordinary oversized-row fallback.
-            // If a drawing shortened or moved the band, check the text and repeated headers.
+            // If a drawing shortened or moved the band, check the content and repeated headers.
             let unobstructed_top = bottom >= pb.bottom && pb.y <= top;
             let fits_band = || {
                 header_bottom <= headers + room + 0.01
@@ -458,12 +485,12 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         && let Some(row) = tl.rows.get(first)
     {
         let room = pb.bottom.min(fragment_bottom) - pb.y - repeated_height;
-        let splittable = !t.rows.get(first).is_some_and(|r| r.props.cant_split);
+        let splittable = t.rows.get(first).is_some_and(can_split_body_row);
         // The body row's merge can need more room than its row box. Use the same
         // alignment and the same drawing boundary as the row placement below.
         let merge_overflows = fragment_bottom < pb.bottom && {
             let aligned = align_merge(ctx, first, merge_height(first), room);
-            merged_text_bottom(aligned.as_ref().unwrap_or(row), false) > room + 0.01
+            merged_content_bottom(aligned.as_ref().unwrap_or(row), false) > room + 0.01
         };
         let row_cannot_start =
             row.height + row.edge > room + 0.01 && (short_of_min(first, room) || !(splittable && split_keeping_nested(ctx.doc, row, room).is_some()));
@@ -481,18 +508,11 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let table_at_top = pb.at_top();
     for (ri, row) in tl.rows.iter().enumerate() {
         // Word never splits a row of an exact height: it moves on whole.
-        let splittable = ri >= header_rows.len()
-            && !t
-                .rows
-                .get(ri)
-                .is_some_and(|r| r.props.cant_split || (r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0)));
+        let splittable = ri >= header_rows.len() && t.rows.get(ri).is_some_and(can_split_body_row);
         // A Can't Split row (not an exact one) that is taller than a page splits where the page
         // ends, as in Word (measured with synthetic documents): it moves to a new page first
         // when it fits there, and only on a page it still doesn't fit does it break.
-        let splits_when_too_tall = ri >= header_rows.len()
-            && t.rows
-                .get(ri)
-                .is_some_and(|r| r.props.cant_split && !(r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0)));
+        let splits_when_too_tall = ri >= header_rows.len() && t.rows.get(ri).is_some_and(|r| r.props.cant_split && !is_exact_height(r));
         let mut rest: Option<table::RowLayout> = None;
         // The row laid out again for where it lands, when a merge starting in it runs past the
         // end of that page (its text is drawn with this row, so it can't be aligned below it).
@@ -510,9 +530,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 aligned = align_merge(ctx, ri, merge_h, bottom - pb.y);
             }
             let cur = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
-            // Move the restart row with its text if the row box alone fits above the drawing.
-            // The merge's text belongs to this row, so trimming its painted area would lose it.
-            let defer_merge = obstructed && pb.y + merged_text_bottom(cur, false) > bottom + 0.01;
+            // Move the restart row with its content if only the row box fits above the drawing.
+            // The merge's background can be split, but the restart paints its whole content.
+            let defer_merge = obstructed && pb.y + merged_content_bottom(cur, false) > bottom + 0.01;
             // A fitting kept row follows the next row when that row cannot start below it.
             // Move only the prefix's start; an oversized follower cannot separate its kept rows.
             let defer_kept = pb.y + cur.height <= bottom + 0.01

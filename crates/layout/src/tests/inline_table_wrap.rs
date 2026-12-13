@@ -627,3 +627,111 @@ fn inline_table_clears_a_drawing_when_only_its_unpainted_grid_fits_beside_it() {
     assert!((picture.right() + cell.w - layout.pages[0].body.right()).abs() < EPS, "the bare grid fits the side span");
     assert!(cell.y >= picture.bottom() - EPS, "the painted grid moves below the drawing");
 }
+
+#[test]
+fn inline_table_moves_nested_paint_with_a_merged_restart_without_moving_short_content() {
+    const NESTED_BORDER: Rgb = Rgb(27, 121, 194);
+    const OUTER_BACKGROUND: Rgb = Rgb(213, 77, 133);
+    const BORDER_WIDTH: f32 = 4.0;
+    for (height, moves) in [(24.0, false), (138.0, true)] {
+        let mut doc = merged_table_between_drawings(Wrap::Square, 100.0, 1, false, 2);
+        let Block::Table(outer) = Arc::make_mut(&mut doc.body[1]) else { panic!("expected outer table") };
+        let mut nested = Table::new(1, 1, 95.0);
+        nested.props.style = None;
+        nested.props.width = Some(95.0);
+        nested.props.fixed = true;
+        nested.props.borders = Some(Borders::all(Border {
+            color: Some(NESTED_BORDER),
+            style: wordcraft_doc::props::BorderStyle::Double,
+            ..Border::single(BORDER_WIDTH)
+        }));
+        nested.rows[0].props.height = Some(height);
+        nested.rows[0].props.height_rule = HeightRule::Exact;
+        nested.rows[0].cells[0].blocks = vec![para_block(text("Nested label"))];
+        let cell = &mut outer.rows[2].cells[0];
+        cell.props.shading = Some(OUTER_BACKGROUND);
+        cell.blocks = vec![Arc::new(Block::Table(nested)), para_block(text(""))];
+
+        let layout = lay(&doc);
+        assert_eq!(layout.pages.len(), 1);
+        let items = &layout.pages[0].items;
+        let later = right_cover_drawing(items);
+        let rows = cells(&layout, 0);
+        assert!(rows.iter().map(|(row, _)| *row).eq(0..11));
+        assert!(rows[1].1.bottom() <= later.y + EPS);
+        assert!(rows.iter().all(|(_, cell)| (cell.x - rows[0].1.x).abs() < EPS));
+        let content = items.iter().filter(|item| matches!(item, Placed::Lines { path, .. } if path.0 == [1, 2, 0, 0, 0, 0, 0]));
+        assert_eq!(content.count(), 1, "the nested label survives once");
+        let outlines = items.iter().filter_map(|item| match item {
+            Placed::Rule { x0, y0, x1, y1, border } if border.color == Some(NESTED_BORDER) => {
+                // Double horizontal rules have two outer edges 1.2 widths from the centreline.
+                let outset = if (x1 - x0).abs() > EPS { 1.2 * BORDER_WIDTH } else { 0.0 };
+                Some((y0.min(*y1) - outset, y0.max(*y1) + outset))
+            }
+            _ => None,
+        });
+        let outlines: Vec<_> = outlines.collect();
+        assert!(!outlines.is_empty(), "the visible nested borders survive");
+        if moves {
+            assert!(rows[2].1.y >= later.bottom() - EPS);
+            assert!(outlines.iter().all(|&(top, _)| top >= later.bottom() - EPS));
+        } else {
+            assert!(rows[2].1.y < later.y, "outer merge shading alone does not defer a short nested table");
+            assert!(outlines.iter().all(|&(_, bottom)| bottom <= later.y + EPS));
+            let fills: Vec<Rect> = items
+                .iter()
+                .filter_map(|item| match item {
+                    Placed::Fill { rect, color } if *color == OUTER_BACKGROUND => Some(*rect),
+                    _ => None,
+                })
+                .collect();
+            assert!(fills.iter().any(|rect| rect.bottom() <= later.y + EPS && rect.h > EPS));
+            assert!(fills.iter().any(|rect| rect.y >= later.bottom() - EPS && rect.h > EPS));
+            assert!(fills.iter().all(|rect| rect.bottom() <= later.y + EPS || rect.y >= later.bottom() - EPS));
+        }
+    }
+}
+
+#[test]
+fn inline_table_initial_header_respects_exact_height_but_allows_an_ordinary_row_to_split() {
+    let current = wordcraft_doc::COMPAT_MODE_CURRENT;
+    for (mode, rule, drawing_height) in
+        [(current, HeightRule::Auto, 507.0), (current, HeightRule::Exact, 100.0), (current, HeightRule::Exact, 507.0), (14, HeightRule::Exact, 507.0)]
+    {
+        let mut doc = merged_table_between_drawings(Wrap::Square, drawing_height, 6, true, 1);
+        doc.settings.compat_mode = Some(mode);
+        let Block::Table(outer) = Arc::make_mut(&mut doc.body[1]) else { panic!("expected outer table") };
+        for row in &mut outer.rows {
+            row.cells[0].props.vmerge = VMerge::None;
+        }
+        outer.rows[1].props.height_rule = rule;
+        outer.rows[1].props.height = (rule == HeightRule::Exact).then_some(100.0);
+        let layout = lay(&doc);
+        let first_page = cells(&layout, 0);
+        let later = right_cover_drawing(&layout.pages[0].items);
+        if rule == HeightRule::Auto {
+            assert!(first_page.iter().map(|(row, _)| *row).eq([0, 1]));
+            let room = later.y - first_page[0].1.bottom();
+            assert!((28.0..84.0).contains(&room), "some but not all of the six body lines fit below the initial header");
+            assert!(first_page[1].1.bottom() <= later.y + EPS);
+            assert!(layout.pages.iter().skip(1).flat_map(|page| merged_label_lines(&page.items, 1)).next().is_some());
+            continue;
+        }
+        let landing = if drawing_height < 200.0 {
+            assert!(first_page[0].1.y >= later.bottom() - EPS, "the initial header moves below the drawing with the Exact row");
+            assert_eq!(first_page.iter().filter(|(row, _)| *row == 0).count(), 1);
+            first_page
+        } else {
+            if mode == current {
+                assert!(first_page.is_empty(), "current mode leaves no header alone");
+            } else {
+                assert!(first_page.iter().map(|(row, _)| *row).eq([0]), "legacy mode may leave its header alone");
+            }
+            cells(&layout, 1)
+        };
+        assert_eq!(landing[0].0, 0);
+        assert_eq!(landing[1].0, 1);
+        assert!((landing[0].1.bottom() - landing[1].1.y).abs() < EPS);
+        assert!((landing[1].1.h - 100.0).abs() < EPS, "the Exact row moves whole");
+    }
+}
