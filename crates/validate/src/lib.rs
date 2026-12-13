@@ -2827,6 +2827,7 @@ fn ownership_discovery_complete(pkg: &Package) -> bool {
 
     !pkg.entries_truncated
         && !pkg.identity_incomplete
+        && !pkg.directory_truncated
         && !pkg.content_types.incomplete
         && !(match package::content_unavailable(pkg, "[Content_Types].xml") {
             Resolution::One(unavailable) => unavailable,
@@ -9495,6 +9496,74 @@ mod budget_tests {
         assert!(!discovery_unavailable(&pkg, None));
         let report = validate_bytes_limited(&control, Limits::default());
         assert!(report.findings.iter().any(|f| f.rule == "REF-NOTE"), "{report:?}");
+    }
+
+    /// Issue #10756 (site 3): raw central-directory truncation must fail `ownership_discovery_complete`
+    /// so an unexamined `.rels` twin targeting a second main-typed part cannot hide `CT-DUP-MAIN` behind
+    /// an inert coverage note.
+    #[test]
+    fn issue_10756_site3_ownership_discovery_directory_truncated() {
+        let ct = content_types_with_override("word/extra.xml", package::MAIN_CONTENT_TYPE);
+        let targeting_rels = rels(r#"<Relationship Id="rExtra" Type="urn:custom/link" Target="extra.xml"/>"#);
+        let empty_rels = doc_rels();
+
+        for swap in [false, true] {
+            let (first, second) = if swap { (&empty_rels, &targeting_rels) } else { (&targeting_rels, &empty_rels) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct.clone()),
+                    ("_rels/.rels", package_rels()),
+                    ("word/document.xml", document()),
+                    ("word/extra.xml", document()),
+                    ("word/_rels/document.xml.rels", first.clone()),
+                    ("word/_rels/xocument.xml.rels", second.clone()),
+                ]),
+                b"word/_rels/xocument.xml.rels",
+                b"word/_rels/document.xml.rels",
+            );
+            let limits = Limits { entries: 5, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
+            assert!(!ownership_discovery_complete(&pkg), "swap={swap}");
+            assert!(complete_internal_targets(&pkg).is_none(), "swap={swap}");
+
+            let report = validate_bytes_limited(&zip, limits);
+            assert_eq!(report.verdict, Verdict::Fail, "swap={swap}: {report:?}");
+            assert!(
+                report.findings.iter().any(|f| f.rule == "CT-DUP-MAIN" && f.part.as_deref() == Some("word/extra.xml")),
+                "swap={swap}: {report:?}"
+            );
+            assert!(!report.coverage_notes.iter().any(|n| n.contains("CT-DUP-MAIN: word/extra.xml")), "swap={swap}: {:?}", report.coverage_notes);
+        }
+
+        // Complete-discovery controls: clean untargeted extra main remains inert; targeted extra main fails CT-DUP-MAIN.
+        for (doc_rel, expect_error) in [(empty_rels, false), (targeting_rels, true)] {
+            let control = tiny_zip(&[
+                ("[Content_Types].xml", ct.clone()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/extra.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rel),
+            ]);
+            let mut acc = Acc::with_limits(Limits::default());
+            let pkg = package::load(&control, &mut acc).unwrap();
+            assert!(!pkg.directory_truncated);
+            assert!(ownership_discovery_complete(&pkg));
+            assert!(complete_internal_targets(&pkg).is_some());
+            let report = validate_bytes_limited(&control, Limits::default());
+            assert_eq!(
+                report.findings.iter().any(|f| f.rule == "CT-DUP-MAIN" && f.part.as_deref() == Some("word/extra.xml")),
+                expect_error,
+                "expect_error={expect_error}: {report:?}"
+            );
+            assert_eq!(
+                report.coverage_notes.iter().any(|n| n.contains("CT-DUP-MAIN: word/extra.xml")),
+                !expect_error,
+                "expect_error={expect_error}: {:?}",
+                report.coverage_notes
+            );
+        }
     }
     /// Finding 1: event and depth limits leave declaration lookups unknown, just like entry caps.
     #[test]
