@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run per-class single-file benchmarks for wordcraft-validate (#8122).
 
-Measures seven classes in isolated subprocesses so peak RSS (ru_maxrss) is
+Measures eleven classes in isolated subprocesses so peak RSS (ru_maxrss) is
 uncontaminated across classes:
   1. fixtures                          - committed crates/validate/corpus/calibration/*.docx
   2. midsize                           - stress corpus generated via gen_stress.py --all
@@ -12,6 +12,10 @@ uncontaminated across classes:
                                          74-byte paused TIFFs (M3 scratch retention guard)
   6. large-media-corrupt-crc           - ~150 MB compressed PNG with flipped CRC32 (M5 guard)
   7. large-media-corrupt-final-block   - ~150 MB compressed PNG ending in invalid block 0x07 (M5 guard)
+  8. large-media-corrupt-multi-3x50    - 150 MB (3 x 50 MB) level-9 corrupt-final-block PNGs (M5 multi-entry guard)
+  9. large-media-corrupt-multi-5x30    - 150 MB (5 x 30 MB) level-9 corrupt-final-block PNGs (M5 multi-entry guard)
+ 10. large-media-corrupt-multi-5x48    - 240 MB (5 x 48 MB) level-9 corrupt-final-block PNGs (M5 multi-entry guard)
+ 11. large-media-corrupt-multi-10x24   - 240 MB (10 x 24 MB) level-9 corrupt-final-block PNGs (M5 multi-entry guard)
 
 Each class reports per-class medians: wall time (ms), throughput (MB/s),
 and peak RSS (MiB), plus per-file breakdown.
@@ -88,6 +92,10 @@ BENCH_CLASSES = (
     "large-media-mismatched-tiff-alt",
     "large-media-corrupt-crc",
     "large-media-corrupt-final-block",
+    "large-media-corrupt-multi-3x50",
+    "large-media-corrupt-multi-5x30",
+    "large-media-corrupt-multi-5x48",
+    "large-media-corrupt-multi-10x24",
 )
 
 
@@ -134,15 +142,19 @@ def ensure_large_media_file(
     target_mb: float,
     variant: str = "valid",
     pairs: int = 15,
+    parts: int = 30,
+    compress_level: int = None,
 ) -> None:
     meta_path = path + ".meta.json"
     want = {
         "target_mb": float(target_mb),
-        "parts": 30,
+        "parts": int(parts),
         "seed": 8122,
         "variant": variant,
         "pairs": int(pairs),
     }
+    if compress_level is not None:
+        want["compress_level"] = int(compress_level)
     if os.path.isfile(path) and os.path.isfile(meta_path):
         try:
             with open(meta_path, encoding="utf-8") as f:
@@ -162,11 +174,15 @@ def ensure_large_media_file(
         path,
         "--target-mb",
         str(target_mb),
+        "--parts",
+        str(parts),
         "--variant",
         variant,
         "--pairs",
         str(pairs),
     ]
+    if compress_level is not None:
+        cmd.extend(["--compress-level", str(compress_level)])
     subprocess.run(cmd, check=True)
     record = dict(want)
     record["file_bytes"] = os.path.getsize(path)
@@ -210,6 +226,10 @@ def main(argv=None) -> int:
         tiff_alt_path = os.path.join(workdir, "large-media-mismatched-tiff-alt-15pairs.docx")
         corrupt_crc_path = os.path.join(workdir, f"large-media-corrupt-crc-{mb_tag}.docx")
         corrupt_final_path = os.path.join(workdir, f"large-media-corrupt-final-block-{mb_tag}.docx")
+        corrupt_multi_3x50_path = os.path.join(workdir, "large-media-corrupt-multi-150mb-3x50-l9.docx")
+        corrupt_multi_5x30_path = os.path.join(workdir, "large-media-corrupt-multi-150mb-5x30-l9.docx")
+        corrupt_multi_5x48_path = os.path.join(workdir, "large-media-corrupt-multi-240mb-5x48-l9.docx")
+        corrupt_multi_10x24_path = os.path.join(workdir, "large-media-corrupt-multi-240mb-10x24-l9.docx")
 
         if not (os.path.isdir(midsize_dir) and len(glob.glob(os.path.join(midsize_dir, "*.docx"))) == 10):
             subprocess.run(
@@ -221,6 +241,18 @@ def main(argv=None) -> int:
         ensure_large_media_file(root, tiff_alt_path, 150.0, variant="mismatch-tiff-alternating", pairs=15)
         ensure_large_media_file(root, corrupt_crc_path, args.large_mb, variant="corrupt-crc")
         ensure_large_media_file(root, corrupt_final_path, args.large_mb, variant="corrupt-final-block")
+        ensure_large_media_file(
+            root, corrupt_multi_3x50_path, 150.0, variant="corrupt-final-block-multi", parts=3, compress_level=9
+        )
+        ensure_large_media_file(
+            root, corrupt_multi_5x30_path, 150.0, variant="corrupt-final-block-multi", parts=5, compress_level=9
+        )
+        ensure_large_media_file(
+            root, corrupt_multi_5x48_path, 240.0, variant="corrupt-final-block-multi", parts=5, compress_level=9
+        )
+        ensure_large_media_file(
+            root, corrupt_multi_10x24_path, 240.0, variant="corrupt-final-block-multi", parts=10, compress_level=9
+        )
 
         fixtures_files = sorted(glob.glob(os.path.join(root, "crates/validate/corpus/calibration/*.docx")))
         midsize_files = sorted(glob.glob(os.path.join(midsize_dir, "*.docx")))
@@ -235,6 +267,10 @@ def main(argv=None) -> int:
             "large-media-mismatched-tiff-alt": run_bench_with_rss(bench_bin, [tiff_alt_path], warmup=1, iters=args.large_iters, mode=args.mode),
             "large-media-corrupt-crc": run_bench_with_rss(bench_bin, [corrupt_crc_path], warmup=1, iters=args.large_iters, mode=args.mode),
             "large-media-corrupt-final-block": run_bench_with_rss(bench_bin, [corrupt_final_path], warmup=1, iters=args.large_iters, mode=args.mode),
+            "large-media-corrupt-multi-3x50": run_bench_with_rss(bench_bin, [corrupt_multi_3x50_path], warmup=1, iters=args.large_iters, mode=args.mode),
+            "large-media-corrupt-multi-5x30": run_bench_with_rss(bench_bin, [corrupt_multi_5x30_path], warmup=1, iters=args.large_iters, mode=args.mode),
+            "large-media-corrupt-multi-5x48": run_bench_with_rss(bench_bin, [corrupt_multi_5x48_path], warmup=1, iters=args.large_iters, mode=args.mode),
+            "large-media-corrupt-multi-10x24": run_bench_with_rss(bench_bin, [corrupt_multi_10x24_path], warmup=1, iters=args.large_iters, mode=args.mode),
         }
 
         commit = subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], cwd=root, text=True).strip()

@@ -224,11 +224,11 @@ def write_raw_zip(out_path: str, entries: list) -> None:
         f.write(eocd)
 
 
-def deflate_zeros_stream(output_bytes: int, bad_final_block: bool) -> tuple:
-    """Raw level-1 DEFLATE of b'\\x89PNG' + zeros totaling output_bytes; returns (compressed, crc32)."""
+def deflate_zeros_stream(output_bytes: int, bad_final_block: bool, level: int = 1) -> tuple:
+    """Raw DEFLATE of b'\\x89PNG' + zeros totaling output_bytes; returns (compressed, crc32)."""
     assert output_bytes >= 4
     prefix = b"\x89PNG"
-    comp = zlib.compressobj(level=1, method=zlib.DEFLATED, wbits=-15)
+    comp = zlib.compressobj(level=level, method=zlib.DEFLATED, wbits=-15)
     crc = zlib.crc32(prefix)
     chunks = [comp.compress(prefix)]
     rem = output_bytes - len(prefix)
@@ -247,8 +247,15 @@ def deflate_zeros_stream(output_bytes: int, bad_final_block: bool) -> tuple:
     return b"".join(chunks), crc & 0xFFFFFFFF
 
 
-def generate_corrupt_binary_docx(out_path: str, output_bytes: int, variant: str) -> dict:
-    """Build a minimal valid .docx with one large compressed PNG (valid, bad-CRC, or bad-final-block)."""
+def generate_corrupt_binary_docx(
+    out_path: str,
+    output_bytes: int,
+    variant: str,
+    parts_count: int = 1,
+    compress_level: int = 1,
+) -> dict:
+    """Build a minimal valid .docx with one or more large compressed PNGs (valid, bad-CRC, or bad-final-block)."""
+    assert parts_count >= 1
     content_types = (
         XML_DECL
         + f'<Types xmlns="{NS_CT}">'
@@ -278,10 +285,12 @@ def generate_corrupt_binary_docx(out_path: str, output_bytes: int, variant: str)
         + '</w:p></w:body></w:document>'
     ).encode("utf-8")
 
-    bad_final = variant == "corrupt-final-block"
-    compressed, crc = deflate_zeros_stream(output_bytes, bad_final_block=bad_final)
-    if variant == "corrupt-crc":
-        crc ^= 1
+    bad_final = variant in ("corrupt-final-block", "corrupt-final-block-multi")
+    base_part = output_bytes // parts_count
+    rem_bytes = output_bytes - base_part * parts_count
+    part_sizes = [base_part] * parts_count
+    part_sizes[-1] += rem_bytes
+    stream_cache = {}
 
     entries = []
     total_uncompressed = 0
@@ -293,19 +302,28 @@ def generate_corrupt_binary_docx(out_path: str, output_bytes: int, variant: str)
     ):
         entries.append((name, 0, zlib.crc32(data) & 0xFFFFFFFF, len(data), data))
         total_uncompressed += len(data)
-    entries.append(("word/media/bullet.png", 8, crc, output_bytes, compressed))
-    total_uncompressed += output_bytes
+    for idx, part_bytes in enumerate(part_sizes):
+        if part_bytes not in stream_cache:
+            compressed, crc = deflate_zeros_stream(part_bytes, bad_final_block=bad_final, level=compress_level)
+            if variant == "corrupt-crc":
+                crc ^= 1
+            stream_cache[part_bytes] = (compressed, crc)
+        compressed, crc = stream_cache[part_bytes]
+        name = "word/media/bullet.png" if idx == 0 else f"word/media/p{idx}.png"
+        entries.append((name, 8, crc, part_bytes, compressed))
+        total_uncompressed += part_bytes
     write_raw_zip(out_path, entries)
     file_size = os.path.getsize(out_path)
     return {
         "path": out_path,
         "file_bytes": file_size,
         "uncompressed_bytes": total_uncompressed,
-        "media_parts": 1,
+        "media_parts": parts_count,
         "stored_entries": 4,
-        "deflated_entries": 1,
+        "deflated_entries": parts_count,
         "seed": 8122,
         "variant": variant,
+        "compress_level": compress_level,
     }
 
 
@@ -324,11 +342,28 @@ def generate_large_media(
     mismatch_magic: bool = False,
     variant: str = "valid",
     pairs: int = 15,
+    compress_level: int = None,
 ) -> dict:
     if mismatch_magic and variant == "valid":
         variant = "mismatch-magic"
     if variant in ("corrupt-crc", "corrupt-final-block", "valid-zeros"):
-        return generate_corrupt_binary_docx(out_path, int(round(target_mb * 1_000_000)), variant)
+        level = 1 if compress_level is None else compress_level
+        return generate_corrupt_binary_docx(
+            out_path,
+            int(round(target_mb * 1_000_000)),
+            variant,
+            parts_count=1,
+            compress_level=level,
+        )
+    if variant == "corrupt-final-block-multi":
+        level = 9 if compress_level is None else compress_level
+        return generate_corrupt_binary_docx(
+            out_path,
+            int(round(target_mb * 1_000_000)),
+            variant,
+            parts_count=parts_count,
+            compress_level=level,
+        )
 
     rng = random.Random(seed)
     target_bytes = int(target_mb * 1_000_000)
@@ -555,6 +590,7 @@ def main(argv=None) -> int:
             "mismatch-tiff-last",
             "corrupt-crc",
             "corrupt-final-block",
+            "corrupt-final-block-multi",
             "valid-zeros",
         ),
         default="valid",
@@ -566,6 +602,12 @@ def main(argv=None) -> int:
         default=15,
         help="number of (10 MB mismatch, 74 B paused TIFF) pairs for mismatch-tiff-* variants (default: 15)",
     )
+    ap.add_argument(
+        "--compress-level",
+        type=int,
+        default=None,
+        help="DEFLATE compression level (0-9) for corrupt-* / valid-zeros variants (default: 1 single, 9 multi)",
+    )
     args = ap.parse_args(argv)
     info = generate_large_media(
         args.out,
@@ -575,6 +617,7 @@ def main(argv=None) -> int:
         mismatch_magic=args.mismatch_magic,
         variant=args.variant,
         pairs=args.pairs,
+        compress_level=args.compress_level,
     )
     print(
         f"OK large-media: path={info['path']} size={info['file_bytes']} "
