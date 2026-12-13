@@ -575,17 +575,12 @@ fn your_view(app: &mut WordApp, index: &[Pack], installed: &[packs::Installed]) 
     view
 }
 
-/// What a pass of the Your languages table asked for; applied after the table is drawn.
-#[derive(Default)]
-struct Chosen {
-    /// The pack whose Install was clicked.
-    install: Option<Pack>,
-    /// The pack whose installation Cancel was clicked.
-    cancel: Option<String>,
-    /// The locale of the pack whose Remove was clicked.
-    removal: Option<String>,
-    /// The tag Set as default was clicked for.
-    default: Option<String>,
+/// The action chosen in the list, applied after its controls have finished drawing.
+enum Chosen<'a> {
+    Install(&'a Pack),
+    Cancel(String),
+    Remove(String),
+    Default(String),
 }
 
 /// The Your languages table's columns: Language and its own name and code, the proofing status, then the
@@ -660,79 +655,95 @@ pub(crate) fn your_languages(app: &mut WordApp, ui: &mut Ui) {
             }
         })
         .collect();
-    let chosen = RefCell::new(Chosen::default());
+    // The same actions and consent checks apply to both presentations. The narrow pane puts each
+    // button below its language instead of hiding the action columns beyond the scroll area's edge.
+    let chosen = RefCell::new(None);
     let busy = busy();
-    let order: Vec<usize> = (0..view.len()).collect();
-    let source = keyed(&order[..], |at: &usize| *at).with_text(|at| Cow::Owned(view[*at].0.clone()));
-    let _ = Table::<usize>::new(tl!("Your languages").to_string(), language_columns()).select(SelectMode::None).natural_height(true).show_items(
-        ui,
-        &source,
-        &mut |key, icx| {
-            let at = *key;
-            let (name, detail, row) = &view[at];
-            let shown_name = shown(name, MAX_BAR_NAME);
-            let line = if row.default { crate::i18n::fmt(tl!("{language} (default)"), &[("language", &shown_name)]).to_string() } else { shown_name };
-            let pack = row.pack.as_deref().and_then(|l| index.iter().find(|p| p.locale == l));
-            let running = pack.and_then(|p| progress(&p.locale));
-            let mut list_row = ListRow::new(line)
-                .cells(icx.cells())
-                .striped(icx.row.striped)
-                .cell(ColumnKey::new("names"), detail.clone())
-                .cell(ColumnKey::new("status"), status_text(row, running));
-            if let Some(pack) = pack
-                && !row.installed
-                && matches!(row.proofing, Proofing::Install | Proofing::GrammarBuiltIn)
-            {
-                let chosen = &chosen;
-                if running.is_some() {
-                    let locale = pack.locale.clone();
-                    list_row = list_row.cell_field(ColumnKey::new("install"), Button::new(tl!("Cancel")).id_salt(("cancel", at)), move |out| {
-                        if clicked(&out) {
-                            chosen.borrow_mut().cancel = Some(locale);
-                        }
-                    });
+    let language_name = |at: usize| {
+        let (name, _, row) = &view[at];
+        let shown_name = shown(name, MAX_BAR_NAME);
+        if row.default { crate::i18n::fmt(tl!("{language} (default)"), &[("language", &shown_name)]).to_string() } else { shown_name }
+    };
+    let controls = |at: usize| {
+        let row = &view[at].2;
+        let pack = row.pack.as_deref().and_then(|l| index.iter().find(|p| p.locale == l));
+        let running = pack.and_then(|p| progress(&p.locale));
+        let mut buttons = Vec::new();
+        if let Some(pack) = pack
+            && !row.installed
+            && matches!(row.proofing, Proofing::Install | Proofing::GrammarBuiltIn)
+        {
+            if running.is_some() {
+                buttons.push(("install", Button::new(tl!("Cancel")).id_salt(("cancel", at)), Chosen::Cancel(pack.locale.clone())));
+            } else {
+                let size = size_text(row.size, format);
+                let label = if row.proofing == Proofing::Install {
+                    crate::i18n::fmt(tl!("Install ({size})"), &[("size", &size)])
                 } else {
-                    let size = size_text(row.size, format);
-                    let label = if row.proofing == Proofing::Install {
-                        crate::i18n::fmt(tl!("Install ({size})"), &[("size", &size)])
-                    } else {
-                        crate::i18n::fmt(tl!("Install spelling ({size})"), &[("size", &size)])
-                    };
-                    let pack = pack.clone();
-                    list_row = list_row.cell_field(ColumnKey::new("install"), Button::new(label.to_string()).id_salt(("install", at)), move |out| {
+                    crate::i18n::fmt(tl!("Install spelling ({size})"), &[("size", &size)])
+                };
+                buttons.push(("install", Button::new(label.to_string()).id_salt(("install", at)), Chosen::Install(pack)));
+            }
+        }
+        if !row.default {
+            buttons.push(("default", Button::new(tl!("Set as default")).id_salt(("default", at)), Chosen::Default(row_tag(row))));
+        }
+        if row.installed
+            && let Some(locale) = &row.pack
+        {
+            buttons.push(("remove", Button::new(tl!("Remove")).enabled(!busy).id_salt(("remove", at)), Chosen::Remove(locale.clone())));
+        }
+        (status_text(row, running), buttons)
+    };
+    if ui.available_width() < 18.0 * env.tokens.size.control.md {
+        for (at, (_, detail, _)) in view.iter().enumerate() {
+            let line = language_name(at);
+            let _ = Stack::new().id_salt(("language", at)).label(line.clone()).show(ui, |ui, _| {
+                let (status, buttons) = controls(at);
+                Text::new(line.clone()).show(ui);
+                Text::new(detail.clone()).shade(Shade::Faint).show(ui);
+                if !status.is_empty() {
+                    Text::new(status).show(ui);
+                }
+                for (_, button, action) in buttons {
+                    if clicked(&button.show(ui)) {
+                        chosen.replace(Some(action));
+                    }
+                }
+                if let Some(Some(e)) = errors.get(at) {
+                    Notice::new(Tone::Bad, e.clone()).id_salt(("row_error", at)).show(ui);
+                }
+            });
+        }
+    } else {
+        let order: Vec<usize> = (0..view.len()).collect();
+        let source = keyed(&order[..], |at: &usize| *at).with_text(|at| Cow::Owned(view[*at].0.clone()));
+        let _ = Table::<usize>::new(tl!("Your languages").to_string(), language_columns()).select(SelectMode::None).natural_height(true).show_items(
+            ui,
+            &source,
+            &mut |key, icx| {
+                let at = *key;
+                let (status, buttons) = controls(at);
+                let mut list_row = ListRow::new(language_name(at))
+                    .cells(icx.cells())
+                    .striped(icx.row.striped)
+                    .cell(ColumnKey::new("names"), view[at].1.clone())
+                    .cell(ColumnKey::new("status"), status);
+                for (column, button, action) in buttons {
+                    let chosen = &chosen;
+                    list_row = list_row.cell_field(ColumnKey::new(column), button, move |out| {
                         if clicked(&out) {
-                            chosen.borrow_mut().install = Some(pack);
+                            chosen.replace(Some(action));
                         }
                     });
                 }
-            }
-            if !row.default {
-                let chosen = &chosen;
-                let tag = row_tag(row);
-                list_row = list_row.cell_field(ColumnKey::new("default"), Button::new(tl!("Set as default")).id_salt(("default", at)), move |out| {
-                    if clicked(&out) {
-                        chosen.borrow_mut().default = Some(tag);
-                    }
-                });
-            }
-            if row.installed
-                && let Some(locale) = &row.pack
-            {
-                let chosen = &chosen;
-                let locale = locale.clone();
-                list_row =
-                    list_row.cell_field(ColumnKey::new("remove"), Button::new(tl!("Remove")).enabled(!busy).id_salt(("remove", at)), move |out| {
-                        if clicked(&out) {
-                            chosen.borrow_mut().removal = Some(locale);
-                        }
-                    });
-            }
-            if let Some(Some(e)) = errors.get(at) {
-                list_row = list_row.below(Notice::new(Tone::Bad, e.clone()).id_salt(("row_error", at)), |_| {});
-            }
-            list_row
-        },
-    );
+                if let Some(Some(e)) = errors.get(at) {
+                    list_row = list_row.below(Notice::new(Tone::Bad, e.clone()).id_salt(("row_error", at)), |_| {});
+                }
+                list_row
+            },
+        );
+    }
     if let Some(e) = error_of(app, "") {
         Notice::new(Tone::Bad, e).id_salt("list_error").show(ui);
     }
@@ -754,20 +765,18 @@ pub(crate) fn your_languages(app: &mut WordApp, ui: &mut Ui) {
         .shade(Shade::Faint)
         .show(ui);
     }
-    let Chosen { install, cancel, removal, default } = chosen.into_inner();
-    if let Some(p) = install {
-        start_install(app, &ctx, &p);
-    }
-    if let Some(locale) = cancel {
-        packs::cancel(&locale);
-    }
-    if let Some(l) = removal {
-        remove(app, &l);
-    }
-    if let Some(tag) = default
-        && let Err(e) = app.run("review.language.preferred", json!({"lang": tag}))
-    {
-        app.status(e);
+    match chosen.into_inner() {
+        Some(Chosen::Install(pack)) => start_install(app, &ctx, pack),
+        Some(Chosen::Cancel(locale)) => {
+            packs::cancel(&locale);
+        }
+        Some(Chosen::Remove(locale)) => remove(app, &locale),
+        Some(Chosen::Default(tag)) => {
+            if let Err(e) = app.run("review.language.preferred", json!({"lang": tag})) {
+                app.status(e);
+            }
+        }
+        None => {}
     }
 }
 
@@ -1753,6 +1762,26 @@ mod tests {
                 "{row}'s reason fits inside the list's visible area (reason, top, bottom): {seen:?}"
             );
         }
+    }
+
+    /// Without the table's cells, the group must still identify which language the button affects.
+    #[test]
+    fn narrow_language_actions_belong_to_the_named_language() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let _g = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = ResetBackend;
+        let (mut app, _, _backend) = options_app("language", true);
+        install_nl(&mut app);
+        let mut h = crate::test_harness::builder()
+            .with_size(egui::vec2(360.0, 750.0))
+            .build_ui_state(|ui, app: &mut WordApp| super::your_languages(app, ui), app);
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::Group, "Dutch").get_by_role_and_label(Role::Button, "Set as default").click();
+        h.run_steps(4);
+        assert_eq!(h.state().session.prefs.default_language.as_deref(), Some("nl-NL"));
+        h.get_by_role_and_label(Role::Group, "Dutch (default)");
     }
 
     /// Set as default sets only the saved default proofing language (`review.language.preferred`); the

@@ -149,6 +149,23 @@ fn a_unit_chosen_before_regions_survives_the_rename() {
     assert_eq!(a.session.units(), Unit::Millimeters);
 }
 
+/// Switching to the last page keeps the visible controls and the accessible selection together.
+#[test]
+fn selecting_an_options_page_updates_its_controls_and_selection() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut h = options_harness(app(), system_reducing_motion(false));
+    h.set_size(egui::vec2(1440.0, 900.0));
+    options_frames(&mut h, 4);
+    h.get_by_role_and_label(Role::Slider, "Speed");
+    h.get_by_role_and_label(Role::ListItem, "Agents").click();
+    options_frames(&mut h, 4);
+    assert_eq!(h.get_by_role_and_label(Role::ListItem, "Agents").accesskit_node().is_selected(), Some(true));
+    assert!(h.query_by_role_and_label(Role::Slider, "Speed").is_none());
+    h.get_by_role_and_label(Role::CheckBox, "Let AI agents use this window");
+}
+
 /// One table over the Bool rows: `set` runs the row's command or writes its setting, and the
 /// effect follows, on and off.
 #[test]
