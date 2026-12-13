@@ -762,7 +762,7 @@ fn is_main_typed(pkg: &Package, name: &str) -> bool {
 fn check_dup_main(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-DUP-MAIN";
-        collections: "access.missing*1,field.bytes*1,field.content_types*3,field.entries*1,type.Vec*2";
+        collections: "access.missing*1,field.bytes*2,field.content_types*3,field.entries*1,type.Vec*2";
         scope: "main-typed OPC parts; inert classification requires a selected ordinary main and complete internal target discovery";
         loss: "selection unavailable or ambiguous; incomplete content-type or relationship discovery";
         fallback: "retain proven cardinality findings when inertness cannot be established";
@@ -778,10 +778,21 @@ fn check_dup_main(pkg: &Package, acc: &mut Acc) {
     for e in pkg.entries.iter().filter(|e| !e.is_dir && !e.name.eq_ignore_ascii_case("[Content_Types].xml")) {
         let name = e.name.as_str();
         let main = is_main_typed(pkg, name);
-        let embedded = alt_chunks.contains(&name.to_ascii_lowercase())
-            && e.bytes.as_deref().is_some_and(package::is_zip_package)
-            && !package::is_xml_part(pkg, name);
-        if embedded {
+        let targeted = alt_chunks.contains(&name.to_ascii_lowercase());
+        let embedded = targeted && e.bytes.as_deref().is_some_and(package::is_zip_package) && !package::is_xml_part(pkg, name);
+        // A targeted part whose bytes were skipped (a size limit, a failed read) cannot be shown to be
+        // a second main document: whether it is an embedded package is unknown, so it is not reported
+        // and the skip already makes the run incomplete. The selected main is never exempted this way.
+        let unloaded = main
+            && targeted
+            && e.bytes.is_none()
+            && e.content_unavailable
+            && !matches!(&pkg.main, Resolution::One(m) if m.eq_ignore_ascii_case(name));
+        if unloaded {
+            acc.note(format!(
+                "CT-DUP-MAIN: {name} is targeted by an altChunk relationship but its content was not loaded, so it cannot be shown to be a second main document"
+            ));
+        } else if embedded {
             if main {
                 acc.note(format!("CT-DUP-MAIN: {name} is a package embedded through an altChunk relationship; its contents were not examined"));
             } else if pkg.content_types.of(name).is_some_and(package::is_xml_content_type) || name.to_ascii_lowercase().ends_with(".rels") {
