@@ -5248,11 +5248,12 @@ fn aux_open<'a>(
     let watched_local = guard.watch.iter().any(|&(_, local)| local == id.local);
     guard.unresolved |= id.unknown.is_some() && watched_local;
     let attrs = attrs_of(e)?;
-    // The identifier of a definition is a join input: one this parse cannot read (an unresolved prefix, or a value
-    // spelled through an entity) is an unknown definition, never an absent one. Only elements matching a watched
-    // `(namespace, local-name)` pair can taint this parser's definition set.
-    let watched_exact = guard.watch.iter().any(|&(ns, local)| local == id.local && id.local_w(ns));
-    guard.unresolved |= watched_exact
+    // The identifier of a `w:` definition is a join input: one this parse cannot read (an unresolved prefix, or a
+    // value spelled through an entity) is an unknown definition, never an absent one. Extension parsers (`w15`,
+    // `w16cid`) check only their own key attributes via `attr_unknown` so unrelated attributes (`w15:done`,
+    // `w16cid:durableId`) never poison their definition sets.
+    let watched_w = id.w() && guard.watch.iter().any(|&(ns, local)| ns == NS_W && local == id.local);
+    guard.unresolved |= watched_w
         && attrs.iter().any(|a| {
             a.key.as_namespace_binding().is_none()
                 && (matches!(res.resolve_attribute(a.key).0, ResolveResult::Unknown(_)) || crate::xml::attr_value_legacy(a).is_none())
@@ -5936,8 +5937,12 @@ pub(crate) struct CommentEx {
     pub entries: Vec<(HexId, Option<HexId>)>,
     /// The per-category budget was exhausted while parsing.
     pub capped: bool,
-    /// A `commentEx` element or attribute had an unresolved namespace or unreadable value.
+    /// A `commentEx` element or its `paraId` attribute had an unresolved namespace or unreadable value,
+    /// so the set of defined `commentEx` `paraId`s is incomplete.
     pub unresolved: bool,
+    /// A `commentEx` element had an unreadable `paraIdParent` attribute (unresolved prefix or
+    /// entity-spelled value), so that entry's parent reference could not be checked.
+    pub parent_unresolved: bool,
 }
 
 /// Parse a commentsExtended part. `None` when it does not parse.
@@ -6000,10 +6005,16 @@ fn push_comment_ex(out: &mut CommentEx, id: &ElemId, attrs: &[Attribute], res: &
         package_loss: "independent";
     }
 
-    if id.local_w(NS_W15)
-        && id.local == "commentEx"
-        && let Some(para) = attr_ns_legacy(attrs, res, NS_W15, b"paraId")
-    {
+    if !id.local_w(NS_W15) || id.local != "commentEx" {
+        return;
+    }
+    if attr_unknown(attrs, res, NS_W15, b"paraId") {
+        out.unresolved = true;
+    }
+    if attr_unknown(attrs, res, NS_W15, b"paraIdParent") {
+        out.parent_unresolved = true;
+    }
+    if let Some(para) = attr_ns_legacy(attrs, res, NS_W15, b"paraId") {
         let para = HexId::parse(para);
         let parent = attr_ns_legacy(attrs, res, NS_W15, b"paraIdParent").map(HexId::parse);
         if out.entries.len() >= cap {
@@ -6043,7 +6054,7 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip) => {}
                 Some(AuxOpen::Process(id, attrs)) => {
-                    push_comment_id(&mut out, &mut capped, &id, &attrs, reader.resolver(), cap);
+                    push_comment_id(&mut out, &mut capped, &mut guard.unresolved, &id, &attrs, reader.resolver(), cap);
                 }
             },
             Ok(Event::Empty(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, true) {
@@ -6051,7 +6062,7 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip) => {}
                 Some(AuxOpen::Process(id, attrs)) => {
-                    push_comment_id(&mut out, &mut capped, &id, &attrs, reader.resolver(), cap);
+                    push_comment_id(&mut out, &mut capped, &mut guard.unresolved, &id, &attrs, reader.resolver(), cap);
                 }
             },
             Ok(Event::End(e)) => {
@@ -6066,7 +6077,15 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
 }
 
 /// Extract and append a `w16cid:commentId/@w16cid:paraId` entry to the list, respecting capacity.
-fn push_comment_id(out: &mut Vec<HexId>, capped: &mut bool, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, cap: usize) {
+fn push_comment_id(
+    out: &mut Vec<HexId>,
+    capped: &mut bool,
+    unresolved: &mut bool,
+    id: &ElemId,
+    attrs: &[Attribute],
+    res: &NamespaceResolver,
+    cap: usize,
+) {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
@@ -6076,10 +6095,13 @@ fn push_comment_id(out: &mut Vec<HexId>, capped: &mut bool, id: &ElemId, attrs: 
         package_loss: "independent";
     }
 
-    if id.local_w(NS_W16CID)
-        && id.local == "commentId"
-        && let Some(v) = attr_ns_legacy(attrs, res, NS_W16CID, b"paraId")
-    {
+    if !id.local_w(NS_W16CID) || id.local != "commentId" {
+        return;
+    }
+    if attr_unknown(attrs, res, NS_W16CID, b"paraId") {
+        *unresolved = true;
+    }
+    if let Some(v) = attr_ns_legacy(attrs, res, NS_W16CID, b"paraId") {
         if out.len() >= cap {
             *capped = true;
         } else {

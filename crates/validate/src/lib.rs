@@ -3631,12 +3631,16 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         acc.note(format!("{name} does not parse; comment-threading links were not checked"));
         return None;
     };
-    if guard.unresolved() {
+    if guard.unresolved() || ext.unresolved {
         acc.note(format!(
             "{name} has a commentEx element whose namespace or identifier is not resolved; commentEx definition absence was not checked"
         ));
         acc.set_incomplete();
         ext.unresolved = true;
+    }
+    if ext.parent_unresolved {
+        acc.note(format!("{name} has a commentEx element whose paraIdParent could not be read; that parent reference was not checked"));
+        acc.set_incomplete();
     }
     if ext.capped {
         acc.note(format!(
@@ -11556,5 +11560,69 @@ mod entity_spelling_8183_tests {
             );
             assert_ne!(schema_ent.verdict, Verdict::Incomplete, "{foreign_ns}: {schema_ent:?}");
         }
+    }
+
+    #[test]
+    fn r2_finding2_unrelated_comment_attrs_do_not_hide_broken_links() {
+        // 1. Entity-spelled w15:done="&x;" on entry 1 must NOT hide entry 2's genuine dangling paraIdParent 00000099.
+        let ext_done_entity = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY x "1">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001" w15:done="&x;"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000099"/></w15:commentsEx>"#
+        );
+        let done_report = doc_check(&commentex_package(&ext_done_entity, None));
+        assert!(
+            done_report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent 00000099")),
+            "entity-spelled w15:done must not erase dangling paraIdParent: {done_report:?}"
+        );
+        assert_ne!(done_report.verdict, Verdict::Incomplete, "w15:done entity must not mark Incomplete: {done_report:?}");
+
+        // 2. Entity-spelled w16cid:durableId="&x;" on commentId 00000001 must NOT hide missing counterpart for 00000002.
+        let literal_ext = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let cids_durable_entity = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w16cid:commentsIds [<!ENTITY x "00000001">]><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId w16cid:paraId="00000001" w16cid:durableId="&x;"/></w16cid:commentsIds>"#
+        );
+        let durable_report = doc_check(&commentex_package(&literal_ext, Some(&cids_durable_entity)));
+        assert!(
+            durable_report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("00000002") && f.message.contains("commentsIds")),
+            "entity-spelled w16cid:durableId must not erase missing commentsIds counterpart: {durable_report:?}"
+        );
+        assert_ne!(durable_report.verdict, Verdict::Incomplete, "durableId entity must not mark Incomplete: {durable_report:?}");
+    }
+
+    #[test]
+    fn r2_finding2_unreadable_para_id_parent_is_scoped_to_parent_check() {
+        // Entry 1 has readable paraId 00000001 and entity-spelled paraIdParent="&p2;".
+        // Entry 2 has readable paraId 00000002 and genuine dangling paraIdParent="00000099".
+        // Entry 1's paraId MUST still join ex_para so entry 2's dangling parent is still reported,
+        // while verdict is Incomplete because entry 1's own parent reference could not be checked.
+        let ext_parent_entity = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY p2 "00000002">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001" w15:paraIdParent="&p2;"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000099"/></w15:commentsEx>"#
+        );
+        let report = doc_check(&commentex_package(&ext_parent_entity, None));
+        assert!(
+            report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent 00000099")),
+            "unreadable paraIdParent on entry 1 must not hide entry 2's dangling paraIdParent: {report:?}"
+        );
+        assert_eq!(report.verdict, Verdict::Incomplete, "unreadable paraIdParent must mark Incomplete: {report:?}");
+
+        // When entry 2's parent is valid (00000001) and entry 1's parent is unreadable, zero findings and Incomplete.
+        let ext_valid_sibling = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY p2 "00000002">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001" w15:paraIdParent="&p2;"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let sibling_report = doc_check(&commentex_package(&ext_valid_sibling, None));
+        assert!(!sibling_report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{sibling_report:?}");
+        assert_eq!(sibling_report.verdict, Verdict::Incomplete, "{sibling_report:?}");
+
+        // Positive control: entity-spelled w16cid:paraId="&p1;" still withholds missing counterpart and marks Incomplete.
+        let literal_ext = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let cids_para_entity = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w16cid:commentsIds [<!ENTITY p1 "00000001">]><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId w16cid:paraId="&p1;" w16cid:durableId="00000001"/><w16cid:commentId w16cid:paraId="00000002" w16cid:durableId="00000002"/></w16cid:commentsIds>"#
+        );
+        let para_ent_report = doc_check(&commentex_package(&literal_ext, Some(&cids_para_entity)));
+        assert!(!para_ent_report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{para_ent_report:?}");
+        assert_eq!(para_ent_report.verdict, Verdict::Incomplete, "{para_ent_report:?}");
     }
 }
