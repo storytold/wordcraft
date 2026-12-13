@@ -1,8 +1,9 @@
 //! Package model: bounded zip loading, content-type resolution, relationship parsing and the
 //! reachability graph shared by the checks.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{Cursor, Read};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 
 use crate::xml::XmlReader;
 use quick_xml::events::{BytesDecl, BytesStart, Event};
@@ -84,21 +85,237 @@ pub(crate) fn display_content_type(key: &str) -> &str {
 /// The custom document-properties part's content type (docProps/custom.xml).
 pub(crate) const CUSTOM_PROPERTIES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.custom-properties+xml";
 
-/// One zip entry, held once for every check.
+/// A seekable regular file strictly bounded to `[0, len)` so concurrent file growth cannot cause
+/// unbounded reads.
+pub(crate) struct BoundedFile {
+    file: std::fs::File,
+    len: u64,
+    pos: u64,
+}
+
+impl BoundedFile {
+    pub(crate) fn new(file: std::fs::File, len: u64) -> Self {
+        Self { file, len, pos: 0 }
+    }
+}
+
+impl Read for BoundedFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.len.saturating_sub(self.pos);
+        if remaining == 0 {
+            return Ok(0);
+        }
+        let max_len = (buf.len() as u64).min(remaining) as usize;
+        let n = self.file.read(&mut buf[..max_len])?;
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl Seek for BoundedFile {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let target: i128 = match style {
+            SeekFrom::Start(n) => i128::from(n),
+            SeekFrom::End(off) => i128::from(self.len) + i128::from(off),
+            SeekFrom::Current(off) => i128::from(self.pos) + i128::from(off),
+        };
+        if target < 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid seek to a negative position"));
+        }
+        let clamped = u64::try_from(target).unwrap_or(self.len).min(self.len);
+        let new_pos = self.file.seek(SeekFrom::Start(clamped))?;
+        self.pos = new_pos.min(self.len);
+        Ok(self.pos)
+    }
+}
+
+/// Input backing a package load: either an in-memory byte slice or a bounded open file on disk.
+pub(crate) enum ArchiveSource<'a> {
+    Bytes(&'a [u8]),
+    File(std::fs::File, u64),
+}
+
+impl<'a> From<&'a [u8]> for ArchiveSource<'a> {
+    fn from(bytes: &'a [u8]) -> Self {
+        Self::Bytes(bytes)
+    }
+}
+
+impl<'a> From<&'a Vec<u8>> for ArchiveSource<'a> {
+    fn from(bytes: &'a Vec<u8>) -> Self {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*1";
+            scope: "borrow an in-memory archive byte buffer as an ArchiveSource";
+            loss: "none";
+            fallback: "none";
+            package_loss: "independent";
+        }
+        Self::Bytes(bytes.as_slice())
+    }
+}
+
+const STREAM_BUF_BYTES: usize = 64 * 1024;
+
+/// Buffered seekable archive reader backing both `zip::ZipArchive` and bounded raw-directory reads.
+enum ArchiveReader<'a> {
+    Bytes(Cursor<&'a [u8]>),
+    File(BufReader<BoundedFile>),
+}
+
+impl<'a> ArchiveReader<'a> {
+    fn from_source(source: ArchiveSource<'a>) -> Self {
+        match source {
+            ArchiveSource::Bytes(bytes) => Self::Bytes(Cursor::new(bytes)),
+            ArchiveSource::File(file, len) => Self::File(BufReader::with_capacity(STREAM_BUF_BYTES, BoundedFile::new(file, len))),
+        }
+    }
+
+    fn total_len(&self) -> u64 {
+        match self {
+            Self::Bytes(cursor) => cursor.get_ref().len() as u64,
+            Self::File(reader) => reader.get_ref().len,
+        }
+    }
+
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Option<()> {
+        let end = offset.checked_add(buf.len() as u64)?;
+        if end > self.total_len() {
+            return None;
+        }
+        match self {
+            Self::Bytes(cursor) => {
+                let start = usize::try_from(offset).ok()?;
+                let end = usize::try_from(end).ok()?;
+                buf.copy_from_slice(cursor.get_ref().get(start..end)?);
+                Some(())
+            }
+            Self::File(reader) => {
+                reader.seek(SeekFrom::Start(offset)).ok()?;
+                reader.read_exact(buf).ok()
+            }
+        }
+    }
+
+    fn read_u32_at(&mut self, offset: u64) -> Option<u32> {
+        let mut buf = [0u8; 4];
+        self.read_exact_at(offset, &mut buf)?;
+        Some(u32::from_le_bytes(buf))
+    }
+
+    fn read_range(&mut self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*1";
+            scope: "bounded raw zip metadata window read from an in-memory slice or bounded file";
+            loss: "I/O error or out-of-bounds offset";
+            fallback: "return None so the directory check fails closed";
+            package_loss: "independent";
+        }
+        let end = offset.checked_add(len as u64)?;
+        if end > self.total_len() {
+            return None;
+        }
+        let mut out = vec![0u8; len];
+        self.read_exact_at(offset, &mut out)?;
+        Some(out)
+    }
+
+    /// Find the rightmost occurrence of the 4-byte central-directory header signature strictly
+    /// before `before`, searching backward in 64 KiB windows so large files are never materialized.
+    fn rfind_cdfh(&mut self, before: u64) -> Option<u64> {
+        const CDFH: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
+        let limit = before.min(self.total_len());
+        if limit < 4 {
+            return None;
+        }
+        match self {
+            Self::Bytes(cursor) => {
+                let end = usize::try_from(limit).ok()?;
+                cursor.get_ref().get(..end)?.windows(4).rposition(|w| w == CDFH).map(|p| p as u64)
+            }
+            Self::File(reader) => {
+                let mut hi = limit;
+                let mut buf = vec![0u8; STREAM_BUF_BYTES + 3];
+                while hi >= 4 {
+                    let lo = hi.saturating_sub(STREAM_BUF_BYTES as u64);
+                    let window_end = (hi.saturating_add(3)).min(limit);
+                    let window_len = usize::try_from(window_end - lo).ok()?;
+                    let slice = buf.get_mut(..window_len)?;
+                    reader.seek(SeekFrom::Start(lo)).ok()?;
+                    reader.read_exact(slice).ok()?;
+                    if let Some(pos) = slice.windows(4).rposition(|w| w == CDFH) {
+                        return Some(lo + pos as u64);
+                    }
+                    if lo == 0 {
+                        break;
+                    }
+                    hi = lo;
+                }
+                None
+            }
+        }
+    }
+
+    fn into_file(self) -> Option<BoundedFile> {
+        match self {
+            Self::Bytes(_) => None,
+            Self::File(reader) => Some(reader.into_inner()),
+        }
+    }
+}
+
+impl Read for ArchiveReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Bytes(cursor) => cursor.read(buf),
+            Self::File(reader) => reader.read(buf),
+        }
+    }
+}
+
+impl Seek for ArchiveReader<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::Bytes(cursor) => cursor.seek(pos),
+            Self::File(reader) => reader.seek(pos),
+        }
+    }
+}
+
+/// One zip entry, held once for every check. Binary entries keep only their 4-byte magic prefix
+/// in memory; full bytes are streamed on demand only for rare mismatched media or unconventional
+/// XML parts.
 pub(crate) struct Entry {
     pub name: String,
-    /// `None` when the part is a directory, too large, or could not be decompressed.
-    pub bytes: Option<Vec<u8>>,
+    /// First up to 4 decompressed bytes (enough for ZIP/tombstone/MEDIA-MAGIC checks).
+    prefix: [u8; 4],
+    prefix_len: u8,
+    /// True when the entry's bytes were successfully decompressed within F1/F2 budgets.
+    pub has_bytes: bool,
+    /// Archive entry index when `has_bytes` is true, for lazy on-demand reads.
+    zip_index: Option<usize>,
+    /// Verified decompressed length in bytes when `has_bytes` is true.
+    decompressed_len: u64,
     pub is_dir: bool,
     /// The strictly-decoded text of an XML or `.rels` part; every consumer reads this, never the
     /// raw bytes.
     pub decoded: Option<String>,
     /// Why decoding failed, when it did.
     pub decode_error: Option<crate::scan::DecodeError>,
+    /// Prolog DOCTYPE form recovered from a malformed-encoding prefix, when present.
+    pub malformed_doctype: Option<crate::scan::DoctypeForm>,
     /// The part is present in the package but its content could not be read (a blank entry, or one
     /// that failed strict decoding). Cross-part checks that would conclude *absence* from this
     /// part's content must skip instead: absence is not established from unavailable content.
     pub content_unavailable: bool,
+}
+
+impl Entry {
+    /// Leading up to 4 bytes of this entry when its content was read within budgets.
+    pub(crate) fn prefix_bytes(&self) -> Option<&[u8]> {
+        self.has_bytes.then(|| &self.prefix[..usize::from(self.prefix_len)])
+    }
 }
 
 /// One validated manifest entry: the normalized content-type string (`type/subtype` lowercased,
@@ -360,28 +577,115 @@ pub(crate) struct Package {
     /// The raw central directory held more records than the entry budget (or was unavailable),
     /// so duplicate entry checking stopped early and later archive records were not checked.
     pub directory_truncated: bool,
+    /// Open bounded file backing on-demand reads of mismatched media parts for `validate_path`.
+    file_source: Option<RefCell<BoundedFile>>,
+}
+
+impl Package {
+    /// Read full decompressed bytes for the requested entry indices on demand (used only for rare
+    /// mismatched media parts in `check_media`, bounded by `max_bytes` per entry).
+    pub(crate) fn read_entries_bytes(&self, indices: &[usize], source_bytes: Option<&[u8]>, max_bytes: u64) -> HashMap<usize, Vec<u8>> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.entries*2,type.HashMap*2,type.Vec*1";
+            scope: "on-demand bounded read of mismatched media entries from the original archive source";
+            loss: "unavailable entry index or archive I/O failure";
+            fallback: "omit unreadable entries from the returned map";
+            package_loss: "independent";
+        }
+        let mut out = HashMap::new();
+        if indices.is_empty() {
+            return out;
+        }
+        if let Some(bytes) = source_bytes {
+            let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+                return out;
+            };
+            collect_zip_entries(&mut zip, &self.entries, indices, max_bytes, &mut out);
+        } else if let Some(file_cell) = &self.file_source {
+            let mut file = file_cell.borrow_mut();
+            let Ok(_) = file.seek(SeekFrom::Start(0)) else {
+                return out;
+            };
+            let Ok(mut zip) = zip::ZipArchive::new(BufReader::with_capacity(STREAM_BUF_BYTES, &mut *file)) else {
+                return out;
+            };
+            collect_zip_entries(&mut zip, &self.entries, indices, max_bytes, &mut out);
+        }
+        out
+    }
+}
+
+fn collect_zip_entries<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    entries: &[Entry],
+    indices: &[usize],
+    max_bytes: u64,
+    out: &mut HashMap<usize, Vec<u8>>,
+) {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashMap*1,type.Vec*2";
+        scope: "read requested verified zip entries bounded by per-part byte limits";
+        loss: "zip read failure or byte limit";
+        fallback: "skip unreadable entry";
+        package_loss: "independent";
+    }
+    for &entry_idx in indices {
+        let Some(entry) = entries.get(entry_idx) else { continue };
+        let Some(zip_idx) = entry.zip_index else { continue };
+        let cap = entry.decompressed_len.min(max_bytes);
+        let Ok(mut f) = zip.by_index(zip_idx) else { continue };
+        let mut buf = Vec::with_capacity(cap.min(1 << 20) as usize);
+        if (&mut f).take(cap.saturating_add(1)).read_to_end(&mut buf).is_ok() && (buf.len() as u64) <= max_bytes {
+            out.insert(entry_idx, buf);
+        }
+    }
 }
 
 /// Is the input a compound file holding an `EncryptedPackage` stream (a password-protected
 /// package)? A storage of that name does not count. Any open error means "not known to be encrypted". `craft_cfb` bounds its allocations.
-fn is_encrypted_package(bytes: &[u8]) -> bool {
+fn is_encrypted_package(reader: &mut ArchiveReader<'_>, max_bytes: usize) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "-";
+        collections: "type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
-    let Ok(cf) = craft_cfb::CompoundFile::open(bytes) else {
+    const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    let mut head = [0u8; 8];
+    if reader.read_exact_at(0, &mut head).is_none() || head != CFB_MAGIC {
         return false;
-    };
-    cf.has_stream("EncryptedPackage")
+    }
+    match reader {
+        ArchiveReader::Bytes(cursor) => {
+            let Ok(cf) = craft_cfb::CompoundFile::open(cursor.get_ref()) else {
+                return false;
+            };
+            cf.has_stream("EncryptedPackage")
+        }
+        ArchiveReader::File(file_reader) => {
+            let len = usize::try_from(file_reader.get_ref().len).unwrap_or(max_bytes).min(max_bytes);
+            if file_reader.seek(SeekFrom::Start(0)).is_err() {
+                return false;
+            }
+            let mut buf = Vec::with_capacity(len.min(1 << 20));
+            if file_reader.take(len as u64).read_to_end(&mut buf).is_err() {
+                return false;
+            }
+            let Ok(cf) = craft_cfb::CompoundFile::open(&buf) else {
+                return false;
+            };
+            cf.has_stream("EncryptedPackage")
+        }
+    }
 }
 
 /// Report an input that is not a readable zip: a password-protected package is only unexamined
 /// (Incomplete), anything else is `PKG-NOT-ZIP`.
-fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
+fn report_not_zip(reader: &mut ArchiveReader<'_>, acc: &mut Acc) {
     observation_contract! {
         rules: "PKG-NOT-ZIP";
         collections: "-";
@@ -390,7 +694,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
-    if is_encrypted_package(bytes) {
+    if is_encrypted_package(reader, acc.limits.input_bytes) {
         acc.note("the file is password-protected (an encrypted package); its contents were not examined".to_string());
         acc.set_incomplete();
         return;
@@ -398,13 +702,201 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
     acc.add(&crate::PKG_NOT_ZIP, None, "the input is not a readable zip archive".to_string());
 }
 
+/// Stream a non-text zip entry into a reused scratch buffer, enforcing `read_cap` while streaming
+/// and capturing only its 4-byte magic prefix. Returns `Ok((decompressed_len, prefix, prefix_len))`
+/// or `Err(partial_bytes_read)` on decompression/CRC failure.
+fn stream_binary_entry<R: Read>(f: &mut R, read_cap: u64, scratch: &mut [u8]) -> Result<(u64, [u8; 4], u8), u64> {
+    let mut prefix = [0u8; 4];
+    let mut prefix_len: usize = 0;
+    let mut read_total: u64 = 0;
+    let mut limited = f.take(read_cap.saturating_add(1));
+    loop {
+        match limited.read(scratch) {
+            Ok(0) => return Ok((read_total, prefix, prefix_len as u8)),
+            Ok(n) => {
+                if prefix_len < 4 {
+                    let take = (4 - prefix_len).min(n);
+                    prefix[prefix_len..prefix_len + take].copy_from_slice(&scratch[..take]);
+                    prefix_len += take;
+                }
+                read_total = read_total.saturating_add(n as u64);
+            }
+            Err(_) => return Err(read_total),
+        }
+    }
+}
+
+/// Snapshot of the reader's central-directory identity metadata needed to cross-check against our
+/// bounded raw central-directory parser after releasing the archive reader.
+struct ReaderSummary {
+    central_directory_start: u64,
+    offset: u64,
+    len: usize,
+    names: Vec<String>,
+}
+
+fn capture_reader_summary<R: Read + Seek>(zip: &zip::ZipArchive<R>, limit: usize) -> ReaderSummary {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "reader central-directory identity snapshot for cross-checking against raw directory records";
+        loss: "archive exceeding entry budget skips full name list";
+        fallback: "truncated prefix still validates start and archive offset";
+        package_loss: "independent";
+    }
+    let len = zip.len();
+    let mut names = Vec::new();
+    if len <= limit {
+        names.reserve(len);
+        for i in 0..len {
+            if let Some(name) = zip.name_for_index(i) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    ReaderSummary { central_directory_start: zip.central_directory_start(), offset: zip.offset(), len, names }
+}
+
+/// Read one opened non-directory zip entry while enforcing `part_bytes` and `total_bytes`.
+/// Text parts (`.xml`/`.rels`) are decoded zero-copy and their raw buffer is dropped; binary
+/// parts stream through `scratch` keeping only their 4-byte magic prefix.
+fn load_opened_entry<R: Read>(
+    f: &mut R,
+    name: String,
+    zip_index: usize,
+    declared_size: u64,
+    total: &mut u64,
+    scratch: &mut [u8],
+    acc: &mut Acc,
+) -> Entry {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+    let limits = acc.limits;
+    if declared_size > limits.part_bytes {
+        acc.note(format!("part {name} is larger than the {}-byte per-part limit and was not checked", limits.part_bytes));
+        acc.set_incomplete();
+        return blank_entry(name, false);
+    }
+    if total.saturating_add(declared_size) > limits.total_bytes {
+        acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
+        acc.set_incomplete();
+        return blank_entry(name, false);
+    }
+    let remaining_total = limits.total_bytes.saturating_sub(*total);
+    let read_cap = limits.part_bytes.min(remaining_total);
+    if is_text_part(&name) {
+        let mut buf = Vec::with_capacity(declared_size.min(read_cap).min(1 << 20) as usize);
+        match f.take(read_cap.saturating_add(1)).read_to_end(&mut buf) {
+            Ok(_) if buf.len() as u64 > limits.part_bytes => {
+                *total = total.saturating_add(buf.len() as u64);
+                acc.note(format!("part {name} decompresses past the {}-byte per-part limit and was not checked", limits.part_bytes));
+                acc.set_incomplete();
+                blank_entry(name, false)
+            }
+            Ok(_) if total.saturating_add(buf.len() as u64) > limits.total_bytes => {
+                *total = total.saturating_add(buf.len() as u64);
+                acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
+                acc.set_incomplete();
+                blank_entry(name, false)
+            }
+            Ok(_) => {
+                let len = buf.len() as u64;
+                *total = total.saturating_add(len);
+                text_entry(name, zip_index, buf)
+            }
+            Err(_) => {
+                *total = total.saturating_add(buf.len() as u64);
+                acc.note(format!("part {name} could not be decompressed and was not checked"));
+                acc.set_incomplete();
+                blank_entry(name, false)
+            }
+        }
+    } else {
+        match stream_binary_entry(f, read_cap, scratch) {
+            Ok((len, _, _)) if len > limits.part_bytes => {
+                *total = total.saturating_add(len);
+                acc.note(format!("part {name} decompresses past the {}-byte per-part limit and was not checked", limits.part_bytes));
+                acc.set_incomplete();
+                blank_entry(name, false)
+            }
+            Ok((len, _, _)) if total.saturating_add(len) > limits.total_bytes => {
+                *total = total.saturating_add(len);
+                acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
+                acc.set_incomplete();
+                blank_entry(name, false)
+            }
+            Ok((len, prefix, prefix_len)) => {
+                *total = total.saturating_add(len);
+                binary_entry(name, zip_index, len, prefix, prefix_len)
+            }
+            Err(partial) => {
+                *total = total.saturating_add(partial);
+                acc.note(format!("part {name} could not be decompressed and was not checked"));
+                acc.set_incomplete();
+                blank_entry(name, false)
+            }
+        }
+    }
+}
+
+/// Decode entries classified as XML by content type or relationship role whose filenames did not
+/// end with `.xml`/`.rels` (H5). Reads only those entries on demand from the archive reader.
+fn decode_unconventional_xml_entries(reader: &mut ArchiveReader<'_>, entries: &mut [Entry], xml_parts: &HashSet<String>, part_bytes: u64) {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1,type.Vec*2";
+        scope: "on-demand decode of non-.xml/.rels parts classified as XML by content type or role";
+        loss: "archive reopen or read error";
+        fallback: "leave content unavailable on read failure";
+        package_loss: "independent";
+    }
+    let pending: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| {
+            (!e.is_dir && e.decoded.is_none() && e.decode_error.is_none() && e.has_bytes && xml_parts.contains(&e.name.to_ascii_lowercase()))
+                .then_some(idx)
+        })
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    if reader.seek(SeekFrom::Start(0)).is_err() {
+        return;
+    }
+    let Ok(mut zip) = zip::ZipArchive::new(reader) else {
+        return;
+    };
+    for idx in pending {
+        let Some(e) = entries.get_mut(idx) else { continue };
+        let Some(zip_idx) = e.zip_index else { continue };
+        let cap = e.decompressed_len.min(part_bytes);
+        let Ok(mut f) = zip.by_index(zip_idx) else {
+            e.content_unavailable = true;
+            continue;
+        };
+        let mut buf = Vec::with_capacity(cap.min(1 << 20) as usize);
+        if (&mut f).take(cap.saturating_add(1)).read_to_end(&mut buf).is_ok() && (buf.len() as u64) <= part_bytes {
+            decode_entry_bytes(e, buf);
+        } else {
+            e.content_unavailable = true;
+        }
+    }
+}
+
 /// Load a zip into the package model. Returns `None` only when the input is not a readable zip
 /// (after a `PKG-NOT-ZIP` finding, or a coverage note for a password-protected package): every
 /// other problem becomes a finding or a coverage note.
-pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
+pub(crate) fn load<'a>(source: impl Into<ArchiveSource<'a>>, acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*5,field.rels*1,parser.parse_content_types*1,type.Vec*2";
+        collections: "field.entries*7,field.incomplete*5,field.rels*1,parser.parse_content_types*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -412,8 +904,9 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
 
     acc.ran("PKG-NOT-ZIP");
-    let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else {
-        report_not_zip(bytes, acc);
+    let mut reader = ArchiveReader::from_source(source.into());
+    let Ok(mut zip) = zip::ZipArchive::new(&mut reader) else {
+        report_not_zip(&mut reader, acc);
         return None;
     };
     let limits = acc.limits;
@@ -428,6 +921,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     // Set when an entry that failed to open could not be named at all. Its identity is unknown, so
     // nothing can be concluded about what is absent from the package while it is set.
     let mut unknown_unreadable = false;
+    let mut scratch = vec![0u8; STREAM_BUF_BYTES];
     for i in 0..limit {
         // The identity is read before opening: `by_index` holds a mutable borrow of the archive for
         // the whole match, so the name must be cloned first. Both come from the same table, keyed by
@@ -464,53 +958,13 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
             entries.push(blank_entry(name, true));
             continue;
         }
-        let size = f.size();
-        if size > limits.part_bytes {
-            acc.note(format!("part {name} is larger than the {}-byte per-part limit and was not checked", limits.part_bytes));
-            acc.set_incomplete();
-            entries.push(blank_entry(name, false));
-            continue;
-        }
-        if total.saturating_add(size) > limits.total_bytes {
-            acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
-            acc.set_incomplete();
-            entries.push(blank_entry(name, false));
-            continue;
-        }
-        let remaining_total = limits.total_bytes.saturating_sub(total);
-        let read_cap = limits.part_bytes.min(remaining_total);
-        let mut buf = Vec::with_capacity(size.min(read_cap).min(1 << 20) as usize);
-        match (&mut f).take(read_cap.saturating_add(1)).read_to_end(&mut buf) {
-            Ok(_) if buf.len() as u64 > limits.part_bytes => {
-                total = total.saturating_add(buf.len() as u64);
-                acc.note(format!("part {name} decompresses past the {}-byte per-part limit and was not checked", limits.part_bytes));
-                acc.set_incomplete();
-                entries.push(blank_entry(name, false));
-            }
-            Ok(_) if total.saturating_add(buf.len() as u64) > limits.total_bytes => {
-                total = total.saturating_add(buf.len() as u64);
-                acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
-                acc.set_incomplete();
-                entries.push(blank_entry(name, false));
-            }
-            Ok(_) => {
-                total = total.saturating_add(buf.len() as u64);
-                entries.push(text_entry(name, buf));
-            }
-            Err(_) => {
-                // Count partially decompressed bytes from corrupt streams against the package
-                // decompression budget so repeated failing entries cannot exceed total_bytes.
-                total = total.saturating_add(buf.len() as u64);
-                // Any part whose content could not be read leaves the run INCOMPLETE: a check that
-                // depended on it could not run. (This subsumes the old main-part special case.)
-                acc.note(format!("part {name} could not be decompressed and was not checked"));
-                acc.set_incomplete();
-                entries.push(blank_entry(name, false));
-            }
-        }
+        let declared_size = f.size();
+        entries.push(load_opened_entry(&mut f, name, i, declared_size, &mut total, &mut scratch, acc));
     }
+    let summary = capture_reader_summary(&zip, limits.entries);
+    drop(zip);
 
-    let (cd, directory_disagreement) = reader_checked_directory(bytes, &zip, acc.limits.entries, acc);
+    let (cd, directory_disagreement) = reader_checked_directory(&mut reader, &summary, acc.limits.entries, acc);
     unknown_unreadable |= directory_disagreement;
     if directory_disagreement {
         // The reader may have retained an arbitrary decoded-name twin. Even a
@@ -522,7 +976,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         return None;
     }
     let directory_truncated = cd.as_ref().is_none_or(|dir| dir.truncated);
-    let (collapsed_names, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
+    let (collapsed_names, unexplained) = check_duplicate_entries(cd.as_ref(), summary.len, acc);
     unknown_unreadable |= unexplained;
     if unknown_unreadable {
         acc.set_unknown_unreadable();
@@ -578,14 +1032,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         && !package_rels_unavailable
         && !package_rels.is_some_and(|rp| rp.incomplete);
     let xml_parts = classified_xml_parts(&entries, &content_types, &rels, discovery_complete);
-    for e in entries.iter_mut().filter(|e| !e.is_dir) {
-        if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
-            continue;
-        }
-        if xml_parts.contains(&e.name.to_ascii_lowercase()) {
-            decode_entry(e);
-        }
-    }
+    decode_unconventional_xml_entries(&mut reader, &mut entries, &xml_parts, limits.part_bytes);
 
     acc.ran("PKG-NO-MAIN");
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
@@ -646,6 +1093,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         entries_truncated,
         identity_incomplete: unknown_unreadable,
         directory_truncated,
+        file_source: reader.into_file().map(RefCell::new),
     })
 }
 
@@ -756,12 +1204,50 @@ pub(crate) fn glossary_part(
 /// A directory entry, or one whose bytes were skipped. A skipped file entry's content is
 /// unavailable (a directory has no content to be unavailable).
 fn blank_entry(name: String, is_dir: bool) -> Entry {
-    Entry { name, bytes: None, is_dir, decoded: None, decode_error: None, content_unavailable: !is_dir }
+    Entry {
+        name,
+        prefix: [0; 4],
+        prefix_len: 0,
+        has_bytes: false,
+        zip_index: None,
+        decompressed_len: 0,
+        is_dir,
+        decoded: None,
+        decode_error: None,
+        malformed_doctype: None,
+        content_unavailable: !is_dir,
+    }
 }
 
-/// A file entry whose bytes are held: text parts are decoded once, strictly. A decode failure means
-/// the content is present but unreadable, so its text is unavailable to any consumer.
-fn text_entry(name: String, bytes: Vec<u8>) -> Entry {
+/// Extract the leading up to 4 bytes of a slice into a fixed inline prefix.
+fn capture_prefix(bytes: &[u8]) -> ([u8; 4], u8) {
+    let mut prefix = [0u8; 4];
+    let n = bytes.len().min(4);
+    prefix[..n].copy_from_slice(&bytes[..n]);
+    (prefix, n as u8)
+}
+
+/// A binary (non-`.xml`/non-`.rels`) file entry whose bytes were streamed through the scratch
+/// buffer and verified within budgets; only its 4-byte magic prefix is retained in memory.
+fn binary_entry(name: String, zip_index: usize, decompressed_len: u64, prefix: [u8; 4], prefix_len: u8) -> Entry {
+    Entry {
+        name,
+        prefix,
+        prefix_len,
+        has_bytes: true,
+        zip_index: Some(zip_index),
+        decompressed_len,
+        is_dir: false,
+        decoded: None,
+        decode_error: None,
+        malformed_doctype: None,
+        content_unavailable: false,
+    }
+}
+
+/// A text (`.xml` or `.rels`) file entry: decoded once, strictly, reusing the `Vec<u8>` buffer
+/// directly for UTF-8 so raw bytes are never held alongside decoded text.
+fn text_entry(name: String, zip_index: usize, bytes: Vec<u8>) -> Entry {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
@@ -771,37 +1257,47 @@ fn text_entry(name: String, bytes: Vec<u8>) -> Entry {
         package_loss: "independent";
     }
 
-    let (decoded, decode_error) = if is_text_part(&name) {
-        match crate::scan::decode_strict(&bytes) {
-            Ok(t) => (Some(t), None),
-            Err(e) => (None, Some(e)),
-        }
-    } else {
-        (None, None)
+    let decompressed_len = bytes.len() as u64;
+    let (prefix, prefix_len) = capture_prefix(&bytes);
+    let (decoded, decode_error, malformed_doctype) = match crate::scan::decode_strict_owned(bytes) {
+        Ok(t) => (Some(t), None, None),
+        Err((e, doctype)) => (None, Some(e), doctype),
     };
     let content_unavailable = decode_error.is_some();
-    Entry { name, bytes: Some(bytes), is_dir: false, decoded, decode_error, content_unavailable }
+    Entry {
+        name,
+        prefix,
+        prefix_len,
+        has_bytes: true,
+        zip_index: Some(zip_index),
+        decompressed_len,
+        is_dir: false,
+        decoded,
+        decode_error,
+        malformed_doctype,
+        content_unavailable,
+    }
 }
 
 /// Decode a part identified as XML by its effective content type, whichever its file name (H5).
-fn decode_entry(e: &mut Entry) {
+fn decode_entry_bytes(e: &mut Entry, bytes: Vec<u8>) {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1";
+        collections: "type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    let Some(bytes) = e.bytes.as_deref() else { return };
-    let (decoded, decode_error) = match crate::scan::decode_strict(bytes) {
-        Ok(t) => (Some(t), None),
-        Err(err) => (None, Some(err)),
+    let (decoded, decode_error, malformed_doctype) = match crate::scan::decode_strict_owned(bytes) {
+        Ok(t) => (Some(t), None, None),
+        Err((err, doctype)) => (None, Some(err), doctype),
     };
     e.content_unavailable = decode_error.is_some();
     e.decoded = decoded;
     e.decode_error = decode_error;
+    e.malformed_doctype = malformed_doctype;
 }
 
 /// Whether a part is XML text (a part the XML pass decodes and parses).
@@ -842,7 +1338,7 @@ fn is_xml_relationship_kind(kind: &str) -> bool {
 fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], discovery_complete: bool) -> HashSet<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1,field.incomplete*1,field.rels*1,type.HashSet*9";
+        collections: "field.incomplete*1,field.rels*1,type.HashSet*9";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -893,7 +1389,7 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
             && exclusion_sound
             && !office_document_targets.contains(&l)
             && !role_targets.contains(&l)
-            && e.bytes.as_deref().is_some_and(is_zip_package)
+            && e.prefix_bytes().is_some_and(is_zip_package)
         {
             continue;
         }
@@ -1162,13 +1658,13 @@ fn u64_at(b: &[u8], i: usize) -> Option<u64> {
 
 /// The parsed zip central directory: the raw records examined within the entry budget, and
 /// whether the budget stopped the parse before the last raw record.
-struct CentralDirectory<'a> {
+struct CentralDirectory {
     /// Absolute byte offset actually used by the bounded parser (archive offset zero).
     start: u64,
     /// The selected footer's disk and count fields are consistent.
     consistent: bool,
     /// The raw entry names examined, in stored order, including duplicate names.
-    names: Vec<&'a [u8]>,
+    names: Vec<Vec<u8>>,
     /// Reader-equivalent decoded names, in the same bounded directory order.
     decoded_names: Vec<String>,
     /// The total raw record count the directory declares.
@@ -1179,28 +1675,24 @@ struct CentralDirectory<'a> {
 }
 
 /// Reject disputed directory identities before deriving duplicates or absence from them.
-fn reader_checked_directory<'a>(
-    bytes: &'a [u8],
-    zip: &zip::ZipArchive<Cursor<&[u8]>>,
+fn reader_checked_directory(
+    reader: &mut ArchiveReader<'_>,
+    summary: &ReaderSummary,
     limit: usize,
     acc: &mut Acc,
-) -> (Option<CentralDirectory<'a>>, bool) {
-    let selection = find_eocd(bytes);
-    let cd = selection.as_ref().and_then(|selected| central_directory(bytes, limit, selected));
-    let reader_matches = cd.as_ref().is_some_and(|dir| dir.consistent && directory_matches_reader(dir, zip));
+) -> (Option<CentralDirectory>, bool) {
+    let selection = find_eocd(reader);
+    let cd = selection.as_ref().and_then(|selected| central_directory(reader, limit, selected));
+    let reader_matches = cd.as_ref().is_some_and(|dir| dir.consistent && directory_matches_reader(dir, summary));
     let disputed = selection.as_ref().is_some_and(|selected| {
         selected.disputed
             && !(selected.exact_end
                 && reader_matches
-                && cd.as_ref().is_some_and(|dir| !dir.truncated && competing_footers_unreachable(bytes, selected, dir)))
+                && cd.as_ref().is_some_and(|dir| !dir.truncated && competing_footers_unreachable(reader, selected, dir)))
     });
     let structural_disagreement = disputed
         || selection.as_ref().is_some_and(|selected| {
-            cd.is_none()
-                && selected
-                    .directory
-                    .as_ref()
-                    .is_some_and(|directory| usize::try_from(directory.start).ok().and_then(|start| u32_at(bytes, start)) == Some(0x0201_4B50))
+            cd.is_none() && selected.directory.as_ref().is_some_and(|directory| reader.read_u32_at(directory.start) == Some(0x0201_4B50))
         });
     if structural_disagreement || cd.as_ref().is_some_and(|_| !reader_matches) {
         // A different directory or an inconsistent count can invent duplicates even when
@@ -1219,10 +1711,10 @@ fn reader_checked_directory<'a>(
 
 /// Compare the reader's exact decoded-name keys, before the package's slash trim.
 /// The reader retains one record per decoded name; collapse that same multiplicity here.
-fn directory_matches_reader(dir: &CentralDirectory, zip: &zip::ZipArchive<Cursor<&[u8]>>) -> bool {
+fn directory_matches_reader(dir: &CentralDirectory, summary: &ReaderSummary) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.decoded_names*1,type.HashSet*1";
+        collections: "field.decoded_names*1,field.names*2,type.HashSet*1";
         scope: "bounded directory identities compared with the reader's decoded-name table";
         loss: "directory selection or decoded-name disagreement";
         fallback: "unknown entry identity; no duplicate finding from the disputed directory; global absence suppression";
@@ -1233,7 +1725,7 @@ fn directory_matches_reader(dir: &CentralDirectory, zip: &zip::ZipArchive<Cursor
     // offset before exposing central_directory_start(). This parser uses footer offsets
     // as absolute and assumes archive offset zero; do not add the reader offset twice.
     // Check selection even for capped prefixes, whose names cannot prove suffix equality.
-    if dir.start != zip.central_directory_start() || zip.offset() != 0 {
+    if dir.start != summary.central_directory_start || summary.offset != 0 {
         return false;
     }
     // A capped prefix cannot establish equality with the unexamined suffix. Its existing
@@ -1242,10 +1734,10 @@ fn directory_matches_reader(dir: &CentralDirectory, zip: &zip::ZipArchive<Cursor
         return true;
     }
     let mut names: HashSet<&str> = dir.decoded_names.iter().map(String::as_str).collect();
-    if names.len() != zip.len() {
+    if names.len() != summary.len || summary.names.len() != summary.len {
         return false;
     }
-    (0..zip.len()).all(|i| zip.name_for_index(i).is_some_and(|name| names.remove(name))) && names.is_empty()
+    summary.names.iter().all(|name| names.remove(name.as_str())) && names.is_empty()
 }
 
 /// The raw entry name bytes in the zip central directory, in stored order, including duplicates,
@@ -1257,10 +1749,10 @@ fn directory_matches_reader(dir: &CentralDirectory, zip: &zip::ZipArchive<Cursor
 /// decodes non-flagged names as CP437 (never lossy UTF-8), flagged names as lossy UTF-8,
 /// and applies Unicode Path overrides exactly as the reader does. Records past the entry budget
 /// remain unexamined and report INCOMPLETE rather than claiming coverage.
-fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection) -> Option<CentralDirectory<'a>> {
+fn central_directory(reader: &mut ArchiveReader<'_>, limit: usize, selected: &EocdSelection) -> Option<CentralDirectory> {
     observation_contract! {
         rules: "-";
-        collections: "type.Vec*2";
+        collections: "type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; reader-rejected central record; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1270,7 +1762,7 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
     let directory = selected.directory.as_ref()?;
     let count = directory.count;
     let cd_off = directory.start;
-    if count > 1_000_000 {
+    if count > 1_000_000 || cd_off > reader.total_len() {
         return None;
     }
     let limit = u64::try_from(limit).unwrap_or(u64::MAX);
@@ -1278,23 +1770,27 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
     let examined = count.min(limit);
     let mut names = Vec::with_capacity(examined.min(1 << 16) as usize);
     let mut decoded_names = Vec::with_capacity(examined.min(1 << 16) as usize);
-    let mut i = usize::try_from(cd_off).ok()?;
+    reader.seek(SeekFrom::Start(cd_off)).ok()?;
+    let mut header = [0u8; 46];
+    let mut var_buf = Vec::new();
     for _ in 0..examined {
-        if u32_at(bytes, i)? != 0x0201_4B50 {
+        reader.read_exact(&mut header).ok()?;
+        if u32_at(&header, 0)? != 0x0201_4B50 {
             return None;
         }
-        let name_len = usize::from(u16_at(bytes, i + 28)?);
-        let extra_len = usize::from(u16_at(bytes, i + 30)?);
-        let comment_len = usize::from(u16_at(bytes, i + 32)?);
-        let name = bytes.get(i + 46..i + 46 + name_len)?;
-        let extra = bytes.get(i + 46 + name_len..i + 46 + name_len + extra_len)?;
-        let comment = bytes.get(i + 46 + name_len + extra_len..i + 46 + name_len + extra_len + comment_len)?;
-        reader_accepts_central_record(bytes.get(i..i + 46)?, extra, comment, cd_off)?;
+        let name_len = usize::from(u16_at(&header, 28)?);
+        let extra_len = usize::from(u16_at(&header, 30)?);
+        let comment_len = usize::from(u16_at(&header, 32)?);
+        let var_len = name_len.checked_add(extra_len)?.checked_add(comment_len)?;
+        var_buf.resize(var_len, 0);
+        reader.read_exact(&mut var_buf).ok()?;
+        let name = var_buf.get(..name_len)?;
+        let extra = var_buf.get(name_len..name_len + extra_len)?;
+        let comment = var_buf.get(name_len + extra_len..var_len)?;
+        reader_accepts_central_record(&header, extra, comment, cd_off)?;
         // Validate the name metadata against the reader before trusting this directory record.
-        decoded_names.push(decode_zip_name(name, u16_at(bytes, i + 8)? & 0x800 != 0, extra)?);
-        names.push(name);
-        i = i.checked_add(46 + name_len + extra_len + comment_len)?;
-        bytes.get(..i)?;
+        decoded_names.push(decode_zip_name(name, u16_at(&header, 8)? & 0x800 != 0, extra)?);
+        names.push(name.to_vec());
     }
     // Only the declared count selects records: directory size and bytes before the
     // footer do not bound the reader's walk. A capped prefix keeps its duplicate policy.
@@ -1318,9 +1814,9 @@ impl DirectoryView {
 struct EocdCandidate {
     /// Start of the footer span (the adjacent ZIP64 EOCD record when present, else the ZIP64
     /// locator 20 bytes before the EOCD when attached, else the EOCD itself).
-    span_start: usize,
+    span_start: u64,
     /// Exclusive end of the EOCD comment (`eocd + 22 + comment_len`).
-    comment_end: usize,
+    comment_end: u64,
     directory: Option<DirectoryView>,
 }
 
@@ -1331,77 +1827,121 @@ struct EocdSelection {
     disputed: bool,
 }
 
+/// Read `buf.len()` bytes at absolute `offset`, serving from `tail` when covered to avoid I/O.
+fn read_tail_or_reader(tail: &[u8], tail_start: u64, offset: u64, buf: &mut [u8], reader: &mut ArchiveReader<'_>) -> Option<()> {
+    if offset >= tail_start {
+        let rel = usize::try_from(offset - tail_start).ok()?;
+        if let Some(end) = rel.checked_add(buf.len())
+            && let Some(slice) = tail.get(rel..end)
+        {
+            buf.copy_from_slice(slice);
+            return Some(());
+        }
+    }
+    reader.read_exact_at(offset, buf)
+}
+
+/// Find the rightmost CDFH signature strictly before `before`, checking `tail` before touching disk.
+fn rfind_cdfh_window(tail: &[u8], tail_start: u64, before: u64, reader: &mut ArchiveReader<'_>) -> Option<u64> {
+    const CDFH: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
+    if before > tail_start {
+        let rel_end = usize::try_from(before - tail_start).unwrap_or(tail.len()).min(tail.len());
+        if let Some(pos) = tail.get(..rel_end).and_then(|s| s.windows(4).rposition(|w| w == CDFH)) {
+            return Some(tail_start + pos as u64);
+        }
+    }
+    if tail_start == 0 {
+        return None;
+    }
+    reader.rfind_cdfh(before.min(tail_start.saturating_add(3)))
+}
+
 /// Outer-file offset of an adjacent ZIP64 EOCD record referenced by `locator`.
-fn zip64_adjacent_record_start(bytes: &[u8], locator: usize) -> Option<usize> {
-    if u32_at(bytes, locator)? != 0x0706_4B50 {
+fn zip64_adjacent_record_start(tail: &[u8], tail_start: u64, locator: u64, reader: &mut ArchiveReader<'_>) -> Option<u64> {
+    let mut loc_buf = [0u8; 20];
+    read_tail_or_reader(tail, tail_start, locator, &mut loc_buf, reader)?;
+    if u32_at(&loc_buf, 0)? != 0x0706_4B50 {
         return None;
     }
-    let off = usize::try_from(u64_at(bytes, locator + 8)?).ok()?;
-    let expected = u64::try_from(locator.checked_sub(off)?).ok()?;
-    if u32_at(bytes, off)? != 0x0606_4B50 {
+    let off = u64_at(&loc_buf, 8)?;
+    let expected = locator.checked_sub(off)?;
+    let mut rec_head = [0u8; 12];
+    read_tail_or_reader(tail, tail_start, off, &mut rec_head, reader)?;
+    if u32_at(&rec_head, 0)? != 0x0606_4B50 {
         return None;
     }
-    let size = u64_at(bytes, off + 4)?;
+    let size = u64_at(&rec_head, 4)?;
     // The locator is only a hint to the reader. A non-adjacent record can steer this
     // parser to a decoy; reject it rather than following the reader's forward scan.
     (size >= 44 && size.checked_add(12)? == expected).then_some(off)
 }
 
 /// The locator-targeted ZIP64 record only; never follow the reader's forward scan.
-fn zip64_directory(bytes: &[u8], locator: usize, off: usize) -> Option<DirectoryView> {
-    let count = u64_at(bytes, off + 32)?;
-    let cd_off = u64_at(bytes, off + 48)?;
-    if u32_at(bytes, locator + 16)? > 1
-        || u32_at(bytes, off + 20)? != u32_at(bytes, locator + 4)?
-        || u32_at(bytes, off + 16)? != u32_at(bytes, off + 20)?
-        || u64_at(bytes, off + 24)? > count
-        || u16_at(bytes, off + 14)? > u16_at(bytes, off + 12)?
-        || u64::try_from(off).ok()? < count.saturating_mul(46).saturating_add(cd_off)
+fn zip64_directory(tail: &[u8], tail_start: u64, locator: u64, off: u64, reader: &mut ArchiveReader<'_>) -> Option<DirectoryView> {
+    let mut loc_buf = [0u8; 20];
+    let mut rec_buf = [0u8; 56];
+    read_tail_or_reader(tail, tail_start, locator, &mut loc_buf, reader)?;
+    read_tail_or_reader(tail, tail_start, off, &mut rec_buf, reader)?;
+    let count = u64_at(&rec_buf, 32)?;
+    let cd_off = u64_at(&rec_buf, 48)?;
+    if u32_at(&loc_buf, 16)? > 1
+        || u32_at(&rec_buf, 20)? != u32_at(&loc_buf, 4)?
+        || u32_at(&rec_buf, 16)? != u32_at(&rec_buf, 20)?
+        || u64_at(&rec_buf, 24)? > count
+        || u16_at(&rec_buf, 14)? > u16_at(&rec_buf, 12)?
+        || off < count.saturating_mul(46).saturating_add(cd_off)
     {
         return None;
     }
     Some(DirectoryView { start: cd_off, count, zip64: true, footer_consistent: true })
 }
 
-/// Inspect a single EOCD signature at `i`, advancing `last_header` backward as needed.
-/// Returns `None` when `i` is not a finder-acceptable candidate.
-fn eocd_candidate_at(bytes: &[u8], i: usize, last_header: &mut Option<usize>) -> Option<EocdCandidate> {
-    const CDFH: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
-    let comment_end = i.checked_add(22)?.checked_add(usize::from(u16_at(bytes, i + 20)?))?;
-    if comment_end > bytes.len() {
+/// Inspect a single EOCD signature at `rel_i` inside `tail` (anchored at `tail_start`), advancing
+/// `last_header` backward as needed. Returns `None` when not a finder-acceptable candidate.
+fn eocd_candidate_at(
+    tail: &[u8],
+    tail_start: u64,
+    file_len: u64,
+    rel_i: usize,
+    last_header: &mut Option<u64>,
+    reader: &mut ArchiveReader<'_>,
+) -> Option<EocdCandidate> {
+    let abs_i = tail_start.checked_add(rel_i as u64)?;
+    let comment_end = abs_i.checked_add(22)?.checked_add(u64::from(u16_at(tail, rel_i + 20)?))?;
+    if comment_end > file_len {
         return None;
     }
-    if last_header.is_some_and(|header| header.checked_add(4).is_none_or(|after| after > i)) {
-        *last_header = bytes.get(..i)?.windows(4).rposition(|w| w == CDFH);
+    if last_header.is_some_and(|header| header.checked_add(4).is_none_or(|after| after > abs_i)) {
+        *last_header = rfind_cdfh_window(tail, tail_start, abs_i, reader);
     }
-    let total = u64::from(u16_at(bytes, i + 10)?);
-    let offset = u64::from(u32_at(bytes, i + 16)?);
-    let locator =
-        (total == 0xFFFF || offset == 0xFFFF_FFFF).then(|| i.checked_sub(20)).flatten().filter(|&loc| u32_at(bytes, loc) == Some(0x0706_4B50));
+    let total = u64::from(u16_at(tail, rel_i + 10)?);
+    let offset = u64::from(u32_at(tail, rel_i + 16)?);
+    let locator = (total == 0xFFFF || offset == 0xFFFF_FFFF).then(|| abs_i.checked_sub(20)).flatten().filter(|&loc| {
+        let mut sig = [0u8; 4];
+        read_tail_or_reader(tail, tail_start, loc, &mut sig, reader).is_some() && u32::from_le_bytes(sig) == 0x0706_4B50
+    });
     let (directory, span_start) = if let Some(loc) = locator {
         // An unsupported locator target is not permission to choose an earlier
         // footer: the reader may accept it by scanning. Keep identity unknown.
-        match zip64_adjacent_record_start(bytes, loc) {
-            Some(record_off) => (zip64_directory(bytes, loc, record_off), record_off),
+        match zip64_adjacent_record_start(tail, tail_start, loc, reader) {
+            Some(record_off) => (zip64_directory(tail, tail_start, loc, record_off, reader), record_off),
             None => (None, loc),
         }
     } else {
-        if total != 0
-            && (offset >= u64::try_from(i).ok()? || !last_header.is_some_and(|header| u64::try_from(header).is_ok_and(|header| header >= offset)))
-        {
+        if total != 0 && (offset >= abs_i || !last_header.is_some_and(|header| header >= offset)) {
             return None;
         }
         // read.rs uses files-on-this-disk for ZIP32, not the total field.
-        let count = u64::from(u16_at(bytes, i + 8)?);
+        let count = u64::from(u16_at(tail, rel_i + 8)?);
         let dir = DirectoryView {
             start: offset,
             count,
             zip64: false,
             // Disk mismatch is rejected only after spec.rs selects this footer.
             // Reject its identities rather than silently selecting an earlier one.
-            footer_consistent: count == total && u16_at(bytes, i + 4)? == u16_at(bytes, i + 6)?,
+            footer_consistent: count == total && u16_at(tail, rel_i + 4)? == u16_at(tail, rel_i + 6)?,
         };
-        (Some(dir), i)
+        (Some(dir), abs_i)
     };
     Some(EocdCandidate { span_start, comment_end, directory })
 }
@@ -1435,47 +1975,49 @@ fn local_compressed_size(local_header: &[u8], local_extra: &[u8]) -> Option<u64>
 /// data-descriptor flag is set), while permitting legitimate local vs central extra-field
 /// differences. Bounded strictly before the central directory.
 fn entry_payload_span(
-    bytes: &[u8],
+    reader: &mut ArchiveReader<'_>,
     local_offset: u64,
     compressed_size: u64,
     central_header: &[u8],
     central_name: &[u8],
     directory_start: u64,
-) -> Option<(usize, usize)> {
-    let local = usize::try_from(local_offset).ok()?;
-    let local_header = bytes.get(local..local.checked_add(30)?)?;
-    if u32_at(local_header, 0)? != 0x0403_4B50 {
+) -> Option<(u64, u64)> {
+    let mut local_header = [0u8; 30];
+    reader.read_exact_at(local_offset, &mut local_header)?;
+    if u32_at(&local_header, 0)? != 0x0403_4B50 {
         return None;
     }
-    let name_len = usize::from(u16_at(local_header, 26)?);
-    let extra_len = usize::from(u16_at(local_header, 28)?);
-    let name_start = local.checked_add(30)?;
-    let name_end = name_start.checked_add(name_len)?;
-    if bytes.get(name_start..name_end)? != central_name {
+    let name_len = usize::from(u16_at(&local_header, 26)?);
+    let extra_len = usize::from(u16_at(&local_header, 28)?);
+    if name_len != central_name.len() {
         return None;
     }
-    let data_start = name_end.checked_add(extra_len)?;
-    let local_extra = bytes.get(name_end..data_start)?;
-    if u16_at(local_header, 8)? != u16_at(central_header, 10)? {
+    let var_len = name_len.checked_add(extra_len)?;
+    let name_start = local_offset.checked_add(30)?;
+    let var_buf = reader.read_range(name_start, var_len)?;
+    if var_buf.get(..name_len)? != central_name {
         return None;
     }
-    let local_dd = u16_at(local_header, 6)? & 0x0008 != 0;
+    let local_extra = var_buf.get(name_len..var_len)?;
+    if u16_at(&local_header, 8)? != u16_at(central_header, 10)? {
+        return None;
+    }
+    let local_dd = u16_at(&local_header, 6)? & 0x0008 != 0;
     let central_dd = u16_at(central_header, 8)? & 0x0008 != 0;
     if local_dd != central_dd {
         return None;
     }
     if local_dd {
-        let zeroed_local = u32_at(local_header, 18)? == 0 && u32_at(local_header, 22)? == 0;
-        if !zeroed_local && local_compressed_size(local_header, local_extra)? != compressed_size {
+        let zeroed_local = u32_at(&local_header, 18)? == 0 && u32_at(&local_header, 22)? == 0;
+        if !zeroed_local && local_compressed_size(&local_header, local_extra)? != compressed_size {
             return None;
         }
-    } else if local_compressed_size(local_header, local_extra)? != compressed_size {
+    } else if local_compressed_size(&local_header, local_extra)? != compressed_size {
         return None;
     }
-    let compressed = usize::try_from(compressed_size).ok()?;
-    let data_end = data_start.checked_add(compressed)?;
-    let cd_start = usize::try_from(directory_start).ok()?;
-    (data_end <= cd_start && data_end <= bytes.len()).then_some((data_start, data_end))
+    let data_start = name_start.checked_add(var_len as u64)?;
+    let data_end = data_start.checked_add(compressed_size)?;
+    (data_end <= directory_start && data_end <= reader.total_len()).then_some((data_start, data_end))
 }
 
 /// Verified payload interval of the final record in a complete central directory, provided it is
@@ -1483,33 +2025,47 @@ fn entry_payload_span(
 /// ending at or before this entry's local header (so no other entry extends past its payload end
 /// or overlaps it). Only that central-and-physically-last record may shield a competing earlier
 /// footer.
-fn final_entry_payload_span(bytes: &[u8], dir: &CentralDirectory) -> Option<(usize, usize)> {
+fn final_entry_payload_span(reader: &mut ArchiveReader<'_>, dir: &CentralDirectory) -> Option<(u64, u64)> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "verify physical layout of central-directory entries on the rare disputed-footer path";
+        loss: "I/O error or overlapping/malformed local headers";
+        fallback: "return None so disputed footers remain rejected";
+        package_loss: "independent";
+    }
     if dir.total == 0 {
         return None;
     }
-    let mut i = usize::try_from(dir.start).ok()?;
-    let mut max_other_end = 0usize;
+    let mut pos = dir.start;
+    let mut max_other_end = 0u64;
+    let mut header = [0u8; 46];
+    let mut var_buf = Vec::new();
     for idx in 0..dir.total {
-        if u32_at(bytes, i)? != 0x0201_4B50 {
+        reader.read_exact_at(pos, &mut header)?;
+        if u32_at(&header, 0)? != 0x0201_4B50 {
             return None;
         }
-        let name_len = usize::from(u16_at(bytes, i + 28)?);
-        let extra_len = usize::from(u16_at(bytes, i + 30)?);
-        let comment_len = usize::from(u16_at(bytes, i + 32)?);
-        let header = bytes.get(i..i + 46)?;
-        let name = bytes.get(i + 46..i + 46 + name_len)?;
-        let extra = bytes.get(i + 46 + name_len..i + 46 + name_len + extra_len)?;
-        let comment = bytes.get(i + 46 + name_len + extra_len..i + 46 + name_len + extra_len + comment_len)?;
-        let next = i.checked_add(46 + name_len + extra_len + comment_len)?;
-        bytes.get(..next)?;
-        let (local, compressed) = reader_accepts_central_record(header, extra, comment, dir.start)?;
-        let (data_start, data_end) = entry_payload_span(bytes, local, compressed, header, name, dir.start)?;
+        let name_len = usize::from(u16_at(&header, 28)?);
+        let extra_len = usize::from(u16_at(&header, 30)?);
+        let comment_len = usize::from(u16_at(&header, 32)?);
+        let var_len = name_len.checked_add(extra_len)?.checked_add(comment_len)?;
+        var_buf.resize(var_len, 0);
+        reader.read_exact_at(pos.checked_add(46)?, &mut var_buf)?;
+        let name = var_buf.get(..name_len)?;
+        let extra = var_buf.get(name_len..name_len + extra_len)?;
+        let comment = var_buf.get(name_len + extra_len..var_len)?;
+        let next = pos.checked_add(46 + var_len as u64)?;
+        if next > reader.total_len() {
+            return None;
+        }
+        let (local, compressed) = reader_accepts_central_record(&header, extra, comment, dir.start)?;
+        let (data_start, data_end) = entry_payload_span(reader, local, compressed, &header, name, dir.start)?;
         if idx + 1 == dir.total {
-            let local_start = usize::try_from(local).ok()?;
-            return (max_other_end <= local_start).then_some((data_start, data_end));
+            return (max_other_end <= local).then_some((data_start, data_end));
         }
         max_other_end = max_other_end.max(data_end);
-        i = next;
+        pos = next;
     }
     None
 }
@@ -1519,26 +2075,33 @@ fn final_entry_payload_span(bytes: &[u8], dir: &CentralDirectory) -> Option<(usi
 /// every disagreeing earlier candidate ends before EOF and lies entirely within the verified
 /// local-header payload of the central-and-physically-last entry (e.g. a trailing stored nested
 /// ZIP).
-fn competing_footers_unreachable(bytes: &[u8], selected: &EocdSelection, dir: &CentralDirectory) -> bool {
+fn competing_footers_unreachable(reader: &mut ArchiveReader<'_>, selected: &EocdSelection, dir: &CentralDirectory) -> bool {
     const SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
-    const CDFH: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
     let Some(first_tuple) = selected.directory.as_ref().map(DirectoryView::tuple) else {
         return false;
     };
-    let Some((payload_start, payload_end)) = final_entry_payload_span(bytes, dir) else {
+    let Some((payload_start, payload_end)) = final_entry_payload_span(reader, dir) else {
         return false;
     };
-    let start = bytes.len().saturating_sub(22 + 0xFFFF);
-    let Some(end) = bytes.len().checked_sub(22) else {
+    let file_len = reader.total_len();
+    let start = file_len.saturating_sub(22 + 0xFFFF);
+    let Some(end) = file_len.checked_sub(22) else {
         return false;
     };
-    let mut last_header = bytes.get(..end).and_then(|prefix| prefix.windows(4).rposition(|w| w == CDFH));
+    let Ok(tail_len) = usize::try_from(file_len - start) else {
+        return false;
+    };
+    let Some(tail) = reader.read_range(start, tail_len) else {
+        return false;
+    };
+    let mut last_header = rfind_cdfh_window(&tail, start, end, reader);
     let mut seen_first = false;
-    for i in (start..=end).rev() {
-        if bytes.get(i..i + 4) != Some(&SIG) {
+    let rel_end = tail.len().saturating_sub(22);
+    for rel_i in (0..=rel_end).rev() {
+        if tail.get(rel_i..rel_i + 4) != Some(&SIG) {
             continue;
         }
-        let Some(candidate) = eocd_candidate_at(bytes, i, &mut last_header) else {
+        let Some(candidate) = eocd_candidate_at(&tail, start, file_len, rel_i, &mut last_header, reader) else {
             continue;
         };
         if !seen_first {
@@ -1548,7 +2111,7 @@ fn competing_footers_unreachable(bytes: &[u8], selected: &EocdSelection, dir: &C
         if candidate.directory.as_ref().map(DirectoryView::tuple) == Some(first_tuple) {
             continue;
         }
-        if candidate.comment_end >= bytes.len() || candidate.span_start < payload_start || candidate.comment_end > payload_end {
+        if candidate.comment_end >= file_len || candidate.span_start < payload_start || candidate.comment_end > payload_end {
             return false;
         }
     }
@@ -1558,24 +2121,28 @@ fn competing_footers_unreachable(bytes: &[u8], selected: &EocdSelection, dir: &C
 /// Select in the reader's backward order, then reject competing selection tuples.
 /// Exact-comment-end remains a layout eligibility guard, never a selection rule:
 /// removing it would newly parse trailing-data archives frozen as unsupported.
-fn find_eocd(bytes: &[u8]) -> Option<EocdSelection> {
+fn find_eocd(reader: &mut ArchiveReader<'_>) -> Option<EocdSelection> {
     const SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
-    const CDFH: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
-    let start = bytes.len().saturating_sub(22 + 0xFFFF);
-    let end = bytes.len().checked_sub(22)?;
+    let file_len = reader.total_len();
+    let start = file_len.saturating_sub(22 + 0xFFFF);
+    let end = file_len.checked_sub(22)?;
+    let tail_len = usize::try_from(file_len - start).ok()?;
+    let tail = reader.read_range(start, tail_len)?;
     let mut exact_end = false;
     let mut selected: Option<EocdSelection> = None;
     // Existence of a CDFH in [relative offset, EOCD) is the ZIP32 finder predicate.
     // Move this cursor only backward so many footer candidates cannot multiply a
     // whole-file signature scan. We do not use the found position to parse records.
-    let mut last_header = bytes.get(..end)?.windows(4).rposition(|w| w == CDFH);
-    for i in (start..=end).rev() {
-        if bytes.get(i..i + 4) != Some(&SIG) {
+    let mut last_header = rfind_cdfh_window(&tail, start, end, reader);
+    let rel_end = tail.len().checked_sub(22)?;
+    for rel_i in (0..=rel_end).rev() {
+        if tail.get(rel_i..rel_i + 4) != Some(&SIG) {
             continue;
         }
-        let comment_end = i.checked_add(22)?.checked_add(usize::from(u16_at(bytes, i + 20)?))?;
-        exact_end |= comment_end == bytes.len();
-        let Some(candidate) = eocd_candidate_at(bytes, i, &mut last_header) else {
+        let abs_i = start.checked_add(rel_i as u64)?;
+        let comment_end = abs_i.checked_add(22)?.checked_add(u64::from(u16_at(&tail, rel_i + 20)?))?;
+        exact_end |= comment_end == file_len;
+        let Some(candidate) = eocd_candidate_at(&tail, start, file_len, rel_i, &mut last_header, reader) else {
             continue;
         };
         if let Some(first) = selected.as_mut() {
@@ -1587,7 +2154,7 @@ fn find_eocd(bytes: &[u8]) -> Option<EocdSelection> {
                 first.disputed = true;
             }
         } else {
-            selected = Some(EocdSelection { directory: candidate.directory, exact_end: candidate.comment_end == bytes.len(), disputed: false });
+            selected = Some(EocdSelection { directory: candidate.directory, exact_end: candidate.comment_end == file_len, disputed: false });
         }
     }
     if exact_end { selected } else { None }
@@ -1614,7 +2181,7 @@ fn check_case_collisions(dir: Option<&CentralDirectory>, entries: &[Entry], acc:
     let mut collisions: Vec<Vec<String>> = match dir {
         Some(dir) => {
             let mut groups: HashMap<String, Vec<(&str, &[u8])>> = HashMap::new();
-            for (&raw, decoded) in dir.names.iter().zip(&dir.decoded_names) {
+            for (raw, decoded) in dir.names.iter().zip(&dir.decoded_names) {
                 let decoded_trimmed = decoded.trim_start_matches('/');
                 if decoded_trimmed.ends_with('/') {
                     continue;

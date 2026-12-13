@@ -218,12 +218,24 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
         return acc.finish();
     };
     check_doctypes(&pkg, &mut acc);
-    check_document(&pkg, &mut acc);
+    check_document(&pkg, Some(bytes), &mut acc);
+    acc.finish()
+}
+
+/// Validate an open regular file on disk by streaming entries directly from the file handle
+/// without materializing the archive in memory.
+pub(crate) fn validate_file_limited(file: std::fs::File, len: u64, limits: Limits) -> Report {
+    let mut acc = Acc::with_limits(limits);
+    let Some(pkg) = package::load(package::ArchiveSource::File(file, len), &mut acc) else {
+        return acc.finish();
+    };
+    check_doctypes(&pkg, &mut acc);
+    check_document(&pkg, None, &mut acc);
     acc.finish()
 }
 
 /// Apply document checks after the package-wide prolog scan.
-fn check_document(pkg: &Package, acc: &mut Acc) {
+fn check_document(pkg: &Package, source_bytes: Option<&[u8]>, acc: &mut Acc) {
     observation_contract! {
         rules: "BOOKMARK-UNPAIRED,COMMENT-RANGE-UNPAIRED,FLD-UNBALANCED,PARAID-DUP,PARAID-VALUE,STRUCT-DELTEXT,STRUCT-MOVE-UNPAIRED,STRUCT-TC-NO-P";
         collections: "field.content_parts*1";
@@ -287,14 +299,14 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
             acc.ran(rule);
         }
     }
-    check_media(pkg, &xml, acc);
+    check_media(pkg, &xml, source_bytes, acc);
 }
 
 /// A declaration in the original prolog is sufficient evidence, whatever the document profile.
 fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
-        collections: "field.bytes*1,field.entries*1";
+        collections: "field.entries*1";
         scope: "original prolog of every XML and relationships part, independent of profile; measured-adverse grading is gated on part establishment (consumption-scoped per #9197: Word refuses a DOCTYPE-bearing established part but opens the same DOCTYPE in an unreferenced orphan part) — a part is established when it is in pkg.reachable (however its target was spelled), is the main part, or is _rels/.rels; a relationships part is established when its owner exists and is established; while relationship or entry discovery is incomplete every part counts as established and keeps the cell grade; unestablished parts receive the generic XML_DOCTYPE_UNMEASURED Warning/ByConstruction treatment; grading otherwise resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
         fallback: "The probed matrix in DOCTYPE_CELLS contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md), plus 7 unmeasured matrix cells. The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations on established parts retain Error severity with ByConstruction evidence pending complete attestations; on unestablished parts they route through XML_DOCTYPE_UNMEASURED as Warning with ByConstruction evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
@@ -309,9 +321,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     for entry in pkg.entries.iter().filter(|entry| !entry.is_dir && package::is_xml_part(pkg, &entry.name)) {
         let declared = match entry.decoded.as_deref() {
             Some(text) => scan::doctype_in_prolog(text),
-            None if matches!(entry.decode_error, Some(DecodeError::Malformed(_))) => {
-                entry.bytes.as_deref().and_then(scan::decoded_prefix).and_then(|text| scan::doctype_in_prolog(&text))
-            }
+            None if matches!(entry.decode_error, Some(DecodeError::Malformed(_))) => entry.malformed_doctype,
             None => None,
         };
         if let Some(form) = declared {
@@ -724,6 +734,12 @@ fn owner_roots_supported(pkg: &Package, acc: &mut Acc) -> bool {
 /// problem found inside the file is a finding. A file larger than the input budget is not read:
 /// it yields an `INCOMPLETE` report instead.
 pub fn validate_path(path: &Path) -> std::io::Result<Report> {
+    validate_path_limited(path, Limits::default())
+}
+
+/// [`validate_path`] with explicit [`Limits`]. Regular seekable files stream directly from disk
+/// without materializing the archive in RAM; non-regular streams fall back to a bounded read.
+pub(crate) fn validate_path_limited(path: &Path, limits: Limits) -> std::io::Result<Report> {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
@@ -733,7 +749,6 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
         package_loss: "independent";
     }
 
-    let limits = Limits::default();
     let meta = std::fs::metadata(path)?;
     if meta.len() > limits.input_bytes as u64 {
         let mut acc = Acc::with_limits(limits);
@@ -741,9 +756,22 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
         acc.set_incomplete();
         return Ok(acc.finish());
     }
-    // Read with an explicit byte limit: a file that grows between the metadata check and the read,
-    // or that lies about its size, must not be pulled into memory unbounded.
-    let mut reader = std::fs::File::open(path)?.take(limits.input_bytes as u64 + 1);
+    let mut file = std::fs::File::open(path)?;
+    if meta.is_file() {
+        use std::io::{Seek, SeekFrom};
+        let actual_len = file.seek(SeekFrom::End(0))?;
+        if actual_len > limits.input_bytes as u64 {
+            let mut acc = Acc::with_limits(limits);
+            acc.note(format!("{} grew past the {}-byte examination limit while being read; it was not examined", path.display(), limits.input_bytes));
+            acc.set_incomplete();
+            return Ok(acc.finish());
+        }
+        file.seek(SeekFrom::Start(0))?;
+        return Ok(validate_file_limited(file, actual_len, limits));
+    }
+    // Non-regular stream (FIFO/pipe): read with an explicit byte limit so it cannot pull
+    // unbounded bytes into memory.
+    let mut reader = file.take(limits.input_bytes as u64 + 1);
     let mut bytes = Vec::with_capacity(meta.len().min(1 << 20) as usize);
     reader.read_to_end(&mut bytes)?;
     if bytes.len() > limits.input_bytes {
@@ -759,7 +787,7 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
 fn check_content_types(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-DUP-DEFAULT,CT-DUP-MAIN,CT-DUP-OVERRIDE,CT-MAIN-TYPE,CT-UNDECLARED";
-        collections: "access.missing*1,field.bytes*1,field.content_types*7,field.dup_defaults*1,field.dup_overrides*1,field.entries*1,field.incomplete*2,lookup.content_unavailable*1";
+        collections: "access.missing*1,field.content_types*7,field.dup_defaults*1,field.dup_overrides*1,field.entries*1,field.incomplete*2,lookup.content_unavailable*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -795,7 +823,7 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
         if !pkg.content_types.incomplete && pkg.content_types.of(&e.name).is_none() {
             let message = format!("part {} has no effective content type", e.name);
             if is_tombstone_name(&e.name)
-                && e.bytes.as_deref().is_some_and(|bytes| bytes.starts_with(&[0xff; 4]))
+                && e.prefix_bytes().is_some_and(|bytes| bytes.starts_with(&[0xff; 4]))
                 && internal_targets.get_or_insert_with(|| complete_internal_targets(pkg)).as_ref().is_some_and(|targets| targets.missing(&l))
             {
                 if !acc.absence_suppressed("CT-UNDECLARED", Severity::Error) {
@@ -903,7 +931,7 @@ fn is_main_typed(pkg: &Package, name: &str) -> bool {
 fn note_altchunk_embedded<'a>(pkg: &'a Package, acc: &mut Acc) -> Vec<&'a str> {
     observation_contract! {
         rules: "CT-DUP-MAIN";
-        collections: "field.bytes*2,field.content_types*1,field.entries*1,type.Vec*3";
+        collections: "field.content_types*1,field.entries*1,type.Vec*3";
         scope: "altChunk-embedded OPC parts excluded from XML examination, plus the main-typed parts left for CT-DUP-MAIN";
         loss: "selection unavailable or ambiguous; incomplete content-type or relationship discovery";
         fallback: "note only parts proven embedded and excluded; collect main-typed parts for the caller";
@@ -916,15 +944,12 @@ fn note_altchunk_embedded<'a>(pkg: &'a Package, acc: &mut Acc) -> Vec<&'a str> {
         let name = e.name.as_str();
         let main = is_main_typed(pkg, name);
         let targeted = alt_chunks.contains(&name.to_ascii_lowercase());
-        let embedded = targeted && e.bytes.as_deref().is_some_and(package::is_zip_package) && !package::is_xml_part(pkg, name);
+        let embedded = targeted && e.prefix_bytes().is_some_and(package::is_zip_package) && !package::is_xml_part(pkg, name);
         // A targeted part whose bytes were skipped (a size limit, a failed read) cannot be shown to be
         // a second main document: whether it is an embedded package is unknown, so it is not reported
         // and the skip already makes the run incomplete. The selected main is never exempted this way.
-        let unloaded = main
-            && targeted
-            && e.bytes.is_none()
-            && e.content_unavailable
-            && !matches!(&pkg.main, Resolution::One(m) if m.eq_ignore_ascii_case(name));
+        let unloaded =
+            main && targeted && !e.has_bytes && e.content_unavailable && !matches!(&pkg.main, Resolution::One(m) if m.eq_ignore_ascii_case(name));
         if unloaded {
             acc.note(format!(
                 "CT-DUP-MAIN: {name} is targeted by an altChunk relationship but its content was not loaded, so it cannot be shown to be a second main document"
@@ -4476,11 +4501,100 @@ fn plausible_jp2_header(data: &[u8]) -> bool {
         && be32(28) > 0
 }
 
-/// Compare the expected media signature and grade mismatches by observed use or decodability.
-fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
+struct MediaPassState<'a> {
+    decode_bytes: u64,
+    decode_limited_at: Option<(&'a str, String)>,
+    tiff_decode_limited: Vec<(&'a str, String)>,
+    tiff_directory_incomplete: Vec<&'a str>,
+    tiff_directory_bound: Vec<(&'a str, String)>,
+    deferred_tiffs: Vec<(&'a str, &'static str, DeferredTiff<'a>)>,
+    media_warnings: Vec<(&'a package::Entry, &'static str)>,
+}
+
+/// Pass 2 of `check_media`: resume deferred TIFF walks and emit sorted coverage notes and warnings.
+fn finish_media_checks(mut state: MediaPassState<'_>, acc: &mut Acc) {
     observation_contract! {
         rules: "MEDIA-MAGIC";
-        collections: "access.missing*1,field.bytes*1,field.content_types*1,field.entries*1,type.Vec*6";
+        collections: "field.deferred_tiffs*2,field.media_warnings*1,field.tiff_decode_limited*4,field.tiff_directory_bound*4,field.tiff_directory_incomplete*4";
+        scope: "resume deferred TIFF walks and emit sorted coverage notes and MEDIA-MAGIC warnings";
+        loss: "decode budget or malformed/cyclic TIFF directories";
+        fallback: "mark run incomplete and emit sorted coverage notes; warnings emit after errors";
+        package_loss: "independent";
+    }
+    state.deferred_tiffs.sort_by(|a, b| (a.2.walk.has_established_defect(), a.0).cmp(&(b.2.walk.has_established_defect(), b.0)));
+    for (part, kind, deferred) in state.deferred_tiffs {
+        let mut part_remaining = deferred.part_remaining;
+        let mut reserve = |cost: u64| {
+            if cost > part_remaining || cost > state.decode_bytes {
+                return Err(CodecError::LimitExceeded("alternate image decode budget".into()));
+            }
+            part_remaining -= cost;
+            state.decode_bytes -= cost;
+            Ok(())
+        };
+        match deferred.walk.resume(&mut reserve) {
+            Ok(tiff_admission::Admission::Admitted(_, _)) => {
+                // A paused walk already hit a defect or traversal bound and cannot admit.
+            }
+            Ok(tiff_admission::Admission::MalformedOrCyclic(bound)) => {
+                state.tiff_directory_incomplete.push(part);
+                if let Some(reason) = bound {
+                    state.tiff_directory_bound.push((part, reason));
+                }
+                acc.add(&MEDIA_MAGIC, Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
+            }
+            Ok(tiff_admission::Admission::Limited(reason)) | Err(CodecError::LimitExceeded(reason)) => {
+                state.tiff_decode_limited.push((part, reason));
+            }
+            Err(_) => {
+                acc.add(&MEDIA_MAGIC, Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
+            }
+        }
+    }
+    if let Some((part, reason)) = state.decode_limited_at {
+        acc.note(format!(
+            "MEDIA-MAGIC: alternate image assessment stopped at {part} at a validator bound ({reason}); the pixels there were not assessed, so the signature mismatch was not graded"
+        ));
+        acc.set_incomplete();
+    }
+    if !state.tiff_decode_limited.is_empty() {
+        state.tiff_decode_limited.sort();
+        for (part, reason) in state.tiff_decode_limited {
+            acc.note(format!(
+                "MEDIA-MAGIC: alternate image assessment stopped at {part} at a validator bound ({reason}); the pixels there were not assessed, so the signature mismatch was not graded"
+            ));
+        }
+        acc.set_incomplete();
+    }
+    if !state.tiff_directory_incomplete.is_empty() {
+        state.tiff_directory_incomplete.sort_unstable();
+        // Only a malformed or cyclic graph reaches here: a bound without an established defect is a lost assessment above.
+        for part in state.tiff_directory_incomplete {
+            acc.note(format!(
+                "MEDIA-MAGIC: TIFF directory assessment stopped at {part} because its directories are malformed or cyclic; affected signature mismatches kept their Error grade"
+            ));
+        }
+        acc.set_incomplete();
+    }
+    if !state.tiff_directory_bound.is_empty() {
+        state.tiff_directory_bound.sort();
+        for (part, reason) in state.tiff_directory_bound {
+            acc.note(format!(
+                "MEDIA-MAGIC: TIFF directory traversal at {part} also reached a validator bound ({reason}); unexplored branches were not examined"
+            ));
+        }
+        acc.set_incomplete();
+    }
+    for (e, kind) in state.media_warnings {
+        acc.add_graded(&MEDIA_MAGIC_WARN, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
+    }
+}
+
+/// Compare the expected media signature and grade mismatches by observed use or decodability.
+fn check_media(pkg: &Package, xml: &XmlScan, source_bytes: Option<&[u8]>, acc: &mut Acc) {
+    observation_contract! {
+        rules: "MEDIA-MAGIC";
+        collections: "access.missing*1,field.content_types*1,field.deferred_tiffs*1,field.entries*1,field.media_warnings*2,field.tiff_decode_limited*1,field.tiff_directory_bound*1,field.tiff_directory_incomplete*1,type.Vec*7";
         scope: "existing media candidates and signatures; prove non-consumption from drawing-reference coverage or verify alternate raster bytes with the shared bounded decoder";
         loss: "incomplete relationship or reference discovery, unsupported alternate encoding, or decode budget";
         fallback: "retain the signature Error when neither basis for a Warning is established; a decode budget stop, or a recognized encoding with a plausible header that the validator cannot decode, is a lost assessment that grades nothing, explains the loss and marks the run incomplete; an implausible header keeps the Error; explain incomplete TIFF directories";
@@ -4490,25 +4604,50 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     acc.ran("MEDIA-MAGIC");
     let image_targets = relationship_targets(pkg, "image");
     let mut drawing_targets = None;
-    let mut decode_bytes = acc.limits.total_bytes;
-    let mut decode_limited_at = None;
-    let mut tiff_decode_limited = Vec::new();
-    let mut tiff_directory_incomplete = Vec::new();
-    let mut tiff_directory_bound = Vec::new();
-    let mut deferred_tiffs: Vec<(&str, &str, DeferredTiff<'_>)> = Vec::new();
-    let mut warnings = Vec::new();
-    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+    let mut candidates = Vec::new();
+    let mut need_bytes = Vec::new();
+    for (idx, e) in pkg.entries.iter().enumerate() {
+        if e.is_dir {
+            continue;
+        }
         let l = e.name.to_ascii_lowercase();
         if !l.starts_with("word/media/") && !image_targets.contains(&l) {
             continue;
         }
-        let Some(bytes) = &e.bytes else { continue };
+        let Some(prefix) = e.prefix_bytes() else { continue };
         let ct = pkg.content_types.of(&e.name);
         let Some(kind) = media_kind(&e.name, ct) else { continue };
-        if magic_matches(kind, bytes) {
+        if magic_matches(kind, prefix) {
             continue;
         }
         let unused = drawing_targets.get_or_insert_with(|| possible_drawing_targets(pkg, xml)).as_ref().is_some_and(|targets| targets.missing(&l));
+        if !unused {
+            need_bytes.push(idx);
+        }
+        candidates.push((idx, e, kind, unused));
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let loaded = pkg.read_entries_bytes(&need_bytes, source_bytes, acc.limits.part_bytes);
+    let mut state = MediaPassState {
+        decode_bytes: acc.limits.total_bytes,
+        decode_limited_at: None,
+        tiff_decode_limited: Vec::new(),
+        tiff_directory_incomplete: Vec::new(),
+        tiff_directory_bound: Vec::new(),
+        deferred_tiffs: Vec::new(),
+        media_warnings: Vec::new(),
+    };
+    for (idx, e, kind, unused) in candidates {
+        let bytes = if unused {
+            &[][..]
+        } else {
+            match loaded.get(&idx) {
+                Some(b) => b.as_slice(),
+                None => continue,
+            }
+        };
         let detected = if unused { None } else { codecs::detect(bytes) };
         let usable_alternate = if unused {
             false
@@ -4529,7 +4668,7 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                     acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed because its decoder is unavailable", format.name(), e.name));
                     false
                 }
-                Some(format) => match decode_alternate_image_step(format, bytes, acc.limits.part_bytes, &mut decode_bytes, true) {
+                Some(format) => match decode_alternate_image_step(format, bytes, acc.limits.part_bytes, &mut state.decode_bytes, true) {
                     Ok(AlternateStep::Done(AlternateAssessment::Usable)) => true,
                     Ok(AlternateStep::Done(AlternateAssessment::Unusable)) => false,
                     Ok(AlternateStep::WebpProbeFailed(error)) => {
@@ -4550,23 +4689,23 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                         false
                     }
                     Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(bound))) => {
-                        tiff_directory_incomplete.push(e.name.as_str());
+                        state.tiff_directory_incomplete.push(e.name.as_str());
                         if let Some(reason) = bound {
-                            tiff_directory_bound.push((e.name.as_str(), reason));
+                            state.tiff_directory_bound.push((e.name.as_str(), reason));
                         }
                         false
                     }
                     Ok(AlternateStep::DeferredTiff(deferred)) => {
-                        deferred_tiffs.push((e.name.as_str(), kind, deferred));
+                        state.deferred_tiffs.push((e.name.as_str(), kind, deferred));
                         continue;
                     }
                     // A budget stop is a lost assessment, never evidence the pixels failed to decode: no verdict
                     // is made from it in either direction (neither the Error nor the Warning grade).
                     Err(CodecError::LimitExceeded(reason)) => {
                         if format == Format::Tiff {
-                            tiff_decode_limited.push((e.name.as_str(), reason));
+                            state.tiff_decode_limited.push((e.name.as_str(), reason));
                         } else {
-                            decode_limited_at.get_or_insert((e.name.as_str(), reason));
+                            state.decode_limited_at.get_or_insert((e.name.as_str(), reason));
                         }
                         continue;
                     }
@@ -4600,83 +4739,14 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         if unused || usable_alternate {
             // Save one extra Warning to exercise the existing overflow path. Emit Errors first
             // so a mismatch that loses a picture cannot be hidden by earlier Warnings.
-            if warnings.len() <= acc.limits.findings_per_rule {
-                warnings.push((e, kind));
+            if state.media_warnings.len() <= acc.limits.findings_per_rule {
+                state.media_warnings.push((e, kind));
             }
         } else {
             acc.add(&MEDIA_MAGIC, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
         }
     }
-    // Pass 2: resume TIFF walks that paused at a continuation point after all neighbouring parts
-    // finished their initial assessments. Run undecided walks before already-malformed ones, and
-    // order by part name so continuation scheduling is independent of ZIP entry order.
-    deferred_tiffs.sort_by(|a, b| (a.2.walk.has_established_defect(), a.0).cmp(&(b.2.walk.has_established_defect(), b.0)));
-    for (part, kind, deferred) in deferred_tiffs {
-        let mut part_remaining = deferred.part_remaining;
-        let mut reserve = |cost: u64| {
-            if cost > part_remaining || cost > decode_bytes {
-                return Err(CodecError::LimitExceeded("alternate image decode budget".into()));
-            }
-            part_remaining -= cost;
-            decode_bytes -= cost;
-            Ok(())
-        };
-        match deferred.walk.resume(&mut reserve) {
-            Ok(tiff_admission::Admission::Admitted(_, _)) => {
-                // A paused walk already hit a defect or traversal bound and cannot admit.
-            }
-            Ok(tiff_admission::Admission::MalformedOrCyclic(bound)) => {
-                tiff_directory_incomplete.push(part);
-                if let Some(reason) = bound {
-                    tiff_directory_bound.push((part, reason));
-                }
-                acc.add(&MEDIA_MAGIC, Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
-            }
-            Ok(tiff_admission::Admission::Limited(reason)) | Err(CodecError::LimitExceeded(reason)) => {
-                tiff_decode_limited.push((part, reason));
-            }
-            Err(_) => {
-                acc.add(&MEDIA_MAGIC, Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
-            }
-        }
-    }
-    if let Some((part, reason)) = decode_limited_at {
-        acc.note(format!(
-            "MEDIA-MAGIC: alternate image assessment stopped at {part} at a validator bound ({reason}); the pixels there were not assessed, so the signature mismatch was not graded"
-        ));
-        acc.set_incomplete();
-    }
-    if !tiff_decode_limited.is_empty() {
-        tiff_decode_limited.sort();
-        for (part, reason) in tiff_decode_limited {
-            acc.note(format!(
-                "MEDIA-MAGIC: alternate image assessment stopped at {part} at a validator bound ({reason}); the pixels there were not assessed, so the signature mismatch was not graded"
-            ));
-        }
-        acc.set_incomplete();
-    }
-    if !tiff_directory_incomplete.is_empty() {
-        tiff_directory_incomplete.sort_unstable();
-        // Only a malformed or cyclic graph reaches here: a bound without an established defect is a lost assessment above.
-        for part in tiff_directory_incomplete {
-            acc.note(format!(
-                "MEDIA-MAGIC: TIFF directory assessment stopped at {part} because its directories are malformed or cyclic; affected signature mismatches kept their Error grade"
-            ));
-        }
-        acc.set_incomplete();
-    }
-    if !tiff_directory_bound.is_empty() {
-        tiff_directory_bound.sort();
-        for (part, reason) in tiff_directory_bound {
-            acc.note(format!(
-                "MEDIA-MAGIC: TIFF directory traversal at {part} also reached a validator bound ({reason}); unexplored branches were not examined"
-            ));
-        }
-        acc.set_incomplete();
-    }
-    for (e, kind) in warnings {
-        acc.add_graded(&MEDIA_MAGIC_WARN, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
-    }
+    finish_media_checks(state, acc);
 }
 
 /// Use only complete, unambiguous story-source reference sets for negative conclusions.
@@ -5071,7 +5141,7 @@ mod budget_tests {
     fn document_check_report(bytes: &[u8]) -> Report {
         let mut acc = Acc::default();
         let pkg = package::load(bytes, &mut acc).unwrap();
-        check_document(&pkg, &mut acc);
+        check_document(&pkg, Some(bytes), &mut acc);
         acc.finish()
     }
 
