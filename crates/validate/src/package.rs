@@ -942,10 +942,23 @@ fn report_not_zip(reader: &mut ArchiveReader<'_>, acc: &mut Acc) -> std::io::Res
     Ok(())
 }
 
+enum BinaryStreamError {
+    /// Terminal CRC32 mismatch reported by `zip::Crc32Reader` at EOF after every decompressed
+    /// byte was already delivered; holds the exact total decompressed length.
+    InvalidChecksum(u64),
+    /// Non-checksum stream/decompression error after `u64` delivered bytes.
+    Other(u64),
+}
+
+fn is_terminal_checksum_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::InvalidData && err.to_string() == "Invalid checksum"
+}
+
 /// Stream a non-text zip entry into a reused scratch buffer, retrying `Interrupted` reads,
 /// enforcing `read_cap` while streaming and capturing only its 4-byte magic prefix. Returns
-/// `Ok((decompressed_len, prefix, prefix_len))` or `Err(partial_bytes_read)` on read failure.
-fn stream_binary_entry<R: Read>(f: &mut R, read_cap: u64, scratch: &mut [u8]) -> Result<(u64, [u8; 4], u8), u64> {
+/// `Ok((decompressed_len, prefix, prefix_len))` or a [`BinaryStreamError`] distinguishing a proven
+/// terminal CRC mismatch from a partial decoder failure.
+fn stream_binary_entry<R: Read>(f: &mut R, read_cap: u64, scratch: &mut [u8]) -> Result<(u64, [u8; 4], u8), BinaryStreamError> {
     let mut prefix = [0u8; 4];
     let mut prefix_len: usize = 0;
     let mut read_total: u64 = 0;
@@ -961,6 +974,29 @@ fn stream_binary_entry<R: Read>(f: &mut R, read_cap: u64, scratch: &mut [u8]) ->
                 }
                 read_total = read_total.saturating_add(n as u64);
             }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if is_terminal_checksum_error(&err) => return Err(BinaryStreamError::InvalidChecksum(read_total)),
+            Err(_) => return Err(BinaryStreamError::Other(read_total)),
+        }
+    }
+}
+
+/// Stream a failing compressed entry into a caller-owned discard buffer using the same initial
+/// capacity and doubling read boundaries as `Vec::with_capacity(init)` + `read_to_end`, clamped to
+/// `scratch.len()` so peak memory stays O(1) even on multi-hundred-megabyte corrupt streams.
+fn stream_discard_with_read_to_end_bounds<R: Read>(f: &mut R, declared_size: u64, read_cap: u64, scratch: &mut [u8]) -> Result<u64, u64> {
+    let mut virtual_cap = declared_size.min(read_cap).min(1 << 20);
+    let mut read_total: u64 = 0;
+    let mut limited = f.take(read_cap.saturating_add(1));
+    loop {
+        if virtual_cap.saturating_sub(read_total) < 32 {
+            virtual_cap = virtual_cap.saturating_mul(2).max(read_total.saturating_add(32));
+        }
+        let spare = virtual_cap.saturating_sub(read_total);
+        let chunk_len = usize::try_from(spare).unwrap_or(scratch.len()).min(scratch.len()).max(1);
+        match limited.read(&mut scratch[..chunk_len]) {
+            Ok(0) => return Ok(read_total),
+            Ok(n) => read_total = read_total.saturating_add(n as u64),
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return Err(read_total),
         }
@@ -1038,11 +1074,18 @@ impl LoadIoContext<'_> {
     }
 }
 
+struct ReplayEntry {
+    name: String,
+    meta: EntryMeta,
+    read_cap: u64,
+}
+
 enum LoadEntryResult {
     Done(Entry),
-    /// A compressed binary entry failed streaming decompression; replay with the original
-    /// growing `read_to_end` buffer so partial-output budget accounting matches byte-for-byte.
-    ReplayCorrupt(String, u64),
+    /// A compressed binary entry failed streaming decompression with a non-checksum error; replay
+    /// into the fixed discard scratch buffer using `read_to_end`-equivalent read boundaries so
+    /// partial-output budget accounting stays accurate in O(1) memory.
+    ReplayCorrupt(ReplayEntry),
 }
 
 /// Read one opened non-directory zip entry while enforcing `part_bytes` and `total_bytes`.
@@ -1128,9 +1171,17 @@ fn load_opened_entry<R: Read>(
                 *total = total.saturating_add(len);
                 Ok(LoadEntryResult::Done(binary_entry(name, meta.into_reload_identity(len), prefix, prefix_len)))
             }
-            Err(partial) => {
+            Err(BinaryStreamError::InvalidChecksum(partial)) => {
+                // `Crc32Reader` verifies the checksum only after the inner reader reaches EOF, so
+                // every decompressed byte was already delivered and counted in `partial`.
+                *total = total.saturating_add(partial);
+                acc.note(format!("part {name} could not be decompressed and was not checked"));
+                acc.set_incomplete();
+                Ok(LoadEntryResult::Done(blank_entry(name, false)))
+            }
+            Err(BinaryStreamError::Other(partial)) => {
                 if meta.compression != zip::CompressionMethod::Stored {
-                    return Ok(LoadEntryResult::ReplayCorrupt(name, read_cap));
+                    return Ok(LoadEntryResult::ReplayCorrupt(ReplayEntry { name, meta, read_cap }));
                 }
                 *total = total.saturating_add(partial);
                 acc.note(format!("part {name} could not be decompressed and was not checked"));
@@ -1141,26 +1192,20 @@ fn load_opened_entry<R: Read>(
     }
 }
 
-/// Replay a failed compressed binary stream with the original growing `read_to_end` buffer so
-/// partial decompressed bytes produced before a DEFLATE/format error are charged to `total`
-/// identically to the non-streaming loader.
+/// Replay a failed compressed binary stream through the fixed `scratch` discard buffer using
+/// `read_to_end`-equivalent read boundaries so partial decompressed bytes produced before a
+/// DEFLATE/format error are charged to `total` without accumulating whole-part output in memory.
 fn replay_corrupt_binary_entry<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
-    name: String,
-    meta: EntryMeta,
-    read_cap: u64,
+    req: ReplayEntry,
     total: &mut u64,
+    scratch: &mut [u8],
     io_ctx: &LoadIoContext<'_>,
     acc: &mut Acc,
 ) -> std::io::Result<Entry> {
-    observation_contract! {
-        rules: "-";
-        collections: "type.Vec*1";
-        scope: "bounded error-path replay of a failing compressed binary entry to preserve partial-read budget accounting";
-        loss: "underlying I/O error or changed archive source";
-        fallback: "propagate OS I/O or changed-file errors; charge exact partial output to total and mark entry unavailable";
-        package_loss: "independent";
-    }
+    let name = req.name;
+    let meta = req.meta;
+    let read_cap = req.read_cap;
     let mut f = match zip.by_index(meta.zip_index) {
         Ok(f) => {
             io_ctx.check_io_error()?;
@@ -1176,21 +1221,20 @@ fn replay_corrupt_binary_entry<R: Read + Seek>(
             return Ok(blank_entry(name, false));
         }
     };
-    let mut buf = Vec::with_capacity(meta.declared_size.min(read_cap).min(1 << 20) as usize);
-    let read_res = (&mut f).take(read_cap.saturating_add(1)).read_to_end(&mut buf);
+    let read_res = stream_discard_with_read_to_end_bounds(&mut f, meta.declared_size, read_cap, scratch);
     io_ctx.check_io_error()?;
     match read_res {
-        Err(_) => {
-            *total = total.saturating_add(buf.len() as u64);
+        Err(partial) => {
+            *total = total.saturating_add(partial);
             acc.note(format!("part {name} could not be decompressed and was not checked"));
             acc.set_incomplete();
             Ok(blank_entry(name, false))
         }
-        Ok(_) => {
+        Ok(len) => {
             if io_ctx.is_file {
                 return Err(std::io::Error::other(format!("archive entry {name} changed while reading")));
             }
-            *total = total.saturating_add(buf.len() as u64);
+            *total = total.saturating_add(len);
             acc.note(format!("part {name} could not be decompressed and was not checked"));
             acc.set_incomplete();
             Ok(blank_entry(name, false))
@@ -1370,9 +1414,9 @@ pub(crate) fn load<'a>(source: impl Into<ArchiveSource<'a>>, acc: &mut Acc) -> s
         };
         match load_opened_entry(&mut f, name, meta, &mut total, &mut scratch, &io_ctx, acc)? {
             LoadEntryResult::Done(entry) => entries.push(entry),
-            LoadEntryResult::ReplayCorrupt(name, read_cap) => {
+            LoadEntryResult::ReplayCorrupt(req) => {
                 drop(f);
-                entries.push(replay_corrupt_binary_entry(&mut zip, name, meta, read_cap, &mut total, &io_ctx, acc)?);
+                entries.push(replay_corrupt_binary_entry(&mut zip, req, &mut total, &mut scratch, &io_ctx, acc)?);
             }
         }
     }

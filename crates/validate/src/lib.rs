@@ -11913,11 +11913,75 @@ mod budget_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// B2 regression: a corrupt DEFLATE binary entry that produces ~128 KiB (< 256 KiB scratch
-    /// buffer) before an invalid block must still charge its partial output against `total_bytes`
-    /// identically to the growing `read_to_end` loader, skipping the trailing mismatched PNG.
+    /// B2 / Minor 1 & M5 regression: a compressed raw DEFLATE binary entry expanding to 131,072
+    /// bytes (`"part"` x 32,768, fitting in one 8 KiB compressed input window) followed by a sync
+    /// flush and invalid block `0x07` must charge its partial output against `total_bytes`
+    /// identically to `read_to_end`, skipping the trailing mismatched PNG under 4 KiB of slack
+    /// (fails on `a48b841b` with `Fail` + `MEDIA-MAGIC`, passes on head). Also checks terminal
+    /// CRC mismatch accounting on the same compressed stream without replay.
     #[test]
     fn corrupt_deflate_partial_output_preserves_total_budget_accounting() {
+        /// Encode `"part"` repeated `repeats` times (must be >= 1) as a single RFC 1951 fixed-Huffman
+        /// DEFLATE block (~836 bytes for 32,768 repeats, well within `flate2`'s 8 KiB input buffer)
+        /// followed by a sync flush and either an invalid final block (`0x07`) or a valid empty final block.
+        fn deflate_part_repeats(repeats: usize, corrupt_tail: bool) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut bitbuf: u32 = 0;
+            let mut bitcnt: u32 = 0;
+            let push_lsb = |out: &mut Vec<u8>, bitbuf: &mut u32, bitcnt: &mut u32, val: u32, n: u32| {
+                *bitbuf |= val << *bitcnt;
+                *bitcnt += n;
+                while *bitcnt >= 8 {
+                    out.push((*bitbuf & 0xFF) as u8);
+                    *bitbuf >>= 8;
+                    *bitcnt -= 8;
+                }
+            };
+            let push_msb = |out: &mut Vec<u8>, bitbuf: &mut u32, bitcnt: &mut u32, code: u32, n: u32| {
+                let mut rev = 0u32;
+                for i in 0..n {
+                    if (code >> (n - 1 - i)) & 1 != 0 {
+                        rev |= 1 << i;
+                    }
+                }
+                push_lsb(out, bitbuf, bitcnt, rev, n);
+            };
+            // Non-final fixed-Huffman block: BFINAL=0, BTYPE=01.
+            push_lsb(&mut out, &mut bitbuf, &mut bitcnt, 0b010, 3);
+            for &lit in b"part" {
+                push_msb(&mut out, &mut bitbuf, &mut bitcnt, 0x30 + u32::from(lit), 8);
+            }
+            let mut rem = repeats * 4 - 4;
+            while rem >= 258 {
+                // Length 258 (sym 285 -> 8-bit 0xC5), distance 4 (5-bit code 3).
+                push_msb(&mut out, &mut bitbuf, &mut bitcnt, 0xC5, 8);
+                push_msb(&mut out, &mut bitbuf, &mut bitcnt, 3, 5);
+                rem -= 258;
+            }
+            while rem >= 4 {
+                // Length 4 (sym 258 -> 7-bit 2), distance 4 (5-bit code 3).
+                push_msb(&mut out, &mut bitbuf, &mut bitcnt, 2, 7);
+                push_msb(&mut out, &mut bitbuf, &mut bitcnt, 3, 5);
+                rem -= 4;
+            }
+            assert_eq!(rem, 0);
+            // End-of-block symbol 256 (7 zero bits).
+            push_msb(&mut out, &mut bitbuf, &mut bitcnt, 0, 7);
+            // Sync flush: non-final empty stored block (BFINAL=0, BTYPE=00), byte-aligned + 00 00 FF FF.
+            push_lsb(&mut out, &mut bitbuf, &mut bitcnt, 0, 3);
+            if bitcnt > 0 {
+                out.push((bitbuf & 0xFF) as u8);
+            }
+            out.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF]);
+            if corrupt_tail {
+                out.push(0x07);
+            } else {
+                // Valid final empty stored block.
+                out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+            }
+            out
+        }
+
         let ct = format!(
             r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
             package::MAIN_CONTENT_TYPE
@@ -11929,41 +11993,75 @@ mod budget_tests {
             r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId1"/></w:drawing></w:r></w:p></w:body></w:document>"#
         )
         .into_bytes();
-        // Two 65,535-byte stored DEFLATE blocks (131,070 valid bytes < 256 KiB scratch) followed
-        // by an invalid final block (0x07).
-        let corrupt_stream = deflate_stored_blocks(&vec![b'p'; 131_070], true);
+
+        // Self-check that the clean compressed stream decompresses to `"part"` x 32,768 (131,072 bytes)
+        // while staying tiny (< 2 KiB compressed) so it fits inside a single 8 KiB deflate input window.
+        let expected_plain = b"part".repeat(32_768);
+        let valid_stream = deflate_part_repeats(32_768, false);
+        assert!(valid_stream.len() < 2048, "compressed stream should fit inside 8 KiB input window: {}", valid_stream.len());
+        let corrupt_stream = deflate_part_repeats(32_768, true);
+        assert!(corrupt_stream.len() < 2048);
+        let probe_zip = raw_zip_entries(&[("p.bin", 8, test_crc32(&expected_plain), expected_plain.len() as u32, &valid_stream)]);
+        let mut probe_arc = zip::ZipArchive::new(std::io::Cursor::new(&probe_zip)).unwrap();
+        let mut decoded_probe = Vec::new();
+        std::io::Read::read_to_end(&mut probe_arc.by_index(0).unwrap(), &mut decoded_probe).unwrap();
+        assert_eq!(decoded_probe, expected_plain);
+
         let bullet_png = vec![0u8; 131_072];
-        let zip = raw_zip_entries(&[
-            ("word/sample.bin", 8, 0, 4096, &corrupt_stream),
-            ("[Content_Types].xml", 0, test_crc32(&ct), ct.len() as u32, &ct),
-            ("_rels/.rels", 0, test_crc32(&pkg_rels), pkg_rels.len() as u32, &pkg_rels),
-            ("word/_rels/document.xml.rels", 0, test_crc32(&doc_rels), doc_rels.len() as u32, &doc_rels),
-            ("word/document.xml", 0, test_crc32(&doc), doc.len() as u32, &doc),
-            ("word/media/bullet.png", 0, test_crc32(&bullet_png), bullet_png.len() as u32, &bullet_png),
-        ]);
+        let build_pkg = |stream: &[u8], crc: u32, declared: u32| {
+            raw_zip_entries(&[
+                ("word/sample.bin", 8, crc, declared, stream),
+                ("[Content_Types].xml", 0, test_crc32(&ct), ct.len() as u32, &ct),
+                ("_rels/.rels", 0, test_crc32(&pkg_rels), pkg_rels.len() as u32, &pkg_rels),
+                ("word/_rels/document.xml.rels", 0, test_crc32(&doc_rels), doc_rels.len() as u32, &doc_rels),
+                ("word/document.xml", 0, test_crc32(&doc), doc.len() as u32, &doc),
+                ("word/media/bullet.png", 0, test_crc32(&bullet_png), bullet_png.len() as u32, &bullet_png),
+            ])
+        };
+
         let meta_bytes = (ct.len() + pkg_rels.len() + doc_rels.len() + doc.len()) as u64;
-        // Total budget (> 131,070 so sample.bin hits the invalid block rather than total_bytes,
-        // and > meta + 128 KiB so bullet.png WOULD be admitted if sample.bin charged 0 bytes, but
-        // < meta + 64 KiB + 128 KiB so bullet.png is skipped once sample.bin's partial output is charged).
-        let total_limit = meta_bytes + 160 * 1024;
-        let limits = Limits { part_bytes: 256 * 1024, total_bytes: total_limit, ..Limits::default() };
+        let dir = std::env::temp_dir().join(format!("wc-validate-b2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
 
-        let by_bytes = validate_bytes_limited(&zip, limits);
-        let p = std::env::temp_dir().join(format!("wc-validate-b2-{}.docx", std::process::id()));
-        std::fs::write(&p, &zip).unwrap();
-        let by_path = validate_path_limited(&p, limits).unwrap();
-        let _ = std::fs::remove_file(&p);
-
-        assert_eq!(by_bytes.verdict, Verdict::Incomplete, "{by_bytes:?}");
-        assert!(by_bytes.findings.is_empty(), "trailing PNG must be skipped, not emit MEDIA-MAGIC: {:?}", by_bytes.findings);
+        // 1. Corrupt final block (`0x07`) with total = meta + 132 KiB (4 KiB slack over the 128 KiB PNG):
+        //    unfixed streaming loader charges 0 bytes -> admits bullet.png -> Fail + MEDIA-MAGIC;
+        //    fixed loader charges 131,072 bytes -> skips bullet.png -> Incomplete, 0 findings, 2 exact notes.
+        let corrupt_zip = build_pkg(&corrupt_stream, 0, 4096);
+        let tight_total = meta_bytes + 132 * 1024;
+        let tight_limits = Limits { part_bytes: 256 * 1024, total_bytes: tight_total, ..Limits::default() };
+        let r_corrupt = assert_path_matches_bytes(&dir, "b2-corrupt-tight", &corrupt_zip, tight_limits);
+        assert_eq!(r_corrupt.verdict, Verdict::Incomplete, "{r_corrupt:?}");
+        assert!(r_corrupt.findings.is_empty(), "trailing PNG must be skipped, not emit MEDIA-MAGIC: {:?}", r_corrupt.findings);
         assert_eq!(
-            by_bytes.coverage_notes,
+            r_corrupt.coverage_notes,
             vec![
                 "part word/sample.bin could not be decompressed and was not checked".to_string(),
-                format!("part word/media/bullet.png would take the package past the {total_limit}-byte total limit and was not checked"),
+                format!("part word/media/bullet.png would take the package past the {tight_total}-byte total limit and was not checked"),
             ]
         );
-        assert_eq!(serde_json::to_string(&by_path).unwrap(), serde_json::to_string(&by_bytes).unwrap());
+
+        // 2. With 132 KiB + 128 KiB total budget (ample room for both 128 KiB parts), bullet.png IS admitted
+        //    and MEDIA-MAGIC fires.
+        let wide_limits = Limits { part_bytes: 256 * 1024, total_bytes: meta_bytes + 260 * 1024, ..Limits::default() };
+        let r_wide = assert_path_matches_bytes(&dir, "b2-corrupt-wide", &corrupt_zip, wide_limits);
+        assert_eq!(r_wide.verdict, Verdict::Fail, "{r_wide:?}");
+        assert!(r_wide.findings.iter().any(|f| f.rule == "MEDIA-MAGIC"), "{r_wide:?}");
+
+        // 3. M5 bad-CRC variant: valid compressed stream with one flipped CRC bit also charges all
+        //    131,072 decompressed bytes without replaying, skipping bullet.png under tight_limits.
+        let bad_crc_zip = build_pkg(&valid_stream, test_crc32(&expected_plain) ^ 1, expected_plain.len() as u32);
+        let r_bad_crc = assert_path_matches_bytes(&dir, "m5-bad-crc-tight", &bad_crc_zip, tight_limits);
+        assert_eq!(r_bad_crc.verdict, Verdict::Incomplete, "{r_bad_crc:?}");
+        assert!(r_bad_crc.findings.is_empty(), "{r_bad_crc:?}");
+        assert_eq!(
+            r_bad_crc.coverage_notes,
+            vec![
+                "part word/sample.bin could not be decompressed and was not checked".to_string(),
+                format!("part word/media/bullet.png would take the package past the {tight_total}-byte total limit and was not checked"),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// B3 regression: backward file search must find a CDFH signature at offset 0 even when it
@@ -11993,7 +12091,14 @@ mod budget_tests {
 
             assert_eq!(by_bytes.verdict, Verdict::Incomplete, "len={total_len}: {by_bytes:?}");
             assert!(by_bytes.findings.is_empty(), "len={total_len}: {by_bytes:?}");
-            assert_eq!(by_bytes.coverage_notes.len(), 2, "len={total_len}: {:?}", by_bytes.coverage_notes);
+            assert_eq!(
+                by_bytes.coverage_notes,
+                vec![
+                    "the zip central directory's selection or decoded names disagree with the reader; entry identities are unknown and dependent absence checks were skipped",
+                    "the selected entry bodies were not checked because their directory identities could not be established",
+                ],
+                "len={total_len}"
+            );
             assert_eq!(
                 serde_json::to_string(&by_path).unwrap(),
                 serde_json::to_string(&by_bytes).unwrap(),
