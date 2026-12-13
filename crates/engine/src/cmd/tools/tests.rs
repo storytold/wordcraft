@@ -3590,3 +3590,52 @@ fn compare_maps_revision_ranges_across_greek_final_sigma() {
     let keep_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("keep")).unwrap();
     assert_eq!(keep_run.1.ins, None);
 }
+
+/// #5861: Leading whitespace keeps its formatting when `whiteSpace: false` normalizes runs.
+#[test]
+fn compare_preserves_leading_whitespace_formatting_when_whitespace_ignored() {
+    let mut orig = Document::from_text("\tfoo old");
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        p.runs = vec![
+            wordcraft_doc::Run { len: 1, props: CharProps { bold: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 7, props: CharProps { italic: Some(true), ..Default::default() } },
+        ];
+    }
+    let mut rev = Document::from_text("\t\tfoo new");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        p.runs = vec![
+            wordcraft_doc::Run { len: 2, props: CharProps { bold: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 7, props: CharProps { italic: Some(true), ..Default::default() } },
+        ];
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-lead-ws-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "whiteSpace": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let p = s.doc.body[0].as_para().unwrap();
+    let tab_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].starts_with('\t')).unwrap();
+    assert_eq!(tab_run.1.bold, Some(true), "leading tab keeps bold formatting");
+    assert_eq!(tab_run.1.fmt_change, None, "leading tab has no spurious fmt_change");
+}
+
+/// Verifies that paired CJK paragraphs diff by character by default when within MAX_CHAR_DIFF.
+#[test]
+fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
+    let orig = Document::from_text("会议改到周三下午。");
+    let rev = Document::from_text("会议改到周四下午。");
+
+    let mut s = Session::new(orig);
+    let path = std::env::temp_dir().join(format!("wc-compare-cjk-default-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let p = s.doc.body[0].as_para().unwrap();
+    let runs: Vec<_> = p.run_ranges().map(|(r, props)| (&p.text[r], props.ins, props.del)).collect();
+
+    assert!(runs.iter().any(|(t, _, del)| *t == "三" && del.is_some()), "三 must be marked as deleted");
+    assert!(runs.iter().any(|(t, ins, _)| *t == "四" && ins.is_some()), "四 must be marked as inserted");
+    assert!(runs.iter().any(|(t, ins, del)| t.contains("会议改到周") && ins.is_none() && del.is_none()));
+    assert!(runs.iter().any(|(t, ins, del)| t.contains("下午。") && ins.is_none() && del.is_none()));
+}
