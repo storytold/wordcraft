@@ -114,19 +114,7 @@ pub(crate) fn ensure_builtin_style(s: &mut Session, id: &str) {
     if s.doc.styles.get(id).is_some() {
         return;
     }
-    let builtin = wordcraft_doc::styles::StyleSheet::builtin();
-    let mut wanted = vec![id.to_string()];
-    let mut added = false;
-    while let Some(sid) = wanted.pop() {
-        let Some(st) = builtin.get(&sid) else { continue };
-        if s.doc.styles.get(&sid).is_some() || s.doc.styles.find(&st.name).is_some() {
-            continue;
-        }
-        wanted.extend(st.based_on.iter().chain(&st.linked).cloned());
-        Arc::make_mut(&mut s.doc.styles).upsert(st.clone());
-        added = true;
-    }
-    if added {
+    if Arc::make_mut(&mut s.doc.styles).ensure_builtin(id) {
         touch_all(s);
     }
 }

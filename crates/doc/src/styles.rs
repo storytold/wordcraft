@@ -814,6 +814,25 @@ impl StyleSheet {
     pub fn find(&self, name_or_id: &str) -> Option<&Style> {
         self.get(name_or_id).or_else(|| self.styles.iter().find(|s| s.name.eq_ignore_ascii_case(name_or_id)))
     }
+    /// Adds a missing built-in and its dependencies, preserving the document's own styles.
+    pub fn ensure_builtin(&mut self, id: &str) -> bool {
+        if self.get(id).is_some() {
+            return false;
+        }
+        let builtin = Self::builtin();
+        let mut wanted = vec![id];
+        let mut added = false;
+        while let Some(id) = wanted.pop() {
+            let Some(style) = builtin.get(id) else { continue };
+            if self.get(id).is_some() || self.find(&style.name).is_some() {
+                continue;
+            }
+            wanted.extend(style.based_on.iter().chain(&style.linked).map(String::as_str));
+            self.upsert(style.clone());
+            added = true;
+        }
+        added
+    }
     /// The Quick Styles gallery, in priority order.
     pub fn gallery(&self) -> Vec<&Style> {
         let mut v: Vec<&Style> = self.styles.iter().filter(|s| s.quick && !s.hidden && s.kind != StyleKind::Table).collect();

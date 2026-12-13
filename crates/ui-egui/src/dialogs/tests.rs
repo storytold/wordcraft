@@ -3165,6 +3165,77 @@ fn modify_style_ok_with_no_edits_preserves_own_properties_and_base_inheritance()
     assert_eq!(rp_propagated.indent_left, 72.0, "DerivedStyle must follow BaseStyle updates");
 }
 
+#[test]
+fn toc_modify_previews_missing_style_until_an_edit_is_confirmed() {
+    let mut source = app_with("Chapter\nDetail");
+    for (text, style) in [("Chapter", "Heading1"), ("Detail", "Heading3")] {
+        source.run("select.text", json!({"text": text})).unwrap();
+        source.run("para.style", json!({"style": style})).unwrap();
+    }
+    source.run("styles.modify", json!({"style": "Normal", "chr": {"size": 18.0}})).unwrap();
+    source.run("styles.modify", json!({"style": "TOC1", "chr": {"italic": true}})).unwrap();
+    std::sync::Arc::make_mut(&mut source.session.doc.styles).remove("TOC3");
+    let original = wordcraft_engine::io::save_bytes("original.docx", &source.session.doc).unwrap();
+    let doc = wordcraft_engine::io::open_bytes("original.docx", &original).unwrap();
+    assert!(doc.styles.get("TOC3").is_none());
+    let styles_before = doc.styles.clone();
+    let app = WordApp::new(Session::new(doc), crate::Services::default());
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    let undo_depth = h.state().session.undo_depth();
+
+    open_named(&mut h, "toc", Json::Null);
+    press(&mut h, "Modify…");
+    set_field(&mut h, "tocStyles", "level", json!(3));
+    for button in ["Cancel", "OK"] {
+        press(&mut h, "Modify…");
+        let fields = fields_of(h.state(), "modifyStyle");
+        assert_eq!(fields["name"], "TOC 3");
+        assert_eq!(fields["size"], 18.0);
+        assert_eq!(fields["after"], 5.0);
+        assert_eq!(h.state().session.doc.styles, styles_before);
+        if button == "Cancel" {
+            set_field(&mut h, "modifyStyle", "before", json!(17.0));
+        }
+        press(&mut h, button);
+        assert!(!is_open(h.state(), "modifyStyle"));
+        assert_eq!(h.state().session.doc.styles, styles_before);
+        assert!(!h.state().session.dirty);
+        assert_eq!(h.state().session.undo_depth(), undo_depth);
+    }
+    press(&mut h, "Modify…");
+    set_field(&mut h, "modifyStyle", "before", json!(17.0));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+    let style = h.state().session.doc.styles.get("TOC3").unwrap();
+    assert_eq!(style.para.space_before, Some(17.0));
+    assert_eq!(style.para.indent_left, Some(24.0));
+    assert_eq!(style.chr.size, None, "the previewed font size stays inherited");
+    assert_eq!(h.state().session.doc.styles.get("TOC1"), styles_before.get("TOC1"));
+    assert_eq!(h.state().session.undo_depth(), undo_depth + 1);
+    assert!(h.state().session.dirty);
+    press(&mut h, "Cancel");
+    press(&mut h, "Cancel");
+
+    let app = h.state_mut();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.styles, styles_before);
+    app.run("edit.redo", json!({})).unwrap();
+    let bytes = wordcraft_engine::io::save_bytes("edited.docx", &app.session.doc).unwrap();
+    let reopened = wordcraft_engine::io::open_bytes("edited.docx", &bytes).unwrap();
+    let style = reopened.styles.get("TOC3").unwrap();
+    assert_eq!(style.para.space_before, Some(17.0));
+    assert_eq!(style.para.indent_left, Some(24.0));
+    assert_eq!(style.based_on.as_deref(), Some("Normal"));
+    assert_eq!(reopened.styles.get("TOC1").unwrap().chr.italic, Some(true));
+
+    let mut session = Session::new(reopened);
+    session.run("references.toc", &json!({})).unwrap();
+    let entry = session.doc.body.iter().filter_map(|block| block.as_para()).find(|p| p.props.style.as_deref() == Some("TOC3")).unwrap();
+    assert!(entry.plain_text().starts_with("Detail"));
+    assert_eq!(session.doc.styles.resolve_para(&entry.props).space_before, 17.0);
+}
+
 // ---------------------------------------------------------------- Normal template (#4237)
 
 type Store = std::sync::Arc<wordcraft_engine::normal_template::MemoryStore>;
