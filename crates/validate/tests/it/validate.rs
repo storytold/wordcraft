@@ -2133,8 +2133,8 @@ fn fld_end_before_alternate_content_is_still_unbalanced() {
     assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
 }
 
-/// Skipped begins excuse at most one end each, counting both branches together: with two skipped begins,
-/// a third field end after the mc:AlternateContent is extra.
+/// Only one branch of an mc:AlternateContent is ever used, so a begin in each branch excuses one end, not two:
+/// the second field end after the block is extra whichever branch is chosen.
 #[test]
 fn fld_ends_beyond_skipped_begins_are_still_unbalanced() {
     let mut d = Doc::minimal();
@@ -2145,6 +2145,24 @@ fn fld_ends_beyond_skipped_begins_are_still_unbalanced() {
         "</mc:AlternateContent></w:r>",
         "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>",
         "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+}
+
+/// A nested mc:AlternateContent hands its enclosing branch the largest open count of its own branches, not their
+/// sum: a begin in each inner branch excuses one end after the outer block, and a second end is extra.
+#[test]
+fn fld_ends_beyond_nested_skipped_begins_are_still_unbalanced() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"w\"><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"begin\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"begin\"/></mc:Fallback>",
+        "</mc:AlternateContent></mc:Choice><mc:Fallback><w:t/></mc:Fallback></mc:AlternateContent></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>",
         "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>",
         "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
     ));
