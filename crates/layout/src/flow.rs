@@ -568,12 +568,13 @@ impl<'a> Flow<'a> {
         // It fits by itself where its last line does, that line's leading past its text in the bottom
         // margin (Word moves a kept double-spaced caption whose text ends above the margin).
         let own = self.pl.lines.last().map_or(height, |l| height - l.height + fit_height(pb, l, rp, pb.notes.is_empty()));
-        if !(rp.keep_lines || (rp.keep_next && pb.y + own <= pb.bottom + 0.01)) {
-            return before;
-        }
         // A paragraph closing a section that the next one starts on a new page keeps with
         // nothing: what follows is not on this page (Word ignores Keep with next there; measured for a next-page break, odd and even by analogy).
         let closes_page = pb.next_starts_page && self.p.section.is_some();
+        // Nor does Keep with next move it alone: `next_first_line` gives an empty one no room (#3934).
+        if !(rp.keep_lines || (rp.keep_next && !closes_page && pb.y + own <= pb.bottom + 0.01)) {
+            return before;
+        }
         // A table starts below the paragraph's space after.
         let gap = if matches!(ctx.doc.body.get(self.block + 1).map(|b| &**b), Some(Block::Table(_))) { rp.space_after } else { 0.0 };
         let need = height

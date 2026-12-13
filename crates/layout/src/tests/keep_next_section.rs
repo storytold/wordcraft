@@ -142,3 +142,21 @@ fn a_kept_heading_stays_before_an_empty_closing_paragraph() {
         }
     }
 }
+
+/// A double-spaced empty kept closing paragraph after a kept heading: wherever the heading ends,
+/// the closing paragraph is not moved away from it for its leading. Keep with next doesn't move a
+/// paragraph closing a section before a new page, even when its text fits and its leading doesn't
+/// (#3934).
+#[test]
+fn a_kept_heading_is_not_left_behind_by_a_double_spaced_closing_paragraph() {
+    crate::test_fonts();
+    for tenths in 1..=200 {
+        let mut d = build(9, true, SectionStart::NextPage, true, true);
+        if let Some(Block::Para(last)) = d.body.get_mut(9).map(Arc::make_mut) {
+            last.props.line_spacing = Some(LineSpacing::Multiple(2.0));
+        }
+        d.body.insert(9, wordcraft_doc::para_block(exact("Heading", tenths as f32 / 10.0, true)));
+        let l = lay(&d);
+        assert_eq!(page_of(&l, 9), page_of(&l, 10), "a {} pt heading", tenths as f32 / 10.0);
+    }
+}
