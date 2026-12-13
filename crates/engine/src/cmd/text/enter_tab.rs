@@ -75,6 +75,15 @@ fn sample_expansion_paragraphs(s: &Session) -> Option<usize> {
     sample_formula(&para.text).map(|(paragraphs, _, _)| paragraphs)
 }
 
+/// `text.lineBreak`: Shift+Enter. A one-line plain text control (or a check box or list) takes no
+/// line break, as it takes no paragraph break: it stays one line.
+pub(super) fn line_break(s: &mut Session, _: &Value) -> CmdResult {
+    if crate::cmd::controls::refuses_paragraph(s) {
+        return sel_result(s);
+    }
+    super::unicode::insert_break(s, '\n')
+}
+
 /// `text.newParagraph`: Enter, unless the selection is in a control that takes no paragraph break.
 pub(super) fn new_paragraph(s: &mut Session, _: &Value) -> CmdResult {
     // Enter in a one-line plain text control (or a check box or list), or on a selected picture or

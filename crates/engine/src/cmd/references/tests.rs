@@ -697,6 +697,80 @@ fn a_toc_replaced_right_before_a_table_still_lands_the_caret_in_a_paragraph() {
     assert!(matches!(&*s.doc.body[new_end + 1], Block::Para(_)));
 }
 
+/// #8301: a TOC whose next block is another generated list's title/field paragraph must put a
+/// fresh paragraph between them, not put the caret at the start of that list's title.
+#[test]
+fn a_toc_before_another_generated_list_leaves_the_caret_in_a_fresh_paragraph() {
+    for (command, params) in [
+        ("references.bibliography", json!({})),
+        ("references.index", json!({})),
+        ("references.tableOfAuthorities", json!({})),
+        ("references.tableOfFigures", json!({})),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run(command, &params).unwrap_or_else(|e| panic!("{command}: {e:?}"));
+        // Put the TOC at the very start of the list's title paragraph.
+        s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(0), off: 0 });
+        s.run("references.toc", &json!({"levels": 2})).unwrap();
+
+        let (_, end) = toc_range(&s).unwrap();
+        let after = s.doc.body.get(end + 1).and_then(|b| b.as_para()).expect("a fresh paragraph right after the TOC");
+        assert!(after.is_empty(), "{command}: the caret's paragraph is fresh, got {:?}", after.plain_text());
+        assert_eq!(s.sel.focus.path, Path::top(end + 1), "{command}: the caret is after the TOC, not in the list title");
+
+        let title = s.doc.body.get(end + 2).and_then(|b| b.as_para()).expect("the generated list's title paragraph");
+        let before = title.plain_text();
+        s.run("text.insert", &json!({"text": "Intro"})).unwrap();
+        let after = s.doc.body.get(end + 1).and_then(|b| b.as_para()).expect("the fresh paragraph");
+        assert_eq!(after.plain_text(), "Intro", "{command}: the typed text is in the fresh paragraph");
+        let title = s.doc.body.get(end + 2).and_then(|b| b.as_para()).unwrap();
+        assert_eq!(title.plain_text(), before, "{command}: typing after the TOC does not enter the list's title");
+
+        // Two undos: the typed text, then the whole TOC command (table + inserted paragraph).
+        s.run("edit.undo", &json!({})).unwrap();
+        s.run("edit.undo", &json!({})).unwrap();
+        assert!(toc_range(&s).is_none(), "{command}: one undo removes the table and the paragraph it added");
+    }
+}
+
+#[test]
+fn a_toc_before_a_wrapped_bibliography_leaves_room_for_body_text() {
+    let first_entry = "Cached first entry";
+    let last_entry = "Cached last entry";
+    let mut doc = wordcraft_doc::Document::from_text(&format!("{first_entry}\n{last_entry}\nBody after the list."));
+    let props = CharProps::default();
+    doc.para_mut(StoryRef::Body, &Path::top(0))
+        .unwrap()
+        .insert_object(0, InlineObject::FieldStart { instr: "BIBLIOGRAPHY".into(), locked: false, dirty: false }, &props)
+        .unwrap();
+    doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().insert_object(last_entry.len(), InlineObject::FieldEnd, &props).unwrap();
+
+    let mut s = Session::new(doc);
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(0), off: 0 });
+    s.run("references.toc", &json!({ "levels": 2 })).unwrap();
+
+    let (_, end) = toc_range(&s).unwrap();
+    assert_eq!(s.sel.focus, Pos { story: StoryRef::Body, path: Path::top(end + 1), off: 0 });
+    assert!(s.doc.para_at(&s.sel.focus).unwrap().is_empty());
+    let ranges = s.doc.field_ranges(StoryRef::Body);
+    let [bibliography] = ranges.as_slice() else { panic!("expected one balanced bibliography field, got {ranges:?}") };
+    assert_eq!(bibliography.instr, "BIBLIOGRAPHY");
+    assert_eq!(bibliography.start, Pos { story: StoryRef::Body, path: Path::top(end + 2), off: 0 });
+    assert_eq!(bibliography.end, Pos { story: StoryRef::Body, path: Path::top(end + 3), off: last_entry.len() });
+    assert_eq!(s.doc.para_at(&bibliography.start).unwrap().plain_text(), first_entry);
+    assert_eq!(s.doc.para_at(&bibliography.end).unwrap().plain_text(), last_entry);
+
+    let body_text = "A new paragraph after the contents.";
+    s.run("text.insert", &json!({ "text": body_text })).unwrap();
+    s.run("references.updateFields", &json!({ "all": true })).unwrap();
+
+    let (_, end) = toc_range(&s).unwrap();
+    assert_eq!(s.doc.body[end + 1].as_para().unwrap().plain_text(), body_text);
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(!text.contains(first_entry) && !text.contains(last_entry), "the bibliography must have been refreshed: {text:?}");
+    assert!(text.contains("Body after the list."));
+}
+
 /// Inserting a table of contents in the middle of a document places the caret in the paragraph
 /// right after the table and leaves the text above and below it unchanged.
 #[test]
@@ -1309,4 +1383,38 @@ fn output_gives_every_reference_its_bookmarks_text() {
     let expected: Vec<String> = targets.iter().map(|t| super::bookmark_text(&s.doc, t).unwrap_or_else(|| REFERENCE_NOT_FOUND.to_string())).collect();
     assert_eq!(results, expected);
     assert_eq!(results, ["First target", "Second target", "First target", REFERENCE_NOT_FOUND, "First target"]);
+}
+
+/// #9927: a file from elsewhere may not define the contents and caption styles. The commands that
+/// put paragraphs in them bring them in, so no paragraph names a style the document lacks.
+#[test]
+fn a_contents_table_and_a_caption_bring_the_styles_they_use() {
+    let mut doc = wordcraft_doc::Document::new();
+    let gone: Vec<String> =
+        doc.styles.styles.iter().map(|st| st.id.clone()).filter(|id| id.starts_with("TOC") || id == "Caption" || id == "Heading1").collect();
+    for id in &gone {
+        std::sync::Arc::make_mut(&mut doc.styles).remove(id);
+    }
+    let mut s = Session::new(doc);
+    for (text, style) in [("One", "Heading 2"), ("Two", "Heading 3"), ("Body", "Normal")] {
+        s.run("text.insert", &json!({"text": text})).unwrap();
+        s.run("para.style", &json!({"style": style})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+    }
+    s.run("references.caption", &json!({"label": "Table", "text": "A caption"})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    let used: std::collections::BTreeSet<String> =
+        s.doc.para_paths(StoryRef::Body).iter().filter_map(|p| s.doc.para(StoryRef::Body, p)?.props.style.clone()).collect();
+    for id in ["TOCHeading", "TOC2", "TOC3", "Caption"] {
+        assert!(used.contains(id), "{id} is used: {used:?}");
+    }
+    let undefined: Vec<&String> = used.iter().filter(|id| s.doc.styles.get(id).is_none()).collect();
+    assert!(undefined.is_empty(), "styles used without a definition: {undefined:?}");
+    // The contents heading's style is based on Heading 1, which comes with it; a level with no
+    // entry stays out.
+    assert!(s.doc.styles.get("Heading1").is_some());
+    assert!(s.doc.styles.get("TOC1").is_none() && s.doc.styles.get("TOC4").is_none());
+    let indent = |id: &str| s.doc.styles.get(id).and_then(|st| st.para.indent_left).unwrap_or(0.0);
+    assert!(indent("TOC3") > indent("TOC2"), "a deeper level is indented further");
 }

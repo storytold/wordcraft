@@ -19,6 +19,7 @@ use super::underline::underline_menu;
 use egui::vec2;
 use serde_json::Value;
 
+use super::insert::symbol_tip;
 use super::{Ui, WordApp, json};
 use crate::colors::{Remember, Target};
 
@@ -114,12 +115,14 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
     );
     if let Some(f) = &picked {
         let _ = app.run("format.font", json!({"name": f}));
-        // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233).
-        // Up, Down and the wheel step the font while keeping focus in the box (#9247).
-        let held = ui.ctx().memory(|m| m.focused());
-        if !stepped_in_box(ui.ctx(), &edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id)) {
-            app.canvas.focus_page(ui.ctx());
-        }
+    }
+    // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233, #5580), also when
+    // Enter follows Up, Down or the wheel steps with nothing left to apply.
+    // Up, Down and the wheel step the font while keeping focus in the box (#9247).
+    let finished = picked.is_some() || (edit.submitted && !edit.unparsed && !current.is_empty());
+    let held = ui.ctx().memory(|m| m.focused());
+    if finished && !stepped_in_box(ui.ctx(), &edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id)) {
+        app.canvas.focus_page(ui.ctx());
     }
 }
 
@@ -143,13 +146,12 @@ fn font_size_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
     {
         let _ = app.run("format.size", json!({"size": x}));
     }
-    // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233).
+    // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233, #5580), also when
+    // Enter follows Up, Down or the wheel steps with nothing left to apply.
     // Up, Down and the wheel step the size while keeping focus in the box (#9351).
     let held = ui.ctx().memory(|m| m.focused());
-    if edit.events.committed().is_some()
-        && !stepped_in_box(ui.ctx(), &edit, wheel_commit)
-        && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id))
-    {
+    let finished = edit.events.committed().is_some() || (edit.submitted && !edit.unparsed && current.trim().parse::<f64>().is_ok());
+    if finished && !stepped_in_box(ui.ctx(), &edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id)) {
         app.canvas.focus_page(ui.ctx());
     }
 }
@@ -176,18 +178,10 @@ fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
     if armed && !sticky {
         button = button.variant(Variant::look(Emphasis::Outline, Tone::Accent));
     }
-    if button.show(ui).clicks == 2 {
-        painter_double_click(app);
+    let clicks = button.show(ui).clicks;
+    if clicks > 0 && ui.input(|i| i.pointer.any_released()) {
+        app.note_format_painter_release(ui.ctx(), clicks == 2);
     }
-}
-
-/// A double-click fires `clicked()` twice, so by now the painter has been armed and disarmed again.
-/// Arm it once more, this time sticky.
-pub(super) fn painter_double_click(app: &mut WordApp) {
-    if app.session.painter.is_some() {
-        let _ = app.run("edit.formatPainter", json!({}));
-    }
-    let _ = app.run("edit.formatPainter", json!({"sticky": true}));
 }
 
 /// The bullets of the Bullet Library, in tile order.
@@ -222,7 +216,7 @@ fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         .natural_height(true)
         .show_items(ui, &source, &mut |c, _| {
             let c: &'static str = c;
-            Tile::new(c).thumb(ThumbAspect::SQUARE, move |cx, r| paint_bullet(cx, r, c))
+            Tile::new(c).thumb(ThumbAspect::SQUARE, move |cx, r| paint_bullet(cx, r, c)).tooltip(symbol_tip(c, ""))
         });
     for event in &out.response.events {
         if let CollectionEvent::Activate(c) = event {
@@ -294,24 +288,25 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     let st = wordcraft_engine::cmd::format::cached_state(&app.session);
     let flag = |k: &str| st.get(k).and_then(Value::as_bool).unwrap_or(false);
     row.group(ribbon_group("clipboard", "Clipboard", "paste", Some("edit.clipboardPane")), |ui| {
-        // The face opens the menu and runs no command, so its tooltip adds Paste's key itself, as this
-        // platform writes it ("Paste (Ctrl+V)", "Paste (⌘V)" on macOS). The name screen readers read is "Paste".
-        let paste_tip = match craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.paste")).chord {
-            Some(chord) => craft::ui::contract::tooltip::with_chord(tl!("Paste"), &chord, craft::ui::runtime::windows::os_of(ui.ctx())),
-            None => tl!("Paste").to_string(),
-        };
-        let face = Button::new(tl!("Paste").to_string()).icon(IconId::new("paste")).tooltip(paste_tip).arrangement(Arrangement::Stacked);
-        menu_button(ui, face, tl!("Paste").to_string(), Some("edit.paste"), |ui, _| {
-            crate::canvas::context_menu::paste_menu_item(app, ui);
-            for (label, id) in [
-                ("Keep Text Only", "edit.pasteText"),
-                ("Merge Formatting", "edit.pasteMerge"),
-                ("Paste as Nested Table", "edit.pasteNestedTable"),
-                ("Paste Special…", "edit.pasteSpecial"),
-            ] {
-                MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);
-            }
-        });
+        SplitButton::<u8>::command(
+            CommandRef::new("edit.paste"),
+            SplitMenu::Body(Box::new(|ui, _| {
+                crate::canvas::context_menu::paste_menu_item(app, ui);
+                for (label, id) in [
+                    ("Keep Text Only", "edit.pasteText"),
+                    ("Merge Formatting", "edit.pasteMerge"),
+                    ("Paste as Nested Table", "edit.pasteNestedTable"),
+                    ("Paste Special…", "edit.pasteSpecial"),
+                ] {
+                    MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);
+                }
+            })),
+        )
+        .label(tl!("Paste").to_string())
+        .arrow_label(crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("Paste"))]))
+        .icon(IconId::new("paste"))
+        .arrangement(Arrangement::Stacked)
+        .show(ui);
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             for (icon, label, id) in [("cut", "Cut", "edit.cut"), ("copy", "Copy", "edit.copy")] {
                 Button::command(CommandRef::new(id))
@@ -772,11 +767,7 @@ mod tests {
             wheel_commits: Vec<bool>,
         }
 
-        let entries = vec![
-            craft::ui::contract::Entry::new("14".to_owned(), "14"),
-            craft::ui::contract::Entry::new("15".to_owned(), "15"),
-            craft::ui::contract::Entry::new("16".to_owned(), "16"),
-        ];
+        let entries: Vec<craft::ui::contract::Entry<String>> = Vec::new();
         let mut h = crate::test_harness::builder().with_size(vec2(320.0, 120.0)).build_ui_state(
             move |ui, state: &mut State| {
                 let key = egui::Id::unique("test.wheelRun");
@@ -806,24 +797,33 @@ mod tests {
         h.step();
         h.step();
 
-        // Scroll outside the box in the same pass as typing a draft, then commit with Tab (no Enter).
+        // Type "1" first so the draft gesture is already active, then wheel outside the box in the
+        // same pass as typing "7", then commit by clicking outside (no Enter).
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         h.step();
         h.step();
-        h.event(egui::Event::PointerMoved(egui::pos2(box_rect.max.x + 80.0, box_rect.max.y + 40.0)));
-        h.event(egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: egui::Modifiers::NONE,
-            source: egui::MouseWheelSource::Wheel,
-        });
-        h.event(egui::Event::Text("15".into()));
+        h.event(egui::Event::Text("1".into()));
         h.step();
-        h.key_press(egui::Key::Tab);
+        let outside = egui::pos2(box_rect.max.x + 80.0, box_rect.max.y + 40.0);
+        h.event(egui::Event::PointerMoved(outside));
+        h.step();
+        h.input_mut().events.extend([
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, -1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Wheel,
+            },
+            egui::Event::Text("7".into()),
+        ]);
+        h.step();
+        h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
         h.step();
         h.step();
-        assert_eq!(h.state().size, "15");
+        assert_eq!(h.state().size, "17");
         assert_eq!(h.state().wheel_commits, vec![false], "wheel outside box must not start a wheel run");
     }
 }

@@ -1,6 +1,6 @@
 # Layout test fonts
 
-Layout unit tests use only the 13 font files already pinned under `assets/fonts/`: Source Sans 3,
+Layout unit tests use only the 16 font files already pinned under `assets/fonts/`: Source Sans 3,
 Source Serif 4, Inter and JetBrains Mono, with their bundled styles. Family listings also include
 legacy style names such as Inter Medium. They do not load installed fonts, user font preferences,
 or the optional `CRAFT_FONTS_DIR` input. No download or extra font checkout is required.
@@ -15,7 +15,7 @@ whose faces may be in the shaping or math caches. Other test binaries and applic
 keep their normal font discovery behavior.
 
 Uninstalled requested families use the normal substitution lists, restricted to this fixed set.
-In particular, the default Aptos request resolves to Source Sans 3. These fonts are not Calibri
+In particular, a request for Aptos, which Word documents name, resolves to Inter. These fonts are not Calibri
 metric substitutes: Word measurements remain reference behavior, while fixture dimensions must
 account for the pinned font's metrics. Do not recalibrate a fixture from the same layout behavior
 it is meant to test. When changing a pagination fixture, check that undoing its original layout

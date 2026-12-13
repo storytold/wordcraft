@@ -86,6 +86,28 @@ pub fn font_picker<'a>(
     }
 }
 
+/// The font name a pick of `family`'s `style` row writes into a run, as Word names a face: the
+/// face's own legacy family name (name ID 1: "Inter Medium" in the family "Inter"), else the
+/// family plus the style's words other than Regular, Bold and Italic ("Avenir" + "Light" →
+/// "Avenir Light"). Bold and italic stay styles within the family, so "Bold" names the family.
+pub(crate) fn picked_face_name(catalog: &Catalog, family: &str, style: &str) -> String {
+    let faces = catalog.styles(family);
+    match faces.iter().find(|f| f.style.eq_ignore_ascii_case(style)) {
+        Some(face) => face.legacy_family.clone().unwrap_or_else(|| wordcraft_fonts::legacy_family(&face.family, &face.style)),
+        None => wordcraft_fonts::legacy_family(family, style),
+    }
+}
+
+/// A pick from an expanded family's style rows commits the family alone: name the picked face
+/// instead ([`picked_face_name`]), in `family` and in the output's pick, so Light sets the light
+/// face rather than the family's regular one (#8340).
+pub(crate) fn name_picked_face(out: &mut FontPickerOutput, family: &mut String, catalog: &Catalog) {
+    let (Some(picked), Some(style)) = (out.picked.as_deref(), out.picked_style.as_deref()) else { return };
+    let name = picked_face_name(catalog, picked, style);
+    family.clone_from(&name);
+    out.picked = Some(name);
+}
+
 /// The ribbon's and mini toolbar's font box over `family`. Add Font… and Load System Installed
 /// Fonts… run their commands here; the output carries the pick and its hover preview.
 pub fn font_box(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>, family: &mut String) -> FontPickerOutput {
@@ -93,7 +115,8 @@ pub fn font_box(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>, family:
     let rows = actions();
     let catalog = app.font_catalog();
     // PLAN: assumed `UiState::font_picker: FontPickerSettings`, replacing `recent_fonts` (app-hub).
-    let out = font_picker(label, Bind::bound(family), &catalog, Bind::bound(&mut app.ui.font_picker), &rows, warning.as_deref()).show(ui);
+    let mut out = font_picker(label, Bind::bound(family), &catalog, Bind::bound(&mut app.ui.font_picker), &rows, warning.as_deref()).show(ui);
+    name_picked_face(&mut out, family, &catalog);
     if let Some(command) = out.action.and_then(action_command) {
         let _ = app.run(command, json!({}));
     }
