@@ -3125,6 +3125,46 @@ fn manage_styles_opens_on_caret_style() {
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
 }
 
+/// #5833: opening Modify Style and clicking OK with no edits preserves the style's own properties
+/// without saving unedited values, so derived styles continue inheriting updates from their base style.
+#[test]
+fn modify_style_ok_with_no_edits_preserves_own_properties_and_base_inheritance() {
+    let mut app = app_with("Some document text.");
+    app.run("styles.create", json!({"name": "BaseStyle", "basedOn": "Normal"})).unwrap();
+    app.run("styles.modify", json!({"style": "BaseStyle", "chr": {"size": 18.0}, "para": {"indentLeft": 36.0, "align": "center"}})).unwrap();
+    app.run("styles.create", json!({"name": "DerivedStyle", "basedOn": "BaseStyle"})).unwrap();
+
+    // DerivedStyle initially inherits BaseStyle's properties.
+    let rp_init = app.session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some("DerivedStyle".into()), ..Default::default() });
+    assert_eq!(rp_init.indent_left, 36.0);
+    assert_eq!(rp_init.align, wordcraft_doc::Align::Center);
+
+    let st_before = app.session.doc.styles.get("DerivedStyle").unwrap();
+    assert!(st_before.para.indent_left.is_none());
+    assert!(st_before.para.align.is_none());
+    assert!(st_before.chr.size.is_none());
+
+    // Open Modify Style for DerivedStyle and click OK with no edits.
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+    open_named(&mut h, "modifyStyle", json!({"style": "DerivedStyle"}));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    // DerivedStyle's own properties remain unset, avoiding shadowing of base style properties.
+    let st_after = h.state().session.doc.styles.get("DerivedStyle").unwrap();
+    assert_eq!(st_after.para.indent_left, None, "DerivedStyle must not store own indentLeft");
+    assert_eq!(st_after.para.align, None, "DerivedStyle must not store own align");
+    assert_eq!(st_after.chr.size, None, "DerivedStyle must not store own size");
+
+    // Later edits to BaseStyle still reach DerivedStyle.
+    h.state_mut().run("styles.modify", json!({"style": "BaseStyle", "para": {"indentLeft": 72.0}})).unwrap();
+
+    let rp_propagated =
+        h.state().session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some("DerivedStyle".into()), ..Default::default() });
+    assert_eq!(rp_propagated.indent_left, 72.0, "DerivedStyle must follow BaseStyle updates");
+}
+
 // ---------------------------------------------------------------- Normal template (#4237)
 
 type Store = std::sync::Arc<wordcraft_engine::normal_template::MemoryStore>;

@@ -367,6 +367,74 @@ fn select_balloon_card(h: &mut H, id: u32) {
     assert_eq!(h.state().canvas.selected_balloon(), Some(id), "the click selected the balloon");
 }
 
+/// Selecting either comment on the same line marks just that range, while the ordinary page
+/// shading stays and the document selection remains a caret. Turning markup off hides both.
+#[test]
+fn selecting_a_balloon_emphasizes_its_own_commented_range() {
+    use wordcraft_layout::display::{Draw, page_display};
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Amber and Violet")), Default::default());
+    let mut ids = Vec::new();
+    for word in ["Amber", "Violet"] {
+        app.run("select.text", json!({"text": word})).unwrap();
+        ids.push(app.run("review.newComment", json!({"text": word})).unwrap()["id"].as_u64().unwrap() as u32);
+    }
+    app.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = window(app);
+    let anchors = wordcraft_engine::cmd::review::comment_list(&h.state().session);
+    let backgrounds = |app: &WordApp, layout: &DocLayout| {
+        let opts = page_render_options(app, false);
+        page_display(&app.session.doc, &layout.pages[0], &opts.display)
+            .into_iter()
+            .filter_map(|draw| if let Draw::Fill { rect, color, .. } = draw { Some((rect, color)) } else { None })
+            .collect::<Vec<_>>()
+    };
+    fn outlined(shape: &egui::Shape, target: Rect) -> bool {
+        match shape {
+            egui::Shape::Vec(children) => children.iter().any(|shape| outlined(shape, target)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().any(|child| outlined(&child.shape, target)),
+            egui::Shape::Rect(rect) => {
+                rect.stroke.width > 0.0
+                    && rect.fill == Color32::TRANSPARENT
+                    && (rect.rect.min - target.min).length() < 1.0
+                    && (rect.rect.max - target.max).length() < 1.0
+            }
+            _ => false,
+        }
+    }
+    let has_outline = |h: &H, page_rect: (usize, wordcraft_geom::Rect)| {
+        let target = screen_rects(&[page_rect], &h.state().canvas.shown.pages)[0];
+        h.output().shapes.iter().any(|shape| outlined(&shape.shape, target))
+    };
+    let layout = h.state_mut().session.layout();
+    let ordinary = backgrounds(h.state(), &layout);
+    assert!(comment_mark::ranges(h.state(), &layout).is_empty());
+    assert_eq!(ordinary.len(), 2, "both commented words have ordinary shading");
+    assert!(ordinary.iter().all(|(rect, _)| !has_outline(&h, (0, *rect))));
+    for (index, id) in ids.into_iter().enumerate() {
+        select_balloon_card(&mut h, id);
+        let layout = h.state_mut().session.layout();
+        let session = &h.state().session;
+        assert!(session.sel.is_collapsed());
+        assert_eq!(Some(&session.sel.focus), anchors.iter().find(|(comment, _)| *comment == id).and_then(|(_, pos)| pos.as_ref()));
+        let marks = comment_mark::ranges(h.state(), &layout);
+        assert_eq!(marks.len(), 1);
+        let mark = marks[0].1;
+        let center = |r: wordcraft_geom::Rect| wordcraft_geom::Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
+        assert!(mark.contains(center(ordinary[index].0)));
+        assert!(!mark.contains(center(ordinary[1 - index].0)));
+        assert!(has_outline(&h, marks[0]), "the selected range is outlined in the canvas frame");
+        assert!(!has_outline(&h, (0, ordinary[1 - index].0)));
+        assert_eq!(backgrounds(h.state(), &layout), ordinary);
+    }
+    h.state_mut().session.view.show_markup = false;
+    h.app_frame();
+    let layout = h.state_mut().session.layout();
+    assert!(comment_mark::ranges(h.state(), &layout).is_empty());
+    assert!(backgrounds(h.state(), &layout).is_empty());
+    assert!(ordinary.iter().all(|(rect, _)| !has_outline(&h, (0, *rect))));
+}
+
 /// Types `text` into the field that has the keyboard.
 fn type_in(h: &mut H, text: &str) {
     h.event(egui::Event::Text(text.into()));
@@ -390,21 +458,23 @@ fn draft_text(app: &WordApp) -> Option<String> {
     app.canvas.comments.editing.as_ref().map(|(_, _, text)| text.clone())
 }
 
-/// Whether this frame painted `text` inside `rect`: the balloon's own text. Not an accessible name, which holds the
-/// same words while nothing is drawn: the card's name is built from the stored comment (so it reads "Original" even
-/// while the card shows a draft), the picture Size dialog's "Original size" and Compare's "Original document" hold the
-/// word too (#9218). A text its clip hides (a card scrolled out of the balloon column) is not painted either.
-fn paints_inside(h: &H, rect: Rect, text: &str) -> bool {
-    fn walk(shape: &egui::Shape, visible: Rect, text: &str) -> bool {
+/// Checks matching text shapes using the frame's clip and the caller's bounds check.
+fn frame_paints_text(h: &H, text: &str, visible: impl Fn(Rect, Rect) -> bool) -> bool {
+    fn walk(shape: &egui::Shape, clip: Rect, text: &str, visible: &impl Fn(Rect, Rect) -> bool) -> bool {
         match shape {
-            egui::Shape::Text(t) => t.galley.text().contains(text) && visible.contains_rect(shape.visual_bounding_rect()),
-            egui::Shape::Vec(children) => children.iter().any(|child| walk(child, visible, text)),
+            egui::Shape::Text(t) => t.galley.text().contains(text) && visible(clip, shape.visual_bounding_rect()),
+            egui::Shape::Vec(children) => children.iter().any(|child| walk(child, clip, text, visible)),
             _ => false,
         }
     }
-    h.output().shapes.iter().any(|clipped| {
-        let visible = rect.intersect(clipped.clip_rect);
-        visible.is_positive() && walk(&clipped.shape, visible, text)
+    h.output().shapes.iter().any(|shape| walk(&shape.shape, shape.clip_rect, text, &visible))
+}
+
+/// Whether the frame fully paints the matching text inside the given rect and clip.
+fn paints_inside(h: &H, rect: Rect, text: &str) -> bool {
+    frame_paints_text(h, text, |clip, bounds| {
+        let visible = rect.intersect(clip);
+        visible.is_positive() && visible.contains_rect(bounds)
     })
 }
 
@@ -499,16 +569,31 @@ fn a_refused_comment_edit_keeps_the_draft() {
 /// #1348: Escape in a balloon throws the draft away and shows the comment's text again, and leaving the field writes nothing.
 #[test]
 fn escape_reverts_a_comment_draft() {
+    use egui_kittest::kittest::NodeT;
+
     // Zero post-build settle frames keep the test fast (`sized_window` with `with_max_steps(0)` still runs kittest's
     // initial build frame, which populates `balloon_rects` before `click_balloon` clicks). The window stays wide enough
     // for the click on the page's centre to land on the page, not on a balloon.
     let (mut h, id) = comment_harness_in(egui::vec2(1440.0, 900.0), 0);
     let card = |h: &H| h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    let draft_in_access_tree = |h: &H| {
+        h.query_all(egui_kittest::kittest::By::new()).any(|node| {
+            node.accesskit_node().label().is_some_and(|label| label.contains("Discarded"))
+                || node.value().is_some_and(|value| value.contains("Discarded"))
+        })
+    };
+    let window_paints_draft = |h: &H| {
+        let window = h.ctx.content_rect();
+        frame_paints_text(h, "Discarded", |clip, bounds| window.intersect(clip).intersect(bounds).is_positive())
+    };
+
     click_balloon(&mut h, id);
     type_in(&mut h, "Discarded ");
     assert!(draft_text(h.state()).is_some_and(|d| d.contains("Discarded")), "the draft was recorded before Escape");
     assert!(edit_field(&h).and_then(|n| n.value()).is_some_and(|v| v.contains("Discarded")), "the Edit field showed the typed draft before Escape");
-    assert!(paints_inside(&h, card(&h), "Discarded"), "and the balloon paints it before Escape");
+    assert!(paints_inside(&h, card(&h), "Discarded"), "the balloon paints the draft before Escape");
+    assert!(draft_in_access_tree(&h), "the window's accessibility tree exposes the draft before Escape");
+    assert!(window_paints_draft(&h), "the window paints the draft before Escape");
     h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
     h.app_frame();
     assert_eq!(draft_text(h.state()), None, "the draft is gone");
@@ -519,6 +604,8 @@ fn escape_reverts_a_comment_draft() {
     // satisfy this even if the balloon painted nothing (#9218).
     assert!(paints_inside(&h, card(&h), "Original"), "the balloon paints the comment's original text again");
     assert!(!paints_inside(&h, card(&h), "Discarded"), "no discarded draft remains painted in the balloon");
+    assert!(!draft_in_access_tree(&h), "no accessible name or value still exposes the discarded draft");
+    assert!(!window_paints_draft(&h), "no visible part of the discarded draft is painted anywhere in the window");
     leave_field(&mut h);
     assert_eq!(h.state().canvas.selected_balloon(), None, "the click on the page left the balloon");
     assert_eq!(comment_text(h.state(), id), "Original", "and nothing is written later");
