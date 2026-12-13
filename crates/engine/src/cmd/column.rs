@@ -247,7 +247,10 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     let text = rows.join("\n");
     let media = s.doc.media_of_blocks(&blocks);
     let f = Fragment::new(blocks, parts, media);
-    super::edit::copy_result(s, f, text)
+    // A style-column copy is a real copy: record it in the Clipboard pane history just like
+    // ordinary Copy, so it can still be retrieved after a later copy replaces the clipboard
+    // (#10123 round-3 review).
+    super::edit::copy_result_with_history(s, f, text)
 }
 
 /// Delete each row's piece (bottom up, so earlier positions stay valid) and leave the caret at

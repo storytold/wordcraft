@@ -42,9 +42,64 @@ fn has_text_sel(s: &Session) -> Option<&'static str> {
     if s.sel.is_collapsed() { Some("nothing is selected") } else { None }
 }
 
-/// Something to cut: text, an object, or whole table cells (an empty cell's selection has no length, #1744).
+/// Something to cut: text, an object, whole table cells (an empty cell's selection has no length,
+/// #1744), or a disjoint instance selection whose anchor happens to sit on an empty paragraph.
+/// `styles.selectAll` leaves `sel` on the first instance; for `"\nBody"` that first paragraph is
+/// empty while the column still holds `Body`, so Copy/Cut must stay enabled.
 fn has_sel(s: &Session) -> Option<&'static str> {
-    if s.sel.is_collapsed() && s.cell_range().is_none() { Some("nothing is selected") } else { None }
+    if s.sel.is_collapsed() && s.cell_range().is_none() {
+        let column_has_text = s.column_segments().is_some_and(|segs| {
+            segs.iter().any(|(a, b)| {
+                a.story == b.story
+                    && a.path == b.path
+                    && s.doc.para(a.story, &a.path).is_some_and(|p| p.clamp(a.off) < p.clamp(b.off))
+            })
+        });
+        // Styles › Select All Instances can produce a collapsed 0..1 paragraph-mark segment on
+        // an empty paragraph. Both offsets clamp to 0, so it has no text length, but the mark is
+        // explicitly selected and the column copier must still see it (#10123 review).
+        let mark_instance = crate::cmd::para::styles::is_style_column(s)
+            && s.column_segments().is_some_and(|segs| {
+                segs.iter().any(|(a, _)| {
+                    s.doc.para(a.story, &a.path).is_some_and(|p| p.is_empty())
+                })
+            });
+        if !column_has_text && !mark_instance {
+            return Some("nothing is selected");
+        }
+    }
+    None
+}
+
+/// Cut must not claim success when the only thing selected is a paragraph mark that column
+/// dispatch cannot delete (both endpoints clamp to the same offset, so its segment is skipped).
+/// Copy of that mark stays available: it is a real, copyable instance. Refuse Cut only in this
+/// narrow state — a disjoint selection with any deletable text still cuts normally (#10123
+/// post-push review).
+fn has_cuttable(s: &Session) -> Option<&'static str> {
+    if let Some(why) = has_sel(s) {
+        return Some(why);
+    }
+    if crate::cmd::para::styles::is_style_column(s)
+        && s.column_segments().is_some_and(|segs| {
+            // A mixed column (an empty mark plus deletable text elsewhere) must also refuse:
+            // column Cut skips the mark, so it would otherwise delete only part of the reported
+            // selection. Text-only columns have no such segment and stay cuttable (#10123 review).
+            segs.iter().any(|(a, b)| {
+                if a.story != b.story || a.path != b.path {
+                    return false;
+                }
+                // `to = len + 1` marks a selected paragraph mark. Inspect the original endpoint
+                // before clamping: a nonempty instance with its mark selected is just as
+                // undeletable by column delete as an empty one (#10123 round-2 review).
+                s.doc.para(a.story, &a.path).is_some_and(|p| b.off > p.len())
+                    || s.doc.clamp(a) == s.doc.clamp(b)
+            })
+        })
+    {
+        return Some("the selected mark cannot be cut; copy is still available");
+    }
+    None
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -75,7 +130,7 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .key("Mod+Y / Mod+Shift+Z")
         .pure(),
-        CommandSpec::new("edit.cut", "Cut", LINKED_CLIPBOARD_LOCATION, cut).key("Mod+X").when(has_sel),
+        CommandSpec::new("edit.cut", "Cut", LINKED_CLIPBOARD_LOCATION, cut).key("Mod+X").when(has_cuttable),
         CommandSpec::new("edit.copy", "Copy", LINKED_CLIPBOARD_LOCATION, copy).key("Mod+C / Mod+Insert").pure().when(has_sel),
         // Word's Spike (Ctrl+F3, Ctrl+Shift+F3; ⌘ on the Mac): the AutoText entry "Spike", so Quick
         // Parts and AutoText insert it without emptying it, as in Word.
@@ -212,9 +267,18 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
         None => s.doc.copy_range(&a, &b),
     };
     let text = f.clipboard_text();
+    copy_result_with_history(s, f, text)
+}
+
+/// Export a copy to the clipboard and record it in the Clipboard pane history. Both the ordinary
+/// Copy/Cut path and the style-column path call `copy_result`; share the history write here so a
+/// column copy is retrievable from the pane after a later copy replaces the clipboard
+/// (#10123 round-3 review). The item is added only after `copy_result` exported successfully.
+pub(crate) fn copy_result_with_history(s: &mut Session, f: Fragment, text: String) -> CmdResult {
     let r = copy_result(s, f, text)?;
     if let Some(f) = &s.clipboard {
-        s.clip_history.push(f, &s.clipboard_text);
+        let styles = s.clipboard_styles.clone().unwrap_or_else(|| s.doc.styles.clone());
+        s.clip_history.push(f, &s.clipboard_text, styles);
     }
     Ok(r)
 }
@@ -365,6 +429,10 @@ pub struct ClipItem {
     pub fragment: Fragment,
     /// Its plain text.
     pub text: String,
+    /// The style definitions the fragment's style IDs were resolved against at copy time. An
+    /// item pasted later must use these, not a newer copy's or the current document's sheet
+    /// (#10123 round-4 review).
+    pub(crate) styles: std::sync::Arc<wordcraft_doc::styles::StyleSheet>,
     /// Rough memory use.
     bytes: usize,
 }
@@ -411,7 +479,7 @@ impl ClipHistory {
         self.items.is_empty()
     }
 
-    pub(crate) fn push(&mut self, f: &Fragment, text: &str) {
+    pub(crate) fn push(&mut self, f: &Fragment, text: &str, styles: std::sync::Arc<wordcraft_doc::styles::StyleSheet>) {
         // Text plus per-paragraph overhead, plus the picture bytes the fragment keeps alive.
         let paras = text.matches('\n').count().saturating_add(f.blocks.len()).saturating_add(f.parts.len()).saturating_add(1);
         let media = f.media.values().map(|m| m.len()).fold(0, usize::saturating_add);
@@ -423,7 +491,7 @@ impl ClipHistory {
         if self.items.first().is_some_and(|i| i.text == text && i.fragment == *f) {
             return;
         }
-        self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), bytes });
+        self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), styles, bytes });
         self.items.truncate(CLIP_MAX_ITEMS);
         while self.items.len() > 1 && self.items.iter().map(|i| i.bytes).sum::<usize>() > CLIP_TOTAL_BYTES {
             self.items.pop();
@@ -462,30 +530,42 @@ fn clip_index(s: &Session, v: &Value) -> Result<usize, CmdError> {
 }
 
 /// Paste a collected item through the normal paste path. The clipboard itself stays as it was.
-fn paste_clip(s: &mut Session, f: Fragment) -> CmdResult {
-    let saved = s.clipboard.replace(f);
+/// The item's own style definitions are swapped in too, so its style IDs resolve against the
+/// sheet they were copied from rather than a newer copy or the current document (#10123 round-4
+/// review). Both are restored afterwards even when the paste fails.
+fn paste_clip(s: &mut Session, f: Fragment, styles: std::sync::Arc<wordcraft_doc::styles::StyleSheet>) -> CmdResult {
+    let saved_clip = s.clipboard.replace(f);
+    let saved_styles = s.clipboard_styles.replace(styles);
     let r = paste(s, &json!({}));
-    s.clipboard = saved;
+    s.clipboard_styles = saved_styles;
+    s.clipboard = saved_clip;
     r
 }
 
 fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
     let i = clip_index(s, v)?;
-    let f = s.clip_history.items.get(i).map(|x| x.fragment.clone()).ok_or_else(|| CmdError::Params("no such clipboard item".into()))?;
-    paste_clip(s, f)
+    let item = s.clip_history.items.get(i).ok_or_else(|| CmdError::Params("no such clipboard item".into()))?;
+    let f = item.fragment.clone();
+    let styles = item.styles.clone();
+    paste_clip(s, f, styles)
 }
 
 /// Every collected item, in the order they were copied (one undo step).
 fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
-    let all: Vec<Fragment> = s.clip_history.items.iter().rev().map(|x| x.fragment.clone()).collect();
+    let all: Vec<(Fragment, std::sync::Arc<wordcraft_doc::styles::StyleSheet>)> =
+        s.clip_history.items.iter().rev().map(|x| (x.fragment.clone(), x.styles.clone())).collect();
     let multiple = all.len() > 1;
-    for f in all {
+    for (f, styles) in all {
         if multiple {
             // Insert each item at the end of the last one. Cell paste can overwrite a
-            // previous item or insert rows ahead of it.
-            super::paste::insert_as_is(s, f)?;
+            // previous item or insert rows ahead of it. Style resolution here uses the sheet
+            // carried by the item, as `paste_clip` does for a single item.
+            let saved = s.clipboard_styles.replace(styles);
+            let r = super::paste::insert_as_is(s, f);
+            s.clipboard_styles = saved;
+            r?;
         } else {
-            return paste_clip(s, f);
+            return paste_clip(s, f, styles);
         }
     }
     sel_result(s)

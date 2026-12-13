@@ -2962,6 +2962,34 @@ fn clipboard_pane_collects_copies_and_pastes_one_undoably() {
     assert!(s.run("edit.pasteClipboardItem", &json!({"index": 0})).is_err());
 }
 
+#[test]
+fn clipboard_history_items_carry_their_copy_time_styles() {
+    // A history item must resolve its style IDs against the sheet it was copied from, not a
+    // later copy's or the current document's (#10123 round-4 review). Verify the item keeps the
+    // copy-time snapshot after another copy replaces `clipboard_styles`.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha\nBeta"));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}}));
+    run(&mut s, "edit.copy", json!({}));
+    assert_eq!(s.clip_history.len(), 1);
+    // Give the sheet a marker style id so the two snapshots can be told apart by identity.
+    {
+        let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+        styles.upsert(wordcraft_doc::Style {
+            id: "FirstCopy".into(), name: "FirstCopy".into(),
+            kind: wordcraft_doc::styles::StyleKind::Character, ..Default::default()
+        });
+    }
+    run(&mut s, "select.range", json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 4}}));
+    run(&mut s, "edit.copy", json!({}));
+    assert_eq!(s.clip_history.len(), 2);
+    // The newest item and the live clipboard see the new sheet; the older item keeps its own.
+    let newest_styles = s.clip_history.items()[0].styles.clone();
+    let older_styles = s.clip_history.items()[1].styles.clone();
+    assert!(newest_styles.get("FirstCopy").is_some(), "newest item carries the updated sheet");
+    assert!(older_styles.get("FirstCopy").is_none(), "older item keeps the sheet it was copied with");
+    assert!(!std::sync::Arc::ptr_eq(&newest_styles, &older_styles), "items hold independent snapshots");
+}
+
 fn spiked(s: &Session) -> Option<String> {
     s.building_blocks.get("Spike").map(|f| f.plain_text())
 }

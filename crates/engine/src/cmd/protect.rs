@@ -381,9 +381,9 @@ pub(crate) fn check_before(s: &Session, id: &str, params: &Value) -> Result<bool
 }
 
 /// Formatting limited to a selection of styles: no direct formatting, and no locked style.
-fn check_formatting(s: &Session, id: &str, params: &Value) -> Result<(), CmdError> {
+pub(super) fn check_formatting(s: &Session, id: &str, params: &Value) -> Result<(), CmdError> {
     let style = match id {
-        "para.style" | "format.charStyle" | "table.style" => p::str(params, "style"),
+        "para.style" | "format.charStyle" | "table.style" | "styles.reapply" => p::str(params, "style"),
         "para.normal" => Some("Normal"),
         "para.heading1" => Some("Heading1"),
         "para.heading2" => Some("Heading2"),
@@ -391,7 +391,17 @@ fn check_formatting(s: &Session, id: &str, params: &Value) -> Result<(), CmdErro
         _ => None,
     };
     if let Some(name) = style {
-        let locked = s.doc.styles.styles.iter().any(|st| st.locked && (st.id == name || st.name.eq_ignore_ascii_case(name)));
+        // The requested name/id may have been renamed by `styles.modify`. Resolve it first:
+        // a different style that now displays this name must not lock an unrelated unlocked id.
+        // `table.style` must use the same table-only resolver as the command itself; a renamed
+        // `TableGrid` displaying "Normal" would otherwise be checked against the unlocked
+        // paragraph style "Normal" while the command still applies the locked table style.
+        let resolved = if id == "table.style" {
+            super::table_style::table_style_id(s, name).unwrap_or_else(|| name.to_string())
+        } else {
+            s.doc.styles.find(name).map(|st| st.id.clone()).unwrap_or_else(|| name.to_string())
+        };
+        let locked = s.doc.styles.get(&resolved).is_some_and(|st| st.locked);
         return if locked { Err(CmdError::Disabled(format!("{id}: the style {name:?} is locked in this document"))) } else { Ok(()) };
     }
     let direct = (id.starts_with("format.") && !matches!(id, "format.changeCase" | "format.state" | "format.fontDialog"))
@@ -400,6 +410,7 @@ fn check_formatting(s: &Session, id: &str, params: &Value) -> Result<(), CmdErro
         || id.starts_with("styles.modify")
         || id.starts_with("styles.update")
         || id.starts_with("styles.delete")
+        || id == "tools.cleanUnusedStyles"
         // Direct formatting outside the prefixes: Paste Formatting, and table and cell formatting.
         || matches!(
             id,

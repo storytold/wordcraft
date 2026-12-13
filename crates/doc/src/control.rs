@@ -527,6 +527,32 @@ impl Document {
         self.control_stories().into_iter().map(|story| self.control_ranges(story).iter().filter(|r| r.control.lock.can_edit()).count()).sum()
     }
 
+    /// Whether the paragraph at `path` is enclosed by a table, row or cell content control that
+    /// locks editing. `control_ranges()` cannot see these: table-boundary controls use the
+    /// separate [`ControlWrap`] representation and carry no paragraph offsets, and cell traversal
+    /// does not inherit an enclosing wrapper's lock (#10123 round-4 review). Walk every cell
+    /// ancestor so a paragraph in a nested table inherits an outer wrapper's lock too.
+    pub fn locked_wrapper_at(&self, story: StoryRef, path: &Path) -> bool {
+        let Some(mut blocks) = self.story(story) else { return false };
+        let locked = |w: &ControlWrap| w.open.iter().any(|c| !c.lock.can_edit());
+        let mut i = 0;
+        while i + 2 < path.0.len() {
+            let Some(crate::Block::Table(t)) = blocks.get(path.0[i] as usize).map(|b| &**b) else { break };
+            let row = t.rows.get(path.0[i + 1] as usize);
+            let cell = row.and_then(|r| r.cells.get(path.0[i + 2] as usize));
+            if locked(&t.controls)
+                || row.is_some_and(|r| locked(&r.controls))
+                || cell.is_some_and(|c| locked(&c.controls))
+            {
+                return true;
+            }
+            let Some(next) = cell else { break };
+            blocks = &next.blocks;
+            i += 3;
+        }
+        false
+    }
+
     /// The innermost content control holding `p`.
     pub fn control_at(&self, p: &Pos) -> Option<ControlRange> {
         let para = self.para_at(p)?;
@@ -776,4 +802,42 @@ pub fn walk_controls(bl: &Blocks, f: &mut dyn FnMut(&ContentControl)) {
         }
     }
     go(bl, f, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Block, Paragraph, Table, table::{Cell, Row}};
+
+    fn locked() -> ContentControl {
+        ContentControl { tag: "frozen".into(), lock: ControlLock::SdtContentLocked, ..Default::default() }
+    }
+
+    #[test]
+    fn locked_wrapper_at_checks_table_row_cell_and_nesting() {
+        // A cell paragraph inherits a lock from the enclosing table, row or cell ControlWrap,
+        // which `control_ranges()` cannot see (#10123 round-4 review).
+        let cell_para = || vec![std::sync::Arc::new(Block::Para(Paragraph::new()))];
+        let build = |tw: ControlWrap, rw: ControlWrap, cw: ControlWrap| {
+            let mut d = Document::from_text("outer");
+            let table = Block::Table(Table {
+                controls: tw,
+                rows: vec![Row { controls: rw, cells: vec![Cell { controls: cw, blocks: cell_para(), ..Default::default() }], ..Default::default() }],
+                ..Default::default()
+            });
+            d.body.push(std::sync::Arc::new(table));
+            d
+        };
+        let path = Path(vec![1, 0, 0, 0]);
+        assert!(build(ControlWrap { open: vec![locked()], close: 0 }, Default::default(), Default::default())
+            .locked_wrapper_at(StoryRef::Body, &path), "table wrapper");
+        assert!(build(Default::default(), ControlWrap { open: vec![locked()], close: 0 }, Default::default())
+            .locked_wrapper_at(StoryRef::Body, &path), "row wrapper");
+        assert!(build(Default::default(), Default::default(), ControlWrap { open: vec![locked()], close: 0 })
+            .locked_wrapper_at(StoryRef::Body, &path), "cell wrapper");
+        assert!(!build(Default::default(), Default::default(), Default::default())
+            .locked_wrapper_at(StoryRef::Body, &path), "unlocked wrappers stay editable");
+        let plain = Document::from_text("one\ntwo");
+        assert!(!plain.locked_wrapper_at(StoryRef::Body, &Path::top(0)), "a body paragraph is not wrapper-locked");
+    }
 }

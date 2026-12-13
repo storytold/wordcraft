@@ -14,7 +14,7 @@ use crate::{CmdError, CmdResult, CommandSpec, Session, p};
 mod format;
 mod lists;
 mod outline;
-mod styles;
+pub(crate) mod styles;
 mod tabs_borders;
 mod tools;
 
@@ -25,7 +25,7 @@ pub use lists::{ListButtons, list_buttons, manage_list, touch_all};
 use lists::{list, restart_numbering};
 pub(crate) use outline::{ensure_builtin_style, ensure_heading_style, set_heading};
 use outline::{move_paras, outline_step, sort};
-use styles::{apply_paragraph_style, apply_style, apply_styles, create_style, delete_style, modify_style, set_visibility, style_id, update_to_match};
+use styles::{apply_paragraph_style, apply_style, apply_styles, create_style, delete_style, modify_style, reapply_style, select_all_of_style, set_visibility, style_id, update_to_match};
 pub use tabs_borders::border_sides;
 use tabs_borders::{borders, tabs};
 use tools::{
@@ -198,6 +198,10 @@ pub fn specs() -> Vec<CommandSpec> {
             // `paragraph` (Borders and Shading › Apply to: Paragraph) shades the paragraphs anyway.
             if p::bool(v, "paragraph") != Some(true) {
                 if shades_text(s) {
+                    // A text-only style column can match runs inside content-locked controls.
+                    // The character formatter writes each column range without a lock check, so
+                    // preflight every range before applying the colour (#10123 round-4 review).
+                    format::check_ranges_unlocked(s)?;
                     return super::format::apply(s, &|x| x.shading = c);
                 }
                 // In a table the cells are shaded, to their edges, as in Word: a paragraph's shading stops at the
@@ -249,6 +253,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("styles.create", "Create a Style", "Home › Styles", create_style).params(r#"{"name": string, "basedOn"?: string, "fromSelection"?: bool}"#),
         CommandSpec::new("styles.modify", "Modify Style", "Home › Styles", modify_style).params(r#"{"style": string, "chr"?: CharProps, "para"?: ParaProps (camelCase fields, e.g. "spaceBefore" in points and "pageBreakBefore"), "name"?: string, "next"?: string}"#),
         CommandSpec::new("styles.updateToMatch", "Update Style to Match Selection", "Home › Styles", update_to_match).params(r#"{"style"?: string}"#),
+        CommandSpec::new("styles.selectAll", "Select All Instances", "Home › Styles", select_all_of_style)
+            .params(r#"{"style": string (name or id)} → {"count": number}"#)
+            .pure(),
+        CommandSpec::new("styles.reapply", "Reapply Style", "Home › Styles", reapply_style)
+            .params(r#"{"style": string (name or id)} → {"count": number}"#),
         CommandSpec::new("styles.delete", "Delete Style", "Home › Styles", delete_style).params(r#"{"style": string (name or id; custom styles only)}"#),
         CommandSpec::new("styles.manage", "Manage Styles", "Home › Styles", |s, v| {
             let sort = p::str(v, "sort").unwrap_or("recommended");
@@ -259,7 +268,7 @@ pub fn specs() -> Vec<CommandSpec> {
             s.push_ui_request(json!({"open": "manageStyles"}));
             Ok(list)
         })
-        .params(r#"{"sort"?: "recommended|alphabetical"} → [{id, name, type: "paragraph|character|linked|table", builtIn, inGallery, hidden, basedOn, priority, format}]"#)
+        .params(r#"{"sort"?: "recommended|alphabetical"} → [{id, name, type: "paragraph|character|linked|table", builtIn, inUse, useCount, custom, inGallery, hidden, basedOn, priority, format}]"#)
         .pure(),
         CommandSpec::new("styles.setVisibility", "Show or Hide Style", "Home › Styles", set_visibility)
             .params(r#"{"style": string, "gallery"?: bool (Styles gallery, w:qFormat), "hidden"?: bool (hidden from style lists, w:semiHidden)}"#),
@@ -318,6 +327,31 @@ pub fn specs() -> Vec<CommandSpec> {
 /// cell or box, where it stands for the paragraph with its mark. A selected picture, shape or text
 /// box is its object character, not text (a field's object character is).
 pub fn shades_text(s: &Session) -> bool {
+    // Classify an active style column *before* looking at the primary caret. A fixed-height box
+    // can clip the line after a selected soft break, collapsing both primary endpoints onto the
+    // break's start while the column still holds a nonempty text segment; the caret rules below
+    // would then shade the whole paragraph instead of the selected characters (#10123 round-4).
+    // Ordinary selections keep the caret and object rules unchanged.
+    if styles::is_style_column(s)
+        && let Some(segs) = s.column_segments()
+    {
+        // A mark-bearing instance is a whole-paragraph selection: shade the paragraph.
+        if segs.iter().any(|(_, b)| s.doc.para(b.story, &b.path).is_some_and(|p| b.off > p.len())) {
+            return false;
+        }
+        // A text-only column shades its characters, even when the primary selection covers all
+        // the text of a story's last paragraph. The paragraph fallback below cannot see that
+        // the column carries an exact run with no mark, so it would shade the whole paragraph
+        // (#10123 round-3 review). Keep ordinary (non-column) selections on that heuristic.
+        if segs.iter().any(|(from, to)| {
+            from.story == to.story
+                && from.path == to.path
+                && from.off < to.off
+                && s.doc.para(from.story, &from.path).is_some_and(|p| to.off <= p.len())
+        }) {
+            return true;
+        }
+    }
     let (a, b) = s.sel.ordered();
     if a == b || a.story != b.story || a.path != b.path {
         return false;
@@ -333,5 +367,25 @@ pub fn shades_text(s: &Session) -> bool {
 /// Whether Shading (`para.shading` without `paragraph: true`) shades table cells: the selection is inside one
 /// table and is not text within one paragraph ([`shades_text`]). What reads the colour in effect asks this too.
 pub fn shades_cells(s: &Session) -> bool {
-    !shades_text(s) && super::table::in_one_table(s)
+    if shades_text(s) {
+        return false;
+    }
+    if styles::is_style_column(s) {
+        // Styles › Select All Instances installs a disjoint column. `sel` still points at the
+        // first instance, so `in_one_table` would classify the whole command by that one cell and
+        // shade it while paragraphs outside the table never reach the formatter. Classify the
+        // active column instead: only a column wholly inside one table shades its cells (#10123
+        // review). A mixed selection of whole paragraphs uses paragraph shading.
+        // Identity includes the story and the cell coordinates: a body table and a header table
+        // can share a path, and two instances in different cells of one table still cannot be
+        // written by the primary-only cell writer. Only a column wholly inside one cell/table of
+        // one story can use cell shading (#10123 round-2 review).
+        let cells: Vec<_> = crate::cmd::selected_positions(s)
+            .into_iter()
+            .map(|p| p.path.cell().map(|(table, row, col)| (p.story, table, row, col)))
+            .collect();
+        let Some(Some(first)) = cells.first() else { return false };
+        return cells.iter().all(|c| c.as_ref() == Some(first));
+    }
+    super::table::in_one_table(s)
 }
