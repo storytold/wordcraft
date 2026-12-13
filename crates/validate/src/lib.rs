@@ -11983,7 +11983,7 @@ mod entity_spelling_8183_tests {
         assert!(parent_links.iter().any(|f| f.message.contains("00000004") && f.message.contains("commentEx")), "{parent_rep:?}");
         assert_eq!(parent_rep.verdict, Verdict::Incomplete, "nested paraIdParent must mark Incomplete: {parent_rep:?}");
 
-        // 2. Nested non-key w15:done: dangling parent 99 retained, NO Incomplete from w15:done.
+        // 2. Nested non-key w15:done: dangling parent 99 retained; global attribute-barrier marks Incomplete (as base).
         let ext_nested_done = format!(
             r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY d "1"><!ENTITY nested "&d;">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001" w15:done="&nested;"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000099"/></w15:commentsEx>"#
         );
@@ -11992,9 +11992,9 @@ mod entity_spelling_8183_tests {
             done_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent 00000099")),
             "nested w15:done must not erase dangling parent 99: {done_rep:?}"
         );
-        assert_ne!(done_rep.verdict, Verdict::Incomplete, "nested w15:done must not mark Incomplete: {done_rep:?}");
+        assert_eq!(done_rep.verdict, Verdict::Incomplete, "nested attribute unchecked replacement marks Incomplete as base: {done_rep:?}");
 
-        // 3. Nested non-key w16cid:durableId: missing ID 2 counterpart retained, NO Incomplete from durableId.
+        // 3. Nested non-key w16cid:durableId: missing ID 2 counterpart retained; global attribute-barrier marks Incomplete (as base).
         let literal_ext_1_2 = format!(
             r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
         );
@@ -12006,9 +12006,9 @@ mod entity_spelling_8183_tests {
             durable_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("00000002") && f.message.contains("commentsIds")),
             "nested w16cid:durableId must not erase missing counterpart: {durable_rep:?}"
         );
-        assert_ne!(durable_rep.verdict, Verdict::Incomplete, "nested w16cid:durableId must not mark Incomplete: {durable_rep:?}");
+        assert_eq!(durable_rep.verdict, Verdict::Incomplete, "nested attribute unchecked replacement marks Incomplete as base: {durable_rep:?}");
 
-        // 4. Nested non-key w:rsidR in comments.xml: missing paragraph 2 retained, NO Incomplete from w:rsidR.
+        // 4. Nested non-key w:rsidR in comments.xml: missing paragraph 2 retained; global attribute-barrier marks Incomplete (as base).
         let comments_nested_rsid = format!(
             r#"<?xml version="1.0"?><!DOCTYPE w:comments [<!ENTITY r "00000001"><!ENTITY nested "&r;">]><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w:rsidR="&nested;" w14:paraId="00000001"/></w:comment></w:comments>"#
         );
@@ -12020,7 +12020,7 @@ mod entity_spelling_8183_tests {
             rsid_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("00000002") && f.message.contains("comments.xml")),
             "nested w:rsidR must not erase missing paragraph 2: {rsid_rep:?}"
         );
-        assert_ne!(rsid_rep.verdict, Verdict::Incomplete, "nested w:rsidR must not mark Incomplete: {rsid_rep:?}");
+        assert_eq!(rsid_rep.verdict, Verdict::Incomplete, "nested attribute unchecked replacement marks Incomplete as base: {rsid_rep:?}");
 
         // 5. Positive control: nested key attribute w15:paraId="&nested;" still withholds dependent absence + Incomplete,
         // while keeping readable sibling checks intact.
@@ -12148,5 +12148,359 @@ mod entity_spelling_8183_tests {
             assert!(scan::parse_comments_extended(&xml, 100, &mut g).is_some());
             assert!(g.unresolved(), "{label} must mark parse_comments_extended unresolved");
         }
+    }
+
+    // ---- Round 4 regression tests (Astra delta-3 N1–N5) ----
+
+    #[test]
+    fn r4_n1_nested_comment_and_note_ids_restore_completion_barrier() {
+        let wml = "application/vnd.openxmlformats-officedocument.wordprocessingml.";
+
+        // 1. Matching w:comment/@w:id nested (&n;) -> no false ID-COMMENT-REF, verdict Incomplete.
+        let comment_def_pkg = |id_val: &str| {
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/comments.xml" ContentType="{wml}comments+xml"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:commentReference w:id="1"/></w:r></w:p></w:body></w:document>"#
+                    ),
+                ),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rC" Type="{NS_R}/comments" Target="comments.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/comments.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><!DOCTYPE w:comments [<!ENTITY a "1"><!ENTITY n "&a;"><!ELEMENT w:comments ANY>]><w:comments xmlns:w="{NS_W}"><w:comment w:id="{id_val}"><w:p/></w:comment></w:comments>"#
+                    ),
+                ),
+            ])
+        };
+        let cdef_lit = validate_bytes(&comment_def_pkg("1"));
+        assert_eq!(cdef_lit.verdict, Verdict::Pass, "{cdef_lit:?}");
+        assert!(!cdef_lit.findings.iter().any(|f| f.rule == "ID-COMMENT-REF"), "{cdef_lit:?}");
+        let cdef_nested = validate_bytes(&comment_def_pkg("&n;"));
+        assert!(
+            !cdef_nested.findings.iter().any(|f| f.rule == "ID-COMMENT-REF"),
+            "nested comment/@w:id must not emit false ID-COMMENT-REF: {cdef_nested:?}"
+        );
+        assert_eq!(cdef_nested.verdict, Verdict::Incomplete, "{cdef_nested:?}");
+
+        // 2. Matching w:footnote/@w:id nested (&n;) -> no false REF-NOTE, verdict Incomplete.
+        let footnote_pkg = |id_val: &str| {
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/footnotes.xml" ContentType="{wml}footnotes+xml"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#
+                    ),
+                ),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rF" Type="{NS_R}/footnotes" Target="footnotes.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/footnotes.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><!DOCTYPE w:footnotes [<!ENTITY a "1"><!ENTITY n "&a;"><!ELEMENT w:footnotes ANY>]><w:footnotes xmlns:w="{NS_W}"><w:footnote w:id="{id_val}"><w:p/></w:footnote></w:footnotes>"#
+                    ),
+                ),
+            ])
+        };
+        let fn_lit = validate_bytes(&footnote_pkg("1"));
+        assert_eq!(fn_lit.verdict, Verdict::Pass, "{fn_lit:?}");
+        let fn_nested = validate_bytes(&footnote_pkg("&n;"));
+        assert!(!fn_nested.findings.iter().any(|f| f.rule == "REF-NOTE"), "nested footnote/@w:id must not emit false REF-NOTE: {fn_nested:?}");
+        assert_eq!(fn_nested.verdict, Verdict::Incomplete, "{fn_nested:?}");
+
+        // 3. Matching w:endnote/@w:id nested (&n;) -> no false REF-NOTE, verdict Incomplete.
+        let endnote_pkg = |id_val: &str| {
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/endnotes.xml" ContentType="{wml}endnotes+xml"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:endnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#
+                    ),
+                ),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rE" Type="{NS_R}/endnotes" Target="endnotes.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/endnotes.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><!DOCTYPE w:endnotes [<!ENTITY a "1"><!ENTITY n "&a;"><!ELEMENT w:endnotes ANY>]><w:endnotes xmlns:w="{NS_W}"><w:endnote w:id="{id_val}"><w:p/></w:endnote></w:endnotes>"#
+                    ),
+                ),
+            ])
+        };
+        let en_lit = validate_bytes(&endnote_pkg("1"));
+        assert_eq!(en_lit.verdict, Verdict::Pass, "{en_lit:?}");
+        let en_nested = validate_bytes(&endnote_pkg("&n;"));
+        assert!(!en_nested.findings.iter().any(|f| f.rule == "REF-NOTE"), "nested endnote/@w:id must not emit false REF-NOTE: {en_nested:?}");
+        assert_eq!(en_nested.verdict, Verdict::Incomplete, "{en_nested:?}");
+
+        // 4. Dangling w:commentReference/@w:id nested (no comment definition) -> must NOT Pass (Incomplete as base).
+        let dangling_cref_pkg = |id_val: &str| {
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY a "1"><!ENTITY n "&a;"><!ELEMENT w:document ANY>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:commentReference w:id="{id_val}"/></w:r></w:p></w:body></w:document>"#
+                    ),
+                ),
+            ])
+        };
+        let dcref_lit = validate_bytes(&dangling_cref_pkg("1"));
+        assert_eq!(dcref_lit.verdict, Verdict::Fail, "{dcref_lit:?}");
+        assert!(dcref_lit.findings.iter().any(|f| f.rule == "ID-COMMENT-REF"), "{dcref_lit:?}");
+        let dcref_nested = validate_bytes(&dangling_cref_pkg("&n;"));
+        assert_ne!(dcref_nested.verdict, Verdict::Pass, "dangling nested commentReference must not Pass: {dcref_nested:?}");
+        assert_eq!(dcref_nested.verdict, Verdict::Incomplete, "{dcref_nested:?}");
+
+        // 5. Matching w:commentReference/@w:id nested -> no false "never referenced" note, verdict Incomplete.
+        let matching_cref_pkg = |id_val: &str| {
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/comments.xml" ContentType="{wml}comments+xml"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY a "1"><!ENTITY n "&a;"><!ELEMENT w:document ANY>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:commentReference w:id="{id_val}"/></w:r></w:p></w:body></w:document>"#
+                    ),
+                ),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rC" Type="{NS_R}/comments" Target="comments.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/comments.xml",
+                    format!(r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}"><w:comment w:id="1"><w:p/></w:comment></w:comments>"#),
+                ),
+            ])
+        };
+        let mcref_lit = validate_bytes(&matching_cref_pkg("1"));
+        assert_eq!(mcref_lit.verdict, Verdict::Pass, "{mcref_lit:?}");
+        assert!(!mcref_lit.coverage_notes.iter().any(|n| n.contains("never referenced")), "{mcref_lit:?}");
+        let mcref_nested = validate_bytes(&matching_cref_pkg("&n;"));
+        assert!(
+            !mcref_nested.coverage_notes.iter().any(|n| n.contains("never referenced")),
+            "nested commentReference must not emit false 'never referenced' note: {mcref_nested:?}"
+        );
+        assert_eq!(mcref_nested.verdict, Verdict::Incomplete, "{mcref_nested:?}");
+    }
+
+    #[test]
+    fn r4_n2_nested_relationship_ids_restore_completion_barrier() {
+        // 1. Consumed w:contentPart/@r:id nested -> no false CT-MISMATCH, verdict Incomplete.
+        let content_part_pkg = |rid: &str| {
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/customXml/item1.xml" ContentType="text/xml"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY a "rId1"><!ENTITY n "&a;"><!ELEMENT w:document ANY>]><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:contentPart r:id="{rid}"/></w:p></w:body></w:document>"#
+                    ),
+                ),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/customXml" Target="../customXml/item1.xml"/></Relationships>"#
+                    ),
+                ),
+                ("customXml/item1.xml", r#"<?xml version="1.0"?><root/>"#.to_string()),
+            ])
+        };
+        let cp_lit = validate_bytes(&content_part_pkg("rId1"));
+        assert_eq!(cp_lit.verdict, Verdict::Pass, "{cp_lit:?}");
+        assert!(!cp_lit.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{cp_lit:?}");
+        let cp_nested = validate_bytes(&content_part_pkg("&n;"));
+        assert!(
+            !cp_nested.findings.iter().any(|f| f.rule == "CT-MISMATCH"),
+            "nested contentPart/@r:id must not emit false CT-MISMATCH: {cp_nested:?}"
+        );
+        assert_eq!(cp_nested.verdict, Verdict::Incomplete, "{cp_nested:?}");
+
+        // 2. Dangling w:hyperlink/@r:id nested -> must NOT Pass (Incomplete as base).
+        let hyperlink_pkg = |rid: &str| {
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY a "rId1"><!ENTITY n "&a;"><!ELEMENT w:document ANY>]><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:hyperlink r:id="{rid}"><w:r><w:t>x</w:t></w:r></w:hyperlink></w:p></w:body></w:document>"#
+                    ),
+                ),
+                ("word/_rels/document.xml.rels", format!(r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"/>"#)),
+            ])
+        };
+        let hl_lit = validate_bytes(&hyperlink_pkg("rId1"));
+        assert_eq!(hl_lit.verdict, Verdict::Fail, "{hl_lit:?}");
+        assert!(hl_lit.findings.iter().any(|f| f.rule == "REL-REF-MISSING"), "{hl_lit:?}");
+        let hl_nested = validate_bytes(&hyperlink_pkg("&n;"));
+        assert_ne!(hl_nested.verdict, Verdict::Pass, "dangling nested hyperlink/@r:id must not Pass: {hl_nested:?}");
+        assert_eq!(hl_nested.verdict, Verdict::Incomplete, "{hl_nested:?}");
+    }
+
+    #[test]
+    fn r4_n3_nested_pairing_endpoints_restore_completion_barrier() {
+        let doc_pkg = |doctype: &str, body: &str| {
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(r#"<?xml version="1.0"?>{doctype}<w:document xmlns:w="{NS_W}"><w:body><w:p>{body}</w:p></w:body></w:document>"#),
+                ),
+            ])
+        };
+        let dtd_id = r#"<!DOCTYPE w:document [<!ENTITY a "1"><!ENTITY n "&a;"><!ELEMENT w:document ANY>]>"#;
+
+        // 1. Bookmark endpoint nested -> no false BOOKMARK-UNPAIRED, verdict Incomplete.
+        let bm_lit = validate_bytes(&doc_pkg(dtd_id, r#"<w:bookmarkStart w:id="1" w:name="item"/><w:bookmarkEnd w:id="1"/>"#));
+        assert_eq!(bm_lit.verdict, Verdict::Pass, "{bm_lit:?}");
+        assert!(!bm_lit.findings.iter().any(|f| f.rule == "BOOKMARK-UNPAIRED"), "{bm_lit:?}");
+        let bm_nested = validate_bytes(&doc_pkg(dtd_id, r#"<w:bookmarkStart w:id="1" w:name="item"/><w:bookmarkEnd w:id="&n;"/>"#));
+        assert!(
+            !bm_nested.findings.iter().any(|f| f.rule == "BOOKMARK-UNPAIRED"),
+            "nested bookmarkEnd must not emit BOOKMARK-UNPAIRED: {bm_nested:?}"
+        );
+        assert_eq!(bm_nested.verdict, Verdict::Incomplete, "{bm_nested:?}");
+
+        // 2. Comment range endpoint nested -> no false COMMENT-RANGE-UNPAIRED, verdict Incomplete.
+        let cr_lit = validate_bytes(&doc_pkg(dtd_id, r#"<w:commentRangeStart w:id="1"/><w:commentRangeEnd w:id="1"/>"#));
+        assert_eq!(cr_lit.verdict, Verdict::Pass, "{cr_lit:?}");
+        assert!(!cr_lit.findings.iter().any(|f| f.rule == "COMMENT-RANGE-UNPAIRED"), "{cr_lit:?}");
+        let cr_nested = validate_bytes(&doc_pkg(dtd_id, r#"<w:commentRangeStart w:id="1"/><w:commentRangeEnd w:id="&n;"/>"#));
+        assert!(
+            !cr_nested.findings.iter().any(|f| f.rule == "COMMENT-RANGE-UNPAIRED"),
+            "nested commentRangeEnd must not emit COMMENT-RANGE-UNPAIRED: {cr_nested:?}"
+        );
+        assert_eq!(cr_nested.verdict, Verdict::Incomplete, "{cr_nested:?}");
+
+        // 3. Move range endpoint/name nested -> no false STRUCT-MOVE-UNPAIRED, verdict Incomplete.
+        let dtd_mv = r#"<!DOCTYPE w:document [<!ENTITY a "mv"><!ENTITY n "&a;"><!ELEMENT w:document ANY>]>"#;
+        let mv_lit = validate_bytes(&doc_pkg(
+            dtd_mv,
+            r#"<w:moveFromRangeStart w:id="1" w:name="mv"/><w:moveFromRangeEnd w:id="1"/><w:moveToRangeStart w:id="2" w:name="mv"/><w:moveToRangeEnd w:id="2"/>"#,
+        ));
+        assert_eq!(mv_lit.verdict, Verdict::Pass, "{mv_lit:?}");
+        assert!(!mv_lit.findings.iter().any(|f| f.rule == "STRUCT-MOVE-UNPAIRED"), "{mv_lit:?}");
+        let mv_nested = validate_bytes(&doc_pkg(
+            dtd_mv,
+            r#"<w:moveFromRangeStart w:id="1" w:name="mv"/><w:moveFromRangeEnd w:id="1"/><w:moveToRangeStart w:id="2" w:name="&n;"/><w:moveToRangeEnd w:id="2"/>"#,
+        ));
+        assert!(
+            !mv_nested.findings.iter().any(|f| f.rule == "STRUCT-MOVE-UNPAIRED"),
+            "nested moveToRangeStart/@w:name must not emit STRUCT-MOVE-UNPAIRED: {mv_nested:?}"
+        );
+        assert_eq!(mv_nested.verdict, Verdict::Incomplete, "{mv_nested:?}");
     }
 }

@@ -274,7 +274,23 @@ impl StoryFacts {
     pub(crate) fn invalidate(&mut self, reason: &'static str) {
         observation_contract! {
             rules: "-";
-            collections: "access.invalidate*14,field.bookmarks*1,field.comment_defs*1,field.comment_para_ids*1,field.comment_refs*1,field.docpr*1,field.endnote_defs*1,field.endnote_refs*1,field.footer_refs*1,field.footnote_defs*1,field.footnote_refs*1,field.header_refs*1,field.num_ids*1,field.revisions*1,field.style_refs*1";
+            collections: "access.invalidate*1,field.comment_para_ids*1";
+            scope: "source-local bounded extraction; no implicit document owner";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+            package_loss: "independent";
+        }
+
+        self.invalidate_except_comment_para_ids(reason);
+        self.comment_para_ids.invalidate(reason);
+    }
+    /// Invalidate all story fact categories except `comment_para_ids`, which tracks unreadable
+    /// `w14:paraId` values and unresolved `p` namespaces locally and is invalidated directly on
+    /// malformation, budget stop, unexamined content entities, conflicting roles, or skipped content.
+    pub(crate) fn invalidate_except_comment_para_ids(&mut self, reason: &'static str) {
+        observation_contract! {
+            rules: "-";
+            collections: "access.invalidate*13,field.bookmarks*1,field.comment_defs*1,field.comment_refs*1,field.docpr*1,field.endnote_defs*1,field.endnote_refs*1,field.footer_refs*1,field.footnote_defs*1,field.footnote_refs*1,field.header_refs*1,field.num_ids*1,field.revisions*1,field.style_refs*1";
             scope: "source-local bounded extraction; no implicit document owner";
             loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
             fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -283,7 +299,6 @@ impl StoryFacts {
 
         self.comment_defs.invalidate(reason);
         self.comment_refs.invalidate(reason);
-        self.comment_para_ids.invalidate(reason);
         self.docpr.invalidate(reason);
         self.bookmarks.invalidate(reason);
         self.revisions.invalidate(reason);
@@ -1138,9 +1153,9 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; skipped mc:AlternateContent subtree; unexamined content entity replacement text; unresolvable DOCTYPE subset";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; skipped mc:AlternateContent subtree; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
@@ -1190,7 +1205,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     let mut entity_refs = EntityRefNotes {
         unresolved_subset: false,
         unresolved_subset_content: false,
-        unchecked_replacement_noted: false,
+        unchecked_replacement: false,
         unchecked_replacement_content: false,
         rels_content_modelled,
     };
@@ -1408,18 +1423,15 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     // is Warning-only by calibration).
     let skipped_content = state.alt_noted;
     let unexamined_content = entity_refs.unchecked_replacement_content || entity_refs.unresolved_subset_content;
+    let unexamined_replacement = entity_refs.unchecked_replacement || entity_refs.unresolved_subset_content;
     let xml_parsed_complete = out.malformed.is_none() && !budget_stopped;
-    let scan_complete = xml_parsed_complete && !state.fact_capped && !state.refs_capped && !skipped_content && !unexamined_content;
+    let scan_complete = xml_parsed_complete && !state.fact_capped && !state.refs_capped && !skipped_content && !unexamined_replacement;
     out.xml_parsed_complete = xml_parsed_complete;
     out.unexamined_content = unexamined_content;
     out.skipped_alt_content = skipped_content;
     out.facts_complete = scan_complete;
-    out.syntax_complete = xml_parsed_complete && !unexamined_content;
-    if !out.syntax_complete || role.conflicting() {
-        state.facts.invalidate("XML source or role incomplete");
-    } else if skipped_content {
-        state.facts.invalidate("mc:AlternateContent subtree skipped");
-    }
+    out.syntax_complete = xml_parsed_complete && !unexamined_replacement;
+    invalidate_scan_facts(&mut state.facts, xml_parsed_complete, unexamined_content, out.syntax_complete, skipped_content, role.conflicting());
     if out.ignorable_unread {
         acc.note(format!("{part} has an mc:Ignorable value that could not be read; its prefixes were not checked"));
         acc.set_incomplete();
@@ -1447,6 +1459,40 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     out
 }
 
+/// Invalidate collected story facts at scan completion according to source, content-entity,
+/// attribute-entity, role, and skipped-subtree completeness.
+fn invalidate_scan_facts(
+    facts: &mut StoryFacts,
+    xml_parsed_complete: bool,
+    unexamined_content: bool,
+    syntax_complete: bool,
+    skipped_content: bool,
+    conflicting_role: bool,
+) {
+    observation_contract! {
+        rules: "-";
+        collections: "access.invalidate*2";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if !xml_parsed_complete || unexamined_content || conflicting_role {
+        facts.invalidate("XML source or role incomplete");
+    } else {
+        if !syntax_complete {
+            // Attribute-carried unchecked replacements restore the base completion barrier for
+            // story collections that do not track unreadable attribute values individually,
+            // while keeping `comment_para_ids` scoped to its local `w14:paraId` / `p` checks.
+            facts.invalidate_except_comment_para_ids("XML source or role incomplete");
+        }
+        if skipped_content {
+            facts.invalidate("mc:AlternateContent subtree skipped");
+        }
+    }
+}
+
 /// Entity-reference note flags for one part's scan, plus whether the relationships walk reads the
 /// part's entity expansion for coverage.
 struct EntityRefNotes {
@@ -1454,8 +1500,9 @@ struct EntityRefNotes {
     /// An unresolvable-subset general entity reference occurred in element content (so its
     /// unexpanded replacement text may deliver elements such as definitions or paragraphs).
     unresolved_subset_content: bool,
-    /// Whether the unexpanded-replacement coverage note was already emitted for this part.
-    unchecked_replacement_noted: bool,
+    /// Whether an entity reference whose replacement text contains markup or references was seen
+    /// (in element content or in an attribute value) and its coverage note emitted.
+    unchecked_replacement: bool,
     /// An entity reference whose replacement text contains markup or references occurred in
     /// element content (never set for attribute references, which cannot deliver elements).
     unchecked_replacement_content: bool,
@@ -1505,11 +1552,11 @@ fn handle_general_ref_event(
             false
         }
         GeneralRefOutcome::UncheckedReplacement => {
-            if !entity_refs.unchecked_replacement_noted {
+            if !entity_refs.unchecked_replacement {
                 acc.note(format!("{part} uses a named entity reference whose replacement text contains markup or references and was not expanded"));
-                entity_refs.unchecked_replacement_noted = true;
+                acc.set_incomplete();
+                entity_refs.unchecked_replacement = true;
             }
-            acc.set_incomplete();
             entity_refs.unchecked_replacement_content = true;
             state.fld_state_unknown = true;
             mark_alt_selection_unresolved_for_entity(state);
@@ -5151,15 +5198,16 @@ fn check_attr_general_refs(
                         acc.set_incomplete();
                         entity_refs.unresolved_subset = true;
                     }
-                    // An entity referenced in an attribute value cannot deliver elements (XML 1.0 §3.1)
-                    // and is already treated as unreadable by every attribute consumer (`attr_value_legacy`
-                    // / `attr_unknown`). Emit the coverage note without marking content unexamined or
-                    // globally incomplete so key, parent, and non-key scoping stays local to the attribute.
-                    GeneralRefOutcome::UncheckedReplacement if !entity_refs.rels_content_modelled && !entity_refs.unchecked_replacement_noted => {
+                    // As in text content: restore the global completion barrier and Incomplete for
+                    // attribute-carried unchecked replacements so collections without per-attribute
+                    // loss tracking do not run joins on incomplete sets, while leaving
+                    // `unchecked_replacement_content` false so comment readers keep readable entries.
+                    GeneralRefOutcome::UncheckedReplacement if !entity_refs.rels_content_modelled && !entity_refs.unchecked_replacement => {
                         acc.note(format!(
                             "{part} uses a named entity reference whose replacement text contains markup or references and was not expanded"
                         ));
-                        entity_refs.unchecked_replacement_noted = true;
+                        acc.set_incomplete();
+                        entity_refs.unchecked_replacement = true;
                     }
                     _ => {}
                 }
