@@ -4577,7 +4577,7 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
 fn possible_drawing_targets(pkg: &Package, xml: &XmlScan) -> Option<CompleteSet<String>> {
     observation_contract! {
         rules: "-";
-        collections: "access.into_complete_set*2,access.is_complete*1,access.missing*1,access.prefix*1,field.collapsed_names*1,field.entries*1,field.parts*1,field.references*2,field.rels*2,type.CompleteSet*1,type.HashMap*2,type.HashSet*1,type.Observed*2";
+        collections: "access.into_complete_set*2,access.is_complete*1,access.missing*1,access.prefix*1,field.collapsed_names*1,field.entries*1,field.parts*1,field.references*2,field.rels*3,type.CompleteSet*2,type.HashMap*4,type.HashSet*1,type.Observed*2";
         scope: "package relationship targets possibly consumed by drawings; join complete per-story reference sets by owning relationship part";
         loss: "package relationship discovery incomplete; source missing or unexamined, duplicate owner identity, skipped markup, unmodeled relationship attributes, or reference budget";
         fallback: "unknown owner usage leaves every internal target of its declarations possible; incomplete package discovery withholds non-consumption entirely";
@@ -4592,13 +4592,19 @@ fn possible_drawing_targets(pkg: &Package, xml: &XmlScan) -> Option<CompleteSet<
         let facts = xml.parts.get(&PartId::new(&e.name)).filter(|f| f.drawing_refs_complete && f.references.is_complete());
         sources.entry(rels_part_name(&e.name).to_ascii_lowercase()).and_modify(|source| *source = None).or_insert(facts);
     }
+    let mut id_sets: HashMap<String, Option<CompleteSet<&scan::RelId>>> = HashMap::new();
     let mut targets = HashSet::new();
     for rp in &pkg.rels {
-        let ids = sources
-            .get(&rp.name.to_ascii_lowercase())
-            .copied()
-            .flatten()
-            .and_then(|facts| Observed::complete(facts.references.prefix().iter().map(|r| &r.value).collect()).into_complete_set());
+        if rp.rels.is_empty() {
+            continue;
+        }
+        let ids = id_sets.entry(rp.name.to_ascii_lowercase()).or_insert_with_key(|key| {
+            sources
+                .get(key)
+                .copied()
+                .flatten()
+                .and_then(|facts| Observed::complete(facts.references.prefix().iter().map(|r| &r.value).collect()).into_complete_set())
+        });
         for rel in &rp.rels {
             if let Some(target) = &rel.target_abs
                 && !ids.as_ref().is_some_and(|ids| ids.missing(&&rel.id))

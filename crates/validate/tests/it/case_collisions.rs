@@ -2336,3 +2336,41 @@ fn fix6_finding4_collided_manifest_declaration_budget_and_default_blocking() {
         );
     }
 }
+
+/// Astra delta-5 finding 5: caching per-folded-owner drawing reference sets across competing
+/// `.rels` spellings must preserve consumed (`Error`) vs unconsumed (`Warning`) `MEDIA-MAGIC`
+/// grading across all archive permutations without rebuilding the owner's reference set per twin.
+#[test]
+fn fix6_finding5_drawing_target_inventory_caches_owner_reference_set() {
+    let a_ns = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    let mut base = Doc::minimal();
+    base.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
+    base.set(
+        "word/document.xml",
+        format!(r#"<w:document {NS} xmlns:a="{a_ns}"><w:body><w:p><w:r><w:drawing><a:blip r:embed="rUsed"/></w:drawing></w:r></w:p></w:body></w:document>"#),
+    );
+    base.set("word/media/used.png", b"not a png".to_vec());
+    base.set("word/media/unused.png", b"not a png".to_vec());
+    base.remove("word/_rels/document.xml.rels");
+
+    let r1 = rels_xml(&rel("rUsed", "image", "media/used.png"));
+    let r2 = rels_xml(&rel("rUnused", "image", "media/unused.png"));
+    let reports = validate_cd_permutations(&base, &[("word/_rels/document.xml.rels", r1), ("word/_rels/Document.xml.rels", r2)]);
+    assert_all_permutations_invariant(&reports, "Astra delta-5 finding 5 cached drawing target reference set");
+    assert!(
+        reports[0]
+            .findings
+            .iter()
+            .any(|f| f.rule == "MEDIA-MAGIC" && f.part.as_deref() == Some("word/media/used.png") && f.severity == Severity::Error),
+        "consumed drawing target across colliding .rels must retain Error grade: {:?}",
+        reports[0].findings
+    );
+    assert!(
+        reports[0]
+            .findings
+            .iter()
+            .any(|f| f.rule == "MEDIA-MAGIC" && f.part.as_deref() == Some("word/media/unused.png") && f.severity == Severity::Warning),
+        "unconsumed drawing target declared only under unreferenced ID must keep Warning grade: {:?}",
+        reports[0].findings
+    );
+}
