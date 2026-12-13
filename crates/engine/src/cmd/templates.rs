@@ -373,7 +373,7 @@ pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value 
             d.linked = linked;
             d.para.numbering = numbering.filter(|n| n.num != 0 || st.para.numbering.is_some_and(|o| o.num == 0));
             if d.para.numbering.is_some() {
-                d.numbering_from_base = false;
+                d.numbering_from_base = st.numbering_from_base && d.based_on.is_some();
             }
         }
     }

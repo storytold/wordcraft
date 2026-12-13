@@ -647,6 +647,9 @@ fn tracked_style_edit_preserves_old_numbering_from_base_and_individual_reject_re
     run(&mut s, "styles.modify", json!({"style": "Child", "para": {"align": "right"}}));
     let child = s.doc.styles.get("Child").expect("Child");
     assert!(child.old_numbering_from_base, "same-author follow-up preserves old_numbering_from_base");
+    // Base changes after the tracked edits. Rejecting Child must recompute from Base.
+    s.doc.settings.track_changes = false;
+    Arc::make_mut(&mut s.doc.styles).get_mut("Base").expect("Base").para.numbering = Some(NumRef { num: 99, level: 0 });
 
     // Individually reject Child's own change and confirm numbering_from_base stays true.
     run(&mut s, "review.nextChange", json!({}));
@@ -654,5 +657,5 @@ fn tracked_style_edit_preserves_old_numbering_from_base_and_individual_reject_re
     let child = s.doc.styles.get("Child").expect("Child after reject");
     assert!(child.numbering_from_base);
     assert_eq!(child.para.align, None);
-    assert_eq!(child.para.numbering, Some(NumRef { num: 42, level: 1 }));
+    assert_eq!(child.para.numbering, Some(NumRef { num: 99, level: 1 }));
 }

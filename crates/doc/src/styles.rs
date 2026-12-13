@@ -57,9 +57,9 @@ pub struct Style {
     /// the default character, table and list styles something other than the English ids.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub default: bool,
-    /// The style's list came from a based-on style's level-only numbering at read time; rejecting
-    /// a change in that style recomputes it. Native JSON keeps it; DOCX writes the style with
-    /// level-only numbering, and the reader derives it again.
+    /// The style's list came from a based-on style's level-only numbering; rejecting a change
+    /// in that style recomputes it. Native JSON preserves it (the pinned `craft_wordmodel::Style`
+    /// bridge does not yet carry this flag across DOCX save/reopen).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub numbering_from_base: bool,
     /// The old side of the style's paragraph change named only a level; rejecting keeps that

@@ -413,8 +413,9 @@ fn preset(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     let mut inherited = super::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut s.doc.styles));
-    linked.append(&mut inherited);
-    touch_styles(s, &linked)?;
+    let mut to_touch = linked.clone();
+    to_touch.append(&mut inherited);
+    touch_styles(s, &to_touch)?;
     super::para::fmt(s, &|pp| {
         // A heading keeps its style and level; any other paragraph (Normal, Quote, Title…)
         // becomes the first level's heading, Heading 1. The number comes from the style.
