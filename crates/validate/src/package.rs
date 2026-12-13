@@ -306,7 +306,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*7,field.rels*1,parser.parse_content_types*1,type.Vec*2";
+        collections: "field.bytes*1,field.entries*6,field.incomplete*7,field.rels*1,parser.parse_content_types*1,type.Vec*4";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -326,6 +326,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
     let limit = zip.len().min(limits.entries);
     let mut entries = Vec::new();
+    let mut unreadable: Vec<(usize, Option<String>)> = Vec::new();
     let mut total: u64 = 0;
     // Set when an entry that failed to open could not be named at all. Its identity is unknown, so
     // nothing can be concluded about what is absent from the package while it is set.
@@ -338,11 +339,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         let mut f = match zip.by_index(i) {
             Ok(f) => f,
             Err(_) => {
-                let described = match &name {
-                    Some(n) => format!("entry {i} ({n})"),
-                    None => format!("entry {i}"),
-                };
-                acc.note(format!("{described} could not be read from the archive and was not checked"));
+                unreadable.push((i, name.clone()));
                 acc.set_incomplete();
                 match name {
                     // A directory entry: never register it as a part (the readable path skips
@@ -415,6 +412,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let (cd, directory_disagreement) = reader_checked_directory(bytes, &zip, acc.limits.entries, acc);
     unknown_unreadable |= directory_disagreement;
     if directory_disagreement {
+        emit_unreadable_notes(&unreadable, None, acc);
         // The reader may have retained an arbitrary decoded-name twin. Even a
         // source-local finding would attribute that record's contents to an
         // unproven part identity, so do not inspect the selected bodies.
@@ -430,6 +428,11 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_unknown_unreadable();
     }
     let case_collided_names = check_case_collisions(cd.as_ref(), &entries, acc);
+    emit_unreadable_notes(&unreadable, Some(&case_collided_names), acc);
+    blank_exact_case_collisions(&mut entries, &collapsed_names, &case_collided_names, acc);
+    if !case_collided_names.is_empty() {
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+    }
 
     let ct_at = entries.iter().position(|e| !e.is_dir && e.name.eq_ignore_ascii_case("[Content_Types].xml"));
     acc.ran("PKG-NO-CONTENT-TYPES");
@@ -530,7 +533,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
-    let reachable = reachability(&rels, main_name);
+    let reachable = reachability(&rels, &case_collided_names, main_name);
     Some(Package {
         entries,
         collapsed_names,
@@ -1646,6 +1649,70 @@ fn check_case_collisions(dir: Option<&CentralDirectory>, entries: &[Entry], acc:
     case_collided_names
 }
 
+/// Emit coverage notes for entries that failed to open from the ZIP reader. Named entries inside a
+/// case-collision group omit their archive index so reordering central-directory records does not
+/// change note text; non-colliding entries keep the original `entry N (name)` format.
+fn emit_unreadable_notes(unreadable: &[(usize, Option<String>)], case_collided_names: Option<&HashSet<String>>, acc: &mut Acc) {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    for (i, name) in unreadable {
+        let collided = name.as_deref().is_some_and(|n| case_collided_names.is_some_and(|set| has_case_collision(set, &n.to_ascii_lowercase())));
+        let message = if let (true, Some(n)) = (collided, name.as_deref()) {
+            format!("part {n} could not be read from the archive and was not checked")
+        } else {
+            let described = match name {
+                Some(n) => format!("entry {i} ({n})"),
+                None => format!("entry {i}"),
+            };
+            format!("{described} could not be read from the archive and was not checked")
+        };
+        acc.note(message);
+    }
+}
+
+/// Blank the reader-retained body of any entry that is both exact-duplicated (`collapsed_names`)
+/// and case-colliding (`case_collided_names`). The ZIP reader collapses exact keys in archive order
+/// before scanning, so retaining that arbitrary survivor inside a case group would let archive
+/// order flip scan findings (including streaming checks). Non-colliding exact duplicates are left
+/// untouched.
+fn blank_exact_case_collisions(entries: &mut [Entry], collapsed_names: &HashSet<String>, case_collided_names: &HashSet<String>, acc: &mut Acc) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.bytes*1,type.HashSet*2,type.Vec*2";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if collapsed_names.is_empty() || case_collided_names.is_empty() {
+        return;
+    }
+    let mut blanked: Vec<String> = Vec::new();
+    for e in entries.iter_mut().filter(|e| !e.is_dir) {
+        if collapsed_names.contains(&e.name) && has_case_collision(case_collided_names, &e.name.to_ascii_lowercase()) {
+            e.bytes = None;
+            e.decoded = None;
+            e.decode_error = None;
+            e.content_unavailable = true;
+            blanked.push(e.name.clone());
+        }
+    }
+    blanked.sort();
+    blanked.dedup();
+    for name in blanked {
+        acc.note(format!("exact-duplicate case-colliding record for {name}: its reader-retained body was not examined"));
+        acc.set_incomplete();
+    }
+}
+
 /// Parse all `.rels` relationship parts within the package entries up to configured resource limits.
 fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
     observation_contract! {
@@ -1802,10 +1869,10 @@ pub(crate) fn content_unavailable(pkg: &Package, name: &str) -> Resolution<bool>
 }
 
 /// Compute the set of lowercased package part paths reachable from the package relationships root and main document.
-fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
+fn reachability(rels: &[RelsPart], case_collided_names: &HashSet<String>, main: Option<&str>) -> HashSet<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*2,type.HashMap*2,type.HashSet*4,type.Vec*3";
+        collections: "field.rels*2,type.HashMap*2,type.HashSet*5,type.Vec*4";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1814,14 +1881,24 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
 
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, r) in rels.iter().enumerate() {
-        by_name.entry(r.name.to_ascii_lowercase()).or_default().push(i);
+        let key = r.name.to_ascii_lowercase();
+        if has_case_collision(case_collided_names, &key) {
+            by_name.entry(key).or_default().push(i);
+        } else {
+            by_name.insert(key, vec![i]);
+        }
     }
     let mut seen = HashSet::new();
     seen.insert("[content_types].xml".to_string());
     seen.insert("_rels/.rels".to_string());
     let mut queue: Vec<String> = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
-    for rp in rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")) {
+    let pkg_rels_iter: Vec<&RelsPart> = if has_case_collision(case_collided_names, "_rels/.rels") {
+        rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")).collect()
+    } else {
+        rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels")).into_iter().collect()
+    };
+    for rp in pkg_rels_iter {
         for r in &rp.rels {
             if let Some(t) = &r.target_abs {
                 seen.insert(t.to_ascii_lowercase());

@@ -111,7 +111,17 @@ impl PartGraph {
         let names: BTreeMap<_, _> = pkg.entries.iter().filter(|e| !e.is_dir).map(|e| (PartId::new(&e.name), e.name.as_str())).collect();
         let mut relationships: BTreeMap<PartId, Vec<&package::RelsPart>> = BTreeMap::new();
         for rp in &pkg.rels {
-            relationships.entry(PartId::new(&rp.name)).or_default().push(rp);
+            let key = PartId::new(&rp.name);
+            if package::is_case_collided_folded(pkg, key.as_str()) {
+                relationships.entry(key).or_default().push(rp);
+            } else {
+                relationships.insert(key, vec![rp]);
+            }
+        }
+        for rps in relationships.values_mut() {
+            if rps.len() > 1 {
+                rps.sort_by(|a, b| a.name.cmp(&b.name));
+            }
         }
         let mut memberships: BTreeMap<_, _> =
             names.keys().cloned().map(|id| (id, if complete { Membership::Unowned } else { Membership::Unknown })).collect();
