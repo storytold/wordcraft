@@ -7383,6 +7383,159 @@ fn chart_external_data_chart_identity_uses_first_binding_relationship() {
     assert!(!has(&other_ns, "CHART-EXTERNAL-DATA"), "{other_ns:?}");
 }
 
+/// Load the preserved #7642 campaign calibration fixture (`30-chart-external.docx`) into a
+/// mutable [`Doc`] so single-variable regression tests can edit individual parts cleanly.
+fn fixture_30_doc() -> Doc {
+    use std::io::Read;
+    let raw = include_bytes!("../../corpus/calibration/30-chart-external.docx");
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(raw.as_slice())).unwrap();
+    let mut entries = Vec::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf).unwrap();
+        entries.push((entry.name().to_string(), buf));
+    }
+    Doc { entries }
+}
+
+/// Remove the `<w:drawing>...</w:drawing>` element from `word/document.xml` and its `rId100`
+/// chart relationship from `word/_rels/document.xml.rels` in a fixture 30 copy.
+fn detach_fixture_30_chart_link(d: &mut Doc) {
+    let doc_xml = String::from_utf8(d.get("word/document.xml").to_vec()).unwrap();
+    let start = doc_xml.find("<w:drawing>").expect("fixture 30 document has <w:drawing>");
+    let end = doc_xml.find("</w:drawing>").expect("fixture 30 document has </w:drawing>") + "</w:drawing>".len();
+    let stripped_doc = format!("{}{}", &doc_xml[..start], &doc_xml[end..]);
+    d.set("word/document.xml", stripped_doc);
+
+    let rels = String::from_utf8(d.get("word/_rels/document.xml.rels").to_vec()).unwrap();
+    let chart_rel =
+        r#"<Relationship Id="rId100" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="charts/chart1.xml"/>"#;
+    assert!(rels.contains(chart_rel), "fixture 30 doc rels missing rId100 chart link");
+    d.set("word/_rels/document.xml.rels", rels.replace(chart_rel, ""));
+}
+
+/// CHART-EXTERNAL-DATA (Fix 1, route A): an unlinked chart part whose content-type Override uses
+/// uppercase `+XML` (`chart+XML`) must still be decoded, scanned, and flagged.
+#[test]
+fn chart_external_data_fixture30_uppercase_xml_suffix_fails() {
+    let mut d = fixture_30_doc();
+    detach_fixture_30_chart_link(&mut d);
+    let ct = String::from_utf8(d.get("[Content_Types].xml").to_vec()).unwrap();
+    let updated_ct = ct.replacen("drawingml.chart+xml", "drawingml.chart+XML", 1);
+    assert_ne!(ct, updated_ct, "fixture 30 manifest must contain drawingml.chart+xml");
+    d.set("[Content_Types].xml", updated_ct);
+
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    let f = assert_finding(&report, "CHART-EXTERNAL-DATA", Some("word/charts/chart1.xml"));
+    assert_eq!(f.severity, Severity::Error);
+    assert_eq!(f.evidence, Evidence::Observed);
+}
+
+/// CHART-EXTERNAL-DATA (Fix 1, route B): a chart part overridden to `application/octet-stream`
+/// but still reached by an exact first-binding incoming chart relationship must still be decoded,
+/// scanned, and flagged alongside `CT-MISMATCH`.
+#[test]
+fn chart_external_data_fixture30_octet_stream_override_still_fails() {
+    let mut d = fixture_30_doc();
+    let ct = String::from_utf8(d.get("[Content_Types].xml").to_vec()).unwrap();
+    let updated_ct = ct.replacen(CT_CHART, "application/octet-stream", 1);
+    assert_ne!(ct, updated_ct, "fixture 30 manifest must contain chart content type");
+    d.set("[Content_Types].xml", updated_ct);
+
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    let f = assert_finding(&report, "CHART-EXTERNAL-DATA", Some("word/charts/chart1.xml"));
+    assert_eq!(f.severity, Severity::Error);
+    assert_eq!(f.evidence, Evidence::Observed);
+    assert!(has(&report, "CT-MISMATCH"), "{report:?}");
+}
+
+/// CHART-EXTERNAL-DATA (Fix 2): grading requires literal `TargetMode="External"` (after XML
+/// attribute normalization), so lowercase/uppercase spellings do not fire while literal
+/// `"External"` and numeric character references normalizing to `"External"` still fire.
+#[test]
+fn chart_external_data_fixture30_target_mode_requires_literal_external() {
+    // Baseline preserved fixture 30: literal TargetMode="External" fails with sole chart Error.
+    let baseline = validate(&fixture_30_doc());
+    assert_eq!(baseline.verdict, Verdict::Fail, "{baseline:?}");
+    assert_eq!(baseline.findings.len(), 1, "{baseline:?}");
+    let f = assert_finding(&baseline, "CHART-EXTERNAL-DATA", Some("word/charts/chart1.xml"));
+    assert_eq!(f.severity, Severity::Error);
+    assert_eq!(f.evidence, Evidence::Observed);
+
+    for (mode, expect_fire) in [("external", false), ("EXTERNAL", false), ("Exte&#114;nal", true)] {
+        let mut d = fixture_30_doc();
+        let rels = String::from_utf8(d.get("word/charts/_rels/chart1.xml.rels").to_vec()).unwrap();
+        let updated = rels.replacen(r#"TargetMode="External""#, &format!(r#"TargetMode="{mode}""#), 1);
+        assert_ne!(rels, updated, "fixture 30 chart rels must contain TargetMode=\"External\"");
+        d.set("word/charts/_rels/chart1.xml.rels", updated);
+
+        let report = validate(&d);
+        if expect_fire {
+            assert_eq!(report.verdict, Verdict::Fail, "mode={mode}: {report:?}");
+            let f = assert_finding(&report, "CHART-EXTERNAL-DATA", Some("word/charts/chart1.xml"));
+            assert_eq!(f.severity, Severity::Error);
+            assert_eq!(f.evidence, Evidence::Observed);
+        } else {
+            assert!(!has(&report, "CHART-EXTERNAL-DATA"), "mode={mode}: {report:?}");
+        }
+    }
+}
+
+/// CHART-EXTERNAL-DATA (Fix 3): when more than `findings_per_rule` (5,000) distinct matching
+/// externalData/relationship pairs exist, findings are capped at 5,000 and the chart overflow
+/// coverage note is emitted at most once.
+#[test]
+fn chart_external_data_fixture30_overflow_note_is_one_shot() {
+    use std::fmt::Write;
+    let mut d = fixture_30_doc();
+    let count = 5_004usize;
+    let mut ext_elems = String::with_capacity(count * 36);
+    let mut rel_elems = String::with_capacity(count * 160);
+    for i in 0..count {
+        let _ = write!(ext_elems, r#"<c:externalData r:id="rIdExt{i}"/>"#);
+        let _ = write!(
+            rel_elems,
+            r#"<Relationship Id="rIdExt{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="file:///C:/wordcraft-probes/chart-data-{i}.xlsx" TargetMode="External"/>"#
+        );
+    }
+
+    let chart_xml = String::from_utf8(d.get("word/charts/chart1.xml").to_vec()).unwrap();
+    let orig_ext = r#"<c:externalData r:id="rId100"><c:autoUpdate val="0"/></c:externalData>"#;
+    assert!(chart_xml.contains(orig_ext), "fixture 30 chart missing c:externalData");
+    d.set("word/charts/chart1.xml", chart_xml.replacen(orig_ext, &ext_elems, 1));
+    d.set("word/charts/_rels/chart1.xml.rels", rels_xml(&rel_elems));
+
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    let chart_findings = report.findings.iter().filter(|f| f.rule == "CHART-EXTERNAL-DATA").count();
+    assert_eq!(chart_findings, 5_000, "findings must cap at 5,000");
+    let overflow_notes =
+        report.coverage_notes.iter().filter(|n| n.contains("more than") && n.contains("CHART-EXTERNAL-DATA findings were found")).count();
+    assert_eq!(overflow_notes, 1, "expected exactly one chart overflow note, got {overflow_notes}: {:?}", report.coverage_notes);
+}
+
+/// CHART-EXTERNAL-DATA (Fix 1 coverage loss): an unreferenced chart-identified part that has no
+/// XML scan record (invalid UTF-8 bytes fail strict decoding before `check_xml` scans it, emitting
+/// only an unused-part Warning) must still mark the run Incomplete with a coverage note naming the
+/// chart part.
+#[test]
+fn chart_external_data_unscanned_chart_part_records_coverage_loss() {
+    let mut d = fixture_30_doc();
+    detach_fixture_30_chart_link(&mut d);
+    d.set("word/charts/chart1.xml", vec![0x80, 0x81, 0x82]);
+
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("word/charts/chart1.xml") && n.contains("CHART-EXTERNAL-DATA")),
+        "expected chart coverage-loss note naming word/charts/chart1.xml; notes were {:?}",
+        report.coverage_notes
+    );
+}
+
 #[test]
 fn doctype_overlapping_header_at_diagram_layout_path_preserves_form_precedence() {
     // Minimal header stored at word/diagrams/layout1.xml (Astra review reproduction):
