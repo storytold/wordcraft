@@ -18118,6 +18118,18 @@ fn a_table_style_cant_take_normal_tables_names() {
     assert!(s.doc.styles.styles.iter().any(|x| x.is_normal_table()));
     run(&mut s, "styles.modify", json!({"style": "Mine", "name": "Mine Two"}));
     assert!(s.doc.styles.find("Mine Two").is_some_and(|x| x.kind == wordcraft_doc::styles::StyleKind::Table));
+    // Blanks around a name don't count: the name stored is the one checked, so a padded one is
+    // refused alike, leaves Normal Table what it is, and can't be given twice.
+    assert!(s.run("styles.modify", &json!({"style": "Mine Two", "name": " Table Normal "})).is_err(), "a padded reserved name");
+    run(&mut s, "styles.modify", json!({"style": "table normal", "name": " normal table "}));
+    assert_eq!(s.doc.styles.styles.iter().find(|x| x.is_normal_table()).map(|x| x.name.as_str()), Some("normal table"));
+    run(&mut s, "styles.modify", json!({"style": "normal table", "name": "Normal Table"}));
+    run(&mut s, "styles.modify", json!({"style": "Mine Two", "name": " Padded "}));
+    assert_eq!(s.doc.styles.find("Padded").map(|x| x.name.as_str()), Some("Padded"));
+    assert!(s.run("styles.modify", &json!({"style": "Table Grid", "name": " Padded "})).is_err(), "a padded name already taken");
+    // A blank name still changes nothing.
+    run(&mut s, "styles.modify", json!({"style": "Padded", "name": "  "}));
+    assert!(s.doc.styles.find("Padded").is_some());
 }
 
 /// #5345: a picture copied in one session and pasted into another (so its internal clipboard is

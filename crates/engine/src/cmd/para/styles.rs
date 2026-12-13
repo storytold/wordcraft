@@ -438,10 +438,10 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     let chr: Option<CharProps> = v.get("chr").map(|c| deserialize_strict("chr", c)).transpose()?;
     let para: Option<ParaProps> = v.get("para").map(|c| deserialize_strict("para", c)).transpose()?;
     let next = p::str(v, "next").map(str::to_string);
-    let name = p::str(v, "name").map(str::to_string);
+    let name = p::str(v, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     // A new name can't be another style's, nor, for a table style, Normal Table's (as in
     // `table.modifyStyle`).
-    if let Some(n) = name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+    if let Some(n) = name.as_deref() {
         if s.doc.styles.find(n).is_some_and(|x| x.id != id) {
             return Err(CmdError::Failed(format!("a style named `{n}` already exists")));
         }
@@ -480,7 +480,7 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(n) = next {
         st.next = Some(n);
     }
-    if let Some(n) = name.filter(|n| !n.trim().is_empty()) {
+    if let Some(n) = name {
         st.name = n;
     }
     if numbering_changed {
