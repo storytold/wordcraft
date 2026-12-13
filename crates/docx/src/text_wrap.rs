@@ -312,9 +312,130 @@ enum WipePhase {
 #[cfg(test)]
 type WipeObserver = Rc<dyn Fn(WipePhase, &[u8])>;
 
+#[cfg(test)]
+type ParseInputObserver = Rc<dyn Fn(&[u8])>;
+
+#[cfg(test)]
+#[derive(Default, Clone)]
+struct NormalizeObservers {
+    input_wipe: Option<WipeObserver>,
+    parse_input: Option<ParseInputObserver>,
+    output_wipe: Option<WipeObserver>,
+}
+
 fn wipe_vec_bytes(buf: &mut Vec<u8>) {
     buf.spare_capacity_mut().zeroize();
     buf.as_mut_slice().zeroize();
+}
+
+fn raw_max_input(max_part: u64) -> usize {
+    usize::try_from(max_part).unwrap_or(usize::MAX).min(MAX_PART as usize)
+}
+
+/// Upper bound on UTF-8 bytes produced by `craft_xml::to_utf8` from a raw input of at most
+/// `max_raw` bytes: each 2-byte UTF-16 code unit expands to at most 3 UTF-8 bytes (1.5x).
+fn max_decoded_utf8_len(max_raw: usize) -> usize {
+    max_raw.saturating_add(max_raw / 2)
+}
+
+/// True when `craft_xml::to_utf8(bytes)` would strip a UTF-8 BOM or transcode as UTF-16
+/// instead of returning `Cow::Borrowed(bytes)` unchanged.
+///
+/// For `Utf8Xml::Owned` (valid UTF-8 already decoded from UTF-16), such a leading sequence only
+/// occurs on invalid XML (a second BOM U+FEFF or a NUL byte in the first four bytes). Rejecting
+/// it before calling `Options::parse` preserves single-pass encoding detection and guarantees
+/// `craft_xml::to_utf8` inside the parser returns `Cow::Borrowed` without allocating.
+fn has_reencoded_to_utf8_prefix(bytes: &[u8]) -> bool {
+    matches!(bytes, [0xEF, 0xBB, 0xBF, ..] | [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..])
+        || matches!(bytes, [a, 0, b, 0, ..] | [0, a, 0, b, ..] if *a != 0 && *b != 0)
+}
+
+/// UTF-8 view of raw XML bytes that keeps any UTF-16 transcoding allocation inside [`MaybeWipe`]
+/// across both scanning and parsing while preserving the zero-copy borrowed UTF-8 fast path.
+enum Utf8Xml<'a> {
+    /// `craft_xml::to_utf8(raw)` returned `Cow::Borrowed(scan)`: `raw` is passed directly to
+    /// `Options::parse` (preserving raw length, encoding/BOM detection, and zero-copy borrowing),
+    /// while `scan` is the BOM-stripped slice for the byte pre-scan.
+    Borrowed { raw: &'a [u8], scan: &'a [u8] },
+    /// `craft_xml::to_utf8(raw)` transcoded UTF-16 into an owned UTF-8 buffer kept in
+    /// [`MaybeWipe`] so it is zeroized on drop on success, parse error, validation failure, and
+    /// budget/size fallback paths.
+    Owned { raw_len: usize, buf: MaybeWipe },
+}
+
+impl<'a> Utf8Xml<'a> {
+    fn from_raw(raw: &'a [u8], wipe: bool, #[cfg(test)] observer: Option<WipeObserver>) -> Self {
+        match craft_xml::to_utf8(raw) {
+            std::borrow::Cow::Borrowed(scan) => Self::Borrowed { raw, scan },
+            std::borrow::Cow::Owned(v) => {
+                #[cfg(test)]
+                let buf = MaybeWipe::with_observer(v, wipe, observer);
+                #[cfg(not(test))]
+                let buf = MaybeWipe::new(v, wipe);
+                Self::Owned { raw_len: raw.len(), buf }
+            }
+        }
+    }
+
+    fn from_raw_bounded(raw: &'a [u8], max_part: u64, wipe: bool, #[cfg(test)] observer: Option<WipeObserver>) -> Option<Self> {
+        let max_raw = raw_max_input(max_part);
+        if raw.len() as u64 > max_part || raw.len() > max_raw {
+            return None;
+        }
+        Some(Self::from_raw(
+            raw,
+            wipe,
+            #[cfg(test)]
+            observer,
+        ))
+    }
+
+    fn raw_len(&self) -> usize {
+        match self {
+            Self::Borrowed { raw, .. } => raw.len(),
+            Self::Owned { raw_len, .. } => *raw_len,
+        }
+    }
+
+    fn scan_bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed { scan, .. } => scan,
+            Self::Owned { buf, .. } => &buf.bytes,
+        }
+    }
+
+    fn parse_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Borrowed { raw, .. } => Some(raw),
+            Self::Owned { buf, .. } => (!has_reencoded_to_utf8_prefix(&buf.bytes)).then_some(&buf.bytes),
+        }
+    }
+
+    fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned { .. })
+    }
+}
+
+fn parse_utf8_xml(
+    utf8: &Utf8Xml<'_>,
+    mut opts: Options<'static>,
+    #[cfg(test)] parse_observer: Option<&ParseInputObserver>,
+) -> Result<El, craft_xml::Error> {
+    if utf8.raw_len() > opts.limits.max_input {
+        return Err(craft_xml::Error::TooLarge(opts.limits.max_input));
+    }
+    let Some(bytes) = utf8.parse_bytes() else {
+        return Err(craft_xml::Error::Syntax { at: 0, msg: "invalid leading bytes after UTF-16 transcoding".into() });
+    };
+    if utf8.is_owned() {
+        opts.limits.max_input = max_decoded_utf8_len(opts.limits.max_input);
+    }
+    debug_assert!(matches!(craft_xml::to_utf8(bytes), std::borrow::Cow::Borrowed(_)));
+    #[cfg(test)]
+    if let Some(obs) = parse_observer {
+        obs(bytes);
+    }
+    opts.parse(bytes)
 }
 
 /// Seekable in-memory byte sink that zeroizes its buffer on drop and wipes superseded
@@ -446,6 +567,23 @@ fn normalize_package_into<W: std::io::Write + std::io::Seek>(
     pkg_limits: PackageLimits,
     make_writer: impl FnOnce() -> ZipWriter<W>,
 ) -> Option<W> {
+    normalize_package_into_inner(
+        bytes,
+        wipe,
+        pkg_limits,
+        make_writer,
+        #[cfg(test)]
+        &NormalizeObservers::default(),
+    )
+}
+
+fn normalize_package_into_inner<W: std::io::Write + std::io::Seek>(
+    bytes: &[u8],
+    wipe: bool,
+    pkg_limits: PackageLimits,
+    make_writer: impl FnOnce() -> ZipWriter<W>,
+    #[cfg(test)] observers: &NormalizeObservers,
+) -> Option<W> {
     let zip_limits = ZipLimits { max_entries: pkg_limits.max_entries, max_total_bytes: pkg_limits.max_total };
     let mut scan = Archive::open(bytes, zip_limits).ok()?;
     if scan.has_duplicate_names() {
@@ -466,7 +604,14 @@ fn normalize_package_into<W: std::io::Write + std::io::Seek>(
         }
     }
 
-    let story_parts = select_zip_story_parts(&mut scan, &by_lower, wipe, pkg_limits.max_part);
+    let story_parts = select_zip_story_parts_inner(
+        &mut scan,
+        &by_lower,
+        wipe,
+        pkg_limits.max_part,
+        #[cfg(test)]
+        observers,
+    );
     // Pass 1: find candidate story parts without retaining any replacement buffers in memory.
     let mut candidates: HashSet<usize> = HashSet::new();
     for key in &story_parts {
@@ -477,7 +622,12 @@ fn normalize_package_into<W: std::io::Write + std::io::Seek>(
             continue;
         };
         let data = MaybeWipe::new(raw, wipe);
-        if might_have_element_inside_text_tag_wipe(&data.bytes, wipe) {
+        if might_have_element_inside_text_tag_wipe_inner(
+            &data.bytes,
+            wipe,
+            #[cfg(test)]
+            observers.input_wipe.clone(),
+        ) {
             candidates.insert(i);
         }
     }
@@ -502,7 +652,15 @@ fn normalize_package_into<W: std::io::Write + std::io::Seek>(
         let remaining = pkg_limits.max_total.checked_sub(written_total)?;
         if candidates.contains(&i) {
             let data = MaybeWipe::new(src.read_virtual_index(i, pkg_limits.max_part).ok()??, wipe);
-            if let Some(fixed) = normalize_xml_into_budget_guarded(&data.bytes, &mut budget, pkg_limits.max_part, pkg_limits.max_attrs_total, wipe) {
+            if let Some(fixed) = normalize_xml_into_budget_inner(
+                &data.bytes,
+                &mut budget,
+                pkg_limits.max_part,
+                pkg_limits.max_attrs_total,
+                wipe,
+                #[cfg(test)]
+                observers,
+            ) {
                 let len = fixed.bytes.len() as u64;
                 if len > pkg_limits.max_part || len > remaining {
                     return None;
@@ -543,7 +701,7 @@ fn normalize_package_into<W: std::io::Write + std::io::Seek>(
 fn parse_options_for_limit(max_part: u64, max_attrs_total: usize) -> Options<'static> {
     Options {
         limits: Limits {
-            max_input: usize::try_from(max_part).unwrap_or(usize::MAX).min(MAX_PART as usize),
+            max_input: raw_max_input(max_part),
             max_depth: MAX_DEPTH,
             max_nodes: 2_000_000,
             max_elements: 8_000_000,
@@ -576,19 +734,16 @@ pub(crate) fn normalize_xml(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn normalize_xml_into_budget(bytes: &[u8], budget: &mut Budget, max_part: u64, max_attrs_total: usize) -> Option<Vec<u8>> {
-    normalize_xml_into_budget_guarded(bytes, budget, max_part, max_attrs_total, false).map(MaybeWipe::into_unwiped)
-}
-
-fn normalize_xml_into_budget_guarded(bytes: &[u8], budget: &mut Budget, max_part: u64, max_attrs_total: usize, wipe: bool) -> Option<MaybeWipe> {
     normalize_xml_into_budget_inner(
         bytes,
         budget,
         max_part,
         max_attrs_total,
-        wipe,
+        false,
         #[cfg(test)]
-        None,
+        &NormalizeObservers::default(),
     )
+    .map(MaybeWipe::into_unwiped)
 }
 
 fn normalize_xml_into_budget_inner(
@@ -597,12 +752,30 @@ fn normalize_xml_into_budget_inner(
     max_part: u64,
     max_attrs_total: usize,
     wipe: bool,
-    #[cfg(test)] observer: Option<WipeObserver>,
+    #[cfg(test)] observers: &NormalizeObservers,
 ) -> Option<MaybeWipe> {
-    if budget.exhausted || bytes.len() as u64 > max_part || !might_have_element_inside_text_tag_wipe(bytes, wipe) {
+    if budget.exhausted {
         return None;
     }
-    let mut root = parse_options_for_limit(max_part, max_attrs_total).parse(bytes).ok()?;
+    let mut root = {
+        let utf8 = Utf8Xml::from_raw_bounded(
+            bytes,
+            max_part,
+            wipe,
+            #[cfg(test)]
+            observers.input_wipe.clone(),
+        )?;
+        if !might_have_element_inside_text_tag_utf8(utf8.scan_bytes()) {
+            return None;
+        }
+        parse_utf8_xml(
+            &utf8,
+            parse_options_for_limit(max_part, max_attrs_total),
+            #[cfg(test)]
+            observers.parse_input.as_ref(),
+        )
+        .ok()?
+    };
     let shared = std::mem::replace(budget, Budget::new(0, 0));
     let mut ctx = NormCtx::with_budget(shared);
     normalize_el(&mut root, &mut ctx, false, 0);
@@ -613,7 +786,7 @@ fn normalize_xml_into_budget_inner(
     let mut w = Writer::document();
     w.tree(&root);
     #[cfg(test)]
-    let out = MaybeWipe::with_observer(w.finish().into_bytes(), wipe, observer);
+    let out = MaybeWipe::with_observer(w.finish().into_bytes(), wipe, observers.output_wipe.clone());
     #[cfg(not(test))]
     let out = MaybeWipe::new(w.finish().into_bytes(), wipe);
     if out.bytes.len() as u64 > max_part {
@@ -1724,7 +1897,7 @@ fn parse_rels_from_el(root: &El) -> Vec<RelEntry> {
 
 fn metadata_parse_options(max_part: u64) -> Options<'static> {
     Options::local().with_limits(Limits {
-        max_input: usize::try_from(max_part).unwrap_or(usize::MAX).min(MAX_PART as usize),
+        max_input: raw_max_input(max_part),
         max_depth: 16,
         max_nodes: 200_000,
         max_elements: 200_000,
@@ -1733,13 +1906,42 @@ fn metadata_parse_options(max_part: u64) -> Options<'static> {
     })
 }
 
-fn select_zip_story_parts(scan: &mut Archive<'_>, by_lower: &HashMap<String, usize>, wipe: bool, max_part: u64) -> HashSet<String> {
+fn parse_metadata_xml(raw: &[u8], max_part: u64, wipe: bool, #[cfg(test)] observers: &NormalizeObservers) -> Option<El> {
+    let utf8 = Utf8Xml::from_raw_bounded(
+        raw,
+        max_part,
+        wipe,
+        #[cfg(test)]
+        observers.input_wipe.clone(),
+    )?;
+    parse_utf8_xml(
+        &utf8,
+        metadata_parse_options(max_part),
+        #[cfg(test)]
+        observers.parse_input.as_ref(),
+    )
+    .ok()
+}
+
+fn select_zip_story_parts_inner(
+    scan: &mut Archive<'_>,
+    by_lower: &HashMap<String, usize>,
+    wipe: bool,
+    max_part: u64,
+    #[cfg(test)] observers: &NormalizeObservers,
+) -> HashSet<String> {
     let mut ct_stories: Vec<String> = Vec::new();
     if let Some(&ct_idx) = by_lower.get("[content_types].xml")
         && let Ok(Some(raw)) = scan.read_virtual_index(ct_idx, max_part)
     {
         let buf = MaybeWipe::new(raw, wipe);
-        if let Ok(root) = metadata_parse_options(max_part).parse(&buf.bytes) {
+        if let Some(root) = parse_metadata_xml(
+            &buf.bytes,
+            max_part,
+            wipe,
+            #[cfg(test)]
+            observers,
+        ) {
             for child in &root.children {
                 if let Node::El(c) = child
                     && c.name == "Override"
@@ -1765,7 +1967,15 @@ fn select_zip_story_parts(scan: &mut Archive<'_>, by_lower: &HashMap<String, usi
                 return Vec::new();
             };
             let buf = MaybeWipe::new(raw, wipe);
-            metadata_parse_options(max_part).parse(&buf.bytes).map(|root| parse_rels_from_el(&root)).unwrap_or_default()
+            parse_metadata_xml(
+                &buf.bytes,
+                max_part,
+                wipe,
+                #[cfg(test)]
+                observers,
+            )
+            .map(|root| parse_rels_from_el(&root))
+            .unwrap_or_default()
         },
         |part| by_lower.contains_key(&opc_lookup_key(part)),
         &ct_stories,
@@ -1827,17 +2037,17 @@ fn discover_story_parts(
 /// skipped as lexical units so literal `<` or quotes inside them never disrupt the scan.
 #[cfg(test)]
 fn might_have_element_inside_text_tag(raw: &[u8]) -> bool {
-    might_have_element_inside_text_tag_wipe(raw, false)
+    might_have_element_inside_text_tag_wipe_inner(raw, false, None)
 }
 
-fn might_have_element_inside_text_tag_wipe(raw: &[u8], wipe: bool) -> bool {
-    match craft_xml::to_utf8(raw) {
-        std::borrow::Cow::Borrowed(b) => might_have_element_inside_text_tag_utf8(b),
-        std::borrow::Cow::Owned(v) => {
-            let guarded = MaybeWipe::new(v, wipe);
-            might_have_element_inside_text_tag_utf8(&guarded.bytes)
-        }
-    }
+fn might_have_element_inside_text_tag_wipe_inner(raw: &[u8], wipe: bool, #[cfg(test)] observer: Option<WipeObserver>) -> bool {
+    let utf8 = Utf8Xml::from_raw(
+        raw,
+        wipe,
+        #[cfg(test)]
+        observer,
+    );
+    might_have_element_inside_text_tag_utf8(utf8.scan_bytes())
 }
 
 fn might_have_element_inside_text_tag_utf8(b: &[u8]) -> bool {
@@ -3827,7 +4037,8 @@ mod tests {
         };
 
         let mut budget = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
-        let res = normalize_xml_into_budget_inner(doc.as_bytes(), &mut budget, tight_part_cap, MAX_ATTRS_TOTAL, true, Some(observer));
+        let observers = NormalizeObservers { output_wipe: Some(observer), ..Default::default() };
+        let res = normalize_xml_into_budget_inner(doc.as_bytes(), &mut budget, tight_part_cap, MAX_ATTRS_TOTAL, true, &observers);
         assert!(res.is_none(), "serialized story exceeding max_part must return None");
         assert!(budget.exhausted, "post-serialization max_part breach must mark budget exhausted");
         assert_eq!(drop_wipes.get(), 1, "MaybeWipe::drop must wipe serialized output before returning None");
