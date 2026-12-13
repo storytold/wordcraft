@@ -459,7 +459,7 @@ impl StackDialog for ModifyStyleDialog {
     fn set_json_field(&mut self, _: &Context, field: &str, value: Value) -> Result<(), String> {
         let wrong = || format!("wrong value for {field}");
         let f = &mut self.form;
-        if f.is_char && matches!(field, "align" | "left" | "right" | "first" | "line") {
+        if f.is_char && matches!(field, "align" | "left" | "right" | "first" | "before" | "after" | "line") {
             return Err(format!("{field} applies only to paragraph styles"));
         }
         match field {
