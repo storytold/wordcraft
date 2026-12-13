@@ -209,16 +209,40 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
         acc.set_incomplete();
         return acc.finish();
     }
-    let Some(pkg) = package::load(bytes, &mut acc) else {
+    let Ok(Some(pkg)) = package::load(bytes, &mut acc) else {
         return acc.finish();
     };
     check_doctypes(&pkg, &mut acc);
-    check_document(&pkg, &mut acc);
+    let _ = check_document(&pkg, Some(bytes), &mut acc);
     acc.finish()
 }
 
+/// Validate an open regular file on disk by streaming entries directly from the file handle
+/// without materializing the archive in memory. Propagates underlying OS I/O errors.
+pub(crate) fn validate_file_limited(file: std::fs::File, len: u64, limits: Limits) -> std::io::Result<Report> {
+    validate_bounded_file_limited(package::BoundedFile::new(file, len), limits)
+}
+
+/// Validate a bounded seekable file source, propagating underlying OS I/O or concurrent-change errors.
+pub(crate) fn validate_bounded_file_limited(file: package::BoundedFile, limits: Limits) -> std::io::Result<Report> {
+    let io_slot = file.io_error_slot();
+    let res = validate_bounded_file_limited_inner(file, limits);
+    io_slot.check()?;
+    res
+}
+
+fn validate_bounded_file_limited_inner(file: package::BoundedFile, limits: Limits) -> std::io::Result<Report> {
+    let mut acc = Acc::with_limits(limits);
+    let Some(pkg) = package::load(package::ArchiveSource::File(file), &mut acc)? else {
+        return Ok(acc.finish());
+    };
+    check_doctypes(&pkg, &mut acc);
+    check_document(&pkg, None, &mut acc)?;
+    Ok(acc.finish())
+}
+
 /// Apply document checks after the package-wide prolog scan.
-fn check_document(pkg: &Package, acc: &mut Acc) {
+fn check_document(pkg: &Package, source_bytes: Option<&[u8]>, acc: &mut Acc) -> std::io::Result<()> {
     observation_contract! {
         rules: "-";
         collections: "field.content_parts*1";
@@ -236,19 +260,19 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
                         .to_string(),
                 );
                 acc.set_incomplete();
-                return;
+                return Ok(());
             }
             Resolution::One(package::EntryPointProfile::Strict) => {
                 // The XML scanner understands Transitional WML only. Running it on Strict markup would
                 // silently skip its elements and could manufacture a PASS without checking that profile.
                 acc.note("the Strict OOXML profile is unsupported; document checks require the Transitional profile".to_string());
                 acc.set_incomplete();
-                return;
+                return Ok(());
             }
             Resolution::One(package::EntryPointProfile::Transitional) | Resolution::Absent | Resolution::Unknown(_) => {}
         }
         if !owner_roots_supported(pkg, acc) {
-            return;
+            return Ok(());
         }
     }
     check_content_types(pkg, acc);
@@ -259,14 +283,14 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
     }
-    check_media(pkg, &xml, acc);
+    check_media(pkg, &xml, source_bytes, acc)
 }
 
 /// A declaration in the original prolog is sufficient evidence, whatever the document profile.
 fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
-        collections: "field.bytes*1,field.entries*1";
+        collections: "field.entries*1";
         scope: "original prolog of every XML and relationships part, independent of ownership and profile; grading resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
         fallback: "The probed matrix in DOCTYPE_CELLS contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md), plus 7 unmeasured matrix cells. The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations retain Error severity with ByConstruction evidence pending complete attestations. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
@@ -280,9 +304,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     for entry in pkg.entries.iter().filter(|entry| !entry.is_dir && package::is_xml_part(pkg, &entry.name)) {
         let declared = match entry.decoded.as_deref() {
             Some(text) => scan::doctype_in_prolog(text),
-            None if matches!(entry.decode_error, Some(DecodeError::Malformed(_))) => {
-                entry.bytes.as_deref().and_then(scan::decoded_prefix).and_then(|text| scan::doctype_in_prolog(&text))
-            }
+            None if matches!(entry.decode_error, Some(DecodeError::Malformed(_))) => entry.malformed_doctype,
             None => None,
         };
         if let Some(form) = declared {
@@ -587,6 +609,12 @@ fn owner_roots_supported(pkg: &Package, acc: &mut Acc) -> bool {
 /// problem found inside the file is a finding. A file larger than the input budget is not read:
 /// it yields an `INCOMPLETE` report instead.
 pub fn validate_path(path: &Path) -> std::io::Result<Report> {
+    validate_path_limited(path, Limits::default())
+}
+
+/// [`validate_path`] with explicit [`Limits`]. Regular seekable files stream directly from disk
+/// without materializing the archive in RAM; non-regular streams fall back to a bounded read.
+pub(crate) fn validate_path_limited(path: &Path, limits: Limits) -> std::io::Result<Report> {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
@@ -596,7 +624,6 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
         package_loss: "independent";
     }
 
-    let limits = Limits::default();
     let meta = std::fs::metadata(path)?;
     if meta.len() > limits.input_bytes as u64 {
         let mut acc = Acc::with_limits(limits);
@@ -604,9 +631,38 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
         acc.set_incomplete();
         return Ok(acc.finish());
     }
-    // Read with an explicit byte limit: a file that grows between the metadata check and the read,
-    // or that lies about its size, must not be pulled into memory unbounded.
-    let mut reader = std::fs::File::open(path)?.take(limits.input_bytes as u64 + 1);
+    let mut file = std::fs::File::open(path)?;
+    if meta.is_file() {
+        use std::io::{Seek, SeekFrom};
+        // A regular file can still lack a usable end offset: procfs-style files
+        // report a length of zero, and `SeekFrom::End` can fail outright, while
+        // their bytes are perfectly readable. Only stream when a nonzero length
+        // was actually measured; otherwise fall through to the bounded read
+        // below (the pre-streaming behavior) instead of propagating the seek
+        // error or trusting a zero length.
+        if let Ok(actual_len) = file.seek(SeekFrom::End(0)) {
+            if actual_len > limits.input_bytes as u64 {
+                let mut acc = Acc::with_limits(limits);
+                acc.note(format!(
+                    "{} grew past the {}-byte examination limit while being read; it was not examined",
+                    path.display(),
+                    limits.input_bytes
+                ));
+                acc.set_incomplete();
+                return Ok(acc.finish());
+            }
+            if actual_len > 0 {
+                file.seek(SeekFrom::Start(0))?;
+                return validate_file_limited(file, actual_len, limits);
+            }
+        }
+        // No usable end offset: rewind best-effort, then take the bounded read.
+        let _ = file.seek(SeekFrom::Start(0));
+    }
+    // Non-regular stream (FIFO/pipe) or a regular file without a usable end
+    // offset: read with an explicit byte limit so it cannot pull unbounded
+    // bytes into memory.
+    let mut reader = file.take(limits.input_bytes as u64 + 1);
     let mut bytes = Vec::with_capacity(meta.len().min(1 << 20) as usize);
     reader.read_to_end(&mut bytes)?;
     if bytes.len() > limits.input_bytes {
@@ -622,7 +678,7 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
 fn check_content_types(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-DUP-DEFAULT,CT-DUP-MAIN,CT-DUP-OVERRIDE,CT-MAIN-TYPE,CT-UNDECLARED";
-        collections: "access.missing*1,field.bytes*1,field.content_types*7,field.dup_defaults*1,field.dup_overrides*1,field.entries*1,field.incomplete*2,lookup.content_unavailable*1";
+        collections: "access.missing*1,field.content_types*7,field.dup_defaults*1,field.dup_overrides*1,field.entries*1,field.incomplete*2,lookup.content_unavailable*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -652,7 +708,7 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
         if !pkg.content_types.incomplete && pkg.content_types.of(&e.name).is_none() {
             let message = format!("part {} has no effective content type", e.name);
             if is_tombstone_name(&e.name)
-                && e.bytes.as_deref().is_some_and(|bytes| bytes.starts_with(&[0xff; 4]))
+                && e.prefix_bytes().is_some_and(|bytes| bytes.starts_with(&[0xff; 4]))
                 && internal_targets.get_or_insert_with(|| complete_internal_targets(pkg)).as_ref().is_some_and(|targets| targets.missing(&l))
             {
                 if !acc.absence_suppressed("CT-UNDECLARED", Severity::Error) {
@@ -739,7 +795,7 @@ fn is_main_typed(pkg: &Package, name: &str) -> bool {
 fn check_dup_main(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-DUP-MAIN";
-        collections: "access.missing*1,field.bytes*1,field.content_types*3,field.entries*1,type.Vec*2";
+        collections: "access.missing*1,field.content_types*3,field.entries*1,type.Vec*2";
         scope: "main-typed OPC parts; inert classification requires a selected ordinary main and complete internal target discovery";
         loss: "selection unavailable or ambiguous; incomplete content-type or relationship discovery";
         fallback: "retain proven cardinality findings when inertness cannot be established";
@@ -756,7 +812,7 @@ fn check_dup_main(pkg: &Package, acc: &mut Acc) {
         let name = e.name.as_str();
         let main = is_main_typed(pkg, name);
         let embedded = alt_chunks.contains(&name.to_ascii_lowercase())
-            && e.bytes.as_deref().is_some_and(package::is_zip_package)
+            && e.prefix_bytes().is_some_and(package::is_zip_package)
             && !package::is_xml_part(pkg, name);
         if embedded {
             if main {
@@ -4121,11 +4177,103 @@ fn plausible_jp2_header(data: &[u8]) -> bool {
         && be32(28) > 0
 }
 
-/// Compare the expected media signature and grade mismatches by observed use or decodability.
-fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
+struct MediaPassState<'a> {
+    decode_bytes: u64,
+    decode_limited_at: Option<(&'a str, String)>,
+    tiff_decode_limited: Vec<(&'a str, String)>,
+    tiff_directory_incomplete: Vec<&'a str>,
+    tiff_directory_bound: Vec<(&'a str, String)>,
+    deferred_tiffs: Vec<(&'a str, &'static str, DeferredTiff)>,
+    media_warnings: Vec<(&'a package::Entry, &'static str)>,
+}
+
+/// Pass 2 of `check_media`: resume deferred TIFF walks and emit sorted coverage notes and warnings.
+fn finish_media_checks(mut state: MediaPassState<'_>, acc: &mut Acc) {
     observation_contract! {
         rules: "MEDIA-MAGIC";
-        collections: "access.missing*1,field.bytes*1,field.content_types*1,field.entries*1,type.Vec*6";
+        collections: "field.deferred_tiffs*2,field.media_warnings*1,field.tiff_decode_limited*4,field.tiff_directory_bound*4,field.tiff_directory_incomplete*4";
+        scope: "resume deferred TIFF walks and emit sorted coverage notes and MEDIA-MAGIC warnings";
+        loss: "decode budget or malformed/cyclic TIFF directories";
+        fallback: "mark run incomplete and emit sorted coverage notes; warnings emit after errors";
+        package_loss: "independent";
+    }
+    state.deferred_tiffs.sort_by(|a, b| (a.2.walk.has_established_defect(), a.0).cmp(&(b.2.walk.has_established_defect(), b.0)));
+    for (part, kind, deferred) in state.deferred_tiffs {
+        let mut part_remaining = deferred.part_remaining;
+        let mut reserve = |cost: u64| {
+            if cost > part_remaining || cost > state.decode_bytes {
+                return Err(CodecError::LimitExceeded("alternate image decode budget".into()));
+            }
+            part_remaining -= cost;
+            state.decode_bytes -= cost;
+            Ok(())
+        };
+        match deferred.walk.resume(&mut reserve) {
+            Ok(tiff_admission::OwnedAdmission::Admitted) => {
+                // A paused walk already hit a defect or traversal bound and cannot admit.
+            }
+            Ok(tiff_admission::OwnedAdmission::MalformedOrCyclic(bound)) => {
+                state.tiff_directory_incomplete.push(part);
+                if let Some(reason) = bound {
+                    state.tiff_directory_bound.push((part, reason));
+                }
+                acc.add(&MEDIA_MAGIC, Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
+            }
+            Ok(tiff_admission::OwnedAdmission::Limited(reason)) | Err(CodecError::LimitExceeded(reason)) => {
+                state.tiff_decode_limited.push((part, reason));
+            }
+            Err(_) => {
+                acc.add(&MEDIA_MAGIC, Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
+            }
+        }
+    }
+    if let Some((part, reason)) = state.decode_limited_at {
+        acc.note(format!(
+            "MEDIA-MAGIC: alternate image assessment stopped at {part} at a validator bound ({reason}); the pixels there were not assessed, so the signature mismatch was not graded"
+        ));
+        acc.set_incomplete();
+    }
+    if !state.tiff_decode_limited.is_empty() {
+        state.tiff_decode_limited.sort();
+        for (part, reason) in state.tiff_decode_limited {
+            acc.note(format!(
+                "MEDIA-MAGIC: alternate image assessment stopped at {part} at a validator bound ({reason}); the pixels there were not assessed, so the signature mismatch was not graded"
+            ));
+        }
+        acc.set_incomplete();
+    }
+    if !state.tiff_directory_incomplete.is_empty() {
+        state.tiff_directory_incomplete.sort_unstable();
+        // Only a malformed or cyclic graph reaches here: a bound without an established defect is a lost assessment above.
+        for part in state.tiff_directory_incomplete {
+            acc.note(format!(
+                "MEDIA-MAGIC: TIFF directory assessment stopped at {part} because its directories are malformed or cyclic; affected signature mismatches kept their Error grade"
+            ));
+        }
+        acc.set_incomplete();
+    }
+    if !state.tiff_directory_bound.is_empty() {
+        state.tiff_directory_bound.sort();
+        for (part, reason) in state.tiff_directory_bound {
+            acc.note(format!(
+                "MEDIA-MAGIC: TIFF directory traversal at {part} also reached a validator bound ({reason}); unexplored branches were not examined"
+            ));
+        }
+        acc.set_incomplete();
+    }
+    for (e, kind) in state.media_warnings {
+        acc.add_graded(&MEDIA_MAGIC_WARN, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
+    }
+}
+
+/// Compare the expected media signature and grade mismatches by observed use or decodability.
+/// Streams mismatched candidates one at a time through one open archive reader so peak memory
+/// stays bounded by a single candidate (plus any paused TIFF walks) rather than the sum of all
+/// mismatches. Underlying disk I/O or changed-file errors propagate to `validate_path`.
+fn check_media(pkg: &Package, xml: &XmlScan, source_bytes: Option<&[u8]>, acc: &mut Acc) -> std::io::Result<()> {
+    observation_contract! {
+        rules: "MEDIA-MAGIC";
+        collections: "access.missing*1,field.content_types*1,field.entries*1,field.media_warnings*2,type.Vec*7";
         scope: "existing media candidates and signatures; prove non-consumption from drawing-reference coverage or verify alternate raster bytes with the shared bounded decoder";
         loss: "incomplete relationship or reference discovery, unsupported alternate encoding, or decode budget";
         fallback: "retain the signature Error when neither basis for a Warning is established; a decode budget stop, or a recognized encoding with a plausible header that the validator cannot decode, is a lost assessment that grades nothing, explains the loss and marks the run incomplete; an implausible header keeps the Error; explain incomplete TIFF directories";
@@ -4135,181 +4283,156 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     acc.ran("MEDIA-MAGIC");
     let image_targets = relationship_targets(pkg, "image");
     let mut drawing_targets = None;
-    let mut decode_bytes = acc.limits.total_bytes;
-    let mut decode_limited_at = None;
-    let mut tiff_decode_limited = Vec::new();
-    let mut tiff_directory_incomplete = Vec::new();
-    let mut tiff_directory_bound = Vec::new();
-    let mut deferred_tiffs: Vec<(&str, &str, DeferredTiff<'_>)> = Vec::new();
-    let mut warnings = Vec::new();
-    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+    let mut entry_reader: Option<package::EntryReader<'_>> = None;
+    let mut scratch_payload: Vec<u8> = Vec::new();
+    let mut state = MediaPassState {
+        decode_bytes: acc.limits.total_bytes,
+        decode_limited_at: None,
+        tiff_decode_limited: Vec::new(),
+        tiff_directory_incomplete: Vec::new(),
+        tiff_directory_bound: Vec::new(),
+        deferred_tiffs: Vec::new(),
+        media_warnings: Vec::new(),
+    };
+    for e in &pkg.entries {
+        if e.is_dir {
+            continue;
+        }
         let l = e.name.to_ascii_lowercase();
         if !l.starts_with("word/media/") && !image_targets.contains(&l) {
             continue;
         }
-        let Some(bytes) = &e.bytes else { continue };
+        let Some(prefix) = e.prefix_bytes() else { continue };
         let ct = pkg.content_types.of(&e.name);
         let Some(kind) = media_kind(&e.name, ct) else { continue };
-        if magic_matches(kind, bytes) {
+        if magic_matches(kind, prefix) {
             continue;
         }
         let unused = drawing_targets.get_or_insert_with(|| possible_drawing_targets(pkg, xml)).as_ref().is_some_and(|targets| targets.missing(&l));
-        let detected = if unused { None } else { codecs::detect(bytes) };
-        let usable_alternate = if unused {
+        if unused {
+            if state.media_warnings.len() <= acc.limits.findings_per_rule {
+                state.media_warnings.push((e, kind));
+            }
+            continue;
+        }
+        let reader = match entry_reader.as_mut() {
+            Some(r) => r,
+            None => match pkg.open_entry_reader(source_bytes)? {
+                Some(r) => entry_reader.insert(r),
+                None => {
+                    acc.note(format!("MEDIA-MAGIC: {} could not be re-read, so the signature mismatch was not graded", e.name));
+                    acc.set_incomplete();
+                    continue;
+                }
+            },
+        };
+        if !reader.read_verified_entry_into(e, acc.limits.part_bytes, &mut scratch_payload)? {
+            acc.note(format!("MEDIA-MAGIC: {} could not be re-read, so the signature mismatch was not graded", e.name));
+            acc.set_incomplete();
+            continue;
+        }
+        assess_mismatched_media_payload(e, kind, &scratch_payload, &mut state, acc);
+    }
+    drop(scratch_payload);
+    drop(entry_reader);
+    finish_media_checks(state, acc);
+    Ok(())
+}
+
+/// Assess one referenced mismatched media payload from a reused scratch buffer. Paused TIFF walks
+/// copy only their live slice so `scratch_payload`'s capacity stays owned by the loop.
+fn assess_mismatched_media_payload<'a>(e: &'a package::Entry, kind: &'static str, payload: &[u8], state: &mut MediaPassState<'a>, acc: &mut Acc) {
+    observation_contract! {
+        rules: "MEDIA-MAGIC";
+        collections: "field.deferred_tiffs*1,field.media_warnings*2,field.tiff_decode_limited*1,field.tiff_directory_bound*1,field.tiff_directory_incomplete*1";
+        scope: "single referenced mismatched media payload assessed from a reused buffer and released before loading the next candidate";
+        loss: "unsupported alternate encoding or decode budget";
+        fallback: "retain Error grade unless proven usable alternate; lost assessments mark the run incomplete without grading";
+        package_loss: "independent";
+    }
+    let detected = codecs::detect(payload);
+    let usable_alternate = match detected {
+        // A missing decoder is a lost assessment, like a budget stop, but only for a plausible header.
+        // Anything else keeps the signature Error.
+        Some(format) if !format.caps().read => {
+            if plausible_unassessed_header(format, payload) {
+                acc.note(format!(
+                    "MEDIA-MAGIC: {} encoding in {} was not assessed because its decoder is unavailable, so the signature mismatch was not graded",
+                    format.name(),
+                    e.name
+                ));
+                acc.set_incomplete();
+                return;
+            }
+            acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed because its decoder is unavailable", format.name(), e.name));
             false
-        } else {
-            match detected {
-                // A missing decoder is a lost assessment, like a budget stop, but only for a plausible header.
-                // Anything else keeps the signature Error.
-                Some(format) if !format.caps().read => {
-                    if plausible_unassessed_header(format, bytes) {
+        }
+        Some(format) => {
+            match decode_alternate_image_step(format, payload, acc.limits.part_bytes, &mut state.decode_bytes, true) {
+                Ok(AlternateStep::Done(AlternateAssessment::Usable)) => true,
+                Ok(AlternateStep::Done(AlternateAssessment::Unusable)) => false,
+                Ok(AlternateStep::Done(AlternateAssessment::Unassessed)) => {
+                    if plausible_unassessed_header(format, payload) {
                         acc.note(format!(
-                            "MEDIA-MAGIC: {} encoding in {} was not assessed because its decoder is unavailable, so the signature mismatch was not graded",
+                            "MEDIA-MAGIC: {} encoding in {} was not assessed by the validator, so the signature mismatch was not graded",
                             format.name(),
                             e.name
                         ));
                         acc.set_incomplete();
-                        continue;
+                        return;
                     }
-                    acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed because its decoder is unavailable", format.name(), e.name));
+                    acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed by the validator", format.name(), e.name));
                     false
                 }
-                Some(format) => match decode_alternate_image_step(format, bytes, acc.limits.part_bytes, &mut decode_bytes, true) {
-                    Ok(AlternateStep::Done(AlternateAssessment::Usable)) => true,
-                    Ok(AlternateStep::Done(AlternateAssessment::Unusable)) => false,
-                    Ok(AlternateStep::Done(AlternateAssessment::Unassessed)) => {
-                        if plausible_unassessed_header(format, bytes) {
-                            acc.note(format!(
-                                "MEDIA-MAGIC: {} encoding in {} was not assessed by the validator, so the signature mismatch was not graded",
-                                format.name(),
-                                e.name
-                            ));
-                            acc.set_incomplete();
-                            continue;
-                        }
-                        acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed by the validator", format.name(), e.name));
-                        false
+                Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(bound))) => {
+                    state.tiff_directory_incomplete.push(e.name.as_str());
+                    if let Some(reason) = bound {
+                        state.tiff_directory_bound.push((e.name.as_str(), reason));
                     }
-                    Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(bound))) => {
-                        tiff_directory_incomplete.push(e.name.as_str());
-                        if let Some(reason) = bound {
-                            tiff_directory_bound.push((e.name.as_str(), reason));
-                        }
-                        false
-                    }
-                    Ok(AlternateStep::DeferredTiff(deferred)) => {
-                        deferred_tiffs.push((e.name.as_str(), kind, deferred));
-                        continue;
-                    }
-                    // A budget stop is a lost assessment, never evidence the pixels failed to decode: no verdict
-                    // is made from it in either direction (neither the Error nor the Warning grade).
-                    Err(CodecError::LimitExceeded(reason)) => {
-                        if format == Format::Tiff {
-                            tiff_decode_limited.push((e.name.as_str(), reason));
-                        } else {
-                            decode_limited_at.get_or_insert((e.name.as_str(), reason));
-                        }
-                        continue;
-                    }
-                    // Compare variants without binding the external enum's named fields.
-                    // The observation recognizer only admits patterns that keep those fields opaque.
-                    Err(error)
-                        if std::mem::discriminant(&error) == std::mem::discriminant(&CodecError::Unsupported { format, reason: String::new() }) =>
-                    {
-                        acc.note(format!("MEDIA-MAGIC: pixels in {} were not assessed because the codec declined the layout ({error})", e.name));
-                        false
-                    }
-                    Err(_) => {
-                        // An adapter can report a refusal as plain malformed data. Name the layouts
-                        // that the header alone shows the codec declines by construction.
-                        if let Some(reason) = media_boundary::declined_layout(format, media_boundary::coded_image(format, bytes)) {
-                            acc.note(format!("MEDIA-MAGIC: pixels in {} were not assessed because the codec declined the layout ({reason})", e.name));
-                        }
-                        false
-                    }
-                },
-                None => false,
-            }
-        };
-        if unused || usable_alternate {
-            // Save one extra Warning to exercise the existing overflow path. Emit Errors first
-            // so a mismatch that loses a picture cannot be hidden by earlier Warnings.
-            if warnings.len() <= acc.limits.findings_per_rule {
-                warnings.push((e, kind));
-            }
-        } else {
-            acc.add(&MEDIA_MAGIC, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
-        }
-    }
-    // Pass 2: resume TIFF walks that paused at a continuation point after all neighbouring parts
-    // finished their initial assessments. Run undecided walks before already-malformed ones, and
-    // order by part name so continuation scheduling is independent of ZIP entry order.
-    deferred_tiffs.sort_by(|a, b| (a.2.walk.has_established_defect(), a.0).cmp(&(b.2.walk.has_established_defect(), b.0)));
-    for (part, kind, deferred) in deferred_tiffs {
-        let mut part_remaining = deferred.part_remaining;
-        let mut reserve = |cost: u64| {
-            if cost > part_remaining || cost > decode_bytes {
-                return Err(CodecError::LimitExceeded("alternate image decode budget".into()));
-            }
-            part_remaining -= cost;
-            decode_bytes -= cost;
-            Ok(())
-        };
-        match deferred.walk.resume(&mut reserve) {
-            Ok(tiff_admission::Admission::Admitted(_, _)) => {
-                // A paused walk already hit a defect or traversal bound and cannot admit.
-            }
-            Ok(tiff_admission::Admission::MalformedOrCyclic(bound)) => {
-                tiff_directory_incomplete.push(part);
-                if let Some(reason) = bound {
-                    tiff_directory_bound.push((part, reason));
+                    false
                 }
-                acc.add(&MEDIA_MAGIC, Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
+                Ok(AlternateStep::DeferredTiff(deferred)) => {
+                    state.deferred_tiffs.push((e.name.as_str(), kind, deferred));
+                    return;
+                }
+                // A budget stop is a lost assessment, never evidence the pixels failed to decode: no verdict
+                // is made from it in either direction (neither the Error nor the Warning grade).
+                Err(CodecError::LimitExceeded(reason)) => {
+                    if format == Format::Tiff {
+                        state.tiff_decode_limited.push((e.name.as_str(), reason));
+                    } else {
+                        state.decode_limited_at.get_or_insert((e.name.as_str(), reason));
+                    }
+                    return;
+                }
+                // Compare variants without binding the external enum's named fields.
+                // The observation recognizer only admits patterns that keep those fields opaque.
+                Err(error)
+                    if std::mem::discriminant(&error) == std::mem::discriminant(&CodecError::Unsupported { format, reason: String::new() }) =>
+                {
+                    acc.note(format!("MEDIA-MAGIC: pixels in {} were not assessed because the codec declined the layout ({error})", e.name));
+                    false
+                }
+                Err(_) => {
+                    // An adapter can report a refusal as plain malformed data. Name the layouts
+                    // that the header alone shows the codec declines by construction.
+                    if let Some(reason) = media_boundary::declined_layout(format, media_boundary::coded_image(format, payload)) {
+                        acc.note(format!("MEDIA-MAGIC: pixels in {} were not assessed because the codec declined the layout ({reason})", e.name));
+                    }
+                    false
+                }
             }
-            Ok(tiff_admission::Admission::Limited(reason)) | Err(CodecError::LimitExceeded(reason)) => {
-                tiff_decode_limited.push((part, reason));
-            }
-            Err(_) => {
-                acc.add(&MEDIA_MAGIC, Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
-            }
         }
-    }
-    if let Some((part, reason)) = decode_limited_at {
-        acc.note(format!(
-            "MEDIA-MAGIC: alternate image assessment stopped at {part} at a validator bound ({reason}); the pixels there were not assessed, so the signature mismatch was not graded"
-        ));
-        acc.set_incomplete();
-    }
-    if !tiff_decode_limited.is_empty() {
-        tiff_decode_limited.sort();
-        for (part, reason) in tiff_decode_limited {
-            acc.note(format!(
-                "MEDIA-MAGIC: alternate image assessment stopped at {part} at a validator bound ({reason}); the pixels there were not assessed, so the signature mismatch was not graded"
-            ));
+        None => false,
+    };
+    if usable_alternate {
+        // Save one extra Warning to exercise the existing overflow path. Emit Errors first
+        // so a mismatch that loses a picture cannot be hidden by earlier Warnings.
+        if state.media_warnings.len() <= acc.limits.findings_per_rule {
+            state.media_warnings.push((e, kind));
         }
-        acc.set_incomplete();
-    }
-    if !tiff_directory_incomplete.is_empty() {
-        tiff_directory_incomplete.sort_unstable();
-        // Only a malformed or cyclic graph reaches here: a bound without an established defect is a lost assessment above.
-        for part in tiff_directory_incomplete {
-            acc.note(format!(
-                "MEDIA-MAGIC: TIFF directory assessment stopped at {part} because its directories are malformed or cyclic; affected signature mismatches kept their Error grade"
-            ));
-        }
-        acc.set_incomplete();
-    }
-    if !tiff_directory_bound.is_empty() {
-        tiff_directory_bound.sort();
-        for (part, reason) in tiff_directory_bound {
-            acc.note(format!(
-                "MEDIA-MAGIC: TIFF directory traversal at {part} also reached a validator bound ({reason}); unexplored branches were not examined"
-            ));
-        }
-        acc.set_incomplete();
-    }
-    for (e, kind) in warnings {
-        acc.add_graded(&MEDIA_MAGIC_WARN, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
+    } else {
+        acc.add(&MEDIA_MAGIC, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
     }
 }
 
@@ -4359,14 +4482,14 @@ enum AlternateAssessment {
     IncompleteTiffDirectory(Option<String>),
 }
 
-struct DeferredTiff<'a> {
-    walk: Box<tiff_admission::PausedWalk<'a>>,
+struct DeferredTiff {
+    walk: Box<tiff_admission::PausedWalk<'static>>,
     part_remaining: u64,
 }
 
-enum AlternateStep<'a> {
+enum AlternateStep {
     Done(AlternateAssessment),
-    DeferredTiff(DeferredTiff<'a>),
+    DeferredTiff(DeferredTiff),
 }
 
 /// Verify the raster with a bounded decoder and charge the assessment even on failure.
@@ -4382,13 +4505,13 @@ fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining
 /// `defer_tiff_continuation` is set, a TIFF walk that reaches a continuation point with queued
 /// branches remaining returns [`AlternateStep::DeferredTiff`] so the caller can finish initial
 /// assessments of neighbouring parts before spending shared decode budget on continuation work.
-fn decode_alternate_image_step<'a>(
+fn decode_alternate_image_step(
     format: Format,
-    bytes: &'a [u8],
+    bytes: &[u8],
     per_part: u64,
     remaining: &mut u64,
     defer_tiff_continuation: bool,
-) -> Result<AlternateStep<'a>, CodecError> {
+) -> Result<AlternateStep, CodecError> {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
@@ -4411,28 +4534,36 @@ fn decode_alternate_image_step<'a>(
     };
     // Reserve before inspecting headers. Keep the debit on any early return.
     let mut main_chain = Vec::new();
-    let bytes = if format == Format::Tiff {
+    let bytes: &[u8] = if format == Format::Tiff {
         reserve(8192)?;
-        let admission = if defer_tiff_continuation {
+        if defer_tiff_continuation {
             match tiff_admission::start(bytes, &mut reserve)? {
-                tiff_admission::AdmissionStep::Done(admission) => admission,
+                tiff_admission::AdmissionStep::Done(tiff_admission::Admission::Admitted(payload, chain)) => {
+                    main_chain = chain;
+                    payload
+                }
+                tiff_admission::AdmissionStep::Done(tiff_admission::Admission::MalformedOrCyclic(bound)) => {
+                    return Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(bound)));
+                }
+                tiff_admission::AdmissionStep::Done(tiff_admission::Admission::Limited(reason)) => {
+                    return Err(CodecError::LimitExceeded(reason));
+                }
                 tiff_admission::AdmissionStep::Paused(walk) => {
                     return Ok(AlternateStep::DeferredTiff(DeferredTiff { walk, part_remaining: per_part.saturating_sub(preflight) }));
                 }
             }
         } else {
-            tiff_admission::payload(bytes, reserve)?
-        };
-        match admission {
-            tiff_admission::Admission::Admitted(payload, chain) => {
-                main_chain = chain;
-                payload
-            }
-            tiff_admission::Admission::MalformedOrCyclic(bound) => {
-                return Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(bound)));
-            }
-            tiff_admission::Admission::Limited(reason) => {
-                return Err(CodecError::LimitExceeded(reason));
+            match tiff_admission::payload(bytes, reserve)? {
+                tiff_admission::Admission::Admitted(payload, chain) => {
+                    main_chain = chain;
+                    payload
+                }
+                tiff_admission::Admission::MalformedOrCyclic(bound) => {
+                    return Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(bound)));
+                }
+                tiff_admission::Admission::Limited(reason) => {
+                    return Err(CodecError::LimitExceeded(reason));
+                }
             }
         }
     } else {
@@ -4655,8 +4786,8 @@ mod budget_tests {
     /// Exercise document diagnostics on DTD fixtures independently of the prolog policy.
     fn document_check_report(bytes: &[u8]) -> Report {
         let mut acc = Acc::default();
-        let pkg = package::load(bytes, &mut acc).unwrap();
-        check_document(&pkg, &mut acc);
+        let pkg = package::load(bytes, &mut acc).unwrap().unwrap();
+        check_document(&pkg, Some(bytes), &mut acc).unwrap();
         acc.finish()
     }
 
@@ -7239,7 +7370,7 @@ mod budget_tests {
             ("[trash]/beef.dat", vec![0xff; 4]),
         ];
         let zip = tiny_zip(&entries);
-        let pkg = package::load(&zip, &mut Acc::default()).unwrap();
+        let pkg = package::load(&zip, &mut Acc::default()).unwrap().unwrap();
         let mut control = Acc::default();
         check_content_types(&pkg, &mut control);
         let control = control.finish();
@@ -8097,7 +8228,7 @@ mod budget_tests {
             ("word/_rels/document.xml.rels", doc_rels()),
             ("word/extra.xml", document()),
         ]);
-        let mut pkg = package::load(&zip, &mut Acc::default()).unwrap();
+        let mut pkg = package::load(&zip, &mut Acc::default()).unwrap().unwrap();
         let mut control = Acc::default();
         check_dup_main(&pkg, &mut control);
         let control = control.finish();
@@ -9361,6 +9492,1411 @@ mod budget_tests {
             assert!(!report.findings.iter().any(|f| f.rule == "REL-REF-MISSING"), "{report:?}");
         }
     }
+
+    /// Helper: build a raw ZIP archive with per-entry compression method and optional raw
+    /// compressed bytes (for understated-size and corrupt-DEFLATE boundary tests).
+    fn raw_zip_entries(entries: &[(&str, u16, u32, u32, &[u8])]) -> Vec<u8> {
+        // Each tuple: (name, method, crc32, declared_uncompressed_size, raw_compressed_bytes)
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, method, crc, uncomp_size, data) in entries {
+            let local_off = out.len() as u32;
+            let name_b = name.as_bytes();
+            let comp_size = data.len() as u32;
+            // Local file header
+            out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&comp_size.to_le_bytes());
+            out.extend_from_slice(&uncomp_size.to_le_bytes());
+            out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_b);
+            out.extend_from_slice(data);
+            // Central directory header
+            cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&comp_size.to_le_bytes());
+            cd.extend_from_slice(&uncomp_size.to_le_bytes());
+            cd.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk number
+            cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            cd.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            cd.extend_from_slice(&local_off.to_le_bytes());
+            cd.extend_from_slice(name_b);
+        }
+        let cd_off = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        // End of central directory
+        let count = entries.len() as u16;
+        out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk
+        out.extend_from_slice(&0u16.to_le_bytes()); // cd disk
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out
+    }
+
+    fn deflate_stored_blocks(data: &[u8], append_invalid_final: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut rest = data;
+        while !rest.is_empty() {
+            let chunk_len = rest.len().min(65_535);
+            let is_last = !append_invalid_final && chunk_len == rest.len();
+            out.push(u8::from(is_last)); // BFINAL | BTYPE=00 (stored)
+            let len = chunk_len as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(&rest[..chunk_len]);
+            rest = &rest[chunk_len..];
+        }
+        if append_invalid_final {
+            // BFINAL=1, BTYPE=11 (reserved/invalid DEFLATE block).
+            out.push(0x07);
+        }
+        out
+    }
+
+    fn test_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn assert_path_matches_bytes(dir: &Path, label: &str, data: &[u8], limits: Limits) -> Report {
+        let p = dir.join(format!("{label}.docx"));
+        std::fs::write(&p, data).unwrap();
+        let by_bytes = validate_bytes_limited(data, limits);
+        let by_path = validate_path_limited(&p, limits).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(
+            serde_json::to_string(&by_path).unwrap(),
+            serde_json::to_string(&by_bytes).unwrap(),
+            "validate_path diverged from validate_bytes on {label}"
+        );
+        by_path
+    }
+
+    #[test]
+    fn validate_path_empty_file_matches_validate_bytes() {
+        let dir = std::env::temp_dir().join(format!("wc-validate-empty-8122-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _report = assert_path_matches_bytes(&dir, "empty", &[], Limits::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// procfs files are regular files whose metadata length is zero and whose
+    /// `SeekFrom::End` can fail, yet their bytes are readable. The path entry
+    /// point must validate those bytes (the pre-streaming bounded-read result),
+    /// not propagate a seek error or validate a zero-length stream.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn validate_path_procfs_zero_length_readable_matches_validate_bytes() {
+        for proc_path in ["/proc/self/status", "/proc/self/cmdline"] {
+            let bytes = std::fs::read(proc_path).unwrap();
+            assert!(!bytes.is_empty(), "{proc_path} unexpectedly empty");
+            let by_path = validate_path(Path::new(proc_path)).unwrap();
+            let by_bytes = validate_bytes_limited(&bytes, Limits::default());
+            assert_eq!(
+                serde_json::to_string(&by_path).unwrap(),
+                serde_json::to_string(&by_bytes).unwrap(),
+                "validate_path diverged from validate_bytes on {proc_path}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_path_streaming_matches_validate_bytes_across_edge_cases() {
+        let dir = std::env::temp_dir().join(format!("wc-validate-stream-8122-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Valid media + mismatched media (exercises on-demand disk read for alternate assessment) + H5 XML.
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/weird.dat" ContentType="application/xml"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        );
+        let doc = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId2"/></w:drawing></w:r></w:p></w:body></w:document>"#
+        );
+        let doc_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/ok.png"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/bad.png"/></Relationships>"#;
+        let media_and_h5 = tiny_zip(&[
+            ("[Content_Types].xml", ct.into_bytes()),
+            ("_rels/.rels", package_rels()),
+            ("word/_rels/document.xml.rels", doc_rels.as_bytes().to_vec()),
+            ("word/document.xml", doc.into_bytes()),
+            ("word/media/ok.png", b"\x89PNG\r\n\x1a\nrest".to_vec()),
+            ("word/media/bad.png", b"\xFF\xD8\xFF\xE0not-a-valid-jpeg".to_vec()),
+            // H5: unconventional filename classified as XML via content type, malformed XML.
+            ("word/weird.dat", b"<broken>".to_vec()),
+        ]);
+        let r1 = assert_path_matches_bytes(&dir, "media-and-h5", &media_and_h5, Limits::default());
+        assert_eq!(r1.verdict, Verdict::Fail, "{r1:?}");
+        assert!(r1.findings.iter().any(|f| f.rule == "MEDIA-MAGIC" && f.part.as_deref() == Some("word/media/bad.png")), "{r1:?}");
+        assert!(r1.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/weird.dat")), "{r1:?}");
+
+        // 2. Corrupt CRC on stored media entry from disk.
+        let ct_png = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let mut big_payload = b"\x89PNG".to_vec();
+        big_payload.resize(1024, b'x');
+        let empty_doc_rels =
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.as_bytes().to_vec();
+        let mut corrupt_media = tiny_zip(&[
+            ("[Content_Types].xml", ct_png),
+            ("_rels/.rels", package_rels()),
+            ("word/_rels/document.xml.rels", empty_doc_rels),
+            ("word/document.xml", document()),
+            ("word/media/big.png", big_payload),
+        ]);
+        if let Some(pos) = corrupt_media.windows(8).position(|w| w == b"xxxxxxxx") {
+            corrupt_media[pos] = b'Z';
+        }
+        let r3 = assert_path_matches_bytes(&dir, "corrupt-media-crc", &corrupt_media, Limits::default());
+        assert_eq!(r3.verdict, Verdict::Incomplete, "{r3:?}");
+        assert!(r3.findings.is_empty(), "{r3:?}");
+        assert_eq!(r3.coverage_notes, vec!["part word/media/big.png could not be decompressed and was not checked"]);
+
+        // 3. Non-zip payload from disk.
+        let r4 = assert_path_matches_bytes(&dir, "not-zip", b"not a zip archive at all", Limits::default());
+        assert_eq!(r4.verdict, Verdict::Fail, "{r4:?}");
+        assert!(r4.findings.iter().any(|f| f.rule == "PKG-NOT-ZIP"), "{r4:?}");
+
+        // 4. Encrypted CFB payload from disk.
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut cf = cfb::CompoundFile::create(&mut cursor).unwrap();
+            cf.create_stream("EncryptedPackage").unwrap();
+        }
+        let r5 = assert_path_matches_bytes(&dir, "encrypted-cfb", &cursor.into_inner(), Limits::default());
+        assert_eq!(r5.verdict, Verdict::Incomplete, "{r5:?}");
+        assert!(r5.findings.is_empty(), "{r5:?}");
+        assert!(r5.coverage_notes.iter().any(|n| n.contains("password-protected")), "{r5:?}");
+
+        // 5. Trailing nested ZIP (exercises disputed-footer competing_footers_unreachable on File).
+        let inner = tiny_zip(&[("a.txt", b"hello".to_vec())]);
+        let ct_bin = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let outer = tiny_zip(&[
+            ("[Content_Types].xml", ct_bin),
+            ("_rels/.rels", package_rels()),
+            (
+                "word/_rels/document.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.as_bytes().to_vec(),
+            ),
+            ("word/document.xml", document()),
+            ("word/nested.bin", inner),
+        ]);
+        let r6 = assert_path_matches_bytes(&dir, "trailing-nested-zip", &outer, Limits::default());
+        assert_eq!(r6.verdict, Verdict::Pass, "{r6:?}");
+        assert!(r6.findings.is_empty() && r6.coverage_notes.is_empty(), "{r6:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M3 regression: multiple referenced mismatched media with non-alphabetical names, a usable
+    /// alternate Warning, and multiple deferred TIFF outcomes (`Limited`, `MalformedOrCyclic` with
+    /// and without a branch bound) stream through one open reader, preserving exact finding grades,
+    /// deferred continuation priority, and full coverage-note sequence across path and bytes.
+    #[test]
+    fn streaming_mismatched_media_preserves_order_and_deferred_tiff() {
+        let dir = std::env::temp_dir().join(format!("wc-validate-m3-8122-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tiff_malformed_paused = {
+            // Classic LE TIFF: root D0 at 8 with SubIFD=[D1, D2], D1 truncated/malformed, D2 valid -> pauses on D1!
+            let d0_off = 8u32;
+            let d1_off = d0_off + 2 + 2 * 12 + 4; // 38
+            let d2_off = d1_off + 10; // 48 (D1 truncated)
+            let sub_arr_off = d2_off + 2 + 12 + 4; // 66
+            let mut b = b"II*\0\x08\0\0\0".to_vec();
+            b.extend(2u16.to_le_bytes());
+            b.extend(330u16.to_le_bytes());
+            b.extend(4u16.to_le_bytes());
+            b.extend(2u32.to_le_bytes());
+            b.extend(sub_arr_off.to_le_bytes());
+            b.extend(40001u16.to_le_bytes());
+            b.extend(4u16.to_le_bytes());
+            b.extend(1u32.to_le_bytes());
+            b.extend(0u32.to_le_bytes());
+            b.extend(0u32.to_le_bytes());
+            // D1 declares 5 entries but only 10 bytes follow before D2 (malformed -> pause with D2 queued).
+            b.extend(5u16.to_le_bytes());
+            b.extend([0u8; 8]);
+            // D2 valid 1-entry directory.
+            b.extend(1u16.to_le_bytes());
+            b.extend(40002u16.to_le_bytes());
+            b.extend(4u16.to_le_bytes());
+            b.extend(1u32.to_le_bytes());
+            b.extend(0u32.to_le_bytes());
+            b.extend(0u32.to_le_bytes());
+            b.extend(d1_off.to_le_bytes());
+            b.extend(d2_off.to_le_bytes());
+            b
+        };
+        let build_entry_bound_paused_tiff = |second_malformed: bool| {
+            // D0 at 8: SubIFD=[D1, D2]. D1 declares 8,193 entries (> default max_entries=8,192),
+            // pausing with BranchBound("TIFF directory entry bound") and D2 still queued.
+            let d0_off = 8u32;
+            let d1_entries = 8_193u32;
+            let d1_off = d0_off + 2 + 2 * 12 + 4; // 38
+            let d2_off = d1_off + 2 + d1_entries * 12 + 4;
+            let d2_len = if second_malformed { 10u32 } else { 2 + 12 + 4 };
+            let sub_arr_off = d2_off + d2_len;
+            let mut b = b"II*\0\x08\0\0\0".to_vec();
+            b.extend(2u16.to_le_bytes());
+            b.extend(330u16.to_le_bytes());
+            b.extend(4u16.to_le_bytes());
+            b.extend(2u32.to_le_bytes());
+            b.extend(sub_arr_off.to_le_bytes());
+            b.extend(40001u16.to_le_bytes());
+            b.extend(4u16.to_le_bytes());
+            b.extend(1u32.to_le_bytes());
+            b.extend(0u32.to_le_bytes());
+            b.extend(0u32.to_le_bytes());
+            assert_eq!(b.len() as u32, d1_off);
+            b.extend((d1_entries as u16).to_le_bytes());
+            for tag_idx in 0..d1_entries {
+                b.extend(((1000 + tag_idx) as u16).to_le_bytes());
+                b.extend(4u16.to_le_bytes());
+                b.extend(1u32.to_le_bytes());
+                b.extend(0u32.to_le_bytes());
+            }
+            b.extend(0u32.to_le_bytes());
+            assert_eq!(b.len() as u32, d2_off);
+            if second_malformed {
+                b.extend(5u16.to_le_bytes());
+                b.extend([0u8; 8]);
+            } else {
+                b.extend(1u16.to_le_bytes());
+                b.extend(40002u16.to_le_bytes());
+                b.extend(4u16.to_le_bytes());
+                b.extend(1u32.to_le_bytes());
+                b.extend(0u32.to_le_bytes());
+                b.extend(0u32.to_le_bytes());
+            }
+            assert_eq!(b.len() as u32, sub_arr_off);
+            b.extend(d1_off.to_le_bytes());
+            b.extend(d2_off.to_le_bytes());
+            b
+        };
+        // Minimal valid 1x1 24-bit BMP stored under a `.png` name -> usable alternate -> Warning.
+        let valid_bmp_1x1 = {
+            let mut b = Vec::with_capacity(58);
+            b.extend_from_slice(b"BM");
+            b.extend_from_slice(&58u32.to_le_bytes()); // file size
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&54u32.to_le_bytes()); // pixel offset
+            b.extend_from_slice(&40u32.to_le_bytes()); // DIB header size
+            b.extend_from_slice(&1i32.to_le_bytes()); // width
+            b.extend_from_slice(&1i32.to_le_bytes()); // height
+            b.extend_from_slice(&1u16.to_le_bytes()); // planes
+            b.extend_from_slice(&24u16.to_le_bytes()); // bpp
+            b.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+            b.extend_from_slice(&4u32.to_le_bytes()); // image size
+            b.extend_from_slice(&2835i32.to_le_bytes());
+            b.extend_from_slice(&2835i32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&[0u8; 4]); // 1 RGB pixel + 1 pad byte
+            b
+        };
+        let ct_m3 = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let doc_m3 = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId1"/></w:drawing><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId2"/></w:drawing><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId3"/></w:drawing><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId4"/></w:drawing><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId5"/></w:drawing><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId6"/></w:drawing></w:r></w:p></w:body></w:document>"#
+        )
+        .into_bytes();
+        let rels_m3 = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/z_unrec.png"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/w_usable.png"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/d_tiff_malformed.png"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/b_tiff_bound_malformed.png"/><Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/a_tiff_limited.png"/><Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/c_bad_jpeg.png"/></Relationships>"#.as_bytes().to_vec();
+        // Deliberately non-alphabetical ZIP order to pin immediate vs deferred-priority vs warning order.
+        let m3_zip = tiny_zip(&[
+            ("[Content_Types].xml", ct_m3),
+            ("_rels/.rels", package_rels()),
+            ("word/_rels/document.xml.rels", rels_m3),
+            ("word/document.xml", doc_m3),
+            ("word/media/z_unrec.png", b"????unrecognized-payload".to_vec()),
+            ("word/media/w_usable.png", valid_bmp_1x1),
+            ("word/media/d_tiff_malformed.png", tiff_malformed_paused),
+            ("word/media/b_tiff_bound_malformed.png", build_entry_bound_paused_tiff(true)),
+            ("word/media/a_tiff_limited.png", build_entry_bound_paused_tiff(false)),
+            ("word/media/c_bad_jpeg.png", b"\xFF\xD8\xFF\xE0bad-jpeg-payload".to_vec()),
+        ]);
+        let r7 = assert_path_matches_bytes(&dir, "streaming-mismatched-media-and-tiff", &m3_zip, Limits::default());
+        assert_eq!(r7.verdict, Verdict::Fail, "{r7:?}");
+        let magic_findings: Vec<(&str, Severity, &str)> =
+            r7.findings.iter().filter(|f| f.rule == "MEDIA-MAGIC").map(|f| (f.rule, f.severity, f.part.as_deref().unwrap_or(""))).collect();
+        assert_eq!(
+            magic_findings,
+            vec![
+                // `Acc::finish` sorts findings canonically by part; `a_tiff_limited` stays ungraded.
+                ("MEDIA-MAGIC", Severity::Error, "word/media/b_tiff_bound_malformed.png"),
+                ("MEDIA-MAGIC", Severity::Error, "word/media/c_bad_jpeg.png"),
+                ("MEDIA-MAGIC", Severity::Error, "word/media/d_tiff_malformed.png"),
+                ("MEDIA-MAGIC", Severity::Warning, "word/media/w_usable.png"),
+                ("MEDIA-MAGIC", Severity::Error, "word/media/z_unrec.png"),
+            ]
+        );
+        assert_eq!(
+            r7.coverage_notes,
+            vec![
+                "MEDIA-MAGIC: alternate image assessment stopped at word/media/a_tiff_limited.png at a validator bound (TIFF directory entry bound); the pixels there were not assessed, so the signature mismatch was not graded",
+                "MEDIA-MAGIC: TIFF directory assessment stopped at word/media/b_tiff_bound_malformed.png because its directories are malformed or cyclic; affected signature mismatches kept their Error grade",
+                "MEDIA-MAGIC: TIFF directory assessment stopped at word/media/d_tiff_malformed.png because its directories are malformed or cyclic; affected signature mismatches kept their Error grade",
+                "MEDIA-MAGIC: TIFF directory traversal at word/media/b_tiff_bound_malformed.png also reached a validator bound (TIFF directory entry bound); unexplored branches were not examined",
+            ]
+        );
+
+        // Pin Error-before-Warning priority: with `findings_per_rule: 4`, all 4 Errors (including
+        // the two deferred TIFF Errors) must be retained and the earlier Warning (`w_usable.png`)
+        // dropped by the rule cap, matching `validate_bytes` identically.
+        let r7_cap =
+            assert_path_matches_bytes(&dir, "streaming-mismatched-media-cap4", &m3_zip, Limits { findings_per_rule: 4, ..Limits::default() });
+        let cap_findings: Vec<(&str, Severity, &str)> =
+            r7_cap.findings.iter().filter(|f| f.rule == "MEDIA-MAGIC").map(|f| (f.rule, f.severity, f.part.as_deref().unwrap_or(""))).collect();
+        assert_eq!(
+            cap_findings,
+            vec![
+                ("MEDIA-MAGIC", Severity::Error, "word/media/b_tiff_bound_malformed.png"),
+                ("MEDIA-MAGIC", Severity::Error, "word/media/c_bad_jpeg.png"),
+                ("MEDIA-MAGIC", Severity::Error, "word/media/d_tiff_malformed.png"),
+                ("MEDIA-MAGIC", Severity::Error, "word/media/z_unrec.png"),
+            ]
+        );
+        assert_eq!(
+            r7_cap.coverage_notes,
+            vec![
+                "MEDIA-MAGIC: alternate image assessment stopped at word/media/a_tiff_limited.png at a validator bound (TIFF directory entry bound); the pixels there were not assessed, so the signature mismatch was not graded",
+                "MEDIA-MAGIC: TIFF directory assessment stopped at word/media/b_tiff_bound_malformed.png because its directories are malformed or cyclic; affected signature mismatches kept their Error grade",
+                "MEDIA-MAGIC: TIFF directory assessment stopped at word/media/d_tiff_malformed.png because its directories are malformed or cyclic; affected signature mismatches kept their Error grade",
+                "MEDIA-MAGIC: TIFF directory traversal at word/media/b_tiff_bound_malformed.png also reached a validator bound (TIFF directory entry bound); unexplored branches were not examined",
+                "more than 4 MEDIA-MAGIC findings were found; further ones were not recorded",
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Minor 1 regression: exercise declared caps, exact-limit boundaries, and understated binary
+    /// header sizes caught only while streaming, asserting verdict, part, and note order.
+    #[test]
+    fn validate_path_streaming_enforces_binary_caps_and_exact_limits() {
+        let dir = std::env::temp_dir().join(format!("wc-validate-caps-8122-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ct_png = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let pkg_rels = package_rels();
+        let empty_doc_rels =
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.as_bytes().to_vec();
+        let doc_bytes = document();
+        let base_total = (ct_png.len() + pkg_rels.len() + empty_doc_rels.len() + doc_bytes.len()) as u64;
+        let mut big_payload = b"\x89PNG".to_vec();
+        big_payload.resize(1024, b'x');
+        let over_cap = tiny_zip(&[
+            ("[Content_Types].xml", ct_png.clone()),
+            ("_rels/.rels", pkg_rels.clone()),
+            ("word/_rels/document.xml.rels", empty_doc_rels.clone()),
+            ("word/document.xml", doc_bytes.clone()),
+            ("word/media/big.png", big_payload),
+        ]);
+
+        // Declared per-part and total limits.
+        let r_part = assert_path_matches_bytes(&dir, "over-part-cap", &over_cap, Limits { part_bytes: 512, ..Limits::default() });
+        assert_eq!(r_part.verdict, Verdict::Incomplete, "{r_part:?}");
+        assert!(r_part.findings.is_empty(), "{r_part:?}");
+        assert_eq!(r_part.coverage_notes, vec!["part word/media/big.png is larger than the 512-byte per-part limit and was not checked"]);
+
+        let r_total = assert_path_matches_bytes(&dir, "over-total-cap", &over_cap, Limits { total_bytes: base_total + 500, ..Limits::default() });
+        assert_eq!(r_total.verdict, Verdict::Incomplete, "{r_total:?}");
+        assert!(r_total.findings.is_empty(), "{r_total:?}");
+        assert_eq!(
+            r_total.coverage_notes,
+            vec![format!("part word/media/big.png would take the package past the {}-byte total limit and was not checked", base_total + 500)]
+        );
+
+        // Exact-limit boundary: exact part_bytes and total_bytes pass; -1 byte rejects.
+        let r_exact = assert_path_matches_bytes(
+            &dir,
+            "exact-limit-pass",
+            &over_cap,
+            Limits { part_bytes: 1024, total_bytes: base_total + 1024, ..Limits::default() },
+        );
+        assert_eq!(r_exact.verdict, Verdict::Pass, "{r_exact:?}");
+        assert!(r_exact.findings.is_empty() && r_exact.coverage_notes.is_empty(), "{r_exact:?}");
+
+        let r_exact_minus_one = assert_path_matches_bytes(
+            &dir,
+            "exact-limit-part-minus-1",
+            &over_cap,
+            Limits { part_bytes: 1023, total_bytes: base_total + 1024, ..Limits::default() },
+        );
+        assert_eq!(r_exact_minus_one.verdict, Verdict::Incomplete, "{r_exact_minus_one:?}");
+        assert_eq!(r_exact_minus_one.coverage_notes, vec!["part word/media/big.png is larger than the 1023-byte per-part limit and was not checked"]);
+
+        // Understated binary size (header claims 16 bytes, DEFLATE stream expands to 2,048 bytes):
+        // passes header checks and MUST be caught while streaming.
+        let mut bomb_plain = b"\x89PNG".to_vec();
+        bomb_plain.resize(2048, b'B');
+        let bomb_deflated = deflate_stored_blocks(&bomb_plain, false);
+        let understated_zip = raw_zip_entries(&[
+            ("[Content_Types].xml", 0, test_crc32(&ct_png), ct_png.len() as u32, &ct_png),
+            ("_rels/.rels", 0, test_crc32(&pkg_rels), pkg_rels.len() as u32, &pkg_rels),
+            ("word/_rels/document.xml.rels", 0, test_crc32(&empty_doc_rels), empty_doc_rels.len() as u32, &empty_doc_rels),
+            ("word/document.xml", 0, test_crc32(&doc_bytes), doc_bytes.len() as u32, &doc_bytes),
+            ("word/media/bomb.png", 8, test_crc32(&bomb_plain), 16, &bomb_deflated),
+        ]);
+        let r_under_part = assert_path_matches_bytes(&dir, "understated-part-cap", &understated_zip, Limits { part_bytes: 512, ..Limits::default() });
+        assert_eq!(r_under_part.verdict, Verdict::Incomplete, "{r_under_part:?}");
+        assert!(r_under_part.findings.is_empty(), "{r_under_part:?}");
+        assert_eq!(r_under_part.coverage_notes, vec!["part word/media/bomb.png decompresses past the 512-byte per-part limit and was not checked"]);
+
+        let r_under_total = assert_path_matches_bytes(
+            &dir,
+            "understated-total-cap",
+            &understated_zip,
+            Limits { part_bytes: 4096, total_bytes: base_total + 512, ..Limits::default() },
+        );
+        assert_eq!(r_under_total.verdict, Verdict::Incomplete, "{r_under_total:?}");
+        assert!(r_under_total.findings.is_empty(), "{r_under_total:?}");
+        assert_eq!(
+            r_under_total.coverage_notes,
+            vec![format!("part word/media/bomb.png would take the package past the {}-byte total limit and was not checked", base_total + 512)]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B2 / Minor 1 & M5 regression: a compressed raw DEFLATE binary entry expanding to 131,072
+    /// bytes (`"part"` x 32,768, fitting in one 8 KiB compressed input window) followed by a sync
+    /// flush and invalid block `0x07` must charge its partial output against `total_bytes`
+    /// identically to `read_to_end`, skipping the trailing mismatched PNG under 4 KiB of slack
+    /// (fails on `a48b841b` with `Fail` + `MEDIA-MAGIC`, passes on head). Also checks terminal
+    /// CRC mismatch accounting on the same compressed stream without replay.
+    #[test]
+    fn corrupt_deflate_partial_output_preserves_total_budget_accounting() {
+        /// Encode `"part"` repeated `repeats` times (must be >= 1) as a single RFC 1951 fixed-Huffman
+        /// DEFLATE block (~836 bytes for 32,768 repeats, well within `flate2`'s 8 KiB input buffer)
+        /// followed by a sync flush and either an invalid final block (`0x07`) or a valid empty final block.
+        fn deflate_part_repeats(repeats: usize, corrupt_tail: bool) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut bitbuf: u32 = 0;
+            let mut bitcnt: u32 = 0;
+            let push_lsb = |out: &mut Vec<u8>, bitbuf: &mut u32, bitcnt: &mut u32, val: u32, n: u32| {
+                *bitbuf |= val << *bitcnt;
+                *bitcnt += n;
+                while *bitcnt >= 8 {
+                    out.push((*bitbuf & 0xFF) as u8);
+                    *bitbuf >>= 8;
+                    *bitcnt -= 8;
+                }
+            };
+            let push_msb = |out: &mut Vec<u8>, bitbuf: &mut u32, bitcnt: &mut u32, code: u32, n: u32| {
+                let mut rev = 0u32;
+                for i in 0..n {
+                    if (code >> (n - 1 - i)) & 1 != 0 {
+                        rev |= 1 << i;
+                    }
+                }
+                push_lsb(out, bitbuf, bitcnt, rev, n);
+            };
+            // Non-final fixed-Huffman block: BFINAL=0, BTYPE=01.
+            push_lsb(&mut out, &mut bitbuf, &mut bitcnt, 0b010, 3);
+            for &lit in b"part" {
+                push_msb(&mut out, &mut bitbuf, &mut bitcnt, 0x30 + u32::from(lit), 8);
+            }
+            let mut rem = repeats * 4 - 4;
+            while rem >= 258 {
+                // Length 258 (sym 285 -> 8-bit 0xC5), distance 4 (5-bit code 3).
+                push_msb(&mut out, &mut bitbuf, &mut bitcnt, 0xC5, 8);
+                push_msb(&mut out, &mut bitbuf, &mut bitcnt, 3, 5);
+                rem -= 258;
+            }
+            while rem >= 4 {
+                // Length 4 (sym 258 -> 7-bit 2), distance 4 (5-bit code 3).
+                push_msb(&mut out, &mut bitbuf, &mut bitcnt, 2, 7);
+                push_msb(&mut out, &mut bitbuf, &mut bitcnt, 3, 5);
+                rem -= 4;
+            }
+            assert_eq!(rem, 0);
+            // End-of-block symbol 256 (7 zero bits).
+            push_msb(&mut out, &mut bitbuf, &mut bitcnt, 0, 7);
+            // Sync flush: non-final empty stored block (BFINAL=0, BTYPE=00), byte-aligned + 00 00 FF FF.
+            push_lsb(&mut out, &mut bitbuf, &mut bitcnt, 0, 3);
+            if bitcnt > 0 {
+                out.push((bitbuf & 0xFF) as u8);
+            }
+            out.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF]);
+            if corrupt_tail {
+                out.push(0x07);
+            } else {
+                // Valid final empty stored block.
+                out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+            }
+            out
+        }
+
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let pkg_rels = package_rels();
+        let doc_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/bullet.png"/></Relationships>"#.as_bytes().to_vec();
+        let doc = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId1"/></w:drawing></w:r></w:p></w:body></w:document>"#
+        )
+        .into_bytes();
+
+        // Self-check that the clean compressed stream decompresses to `"part"` x 32,768 (131,072 bytes)
+        // while staying tiny (< 2 KiB compressed) so it fits inside a single 8 KiB deflate input window.
+        let expected_plain = b"part".repeat(32_768);
+        let valid_stream = deflate_part_repeats(32_768, false);
+        assert!(valid_stream.len() < 2048, "compressed stream should fit inside 8 KiB input window: {}", valid_stream.len());
+        let corrupt_stream = deflate_part_repeats(32_768, true);
+        assert!(corrupt_stream.len() < 2048);
+        let probe_zip = raw_zip_entries(&[("p.bin", 8, test_crc32(&expected_plain), expected_plain.len() as u32, &valid_stream)]);
+        let mut probe_arc = zip::ZipArchive::new(std::io::Cursor::new(&probe_zip)).unwrap();
+        let mut decoded_probe = Vec::new();
+        std::io::Read::read_to_end(&mut probe_arc.by_index(0).unwrap(), &mut decoded_probe).unwrap();
+        assert_eq!(decoded_probe, expected_plain);
+
+        let bullet_png = vec![0u8; 131_072];
+        let build_pkg = |stream: &[u8], crc: u32, declared: u32| {
+            raw_zip_entries(&[
+                ("word/sample.bin", 8, crc, declared, stream),
+                ("[Content_Types].xml", 0, test_crc32(&ct), ct.len() as u32, &ct),
+                ("_rels/.rels", 0, test_crc32(&pkg_rels), pkg_rels.len() as u32, &pkg_rels),
+                ("word/_rels/document.xml.rels", 0, test_crc32(&doc_rels), doc_rels.len() as u32, &doc_rels),
+                ("word/document.xml", 0, test_crc32(&doc), doc.len() as u32, &doc),
+                ("word/media/bullet.png", 0, test_crc32(&bullet_png), bullet_png.len() as u32, &bullet_png),
+            ])
+        };
+
+        let meta_bytes = (ct.len() + pkg_rels.len() + doc_rels.len() + doc.len()) as u64;
+        let dir = std::env::temp_dir().join(format!("wc-validate-b2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Corrupt final block (`0x07`) with total = meta + 132 KiB (4 KiB slack over the 128 KiB PNG):
+        //    unfixed streaming loader charges 0 bytes -> admits bullet.png -> Fail + MEDIA-MAGIC;
+        //    fixed loader charges 131,072 bytes -> skips bullet.png -> Incomplete, 0 findings, 2 exact notes.
+        let corrupt_zip = build_pkg(&corrupt_stream, 0, 4096);
+        let tight_total = meta_bytes + 132 * 1024;
+        let tight_limits = Limits { part_bytes: 256 * 1024, total_bytes: tight_total, ..Limits::default() };
+        let r_corrupt = assert_path_matches_bytes(&dir, "b2-corrupt-tight", &corrupt_zip, tight_limits);
+        assert_eq!(r_corrupt.verdict, Verdict::Incomplete, "{r_corrupt:?}");
+        assert!(r_corrupt.findings.is_empty(), "trailing PNG must be skipped, not emit MEDIA-MAGIC: {:?}", r_corrupt.findings);
+        assert_eq!(
+            r_corrupt.coverage_notes,
+            vec![
+                "part word/sample.bin could not be decompressed and was not checked".to_string(),
+                format!("part word/media/bullet.png would take the package past the {tight_total}-byte total limit and was not checked"),
+            ]
+        );
+
+        // 2. With 132 KiB + 128 KiB total budget (ample room for both 128 KiB parts), bullet.png IS admitted
+        //    and MEDIA-MAGIC fires.
+        let wide_limits = Limits { part_bytes: 256 * 1024, total_bytes: meta_bytes + 260 * 1024, ..Limits::default() };
+        let r_wide = assert_path_matches_bytes(&dir, "b2-corrupt-wide", &corrupt_zip, wide_limits);
+        assert_eq!(r_wide.verdict, Verdict::Fail, "{r_wide:?}");
+        assert!(r_wide.findings.iter().any(|f| f.rule == "MEDIA-MAGIC"), "{r_wide:?}");
+
+        // 3. M5 bad-CRC variant: valid compressed stream with one flipped CRC bit also charges all
+        //    131,072 decompressed bytes without replaying, skipping bullet.png under tight_limits.
+        let bad_crc_zip = build_pkg(&valid_stream, test_crc32(&expected_plain) ^ 1, expected_plain.len() as u32);
+        let r_bad_crc = assert_path_matches_bytes(&dir, "m5-bad-crc-tight", &bad_crc_zip, tight_limits);
+        assert_eq!(r_bad_crc.verdict, Verdict::Incomplete, "{r_bad_crc:?}");
+        assert!(r_bad_crc.findings.is_empty(), "{r_bad_crc:?}");
+        assert_eq!(
+            r_bad_crc.coverage_notes,
+            vec![
+                "part word/sample.bin could not be decompressed and was not checked".to_string(),
+                format!("part word/media/bullet.png would take the package past the {tight_total}-byte total limit and was not checked"),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Compress `plain` into a raw DEFLATE bitstream at `level` (0..=9) via `zip::ZipWriter`.
+    fn deflate_raw_at_level(plain: &[u8], level: i64) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(level));
+            zw.start_file("entry.bin", opts).unwrap();
+            std::io::Write::write_all(&mut zw, plain).unwrap();
+            zw.finish().unwrap();
+        }
+        let mut arc = zip::ZipArchive::new(std::io::Cursor::new(cursor.into_inner())).unwrap();
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut arc.by_index_raw(0).unwrap(), &mut raw).unwrap();
+        raw
+    }
+
+    /// Produce a corrupt-final-block raw DEFLATE stream at `level` (0, 1, 6, or 9):
+    /// level 0 emits RFC 1951 stored blocks terminated by invalid block `0x07` (`BTYPE=11`);
+    /// compressed levels append a corrupt block or flip a late byte in the final compressed block
+    /// so `zlib-rs` fails with `ErrorKind::InvalidInput` inside the final 8 KiB input chunk.
+    fn corrupt_final_block_deflate(plain: &[u8], level: i64) -> Vec<u8> {
+        if level == 0 {
+            return deflate_stored_blocks(plain, true);
+        }
+        let raw = deflate_raw_at_level(plain, level);
+        assert!(raw.len() > 64, "compressed stream unexpectedly short: {}", raw.len());
+        // Flip a 4-byte window stepping backward from the end of the final block until `zlib-rs`
+        // reports a genuine bitstream error (`InvalidInput`) during decompression.
+        let mut candidate = raw.clone();
+        for back in (4..=raw.len().min(4096)).step_by(4) {
+            let pos = raw.len() - back;
+            candidate[pos..pos + 4].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+            let probe = raw_zip_entries(&[("p.bin", 8, 0, plain.len() as u32, &candidate)]);
+            let mut arc = zip::ZipArchive::new(std::io::Cursor::new(&probe)).unwrap();
+            let mut f = arc.by_index(0).unwrap();
+            let mut sink = vec![0u8; 2 * 1024 * 1024];
+            loop {
+                match std::io::Read::read(&mut f, &mut sink) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => return candidate,
+                    Err(_) => break,
+                }
+            }
+            candidate[pos..pos + 4].copy_from_slice(&raw[pos..pos + 4]);
+        }
+        panic!("failed to induce InvalidInput in final block for level {level} (raw_len={})", raw.len());
+    }
+
+    /// Compute the exact partial byte count charged by `std::io::Read::take(read_cap + 1).read_to_end`
+    /// with `Vec::with_capacity(declared.min(read_cap).min(1 << 20))` on the given ZIP entry.
+    fn read_to_end_oracle_charged(zip_bytes: &[u8], entry_index: usize, read_cap: u64) -> u64 {
+        let mut arc = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
+        let f = arc.by_index(entry_index).unwrap();
+        let start_cap = usize::try_from(f.size().min(read_cap).min(1 << 20)).unwrap_or(1 << 20);
+        let mut buf = Vec::with_capacity(start_cap);
+        let err = std::io::Read::read_to_end(&mut std::io::Read::take(f, read_cap.saturating_add(1)), &mut buf)
+            .expect_err("oracle entry must fail decompression");
+        assert!(
+            !(err.kind() == std::io::ErrorKind::InvalidData && err.to_string() == "Invalid checksum"),
+            "oracle must exercise non-checksum decompression error, got: {err}"
+        );
+        buf.len() as u64
+    }
+
+    /// B2 (Fix Round 3) regression: corrupt-final-block DEFLATE streams larger than the 256 KiB
+    /// fast-path scratch across compression levels 0, 1, 6, and 9 and mismatched `declared_size`
+    /// headers (`0`, `31`, `4097`, true length) must charge the exact `std::io::Read::read_to_end`
+    /// partial byte count on both sides of the `total_bytes` admission threshold for a trailing
+    /// `MEDIA-MAGIC`-failing part, under both reduced limits and default 512 MiB limits.
+    #[test]
+    fn large_corrupt_deflate_matches_read_to_end_admission_boundary() {
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let pkg_rels = package_rels();
+        let doc_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/bullet.png"/></Relationships>"#.as_bytes().to_vec();
+        let doc = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId1"/></w:drawing></w:r></w:p></w:body></w:document>"#
+        )
+        .into_bytes();
+        let meta_bytes = (ct.len() + pkg_rels.len() + doc_rels.len() + doc.len()) as u64;
+
+        // Valid deflated 9 MiB zero-filled PNG (only ~9 KiB compressed) so `base_charged + bullet_len`
+        // always exceeds `payload_len` while keeping test archives small and fast.
+        let bullet_plain = vec![0u8; 9_000_000];
+        let bullet_crc = test_crc32(&bullet_plain);
+        let bullet_len = bullet_plain.len() as u64;
+        let bullet_deflated = deflate_raw_at_level(&bullet_plain, 1);
+
+        let dir = std::env::temp_dir().join(format!("wc-validate-b2-large-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let level_specs: &[(i64, usize)] = &[(0, 4_000_000), (1, 12_000_000), (6, 12_000_000), (9, 12_000_000)];
+        let part_cap: u64 = 32 * 1024 * 1024;
+        let mut saw_gt_1mib_regime = false;
+
+        for &(level, payload_len) in level_specs {
+            let mut plain = vec![0u8; payload_len];
+            plain[..4].copy_from_slice(b"\x89PNG");
+            let corrupt_stream = corrupt_final_block_deflate(&plain, level);
+
+            for &declared in &[0u32, 31, 4097, payload_len as u32] {
+                let pkg = raw_zip_entries(&[
+                    ("[Content_Types].xml", 0, test_crc32(&ct), ct.len() as u32, &ct),
+                    ("_rels/.rels", 0, test_crc32(&pkg_rels), pkg_rels.len() as u32, &pkg_rels),
+                    ("word/_rels/document.xml.rels", 0, test_crc32(&doc_rels), doc_rels.len() as u32, &doc_rels),
+                    ("word/document.xml", 0, test_crc32(&doc), doc.len() as u32, &doc),
+                    ("word/sample.bin", 8, 0, declared, &corrupt_stream),
+                    ("word/media/bullet.png", 8, bullet_crc, bullet_len as u32, &bullet_deflated),
+                ]);
+
+                let base_charged = read_to_end_oracle_charged(&pkg, 4, part_cap);
+                assert!(
+                    base_charged > 256 * 1024 && base_charged < payload_len as u64,
+                    "level={level} declared={declared}: expected 256 KiB < base_charged < {payload_len}, got {base_charged}"
+                );
+                if (payload_len as u64).saturating_sub(base_charged) > 1024 * 1024 {
+                    saw_gt_1mib_regime = true;
+                }
+
+                // Admit side: `total_bytes = meta + base_charged + bullet_len` -> admits bullet.png -> Fail + MEDIA-MAGIC.
+                let admit_total = meta_bytes + base_charged + bullet_len;
+                let admit_limits = Limits { part_bytes: part_cap, total_bytes: admit_total, ..Limits::default() };
+                assert_eq!(read_to_end_oracle_charged(&pkg, 4, part_cap.min(admit_total - meta_bytes)), base_charged);
+                let r_admit = assert_path_matches_bytes(&dir, &format!("l{level}-d{declared}-admit"), &pkg, admit_limits);
+                assert_eq!(r_admit.verdict, Verdict::Fail, "level={level} declared={declared} admit: {r_admit:?}");
+                assert!(
+                    r_admit.findings.iter().any(|f| f.rule == "MEDIA-MAGIC" && f.part.as_deref() == Some("word/media/bullet.png")),
+                    "level={level} declared={declared} admit: {r_admit:?}"
+                );
+                assert_eq!(
+                    r_admit.coverage_notes,
+                    vec!["part word/sample.bin could not be decompressed and was not checked".to_string()],
+                    "level={level} declared={declared} admit"
+                );
+
+                // Skip side: 1 byte tighter (`admit_total - 1`) -> skips bullet.png -> Incomplete, 0 findings, 2 exact notes.
+                let skip_total = admit_total - 1;
+                let skip_limits = Limits { part_bytes: part_cap, total_bytes: skip_total, ..Limits::default() };
+                assert_eq!(read_to_end_oracle_charged(&pkg, 4, part_cap.min(skip_total - meta_bytes)), base_charged);
+                let r_skip = assert_path_matches_bytes(&dir, &format!("l{level}-d{declared}-skip"), &pkg, skip_limits);
+                assert_eq!(r_skip.verdict, Verdict::Incomplete, "level={level} declared={declared} skip: {r_skip:?}");
+                assert!(r_skip.findings.is_empty(), "level={level} declared={declared} skip: {r_skip:?}");
+                assert_eq!(
+                    r_skip.coverage_notes,
+                    vec![
+                        "part word/sample.bin could not be decompressed and was not checked".to_string(),
+                        format!("part word/media/bullet.png would take the package past the {skip_total}-byte total limit and was not checked"),
+                    ],
+                    "level={level} declared={declared} skip"
+                );
+            }
+        }
+        assert!(saw_gt_1mib_regime, "expected at least one corrupt stream to fail in the >1 MiB max_read_size discard regime");
+
+        // Default-limits (512 MiB total / 256 MiB part) check covering the >1 MiB `max_read_size` regime
+        // using deflated zero-filled budget fillers + 256 MiB bullet.png.
+        let mut def_plain = vec![0u8; 24_000_000];
+        def_plain[..4].copy_from_slice(b"\x89PNG");
+        let def_corrupt = corrupt_final_block_deflate(&def_plain, 9);
+        let def_probe = raw_zip_entries(&[("word/sample.bin", 8, 0, def_plain.len() as u32, &def_corrupt)]);
+        let def_limits = Limits::default();
+        let def_charged = read_to_end_oracle_charged(&def_probe, 0, def_limits.part_bytes);
+        assert!(
+            def_plain.len() as u64 - def_charged > 1024 * 1024,
+            "default-limits level-9 case should discard >1 MiB on failing read; charged={def_charged}"
+        );
+        let big_png_len: usize = 256 * 1024 * 1024;
+        let big_png_plain = vec![0u8; big_png_len];
+        let big_png_crc = test_crc32(&big_png_plain);
+        let big_png_deflated = deflate_raw_at_level(&big_png_plain, 1);
+        drop(big_png_plain);
+
+        let exact_budget_total = def_limits.total_bytes - meta_bytes - def_charged - (big_png_len as u64);
+        let make_default_pkg = |budget_total: u64| {
+            let b1_len = (budget_total / 2) as usize;
+            let b2_len = (budget_total - b1_len as u64) as usize;
+            let b1_plain = vec![0u8; b1_len];
+            let b1_crc = test_crc32(&b1_plain);
+            let b1_def = deflate_raw_at_level(&b1_plain, 1);
+            drop(b1_plain);
+            let b2_plain = vec![0u8; b2_len];
+            let b2_crc = test_crc32(&b2_plain);
+            let b2_def = deflate_raw_at_level(&b2_plain, 1);
+            drop(b2_plain);
+            raw_zip_entries(&[
+                ("[Content_Types].xml", 0, test_crc32(&ct), ct.len() as u32, &ct),
+                ("_rels/.rels", 0, test_crc32(&pkg_rels), pkg_rels.len() as u32, &pkg_rels),
+                ("word/_rels/document.xml.rels", 0, test_crc32(&doc_rels), doc_rels.len() as u32, &doc_rels),
+                ("word/document.xml", 0, test_crc32(&doc), doc.len() as u32, &doc),
+                ("word/sample.bin", 8, 0, def_plain.len() as u32, &def_corrupt),
+                ("word/budget1.bin", 8, b1_crc, b1_len as u32, &b1_def),
+                ("word/budget2.bin", 8, b2_crc, b2_len as u32, &b2_def),
+                ("word/media/bullet.png", 8, big_png_crc, big_png_len as u32, &big_png_deflated),
+            ])
+        };
+
+        let def_admit_pkg = make_default_pkg(exact_budget_total);
+        let r_def_admit = assert_path_matches_bytes(&dir, "default-limits-admit", &def_admit_pkg, def_limits);
+        assert_eq!(r_def_admit.verdict, Verdict::Fail, "{r_def_admit:?}");
+        assert!(r_def_admit.findings.iter().any(|f| f.rule == "MEDIA-MAGIC"), "{r_def_admit:?}");
+
+        let def_skip_pkg = make_default_pkg(exact_budget_total + 1);
+        let r_def_skip = assert_path_matches_bytes(&dir, "default-limits-skip", &def_skip_pkg, def_limits);
+        assert_eq!(r_def_skip.verdict, Verdict::Incomplete, "{r_def_skip:?}");
+        assert!(r_def_skip.findings.is_empty(), "{r_def_skip:?}");
+        assert_eq!(
+            r_def_skip.coverage_notes,
+            vec![
+                "part word/sample.bin could not be decompressed and was not checked".to_string(),
+                format!("part word/media/bullet.png would take the package past the {}-byte total limit and was not checked", def_limits.total_bytes),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M5 (Fix Round 4) regression: consecutive corrupt-DEFLATE replays inside one `package::load`
+    /// run must lazily allocate a single loader-owned replay scratch buffer, reuse it across every
+    /// subsequent corrupt entry without reallocating once sized, never exceed
+    /// `MAX_REPLAY_SCRATCH_BYTES`, and preserve exact multi-entry `read_to_end` charge accounting.
+    #[test]
+    fn corrupt_deflate_replays_reuse_single_bounded_scratch_across_entries() {
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let pkg_rels = package_rels();
+        let doc_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/bullet.png"/></Relationships>"#.as_bytes().to_vec();
+        let doc = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId1"/></w:drawing></w:r></w:p></w:body></w:document>"#
+        )
+        .into_bytes();
+        let meta_bytes = (ct.len() + pkg_rels.len() + doc_rels.len() + doc.len()) as u64;
+
+        // Clean archive must never trigger replay allocation.
+        let valid_png = b"\x89PNG\r\n\x1a\n";
+        let clean_pkg = raw_zip_entries(&[
+            ("[Content_Types].xml", 0, test_crc32(&ct), ct.len() as u32, &ct),
+            ("_rels/.rels", 0, test_crc32(&pkg_rels), pkg_rels.len() as u32, &pkg_rels),
+            ("word/_rels/document.xml.rels", 0, test_crc32(&doc_rels), doc_rels.len() as u32, &doc_rels),
+            ("word/document.xml", 0, test_crc32(&doc), doc.len() as u32, &doc),
+            ("word/media/bullet.png", 0, test_crc32(valid_png), valid_png.len() as u32, valid_png),
+        ]);
+        let (clean_report, clean_events) = package::trace_replay_scratch(|| validate_bytes(&clean_pkg));
+        assert_eq!(clean_report.verdict, Verdict::Pass);
+        assert!(clean_events.is_empty(), "clean archive must not allocate replay scratch: {clean_events:?}");
+
+        // Three corrupt-final-block level-9 entries: a smaller entry followed by two larger
+        // identical entries so entry 1 allocates lazily, entry 2 receives entry 1's buffer and
+        // grows within the 9 MiB cap, and entry 3 reuses entry 2's allocation with zero realloc.
+        let mut small_plain = vec![0u8; 4_000_000];
+        small_plain[..4].copy_from_slice(b"\x89PNG");
+        let small_corrupt = corrupt_final_block_deflate(&small_plain, 9);
+
+        let mut large_plain = vec![0u8; 24_000_000];
+        large_plain[..4].copy_from_slice(b"\x89PNG");
+        let large_corrupt = corrupt_final_block_deflate(&large_plain, 9);
+
+        // Deflated 9 MiB zero-filled PNG (~9 KiB compressed) so `admit_total` exceeds
+        // `meta + c1 + c2 + declared_size(p3)` and all three corrupt entries open and replay.
+        let bullet_plain = vec![0u8; 9_000_000];
+        let bullet_crc = test_crc32(&bullet_plain);
+        let bullet_len = bullet_plain.len() as u64;
+        let bullet_deflated = deflate_raw_at_level(&bullet_plain, 1);
+
+        let multi_pkg = raw_zip_entries(&[
+            ("[Content_Types].xml", 0, test_crc32(&ct), ct.len() as u32, &ct),
+            ("_rels/.rels", 0, test_crc32(&pkg_rels), pkg_rels.len() as u32, &pkg_rels),
+            ("word/_rels/document.xml.rels", 0, test_crc32(&doc_rels), doc_rels.len() as u32, &doc_rels),
+            ("word/document.xml", 0, test_crc32(&doc), doc.len() as u32, &doc),
+            ("word/media/p1.png", 8, 0, small_plain.len() as u32, &small_corrupt),
+            ("word/media/p2.png", 8, 0, large_plain.len() as u32, &large_corrupt),
+            ("word/media/p3.png", 8, 0, large_plain.len() as u32, &large_corrupt),
+            ("word/media/bullet.png", 8, bullet_crc, bullet_len as u32, &bullet_deflated),
+        ]);
+
+        let part_cap = 64 * 1024 * 1024;
+        let c1 = read_to_end_oracle_charged(&multi_pkg, 4, part_cap);
+        let c2 = read_to_end_oracle_charged(&multi_pkg, 5, part_cap);
+        let c3 = read_to_end_oracle_charged(&multi_pkg, 6, part_cap);
+        assert_eq!(c2, c3);
+        let admit_total = meta_bytes + c1 + c2 + c3 + bullet_len;
+        let admit_limits = Limits { part_bytes: part_cap, total_bytes: admit_total, ..Limits::default() };
+        let skip_limits = Limits { part_bytes: part_cap, total_bytes: admit_total - 1, ..Limits::default() };
+
+        let assert_trace_reused = |label: &str, events: &[package::ReplayScratchEvent]| {
+            assert_eq!(events.len(), 3, "{label}: expected 3 replay events, got {events:?}");
+            // Entry 1 starts unallocated (lazy) and stays within MAX_REPLAY_SCRATCH_BYTES.
+            assert_eq!(events[0].before_cap, 0, "{label}: first replay must start lazily unallocated");
+            assert!(
+                events[0].after_cap > 0 && events[0].after_cap <= package::MAX_REPLAY_SCRATCH_BYTES,
+                "{label}: entry 1 cap out of bounds: {:?}",
+                events[0]
+            );
+            // Entry 2 receives entry 1's live allocation and stays within cap.
+            assert_eq!(events[1].before_ptr, events[0].after_ptr, "{label}: entry 2 must receive entry 1's buffer");
+            assert_eq!(events[1].before_cap, events[0].after_cap, "{label}: entry 2 must receive entry 1's capacity");
+            assert!(
+                events[1].after_cap >= events[0].after_cap && events[1].after_cap <= package::MAX_REPLAY_SCRATCH_BYTES,
+                "{label}: entry 2 cap out of bounds: {:?}",
+                events[1]
+            );
+            // Entry 3 (same size as entry 2) reuses the exact same allocation with zero reallocation.
+            assert_eq!(events[2].before_ptr, events[1].after_ptr, "{label}: entry 3 must receive entry 2's buffer");
+            assert_eq!(events[2].before_cap, events[1].after_cap, "{label}: entry 3 must receive entry 2's capacity");
+            assert_eq!(events[2].after_ptr, events[1].after_ptr, "{label}: entry 3 must not reallocate scratch");
+            assert_eq!(events[2].after_cap, events[1].after_cap, "{label}: entry 3 must keep exact scratch capacity");
+            assert!(events[2].after_cap <= package::MAX_REPLAY_SCRATCH_BYTES);
+        };
+
+        let dir = std::env::temp_dir().join(format!("wc-validate-m5-reuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("multi-corrupt.docx");
+        std::fs::write(&doc_path, &multi_pkg).unwrap();
+
+        let (rb_admit, ev_b_admit) = package::trace_replay_scratch(|| validate_bytes_limited(&multi_pkg, admit_limits));
+        let (rp_admit, ev_p_admit) = package::trace_replay_scratch(|| validate_path_limited(&doc_path, admit_limits).unwrap());
+        assert_trace_reused("bytes-admit", &ev_b_admit);
+        assert_trace_reused("path-admit", &ev_p_admit);
+        assert_eq!(serde_json::to_string(&rb_admit).unwrap(), serde_json::to_string(&rp_admit).unwrap());
+        assert_eq!(rb_admit.verdict, Verdict::Fail);
+        assert!(rb_admit.findings.iter().any(|f| f.rule == "MEDIA-MAGIC" && f.part.as_deref() == Some("word/media/bullet.png")));
+        assert_eq!(rb_admit.coverage_notes.len(), 3);
+
+        let (rb_skip, ev_b_skip) = package::trace_replay_scratch(|| validate_bytes_limited(&multi_pkg, skip_limits));
+        let (rp_skip, ev_p_skip) = package::trace_replay_scratch(|| validate_path_limited(&doc_path, skip_limits).unwrap());
+        assert_trace_reused("bytes-skip", &ev_b_skip);
+        assert_trace_reused("path-skip", &ev_p_skip);
+        assert_eq!(serde_json::to_string(&rb_skip).unwrap(), serde_json::to_string(&rp_skip).unwrap());
+        assert_eq!(rb_skip.verdict, Verdict::Incomplete);
+        assert!(rb_skip.findings.is_empty());
+        assert_eq!(rb_skip.coverage_notes.len(), 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B3 regression: backward file search must find a CDFH signature at offset 0 even when it
+    /// straddles the first 64 KiB window boundary (file lengths 131,091..=131,093).
+    #[test]
+    fn backward_cdfh_search_finds_header_straddling_first_window() {
+        let dir = std::env::temp_dir().join(format!("wc-validate-b3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for total_len in 131_090usize..=131_094usize {
+            let mut data = vec![0u8; total_len];
+            data[0..4].copy_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+            let eocd1 = total_len - 44;
+            let eocd2 = total_len - 22;
+            // First EOCD: declares 1 entry at offset 0.
+            data[eocd1..eocd1 + 4].copy_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+            data[eocd1 + 8..eocd1 + 10].copy_from_slice(&1u16.to_le_bytes());
+            data[eocd1 + 10..eocd1 + 12].copy_from_slice(&1u16.to_le_bytes());
+            // Second EOCD: declares 0 entries at its own offset.
+            data[eocd2..eocd2 + 4].copy_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+            data[eocd2 + 16..eocd2 + 20].copy_from_slice(&(eocd2 as u32).to_le_bytes());
+
+            let by_bytes = validate_bytes_limited(&data, Limits::default());
+            let p = dir.join(format!("len-{total_len}.zip"));
+            std::fs::write(&p, &data).unwrap();
+            let by_path = validate_path_limited(&p, Limits::default()).unwrap();
+            let _ = std::fs::remove_file(&p);
+
+            assert_eq!(by_bytes.verdict, Verdict::Incomplete, "len={total_len}: {by_bytes:?}");
+            assert!(by_bytes.findings.is_empty(), "len={total_len}: {by_bytes:?}");
+            assert_eq!(
+                by_bytes.coverage_notes,
+                vec![
+                    "the zip central directory's selection or decoded names disagree with the reader; entry identities are unknown and dependent absence checks were skipped",
+                    "the selected entry bodies were not checked because their directory identities could not be established",
+                ],
+                "len={total_len}"
+            );
+            assert_eq!(
+                serde_json::to_string(&by_path).unwrap(),
+                serde_json::to_string(&by_bytes).unwrap(),
+                "validate_path diverged from validate_bytes at len={total_len}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M1 & M2 regressions: underlying OS I/O errors propagate out of `validate_path`, `Interrupted`
+    /// reads are retried, concurrent shrinkage fails, and in-place mutations between pass 1 and
+    /// reload (H5 XML or mismatched media) are rejected.
+    #[test]
+    fn disk_io_errors_propagate_and_reloads_reject_mutated_sources() {
+        use std::cell::Cell;
+        use std::io::{Read, Seek, SeekFrom};
+        use std::rc::Rc;
+
+        const INJECTED_EIO: i32 = 5;
+
+        #[derive(Default)]
+        struct IoCounts {
+            reads: Cell<usize>,
+            seeks: Cell<usize>,
+            seek_zeros: Cell<usize>,
+            fired: Cell<bool>,
+        }
+
+        struct FaultyReader {
+            data: Vec<u8>,
+            pos: usize,
+            eintr_every: usize,
+            fail_on_read_call: Option<usize>,
+            fail_on_seek_call: Option<usize>,
+            shrink_after_read_call: Option<usize>,
+            swap_on_seek_zero: Option<(usize, Vec<u8>)>,
+            counts: Rc<IoCounts>,
+        }
+
+        impl FaultyReader {
+            fn new(data: Vec<u8>) -> (Self, Rc<IoCounts>) {
+                let counts = Rc::new(IoCounts::default());
+                (
+                    Self {
+                        data,
+                        pos: 0,
+                        eintr_every: 0,
+                        fail_on_read_call: None,
+                        fail_on_seek_call: None,
+                        shrink_after_read_call: None,
+                        swap_on_seek_zero: None,
+                        counts: Rc::clone(&counts),
+                    },
+                    counts,
+                )
+            }
+        }
+
+        impl Read for FaultyReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n_reads = self.counts.reads.get() + 1;
+                self.counts.reads.set(n_reads);
+                if self.eintr_every > 0 && n_reads.is_multiple_of(self.eintr_every) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "simulated EINTR"));
+                }
+                if self.fail_on_read_call == Some(n_reads) {
+                    self.counts.fired.set(true);
+                    return Err(std::io::Error::from_raw_os_error(INJECTED_EIO));
+                }
+                if self.shrink_after_read_call.is_some_and(|n| n_reads >= n) {
+                    return Ok(0);
+                }
+                let avail = self.data.len().saturating_sub(self.pos);
+                let n = avail.min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        impl Seek for FaultyReader {
+            fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+                let n_seeks = self.counts.seeks.get() + 1;
+                self.counts.seeks.set(n_seeks);
+                let target: i128 = match style {
+                    SeekFrom::Start(n) => i128::from(n),
+                    SeekFrom::End(off) => i128::from(self.data.len() as u64) + i128::from(off),
+                    SeekFrom::Current(off) => i128::from(self.pos as u64) + i128::from(off),
+                };
+                if target < 0 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "negative seek"));
+                }
+                if self.fail_on_seek_call == Some(n_seeks) {
+                    self.counts.fired.set(true);
+                    return Err(std::io::Error::from_raw_os_error(INJECTED_EIO));
+                }
+                let next = (target as usize).min(self.data.len());
+                if next == 0 {
+                    let zeros = self.counts.seek_zeros.get() + 1;
+                    self.counts.seek_zeros.set(zeros);
+                    if let Some((trigger, replacement)) = &self.swap_on_seek_zero
+                        && *trigger == zeros
+                    {
+                        self.data = replacement.clone();
+                    }
+                }
+                self.pos = next;
+                Ok(self.pos as u64)
+            }
+        }
+
+        let assert_every_read_and_seek_propagates_eio = |label: &str, archive: &[u8]| -> (Report, usize, usize, usize) {
+            let (clean_reader, clean_counts) = FaultyReader::new(archive.to_vec());
+            let clean_report =
+                validate_bounded_file_limited(package::BoundedFile::from_custom(Box::new(clean_reader), archive.len() as u64), Limits::default())
+                    .unwrap_or_else(|e| panic!("{label}: clean run failed unexpectedly: {e}"));
+            let total_reads = clean_counts.reads.get();
+            let total_seeks = clean_counts.seeks.get();
+            let total_seek_zeros = clean_counts.seek_zeros.get();
+            assert!(total_reads > 0 && total_seeks > 0, "{label}: clean run performed no I/O");
+
+            for fail_at in 1..=total_reads {
+                let (mut faulty, counts) = FaultyReader::new(archive.to_vec());
+                faulty.fail_on_read_call = Some(fail_at);
+                let res = validate_bounded_file_limited(package::BoundedFile::from_custom(Box::new(faulty), archive.len() as u64), Limits::default());
+                assert!(counts.fired.get(), "{label}: read injection #{fail_at}/{total_reads} never fired");
+                let err = res.expect_err(&format!("{label}: read injection #{fail_at}/{total_reads} was swallowed as Ok"));
+                assert_eq!(err.raw_os_error(), Some(INJECTED_EIO), "{label}: read injection #{fail_at}/{total_reads} returned wrong error: {err:?}");
+            }
+            for fail_at in 1..=total_seeks {
+                let (mut faulty, counts) = FaultyReader::new(archive.to_vec());
+                faulty.fail_on_seek_call = Some(fail_at);
+                let res = validate_bounded_file_limited(package::BoundedFile::from_custom(Box::new(faulty), archive.len() as u64), Limits::default());
+                assert!(counts.fired.get(), "{label}: seek injection #{fail_at}/{total_seeks} never fired");
+                let err = res.expect_err(&format!("{label}: seek injection #{fail_at}/{total_seeks} was swallowed as Ok"));
+                assert_eq!(err.raw_os_error(), Some(INJECTED_EIO), "{label}: seek injection #{fail_at}/{total_seeks} returned wrong error: {err:?}");
+            }
+            (clean_report, total_reads, total_seeks, total_seek_zeros)
+        };
+
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/weird.dat" ContentType="application/xml"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let doc = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId1"/></w:drawing></w:r></w:p></w:body></w:document>"#
+        )
+        .into_bytes();
+        let doc_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/bad.png"/></Relationships>"#.as_bytes().to_vec();
+        let make_doc = |bad_png: Vec<u8>, weird_dat: Vec<u8>| {
+            tiny_zip(&[
+                ("[Content_Types].xml", ct.clone()),
+                ("_rels/.rels", package_rels()),
+                ("word/_rels/document.xml.rels", doc_rels.clone()),
+                ("word/document.xml", doc.clone()),
+                ("word/media/bad.png", bad_png),
+                ("word/weird.dat", weird_dat),
+            ])
+        };
+        let append_dup_footer = |mut zip: Vec<u8>, declare_comment: bool| {
+            let tail_start = zip.len() - 22;
+            let footer = zip[tail_start..].to_vec();
+            if declare_comment {
+                zip[tail_start + 20..tail_start + 22].copy_from_slice(&22u16.to_le_bytes());
+            }
+            zip.extend_from_slice(&footer);
+            zip
+        };
+        let base_png = vec![b'!'; 100];
+        let base_weird = b"<root/>".to_vec();
+        let fixture = make_doc(base_png.clone(), base_weird.clone());
+        let expected_json = serde_json::to_string(&validate_bytes_limited(&fixture, Limits::default())).unwrap();
+
+        // M1a: Interrupted (EINTR) reads are retried and match validate_bytes byte-for-byte.
+        let (mut eintr, _) = FaultyReader::new(fixture.clone());
+        eintr.eintr_every = 2;
+        let rep = validate_bounded_file_limited(package::BoundedFile::from_custom(Box::new(eintr), fixture.len() as u64), Limits::default()).unwrap();
+        assert_eq!(serde_json::to_string(&rep).unwrap(), expected_json);
+
+        // M1b (incl. New Minor): Trace the clean run and inject one-shot EIO at EVERY single read
+        // and seek position across initial open, raw CD, H5 reload, and media reload; require every
+        // injection to fire and propagate the exact original OS error.
+        let (clean_rep, total_reads, total_seeks, total_seek_zeros) = assert_every_read_and_seek_propagates_eio("ordinary-fixture", &fixture);
+        assert_eq!(serde_json::to_string(&clean_rep).unwrap(), expected_json);
+        assert!(total_reads >= 35, "expected clean trace to cover H5 + media reload reads, got {total_reads}");
+        assert!(total_seek_zeros >= 4, "expected clean trace to cover H5 + media reload seeks, got {total_seek_zeros} (total seeks {total_seeks})");
+
+        // M1c (two-footer recoverable ZIP, Pass variant): appending a duplicate 22-byte EOCD with
+        // comment length 22 lets ZipArchive fall back to the first footer after EIO on the second
+        // footer (e.g. read 2). Every single read/seek injection MUST still return the original EIO,
+        // never Ok(Pass).
+        let pass_two_footer = append_dup_footer(make_doc(b"\x89PNG".to_vec(), base_weird.clone()), true);
+        let (pass_clean, pass_reads, _, _) = assert_every_read_and_seek_propagates_eio("two-footer-pass", &pass_two_footer);
+        assert_eq!(pass_clean.verdict, Verdict::Pass, "{pass_clean:?}");
+        assert!(pass_clean.findings.is_empty() && pass_clean.coverage_notes.is_empty(), "{pass_clean:?}");
+        assert!(pass_reads >= 2, "expected read 2 to be exercised");
+
+        // M1d (two-footer recoverable ZIP, 100-byte mismatch variant, both with and without
+        // declaring the first footer's comment length): every read/seek injection across initial
+        // open, H5 reopen, and media reopen MUST return the original EIO, never Ok(Fail).
+        for (label, declare_comment) in [("two-footer-mismatch-comment", true), ("two-footer-mismatch-nocomment", false)] {
+            let dup = append_dup_footer(fixture.clone(), declare_comment);
+            let (dup_clean, dup_reads, _, dup_seek_zeros) = assert_every_read_and_seek_propagates_eio(label, &dup);
+            assert_eq!(dup_clean.verdict, Verdict::Fail, "{label}: {dup_clean:?}");
+            assert!(
+                dup_reads >= 35 && dup_seek_zeros >= 4,
+                "{label}: expected H5 + media reload coverage ({dup_reads} reads, {dup_seek_zeros} zero seeks)"
+            );
+        }
+
+        // M1e: EIO during CFB encrypted-package fallback must propagate as Err, not PKG-NOT-ZIP.
+        let mut cfb_cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut cf = cfb::CompoundFile::create(&mut cfb_cursor).unwrap();
+            cf.create_stream("EncryptedPackage").unwrap();
+        }
+        let cfb_bytes = cfb_cursor.into_inner();
+        let (mut cfb_faulty, cfb_counts) = FaultyReader::new(cfb_bytes.clone());
+        cfb_faulty.fail_on_read_call = Some(3);
+        let cfb_err =
+            validate_bounded_file_limited(package::BoundedFile::from_custom(Box::new(cfb_faulty), cfb_bytes.len() as u64), Limits::default())
+                .expect_err("EIO during CFB check must propagate as Err");
+        assert!(cfb_counts.fired.get(), "CFB EIO injection must fire");
+        assert_eq!(cfb_err.raw_os_error(), Some(INJECTED_EIO));
+
+        // M1f: Concurrent file shrinkage (Ok(0) before bounded len) must fail with UnexpectedEof.
+        let (mut shrunk, _) = FaultyReader::new(fixture.clone());
+        shrunk.shrink_after_read_call = Some(2);
+        let err =
+            validate_bounded_file_limited(package::BoundedFile::from_custom(Box::new(shrunk), fixture.len() as u64), Limits::default()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // M2: In-place file mutations preserving total archive byte length so `ZipArchive::new`
+        // succeeds and `read_verified_zip_entry` itself must detect and reject every mismatch.
+        let make_padded = |media_name: &str, media_data: &[u8], deflate_media: bool, weird_data: &[u8], pad_len: usize| {
+            let (method, comp) = if deflate_media {
+                let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+                let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+                w.start_file("x", opts).unwrap();
+                std::io::Write::write_all(&mut w, media_data).unwrap();
+                let z = w.finish().unwrap().into_inner();
+                let csize = u32::from_le_bytes(z[18..22].try_into().unwrap()) as usize;
+                let nlen = u16::from_le_bytes(z[26..28].try_into().unwrap()) as usize;
+                let elen = u16::from_le_bytes(z[28..30].try_into().unwrap()) as usize;
+                (8u16, z[30 + nlen + elen..30 + nlen + elen + csize].to_vec())
+            } else {
+                (0u16, media_data.to_vec())
+            };
+            let pad = vec![b'P'; pad_len];
+            raw_zip_entries(&[
+                ("[Content_Types].xml", 0, test_crc32(&ct), ct.len() as u32, &ct),
+                ("_rels/.rels", 0, test_crc32(&package_rels()), package_rels().len() as u32, &package_rels()),
+                ("word/_rels/document.xml.rels", 0, test_crc32(&doc_rels), doc_rels.len() as u32, &doc_rels),
+                ("word/document.xml", 0, test_crc32(&doc), doc.len() as u32, &doc),
+                (media_name, method, test_crc32(media_data), media_data.len() as u32, &comp),
+                ("word/weird.dat", 0, test_crc32(weird_data), weird_data.len() as u32, weird_data),
+                ("word/pad.bin", 0, test_crc32(&pad), pad.len() as u32, &pad),
+            ])
+        };
+        let base_defl = make_padded("word/media/bad.png", &[b'!'; 100], true, &base_weird, 256);
+        let fit_pad = |media_name: &str, media_data: &[u8], deflate_media: bool, weird_data: &[u8]| {
+            let probe = make_padded(media_name, media_data, deflate_media, weird_data, 0);
+            let pad = base_defl.len().checked_sub(probe.len()).expect("replacement fits base length");
+            let built = make_padded(media_name, media_data, deflate_media, weird_data, pad);
+            assert_eq!(built.len(), base_defl.len());
+            built
+        };
+        let mut same_header_corrupt_payload = fixture.clone();
+        if let Some(pos) = same_header_corrupt_payload.windows(16).position(|w| w == [b'!'; 16]) {
+            same_header_corrupt_payload[pos + 8] = b'?';
+        }
+        let swapped_name_same_len = tiny_zip(&[
+            ("[Content_Types].xml", ct.clone()),
+            ("_rels/.rels", package_rels()),
+            ("word/_rels/document.xml.rels", doc_rels.clone()),
+            ("word/document.xml", doc.clone()),
+            ("word/media/alt.png", base_png.clone()),
+            ("word/weird.dat", base_weird.clone()),
+        ]);
+        assert_eq!(swapped_name_same_len.len(), fixture.len());
+
+        let same_len_cases: [(&str, &Vec<u8>, usize, Vec<u8>); 6] = [
+            ("h5-mutated", &fixture, 2, make_doc(base_png.clone(), b"<other>".to_vec())),
+            ("media-same-len-new-crc", &fixture, 3, make_doc(vec![b'?'; 100], base_weird.clone())),
+            ("media-same-header-bad-crc", &fixture, 3, same_header_corrupt_payload),
+            ("media-swapped-name", &fixture, 3, swapped_name_same_len),
+            ("media-longer-deflated", &base_defl, 3, fit_pad("word/media/bad.png", &[b'!'; 200], true, &base_weird)),
+            ("media-shorter-deflated", &base_defl, 3, fit_pad("word/media/bad.png", &[b'!'; 50], true, &base_weird)),
+        ];
+        for (label, initial, trigger, replacement) in same_len_cases {
+            assert_eq!(initial.len(), replacement.len(), "case {label} length mismatch");
+            let (mut mutated, _) = FaultyReader::new(initial.clone());
+            mutated.swap_on_seek_zero = Some((trigger, replacement));
+            let res = validate_bounded_file_limited(package::BoundedFile::from_custom(Box::new(mutated), initial.len() as u64), Limits::default());
+            assert!(res.is_err(), "M2 mutation `{label}` must be rejected on reload");
+        }
+    }
+
+    #[test]
+    fn swar_invalid_literal_char_catches_every_offset_and_unicode_boundary() {
+        for pad in 0..=16 {
+            let prefix = "A".repeat(pad);
+            assert!(scan::invalid_literal_char(&format!("{prefix}\t\n\r hello é 日本語 😀")).is_none());
+            for bad in [0x00u8, 0x01, 0x08, 0x0B, 0x0C, 0x0E, 0x1F] {
+                let s = format!("{prefix}{}tail12345678", char::from(bad));
+                let got = scan::invalid_literal_char(&s);
+                assert_eq!(got.as_deref(), Some(format!("character U+{bad:04X}").as_str()), "pad={pad} bad={bad:#x}");
+            }
+            for bad_cp in ['\u{FFFE}', '\u{FFFF}'] {
+                let s = format!("{prefix}{bad_cp}tail12345678");
+                assert_eq!(scan::invalid_literal_char(&s).as_deref(), Some(format!("character U+{:04X}", bad_cp as u32).as_str()), "pad={pad}");
+            }
+        }
+    }
+
+    #[test]
+    fn attribute_free_story_elements_preserve_counts_scopes_and_fact_caps() {
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/settings.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::SETTINGS_CONTENT_TYPE
+        );
+        let doc_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/></Relationships>"#;
+        let settings = format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"><w:uiCompat97to2003/></w:settings>"#);
+        let run = |body: String, limits: Limits| {
+            let doc = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p>{body}</w:p></w:body></w:document>"#);
+            let zip = tiny_zip(&[
+                ("[Content_Types].xml", ct.as_bytes().to_vec()),
+                ("_rels/.rels", package_rels()),
+                ("word/_rels/document.xml.rels", doc_rels.as_bytes().to_vec()),
+                ("word/document.xml", doc.into_bytes()),
+                ("word/settings.xml", settings.as_bytes().to_vec()),
+            ]);
+            validate_bytes_limited(&zip, limits)
+        };
+
+        // 1. COMMENT-RANGE-COUNT boundary (32,767 ok; +1 attribute-free <w:commentRangeStart/> -> Fail).
+        let at_limit = "<w:commentRangeStart/>".repeat(32_767);
+        let r_ok = run(at_limit.clone(), Limits::default());
+        assert_eq!(r_ok.verdict, Verdict::Pass, "{r_ok:?}");
+        let r_over = run(format!("{at_limit}<w:commentRangeStart/>"), Limits::default());
+        assert_eq!(r_over.verdict, Verdict::Fail, "{r_over:?}");
+        assert!(r_over.findings.iter().any(|f| f.rule == "COMMENT-RANGE-COUNT"), "{r_over:?}");
+
+        // 2. BOOKMARK-COUNT boundary under uiCompat97to2003 (16,380 ok; +1 attribute-free -> Warning).
+        let bm_ok = "<w:bookmarkStart/>".repeat(16_380);
+        let r_bm_ok = run(bm_ok.clone(), Limits::default());
+        assert!(!r_bm_ok.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"), "{r_bm_ok:?}");
+        let r_bm_over = run(format!("{bm_ok}<w:bookmarkStart/>"), Limits::default());
+        assert!(r_bm_over.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"), "{r_bm_over:?}");
+
+        // 3. PERM-COUNT boundary under uiCompat97to2003 (32,752 ok; +1 attribute-free -> Warning).
+        let perm_ok = "<w:permStart/>".repeat(32_752);
+        let r_perm_ok = run(perm_ok.clone(), Limits::default());
+        assert!(!r_perm_ok.findings.iter().any(|f| f.rule == "PERM-COUNT"), "{r_perm_ok:?}");
+        let r_perm_over = run(format!("{perm_ok}<w:permStart/>"), Limits::default());
+        assert!(r_perm_over.findings.iter().any(|f| f.rule == "PERM-COUNT"), "{r_perm_over:?}");
+
+        // 4. Fact-cap boundary crossed by an attribute-free element (`push_capped` checks cap before value).
+        let r_cap_ok = run(r#"<w:pStyle w:val="Normal"/><w:pStyle w:val="Heading1"/>"#.to_string(), Limits { facts: 2, ..Limits::default() });
+        assert!(!r_cap_ok.coverage_notes.iter().any(|n| n.contains("fact/reference budget")), "{r_cap_ok:?}");
+        let r_cap_hit =
+            run(r#"<w:pStyle w:val="Normal"/><w:pStyle w:val="Heading1"/><w:pStyle/>"#.to_string(), Limits { facts: 2, ..Limits::default() });
+        assert_eq!(r_cap_hit.verdict, Verdict::Incomplete, "{r_cap_hit:?}");
+        assert!(r_cap_hit.coverage_notes.iter().any(|n| n.contains("fact/reference budget")), "{r_cap_hit:?}");
+
+        // 5. Unresolved txbxContent scope withholds COMMENT-RANGE-UNPAIRED even for attribute-free start.
+        let r_scope = run(
+            r#"<w:commentRangeStart w:id="1"/><u:txbxContent xmlns:u="&bad;"><w:commentRangeStart/></u:txbxContent>"#.to_string(),
+            Limits::default(),
+        );
+        assert!(!r_scope.findings.iter().any(|f| f.rule == "COMMENT-RANGE-UNPAIRED"), "{r_scope:?}");
+    }
 }
 
 #[cfg(test)]
@@ -9834,7 +11370,7 @@ mod round5_completeness_tests {
             &(rel("settings", "settings.xml") + &rel("customXmlProps", "props.xml")),
         );
         let mut setup = Acc::default();
-        let pkg = package::load(&bytes, &mut setup).unwrap();
+        let pkg = package::load(&bytes, &mut setup).unwrap().unwrap();
         let xml = check_xml(&pkg, &mut setup);
 
         let mut control = Acc::default();
@@ -10234,7 +11770,7 @@ mod round6_tests {
     fn round6_custom_glossary_does_not_create_owner_scope() {
         let bytes = fixture("urn:vendor/glossaryDocument", "application/octet-stream", b"payload");
         let mut acc = Acc::default();
-        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let pkg = package::load(&bytes, &mut acc).unwrap().unwrap();
         eprintln!("custom glossary scope: {:?}", owner_scopes(&pkg));
         assert!(!matches!(pkg.glossary, Resolution::One(_)));
         assert_eq!(owner_scopes(&pkg), vec![OwnerContext::Main("word/document.xml".into())]);
@@ -10250,7 +11786,7 @@ mod round6_tests {
             format!(r#"<w:glossaryDocument xmlns:w="{NS_W}"/>"#).as_bytes(),
         );
         let mut acc = Acc::default();
-        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let pkg = package::load(&bytes, &mut acc).unwrap().unwrap();
         assert_eq!(
             (match &pkg.glossary {
                 Resolution::One(name) => Some(name.as_str()),
@@ -10267,7 +11803,7 @@ mod round6_tests {
         assert!(relationship_role(package::relationship_kind("urn:vendor/comments")).is_none());
         let bytes = fixture("urn:vendor/comments", "application/octet-stream", &[0xff]);
         let mut acc = Acc::default();
-        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let pkg = package::load(&bytes, &mut acc).unwrap().unwrap();
         assert!(!pkg.xml_parts.contains("word/vendor.dat"));
         assert!(matches!(entry_by_name(&pkg, "word/vendor.dat"), Resolution::One(entry) if entry.decode_error.is_none()));
     }
@@ -10292,7 +11828,7 @@ mod round6_tests {
             for (namespace, expected) in [("urn:vendor", 1), (NS_R, 0)] {
                 let bytes = fixture(&format!("{namespace}/{kind}"), ct, b"payload");
                 let mut acc = Acc::default();
-                let pkg = package::load(&bytes, &mut acc).unwrap();
+                let pkg = package::load(&bytes, &mut acc).unwrap().unwrap();
                 if kind == "image" {
                     check_typed_image_refs(
                         &pkg,
@@ -10318,7 +11854,7 @@ mod round6_tests {
         for (namespace, expected) in [("urn:vendor", false), (NS_R, true)] {
             let bytes = fixture(&format!("{namespace}/image"), "application/octet-stream", b"payload");
             let mut acc = Acc::default();
-            let pkg = package::load(&bytes, &mut acc).unwrap();
+            let pkg = package::load(&bytes, &mut acc).unwrap().unwrap();
             assert_eq!(relationship_targets(&pkg, "image").contains("word/vendor.dat"), expected);
         }
     }
@@ -10745,7 +12281,7 @@ mod round7_owner_discovery_tests {
         }
         let bytes = zip.finish().unwrap().into_inner();
         let mut acc = Acc::default();
-        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let pkg = package::load(&bytes, &mut acc).unwrap().unwrap();
         assert_eq!(owner_scopes(&pkg), vec![OwnerContext::Fallback]);
         validate_bytes(&bytes)
     }
