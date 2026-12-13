@@ -1809,8 +1809,8 @@ fn check_source_sealing(src_files: &[(&str, &str)], grades_rs: &str) -> Vec<Stri
         errs.push(format!("SiteGrade literal count {site_grade_literals} != SITE_GRADES.len() {}", SITE_GRADES.len()));
     }
     let finding_literals = prod_grades.matches("Finding {").count();
-    if finding_literals != 4 {
-        errs.push(format!("expected 4 Finding literals in grades.rs, got {finding_literals}"));
+    if finding_literals != 5 {
+        errs.push(format!("expected 5 Finding literals in grades.rs, got {finding_literals}"));
     }
     match prod_grades.split_once("struct Acc {").and_then(|(_, rest)| rest.split_once('}')) {
         Some((fields, _)) if fields.lines().any(|line| line.trim_start().starts_with("findings:")) => {}
@@ -3442,6 +3442,43 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         rule: "XML-INVALID-CHAR",
         variant: "default",
         basis: Basis::Construction { kind: ConstructionKind::UnparseableXml, why: "XML 1.0 §2.2 illegal character or numeric character reference" },
+    },
+    ProvenanceEntry {
+        rule: "GRAMMAR-REQUIRED-CHILD",
+        variant: "default",
+        basis: Basis::Spec {
+            citation: "ECMA-376-1 (WordprocessingML, Office Math, Bibliography, DrawingML and chart) and ECMA-376-4 (Transitional) complex-type content models (minOccurs) across the w, m, b, wp, pic, a and c vocabularies",
+            tolerated_probes: &[],
+        },
+    },
+    ProvenanceEntry {
+        rule: "GRAMMAR-CHILD-NOT-ALLOWED",
+        variant: "default",
+        basis: Basis::Spec {
+            citation: "ECMA-376-1 (WordprocessingML, Office Math, Bibliography, DrawingML and chart) and ECMA-376-4 (Transitional) complex-type content models (child membership) across the w, m, b, wp, pic, a and c vocabularies",
+            tolerated_probes: &[],
+        },
+    },
+    ProvenanceEntry {
+        rule: "GRAMMAR-CHILD-TOO-MANY",
+        variant: "default",
+        basis: Basis::Spec {
+            citation: "ECMA-376-1 (WordprocessingML, Office Math, Bibliography, DrawingML and chart) and ECMA-376-4 (Transitional) complex-type content models (maxOccurs) across the w, m, b, wp, pic, a and c vocabularies",
+            tolerated_probes: &[],
+        },
+    },
+    ProvenanceEntry {
+        rule: "GRAMMAR-ORDER",
+        variant: "default",
+        basis: Basis::Spec {
+            citation: "ECMA-376-1 w:rPr sequence constraints (wml.xsd): CT_RPr places only the trailing w:rPrChange Sequence slot after the EG_RPrBase choice group; CT_ParaRPr adds the leading track-change Sequence slots (w:ins, w:del, w:moveFrom, w:moveTo) ahead of the same choice group plus the trailing w:rPrChange slot; CT_ParaRPrOriginal carries the track-change prefix only, and CT_RPrOriginal carries no Sequence slot; EG_RPrBase is an unbounded choice via EG_RPrContent in both Strict and Transitional wml.xsd",
+            tolerated_probes: &[],
+        },
+    },
+    ProvenanceEntry {
+        rule: "GRAMMAR-NUMFMT-VALUE",
+        variant: "default",
+        basis: Basis::Spec { citation: "ECMA-376-1 ST_NumberFormat simple-type enumeration", tolerated_probes: &[] },
     },
     ProvenanceEntry { rule: "STRUCT-END-P", variant: "default", basis: pending_attestation(&[], Isolation::OneFactor, Some("ECMA-376-1 §17.4.65")) },
     ProvenanceEntry {
