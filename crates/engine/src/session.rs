@@ -120,10 +120,6 @@ pub struct Session {
     pub copied_format: Option<(CharProps, Option<wordcraft_doc::props::ParaProps>)>,
     /// Last message for the status bar / agents.
     pub status: String,
-    /// Headers/footers `insert.createHeader`/`insert.createFooter` made for a page that had none
-    /// (#960): `insert.closeHeader` takes those still empty away again, as Word does, and saving
-    /// leaves them out. Kept after that, so one an undo brings back goes again on the next close.
-    pub new_header_parts: Vec<u32>,
     /// The body selection a command left for a header or footer: `insert.closeHeader` puts it back.
     pub hf_return: Option<Selection>,
     /// The section of the page whose header or footer is open, which section commands act on

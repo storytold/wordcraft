@@ -181,7 +181,7 @@ fn a_tall_footer_pushes_the_body_up() {
     let placed: usize = l.pages.iter().flat_map(|p| &p.items).filter(|it| matches!(it, Placed::Lines { story: StoryRef::Body, l0: 0, .. })).count();
     assert_eq!(placed, d.body.len());
     // A one-line footer fits in the margin: the body keeps its full height.
-    d.parts.insert(id, wordcraft_doc::Part { kind: PartKind::Footer, blocks: paras("Footer", 1), body: Default::default() });
+    d.parts.insert(id, wordcraft_doc::Part { kind: PartKind::Footer, blocks: paras("Footer", 1), ..Default::default() });
     let l = lay(&d);
     assert!((l.pages[0].body.bottom() - (792.0 - 72.0)).abs() < 0.01, "{:?}", l.pages[0].body);
 }
