@@ -26,6 +26,7 @@ mod normal_template;
 mod page_number_formats_in_lists;
 mod para_tools;
 mod paragraph_sort;
+mod paste_line_breaks;
 mod paste_table_in_cell;
 mod revision_checks;
 mod similar;
@@ -5183,21 +5184,23 @@ fn setting_style_numbering_clears_numbering_from_base() {
 fn changing_base_style_list_recomputes_inheriting_styles() {
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "item"}));
+    let prior_num = Arc::make_mut(&mut s.doc.numbering).add_list(wordcraft_doc::numbering::ListKind::Bullet);
     {
         let sheet = Arc::make_mut(&mut s.doc.styles);
         if let Some(h1) = sheet.get_mut("Heading1") {
-            h1.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 0 });
+            h1.para.numbering = Some(wordcraft_doc::props::NumRef { num: prior_num, level: 0 });
             h1.numbering_from_base = false;
         }
         if let Some(h2) = sheet.get_mut("Heading2") {
             h2.based_on = Some("Heading1".into());
-            h2.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 1 });
+            h2.para.numbering = Some(wordcraft_doc::props::NumRef { num: prior_num, level: 1 });
             h2.numbering_from_base = true;
         }
     }
 
     let defined = run(&mut s, "list.define", json!({"levels": [{"format": "decimal", "text": "%1.", "style": "Heading1"}]}));
     let new_num = defined["num"].as_u64().unwrap() as u32;
+    assert_ne!(new_num, prior_num, "list.define must allocate a fresh list id distinct from prior_num");
     let h2 = s.doc.styles.get("Heading2").unwrap();
     assert!(h2.numbering_from_base);
     assert_eq!(h2.para.numbering, Some(wordcraft_doc::props::NumRef { num: new_num, level: 1 }));
@@ -18093,4 +18096,25 @@ fn a_checked_save_writes_only_over_the_file_it_expects() {
     let stamp = crate::io::save_text_path_checked(&path, "mine", Some(stamp)).unwrap();
     assert_eq!(crate::io::file_stamp(&path), Some(stamp));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #5345: a picture copied in one session and pasted into another (so its internal clipboard is
+/// out of reach) comes through the HTML Copy returns, with its bytes, not as a dropped image.
+#[test]
+fn a_copied_picture_pastes_into_another_session_from_the_copy_html() {
+    let mut a = Session::new(wordcraft_doc::Document::new());
+    run(&mut a, "insert.picture", json!({"data": cmd::insert::base64_encode(&tiny_png())}));
+    run(&mut a, "select.all", json!({}));
+    let copied = run(&mut a, "edit.copy", json!({}));
+    let html = copied["html"].as_str().unwrap_or_default().to_string();
+    assert!(html.contains("data:image/png;base64,"), "the copy's HTML carries the picture: {html:.200}");
+    let mut b = Session::new(wordcraft_doc::Document::new());
+    run(&mut b, "edit.paste", json!({"html": html, "text": ""}));
+    assert_eq!(b.doc.media.len(), 1, "the picture came over with its bytes");
+    let key = b.doc.media.keys().next().unwrap().clone();
+    let found = b.doc.body.iter().any(|blk| match &**blk {
+        wordcraft_doc::Block::Para(p) => p.objects.iter().any(|o| matches!(o, wordcraft_doc::InlineObject::Image { media, .. } if *media == key)),
+        _ => false,
+    });
+    assert!(found, "a paragraph shows the pasted picture");
 }
